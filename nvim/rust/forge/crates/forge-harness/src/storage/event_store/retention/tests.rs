@@ -149,7 +149,10 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
         let error = store
             .sweep_event_session_deletions([("source".into(), || Ok(()))])
             .unwrap_err();
-        assert!(crate::storage::distinct_cause_message(&error).contains("submitted revision artifact is not a regular file"));
+        assert!(
+            crate::storage::distinct_cause_message(&error)
+                .contains("submitted revision artifact is not a regular file")
+        );
     }
     assert!(!clipped_json.exists());
     assert!(clipped_navigation.is_file());

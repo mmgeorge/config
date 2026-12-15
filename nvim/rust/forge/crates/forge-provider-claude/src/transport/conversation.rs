@@ -9,11 +9,6 @@
 //! records the fork targets that have run no turn, whose copied history ends in the note that
 //! materialized them, and `launch_conversation` resumes such a target before that note.
 
-use crate::process::{
-    ClaudeCommand, ClaudeLauncher, LaunchSpec, McpConfig, McpServer, SessionStart,
-};
-use crate::session::ClaudeSessionState;
-use super::{ClaudeTransport, FrameHandler, TransportFailure};
 use super::wire::content::InputBlock;
 use super::wire::control::ControlReply;
 use super::wire::control::{
@@ -22,6 +17,11 @@ use super::wire::control::{
 };
 use super::wire::stdin::UserInput;
 use super::wire::stdout::{RateLimit, ResultFrame, StdoutFrame, Window};
+use super::{ClaudeTransport, FrameHandler, TransportFailure};
+use crate::process::{
+    ClaudeCommand, ClaudeLauncher, LaunchSpec, McpConfig, McpServer, SessionStart,
+};
+use crate::session::ClaudeSessionState;
 use async_trait::async_trait;
 use forge_provider_api::context::{
     ContextBreakdown, ContextCategory, ContextCategoryKind, ContextEntry, ContextPresence,
@@ -933,10 +933,7 @@ async fn launch(
     // The reader marks the transport closed before it reports the exit, so an exit that raced the
     // line above and went unreported is still visible here.
     if transport.is_closed() {
-        let cause = initialization_failure(
-            TransportFailure::Closed,
-            frames.startup_refusal(),
-        );
+        let cause = initialization_failure(TransportFailure::Closed, frames.startup_refusal());
         return Err(match transport.shutdown().await {
             Ok(()) => cause,
             Err(cleanup) => ProviderError::Combined {
@@ -1390,13 +1387,16 @@ fn launch_spec(
     let config = serde_json::to_string(&Config {
         mcp_servers: servers,
     })
-    .map_err(|error| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol).with_source(error))?;
+    .map_err(|error| {
+        failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol).with_source(error)
+    })?;
     // Selected servers can carry credentials; only the built-in host server may stay inline.
     let mcp_config = match &options.plugin_dir {
         Some(profile) => {
             let path = profile.join("forge-mcp-config.json");
             std::fs::write(&path, config).map_err(|error| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime).with_source(error)
+                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime)
+                    .with_source(error)
             })?;
             McpConfig::File(path)
         }
@@ -1510,7 +1510,11 @@ pub(crate) fn transport_error(
     error: TransportFailure,
 ) -> ProviderError {
     let (kind, disposition, message) = match &error {
-        TransportFailure::Encode(_) => (ProviderFailureKind::Protocol, FailureDisposition::Unchanged, None),
+        TransportFailure::Encode(_) => (
+            ProviderFailureKind::Protocol,
+            FailureDisposition::Unchanged,
+            None,
+        ),
         TransportFailure::Rejected { code, message, .. } => (
             match code.as_deref() {
                 Some("not_found") => ProviderFailureKind::SessionMissing,
@@ -1550,9 +1554,7 @@ fn initialization_failure(error: TransportFailure, refusal: Option<String>) -> P
         TransportFailure::Closed
         | TransportFailure::Write(_)
         | TransportFailure::Read(_)
-        | TransportFailure::Waiter(_) => {
-            (ProviderFailureKind::Initialization, None)
-        }
+        | TransportFailure::Waiter(_) => (ProviderFailureKind::Initialization, None),
         TransportFailure::Decode(_) | TransportFailure::Encode(_) => {
             (ProviderFailureKind::Protocol, None)
         }

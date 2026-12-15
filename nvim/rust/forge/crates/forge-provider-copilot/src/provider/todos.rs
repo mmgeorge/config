@@ -1,9 +1,9 @@
 //! Read the active session’s native task list.
 
-use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
+use super::{CopilotProvider, InterruptedResource};
 use forge_provider_api::session::BindingId;
+use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
-use super::{InterruptedResource, CopilotProvider};
 
 impl CopilotProvider {
     pub(super) async fn read_todos(

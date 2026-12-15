@@ -52,16 +52,14 @@ impl SessionController {
             let event = match applied {
                 Ok(Some(event)) => event,
                 Ok(None) => return,
-                Err(error) => {
-                    ProviderNotice::error(
-                        format!(
-                            "The saved model settings do not match the provider's model list: \
+                Err(error) => ProviderNotice::error(
+                    format!(
+                        "The saved model settings do not match the provider's model list: \
                              {error:#}. Choose a model with /model."
-                        ),
-                        None,
-                    )
-                    .event(session_id.clone())
-                }
+                    ),
+                    None,
+                )
+                .event(session_id.clone()),
             };
             let _ = controller.publications.publish(event, Some(&sink));
         }));

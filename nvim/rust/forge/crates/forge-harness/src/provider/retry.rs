@@ -1,10 +1,10 @@
 pub use forge_exchange::ProviderRetry;
 use std::time::Duration;
 
-use crate::error::Result;
 use super::{
     HarnessEventSink, HostEvent, ProviderCompletion, ProviderRequest, RetryEvent, TurnAddress,
 };
+use crate::error::Result;
 use forge_trace::TraceStore;
 
 const RETRY_DELAY_SECONDS: [u64; 5] = [1, 5, 30, 60, 300];
@@ -64,10 +64,9 @@ impl RetryAdmission {
     }
 
     fn begin_attempt(&self, sink: &HarnessEventSink) -> Result<()> {
-        let mut scope = self
-            .scope
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("retry admission poisoned".to_owned()))?;
+        let mut scope = self.scope.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("retry admission poisoned".to_owned())
+        })?;
         if self.is_closed() {
             return Err(crate::broker::TurnCancelled.into());
         }

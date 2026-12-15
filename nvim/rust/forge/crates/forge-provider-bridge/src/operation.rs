@@ -228,11 +228,15 @@ mod tests {
             )
             .expect_err("poisoned registry rejects registration");
         assert!(
-            std::iter::successors(Some(&error as &(dyn std::error::Error + 'static)), |error| {
-                (*error).source()
-            })
+            std::iter::successors(
+                Some(&error as &(dyn std::error::Error + 'static)),
+                |error| { (*error).source() }
+            )
             .any(|cause| cause.downcast_ref::<RegistryLockPoisoned>().is_some())
         );
-        assert_eq!(error.primary_failure().unwrap().kind(), ProviderFailureKind::Runtime);
+        assert_eq!(
+            error.primary_failure().unwrap().kind(),
+            ProviderFailureKind::Runtime
+        );
     }
 }

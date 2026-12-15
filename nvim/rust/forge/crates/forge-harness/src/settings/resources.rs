@@ -1,6 +1,6 @@
 use super::{ResourceCatalog, SettingsStore, SkillResource};
-use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
 use crate::error::Result;
+use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
 use forge_provider_api::registry::ProviderCatalog;
 use forge_provider_api::session::{McpLaunch, McpTransport, ResourceSelection};
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};

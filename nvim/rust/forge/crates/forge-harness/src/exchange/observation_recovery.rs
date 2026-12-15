@@ -210,10 +210,12 @@ impl ObservationRecovery {
                 if let Err(fence) = registry.fence(&owner).await {
                     tracing::warn!(%fence, "terminating failed provider generation");
                     if let Err(termination) = registry.terminate(&owner).await {
-                        return Err(ProviderLifecycleFailure::Provider(crate::provider::ProviderError::Combined {
-                            primary: Box::new(fence),
-                            secondary: vec![termination],
-                        }));
+                        return Err(ProviderLifecycleFailure::Provider(
+                            crate::provider::ProviderError::Combined {
+                                primary: Box::new(fence),
+                                secondary: vec![termination],
+                            },
+                        ));
                     }
                 }
                 Ok(Lease {
@@ -291,13 +293,17 @@ impl ObservationRecovery {
                         Err(error) => {
                             tracing::warn!(%error, "retiring owner after observer replacement failed");
                             if let Err(termination) = lease.registry.terminate(&lease.owner).await {
-                                return Err(ProviderLifecycleFailure::Provider(crate::provider::ProviderError::Combined {
-                                    primary: Box::new(crate::provider::lifecycle_error::classify(
-                                        forge_provider_api::ProviderOperation::ThreadOpen,
-                                        error.into(),
-                                    )),
-                                    secondary: vec![termination],
-                                }));
+                                return Err(ProviderLifecycleFailure::Provider(
+                                    crate::provider::ProviderError::Combined {
+                                        primary: Box::new(
+                                            crate::provider::lifecycle_error::classify(
+                                                forge_provider_api::ProviderOperation::ThreadOpen,
+                                                error.into(),
+                                            ),
+                                        ),
+                                        secondary: vec![termination],
+                                    },
+                                ));
                             }
                             // Termination removed the owner's slot, so this installs a fresh
                             // observer and leaves the native open to the next prompt.

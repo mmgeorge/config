@@ -106,7 +106,9 @@ impl SessionDocument<'_> {
         let action = controller
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
+            .map_err(|_| {
+                crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+            })?
             .action(input)?;
         match action {
             crate::buffer::projection::TranscriptAction::Diff {
@@ -251,7 +253,9 @@ impl SessionDocument<'_> {
                 let job = controller
                     .presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .capture_syntax(document)?;
                 if let Some(job) = job {
                     let workspace =
@@ -266,7 +270,11 @@ impl SessionDocument<'_> {
                     controller
                         .presentation
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
+                        .map_err(|_| {
+                            crate::error::HarnessError::Poisoned(
+                                "session presentation lock poisoned",
+                            )
+                        })?
                         .apply_syntax(document, &job, highlighted)?;
                 }
                 return Ok(DocumentReply::Empty {});
@@ -311,12 +319,8 @@ impl SessionDocument<'_> {
                         )
                     })?);
                 }
-                analyze_plan_source(
-                    &mut source,
-                    &self.runtime.syntax,
-                    || Ok(admission.check()?),
-                )
-                .await?;
+                analyze_plan_source(&mut source, &self.runtime.syntax, || Ok(admission.check()?))
+                    .await?;
                 admission.check()?;
                 controller.plan_review.reuse_symbols(&mut source)?;
                 let document = crate::plan::review_document::ReadOnlyPlanReview::new(
@@ -410,7 +414,9 @@ impl SessionDocument<'_> {
             let path = controller
                 .presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
+                .map_err(|_| {
+                    crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+                })?
                 .export_tool(&document)?;
             return Ok(DocumentReply::Export { path });
         }
@@ -421,10 +427,9 @@ impl SessionDocument<'_> {
         } else {
             None
         };
-        let mut presentation = controller
-            .presentation
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
+        let mut presentation = controller.presentation.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+        })?;
         if matches!(
             &request,
             PresentationRequest::Open { .. } | PresentationRequest::Sync { .. }

@@ -8,7 +8,8 @@ use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChan
 use std::collections::BTreeSet;
 
 #[test]
-fn workspace_totals_keep_reported_plan_edits_and_both_sides_of_a_move() -> forge_exchange::error::Result<()> {
+fn workspace_totals_keep_reported_plan_edits_and_both_sides_of_a_move()
+-> forge_exchange::error::Result<()> {
     let mut exchange = running_exchange("changes");
     let address = address(&exchange, "turn");
     exchange.start_turn(address.clone(), 11)?;

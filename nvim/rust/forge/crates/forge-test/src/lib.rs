@@ -15,10 +15,10 @@ pub mod prelude {
     pub use forge_harness::error::Result;
 }
 use crate::provider::{EventFixtureProvider, MockProvider};
-use forge_harness::error::{Context, Result};
 use forge_diff::cache::CacheLimits;
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
+use forge_harness::error::{Context, Result};
 use forge_harness::{broker::InitializeRequest, exchange::Exchange, storage::SqliteStore};
 use forge_harness_service::HarnessService;
 use forge_protocol::message::{Message, Response};

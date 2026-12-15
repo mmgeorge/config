@@ -280,10 +280,7 @@ impl GenerationRuntime {
         })
     }
 
-    fn prepare(
-        &self,
-        selection: &GenerationSelection,
-    ) -> Result<PreparedGeneration> {
+    fn prepare(&self, selection: &GenerationSelection) -> Result<PreparedGeneration> {
         self.provider
             .prepare_text_generation(
                 selection.runtime.workspace.clone(),
@@ -306,9 +303,7 @@ impl GenerationRuntime {
     }
 
     async fn collect(&self) -> Result<()> {
-        self.provider
-            .shutdown()
-            .await?;
+        self.provider.shutdown().await?;
         let trace = self.trace.clone();
         tokio::task::spawn_blocking(move || trace.close())
             .await

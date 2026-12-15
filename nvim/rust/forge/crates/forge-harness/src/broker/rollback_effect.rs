@@ -96,7 +96,10 @@ impl RollbackEffect {
                     })
                     .await
                     .map_err(|error| {
-                        preparation_worker_failure("collecting the reverse restore preview worker", error)
+                        preparation_worker_failure(
+                            "collecting the reverse restore preview worker",
+                            error,
+                        )
                     })??;
                     (Some(preview), None)
                 }
@@ -197,7 +200,9 @@ impl HarnessBroker {
                     .collect();
                 self.store
                     .require_settled_exchange_tree(&self.session.id, &exchanges)
-                    .map_err(|error| preparation_failure("checking descendant settlement", &error))?;
+                    .map_err(|error| {
+                        preparation_failure("checking descendant settlement", &error)
+                    })?;
                 // Applying rewinds the conversation after restoring files, so a rewind known to be
                 // impossible refuses the preview before the user confirms any restore.
                 crate::exchange::rollback::rewind_target(
@@ -226,7 +231,9 @@ impl HarnessBroker {
                 let expected = self
                     .store
                     .load_exchange_checkpoint(expected_exchange, expected_role)
-                    .map_err(|error| preparation_failure("loading the expected checkpoint", &error))?
+                    .map_err(|error| {
+                        preparation_failure("loading the expected checkpoint", &error)
+                    })?
                     .ok_or(RollbackFailure::PreparationFailed)?;
                 let (target_exchange, target_role) = history[..position]
                     .iter()

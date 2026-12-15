@@ -298,7 +298,9 @@ impl HarnessBroker {
                 let revision = self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .revision();
                 let update = SessionUpdate::DocumentChanged {
                     patch: TimelinePatch {
@@ -576,7 +578,9 @@ impl HarnessBroker {
                 crate::error::bail!("failure events must be forwarded before acknowledgment")
             }
             ForegroundSignal::PlanTerminalNeedsForward { .. } => {
-                crate::error::bail!("plan submission events must be forwarded before acknowledgment")
+                crate::error::bail!(
+                    "plan submission events must be forwarded before acknowledgment"
+                )
             }
             ForegroundSignal::ObservationPublicationNeedsForward { .. } => {
                 crate::error::bail!("observation events must be forwarded before acknowledgment")
@@ -915,9 +919,10 @@ impl HarnessBroker {
                     transaction.failure_inbox_open = false;
                     transaction.inbox_claim = None;
                     failure = Some(match failure {
-                        Some(native) => {
-                            native.with_secondary(crate::HarnessError::from(error).context("session observation drain failed"))
-                        }
+                        Some(native) => native.with_secondary(
+                            crate::HarnessError::from(error)
+                                .context("session observation drain failed"),
+                        ),
                         None => crate::error::HarnessError::from(error),
                     });
                 }

@@ -360,7 +360,11 @@ impl NativeRpc {
             let models = catalog
                 .get_or_try_init(|| async {
                     let response = self
-                        .request_typed("model/list", crate::transport::requests::Empty {}, operation)
+                        .request_typed(
+                            "model/list",
+                            crate::transport::requests::Empty {},
+                            operation,
+                        )
                         .await?;
                     Ok::<_, ProviderError>(crate::catalog::parse_model_catalog(response))
                 })
@@ -528,8 +532,9 @@ impl NativeRpc {
         // may arrive at turn end, and cleanup must retain correlation until collection.
         let response = receiver.await;
         self.waiters.lock().await.remove(&id);
-        let result = response
-            .map_err(|source| failure(operation, ProviderFailureKind::Transport).with_source(source))??;
+        let result = response.map_err(|source| {
+            failure(operation, ProviderFailureKind::Transport).with_source(source)
+        })??;
         let rejection = RejectedRequest::deserialize(&result).ok();
         if rejection
             .as_ref()
@@ -567,13 +572,10 @@ impl NativeRpc {
         .map_err(|source| {
             failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
         })?;
-        self.connection
-            .send(encoded)
-            .await
-            .map_err(|source| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
-                    .with_source(source)
-            })
+        self.connection.send(encoded).await.map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                .with_source(source)
+        })
     }
 
     /// Allocate an ID from the same sequence for awaited and best-effort requests.
@@ -637,8 +639,10 @@ impl NativeRpc {
             self.waiters.lock().await.remove(&id);
             self.responses.lock().await.remove(&id);
             self.methods.lock().await.remove(&id);
-            return Err(failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
-                .with_source(source));
+            return Err(
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                    .with_source(source),
+            );
         }
         Ok(PendingRequest { id })
     }
@@ -680,13 +684,10 @@ impl NativeRpc {
         let encoded = serde_json::to_string(&Reply { id, result }).map_err(|source| {
             failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
         })?;
-        self.connection
-            .send(encoded)
-            .await
-            .map_err(|source| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
-                    .with_source(source)
-            })
+        self.connection.send(encoded).await.map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                .with_source(source)
+        })
     }
 
     /// Reject a native server request when no foreground invocation owns its callbacks.
@@ -701,13 +702,10 @@ impl NativeRpc {
         .map_err(|source| {
             failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
         })?;
-        self.connection
-            .send(encoded)
-            .await
-            .map_err(|source| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
-                    .with_source(source)
-            })
+        self.connection.send(encoded).await.map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                .with_source(source)
+        })
     }
 
     /// Collect the socket owner and dispatcher after native session work has settled.
@@ -720,29 +718,25 @@ impl NativeRpc {
                 ProviderFailureKind::BindingClosed,
             )));
         }
-        let connection = self
-            .connection
-            .close()
-            .await
-            .map_err(|error| {
-                let reason = if error.is_panic() {
-                    "the Codex socket owner panicked during collection"
-                } else {
-                    "the Codex socket owner was cancelled before collection"
-                };
-                ProviderError::from_failure(
-                    forge_provider_api::ProviderFailure::new(
-                        ProviderOperation::Shutdown,
-                        ProviderFailureKind::Transport,
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Close,
-                        forge_provider_api::FailureDisposition::Invalidated,
-                    ),
-                    Some(reason.into()),
+        let connection = self.connection.close().await.map_err(|error| {
+            let reason = if error.is_panic() {
+                "the Codex socket owner panicked during collection"
+            } else {
+                "the Codex socket owner was cancelled before collection"
+            };
+            ProviderError::from_failure(
+                forge_provider_api::ProviderFailure::new(
+                    ProviderOperation::Shutdown,
+                    ProviderFailureKind::Transport,
                 )
-                .with_source(error)
-            });
+                .at_phase(
+                    forge_provider_api::ProviderPhase::Close,
+                    forge_provider_api::FailureDisposition::Invalidated,
+                ),
+                Some(reason.into()),
+            )
+            .with_source(error)
+        });
         let mut reader = self.reader.lock().await;
         let collection = if let Some(running) = reader.as_mut() {
             running.abort();
@@ -797,11 +791,9 @@ fn terminal_inventory_changed(method: Option<&str>) -> bool {
 }
 
 fn decode_frame(received: ReceivedMessage) -> Result<Value, ProviderError> {
-    received
-        .value
-        .map_err(|source| {
-            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
-        })
+    received.value.map_err(|source| {
+        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+    })
 }
 
 #[derive(Deserialize)]
@@ -948,9 +940,8 @@ fn decode_result<Response: serde::de::DeserializeOwned>(
     operation: ProviderOperation,
     method: &str,
 ) -> Result<serde_json::Result<Response>, ProviderError> {
-        let response = NativeResponse::deserialize(message).map_err(|source| {
-            failure(operation, ProviderFailureKind::Protocol).with_source(source)
-        })?;
+    let response = NativeResponse::deserialize(message)
+        .map_err(|source| failure(operation, ProviderFailureKind::Protocol).with_source(source))?;
     let error = match (response.result, response.error) {
         (Some(result), None) => return Ok(result),
         (None, Some(error)) => error.unwrap_or_default(),

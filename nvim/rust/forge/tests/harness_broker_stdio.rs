@@ -269,7 +269,10 @@ fn verify_background_failure_logs(
     let path = forge_harness::storage::state::directory(data.path()).join("harness-trace.jsonl");
     let contents = read_optional_log(&path);
     assert!(!contents.contains("provider.startup.failed"), "{contents}");
-    assert!(!contents.contains("isolated.generation.failed"), "{contents}");
+    assert!(
+        !contents.contains("isolated.generation.failed"),
+        "{contents}"
+    );
     assert!(!contents.contains("Background fixture"));
     if let Some(interactive_data) = interactive_data {
         let path =

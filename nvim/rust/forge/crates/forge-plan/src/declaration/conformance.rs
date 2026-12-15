@@ -4,13 +4,10 @@ use forge_syntax::syntax::{ConfigurationFormat, DeclarationContract};
 /// Compare required declarations without imposing implementation bodies or layout.
 pub fn compare(path: &str, expected: &str, source: &str) -> Result<Vec<String>> {
     if let Some(format) = ConfigurationFormat::for_path(path) {
-        format
-            .validate(path, source)
-            ?;
+        format.validate(path, source)?;
         let equal = match format {
             ConfigurationFormat::Json | ConfigurationFormat::Jsonc => {
-                ConfigurationFormat::json_equivalent(expected, source)
-                    ?
+                ConfigurationFormat::json_equivalent(expected, source)?
             }
             ConfigurationFormat::Toml => {
                 toml::from_str::<toml::Value>(expected)? == toml::from_str::<toml::Value>(source)?

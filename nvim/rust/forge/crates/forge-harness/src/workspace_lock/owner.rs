@@ -146,8 +146,8 @@ impl RepositoryReservation {
         access: RepositoryAccess,
         source_lock: SourceLock,
     ) -> Result<Self, RepositoryAccessError> {
-        let state =
-            crate::storage::state::StateLease::open(root).map_err(|error| RepositoryAccessError::State(error.into()))?;
+        let state = crate::storage::state::StateLease::open(root)
+            .map_err(|error| RepositoryAccessError::State(error.into()))?;
         let workspace = Arc::new(canonical_workspace(workspace)?);
         let identity = workspace
             .to_str()
@@ -216,14 +216,15 @@ impl Drop for RepositoryReservation {
                 level.live = false;
             }
             if state.levels.first().is_some_and(|level| !level.live)
-                && self.core.journal().collecting().is_err() {
-                    tracing::error!(
-                        target: "forge::record",
-                        event_name = "repository.reservation.drop.failed",
-                        error_code = "repository_journal_collecting_failed",
-                        operation_id = %self.id,
-                    );
-                }
+                && self.core.journal().collecting().is_err()
+            {
+                tracing::error!(
+                    target: "forge::record",
+                    event_name = "repository.reservation.drop.failed",
+                    error_code = "repository_journal_collecting_failed",
+                    operation_id = %self.id,
+                );
+            }
             state.collect_retired();
         }
     }
@@ -653,7 +654,11 @@ fn reset_preflight_at(directory: &Path) -> crate::error::Result<Vec<PathBuf>> {
         let key = path
             .file_stem()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| crate::error::HarnessError::Rejected("invalid retired repository identity".to_owned()))?;
+            .ok_or_else(|| {
+                crate::error::HarnessError::Rejected(
+                    "invalid retired repository identity".to_owned(),
+                )
+            })?;
         let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
         gate.try_lock().map_err(|error| {
             crate::error::HarnessError::Rejected(format!(
@@ -675,13 +680,15 @@ fn reset_preflight_at(directory: &Path) -> crate::error::Result<Vec<PathBuf>> {
 }
 /// Remove retired repository metadata under exclusive repository access.
 pub(crate) fn clear_retired(path: &Path) -> crate::error::Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| crate::error::HarnessError::Rejected("retired journal has no parent".to_owned()))?;
+    let directory = path.parent().ok_or_else(|| {
+        crate::error::HarnessError::Rejected("retired journal has no parent".to_owned())
+    })?;
     let key = path
         .file_stem()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| crate::error::HarnessError::Rejected("invalid retired repository identity".to_owned()))?;
+        .ok_or_else(|| {
+            crate::error::HarnessError::Rejected("invalid retired repository identity".to_owned())
+        })?;
     let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
     gate.try_lock()?;
     let source = lock_file(&directory.join(format!("{key}.lock")))?;
@@ -702,7 +709,11 @@ pub(crate) fn clear_version(version: &Path) -> crate::error::Result<RepositoryCl
         let key = path
             .file_stem()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| crate::error::HarnessError::Rejected("invalid repository operation directory".to_owned()))?;
+            .ok_or_else(|| {
+                crate::error::HarnessError::Rejected(
+                    "invalid repository operation directory".to_owned(),
+                )
+            })?;
         let gate = lock_file(&shared.join(format!("{key}.admission.lock")))?;
         gate.try_lock()?;
         let source = lock_file(&shared.join(format!("{key}.lock")))?;
@@ -911,7 +922,8 @@ mod tests {
     }
     /// Keep both kernel locks after terminal publication fails, then retry without losing ownership.
     #[test]
-    fn failed_terminal_record_retains_access_until_publication_recovers() -> crate::error::Result<()> {
+    fn failed_terminal_record_retains_access_until_publication_recovers() -> crate::error::Result<()>
+    {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let root = RepositoryReservation::acquire_in(

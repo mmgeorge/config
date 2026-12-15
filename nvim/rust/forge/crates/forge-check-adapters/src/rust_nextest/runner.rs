@@ -167,9 +167,8 @@ impl RustNextestAdapter {
         if !result.exit.success {
             return Err(command_failure(version.operation("list"), &result));
         }
-        nextest_metadata::TestListSummary::parse_json(&output).map_err(|error| {
-            AdapterError::protocol_source("invalid nextest test list", error)
-        })
+        nextest_metadata::TestListSummary::parse_json(&output)
+            .map_err(|error| AdapterError::protocol_source("invalid nextest test list", error))
     }
 
     /// Resolve case selections before compressing execution filters against their exact inventories.

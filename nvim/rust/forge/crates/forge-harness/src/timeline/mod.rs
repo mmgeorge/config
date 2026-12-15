@@ -1,11 +1,11 @@
 use crate::agent::Agent;
+use crate::error::{Context, Result};
 use crate::exchange::Exchange;
 use crate::plan::{
     PlanAudit, PlanDeviation, PlanExecutionRecord, PlanFileStore, PlanLifecycleRecord, PlanRecord,
     PlanResolutionRecord,
 };
 use crate::session::state_machine::SessionPhase;
-use crate::error::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 

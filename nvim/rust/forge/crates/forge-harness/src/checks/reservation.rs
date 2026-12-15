@@ -1,7 +1,7 @@
+use crate::error::Result;
 use crate::workspace_lock::{
     RepositoryAccess, RepositoryExecution, RepositoryReservation, RepositoryScope,
 };
-use crate::error::Result;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -32,10 +32,14 @@ impl MutationReservation {
     pub(crate) fn validate(&self) -> Result<()> {
         self.0
             .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("mutation reservation lock poisoned"))?
+            .map_err(|_| {
+                crate::error::HarnessError::Poisoned("mutation reservation lock poisoned")
+            })?
             .as_ref()
             .ok_or_else(|| {
-                crate::error::HarnessError::Rejected("repository_scope_expired: mutation was already recorded".to_owned())
+                crate::error::HarnessError::Rejected(
+                    "repository_scope_expired: mutation was already recorded".to_owned(),
+                )
             })?
             .execution
             .validate()?;
@@ -44,10 +48,9 @@ impl MutationReservation {
 
     /// Release every retained copy after the broker commits the physical change record.
     pub(crate) fn recorded(&self) -> Result<()> {
-        let mut reservation = self
-            .0
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("mutation reservation lock poisoned"))?;
+        let mut reservation = self.0.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("mutation reservation lock poisoned")
+        })?;
         if let Some(owned) = reservation.as_ref() {
             owned.published()?;
         }

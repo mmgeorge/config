@@ -179,16 +179,14 @@ pub(super) fn start_tool(
     }
     let kind = targets::tool_kind(&tool.name);
     let name = targets::display_name(&tool.name);
-    let (title, semantics) =
-        targets::builtin_semantics(&tool.name, &ToolInput::read(&tool.input)).unwrap_or_else(
-            || {
-                (
-                    forge_provider_runtime::tool_display::call_title(name, &tool.input)
-                        .unwrap_or_else(|| tool.name.clone()),
-                    tool::ToolSemantics::Other,
-                )
-            },
-        );
+    let (title, semantics) = targets::builtin_semantics(&tool.name, &ToolInput::read(&tool.input))
+        .unwrap_or_else(|| {
+            (
+                forge_provider_runtime::tool_display::call_title(name, &tool.input)
+                    .unwrap_or_else(|| tool.name.clone()),
+                tool::ToolSemantics::Other,
+            )
+        });
     let descriptor = ToolDescriptor {
         name: name.to_owned(),
         title,
@@ -377,7 +375,10 @@ fn file_changes(result: &ToolUseResult) -> ProviderChangeSet {
 }
 
 /// Apply a compaction `status` frame to a record, reporting whether the record changed.
-pub(in crate::session) fn apply_compaction_status(compaction: &mut Compaction, status: &StatusFrame) -> bool {
+pub(in crate::session) fn apply_compaction_status(
+    compaction: &mut Compaction,
+    status: &StatusFrame,
+) -> bool {
     match (status.status.as_deref(), status.compact_result.as_deref()) {
         (Some("compacting"), _) => true,
         (_, Some("success")) => {
@@ -406,7 +407,10 @@ pub(in crate::session) fn apply_compaction_status(compaction: &mut Compaction, s
 }
 
 /// Record a `compact_boundary`'s token accounting and trigger on a compaction.
-pub(in crate::session) fn apply_compact_metadata(compaction: &mut Compaction, metadata: &CompactMetadata) {
+pub(in crate::session) fn apply_compact_metadata(
+    compaction: &mut Compaction,
+    metadata: &CompactMetadata,
+) {
     let result = &mut compaction.result;
     result.pre_compaction_tokens = metadata.pre_tokens;
     result.post_compaction_tokens = metadata.post_tokens;
@@ -480,7 +484,10 @@ pub(super) fn result_outcome(result: &ResultFrame) -> turn::TurnOutcome {
     }
 }
 
-pub(in crate::session) fn tool_completion(kind: ToolKind, completion: ToolCompletion) -> ItemCompletion {
+pub(in crate::session) fn tool_completion(
+    kind: ToolKind,
+    completion: ToolCompletion,
+) -> ItemCompletion {
     match kind {
         ToolKind::Command => ItemCompletion::CommandExecution(completion),
         ToolKind::FileChange => ItemCompletion::FileChange(completion),
@@ -488,7 +495,11 @@ pub(in crate::session) fn tool_completion(kind: ToolKind, completion: ToolComple
     }
 }
 
-pub(in crate::session) fn item(address: &TurnAddress, item_id: &ItemId, event: ItemEvent) -> AdapterActivity {
+pub(in crate::session) fn item(
+    address: &TurnAddress,
+    item_id: &ItemId,
+    event: ItemEvent,
+) -> AdapterActivity {
     AdapterActivity::Item {
         thread_id: address.thread_id.clone(),
         turn_id: address.turn_id.clone(),

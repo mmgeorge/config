@@ -1,6 +1,6 @@
 //! Apply model, resource, access and session name changes.
 
-use super::{ClaudeProvider, ClaudeBinding};
+use super::{ClaudeBinding, ClaudeProvider};
 use crate::process::McpServer;
 use crate::transport::wire::control::OutboundControl;
 use forge_provider_api::session::BindingId;
@@ -208,7 +208,9 @@ fn validate_model_selection(
 }
 
 /// Get the CLI effort level for a reasoning selection.
-pub(super) fn effort_level(reasoning: &forge_provider_api::generation::ReasoningSelection) -> Option<String> {
+pub(super) fn effort_level(
+    reasoning: &forge_provider_api::generation::ReasoningSelection,
+) -> Option<String> {
     match reasoning {
         forge_provider_api::generation::ReasoningSelection::Default => None,
         forge_provider_api::generation::ReasoningSelection::Level(level) => Some(level.clone()),

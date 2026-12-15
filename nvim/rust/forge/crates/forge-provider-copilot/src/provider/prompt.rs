@@ -1,30 +1,30 @@
 //! Prepare and drive the initial prompt through native completion.
 
+use super::callbacks::{CallbackRouter, InvocationCallbacks, NativeCallbackRouter};
+use super::configure::resolve_model_selection;
+use super::turn::CopilotTurnDriver;
+use super::{ActiveExecution, CopilotProvider};
 use crate::events::decoder::CopilotEventDecoder;
 use crate::handle::CopilotSession;
 use crate::input::{self, NativeDeliveryBoundary};
 use crate::transport::wire::{Identity, fields};
 use crate::turn::{CopilotTurnEvent, CopilotTurnEventGuard};
+use forge_provider_api::SessionHistory;
+use forge_provider_api::completion::ProviderCompletion;
+use forge_provider_api::input::{MessageInput, PromptInput};
+use forge_provider_api::session::{BindingId, InputAcceptance, PromptRequest};
+use forge_provider_api::submission::InputReceipt;
+use forge_provider_api::turn_control::TurnControl;
 use forge_provider_api::{
     ProviderCapability, ProviderError, ProviderRuntime,
     error::{ProviderFailure, ProviderFailureKind, ProviderOperation},
 };
-use forge_provider_api::completion::ProviderCompletion;
-use forge_provider_api::input::{MessageInput, PromptInput};
-use forge_provider_api::session::{BindingId, InputAcceptance, PromptRequest};
-use forge_provider_api::SessionHistory;
-use forge_provider_api::submission::InputReceipt;
-use forge_provider_api::turn_control::TurnControl;
-use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use forge_provider_runtime::error::failure;
+use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use github_copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
 use github_copilot_sdk::session::Session;
-use std::{collections::HashSet, sync::Arc, time::Instant};
 use std::sync::atomic::Ordering;
-use super::turn::CopilotTurnDriver;
-use super::{ActiveExecution, CopilotProvider};
-use super::callbacks::{CallbackRouter, InvocationCallbacks, NativeCallbackRouter};
-use super::configure::resolve_model_selection;
+use std::{collections::HashSet, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 
 impl CopilotProvider {
@@ -155,7 +155,8 @@ impl CopilotProvider {
                     return Err(failure(
                         ProviderOperation::TurnStart,
                         ProviderFailureKind::Runtime,
-                    ).with_source(error));
+                    )
+                    .with_source(error));
                 }
             }
         }
@@ -371,10 +372,10 @@ impl CopilotProvider {
                 ));
             }
             Err(error) => {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Runtime,
-                ).with_source(error));
+                return Err(
+                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+                        .with_source(error),
+                );
             }
         }
         drop(_admission);
@@ -384,7 +385,8 @@ impl CopilotProvider {
             Err(error) => {
                 let failure = ProviderError::Observation(
                     forge_provider_api::ObservationFailure::Disconnected,
-                ).with_source(error);
+                )
+                .with_source(error);
                 return Err(match retained.join().await {
                     Err(collection) => crate::error::combine(failure, collection),
                     Ok(_) => failure,
@@ -535,7 +537,7 @@ async fn run(
             "session.instructions.getSources",
             session.rpc().instructions().get_sources(),
         )
-            .await;
+        .await;
         let mut included = Vec::new();
         let mut available = Vec::new();
         if let Ok(result) = sources {
@@ -578,11 +580,13 @@ async fn run(
             .with_callbacks(native_callbacks.clone())
             .with_instructions(owned_session.instructions.clone())
             .with_reported_event_types(options.reported_event_types.clone());
-    let retained_context = Arc::new(tokio::sync::Mutex::new(crate::events::intake::TurnContext {
-        decoder,
-        output,
-        sink: sink.clone(),
-    }));
+    let retained_context = Arc::new(tokio::sync::Mutex::new(
+        crate::events::intake::TurnContext {
+            decoder,
+            output,
+            sink: sink.clone(),
+        },
+    ));
     let mut subscription = owned_session
         .events
         .attach(retained_context.clone())
@@ -662,12 +666,9 @@ async fn run(
         )
         .await;
     if let Err(error) = sending {
-        let acceptance_error = error
-            .provider()
-            .cloned()
-            .unwrap_or_else(|| {
-                native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-            });
+        let acceptance_error = error.provider().cloned().unwrap_or_else(|| {
+            native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+        });
         let acceptance_error =
             if crate::operation::current().is_some_and(|operation| operation.dispatched()) {
                 crate::error::after_input_dispatch(acceptance_error, ProviderOperation::TurnStart)
@@ -774,10 +775,7 @@ async fn run(
     }
     let native_cancelled = matches!(processing, Ok(crate::turn::IdleOutcome::Aborted));
     if let Err(error) = processing {
-        let error = crate::error::after_input_dispatch(
-            error,
-            ProviderOperation::TurnStart,
-        );
+        let error = crate::error::after_input_dispatch(error, ProviderOperation::TurnStart);
         return match decoder.interrupt_content(sink).await {
             Ok(()) => Err(error),
             Err(cleanup) => Err(crate::error::combine(error, cleanup)),
@@ -800,7 +798,8 @@ async fn run(
             native_failure(
                 ProviderOperation::TurnInterrupt,
                 ProviderFailureKind::Protocol,
-            ).with_source(error)
+            )
+            .with_source(error)
         })?
     } else {
         normalized_result(turn_event, output)?
@@ -856,7 +855,10 @@ fn normalized_result(
         .clone()
         .map(forge_provider_api::CheckpointId::new)
         .transpose()
-        .map_err(|error| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error))?;
+        .map_err(|error| {
+            native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                .with_source(error)
+        })?;
     let completed_at_ms = normalize_internal(
         turn_event.completed_at_ms(),
         ProviderOperation::TurnStart,
@@ -870,7 +872,10 @@ fn normalized_result(
         Vec::new(),
         checkpoint,
     )
-    .map_err(|error| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error))
+    .map_err(|error| {
+        native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+            .with_source(error)
+    })
 }
 
 fn native_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
@@ -885,13 +890,14 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                 "session.skills.list",
                 session.rpc().skills().list(),
             )
-                .await
-                .map_err(|error| {
-                    native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error)
-                })?
-                .skills
-                .into_iter()
-                .any(|skill| skill.name == *name && skill.enabled && skill.user_invocable);
+            .await
+            .map_err(|error| {
+                native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    .with_source(error)
+            })?
+            .skills
+            .into_iter()
+            .any(|skill| skill.name == *name && skill.enabled && skill.user_invocable);
             if !skill_available {
                 return Err(native_failure(
                     ProviderOperation::TurnStart,
@@ -906,10 +912,11 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                     input: (!arguments.is_empty()).then(|| arguments.clone()),
                 }),
             )
-                .await
-                .map_err(|error| {
-                    native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected).with_source(error)
-                })? {
+            .await
+            .map_err(|error| {
+                native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+                    .with_source(error)
+            })? {
                 SlashCommandInvocationResult::AgentPrompt(result) => result.prompt,
                 _ => {
                     return Err(native_failure(

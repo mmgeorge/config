@@ -238,9 +238,11 @@ impl ExchangeDriver {
             })
             .await
             .unwrap_or_else(|error| {
-                Err(super::ReconnectError::Snapshot(crate::error::HarnessError::Rejected(format!(
-                    "reconnect capture worker failed: {error}"
-                ))))
+                Err(super::ReconnectError::Snapshot(
+                    crate::error::HarnessError::Rejected(format!(
+                        "reconnect capture worker failed: {error}"
+                    )),
+                ))
             });
             if matches!(
                 &result,
@@ -313,9 +315,7 @@ impl ExchangeDriver {
             }
         }
         match super::task_input::retire_queue_copies(services) {
-            Ok(Some(update)) => {
-                publish_input_observation(update, None, services, session_id, step)
-            }
+            Ok(Some(update)) => publish_input_observation(update, None, services, session_id, step),
             Ok(None) => {}
             Err(error) => {
                 self.startup_fail(services, "Retire old task queue copies", &error.into())
@@ -459,8 +459,7 @@ impl ExchangeDriver {
         } = context;
         if self.commands.storage_unavailable() {
             let mut command = run.command;
-            self.commands
-                .lose_observation(&mut command, session, step);
+            self.commands.lose_observation(&mut command, session, step);
             return;
         }
         if let Err(error) = self.input_receipts.observe_acceptance(services) {
@@ -526,8 +525,7 @@ impl ExchangeDriver {
                 services.input.changed.notify_one();
                 match self.commands.committed(&run.command.record.request.id) {
                     Ok(Some(record)) if record.completion().is_some() => {
-                        self.commands
-                            .complete(run.command, record, session, step)
+                        self.commands.complete(run.command, record, session, step)
                     }
                     Ok(Some(_)) | Ok(None) => {
                         let super::command::Command::Input(command) =
@@ -536,18 +534,13 @@ impl ExchangeDriver {
                             unreachable!("input preparation only owns input commands");
                         };
                         let outcome = super::journal::input_outcome(command, &update);
-                        self.commands
-                            .finish(run.command, outcome, session, step);
+                        self.commands.finish(run.command, outcome, session, step);
                     }
-                    Err(error) => {
-                        self.commands
-                            .uncommitted(run.command, error, session, step)
-                    }
+                    Err(error) => self.commands.uncommitted(run.command, error, session, step),
                 }
             }
             Err(InputCommandFailure::Rejected(error)) => {
-                self.commands
-                    .finish(run.command, Err(error), session, step)
+                self.commands.finish(run.command, Err(error), session, step)
             }
             Err(error) => {
                 self.commands.uncommitted(
@@ -601,9 +594,9 @@ impl ExchangeDriver {
             .owner_control_view()
             .map_err(InputOfferError::Queue)?;
         for event in view.events {
-                if let Err(error) = retain_publication(event, Some(messages), services, session, step) {
-                    tracing::warn!(session, step, %error, "owner control publication failed");
-                }
+            if let Err(error) = retain_publication(event, Some(messages), services, session, step) {
+                tracing::warn!(session, step, %error, "owner control publication failed");
+            }
         }
         let ready = services
             .observer
@@ -774,7 +767,6 @@ impl ProviderObservationError {
     pub(crate) fn owner_closed(&self) -> bool {
         matches!(self, Self::OwnerClosed)
     }
-
 }
 
 /// Retry only a native child guard which certifies that configuration performed no mutation.
@@ -1037,7 +1029,11 @@ async fn publish_session_snapshot(env: &DriverEnv) -> Result<()> {
         let patch = services
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected(
+                    "session presentation lock poisoned".to_owned(),
+                )
+            })?
             .publish_resident_tasks(
                 &services.observer.admission,
                 snapshot.status.clone(),
@@ -1205,7 +1201,9 @@ fn flush_visual_batch(services: &OwnerServices, session: &str, step: u64) {
     let result = services
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))
+        .map_err(|_| {
+            crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned())
+        })
         .and_then(|mut presentation| {
             services
                 .publications
@@ -2110,7 +2108,11 @@ impl ActiveTurn {
                 (transaction, action)
             })
             .await
-            .map_err(|error| crate::error::HarnessError::Rejected(format!("foreground step worker failed: {error}")))?;
+            .map_err(|error| {
+                crate::error::HarnessError::Rejected(format!(
+                    "foreground step worker failed: {error}"
+                ))
+            })?;
             self.transaction = transaction;
             action?
         };

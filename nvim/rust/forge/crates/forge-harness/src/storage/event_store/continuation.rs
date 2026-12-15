@@ -21,12 +21,12 @@ use forge_provider_api::forge::HandoffOpening;
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 
+use crate::error::{Context, Result};
 use crate::{
     agent::ManagedSpawnHistory,
     checks::{CheckRun, CheckState, completion},
     storage::{SqliteStore, objects::ObjectStore},
 };
-use crate::error::{Context, Result};
 use forge_provider_api::forge::{
     HANDOFF_BYTE_BUDGET, Handoff, HandoffCheck, HandoffCheckState, HandoffEntry, HandoffExchange,
     HandoffRecipient,

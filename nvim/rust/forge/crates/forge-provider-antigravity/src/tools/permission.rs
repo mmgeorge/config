@@ -1,5 +1,5 @@
-use crate::AcpKind as ProviderKind;
 use super::{command_arguments, decode_arguments, is_command_name};
+use crate::AcpKind as ProviderKind;
 use crate::events as wire;
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};
@@ -254,11 +254,12 @@ fn bundled_mcp_target(
             .transpose()?
     };
     if let (Some(structured), Some(_)) = (structured, name)
-        && Some(structured) != bundled {
-            return Err(PermissionError::Invalid(
-                "ACP MCP name conflicts with its structured identity",
-            ));
-        }
+        && Some(structured) != bundled
+    {
+        return Err(PermissionError::Invalid(
+            "ACP MCP name conflicts with its structured identity",
+        ));
+    }
     let Some((server, name)) = structured.or(bundled) else {
         return Ok(None);
     };
@@ -275,7 +276,10 @@ fn bundled_mcp_target(
 }
 
 /// Recognize file authority from the native kind or a known bundled operation name.
-fn file_operation(kind: Option<&str>, name: Option<&str>) -> Result<Option<FileOperation>, PermissionError> {
+fn file_operation(
+    kind: Option<&str>,
+    name: Option<&str>,
+) -> Result<Option<FileOperation>, PermissionError> {
     let named = match name {
         Some("read_file") => Some(FileOperation::Read),
         Some("edit_file" | "write_file" | "delete_file") => Some(FileOperation::Write),
@@ -423,7 +427,9 @@ fn argument_paths<'a>(fields: &FileArguments<'a>) -> Result<BTreeSet<&'a str>, P
     ])
 }
 
-fn path_fields<const N: usize>(paths: [Option<&str>; N]) -> Result<BTreeSet<&str>, PermissionError> {
+fn path_fields<const N: usize>(
+    paths: [Option<&str>; N],
+) -> Result<BTreeSet<&str>, PermissionError> {
     paths.into_iter().flatten().map(nonempty_path).collect()
 }
 
@@ -536,8 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn includes_every_location_and_diff_path_and_rejects_partial_targets(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn includes_every_location_and_diff_path_and_rejects_partial_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut tool = file_tool(Some("move"));
         tool.locations = Some(wire::Reported::Valid(vec![wire::Reported::Valid(
             wire::Location {

@@ -5,17 +5,18 @@ use forge_provider_api::{
     MessageOutcome,
 };
 
-use forge_harness_storage::Result;
 use forge_exchange::{
     MessagePredecessor,
     turn::{Message, MessageState},
 };
+use forge_harness_storage::Result;
 use forge_harness_storage::message::{MessageOwner, entity::*};
 use forge_provider_api::{AgentMessageRole, MessageClassification};
 use rusqlite::Connection;
 
 #[test]
-fn message_writes_only_the_completed_body_without_selects() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn message_writes_only_the_completed_body_without_selects()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut connection = database()?;
     let item_id = store_completed_message(&mut connection)?;
     let saved: (i64, i64, i64, i64, i64, String) = connection.query_row(
@@ -59,7 +60,9 @@ fn message_writes_only_the_completed_body_without_selects() -> std::result::Resu
     Ok(())
 }
 
-fn store_completed_message(connection: &mut Connection) -> std::result::Result<String, Box<dyn std::error::Error>> {
+fn store_completed_message(
+    connection: &mut Connection,
+) -> std::result::Result<String, Box<dyn std::error::Error>> {
     let provider_item = ItemId::new("native-message")?;
     let mut message = Message::from_provider_start(
         "1",

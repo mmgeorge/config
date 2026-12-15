@@ -44,7 +44,9 @@ pub fn explicit(
             let definition = definitions
                 .iter()
                 .find(|definition| definition.name() == invocation.check)
-                .ok_or_else(|| crate::error::rejected!("unknown planned check: {}", invocation.check))?;
+                .ok_or_else(|| {
+                    crate::error::rejected!("unknown planned check: {}", invocation.check)
+                })?;
             Ok(CheckPreview {
                 id: invocation.check.clone(),
                 category: definition.category(),

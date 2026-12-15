@@ -111,12 +111,9 @@ impl CodexProvider {
                 failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
                     .with_source(source)
             })?;
-            let id = reply
-                .thread
-                .and_then(|thread| thread.id)
-                .ok_or_else(|| {
-                    failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
-                })?;
+            let id = reply.thread.and_then(|thread| thread.id).ok_or_else(|| {
+                failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+            })?;
             let id = forge_provider_api::ProviderSessionId::try_from(id).map_err(|source| {
                 failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
                     .with_source(source)
@@ -176,8 +173,7 @@ impl CodexProvider {
             .collect::<Vec<_>>();
         let mut errors = Vec::new();
         for target in targets {
-            if let Err(error) = crate::operation::cleanup(self.collect_fork_target(&target)).await
-            {
+            if let Err(error) = crate::operation::cleanup(self.collect_fork_target(&target)).await {
                 errors.push(error);
             }
         }

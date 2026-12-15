@@ -57,14 +57,7 @@ impl ExchangeDriver {
                 updates,
                 input: changed,
             }) => {
-                publish_input_events(
-                    events,
-                    output.as_ref(),
-                    services,
-                    session_id,
-                    &input,
-                    step,
-                );
+                publish_input_events(events, output.as_ref(), services, session_id, &input, step);
                 publish_updates(
                     deferred_publications,
                     &mut self.commands,
@@ -74,13 +67,7 @@ impl ExchangeDriver {
                 )
                 .await;
                 if let Some(changed) = changed {
-                    publish_input_observation(
-                        changed,
-                        output.as_ref(),
-                        services,
-                        session_id,
-                        step,
-                    );
+                    publish_input_observation(changed, output.as_ref(), services, session_id, step);
                 }
                 self.restore_delivery(&target, run);
             }
@@ -88,8 +75,7 @@ impl ExchangeDriver {
                 if let Some(ActiveCommand::Task(run)) = command.as_mut()
                     && let InputForegroundSource::Input(receipt) = &start.source
                     && run.input_foreground(&input, start.id, receipt.clone())
-                {
-                }
+                {}
                 publish_updates(
                     deferred_publications,
                     &mut self.commands,
@@ -99,13 +85,7 @@ impl ExchangeDriver {
                 )
                 .await;
                 if let Some(changed) = start.input {
-                    publish_input_observation(
-                        changed,
-                        output.as_ref(),
-                        services,
-                        session_id,
-                        step,
-                    );
+                    publish_input_observation(changed, output.as_ref(), services, session_id, step);
                 }
                 pending.push_back(QueuedTurn {
                     id: start.id,
@@ -131,22 +111,9 @@ impl ExchangeDriver {
                     internal_completions
                         .spawn(completion.forward(services.publications.clone(), output.clone()));
                 }
-                publish_input_events(
-                    events,
-                    output.as_ref(),
-                    services,
-                    session_id,
-                    &input,
-                    step,
-                );
+                publish_input_events(events, output.as_ref(), services, session_id, &input, step);
                 if let Some(changed) = changed {
-                    publish_input_observation(
-                        changed,
-                        output.as_ref(),
-                        services,
-                        session_id,
-                        step,
-                    );
+                    publish_input_observation(changed, output.as_ref(), services, session_id, step);
                 }
                 // A turn that failed before it started settles its input here, after the status
                 // last predicted that input's turn as `Working`.
@@ -248,13 +215,7 @@ impl ExchangeDriver {
                     });
                 }
                 if let Some(changed) = changed {
-                    publish_input_observation(
-                        changed,
-                        output.as_ref(),
-                        services,
-                        session_id,
-                        step,
-                    );
+                    publish_input_observation(changed, output.as_ref(), services, session_id, step);
                 }
             }
         }

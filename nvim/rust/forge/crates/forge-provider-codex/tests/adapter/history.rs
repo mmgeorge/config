@@ -95,8 +95,7 @@ fn interrupted_history(client_id: Option<&str>) -> Reply<'_, peer::Thread<Histor
 
 #[tokio::test]
 async fn inherited_checkpoint_membership_reads_the_exact_bound_native_history()
-    -> Result<(), Box<dyn std::error::Error>>
-{
+-> Result<(), Box<dyn std::error::Error>> {
     use futures_util::StreamExt;
     let (provider, session, _events, mut socket) = open_durable().await;
     let history = session.binding.provider_session_id.clone().unwrap();
@@ -133,8 +132,7 @@ async fn inherited_checkpoint_membership_reads_the_exact_bound_native_history()
 
 #[tokio::test]
 async fn fork_copies_only_the_verified_checkpoint_and_releases_the_target()
-    -> Result<(), Box<dyn std::error::Error>>
-{
+-> Result<(), Box<dyn std::error::Error>> {
     let (provider, session, _events, mut socket) = open_durable().await;
     let history = session.binding.provider_session_id.clone().unwrap();
     let checkpoint = forge_provider_api::CheckpointId::new("inherited-turn")?;

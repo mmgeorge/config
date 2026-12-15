@@ -730,7 +730,10 @@ impl NativeCommandRun {
                                 return self.steering_preparation_failed(
                                     services,
                                     &drafts,
-                                    crate::error::HarnessError::Rejected("the selected exchange could not start its replacement".to_string()),
+                                    crate::error::HarnessError::Rejected(
+                                        "the selected exchange could not start its replacement"
+                                            .to_string(),
+                                    ),
                                 );
                             }
                             Ok(None) => {

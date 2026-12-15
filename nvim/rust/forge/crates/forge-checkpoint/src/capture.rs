@@ -1,5 +1,5 @@
-use crate::objects::ObjectStore;
 use crate::error::{Context, Result};
+use crate::objects::ObjectStore;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -94,7 +94,8 @@ impl CheckpointCapture {
                 self.check(&cancellation)?;
                 Ok(record)
             });
-        let completion = self.admission
+        let completion = self
+            .admission
             .guard
             .take()
             .context("checkpoint capture lost admission")?
@@ -179,7 +180,10 @@ impl GitCheckpoint {
                 let mut journal = if resume {
                     let journal = RestoreJournal::load(&objects, &preview.session_id)?
                         .context("restore journal is missing")?;
-                    crate::error::ensure!(journal.preview.id == preview.id, "restore journal changed");
+                    crate::error::ensure!(
+                        journal.preview.id == preview.id,
+                        "restore journal changed"
+                    );
                     journal
                 } else {
                     if let Some(journal) = RestoreJournal::load(&objects, &preview.session_id)? {
@@ -207,7 +211,9 @@ impl GitCheckpoint {
             })();
             let mut secondary = Vec::new();
             if let Err(error) = repository.invalidate() {
-                secondary.push(crate::CheckpointError::from(error).context("invalidate restored repository"));
+                secondary.push(
+                    crate::CheckpointError::from(error).context("invalidate restored repository"),
+                );
             }
             let completion = admission.guard.take().unwrap().finish(if result.is_ok() {
                 OperationCompletion::Completed
@@ -215,7 +221,8 @@ impl GitCheckpoint {
                 OperationCompletion::Uncertain
             });
             if let Err(error) = completion {
-                secondary.push(crate::CheckpointError::from(error).context("settle restore receipt"));
+                secondary
+                    .push(crate::CheckpointError::from(error).context("settle restore receipt"));
             }
             crate::CheckpointError::combine(result, secondary)
         })
@@ -464,26 +471,27 @@ impl GitCheckpoint {
                     Some(objects.put(content)?)
                 }
             } else {
-                let captured =
-                    match objects.capture_file(&path, &self.workspace, base, &mut check) {
-                        Ok(captured) => captured,
-                        Err(error)
-                            if matches!(error.kind(), crate::CheckpointError::Io(source) if source.kind() == std::io::ErrorKind::NotFound) && fs::symlink_metadata(&path).is_err_and(|error| {
+                let captured = match objects.capture_file(&path, &self.workspace, base, &mut check)
+                {
+                    Ok(captured) => captured,
+                    Err(error)
+                        if matches!(error.kind(), crate::CheckpointError::Io(source) if source.kind() == std::io::ErrorKind::NotFound)
+                            && fs::symlink_metadata(&path).is_err_and(|error| {
                                 error.kind() == std::io::ErrorKind::NotFound
                             }) =>
-                        {
-                            if inventory.base.contains_key(relative) {
-                                deleted.push(relative.clone());
-                            }
-                            reusable = false;
-                            continue;
+                    {
+                        if inventory.base.contains_key(relative) {
+                            deleted.push(relative.clone());
                         }
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!("capture checkpoint source {}", path.display())
-                            });
-                        }
-                    };
+                        reusable = false;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("capture checkpoint source {}", path.display())
+                        });
+                    }
+                };
                 let Some(captured) = captured else {
                     excluded.insert(relative.clone());
                     reusable = false;
@@ -589,14 +597,18 @@ impl GitCheckpoint {
 /// Stop the Git operation on a failed checkpoint check and retain both error types.
 fn run_git_capture<T>(
     check: &mut impl FnMut() -> Result<()>,
-    run: impl FnOnce(&mut dyn FnMut() -> Result<(), forge_git::GitError>) -> Result<T, forge_git::GitError>,
+    run: impl FnOnce(
+        &mut dyn FnMut() -> Result<(), forge_git::GitError>,
+    ) -> Result<T, forge_git::GitError>,
 ) -> Result<T> {
     let mut interruption = None;
     let result = run(&mut || match check() {
         Ok(()) => Ok(()),
         Err(error) => {
             interruption = Some(error);
-            Err(forge_git::GitError::Rejected("checkpoint owner ended capture".into()))
+            Err(forge_git::GitError::Rejected(
+                "checkpoint owner ended capture".into(),
+            ))
         }
     });
     result.map_err(|git| match interruption {

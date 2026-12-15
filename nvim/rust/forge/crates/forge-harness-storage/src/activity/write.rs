@@ -1,6 +1,6 @@
 //! Persist display observations in the same transaction as their operational evidence.
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, params};
 

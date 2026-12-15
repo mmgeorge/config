@@ -1,6 +1,6 @@
 //! Record user decisions and the task and exchange that requested them.
-pub use crate::input::{QuestionId, QuestionMessageKind};
 use crate::error::{Context, Result, ensure};
+pub use crate::input::{QuestionId, QuestionMessageKind};
 use serde::{Deserialize, Serialize};
 
 /// Explain why a question lost its task authority.

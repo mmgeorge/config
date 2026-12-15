@@ -129,8 +129,8 @@ pub async fn exclude_unselected<'a>(
             "session.mcp.listConfigured",
             session.rpc().mcp().list_configured(),
         )
-            .await
-            .context("inspect Copilot MCP selection")?;
+        .await
+        .context("inspect Copilot MCP selection")?;
         for server in loaded.servers.iter().filter(|server| {
             server.enabled && !selected.clone().any(|name| name == server.name.as_str())
         }) {
@@ -140,17 +140,15 @@ pub async fn exclude_unselected<'a>(
                     server_name: server.name.clone(),
                 }),
             )
-                .await
-                .with_context(|| {
-                    format!("exclude unselected Copilot MCP server {}", server.name)
-                })?;
+            .await
+            .with_context(|| format!("exclude unselected Copilot MCP server {}", server.name))?;
         }
         let verified = crate::transport::request::typed(
             "session.mcp.listConfigured",
             session.rpc().mcp().list_configured(),
         )
-            .await
-            .context("verify excluded Copilot MCP servers")?;
+        .await
+        .context("verify excluded Copilot MCP servers")?;
         crate::failure::ensure!(
             verified.servers.iter().all(|server| !server.enabled
                 || selected.clone().any(|name| name == server.name.as_str())),
@@ -199,7 +197,7 @@ pub fn start_selected(
                     "session.mcp.startServer",
                     session.rpc().mcp().start_server(request),
                 )
-                    .await;
+                .await;
                 result.err().map(|error| {
                     let detail = rpc_error_detail(&error)
                         .map(String::from)

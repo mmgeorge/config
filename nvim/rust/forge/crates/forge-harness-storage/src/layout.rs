@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::state::RetiredJournals;
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 
 const MARKER: &str = "{\"layout\":\"harness-settings-and-versioned-state\"}\n";
 const RESET_NOTICE: &str = "Forge cleared the retired Harness history.";

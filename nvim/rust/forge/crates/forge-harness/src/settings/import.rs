@@ -645,8 +645,10 @@ fn document(source: &Path, content: &[u8]) -> Result<NativeDocument> {
         .extension()
         .is_some_and(|extension| extension == "toml")
     {
-        Ok(toml::from_str::<NativeDocument>(std::str::from_utf8(content)?)
-            .map_err(crate::error::NativeMcpError::Toml)?)
+        Ok(
+            toml::from_str::<NativeDocument>(std::str::from_utf8(content)?)
+                .map_err(crate::error::NativeMcpError::Toml)?,
+        )
     } else {
         Ok(serde_json::from_slice(content).map_err(crate::error::NativeMcpError::Json)?)
     }

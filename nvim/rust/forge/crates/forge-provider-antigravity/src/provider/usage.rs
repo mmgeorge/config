@@ -255,7 +255,10 @@ pub(super) fn turn_usage(
             )
             .map_err(|source| {
                 ProviderError::from_failure(
-                    ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
+                    ProviderFailure::new(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::Protocol,
+                    ),
                     Some("Antigravity turn accounting failed".into()),
                 )
                 .with_source(source)
@@ -273,7 +276,8 @@ pub(super) async fn usage_read(
     let binding = binding.clone();
     let work_context = context.clone();
     let operation = ProviderOperation::UsageRead;
-    adapter.operations
+    adapter
+        .operations
         .usage
         .observe(
             context,

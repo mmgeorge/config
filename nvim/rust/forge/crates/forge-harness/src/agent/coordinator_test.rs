@@ -128,7 +128,9 @@ fn check_launch_hold_reports_retained_child_name_and_state() {
         .unwrap();
     let mut retained_agent = work.agent.clone();
     retained_agent.state = super::AgentState::Closing;
-    coordinator.retain(retained_agent, work.task.clone()).unwrap();
+    coordinator
+        .retain(retained_agent, work.task.clone())
+        .unwrap();
 
     let Err(error) = coordinator.hold_launches() else {
         panic!("checks cannot start while child cleanup is retained");

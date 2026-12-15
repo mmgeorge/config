@@ -343,7 +343,9 @@ fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventD
             | ProviderEvent::Thread { .. }
             | ProviderEvent::Turn { .. }
             | ProviderEvent::Item { .. }
-            | ProviderEvent::Agent { .. } => return Err(EventDeliveryError::invalid_transport_data()),
+            | ProviderEvent::Agent { .. } => {
+                return Err(EventDeliveryError::invalid_transport_data());
+            }
         }
     }
     if let Some(offsets) = offsets {
@@ -390,7 +392,9 @@ pub enum EventDeliveryError {
 impl fmt::Debug for EventDeliveryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Observation(failure) => formatter.debug_tuple("Observation").field(failure).finish(),
+            Self::Observation(failure) => {
+                formatter.debug_tuple("Observation").field(failure).finish()
+            }
             Self::Closed => formatter.write_str("Closed"),
             Self::OwnershipMismatch { expected, received } => formatter
                 .debug_struct("OwnershipMismatch")
@@ -1117,9 +1121,8 @@ impl ProviderEventSink {
         &self,
         payload: &impl serde::Serialize,
     ) -> Result<(), EventDeliveryError> {
-        let transfer = forge_protocol::transfer::JsonTransfer::new(payload).map_err(|error| {
-            EventDeliveryError::transport(self.sender.record_failure(error))
-        })?;
+        let transfer = forge_protocol::transfer::JsonTransfer::new(payload)
+            .map_err(|error| EventDeliveryError::transport(self.sender.record_failure(error)))?;
         if transfer.total_bytes() < forge_protocol::MAX_FRAME_BYTES / 2 {
             self.sender
                 .send_wait(payload)
@@ -1141,17 +1144,25 @@ impl ProviderEventSink {
     /// Publish a bounded envelope synchronously while preserving the same sequence protocol.
     fn send_immediate(&self, event: ProviderEvent) -> Result<(), EventDeliveryError> {
         let mut event = self.envelope(event)?;
-        if let ProviderEvent::Provider { event: crate::ProviderConnectionEvent::Unavailable(notice) } = &mut event.event
+        if let ProviderEvent::Provider {
+            event: crate::ProviderConnectionEvent::Unavailable(notice),
+        } = &mut event.event
             && let Some(cause) = notice.cause.take()
         {
-            self.ownership.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unavailable_causes.insert(event.sequence.get(), cause);
+            self.ownership
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unavailable_causes
+                .insert(event.sequence.get(), cause);
         }
         self.sender
             .send(QueueEnvelope::new(&event))
             .map_err(|error| {
-                self.ownership.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .unavailable_causes.remove(&event.sequence.get());
+                self.ownership
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unavailable_causes
+                    .remove(&event.sequence.get());
                 // A full outbound queue loses this event. `queue` maps `WouldBlock` to the
                 // receiver's `Empty`, which readers treat as an idle stream, so the
                 // producer classifies exhausted capacity as observation overflow.
@@ -1220,8 +1231,7 @@ impl ProviderEventSink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert(error.clone());
-        self.sender
-            .record_failure(io::Error::other(error));
+        self.sender.record_failure(io::Error::other(error));
         let changed = self
             .ownership
             .lock()
@@ -1461,9 +1471,16 @@ impl ProviderEventStream {
     }
 
     fn restore_cause(&self, mut event: BoundProviderEvent) -> BoundProviderEvent {
-        if let ProviderEvent::Provider { event: crate::ProviderConnectionEvent::Unavailable(notice) } = &mut event.event {
-            notice.cause = self.ownership.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unavailable_causes.remove(&event.sequence.get());
+        if let ProviderEvent::Provider {
+            event: crate::ProviderConnectionEvent::Unavailable(notice),
+        } = &mut event.event
+        {
+            notice.cause = self
+                .ownership
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unavailable_causes
+                .remove(&event.sequence.get());
         }
         event
     }
@@ -1956,13 +1973,25 @@ impl TurnPublisher {
     }
 
     /// Retain the complete operation error across the live observation boundary.
-    pub async fn unavailable_with_cause(&self, failure: crate::ProviderFailure, cause: &ProviderError) {
+    pub async fn unavailable_with_cause(
+        &self,
+        failure: crate::ProviderFailure,
+        cause: &ProviderError,
+    ) {
         let observation = match cause.primary_cause().outcome() {
             ProviderError::Observation(observation) => observation.clone(),
             _ => crate::ObservationFailure::LifecycleUnavailable,
         };
-        let detail = cause.message().map(str::to_owned).unwrap_or_else(|| cause.to_string());
-        self.sink.fence_unavailable(failure, observation, Some(&detail), Some(Box::new(cause.clone())));
+        let detail = cause
+            .message()
+            .map(str::to_owned)
+            .unwrap_or_else(|| cause.to_string());
+        self.sink.fence_unavailable(
+            failure,
+            observation,
+            Some(&detail),
+            Some(Box::new(cause.clone())),
+        );
     }
 }
 

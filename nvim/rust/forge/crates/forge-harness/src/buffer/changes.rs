@@ -242,7 +242,7 @@ impl ChangeTree {
                 BlockId(file_id.clone()),
                 status,
                 &display_path,
-                Some((added as u64, removed as u64)),
+                (!file.binary).then_some((added as u64, removed as u64)),
             )?;
             if let Some(path) = &file.new_path {
                 tree.push_action(heading, file_action(path, 1, false, declaration))?;
@@ -253,14 +253,14 @@ impl ChangeTree {
             }
             if file.hunk.is_empty() && file.line_ending_changes == 0 {
                 let label = if file.binary {
-                    "Binary file"
+                    forge_diff_view::file_header::binary_summary(None)
                 } else {
-                    "No textual diff"
+                    "No textual diff".into()
                 };
                 tree.block.push(forge_diff_view::projection::header(
                     BlockId(format!("{file_id}:empty")),
                     vec![TextChunk {
-                        text: label.into(),
+                        text: label,
                         capture: "Comment".into(),
                     }],
                     0,

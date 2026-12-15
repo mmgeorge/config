@@ -19,24 +19,21 @@ impl HarnessBroker {
         }
         .await;
         match result {
-            Ok(result) => {
-                result
-            }
+            Ok(result) => result,
             Err(error) => {
-                let response = if let crate::error::HarnessError::TurnRetracted(retracted) =
-                    error.kind()
-                {
-                    Response::failure_with_details(
-                        id,
-                        "turn_retracted",
-                        retracted.to_string(),
-                        retracted,
-                    )
-                    .expect("retracted prompt contains only text")
-                } else {
-                    let code = crate::broker::request_failure_code(&error);
-                    Response::failure(id, code, crate::storage::error_message(&error))
-                };
+                let response =
+                    if let crate::error::HarnessError::TurnRetracted(retracted) = error.kind() {
+                        Response::failure_with_details(
+                            id,
+                            "turn_retracted",
+                            retracted.to_string(),
+                            retracted,
+                        )
+                        .expect("retracted prompt contains only text")
+                    } else {
+                        let code = crate::broker::request_failure_code(&error);
+                        Response::failure(id, code, crate::storage::error_message(&error))
+                    };
                 DispatchResult {
                     response,
                     event: Vec::new(),
@@ -259,6 +256,10 @@ async fn local_foreground_job(
     let result = std::panic::AssertUnwindSafe(job.run()).catch_unwind().await;
     (
         publication,
-        result.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected("foreground effect panicked".to_owned()))),
+        result.unwrap_or_else(|_| {
+            Err(crate::error::HarnessError::Rejected(
+                "foreground effect panicked".to_owned(),
+            ))
+        }),
     )
 }

@@ -10,7 +10,8 @@ pub(super) async fn terminal_list(
     context: OperationContext,
     binding: &BindingId,
 ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
-    adapter.operations
+    adapter
+        .operations
         .terminals
         .observe(
             context,
@@ -37,7 +38,8 @@ pub(super) async fn terminal_terminate(
     binding: &BindingId,
     terminal: &forge_provider_api::terminal::TerminalId,
 ) -> Result<(), ProviderError> {
-    adapter.operations
+    adapter
+        .operations
         .terminate
         .observe(
             context,

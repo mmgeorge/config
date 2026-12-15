@@ -104,7 +104,8 @@ mod tests {
 
     /// Dropping the response waiter cannot release collection ahead of a committed physical change.
     #[tokio::test]
-    async fn cancelled_waiter_retains_physical_commit_and_original_archive() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    async fn cancelled_waiter_retains_physical_commit_and_original_archive()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("before.txt");
         let destination = directory.path().join("after.txt");

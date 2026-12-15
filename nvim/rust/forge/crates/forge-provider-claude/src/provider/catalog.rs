@@ -177,8 +177,9 @@ impl ClaudeProvider {
             .conversation
             .request(ProviderOperation::McpList, OutboundControl::McpStatus {})
             .await?;
-        let reply: McpStatusResponse = reply
-            .map_err(|error| failure(ProviderOperation::McpList, ProviderFailureKind::Protocol).with_source(error))?;
+        let reply: McpStatusResponse = reply.map_err(|error| {
+            failure(ProviderOperation::McpList, ProviderFailureKind::Protocol).with_source(error)
+        })?;
         let mut observed: HashMap<_, _> = reply
             .mcp_servers
             .into_iter()

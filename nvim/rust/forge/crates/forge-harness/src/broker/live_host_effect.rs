@@ -39,10 +39,7 @@ fn live_host_failure(error: &crate::error::HarnessError) -> ProviderError {
                 ),
         )
     } else {
-        crate::provider::lifecycle_error::classify_source(
-            ProviderOperation::TurnStart,
-            error,
-        )
+        crate::provider::lifecycle_error::classify_source(ProviderOperation::TurnStart, error)
     }
 }
 

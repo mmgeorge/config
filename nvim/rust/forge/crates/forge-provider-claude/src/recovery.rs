@@ -170,9 +170,7 @@ impl RepairJournal {
 
     /// Inspect the persisted branch without treating an absent live target as a successful cut.
     pub(super) fn status(&self, intent: &RepairIntent) -> Result<RepairStatus, RecoveryError> {
-        let transcript = self
-            .transcript()?
-            .ok_or(RecoveryError::MissingTranscript)?;
+        let transcript = self.transcript()?.ok_or(RecoveryError::MissingTranscript)?;
         read_branch(BufReader::new(transcript), intent)
     }
 
@@ -273,9 +271,7 @@ impl TranscriptBranch {
             if !seen.insert(id) {
                 return Err(RecoveryError::TranscriptCycle);
             }
-            let entry = entries
-                .get(&id)
-                .ok_or(RecoveryError::MissingParent)?;
+            let entry = entries.get(&id).ok_or(RecoveryError::MissingParent)?;
             chain.push(id);
             cursor = entry.parent_uuid;
         }
@@ -319,10 +315,9 @@ fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> Result<RepairStat
         } else if entry.kind == "user" && intent.inputs.contains(&id) {
             candidate.get_or_insert((id, retained_precedes_cut && intent.retained != Some(id)));
             last_input = Some(id);
-        } else if entry.kind == "user" && !interrupt_marker(entry)
-            && candidate.is_some() {
-                return Err(RecoveryError::LaterInput);
-            }
+        } else if entry.kind == "user" && !interrupt_marker(entry) && candidate.is_some() {
+            return Err(RecoveryError::LaterInput);
+        }
     }
     if !retained_precedes_cut {
         return Err(RecoveryError::MissingRetainedBoundary);
@@ -342,10 +337,11 @@ fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> Result<RepairStat
         return Err(RecoveryError::UnverifiedCut);
     }
     if !(confirmed_cut
-            || intent
-                .inputs
-                .iter()
-                .all(|id| !entries.contains_key(id) || seen.contains(id))) {
+        || intent
+            .inputs
+            .iter()
+            .all(|id| !entries.contains_key(id) || seen.contains(id)))
+    {
         return Err(RecoveryError::UnconfirmedBranchChange);
     }
     Ok(RepairStatus::Clean)

@@ -5,9 +5,9 @@ use super::input::native_input_id;
 use super::turn::collect_settled_execution;
 use crate::error::failure;
 use crate::transport::requests;
-use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
+use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_runtime::error::LockUnpoisoned;
 use serde::Deserialize;
 
@@ -141,17 +141,15 @@ impl CodexProvider {
             failure(OPERATION, ProviderFailureKind::Protocol).with_source(source)
         })?;
         if turn_ids(history).as_slice() != &turns[..retained] {
-            return Err(
-                ProviderError::from(
-                    ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol).at_phase(
-                        forge_provider_api::ProviderPhase::Observation,
-                        forge_provider_api::FailureDisposition::Uncertain,
-                    ),
-                )
-                .with_source(crate::error::CodexError::ProtocolInvariant(
-                        "thread/read did not confirm the requested rewind boundary",
-                    )),
-            );
+            return Err(ProviderError::from(
+                ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol).at_phase(
+                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::FailureDisposition::Uncertain,
+                ),
+            )
+            .with_source(crate::error::CodexError::ProtocolInvariant(
+                "thread/read did not confirm the requested rewind boundary",
+            )));
         }
         // The rewind is complete. A runtime without injection keeps context inside each turn,
         // where the revert removed it, so only an injecting runtime needs the note; a failed

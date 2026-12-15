@@ -266,7 +266,11 @@ impl fmt::Debug for ObservationFailure {
             .field("kind", &self.kind)
             .field(
                 "diagnostics",
-                &self.causes.iter().map(|cause| cause.diagnostic).collect::<Vec<_>>(),
+                &self
+                    .causes
+                    .iter()
+                    .map(|cause| cause.diagnostic)
+                    .collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -300,9 +304,15 @@ impl fmt::Display for ObservationFailure {
             ObservationFailureKind::LifecycleUnavailable => {
                 formatter.write_str("native lifecycle observation is unavailable")
             }
-            ObservationFailureKind::Overflow => formatter.write_str("provider observation queue overflowed"),
-            ObservationFailureKind::Disconnected => formatter.write_str("provider observation disconnected"),
-            ObservationFailureKind::Protocol => formatter.write_str("provider observation violated its protocol"),
+            ObservationFailureKind::Overflow => {
+                formatter.write_str("provider observation queue overflowed")
+            }
+            ObservationFailureKind::Disconnected => {
+                formatter.write_str("provider observation disconnected")
+            }
+            ObservationFailureKind::Protocol => {
+                formatter.write_str("provider observation violated its protocol")
+            }
             ObservationFailureKind::OwnershipConflict => {
                 formatter.write_str("provider execution conflicts with the admitted owner")
             }

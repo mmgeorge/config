@@ -1,9 +1,9 @@
+use crate::error::{Context, Result};
 use crate::permissions::command::{CommandInvocation, normalize_command_in};
 use crate::permissions::matcher::PermissionTarget;
 use crate::permissions::shell::CommandShell;
 use crate::provider::{ProviderEvent, ThreadOwner};
 use crate::settings::SkillResource;
-use crate::error::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

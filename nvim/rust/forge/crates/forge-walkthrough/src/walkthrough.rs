@@ -1,5 +1,5 @@
-use crate::inventory::SemInventory;
 use crate::error::{Context, Result, ensure};
+use crate::inventory::SemInventory;
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     block::{

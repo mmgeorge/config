@@ -1,7 +1,7 @@
 use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
-use crate::protocol::input::{ApplyInput, InputIntent};
 use crate::error::{Context, Result};
+use crate::protocol::input::{ApplyInput, InputIntent};
 use forge_protocol::outbound::MessageSender;
 use std::sync::Arc;
 

@@ -356,10 +356,10 @@ async fn source(
         }),
         ContentResult::Missing => empty(),
         ContentResult::Failed(error) => Err(error.into()),
-        ContentResult::Binary
-        | ContentResult::Unavailable(forge_git::content::ContentUnavailable::UnsupportedEncoding) => {
-            Ok(ComparisonSource { text: None })
-        }
+        ContentResult::Binary(_)
+        | ContentResult::Unavailable(
+            forge_git::content::ContentUnavailable::UnsupportedEncoding(_),
+        ) => Ok(ComparisonSource { text: None }),
         unavailable => bail!("commit comparison source unavailable: {unavailable:?}"),
     }
 }

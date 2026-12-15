@@ -6,9 +6,9 @@ use super::session::CodexBinding;
 use crate::error::{connection_failure, failure};
 use crate::transport::requests;
 use crate::transport::rpc::NativeRpc;
-use forge_provider_api::{ProviderError, ProviderModel};
 use forge_provider_api::catalog::{McpQuery, QueryContext};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderModel};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -28,33 +28,32 @@ impl CodexProvider {
             let discovery = self.discovery.clone();
             let command = self.command.clone();
             let native = crate::operation::current();
-            *catalog = Some(CatalogConnection::Starting(tokio::spawn(
-                async move {
-                    let connect = async move {
-                        let connection = runtime.connect().await.map_err(|error| {
-                            connection_failure(ProviderOperation::Inspect, error)
-                        })?;
-                        let rpc = Arc::new(NativeRpc::new(connection));
-                        discovery.lock().await.push(rpc.clone());
-                        let initialized =
-                            initialize_connection(&rpc, &command, ProviderOperation::Inspect).await;
-                        if let Err(primary) = initialized {
-                            return Err(match rpc.close().await {
-                                Ok(()) => primary,
-                                Err(secondary) => ProviderError::Combined {
-                                    primary: Box::new(primary),
-                                    secondary: vec![secondary],
-                                },
-                            });
-                        }
-                        Ok(rpc)
-                    };
-                    match native {
-                        Some(native) => crate::operation::scope(native, connect).await,
-                        None => connect.await,
+            *catalog = Some(CatalogConnection::Starting(tokio::spawn(async move {
+                let connect = async move {
+                    let connection = runtime
+                        .connect()
+                        .await
+                        .map_err(|error| connection_failure(ProviderOperation::Inspect, error))?;
+                    let rpc = Arc::new(NativeRpc::new(connection));
+                    discovery.lock().await.push(rpc.clone());
+                    let initialized =
+                        initialize_connection(&rpc, &command, ProviderOperation::Inspect).await;
+                    if let Err(primary) = initialized {
+                        return Err(match rpc.close().await {
+                            Ok(()) => primary,
+                            Err(secondary) => ProviderError::Combined {
+                                primary: Box::new(primary),
+                                secondary: vec![secondary],
+                            },
+                        });
                     }
+                    Ok(rpc)
+                };
+                match native {
+                    Some(native) => crate::operation::scope(native, connect).await,
+                    None => connect.await,
                 }
-            )));
+            })));
         }
         let result = match catalog.as_mut().expect("catalog initialization installed") {
             CatalogConnection::Ready(rpc) => return Ok(rpc.clone()),
@@ -84,7 +83,7 @@ impl CodexProvider {
     ) -> Result<Vec<ProviderModel>, ProviderError> {
         let connection = self.query_connection(context).await;
         let (rpc, _, _) = connection?;
-        
+
         rpc.models(ProviderOperation::ModelList).await
     }
 

@@ -698,8 +698,8 @@ mod tests {
 
     #[test]
     fn invalid_payload_keeps_json_source_without_echoing_frame_contents() {
-        let error = StdoutFrame::decode(r#"{"type":"assistant","secretMarker":"value"}"#)
-            .unwrap_err();
+        let error =
+            StdoutFrame::decode(r#"{"type":"assistant","secretMarker":"value"}"#).unwrap_err();
 
         assert!(!error.to_string().contains("secretMarker"));
         let mut source = std::error::Error::source(&error);

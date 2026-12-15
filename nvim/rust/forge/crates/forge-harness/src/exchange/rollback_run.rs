@@ -86,18 +86,14 @@ impl RollbackRun {
     /// Await one owned fact while the driver remains free to process provider events.
     pub(super) async fn next(&mut self, foreground: TurnStatus) -> RollbackEvent {
         match &mut self.stage {
-            RollbackStage::Acquiring(task) => RollbackEvent::Control(
-                    match task.await {
-                        Ok(result) => result,
-                        Err(error) => return RollbackEvent::ControlJoinFailed(error),
-                    },
-            ),
-            RollbackStage::Retiring(task) => RollbackEvent::Retired(
-                    match task.await {
-                        Ok(result) => result,
-                        Err(error) => return RollbackEvent::RetiredJoinFailed(error),
-                    },
-            ),
+            RollbackStage::Acquiring(task) => RollbackEvent::Control(match task.await {
+                Ok(result) => result,
+                Err(error) => return RollbackEvent::ControlJoinFailed(error),
+            }),
+            RollbackStage::Retiring(task) => RollbackEvent::Retired(match task.await {
+                Ok(result) => result,
+                Err(error) => return RollbackEvent::RetiredJoinFailed(error),
+            }),
             RollbackStage::Collecting => RollbackEvent::Transition(
                 self.transition
                     .as_mut()
@@ -137,7 +133,7 @@ impl RollbackRun {
                 RollbackEvent::ControlJoinFailed(error)
                 | RollbackEvent::RetiredJoinFailed(error)
                 | RollbackEvent::WorkedJoinFailed(error) => {
-                        return Err(OperationFailure::JobObservationLost(error));
+                    return Err(OperationFailure::JobObservationLost(error));
                 }
                 RollbackEvent::Retired(result) => {
                     self.retirement = result.ok();
@@ -161,21 +157,21 @@ impl RollbackRun {
         }
         if matches!(
             &event,
-                RollbackEvent::Control(_)
-                    | RollbackEvent::Retired(_)
-                    | RollbackEvent::Worked(_)
-                    | RollbackEvent::ControlJoinFailed(_)
-                    | RollbackEvent::RetiredJoinFailed(_)
-                    | RollbackEvent::WorkedJoinFailed(_)
+            RollbackEvent::Control(_)
+                | RollbackEvent::Retired(_)
+                | RollbackEvent::Worked(_)
+                | RollbackEvent::ControlJoinFailed(_)
+                | RollbackEvent::RetiredJoinFailed(_)
+                | RollbackEvent::WorkedJoinFailed(_)
         ) {
             self.stage = RollbackStage::Consumed;
         }
         match event {
-                RollbackEvent::ControlJoinFailed(error)
-                | RollbackEvent::RetiredJoinFailed(error)
-                | RollbackEvent::WorkedJoinFailed(error) => {
-                    Err(OperationFailure::JobObservationLost(error))
-                }
+            RollbackEvent::ControlJoinFailed(error)
+            | RollbackEvent::RetiredJoinFailed(error)
+            | RollbackEvent::WorkedJoinFailed(error) => {
+                Err(OperationFailure::JobObservationLost(error))
+            }
             RollbackEvent::Control(result) => {
                 self.control = Some(result.map_err(|failure| {
                     OperationFailure::Transition(super::transition::TransitionFailure::Rejected(
@@ -298,7 +294,11 @@ impl RollbackRun {
 
 /// Identify an interrupted rollback worker without exposing its panic payload.
 fn rollback_worker_failure(error: &tokio::task::JoinError) -> RollbackFailure {
-    let outcome = if error.is_cancelled() { "was cancelled" } else { "panicked" };
+    let outcome = if error.is_cancelled() {
+        "was cancelled"
+    } else {
+        "panicked"
+    };
     RollbackFailure::RestoreIncomplete {
         cause: format!("rollback worker {} {outcome}", error.id()),
     }
@@ -316,13 +316,13 @@ impl RollbackRecovery {
     /// Join file work without discarding its completed durable restoration evidence.
     pub(super) async fn collect(mut self) -> Self {
         if let RollbackStage::Working { task, .. } = &mut self.stage {
-                let result = match task.await {
-                    Ok(result) => result.map(Box::new),
-                    Err(error) => {
-                        tracing::error!(error = %error, "retained rollback worker failed to join");
-                        Err(rollback_worker_failure(&error))
-                    }
-                };
+            let result = match task.await {
+                Ok(result) => result.map(Box::new),
+                Err(error) => {
+                    tracing::error!(error = %error, "retained rollback worker failed to join");
+                    Err(rollback_worker_failure(&error))
+                }
+            };
             self.stage = match result {
                 Ok(result) => RollbackStage::Commit(result),
                 Err(error) => {
@@ -332,31 +332,31 @@ impl RollbackRecovery {
             };
         }
         if let RollbackStage::Acquiring(task) = &mut self.stage {
-                self.control = match task.await {
-                    Ok(Ok(control)) => Some(control),
-                    Ok(Err(failure)) => {
-                        tracing::error!(error = %failure, "retained rollback control acquisition failed");
-                        None
-                    }
-                    Err(error) => {
-                        tracing::error!(error = %error, "retained rollback control worker failed to join");
-                        None
-                    }
-                };
+            self.control = match task.await {
+                Ok(Ok(control)) => Some(control),
+                Ok(Err(failure)) => {
+                    tracing::error!(error = %failure, "retained rollback control acquisition failed");
+                    None
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "retained rollback control worker failed to join");
+                    None
+                }
+            };
             self.stage = RollbackStage::Consumed;
         }
         if let RollbackStage::Retiring(task) = &mut self.stage {
-                self.retirement = match task.await {
-                    Ok(Ok(retirement)) => Some(retirement),
-                    Ok(Err(failure)) => {
-                        tracing::error!(error = %failure, "retained rollback retirement failed");
-                        None
-                    }
-                    Err(error) => {
-                        tracing::error!(error = %error, "retained rollback retirement worker failed to join");
-                        None
-                    }
-                };
+            self.retirement = match task.await {
+                Ok(Ok(retirement)) => Some(retirement),
+                Ok(Err(failure)) => {
+                    tracing::error!(error = %failure, "retained rollback retirement failed");
+                    None
+                }
+                Err(error) => {
+                    tracing::error!(error = %error, "retained rollback retirement worker failed to join");
+                    None
+                }
+            };
             self.stage = RollbackStage::Consumed;
         }
         self

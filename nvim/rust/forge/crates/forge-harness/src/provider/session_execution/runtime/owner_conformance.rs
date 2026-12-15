@@ -1,11 +1,11 @@
 //! Exercise real host intake with independently controlled native start, delivery, and completion.
 use super::*;
+use crate::error::{Context, Result};
 use crate::provider::submission::{SendAttemptState, SubmissionStore};
 use crate::provider::test_support::{EventFixtureProvider, ProviderTestSession};
 use crate::provider::{PromptMode, ProviderInput, SteeringInput};
 use crate::session::SessionStore;
 use crate::storage::{self, SqliteStore};
-use crate::error::{Context, Result};
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_provider_api::{
     CoveredInput, NativeTurnStart, PromptRequest, ProviderFailure, ProviderFailureKind,
@@ -48,7 +48,11 @@ impl NativeCall {
             .take()
             .context("native result was already supplied")?
             .send(Ok(result))
-            .map_err(|_| crate::error::HarnessError::Rejected("native worker no longer owns the result".to_owned()))
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected(
+                    "native worker no longer owns the result".to_owned(),
+                )
+            })
     }
 }
 
@@ -59,9 +63,9 @@ struct SteeringCall {
 impl SteeringCall {
     /// Resolve the actual steering operation after the test's independent native evidence.
     fn acknowledge(self, result: Result<(), ProviderError>) -> Result<()> {
-        self.reply
-            .send(result)
-            .map_err(|_| crate::error::HarnessError::Rejected("steering waiter was collected".to_owned()))
+        self.reply.send(result).map_err(|_| {
+            crate::error::HarnessError::Rejected("steering waiter was collected".to_owned())
+        })
     }
 }
 

@@ -190,8 +190,8 @@ async fn lfs_attributes_skip_cached_counts_and_all_source_reads() {
     assert_eq!(timing.line_stats_detail.source_reads, 0);
     assert_eq!(timing.line_stats_detail.skipped_pairs, 3);
     assert!(observed.path.iter().all(|file| {
-        file.change.staged_stats == LineStats::Unknown
-            && file.change.unstaged_stats == LineStats::Unknown
+        file.change.staged_stats == LineStats::Lfs
+            && file.change.unstaged_stats == LineStats::Lfs
             && file.analysis.iter().all(Option::is_none)
     }));
 }

@@ -142,7 +142,8 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
             {
                 Ok(source) => source,
                 Err(failure) => {
-                    if let Err(cleanup) = host.walkthrough
+                    if let Err(cleanup) = host
+                        .walkthrough
                         .close_annotation(&parent, &annotation_document)
                     {
                         return Err(crate::HostError::combine(failure.into(), cleanup.into()));

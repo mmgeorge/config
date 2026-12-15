@@ -337,10 +337,12 @@ impl ClaudeLauncher for ProcessLauncher {
             }
             match reader.await {
                 Ok(Ok(_)) => {}
-                Ok(Err(error)) => cleanup
-                    .push(version_failure(ProviderFailureKind::Runtime).with_source(error)),
-                Err(error) => cleanup
-                    .push(version_failure(ProviderFailureKind::Runtime).with_source(error)),
+                Ok(Err(error)) => {
+                    cleanup.push(version_failure(ProviderFailureKind::Runtime).with_source(error))
+                }
+                Err(error) => {
+                    cleanup.push(version_failure(ProviderFailureKind::Runtime).with_source(error))
+                }
             }
             let interruption = context.interrupted().await.failure(
                 ProviderOperation::Inspect,

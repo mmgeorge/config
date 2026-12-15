@@ -119,7 +119,9 @@ impl<Activity> OpenPresentation<Activity> {
             .get_mut(view)
             .context("unknown status action view")?;
         if sequence <= *previous {
-            return Err(crate::SessionViewError::Rejected("stale status action sequence".into()).into());
+            return Err(
+                crate::SessionViewError::Rejected("stale status action sequence".into()).into(),
+            );
         }
         let action = resolve()?;
         *previous = sequence;

@@ -65,10 +65,7 @@ impl SourceProvider for PlanAnalysisCache {
         let budget = self.budget();
         budget.check().map_err(|_| SyntaxError::Deadline)?;
         let input = self.observe(text);
-        let version = input
-            .version
-            .clone()
-            .map_err(SyntaxError::from)?;
+        let version = input.version.clone().map_err(SyntaxError::from)?;
         if let Some(runtime) = &self.runtime {
             return runtime.parse_inline(version, language, &budget);
         }
@@ -142,7 +139,6 @@ impl PlanAnalysisCache {
         inputs.insert(key, value.clone());
         value
     }
-
 }
 pub use forge_syntax::syntax::{Callables, Indexed, Positions};
 
@@ -277,11 +273,9 @@ pub fn overview(path: &str, source: &str) -> Result<Arc<String>> {
 
 pub(crate) fn formatted(path: &str, source: &str, width: usize) -> Result<String> {
     let text = overview(path, source)?;
-    project(path, &text, |analysis| {
-        analysis.formatted(width)
-    })
-    .map(|pair| (*pair.0).clone())
-    .map_err(|error| error.context(format!("format captured declarations for {path}")))
+    project(path, &text, |analysis| analysis.formatted(width))
+        .map(|pair| (*pair.0).clone())
+        .map_err(|error| error.context(format!("format captured declarations for {path}")))
 }
 
 pub(crate) fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract>> {
@@ -289,10 +283,7 @@ pub(crate) fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract
 }
 
 pub(crate) fn validated(path: &str, text: &str) -> Result<String> {
-    project(path, text, |analysis| {
-        analysis.declarations()
-    })
-    .map(|pair| (*pair.0).clone())
+    project(path, text, |analysis| analysis.declarations()).map(|pair| (*pair.0).clone())
 }
 
 pub(crate) fn proposal(
@@ -309,9 +300,7 @@ pub(crate) fn proposal(
         .lock()
         .unwrap()
         .entry(path, input.text.clone());
-    let value = entry.proposal.get_or_try_init(|| {
-        parse()
-    });
+    let value = entry.proposal.get_or_try_init(|| parse());
     value.cloned()
 }
 

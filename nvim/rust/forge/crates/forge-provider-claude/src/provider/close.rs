@@ -1,6 +1,6 @@
 //! Close or terminate bindings and collect retained resources during shutdown.
 
-use super::{ClaudeProvider, ClaudeBinding};
+use super::{ClaudeBinding, ClaudeProvider};
 use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
@@ -100,7 +100,10 @@ impl ClaudeProvider {
         Ok(true)
     }
 
-    pub(super) async fn shutdown_runtime(&self, context: OperationContext) -> Result<(), ProviderError> {
+    pub(super) async fn shutdown_runtime(
+        &self,
+        context: OperationContext,
+    ) -> Result<(), ProviderError> {
         let provider = self.clone();
         let cleanup_provider = self.clone();
         let operation = context.id().clone();

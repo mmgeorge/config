@@ -270,8 +270,18 @@ mod tests {
             panic!("profile cleanup lost an independent failure");
         };
         assert_eq!(secondary.len(), 1);
-        assert!(primary.message().unwrap().contains(&ErrorKind::PermissionDenied.to_string()));
-        assert!(secondary[0].message().unwrap().contains(&ErrorKind::ResourceBusy.to_string()));
+        assert!(
+            primary
+                .message()
+                .unwrap()
+                .contains(&ErrorKind::PermissionDenied.to_string())
+        );
+        assert!(
+            secondary[0]
+                .message()
+                .unwrap()
+                .contains(&ErrorKind::ResourceBusy.to_string())
+        );
         assert!(!diagnostic.contains("private-link"));
         assert!(!diagnostic.contains("private-source"));
         assert!(

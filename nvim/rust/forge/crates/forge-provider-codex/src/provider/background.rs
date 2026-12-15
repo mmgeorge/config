@@ -2,9 +2,9 @@
 
 use super::session::{BackgroundReader, CodexBinding};
 use super::turn::publish_event;
-use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
+use forge_provider_api::{ProviderError, ProviderFailure};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
@@ -27,7 +27,9 @@ pub(super) async fn invalidate_background_observer(
         _ => ProviderFailure::new(
             ProviderOperation::TurnStart,
             match observation.kind() {
-                forge_provider_api::lifecycle::ObservationFailureKind::Protocol => ProviderFailureKind::Protocol,
+                forge_provider_api::lifecycle::ObservationFailureKind::Protocol => {
+                    ProviderFailureKind::Protocol
+                }
                 forge_provider_api::lifecycle::ObservationFailureKind::OwnershipConflict => {
                     ProviderFailureKind::ResourceConflict
                 }
@@ -49,7 +51,10 @@ pub(super) async fn invalidate_background_observer(
         ),
     };
     let observation = if observation.causes().next().is_none() {
-        observation.with_cause("Codex background observation could not continue", error.clone())
+        observation.with_cause(
+            "Codex background observation could not continue",
+            error.clone(),
+        )
     } else {
         observation
     };
@@ -164,10 +169,8 @@ pub(super) async fn start_background_reader(
                             Some(diagnostic.to_owned()),
                         )
                         .with_source(Arc::clone(&error)),
-                        forge_provider_api::ObservationFailure::Protocol.with_cause(
-                            diagnostic,
-                            error,
-                        ),
+                        forge_provider_api::ObservationFailure::Protocol
+                            .with_cause(diagnostic, error),
                     )
                     .await);
                 }

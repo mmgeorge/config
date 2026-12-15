@@ -1014,7 +1014,9 @@ async fn permissions(
                 .runtime
                 .permission_store
                 .write()
-                .map_err(|_| crate::error::HarnessError::Poisoned("permission store lock poisoned"))?
+                .map_err(|_| {
+                    crate::error::HarnessError::Poisoned("permission store lock poisoned")
+                })?
                 .save(source)?;
         }
         let (path, source) = registry
@@ -1151,7 +1153,9 @@ pub(super) async fn create_session(
     let forking = params.fork;
     if forking {
         let (Some(source), Some(selected)) = (&source, selected) else {
-            crate::error::bail!("forking a chat to another provider requires its source and a provider");
+            crate::error::bail!(
+                "forking a chat to another provider requires its source and a provider"
+            );
         };
         ensure!(
             selected != source.provider,

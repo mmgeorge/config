@@ -295,7 +295,11 @@ impl ExchangeOwner {
         self.sender
             .send(OwnerEvent::ApprovalTimeout { schedule_revision })
             .await
-            .map_err(|_| crate::error::HarnessError::Rejected("exchange owner closed before timeout feedback".to_owned()))
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected(
+                    "exchange owner closed before timeout feedback".to_owned(),
+                )
+            })
     }
 
     /// Get a non-owning event handle for scoped tool callbacks and user question decisions.
@@ -525,7 +529,11 @@ impl ExchangeOwner {
         self.sender
             .send(OwnerEvent::AttachPublications { messages })
             .await
-            .map_err(|_| crate::error::HarnessError::Rejected("session publication owner is closed".to_owned()))
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected(
+                    "session publication owner is closed".to_owned(),
+                )
+            })
     }
 
     /// Apply an internal input receipt fact and await its host commit acknowledgment.

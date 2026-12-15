@@ -1,13 +1,13 @@
 //! Admit and settle the initial ACP prompt across any steering handoffs.
 
-use super::{AcpBinding, AcpProvider, wrong_invocation};
+use super::configure::{configure_model, validate_configuration};
 use super::operation::OperationRecord;
+use super::steer::join_steer_completions;
 use super::turn::{
     AcpTurnDriver, ActiveExecution, PromptInvocation, collect_invocation, covered_inputs,
 };
-use super::steer::join_steer_completions;
-use super::configure::{configure_model, validate_configuration};
 use super::usage::turn_usage;
+use super::{AcpBinding, AcpProvider, wrong_invocation};
 use crate::input::prompt_content;
 use agent_client_protocol::schema::v1 as acp;
 use forge_provider_api::retained_operation::Interruption;
@@ -415,8 +415,7 @@ async fn settle_prompt(
         .map(forge_provider_api::CheckpointId::new)
         .transpose()
         .map_err(|source| {
-            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                .with_source(source)
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
         })?;
     finished?;
     let usage = turn_usage(request, &native_end, completed_at_ms)?;
@@ -469,8 +468,11 @@ pub(super) async fn turn_start(
     let scope = request.scope.clone();
     let payload = (binding.clone(), request.identity());
     let worker_context = context.clone();
-    let pending = adapter.pending_inputs.register(&binding, &scope, context.id());
-    adapter.operations
+    let pending = adapter
+        .pending_inputs
+        .register(&binding, &scope, context.id());
+    adapter
+        .operations
         .submit
         .observe(
             context,

@@ -1,8 +1,8 @@
+use crate::error::{Context, Result, ensure};
 use crate::exchange::{Exchange, ExchangeState, NativeTurnStart, PreparedInput};
 use crate::provider::ScopeOwner;
 use crate::provider::submission::{Submission, SubmissionRecord};
 use crate::turn::TurnState;
-use crate::error::{Context, Result, ensure};
 use forge_provider_api::SubmissionId;
 
 use super::{SqliteStore, pending_messages::PendingInbox};
@@ -104,41 +104,43 @@ impl SqliteStore {
         let receipt = submission
             .map(|record| record.id.parse::<SubmissionId>())
             .transpose()?;
-        writer.commit_borrowed(
-            super::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                super::event_store::commit_native_start(
-                    transaction,
-                    &exchange.session_id,
-                    start,
-                    turn.access_label(),
-                )?;
-                let (confirmed, dispatched, adopted) = if let Some(submission) = submission {
-                    super::event_store::confirm_resumed_steering_at_start(
+        writer
+            .commit_borrowed(
+                super::writer::WriteScope::Session(exchange.session_id.clone()),
+                |transaction| {
+                    super::event_store::commit_native_start(
                         transaction,
-                        exchange,
+                        &exchange.session_id,
+                        start,
+                        turn.access_label(),
+                    )?;
+                    let (confirmed, dispatched, adopted) = if let Some(submission) = submission {
+                        super::event_store::confirm_resumed_steering_at_start(
+                            transaction,
+                            exchange,
+                            &start.address.scope,
+                            submission,
+                            pending,
+                            start.observation.started_at_ms,
+                        )?
+                    } else {
+                        (None, None, Vec::new())
+                    };
+                    super::event_store::retain_pending_steering(
+                        transaction,
                         &start.address.scope,
-                        submission,
+                        receipt.as_ref(),
                         pending,
+                        pending_message_ids,
                         start.observation.started_at_ms,
-                    )?
-                } else {
-                    (None, None, Vec::new())
-                };
-                super::event_store::retain_pending_steering(
-                    transaction,
-                    &start.address.scope,
-                    receipt.as_ref(),
-                    pending,
-                    pending_message_ids,
-                    start.observation.started_at_ms,
-                )?;
-                for id in pending_message_ids.iter().chain(&adopted) {
-                    transaction.remove_pending(&exchange.session_id, id)?;
-                }
-                Ok((true, confirmed, dispatched))
-            },
-        ).map_err(crate::HarnessError::from)
+                    )?;
+                    for id in pending_message_ids.iter().chain(&adopted) {
+                        transaction.remove_pending(&exchange.session_id, id)?;
+                    }
+                    Ok((true, confirmed, dispatched))
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 }
 
@@ -189,7 +191,9 @@ mod tests {
         let failure = store
             .save_native_turn_start(&exchange, &start, &pending)
             .unwrap_err();
-        assert!(crate::storage::distinct_cause_message(&failure).contains("pending acceptance refused"));
+        assert!(
+            crate::storage::distinct_cause_message(&failure).contains("pending acceptance refused")
+        );
         assert!(!store.event_native_start_replay(&exchange.session_id, &start.address, 40)?);
         assert_eq!(
             load_for_recipient(&store.connection, &exchange.session_id)?.len(),

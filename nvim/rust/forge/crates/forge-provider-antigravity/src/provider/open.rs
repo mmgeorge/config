@@ -1,7 +1,7 @@
 //! Reserve native history and launch a binding with its own ACP streams.
 
-use super::{AcpBinding, AcpProvider, HistoryReservation, runtime_unavailable};
 use super::configure::{configure_model, validate_configuration};
+use super::{AcpBinding, AcpProvider, HistoryReservation, runtime_unavailable};
 use crate::AcpKind;
 use crate::conversation::{AcpConversation, ConversationOptions};
 use crate::session::AcpSessionState;
@@ -122,11 +122,9 @@ impl AcpProvider {
                 });
         }
         context.check_admission(ProviderOperation::ThreadOpen)?;
-        let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|source| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown)
-                    .with_source(source)
-            })?;
+        let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
+            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown).with_source(source)
+        })?;
         let scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
         };
@@ -332,7 +330,8 @@ pub(super) async fn thread_open(
         .or_insert_with(|| adapter.cleanup.scope())
         .clone();
     let interrupt_cleanup = cleanup.clone();
-    adapter.operations
+    adapter
+        .operations
         .open
         .take(
             context,

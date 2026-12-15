@@ -123,11 +123,9 @@ impl<Read: Fn(&Path) -> Result<String, std::io::Error>> Indexer<'_, Read> {
                     if attributes.iter().any(|attribute| test_attribute(attribute))
                         && let Some(name) = child.child_by_field_name("name")
                     {
-                        let name = name
-                            .utf8_text(source.as_bytes())
-                            .map_err(|error| {
-                                AdapterError::protocol_source("invalid Rust function name", error)
-                            })?;
+                        let name = name.utf8_text(source.as_bytes()).map_err(|error| {
+                            AdapterError::protocol_source("invalid Rust function name", error)
+                        })?;
                         let name = qualified(prefix, name);
                         let line = u32::try_from(child.start_position().row + 1).map_err(|_| {
                             AdapterError::Protocol("Rust source line overflow".into())

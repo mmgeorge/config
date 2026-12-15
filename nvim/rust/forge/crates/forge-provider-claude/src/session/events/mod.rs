@@ -3,16 +3,17 @@
 pub(super) mod decode;
 
 use self::decode::{
-    append_text, apply_compact_metadata, apply_compaction_status, classify_pending, complete_text,
-    compaction_explanation, finish_tool, record_message_usage, result_outcome, start_tool,
+    append_text, apply_compact_metadata, apply_compaction_status, classify_pending,
+    compaction_explanation, complete_text, finish_tool, record_message_usage, result_outcome,
+    start_tool,
 };
 use super::{ClaudeSessionState, CompactionEnd, OutputCount, TurnEnd, TurnProgress};
-use crate::transport::{FrameHandler, TransportFailure};
 use crate::transport::wire::content::{ContentBlock, UserContent};
 use crate::transport::wire::control::{ControlReply, InboundControlRequest};
 use crate::transport::wire::stdout::{
     AssistantFrame, ResultFrame, StdoutFrame, StreamDelta, StreamEvent, SystemFrame, UserFrame,
 };
+use crate::transport::{FrameHandler, TransportFailure};
 use async_trait::async_trait;
 use forge_provider_api::{
     AdapterActivity, AgentMessageRole, CompactionState, FailureDisposition, ProviderError,
@@ -28,10 +29,8 @@ impl FrameHandler for ClaudeSessionState {
         if let Err(error) = self.handle_frame(frame).await {
             let observation = match &error {
                 ProviderError::Observation(failure) => failure.clone(),
-                _ => lifecycle::ObservationFailure::Protocol.with_cause(
-                    "Claude stdout frame could not be applied",
-                    error.clone(),
-                ),
+                _ => lifecycle::ObservationFailure::Protocol
+                    .with_cause("Claude stdout frame could not be applied", error.clone()),
             };
             if let Some(sink) = self.publication_sink().await {
                 sink.fail(events::EventDeliveryError::Observation(observation));
@@ -520,8 +519,9 @@ impl ClaudeSessionState {
                 .usage_durations
                 .push(result.duration_ms);
             let report = TurnUsageReport::accounting(
-                identity::UsageReportId::new(result.uuid.clone())
-                    .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?,
+                identity::UsageReportId::new(result.uuid.clone()).map_err(|error| {
+                    provider_failure(ProviderFailureKind::Protocol).with_source(error)
+                })?,
                 now_ms(),
                 Some(usage::TokenUsage {
                     input: usage.total_input(),

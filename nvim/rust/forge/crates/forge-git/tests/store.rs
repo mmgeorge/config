@@ -25,7 +25,9 @@ async fn invalidation_rejects_a_native_result_started_before_the_change() {
         reader_store
             .read(reader_repository, 0, move |_, _| {
                 started.send(()).unwrap();
-                release_receiver.recv().map_err(|error| forge_git::GitError::external("release read", error))?;
+                release_receiver
+                    .recv()
+                    .map_err(|error| forge_git::GitError::external("release read", error))?;
                 Ok(42)
             })
             .await

@@ -1,8 +1,8 @@
 //! Fence interrupted work, cancel the invocation and withdraw unanswered input.
 
-use super::{ClaudeProvider, ClaudeBinding};
-use super::history::{reconcile_or_release_stopped_input, commit_truncation, append_note};
 use super::error::unanswered_interrupt;
+use super::history::{append_note, commit_truncation, reconcile_or_release_stopped_input};
+use super::{ClaudeBinding, ClaudeProvider};
 use crate::process::SessionStart;
 use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::BindingId;
@@ -45,7 +45,8 @@ impl ClaudeProvider {
                             failure(
                                 ProviderOperation::TurnInterrupt,
                                 ProviderFailureKind::Protocol,
-                            ).with_source(error)
+                            )
+                            .with_source(error)
                         })?,
                         watermark: session
                             .collection_watermarks

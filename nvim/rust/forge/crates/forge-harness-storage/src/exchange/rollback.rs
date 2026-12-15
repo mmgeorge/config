@@ -1,10 +1,10 @@
 //! Validate a saved exchange tree and compare the committed rollback boundary.
+use crate::ensure;
+use crate::{Context, Result};
 use crate::{
     identity::{read_id, row_id},
     state_code::StateCode,
 };
-use crate::{Context, Result};
-use crate::ensure;
 use forge_exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;

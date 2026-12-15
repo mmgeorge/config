@@ -90,30 +90,31 @@ impl ExchangeDriver {
                 }
             };
             if let Some(staged) = staged
-                && let Ok((transaction, delivery, updates, execution)) = staged {
-                    publish_updates(
-                        deferred_publications,
-                        &mut self.commands,
-                        delivery.into_updates(),
-                        command_messages.as_ref(),
-                        env.context(step),
-                    )
-                    .await;
-                    if let Some(transaction) = transaction {
-                        pending.push_back(QueuedTurn {
-                            id: uuid::Uuid::new_v4(),
-                            transaction,
+                && let Ok((transaction, delivery, updates, execution)) = staged
+            {
+                publish_updates(
+                    deferred_publications,
+                    &mut self.commands,
+                    delivery.into_updates(),
+                    command_messages.as_ref(),
+                    env.context(step),
+                )
+                .await;
+                if let Some(transaction) = transaction {
+                    pending.push_back(QueuedTurn {
+                        id: uuid::Uuid::new_v4(),
+                        transaction,
+                        messages: command_messages.clone(),
+                        initial: None,
+                        completion: ForegroundCompletion::Retained {
+                            publications: services.publications.clone(),
                             messages: command_messages.clone(),
-                            initial: None,
-                            completion: ForegroundCompletion::Retained {
-                                publications: services.publications.clone(),
-                                messages: command_messages.clone(),
-                            },
-                            updates: Some(updates),
-                            execution,
-                        });
-                    }
+                        },
+                        updates: Some(updates),
+                        execution,
+                    });
                 }
+            }
         }
         if automatic_checks.is_none()
             && automatic_publication.is_none()

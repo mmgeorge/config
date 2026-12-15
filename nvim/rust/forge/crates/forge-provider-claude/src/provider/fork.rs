@@ -1,13 +1,13 @@
 //! Prepare and fork a native conversation at an owned checkpoint.
 
 use super::ClaudeProvider;
-use super::interrupt::withdraw_unanswered_request;
+use super::configure::{effort_level, mcp_servers, validate_configuration};
 use super::history::reconcile_stopped_input;
-use super::configure::{validate_configuration, effort_level, mcp_servers};
-use crate::transport::conversation::{ClaudeConversation, ConversationOptions};
+use super::interrupt::withdraw_unanswered_request;
 use crate::process::SessionStart;
 use crate::recovery::RepairJournal;
 use crate::session::ClaudeSessionState;
+use crate::transport::conversation::{ClaudeConversation, ConversationOptions};
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
     ProviderPhase,
@@ -234,9 +234,9 @@ impl ClaudeProvider {
                 FailureDisposition::Uncertain,
             )
         })?;
-        let id = target_id
-            .try_into()
-            .map_err(|error| failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol).with_source(error))?;
+        let id = target_id.try_into().map_err(|error| {
+            failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol).with_source(error)
+        })?;
         Ok(forge_provider_api::ProviderForkResult::unprofiled(id))
     }
 }

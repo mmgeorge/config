@@ -11,8 +11,8 @@ mod typescript;
 use crate::DeclarationDesign;
 use crate::error::Result;
 use forge_syntax::syntax::{
-    DeclarationIndex, DeclarationPosition, DeclarationReference,
-    DeclarationSymbol, LanguageSpec, SymbolVisibility, SyntaxLanguage,
+    DeclarationIndex, DeclarationPosition, DeclarationReference, DeclarationSymbol, LanguageSpec,
+    SymbolVisibility, SyntaxLanguage,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -477,10 +477,8 @@ impl DeclarationResolver {
         };
         self.bytes += text.len();
         let relative = path.strip_prefix(&self.workspace).unwrap_or(&path);
-        let analysis = crate::analysis::indexed(
-            &relative.to_string_lossy().replace('\\', "/"),
-            &text,
-        )?;
+        let analysis =
+            crate::analysis::indexed(&relative.to_string_lossy().replace('\\', "/"), &text)?;
         let proposed = !self.baseline
             && path.strip_prefix(&self.workspace).ok().is_some_and(|path| {
                 self.changed
@@ -751,7 +749,6 @@ impl DeclarationResolver {
 
     /// Resolve the exact signature token selected in saved declaration coordinates.
     pub fn at(&mut self, path: &str, line: u32, column: u32) -> DeclarationResolution {
-        
         (|| {
             let absolute = normalize(&self.workspace.join(path));
             let Some(file) = self.file.get(&absolute).cloned() else {

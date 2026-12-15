@@ -104,7 +104,8 @@ impl SqliteStore {
 
     /// Check automatic naming eligibility without loading root content or output.
     pub(crate) fn has_current_root_exchange(&self, session_id: &str) -> Result<bool> {
-        admission::has_current_root_exchange(&self.connection, session_id).map_err(crate::HarnessError::from)
+        admission::has_current_root_exchange(&self.connection, session_id)
+            .map_err(crate::HarnessError::from)
     }
 
     pub(crate) fn latest_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
@@ -147,7 +148,8 @@ impl SqliteStore {
         session_id: &str,
         state: crate::exchange::ExchangeState,
     ) -> Result<Option<String>> {
-        admission::exchange_id_in_state(&self.connection, session_id, state).map_err(crate::HarnessError::from)
+        admission::exchange_id_in_state(&self.connection, session_id, state)
+            .map_err(crate::HarnessError::from)
     }
 
     pub(crate) fn pending_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
@@ -160,6 +162,7 @@ impl SqliteStore {
     }
 
     fn read_current_exchange_state(&self, session_id: &str) -> Result<CurrentExchangeState> {
-        admission::read_current_exchange_state(&self.connection, session_id).map_err(crate::HarnessError::from)
+        admission::read_current_exchange_state(&self.connection, session_id)
+            .map_err(crate::HarnessError::from)
     }
 }

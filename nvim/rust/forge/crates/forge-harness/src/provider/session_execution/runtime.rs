@@ -462,7 +462,8 @@ impl SessionExecutionRegistry {
                     Err(ProviderError::Combined {
                         primary: Box::new(primary),
                         secondary,
-                    }.into())
+                    }
+                    .into())
                 }
             }
         }
@@ -2644,11 +2645,7 @@ impl Driver {
             return;
         }
         if let Some((binding, sequence)) = &native {
-            let HarnessEvent::Native {
-                source,
-                ..
-            } = &event
-            else {
+            let HarnessEvent::Native { source, .. } = &event else {
                 self.refuse_native_event(
                     native.as_ref(),
                     ObservationFailure::Protocol,
@@ -2676,13 +2673,14 @@ impl Driver {
             None
         };
         if let Some((binding, sequence)) = native
-            && let Err(error) = self.provider.event_consumed(&binding, sequence).await {
-                self.fail_observation_with_origin(
-                    ObservationFailure::Protocol,
-                    FailureOrigin::Error(error),
-                );
-                return;
-            }
+            && let Err(error) = self.provider.event_consumed(&binding, sequence).await
+        {
+            self.fail_observation_with_origin(
+                ObservationFailure::Protocol,
+                FailureOrigin::Error(error),
+            );
+            return;
+        }
         if let Some(event) = after_consumption
             && !self.failed
         {
@@ -2725,14 +2723,10 @@ impl Driver {
             | TurnEvent::InstructionRead(_)
             | TurnEvent::TodosChanged => {
                 let expected_turn_id = scope.turn_id().map_err(|error| {
-                    ObservationFailure::ownership_conflict().with_cause(
-                        "native event scope has an invalid turn identity",
-                        error,
-                    )
+                    ObservationFailure::ownership_conflict()
+                        .with_cause("native event scope has an invalid turn identity", error)
                 })?;
-                if &scope.owner().thread_id() != thread_id
-                    || &expected_turn_id != turn_id
-                {
+                if &scope.owner().thread_id() != thread_id || &expected_turn_id != turn_id {
                     return Err(ObservationFailure::ownership_conflict());
                 }
                 Ok(())
@@ -2842,11 +2836,10 @@ impl Driver {
                 let admitted = match self.admitted.lock() {
                     Ok(admitted) => admitted.contains_key(&scope),
                     Err(_) => {
-                        let _ = reply.send(Err(
-                            protocol("admitted scope snapshot poisoned").with_source(
-                                crate::provider::bridge::LockPoisoned("admitted scope snapshot"),
-                            ),
-                        ));
+                        let _ = reply.send(Err(protocol("admitted scope snapshot poisoned")
+                            .with_source(crate::provider::bridge::LockPoisoned(
+                                "admitted scope snapshot",
+                            ))));
                         return;
                     }
                 };
@@ -3101,7 +3094,9 @@ impl Driver {
                                 .await
                                 .map(|receipt| receipt.withdrawn),
                             Ok(_) => Err(protocol("cancellation dispatch identity changed")),
-                            Err(error) => Err(ProviderError::MutationUnconfirmed.with_source(error)),
+                            Err(error) => {
+                                Err(ProviderError::MutationUnconfirmed.with_source(error))
+                            }
                         },
                     };
                     let _ = commands
@@ -3132,10 +3127,12 @@ impl Driver {
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            self.fail_observation(ObservationFailure::ownership_conflict().with_cause(
-                                "execution state rejected native cancellation",
-                                error,
-                            ));
+                            self.fail_observation(
+                                ObservationFailure::ownership_conflict().with_cause(
+                                    "execution state rejected native cancellation",
+                                    error,
+                                ),
+                            );
                         }
                     }
                 }
@@ -3974,10 +3971,12 @@ impl Driver {
                 event: ProviderConnectionEvent::Unavailable(unavailable),
             } = boxed_native_event.as_ref()
         {
-            let failure = unavailable.cause.as_deref().cloned().unwrap_or_else(|| ProviderError::from_failure(
-                unavailable.failure,
-                Some(unavailable.message.as_str().to_owned()),
-            ));
+            let failure = unavailable.cause.as_deref().cloned().unwrap_or_else(|| {
+                ProviderError::from_failure(
+                    unavailable.failure,
+                    Some(unavailable.message.as_str().to_owned()),
+                )
+            });
             let observation = match failure.primary_cause().outcome() {
                 ProviderError::Observation(observation) => observation.clone(),
                 _ => ObservationFailure::LifecycleUnavailable,
@@ -4209,29 +4208,29 @@ impl Driver {
         let request_owner = match record.request.owner() {
             Ok(owner) => owner,
             Err(error) => {
-                self.fail_observation(ObservationFailure::ownership_conflict().with_cause(
-                    "accepted input has an invalid owner identity",
-                    error,
-                ));
+                self.fail_observation(
+                    ObservationFailure::ownership_conflict()
+                        .with_cause("accepted input has an invalid owner identity", error),
+                );
                 return;
             }
         };
         if !matches!(
             record.delivery,
             crate::provider::submission::SendAttemptState::Accepted { .. }
-        ) || request_owner != scope.owner() {
+        ) || request_owner != scope.owner()
+        {
             self.fail_observation(ObservationFailure::ownership_conflict());
             return;
         }
-        if let Err(error) = self.state.validate_acceptance(
-            &scope,
-            receipt.receipt_id(),
-            &record.attempt_id,
-        ) {
-            self.fail_observation(ObservationFailure::ownership_conflict().with_cause(
-                "accepted input failed execution-state validation",
-                error,
-            ));
+        if let Err(error) =
+            self.state
+                .validate_acceptance(&scope, receipt.receipt_id(), &record.attempt_id)
+        {
+            self.fail_observation(
+                ObservationFailure::ownership_conflict()
+                    .with_cause("accepted input failed execution-state validation", error),
+            );
             return;
         }
         let observation = OwnerObservation::InputAcceptance {
@@ -4388,10 +4387,9 @@ impl Driver {
             Ok(ExecutionReadiness::Complete) => None,
             Ok(ExecutionReadiness::ObservationLost(failure)) => Some(failure),
             Ok(ExecutionReadiness::InputFailed) => Some(ObservationFailure::LifecycleUnavailable),
-            Err(error) => Some(ObservationFailure::Protocol.with_cause(
-                "execution readiness failed",
-                error,
-            )),
+            Err(error) => {
+                Some(ObservationFailure::Protocol.with_cause("execution readiness failed", error))
+            }
         };
         if let Some(failure) = failure {
             if let Some(reply) = self
@@ -4639,11 +4637,15 @@ impl Driver {
         }
         for FailedWaiter { reply, original } in std::mem::take(&mut self.failed_waiters) {
             let error = if report.collected() {
-                let primary = original.unwrap_or_else(|| ProviderError::Observation(report.observation().clone()));
+                let primary = original
+                    .unwrap_or_else(|| ProviderError::Observation(report.observation().clone()));
                 if additional.is_empty() {
                     primary
                 } else {
-                    ProviderError::Combined { primary: Box::new(primary), secondary: additional.clone() }
+                    ProviderError::Combined {
+                        primary: Box::new(primary),
+                        secondary: additional.clone(),
+                    }
                 }
             } else {
                 ProviderError::Cleanup(report.clone())
@@ -4653,10 +4655,10 @@ impl Driver {
     }
 
     fn fail_all(&mut self, diagnostic: &'static str) {
-        self.fail_observation(ObservationFailure::Protocol.with_cause(
-            diagnostic,
-            ExecutionInvariantError(diagnostic.to_owned()),
-        ));
+        self.fail_observation(
+            ObservationFailure::Protocol
+                .with_cause(diagnostic, ExecutionInvariantError(diagnostic.to_owned())),
+        );
     }
 
     fn fail_with_source<E>(&mut self, diagnostic: &'static str, source: E)
@@ -4783,11 +4785,10 @@ fn classified_with_source(
         error @ ProviderError::Failure { .. } => error.with_source(source),
         primary => ProviderError::Combined {
             primary: Box::new(primary),
-            secondary: vec![ProviderError::failure(
-                operation,
-                forge_provider_api::ProviderFailureKind::Unknown,
-            )
-            .with_source(source)],
+            secondary: vec![
+                ProviderError::failure(operation, forge_provider_api::ProviderFailureKind::Unknown)
+                    .with_source(source),
+            ],
         },
     }
 }
@@ -4929,8 +4930,8 @@ mod owner_conformance;
 mod tests {
     use super::*;
 
-    use crate::provider::{PromptMode, ProviderLaunch};
     use crate::error::Context;
+    use crate::provider::{PromptMode, ProviderLaunch};
 
     /// Receipts prevent repeated edits, reject changed documents, and distinguish validation failure.
     #[test]
@@ -4982,7 +4983,8 @@ mod tests {
 
     /// Durable commit evidence repairs a lost acknowledgement without repeating mutation.
     #[test]
-    fn terminal_receipt_reconciles_ambiguous_effect_and_publication_once() -> crate::error::Result<()> {
+    fn terminal_receipt_reconciles_ambiguous_effect_and_publication_once()
+    -> crate::error::Result<()> {
         let cell = Arc::new(SettlementCell::default());
         let id = HostEffectId {
             batch_revision: 1,
@@ -5025,7 +5027,8 @@ mod tests {
 
     /// Native completion and collected no-start both wait for host collection and effect commit.
     #[tokio::test]
-    async fn native_terminal_waits_for_settlement_and_host_effect_commit() -> crate::error::Result<()> {
+    async fn native_terminal_waits_for_settlement_and_host_effect_commit()
+    -> crate::error::Result<()> {
         for not_started in [false, true] {
             let directory = tempfile::tempdir()?;
             let trace = Arc::new(crate::trace::open(directory.path())?);

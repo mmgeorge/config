@@ -98,7 +98,10 @@ impl SqliteStore {
                     consumed && record.task_receipt.is_none() && record.steering_target().is_some()
                 }) {
                     if let Some(NativeInputSourceEdit::MoveConsumed { id, .. }) = &edit.source {
-                        forge_harness_storage::ensure!(input_id == id, "native input moved an unrelated prompt");
+                        forge_harness_storage::ensure!(
+                            input_id == id,
+                            "native input moved an unrelated prompt"
+                        );
                     }
                     super::event_store::retain_accepted_steering(
                         transaction,
@@ -162,20 +165,22 @@ impl SqliteStore {
         );
         let record = Self::event_prompt_receipt(&self.data_root, receipt)?;
         let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            super::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                super::event_store::retain_accepted_steering(
-                    transaction,
-                    scope,
-                    &record,
-                    &prompt.id,
-                    prompt.consumption.is_consumed(),
-                    now_ms,
-                )?;
-                transaction.remove_pending(&exchange.session_id, &prompt.id)
-            },
-        ).map_err(crate::HarnessError::from)
+        writer
+            .commit_borrowed(
+                super::writer::WriteScope::Session(exchange.session_id.clone()),
+                |transaction| {
+                    super::event_store::retain_accepted_steering(
+                        transaction,
+                        scope,
+                        &record,
+                        &prompt.id,
+                        prompt.consumption.is_consumed(),
+                        now_ms,
+                    )?;
+                    transaction.remove_pending(&exchange.session_id, &prompt.id)
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Retain late native proof of the stopped invocation's steering acceptance.
@@ -192,20 +197,22 @@ impl SqliteStore {
         let owner = scope.owner();
         let session_id = owner.session_id().as_str();
         let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            super::writer::WriteScope::Session(session_id.to_owned()),
-            |transaction| {
-                super::event_store::retain_accepted_steering(
-                    transaction,
-                    scope,
-                    record,
-                    input_id,
-                    true,
-                    now_ms,
-                )?;
-                transaction.remove_pending(session_id, input_id)
-            },
-        ).map_err(crate::HarnessError::from)
+        writer
+            .commit_borrowed(
+                super::writer::WriteScope::Session(session_id.to_owned()),
+                |transaction| {
+                    super::event_store::retain_accepted_steering(
+                        transaction,
+                        scope,
+                        record,
+                        input_id,
+                        true,
+                        now_ms,
+                    )?;
+                    transaction.remove_pending(session_id, input_id)
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Commit a task-start row and its wait release against the original exchange.

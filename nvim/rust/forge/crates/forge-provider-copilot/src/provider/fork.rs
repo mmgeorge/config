@@ -1,13 +1,13 @@
 //! Create a native branch at a verified history boundary.
 
+use super::{CopilotProvider, RetainedFork};
 use crate::handle::ForkCut;
 use forge_provider_api::{
-    ForkSource, SessionForkRequest, ProviderError, ProviderFailure, ProviderFailureKind,
-    ProviderOperation,
+    ForkSource, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    SessionForkRequest,
 };
 use forge_provider_runtime::error::failure;
 use std::sync::atomic::Ordering;
-use super::{RetainedFork, CopilotProvider};
 
 impl CopilotProvider {
     pub(super) async fn fork_history(

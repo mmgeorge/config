@@ -3,8 +3,8 @@ use crate::provider::ScopeOwner;
 
 use std::sync::Arc;
 
-use crate::provider::ThreadOwner;
 use crate::error::Result;
+use crate::provider::ThreadOwner;
 use forge_provider_api::testing::{
     ProviderTestControl, TestControlCommand, TestControlResult, TestHoldId, TestPromptScript,
 };

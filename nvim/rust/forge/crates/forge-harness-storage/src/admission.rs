@@ -1,4 +1,6 @@
 //! Allocate exchange and turn identities with their owning rows.
+use crate::Result;
+use crate::ensure;
 use crate::{
     admitted_input::AdmittedTurnInput,
     exchange::{Opening, OpeningInput},
@@ -6,8 +8,6 @@ use crate::{
     state_code::{OpeningKind, StateCode},
     turn::record::Lifecycle,
 };
-use crate::{Result};
-use crate::ensure;
 use forge_exchange::{
     ExchangeState,
     input::{InputId, PromptId},
@@ -177,8 +177,8 @@ pub fn allocate_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::{read_id, read_optional_id};
     use crate::Context;
+    use crate::identity::{read_id, read_optional_id};
     use rusqlite::{
         Connection, Transaction,
         hooks::{AuthAction, AuthContext, Authorization},

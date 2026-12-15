@@ -1607,7 +1607,10 @@ impl HarnessBroker {
                         .as_ref()
                         .expect("preparation captured");
                     captured.validate(Some(&task))?;
-                    crate::error::ensure!(saved == &preparation, "task execution preparation changed");
+                    crate::error::ensure!(
+                        saved == &preparation,
+                        "task execution preparation changed"
+                    );
                     if preparation.executor.enabled && admission.task_model_selection.is_none() {
                         crate::error::ensure!(
                             self.capability.model_selection,
@@ -1724,7 +1727,9 @@ impl HarnessBroker {
             let mut staged = match staged {
                 // A refused prompt settles like a rejected command: no turn ran, so none fails
                 // and the provider is not restarted, and the response carries the reason.
-                Err(error) if matches!(error.kind(), crate::error::HarnessError::PromptRefused(_)) => {
+                Err(error)
+                    if matches!(error.kind(), crate::error::HarnessError::PromptRefused(_)) =>
+                {
                     admission.command_result = Some(Err(error));
                     let action = self.prepare_foreground_command(admission)?;
                     admission.phase = AdmissionPhase::Publishing;
@@ -2042,10 +2047,9 @@ impl HarnessBroker {
             // Normal settlement discards this feedback. When a different turn starts first,
             // that turn takes it, so automatic dispatch uses the latest executed exchange.
             let (display, completed_turn) = {
-                let presentation = self
-                    .presentation
-                    .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+                let presentation = self.presentation.lock().map_err(|_| {
+                    crate::HarnessError::Poisoned("session presentation lock poisoned")
+                })?;
                 let exchange = presentation.latest_executed_root_exchange();
                 (
                     feedback.display(exchange)?,
@@ -2474,7 +2478,9 @@ impl HarnessBroker {
                         responses.as_slice()
                     }
                     _ => {
-                        crate::error::bail!("pending question reply has a different provider input kind")
+                        crate::error::bail!(
+                            "pending question reply has a different provider input kind"
+                        )
                     }
                 };
                 if self.questions.reply_disposition(

@@ -67,7 +67,9 @@ impl PlannedTestExecution {
     ) -> Result<()> {
         if let Some(inputs) = &self.inputs {
             inputs.validate_context(
-                context.ok_or_else(|| crate::error::rejected!("planned execution has no run context"))?,
+                context.ok_or_else(|| {
+                    crate::error::rejected!("planned execution has no run context")
+                })?,
                 &self.test_scopes,
             )?;
             inputs.verification().validate_owner(owner, workspace)?;
@@ -376,7 +378,9 @@ impl TryFrom<RawExecution> for PlannedTestExecution {
                 result
                     .inputs
                     .as_ref()
-                    .ok_or_else(|| crate::error::rejected!("planned resolution inputs are missing"))?
+                    .ok_or_else(|| {
+                        crate::error::rejected!("planned resolution inputs are missing")
+                    })?
                     .validate_snapshot(snapshot)?;
             }
             ResolutionState::Invalidated {

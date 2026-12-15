@@ -29,7 +29,10 @@ impl ProviderStartupTask {
     }
 
     pub(super) fn failure(&self) -> Option<ProviderLifecycleFailure> {
-        self.outcome.borrow().as_ref().and_then(|outcome| outcome.as_ref().err().cloned())
+        self.outcome
+            .borrow()
+            .as_ref()
+            .and_then(|outcome| outcome.as_ref().err().cloned())
     }
 }
 
@@ -116,17 +119,15 @@ impl SessionController {
         };
         self.attach_provider_events(&provider, sink).await?;
         registry
-            .owner(
-                request.owner().map_err(|error| {
-                    lifecycle_failure(
-                        forge_provider_api::ProviderOperation::ThreadOpen,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                        forge_provider_api::ProviderPhase::Preparation,
-                        forge_provider_api::FailureDisposition::Unchanged,
-                        error,
-                    )
-                })?,
-            )
+            .owner(request.owner().map_err(|error| {
+                lifecycle_failure(
+                    forge_provider_api::ProviderOperation::ThreadOpen,
+                    forge_provider_api::ProviderFailureKind::Protocol,
+                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::FailureDisposition::Unchanged,
+                    error,
+                )
+            })?)
             .await
             .map_err(|error| {
                 lifecycle_failure(
@@ -231,11 +232,9 @@ impl SessionController {
                 controller.resolve_inherited_model_settings(&sink, catalog);
             }
             if let Err(error) = result {
-                let error = previous_failure
-                    .clone()
-                    .map_or(error.clone(), |previous| {
-                        combine_lifecycle_failures(previous, error.into())
-                    });
+                let error = previous_failure.clone().map_or(error.clone(), |previous| {
+                    combine_lifecycle_failures(previous, error.into())
+                });
                 if matches!(
                     error,
                     ProviderLifecycleFailure::GenerationChanged
@@ -399,20 +398,17 @@ impl SessionController {
                         return Err(primary);
                     };
                     // Retain the diagnostic before a nonblocking offer; observer collection never waits on stale UI capacity.
-                    if let Err(secondary) = controller
-                        .publications
-                        .publish(
-                            ProviderNotice::error(
-                                format!(
-                                    "Session observation failed: {}",
-                                    crate::storage::error_message(&primary)
-                                ),
-                                None,
-                            )
-                            .event(session_id),
-                            messages.as_ref(),
+                    if let Err(secondary) = controller.publications.publish(
+                        ProviderNotice::error(
+                            format!(
+                                "Session observation failed: {}",
+                                crate::storage::error_message(&primary)
+                            ),
+                            None,
                         )
-                    {
+                        .event(session_id),
+                        messages.as_ref(),
+                    ) {
                         return Err(primary.with_secondary(
                             crate::error::HarnessError::from(secondary)
                                 .context("retain provider observation failure"),
@@ -532,9 +528,15 @@ mod tests {
         else {
             panic!("independent startup and notice failures should remain combined");
         };
-        assert!(std::error::Error::source(primary.as_ref()).is_some_and(|error| error.is::<std::io::Error>()));
+        assert!(
+            std::error::Error::source(primary.as_ref())
+                .is_some_and(|error| error.is::<std::io::Error>())
+        );
         assert_eq!(secondary.len(), 1);
-        assert!(std::error::Error::source(&secondary[0]).is_some_and(|error| error.is::<crate::error::HarnessError>()));
+        assert!(
+            std::error::Error::source(&secondary[0])
+                .is_some_and(|error| error.is::<crate::error::HarnessError>())
+        );
     }
 
     #[tokio::test]
@@ -557,6 +559,8 @@ mod tests {
         else {
             panic!("startup watch preserves the lifecycle variant");
         };
-        assert!(std::error::Error::source(&provider).is_some_and(|error| error.is::<std::io::Error>()));
+        assert!(
+            std::error::Error::source(&provider).is_some_and(|error| error.is::<std::io::Error>())
+        );
     }
 }

@@ -1,10 +1,10 @@
 //! Resolve report placement from the notice recorded for the owning exchange.
 use super::ExchangeOwner;
 use crate::artifact::record::{ArtifactId, artifact_get, artifact_put};
+use crate::ensure;
 use crate::identity::row_id;
 use crate::objects::ObjectStore;
 use crate::{Context, Result};
-use crate::ensure;
 use forge_exchange::ExchangeNode;
 use forge_plan::implementation_report::ImplementationReport;
 use rusqlite::{Connection, OptionalExtension, params};

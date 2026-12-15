@@ -7,8 +7,11 @@ fn main() -> Result<()> {
     let mut arguments = std::env::args_os().skip(1);
     let path = PathBuf::from(arguments.next().context("expected repository path")?);
     let mode = arguments.next();
-    if mode.as_deref().is_some_and(|value| value != "--isolate-system-prefix")
-        || arguments.next().is_some() {
+    if mode
+        .as_deref()
+        .is_some_and(|value| value != "--isolate-system-prefix")
+        || arguments.next().is_some()
+    {
         return Err(forge_git::GitError::Rejected(
             "usage: discovery_profile <repository> [--isolate-system-prefix]".into(),
         ));

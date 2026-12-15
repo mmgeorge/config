@@ -121,7 +121,11 @@ impl From<std::sync::Arc<StorageError>> for StorageError {
 impl std::fmt::Display for BatchSecondary {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for failure in &self.0 {
-            write!(formatter, "\nAdditional batch failure: {}", failure.chain_display())?;
+            write!(
+                formatter,
+                "\nAdditional batch failure: {}",
+                failure.chain_display()
+            )?;
         }
         Ok(())
     }
@@ -196,7 +200,9 @@ impl From<forge_exchange::ExchangeError> for StorageError {
 impl StorageError {
     /// Walk the typed source chain from this error to its original cause.
     pub fn chain(&self) -> impl Iterator<Item = &(dyn Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn Error + 'static)), |error| (*error).source())
+        std::iter::successors(Some(self as &(dyn Error + 'static)), |error| {
+            (*error).source()
+        })
     }
 
     /// Render each source while preserving its diagnostic context.
@@ -212,7 +218,10 @@ impl StorageError {
         if let Self::Shared(source) = self {
             return source.0.chain_display();
         }
-        self.chain().map(ToString::to_string).collect::<Vec<_>>().join(": ")
+        self.chain()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ")
     }
 }
 
@@ -222,7 +231,8 @@ pub trait Context<T> {
     fn context(self, message: impl Into<String>) -> std::result::Result<T, StorageError>;
 
     /// Attach lazily formatted context to an error or absent value.
-    fn with_context(self, message: impl FnOnce() -> String) -> std::result::Result<T, StorageError>;
+    fn with_context(self, message: impl FnOnce() -> String)
+    -> std::result::Result<T, StorageError>;
 }
 
 impl<T, E> Context<T> for std::result::Result<T, E>
@@ -236,7 +246,10 @@ where
         })
     }
 
-    fn with_context(self, message: impl FnOnce() -> String) -> std::result::Result<T, StorageError> {
+    fn with_context(
+        self,
+        message: impl FnOnce() -> String,
+    ) -> std::result::Result<T, StorageError> {
         self.map_err(|error| StorageError::Context {
             message: message(),
             source: Box::new(error.into()),
@@ -248,7 +261,10 @@ impl<T> Context<T> for Option<T> {
     fn context(self, message: impl Into<String>) -> std::result::Result<T, StorageError> {
         self.ok_or_else(|| StorageError::InvalidState(message.into()))
     }
-    fn with_context(self, message: impl FnOnce() -> String) -> std::result::Result<T, StorageError> {
+    fn with_context(
+        self,
+        message: impl FnOnce() -> String,
+    ) -> std::result::Result<T, StorageError> {
         self.ok_or_else(|| StorageError::InvalidState(message()))
     }
 }
@@ -285,4 +301,3 @@ macro_rules! storage_error {
         $crate::StorageError::InvalidState(format!($($message)+))
     }
 }
-

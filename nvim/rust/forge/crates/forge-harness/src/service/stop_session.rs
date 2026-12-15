@@ -191,9 +191,10 @@ async fn collect(
         });
     }
     if let Some(control) = controller.provider_handle().mock_response_control()
-        && let Err(error) = control.cancel_session(session_id).await {
-            retain_failure(&mut failure, error);
-        }
+        && let Err(error) = control.cancel_session(session_id).await
+    {
+        retain_failure(&mut failure, error);
+    }
     if let Err(error) = controller.finish_prompt_workers().await {
         retain_failure(&mut failure, error);
     }
@@ -204,10 +205,7 @@ async fn collect(
             let startup_failure = task.failure();
             startup.take();
             if let Err(error) = outcome {
-                retain_failure(
-                    &mut failure,
-                    crate::error::HarnessError::from(error),
-                );
+                retain_failure(&mut failure, crate::error::HarnessError::from(error));
             }
             if let Some(error) = startup_failure {
                 retain_failure(
@@ -236,10 +234,7 @@ async fn collect(
     match controller.presentation.lock() {
         Ok(mut presentation) => {
             if let Err(error) = presentation.close_all() {
-                retain_failure(
-                    &mut failure,
-                    error,
-                );
+                retain_failure(&mut failure, error);
             }
         }
         Err(_) => retain_failure(
@@ -267,7 +262,10 @@ fn provider_fork_cancelled(error: &crate::error::HarnessError) -> bool {
     }
 }
 
-fn retain_failure(failure: &mut Option<crate::error::HarnessError>, secondary: impl Into<crate::error::HarnessError>) {
+fn retain_failure(
+    failure: &mut Option<crate::error::HarnessError>,
+    secondary: impl Into<crate::error::HarnessError>,
+) {
     let secondary = secondary.into();
     *failure = Some(match failure.take() {
         Some(primary) => primary.with_secondary(secondary),

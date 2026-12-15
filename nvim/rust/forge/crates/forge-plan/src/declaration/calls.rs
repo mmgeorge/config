@@ -198,8 +198,7 @@ impl CallPresentation {
         if let Some(folding) = self.folding.get() {
             return Ok(folding);
         }
-        let folding = forge_syntax::syntax::DeclarationFolding::analyze(path, &self.plain)
-            ?;
+        let folding = forge_syntax::syntax::DeclarationFolding::analyze(path, &self.plain)?;
         Ok(self.folding.get_or_init(|| folding))
     }
 }
@@ -467,8 +466,7 @@ pub fn present(path: &str, text: &str, calls: &[FunctionBody]) -> Result<Arc<Cal
 }
 
 fn build_presentation(path: &str, text: &str, calls: &[FunctionBody]) -> Result<CallPresentation> {
-    let presentation =
-        DeclarationOverview::present(path, text)?;
+    let presentation = DeclarationOverview::present(path, text)?;
     let mut result = insert(path, &presentation.text, calls, true)?;
     for position in result.declaration.source.iter_mut().flatten() {
         *position = presentation
@@ -656,8 +654,7 @@ pub fn visibility<'source>(
         return Ok(&visibility[filter.index()]);
     }
     let modes =
-        forge_syntax::syntax::DeclarationVisibility::analyze_modes(path, &presentation.plain)
-            ?;
+        forge_syntax::syntax::DeclarationVisibility::analyze_modes(path, &presentation.plain)?;
     let modes = modes.map(|visibility| forge_syntax::syntax::DeclarationVisibility {
         rows: presentation
             .plain_row
@@ -847,8 +844,7 @@ fn protected_declaration_lines(
     text: &str,
     lines: &[&str],
 ) -> Result<std::collections::BTreeSet<usize>> {
-    let regions = DeclarationCalls::protected_regions(path, text)
-        ?;
+    let regions = DeclarationCalls::protected_regions(path, text)?;
     if !lines
         .iter()
         .any(|line| matches!(line.trim(), "Algorithm" | "Change"))
@@ -894,8 +890,7 @@ fn protected_declaration_lines(
         }
         declarations.push('\n');
     }
-    Ok(DeclarationCalls::protected_regions(path, &declarations)
-        ?
+    Ok(DeclarationCalls::protected_regions(path, &declarations)?
         .into_iter()
         .flatten()
         .collect())

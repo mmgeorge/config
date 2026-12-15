@@ -148,7 +148,8 @@ pub(super) async fn turn_interrupt(
     let cleanup_binding = binding.clone();
     let payload = (binding.clone(), request.clone());
     let scope = request.scope.clone();
-    adapter.operations
+    adapter
+        .operations
         .cancel
         .observe(
             context,

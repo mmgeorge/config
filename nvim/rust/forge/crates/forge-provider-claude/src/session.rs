@@ -357,8 +357,10 @@ impl ClaudeSessionState {
         {
             cause = ProviderError::Combined {
                 primary: Box::new(cause),
-                secondary: vec![provider_failure(ProviderFailureKind::Transport)
-                    .with_source(CompactionEndDeliveryFailure { _end: error })],
+                secondary: vec![
+                    provider_failure(ProviderFailureKind::Transport)
+                        .with_source(CompactionEndDeliveryFailure { _end: error }),
+                ],
             };
         }
         self.retain_failure(cause.clone()).await;
@@ -1283,11 +1285,12 @@ impl ClaudeSessionState {
                             .await
                             .read(&address, &file_path, &workspace);
                         if let Some(read) = read
-                            && let Err(error) = writer.send_wait(read).await {
-                                let error = ProviderError::from(error);
-                                self.invalidate_binding(error.clone()).await;
-                                return Err(error.to_string());
-                            }
+                            && let Err(error) = writer.send_wait(read).await
+                        {
+                            let error = ProviderError::from(error);
+                            self.invalidate_binding(error.clone()).await;
+                            return Err(error.to_string());
+                        }
                     }
                 }
                 Ok(ControlReply::Hook(HookReply { r#continue: true }))
@@ -1362,8 +1365,7 @@ impl ClaudeSessionState {
             }
             let decision = match response {
                 PermissionResponse::Allow => {
-                    self.tool_execution_started(&address, &tool_use_id)
-                        .await?;
+                    self.tool_execution_started(&address, &tool_use_id).await?;
                     PermissionDecision::Allow {
                         updated_input: permission.input,
                         tool_use_id: tool_use_id.clone(),

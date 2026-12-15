@@ -99,8 +99,10 @@ impl ControlToolInvocation {
             controller,
             "goal control requires a session task controller",
         )?;
-        let captured =
-            crate::error::Context::context(turn_permit, "goal control has no admitted turn permit")?;
+        let captured = crate::error::Context::context(
+            turn_permit,
+            "goal control has no admitted turn permit",
+        )?;
         TaskReplaced::check(controller, captured)?;
         let current =
             controller.admit_dispatched_goal(captured, self.request.name() == "goal_complete")?;
@@ -140,8 +142,10 @@ impl ControlToolInvocation {
             crate::provider::PromptMode::ExecutePlan if scoped => crate::task::TaskKind::Implement,
             _ => return Ok(()),
         };
-        let captured =
-            crate::error::Context::context(turn_permit, "task control has no admitted turn permit")?;
+        let captured = crate::error::Context::context(
+            turn_permit,
+            "task control has no admitted turn permit",
+        )?;
         TaskReplaced::check(controller, captured)?;
         if kind == crate::task::TaskKind::Implement
             && self.request.name() == "plan_complete"

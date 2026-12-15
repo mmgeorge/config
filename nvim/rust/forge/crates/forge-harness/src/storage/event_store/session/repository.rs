@@ -1,5 +1,5 @@
-use crate::storage::event_store::session::SessionProjection as _;
 use crate::error::{Context, Result, ensure};
+use crate::storage::event_store::session::SessionProjection as _;
 use forge_harness_storage::session::metadata;
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -193,7 +193,8 @@ impl SqliteStore {
 
     /// Load the active task without decoding unrelated session metadata.
     pub(in crate::storage) fn event_session_task_load(&self, id: &str) -> Result<Option<Task>> {
-        forge_harness_storage::session::task(&self.connection, id).map_err(crate::HarnessError::from)
+        forge_harness_storage::session::task(&self.connection, id)
+            .map_err(crate::HarnessError::from)
     }
 
     /// List tombstones for restart cleanup in stable identity order.
@@ -340,10 +341,12 @@ impl SqliteStore {
                     session::rename(transaction, id, name, opening_exchange_id, now_ms)?;
                     row.name = name.to_owned();
                     row.updated_at_ms = row.updated_at_ms.max(now_ms);
-                    project(transaction, row, Some(client_id.to_owned())).map_err(forge_harness_storage::StorageError::from)
+                    project(transaction, row, Some(client_id.to_owned()))
+                        .map_err(forge_harness_storage::StorageError::from)
                 },
                 |view| owner.publish_name(&view.name),
-            ).map_err(crate::HarnessError::from)
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Clear the retracted exchange's automatic title while preserving explicit renames.
@@ -367,7 +370,8 @@ impl SqliteStore {
                         owner.publish_name("");
                     }
                 },
-            ).map_err(crate::HarnessError::from)
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Commit this session's once-per-turn automatic compaction guard before dispatch.
@@ -398,7 +402,8 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(id) {
             return Err(failure.into());
         }
-        metadata::save_resolved_model(&self.connection, id, model, now_ms).map_err(crate::HarnessError::from)
+        metadata::save_resolved_model(&self.connection, id, model, now_ms)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Commit the native capabilities confirmed by the session's provider.
@@ -410,10 +415,15 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<(String, i64)> {
         self.session_owner(id, client_id)?;
-        self.connection.writer(&self.data_root)?.commit_borrowed(
-            crate::storage::writer::WriteScope::Session(id.to_owned()),
-            |transaction| metadata::save_native_capabilities(transaction, id, capability, now_ms),
-        ).map_err(crate::HarnessError::from)
+        self.connection
+            .writer(&self.data_root)?
+            .commit_borrowed(
+                crate::storage::writer::WriteScope::Session(id.to_owned()),
+                |transaction| {
+                    metadata::save_native_capabilities(transaction, id, capability, now_ms)
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Persist the session-owned label, approval timeout, and activity time after an exchange.
@@ -427,18 +437,21 @@ impl SqliteStore {
     ) -> Result<(String, i64)> {
         self.session_owner(id, client_id)?;
         let approval_timeout = serde_json::to_string(&approval_timeout)?;
-        self.connection.writer(&self.data_root)?.commit_borrowed(
-            crate::storage::writer::WriteScope::Session(id.to_owned()),
-            |transaction| {
-                metadata::save_completion(
-                    transaction,
-                    id,
-                    provider_label,
-                    &approval_timeout,
-                    now_ms,
-                )
-            },
-        ).map_err(crate::HarnessError::from)
+        self.connection
+            .writer(&self.data_root)?
+            .commit_borrowed(
+                crate::storage::writer::WriteScope::Session(id.to_owned()),
+                |transaction| {
+                    metadata::save_completion(
+                        transaction,
+                        id,
+                        provider_label,
+                        &approval_timeout,
+                        now_ms,
+                    )
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Bind the first native conversation under the established runtime owner.
@@ -453,7 +466,8 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(id) {
             return Err(failure.into());
         }
-        metadata::bind_initial(&self.connection, id, native, now_ms).map_err(crate::HarnessError::from)
+        metadata::bind_initial(&self.connection, id, native, now_ms)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Commit configuration and its replay intent under live owner authority.
@@ -731,7 +745,8 @@ fn save_owned(connection: &Connection, row: &SessionRow, view: &HarnessSession) 
         &SessionSettings::from(view),
         view.provider_session_id.as_deref(),
         view.updated_at_ms,
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }
 
 fn canonical_workspace(path: &str) -> String {

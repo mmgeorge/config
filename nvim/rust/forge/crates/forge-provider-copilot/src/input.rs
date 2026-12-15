@@ -124,9 +124,13 @@ fn acknowledgement(
             ErrorKind::Protocol(ProtocolErrorKind::UncorrelatedRejection { .. }) => {
                 ProviderFailureKind::Protocol
             }
-            ErrorKind::Protocol(ProtocolErrorKind::RequestCancelled) => ProviderFailureKind::Cancelled,
+            ErrorKind::Protocol(ProtocolErrorKind::RequestCancelled) => {
+                ProviderFailureKind::Cancelled
+            }
             ErrorKind::Session(SessionErrorKind::Timeout(_)) => ProviderFailureKind::Timeout,
-            ErrorKind::Session(SessionErrorKind::NotFound(_)) => ProviderFailureKind::SessionMissing,
+            ErrorKind::Session(SessionErrorKind::NotFound(_)) => {
+                ProviderFailureKind::SessionMissing
+            }
             ErrorKind::Session(SessionErrorKind::EventLoopClosed) => ProviderFailureKind::Transport,
             ErrorKind::Protocol(_) | ErrorKind::Json => ProviderFailureKind::Protocol,
             ErrorKind::Io => ProviderFailureKind::Transport,
@@ -139,9 +143,7 @@ fn acknowledgement(
         .ok()
         .map(|reply| reply.message_id)
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| {
-            acknowledgement_failure(operation, ProviderFailureKind::Protocol, None)
-        })
+        .ok_or_else(|| acknowledgement_failure(operation, ProviderFailureKind::Protocol, None))
 }
 
 fn acknowledgement_failure(

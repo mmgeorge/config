@@ -1,6 +1,6 @@
 use super::manifest::{CheckpointFile, CheckpointRecord, Content, ResolvedFile};
-use crate::objects::ObjectStore;
 use crate::error::{Context, Result, ensure};
+use crate::objects::ObjectStore;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},

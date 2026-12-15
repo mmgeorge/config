@@ -109,7 +109,6 @@ impl InputReceiptFact {
             | Self::Abandoned { submission, .. } => Some(submission),
         }
     }
-
 }
 
 /// Retain receipt-to-input authority until host settlement commits successfully.
@@ -901,7 +900,9 @@ impl TrackedInput {
             now_ms()?,
         ) {
             Ok(_) => Ok(()),
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(()),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => {
+                Ok(())
+            }
             Err(error) => Err(InputReceiptError::Task(error)),
         }
     }

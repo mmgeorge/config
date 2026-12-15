@@ -4,12 +4,12 @@ use super::session::CodexBinding;
 use super::turn::NoticeParameters;
 use crate::error::failure;
 use crate::transport::protocol::NativeMessage;
-use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
 use forge_provider_api::session::PromptRequest;
+use forge_provider_api::{ProviderError, ProviderFailure};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -38,16 +38,13 @@ pub(super) async fn handle_native_request(
     request: &Arc<PromptRequest>,
     message: NativeMessage,
 ) -> Result<(), ProviderError> {
-    let id = message
-        .id
-        .clone()
-        .ok_or_else(|| {
-            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(
-                crate::error::CodexError::ProtocolInvariant(
-                    "native callback request omitted its JSON-RPC identity",
-                ),
-            )
-        })?;
+    let id = message.id.clone().ok_or_else(|| {
+        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(
+            crate::error::CodexError::ProtocolInvariant(
+                "native callback request omitted its JSON-RPC identity",
+            ),
+        )
+    })?;
     let method = message.method.as_str();
     let Ok(address) = crate::events::decode::NativeAddress::deserialize(&message.params) else {
         return session.rpc.lock().await.reject_request(&id).await;
@@ -147,10 +144,12 @@ pub(super) async fn handle_native_request(
                             }
                         }
                     }
-                    PermissionResponse::Deny { reason } => crate::events::decode::dynamic_tool_response(
-                        reason.unwrap_or_else(|| "The requested tool was denied.".into()),
-                        false,
-                    ),
+                    PermissionResponse::Deny { reason } => {
+                        crate::events::decode::dynamic_tool_response(
+                            reason.unwrap_or_else(|| "The requested tool was denied.".into()),
+                            false,
+                        )
+                    }
                     PermissionResponse::Cancelled => crate::events::decode::dynamic_tool_response(
                         "The requested tool was cancelled.".into(),
                         false,

@@ -93,6 +93,7 @@ pub enum ChangeKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LineStats {
     Unknown,
+    Lfs,
     Exact { added: u64, deleted: u64 },
 }
 

@@ -1,13 +1,13 @@
 //! Compact the history of an idle session.
 
+use super::CopilotProvider;
+use forge_provider_api::session::BindingId;
 use forge_provider_api::{
     CompactionResult, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
 };
-use forge_provider_api::session::BindingId;
 use forge_provider_runtime::error::failure;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use super::CopilotProvider;
 
 impl CopilotProvider {
     pub(super) async fn compact_history(

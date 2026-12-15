@@ -93,7 +93,7 @@ fn file_heading(
     let chunks = if let Some(width) = width {
         change.fitted_header(LayoutWidth::from(width), label, suffix)?
     } else {
-        let mut chunks = change.header(label, None, false);
+        let mut chunks = change.header(label, forge_diff_view::file_header::FileSummary::None);
         chunks.extend(suffix);
         chunks
     };

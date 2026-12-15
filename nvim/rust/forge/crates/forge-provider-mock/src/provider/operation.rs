@@ -149,7 +149,8 @@ pub(super) struct MockOperations {
     pub(super) thread_open: Store<SessionRequestIdentity, OpenedSession>,
     pub(super) thread_configure: Store<(BindingId, SessionConfiguration), ConfiguredSession>,
     pub(super) thread_fork: Store<SessionForkRequest, ProviderForkResult>,
-    pub(super) thread_compact: Store<(BindingId, CompactionRequest), forge_provider_api::CompactionResult>,
+    pub(super) thread_compact:
+        Store<(BindingId, CompactionRequest), forge_provider_api::CompactionResult>,
     pub(super) thread_close: Store<BindingId, ()>,
     pub(super) cancel: Store<(BindingId, CancelRequest), TurnInterruptResult>,
     pub(super) turn_start: Store<(BindingId, PromptRequestIdentity), InputAcceptance>,
@@ -190,7 +191,10 @@ impl MockOperations {
     }
 
     /// Join retained workers after native resources close; serialized shutdown observers cannot join each other.
-    pub(super) async fn join_all_except(&self, excluded: &OperationId) -> Result<(), ProviderError> {
+    pub(super) async fn join_all_except(
+        &self,
+        excluded: &OperationId,
+    ) -> Result<(), ProviderError> {
         let mut failures = Vec::new();
         if let Err(error) = self.thread_open.join_all_except(excluded).await {
             failures.push(error);

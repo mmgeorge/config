@@ -39,7 +39,9 @@ fn provider_error_message_operation_failure() {
         ProviderFailureKind::Unknown
     );
     assert!(matches!(
-        wrapped.source().and_then(|source| source.downcast_ref::<ProviderError>()),
+        wrapped
+            .source()
+            .and_then(|source| source.downcast_ref::<ProviderError>()),
         Some(ProviderError::PreparationFailed(_))
     ));
     let combined = ProviderError::Combined {
@@ -47,12 +49,13 @@ fn provider_error_message_operation_failure() {
         secondary: vec![ProviderError::NotConsumed],
     };
     let reclassified = project(&combined);
-    let retained = reclassified.source()
-    .and_then(|cause| cause.downcast_ref::<ProviderError>())
-    .and_then(|cause| match cause {
-        ProviderError::Combined { secondary, .. } => Some(secondary.len()),
-        _ => None,
-    });
+    let retained = reclassified
+        .source()
+        .and_then(|cause| cause.downcast_ref::<ProviderError>())
+        .and_then(|cause| match cause {
+            ProviderError::Combined { secondary, .. } => Some(secondary.len()),
+            _ => None,
+        });
     assert_eq!(retained, Some(1));
     assert_eq!(
         project(&ProviderError::Cancelled)

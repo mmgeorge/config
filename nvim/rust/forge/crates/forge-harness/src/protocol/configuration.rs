@@ -170,7 +170,7 @@ impl ConfigurationReceipt {
             }
             Err(
                 error @ (ExecuteCommandError::OutcomeUncommitted
-                    | ExecuteCommandError::OutcomeUncommittedWithCause(_)
+                | ExecuteCommandError::OutcomeUncommittedWithCause(_)
                 | ExecuteCommandError::ObservationLost),
             ) => {
                 receipt.state = ConfigurationState::OutcomeUnknown;

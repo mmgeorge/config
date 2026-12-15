@@ -73,7 +73,9 @@ impl WorkspaceDesign for DeclarationDesign {
 
     /// Reject submission against changed workspace sources or newly occupied destinations.
     fn check_workspace(&self, workspace: &Path) -> Result<()> {
-        self.workspace_drift(workspace)?.require_fresh().map_err(crate::HarnessError::from)
+        self.workspace_drift(workspace)?
+            .require_fresh()
+            .map_err(crate::HarnessError::from)
     }
 
     /// Inspect captures and destinations in the current workspace.
@@ -128,21 +130,25 @@ async fn resolve_submission(
     let root = workspace.to_owned();
     let settings_root = settings_root.map(Path::to_owned);
     let title = title.to_owned();
-    let mut validated =
-        deadline
-            .process(move || -> Result<_> {
-                if check_workspace {
-                    design.check_workspace(&root)?;
-                }
-                Ok(design.resolve_declarations(&root, &title, &PlanWorkspace(&root), || {
+    let mut validated = deadline
+        .process(move || -> Result<_> {
+            if check_workspace {
+                design.check_workspace(&root)?;
+            }
+            Ok(
+                design.resolve_declarations(&root, &title, &PlanWorkspace(&root), || {
                     match settings_root.as_deref() {
-                        Some(settings) => crate::checks::load_effective(&root, settings)
-                            .map_err(|source| forge_plan::PlanError::CheckSettings(Box::new(source))),
+                        Some(settings) => {
+                            crate::checks::load_effective(&root, settings).map_err(|source| {
+                                forge_plan::PlanError::CheckSettings(Box::new(source))
+                            })
+                        }
                         None => forge_checks::ConfigSnapshot::load(&root).map_err(Into::into),
                     }
-                })?)
-            })
-            .await?;
+                })?,
+            )
+        })
+        .await?;
     let preview = deadline
         .wait(crate::checks::preview_plan(workspace, validated.design()))
         .await?;

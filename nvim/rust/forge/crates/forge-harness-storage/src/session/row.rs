@@ -1,6 +1,6 @@
 //! Store session metadata and fork preparation in the caller’s transaction.
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -233,7 +233,9 @@ pub fn rename(
     opening_exchange_id: Option<&str>,
     now_ms: i64,
 ) -> Result<()> {
-    let opening = opening_exchange_id.map(crate::identity::row_id).transpose()?;
+    let opening = opening_exchange_id
+        .map(crate::identity::row_id)
+        .transpose()?;
     let updated = connection.execute(
         "UPDATE session SET name = ?2, updated_at_ms = max(updated_at_ms, ?3),
             settings = CASE WHEN ?4 IS NULL THEN json_remove(settings, '$.automatic_name_exchange_id')

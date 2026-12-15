@@ -30,16 +30,19 @@ pub async fn repair(session: &super::handle::CopilotSession) -> Result<Option<Hi
         .collect::<Vec<_>>();
     let result = crate::transport::request::typed(
         "session.history.truncate",
-        session.rpc().history().truncate(HistoryTruncateRequest { event_id }),
+        session
+            .rpc()
+            .history()
+            .truncate(HistoryTruncateRequest { event_id }),
     )
-        .await
-        .map_err(|error| {
-            super::error::sdk_failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Transport,
-                error,
-            )
-        })?;
+    .await
+    .map_err(|error| {
+        super::error::sdk_failure(
+            ProviderOperation::ThreadOpen,
+            ProviderFailureKind::Transport,
+            error,
+        )
+    })?;
     if result.events_removed == 0 {
         return Err(failure(ProviderFailureKind::Protocol));
     }
@@ -85,16 +88,19 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
     loop {
         let page = crate::transport::request::typed(
             "session.eventLog.read",
-            session.rpc().event_log().read(crate::transport::request::history_page(cursor.clone())),
+            session
+                .rpc()
+                .event_log()
+                .read(crate::transport::request::history_page(cursor.clone())),
         )
-            .await
-            .map_err(|error| {
-                super::error::sdk_failure(
-                    ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::Transport,
-                    error,
-                )
-            })?;
+        .await
+        .map_err(|error| {
+            super::error::sdk_failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Transport,
+                error,
+            )
+        })?;
         if page.cursor_status != EventsCursorStatus::Ok {
             return Err(failure(ProviderFailureKind::Protocol));
         }

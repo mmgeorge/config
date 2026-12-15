@@ -398,9 +398,11 @@ fn event_transport_error_retains_source_without_rendering_it() {
     let error = EventDeliveryError::transport(std::io::Error::other("private transport detail"));
     assert_eq!(error.to_string(), "invalid provider event transport data");
     assert!(!format!("{error:?}").contains("private transport detail"));
-    assert!(error
-        .source()
-        .unwrap()
-        .downcast_ref::<std::io::Error>()
-        .is_some());
+    assert!(
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .is_some()
+    );
 }

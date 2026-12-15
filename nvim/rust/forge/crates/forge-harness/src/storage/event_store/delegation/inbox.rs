@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use crate::error::Result;
 use crate::{
     agent::{Agent, AgentMessage, MessageOutcome},
     storage::SqliteStore,
 };
-use crate::error::Result;
 use forge_harness_storage::delegation::inbox;
 
 impl SqliteStore {

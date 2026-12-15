@@ -334,10 +334,7 @@ impl PlanReferenceIndex {
                     continue;
                 };
                 let lines = behavior.text().lines().collect::<Vec<_>>();
-                for reference in behavior
-                    .references()
-                    ?
-                {
+                for reference in behavior.references()? {
                     let key = AlgorithmLocation {
                         path: path.clone(),
                         owner: body.owner.clone(),

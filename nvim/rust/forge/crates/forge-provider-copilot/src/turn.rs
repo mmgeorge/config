@@ -377,7 +377,9 @@ impl CopilotTurnEvent {
                 inputs.extend(group.iter().cloned());
             } else {
                 let attempt = state.input_attempts.get(&submission).ok_or_else(|| {
-                    crate::CopilotError::Rejected("Copilot terminal input lacks its registered attempt".into())
+                    crate::CopilotError::Rejected(
+                        "Copilot terminal input lacks its registered attempt".into(),
+                    )
                 })?;
                 inputs.push(forge_provider_api::CoveredInput::new(
                     submission,
@@ -404,10 +406,9 @@ impl CopilotTurnEvent {
             .state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        let idle = state
-            .terminal_event
-            .as_ref()
-            .ok_or_else(|| crate::CopilotError::Rejected("Copilot idle lacks a terminal event".into()))?;
+        let idle = state.terminal_event.as_ref().ok_or_else(|| {
+            crate::CopilotError::Rejected("Copilot idle lacks a terminal event".into())
+        })?;
         let mut groups: Vec<(
             String,
             Vec<forge_provider_api::lifecycle::SubmissionId>,
@@ -419,12 +420,13 @@ impl CopilotTurnEvent {
             {
                 continue;
             }
-            let input = state
-                .input_turns
-                .get(message)
-                .ok_or_else(|| crate::CopilotError::Rejected("Copilot input lacks consumed turn identity".into()))?;
+            let input = state.input_turns.get(message).ok_or_else(|| {
+                crate::CopilotError::Rejected("Copilot input lacks consumed turn identity".into())
+            })?;
             let root = input_root(&idle.root_turns, input).ok_or_else(|| {
-                crate::CopilotError::Rejected("Copilot input has no correlated foreground start".into())
+                crate::CopilotError::Rejected(
+                    "Copilot input has no correlated foreground start".into(),
+                )
             })?;
             let terminal = match (&root.phase, idle.outcome) {
                 (RootTurnPhase::Finished { .. }, IdleOutcome::Completed) => {
@@ -470,10 +472,9 @@ impl CopilotTurnEvent {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let state = self
-                    .state
-                    .lock()
-                    .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
+                let state = self.state.lock().map_err(|_| {
+                    crate::CopilotError::Rejected("Copilot turn lock poisoned".into())
+                })?;
                 if let Some(failure) = &state.send_failure {
                     return Err(failure.clone().into());
                 }
@@ -531,7 +532,9 @@ impl CopilotTurnEvent {
             .terminal_event
             .as_ref()
             .map(|idle| idle.outcome)
-            .ok_or_else(|| crate::CopilotError::Rejected("Copilot terminal outcome is absent".into()))
+            .ok_or_else(|| {
+                crate::CopilotError::Rejected("Copilot terminal outcome is absent".into())
+            })
     }
 
     /// Get the first native idle timestamp without charging acknowledgement or cleanup waits.
@@ -542,7 +545,9 @@ impl CopilotTurnEvent {
             .terminal_event
             .as_ref()
             .map(|idle| idle.completed_at_ms)
-            .ok_or_else(|| crate::CopilotError::Rejected("Copilot terminal timestamp is absent".into()))
+            .ok_or_else(|| {
+                crate::CopilotError::Rejected("Copilot terminal timestamp is absent".into())
+            })
     }
 
     /// Register dispatch under a short state lock; native responses never hold admission serialization.
@@ -720,7 +725,8 @@ impl CopilotTurnEvent {
         {
             state.produced_output = true;
         }
-        let identity: crate::transport::wire::Identity = crate::transport::wire::fields(&event.data);
+        let identity: crate::transport::wire::Identity =
+            crate::transport::wire::fields(&event.data);
         let envelope_root = event.agent_id.is_none() && identity.parent_tool_call_id.is_none();
         let lifecycle = matches!(
             event.event_type.as_str(),
@@ -1115,11 +1121,10 @@ impl CopilotTurnEventGuard<'_> {
     {
         let pending = self.owner.admit_send(submission, None)?;
         {
-            let mut state = self
-                .owner
-                .state
-                .lock()
-                .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
+            let mut state =
+                self.owner.state.lock().map_err(|_| {
+                    crate::CopilotError::Rejected("Copilot turn lock poisoned".into())
+                })?;
             state.submission = NativeSubmission::Sent {
                 cursor,
                 prompt,
@@ -1129,11 +1134,9 @@ impl CopilotTurnEventGuard<'_> {
         }
         match send(NativeSendAuthority(self.owner)).await {
             Ok(message_id) => {
-                let mut state = self
-                    .owner
-                    .state
-                    .lock()
-                    .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
+                let mut state = self.owner.state.lock().map_err(|_| {
+                    crate::CopilotError::Rejected("Copilot turn lock poisoned".into())
+                })?;
                 if let NativeSubmission::Sent {
                     message_id: stored, ..
                 } = &mut state.submission
@@ -1331,10 +1334,9 @@ impl Drop for CopilotTurnEventGuard<'_> {
 
 /// Validate native terminal coverage while the caller holds the original turn state.
 fn terminal_coverage(state: &CopilotTurnState) -> Result<Vec<forge_provider_api::SubmissionId>> {
-    let idle = state
-        .terminal_event
-        .as_ref()
-        .ok_or_else(|| crate::CopilotError::Rejected("Copilot idle lacks a terminal event".into()))?;
+    let idle = state.terminal_event.as_ref().ok_or_else(|| {
+        crate::CopilotError::Rejected("Copilot idle lacks a terminal event".into())
+    })?;
     let covered = state
         .terminal_inputs
         .as_ref()

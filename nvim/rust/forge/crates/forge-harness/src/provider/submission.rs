@@ -5,9 +5,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use crate::error::{Context, Result, ensure};
 use super::ProviderRequest;
 use super::contract::SubmissionInvocation;
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::{DeliveryAttemptId, RecoveryToken, SubmissionId};
 use serde::Serialize;
 
@@ -224,14 +224,12 @@ impl SubmissionStore {
         {
             return Ok(submission);
         }
-        let attempt_list = self
-            .attempt_list
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("send-attempt store lock poisoned"))?;
-        let mut live = self
-            .live
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("submission registry lock poisoned"))?;
+        let attempt_list = self.attempt_list.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
+        })?;
+        let mut live = self.live.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("submission registry lock poisoned")
+        })?;
         if let Some(submission) = live.get(id).and_then(Weak::upgrade) {
             return Ok(submission);
         }
@@ -261,10 +259,9 @@ impl SubmissionStore {
         static STORE: OnceLock<Mutex<HashMap<PathBuf, Weak<SubmissionStore>>>> = OnceLock::new();
         std::fs::create_dir_all(root)?;
         let key = std::fs::canonicalize(root)?;
-        let mut store = STORE
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("submission store registry lock poisoned"))?;
+        let mut store = STORE.get_or_init(Default::default).lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("submission store registry lock poisoned")
+        })?;
         store.retain(|_, entry| entry.strong_count() > 0);
         if let Some(existing) = store.get(&key).and_then(Weak::upgrade) {
             return Ok(existing);
@@ -296,11 +293,9 @@ impl SubmissionStore {
             .get(&record.id)
             .and_then(Weak::upgrade)
         {
-            *submission
-                .record
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("submission state lock poisoned"))? =
-                Arc::clone(&record);
+            *submission.record.lock().map_err(|_| {
+                crate::error::HarnessError::Poisoned("submission state lock poisoned")
+            })? = Arc::clone(&record);
         }
         Ok(record)
     }
@@ -335,10 +330,9 @@ impl SubmissionStore {
             error: None,
         };
         let runtime = request.runtime_key()?;
-        let mut attempt_list = self
-            .attempt_list
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("send-attempt store lock poisoned"))?;
+        let mut attempt_list = self.attempt_list.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
+        })?;
         if let Some(input_id) = &record.input_message_id
             && let Some(attempt) = attempt_list.iter().rev().find(|attempt| {
                 attempt.record.input_message_id.as_ref() == Some(input_id)
@@ -409,10 +403,9 @@ impl SubmissionStore {
             dispatch_observer: Mutex::new(None),
             dispatch: Mutex::new(None),
         });
-        let mut live = self
-            .live
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("submission registry lock poisoned"))?;
+        let mut live = self.live.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("submission registry lock poisoned")
+        })?;
         live.retain(|_, entry| entry.strong_count() > 0);
         live.insert(submission.id.clone(), Arc::downgrade(&submission));
         drop(live);
@@ -440,10 +433,9 @@ impl SubmissionStore {
         session_id: &str,
         input_message_id: &str,
     ) -> Result<Option<SubmissionRecord>> {
-        let attempt_list = self
-            .attempt_list
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("send-attempt store lock poisoned"))?;
+        let attempt_list = self.attempt_list.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
+        })?;
         Ok(attempt_list
             .iter()
             .rev()
@@ -549,7 +541,6 @@ impl SubmissionStore {
             child_agent: None,
         }
     }
-
 }
 
 impl std::fmt::Debug for SubmissionStore {
@@ -711,19 +702,18 @@ impl Submission {
                 forge_provider_api::ProviderFailureKind::Protocol,
             ))
         };
-        let record = self.record().map_err(|error| invalid().with_source(error))?;
+        let record = self
+            .record()
+            .map_err(|error| invalid().with_source(error))?;
         if record.request.owner()? != scope.owner() {
             return Err(invalid());
         }
         let reporter = tracker
             .track_input(binding, scope, self.receipt_id.clone(), record.attempt_id)
             .map_err(|error| invalid().with_source(error))?;
-        *self
-            .dispatch_observer
-            .lock()
-            .map_err(|_| {
-                invalid().with_source(super::bridge::LockPoisoned("submission dispatch observer"))
-            })? = Some(tracker.observer());
+        *self.dispatch_observer.lock().map_err(|_| {
+            invalid().with_source(super::bridge::LockPoisoned("submission dispatch observer"))
+        })? = Some(tracker.observer());
         Ok(reporter)
     }
 
@@ -741,16 +731,13 @@ impl Submission {
 
     /// Admit one operation under the journal's write gate before its first native write.
     fn begin_dispatch(self: &Arc<Self>, operation: DispatchOperation) -> Result<SubmissionFlight> {
-        let _attempt_list = self
-            .store
-            .attempt_list
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("send-attempt store lock poisoned"))?;
+        let _attempt_list = self.store.attempt_list.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
+        })?;
         self.record()?.delivery.require_prepared()?;
-        let mut dispatch = self
-            .dispatch
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("submission dispatch lock poisoned"))?;
+        let mut dispatch = self.dispatch.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("submission dispatch lock poisoned")
+        })?;
         *dispatch = Some(match (*dispatch, operation) {
             (None, DispatchOperation::Prompt) => SubmissionDispatch::Prompt,
             (None, DispatchOperation::Steering) => SubmissionDispatch::Steering,
@@ -940,11 +927,9 @@ impl Submission {
         receipt: Option<RecoveryToken>,
         attempt: Option<&DeliveryAttemptId>,
     ) -> Result<()> {
-        let mut attempt_list = self
-            .store
-            .attempt_list
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("send-attempt store lock poisoned"))?;
+        let mut attempt_list = self.store.attempt_list.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
+        })?;
         let mut record = self.record()?;
         ensure!(
             attempt.is_none_or(|attempt| attempt == &record.attempt_id),
@@ -1017,7 +1002,9 @@ impl Submission {
                 .store
                 .live
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("submission registry lock poisoned"))?
+                .map_err(|_| {
+                    crate::error::HarnessError::Poisoned("submission registry lock poisoned")
+                })?
                 .get(&changed.id)
                 .and_then(Weak::upgrade);
             if let Some(submission) = live {
@@ -1174,11 +1161,9 @@ impl Submission {
         &self,
         change: impl FnOnce(&mut SubmissionRecord) -> Result<Output>,
     ) -> Result<Output> {
-        let mut attempt_list = self
-            .store
-            .attempt_list
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("send-attempt store lock poisoned"))?;
+        let mut attempt_list = self.store.attempt_list.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
+        })?;
         let mut record = self.record()?;
         let output = change(&mut record)?;
         self.store.publish(&mut attempt_list, record)?;
@@ -1342,12 +1327,17 @@ impl forge_provider_api::submission::InputReceipt for AttemptReceipt {
 /// Preserve normalized receipt failures at the persistence boundary.
 pub(crate) fn journal_failure(error: crate::error::HarnessError) -> super::ProviderError {
     if let Some(provider_error) = match error.kind() {
-        crate::error::HarnessError::ProviderError(provider_error) => Some((**provider_error).clone()),
+        crate::error::HarnessError::ProviderError(provider_error) => {
+            Some((**provider_error).clone())
+        }
         _ => None,
     } {
         return provider_error.with_source(error);
     }
-    let failure = if matches!(error.kind(), crate::error::HarnessError::ThreadOwnerError(_)) {
+    let failure = if matches!(
+        error.kind(),
+        crate::error::HarnessError::ThreadOwnerError(_)
+    ) {
         forge_provider_api::ProviderFailure::new(
             forge_provider_api::ProviderOperation::TurnStart,
             forge_provider_api::ProviderFailureKind::Protocol,
@@ -1384,13 +1374,15 @@ fn uncertain_journal_failure(error: crate::error::HarnessError) -> super::Provid
         )))
     };
     if let Some(provider_error) = match error.kind() {
-        crate::error::HarnessError::ProviderError(provider_error) => Some((**provider_error).clone()),
+        crate::error::HarnessError::ProviderError(provider_error) => {
+            Some((**provider_error).clone())
+        }
         _ => None,
     } {
         return match provider_error {
-            ProviderError::Failure { failure, message, .. } => {
-                ProviderError::from_failure(uncertain(failure), message).with_source(error)
-            }
+            ProviderError::Failure {
+                failure, message, ..
+            } => ProviderError::from_failure(uncertain(failure), message).with_source(error),
             provider_error => ProviderError::Combined {
                 primary: Box::new(persistence()),
                 secondary: vec![provider_error.with_source(error)],

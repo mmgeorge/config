@@ -3,8 +3,10 @@ use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::rpc::{CacheStatus, HostInitialize, Initialized, ShutdownResult, VersionMismatch};
 use crate::error::{Context, Result, ensure};
+use crate::router::HostRouter;
+use crate::rpc::{CacheStatus, HostInitialize, Initialized, ShutdownResult, VersionMismatch};
+use crate::runtime::{ForgeRuntime, SHUTDOWN_DEADLINE};
 use forge_protocol::credit::{Consumption, ReceiveCredit};
 use forge_protocol::frame::JsonLineReader;
 use forge_protocol::message::{Message, Request, Response};
@@ -14,8 +16,6 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout};
-use crate::router::HostRouter;
-use crate::runtime::{ForgeRuntime, SHUTDOWN_DEADLINE};
 const WRITER_STOP_DEADLINE: Duration = Duration::from_millis(100);
 /// Bounds the wait for cancelled requests and the terminal response after the connection deadline,
 /// so the host releases stdio before the editor's three-second kill instead of relying on it.
@@ -230,7 +230,7 @@ impl ConnectionHost {
         skip_all,
         fields(event_name = "ipc.connection.closed"),
         ret,
-        err(level = "error"),
+        err(level = "error")
     )]
     async fn run<Input, Output>(&self, input: Input, mut output: Output) -> Result<()>
     where
@@ -262,8 +262,11 @@ impl ConnectionHost {
         {
             let configured = self.runtime.github.configure_recovery(directory);
             if let Err(error) = configured {
-                response =
-                    Response::failure(initialize_id, "invalid_request", crate::HostError::from(error).diagnostic_message());
+                response = Response::failure(
+                    initialize_id,
+                    "invalid_request",
+                    crate::HostError::from(error).diagnostic_message(),
+                );
             }
         }
         if response.error().is_none()
@@ -271,8 +274,11 @@ impl ConnectionHost {
         {
             let configured = self.runtime.status.configure_ignored_directory(directory);
             if let Err(error) = configured {
-                response =
-                    Response::failure(initialize_id, "invalid_request", crate::HostError::from(error).diagnostic_message());
+                response = Response::failure(
+                    initialize_id,
+                    "invalid_request",
+                    crate::HostError::from(error).diagnostic_message(),
+                );
             }
         }
         if response.error().is_none()
@@ -284,7 +290,8 @@ impl ConnectionHost {
                     .reads
                     .submit(path.as_os_str().len(), move |_| {
                         forge_git::config_location::configure(&path)
-                    }).map_err(forge_git::GitError::from)?
+                    })
+                    .map_err(forge_git::GitError::from)?
                     .finish()
                     .await
                     .map_err(crate::HostError::from)
@@ -377,10 +384,14 @@ impl ConnectionHost {
                 writer.abort();
                 match writer.await {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => failures.push(error.context("Forge writer failed after editor exit")),
+                    Ok(Err(error)) => {
+                        failures.push(error.context("Forge writer failed after editor exit"))
+                    }
                     Err(error) if error.is_cancelled() => {}
-                    Err(error) => failures.push(crate::HostError::from(error)
-                        .context("collect Forge writer after editor exit")),
+                    Err(error) => failures.push(
+                        crate::HostError::from(error)
+                            .context("collect Forge writer after editor exit"),
+                    ),
                 }
             }
             if let Some(task) = match self.router.finish_status_subscription() {
@@ -393,10 +404,13 @@ impl ConnectionHost {
                 task.abort();
                 match task.await {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => failures.push(error.context("Forge status subscription failed after editor exit")),
+                    Ok(Err(error)) => failures
+                        .push(error.context("Forge status subscription failed after editor exit")),
                     Err(error) if error.is_cancelled() => {}
-                    Err(error) => failures.push(crate::HostError::from(error)
-                        .context("collect Forge status subscription after editor exit")),
+                    Err(error) => failures.push(
+                        crate::HostError::from(error)
+                            .context("collect Forge status subscription after editor exit"),
+                    ),
                 }
             }
             drop(sink);
@@ -412,9 +426,10 @@ impl ConnectionHost {
                 failures.push(error);
             }
             if let Some(root) = maintenance_root
-                && let Err(error) = reclaim_after_editor_exit(root).await {
-                    failures.push(error);
-                }
+                && let Err(error) = reclaim_after_editor_exit(root).await
+            {
+                failures.push(error);
+            }
             if let Some(error) = crate::HostError::combine_all(failures) {
                 return Err(error);
             }
@@ -487,7 +502,11 @@ impl ConnectionHost {
             {
                 connection.rejections.deliver(
                     sink,
-                    Response::failure(envelope.request.id, "invalid_request", error.diagnostic_message()),
+                    Response::failure(
+                        envelope.request.id,
+                        "invalid_request",
+                        error.diagnostic_message(),
+                    ),
                 )?;
                 continue;
             }
@@ -649,11 +668,7 @@ impl ConnectionHost {
                         }
                     }
                 } else {
-                    Response::failure(
-                        request_id,
-                        "shutdown_incomplete",
-                        render_failures(&failure),
-                    )
+                    Response::failure(request_id, "shutdown_incomplete", render_failures(&failure))
                 };
                 if let Err(error) = sink.send_terminal_response(response) {
                     failure.push(error.into());
@@ -755,9 +770,9 @@ impl ConnectionHost {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => failure.push(error.context("Forge status subscription failed")),
                 Err(error) if error.is_cancelled() => {}
-                Err(error) => {
-                    failure.push(crate::HostError::from(error).context("Forge status subscription task failed"))
-                }
+                Err(error) => failure.push(
+                    crate::HostError::from(error).context("Forge status subscription task failed"),
+                ),
             }
         }
         connection.sink.take();
@@ -769,10 +784,16 @@ impl ConnectionHost {
             match timeout(WRITER_STOP_DEADLINE, &mut writer).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(error))) => failure.push(error),
-                Ok(Err(error)) => failure.push(crate::HostError::from(error).context("Forge writer task failed during shutdown")),
+                Ok(Err(error)) => failure.push(
+                    crate::HostError::from(error)
+                        .context("Forge writer task failed during shutdown"),
+                ),
                 Err(error) => {
                     writer.abort();
-                    failure.push(crate::HostError::from(error).context("Forge writer did not stop within its cancellation deadline"));
+                    failure.push(
+                        crate::HostError::from(error)
+                            .context("Forge writer did not stop within its cancellation deadline"),
+                    );
                 }
             }
         }
@@ -902,7 +923,10 @@ fn request_failure_response(request_id: u64, error: &crate::HostError) -> Respon
     {
         return response;
     }
-    let code = if matches!(error.kind(), forge_harness::HarnessError::TranscriptProjectionFailure(_)) {
+    let code = if matches!(
+        error.kind(),
+        forge_harness::HarnessError::TranscriptProjectionFailure(_)
+    ) {
         "invalid_state"
     } else {
         forge_harness::broker::request_failure_code(error)
@@ -1005,9 +1029,7 @@ impl RejectionQueue {
         let oldest = self.pending.front().cloned();
         async move {
             match (sink, oldest) {
-                (Some(sink), Some(response)) => {
-                    sink.send_control_response_wait(response).await
-                }
+                (Some(sink), Some(response)) => sink.send_control_response_wait(response).await,
                 _ => std::future::pending().await,
             }
         }

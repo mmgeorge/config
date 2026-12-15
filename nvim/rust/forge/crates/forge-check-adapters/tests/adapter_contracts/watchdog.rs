@@ -48,5 +48,9 @@ async fn inactivity_keeps_a_failure_from_the_collected_operation() {
         panic!("expected the operation's typed source");
     };
     assert!(source.downcast_ref::<std::io::Error>().is_some());
-    assert!(Error::source(secondary.as_ref()).unwrap().is::<std::io::Error>());
+    assert!(
+        Error::source(secondary.as_ref())
+            .unwrap()
+            .is::<std::io::Error>()
+    );
 }

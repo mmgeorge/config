@@ -1,6 +1,6 @@
 //! Commit exact tool facts under the admitted turn and native item.
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, params};
 

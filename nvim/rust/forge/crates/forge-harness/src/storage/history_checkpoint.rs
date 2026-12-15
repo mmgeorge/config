@@ -45,21 +45,24 @@ impl SqliteStore {
             return Err(failure.into());
         }
         let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            super::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                Self::write_indexed_foreground_close(
-                    transaction,
-                    &self.objects,
-                    exchange,
-                    Some(&ForegroundCloseCheckpoint {
-                        checkpoint,
-                        previous_before,
-                        previous_after,
-                    }),
-                ).map_err(forge_harness_storage::StorageError::from)
-            },
-        ).map_err(crate::HarnessError::from)
+        writer
+            .commit_borrowed(
+                super::writer::WriteScope::Session(exchange.session_id.clone()),
+                |transaction| {
+                    Self::write_indexed_foreground_close(
+                        transaction,
+                        &self.objects,
+                        exchange,
+                        Some(&ForegroundCloseCheckpoint {
+                            checkpoint,
+                            previous_before,
+                            previous_after,
+                        }),
+                    )
+                    .map_err(forge_harness_storage::StorageError::from)
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 }
 

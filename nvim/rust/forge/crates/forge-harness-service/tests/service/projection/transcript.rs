@@ -1,5 +1,4 @@
 //! Drive one transcript through the same open, sync and input requests as the editor.
-use forge_harness::error::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, DocumentRevision, InputSequence, ViewId},
     input::DocumentInput,
@@ -12,6 +11,7 @@ use forge_harness::buffer::{
     projection::TranscriptAction,
     session::{PresentationOpen, PresentationReply, PresentationRequest, PresentationSync},
 };
+use forge_harness::error::{Context, Result};
 use forge_harness_service::{DocumentReply, HarnessService};
 use forge_protocol::outbound::MessageSender;
 use forge_test::Test;

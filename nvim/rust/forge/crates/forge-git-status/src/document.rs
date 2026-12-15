@@ -97,6 +97,7 @@ pub(crate) enum SourceProjection {
         complete: bool,
     },
     Unavailable(String),
+    Summary(String),
     Failed(String),
 }
 
@@ -108,7 +109,7 @@ impl SourceProjection {
             Self::Loaded {
                 complete: false, ..
             } => BodyState::Partial,
-            Self::Loaded { complete: true, .. } => BodyState::Ready,
+            Self::Loaded { complete: true, .. } | Self::Summary(_) => BodyState::Ready,
             Self::Unavailable(diagnostic) => BodyState::Unavailable(diagnostic.clone()),
             Self::Failed(diagnostic) => BodyState::Failed(diagnostic.clone()),
         }
@@ -193,6 +194,7 @@ impl StatusFile {
         };
         let stats = match stats {
             forge_git::snapshot::LineStats::Unknown => StatusStatistics::Unknown,
+            forge_git::snapshot::LineStats::Lfs => StatusStatistics::Lfs,
             forge_git::snapshot::LineStats::Exact { added, deleted } => {
                 StatusStatistics::Exact { added, deleted }
             }
@@ -205,12 +207,15 @@ impl StatusFile {
             _ => None,
         };
         let path = record.path.display_label().replace(['\n', '\r'], " ");
-        let counts = match stats {
-            StatusStatistics::Exact { added, deleted } => Some((added, deleted)),
-            _ => None,
+        use forge_diff_view::file_header::FileSummary;
+        let summary = match stats {
+            StatusStatistics::Exact { added, deleted } => FileSummary::Lines { added, deleted },
+            StatusStatistics::Lfs => FileSummary::Lfs,
+            _ if untracked => FileSummary::New,
+            _ => FileSummary::None,
         };
         StatusFile {
-            header: change.header(&path, counts, untracked),
+            header: change.header(&path, summary),
             id,
             section,
             change: change.name(),

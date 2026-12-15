@@ -258,9 +258,9 @@ impl AdapterProcess {
                 if bytes.last() == Some(&b'\r') {
                     bytes.pop();
                 }
-                return String::from_utf8(bytes)
-                    .map(Some)
-                    .map_err(|error| AdapterError::protocol_source("process stdout is not UTF-8", error));
+                return String::from_utf8(bytes).map(Some).map_err(|error| {
+                    AdapterError::protocol_source("process stdout is not UTF-8", error)
+                });
             }
             if self.pending.len() > LINE_LIMIT {
                 return Err(AdapterError::Protocol(
@@ -273,7 +273,9 @@ impl AdapterProcess {
                 None => {
                     return String::from_utf8(std::mem::take(&mut self.pending))
                         .map(Some)
-                        .map_err(|error| AdapterError::protocol_source("process stdout is not UTF-8", error));
+                        .map_err(|error| {
+                            AdapterError::protocol_source("process stdout is not UTF-8", error)
+                        });
                 }
             }
         }

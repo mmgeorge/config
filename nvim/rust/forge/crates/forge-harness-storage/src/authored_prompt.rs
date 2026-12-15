@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use forge_exchange::input::{InputAttachment, PromptDraft};
 
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub use forge_exchange::input::PromptId;
@@ -85,7 +85,11 @@ fn read_draft(snapshot: &Connection, id: PromptId) -> Result<PromptDraft> {
         .prepare_cached("SELECT path FROM attachment WHERE prompt_id = ?1 ORDER BY ordinal")?;
     let attachments = statement
         .query_map([id.get()], |row| row.get::<_, String>(0))?
-        .map(|row| Ok(PathBuf::from(InputAttachment::try_from(PathBuf::from(row?))?)))
+        .map(|row| {
+            Ok(PathBuf::from(InputAttachment::try_from(PathBuf::from(
+                row?,
+            ))?))
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(PromptDraft { text, attachments })
 }

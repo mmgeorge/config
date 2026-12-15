@@ -503,7 +503,9 @@ mod tests {
 
         let formerly_classified_by_message =
             GitError::Rejected("worktree metadata changed during observation".into());
-        assert!(!transient_observation_failure(&formerly_classified_by_message));
+        assert!(!transient_observation_failure(
+            &formerly_classified_by_message
+        ));
         assert!(!transient_observation_failure(&GitError::Rejected(
             "unrelated failure".into()
         )));

@@ -185,7 +185,7 @@ impl ConversionSession {
                 .any(|supported| label.eq_ignore_ascii_case(supported));
             if !supported {
                 return Ok(ConversionResult::Unavailable(
-                    ContentUnavailable::UnsupportedEncoding,
+                    ContentUnavailable::UnsupportedEncoding(bytes.len()),
                 ));
             }
             if !label.eq_ignore_ascii_case(b"UTF-8") {
@@ -246,7 +246,9 @@ impl ConversionSession {
                 ToGitOutcome::Unchanged(_) => None,
                 ToGitOutcome::Buffer(converted) => Some(converted.to_vec()),
                 ToGitOutcome::Process(_) => {
-                    crate::error::bail!("canonical conversion unexpectedly selected an external process")
+                    crate::error::bail!(
+                        "canonical conversion unexpectedly selected an external process"
+                    )
                 }
             }
         };

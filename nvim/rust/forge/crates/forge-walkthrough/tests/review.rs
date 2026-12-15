@@ -1,6 +1,5 @@
 use std::{fs, sync::Arc};
 
-use forge_walkthrough::error::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
@@ -12,6 +11,7 @@ use forge_git::{
     test_support::{init_repository, set_identity, stage_and_commit},
 };
 use forge_syntax::syntax::SourceAnalysis;
+use forge_walkthrough::error::{Context, Result};
 use forge_walkthrough::walkthrough::WalkthroughService;
 
 /// Follow a rendered annotation back to the original file after the excerpt skips its first row.
@@ -118,5 +118,8 @@ fn open_target(
             }
         }
     }
-    Err(forge_walkthrough::WalkthroughError::Rejected(format!("missing target in {:?}", snapshot.document)))
+    Err(forge_walkthrough::WalkthroughError::Rejected(format!(
+        "missing target in {:?}",
+        snapshot.document
+    )))
 }

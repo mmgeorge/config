@@ -596,7 +596,9 @@ impl TryFrom<RawCheckRunContext> for CheckRunContext {
                 .definitions
                 .iter_mut()
                 .find(|definition| &definition.id == id)
-                .ok_or_else(|| crate::error::rejected!("task scope names an unknown check: {id}"))?;
+                .ok_or_else(|| {
+                    crate::error::rejected!("task scope names an unknown check: {id}")
+                })?;
             crate::error::ensure!(
                 scope.supports(definition.category),
                 "task scope is incompatible with check {id}"
@@ -829,10 +831,9 @@ impl TryFrom<CheckRun> for PreparedCheckRun {
         let commands = std::mem::take(&mut run.commands)
             .into_iter()
             .map(|mut command| {
-                let context = command
-                    .context
-                    .take()
-                    .ok_or_else(|| crate::error::rejected!("legacy command has no execution context"))?;
+                let context = command.context.take().ok_or_else(|| {
+                    crate::error::rejected!("legacy command has no execution context")
+                })?;
                 Ok(command.map_context(|_| context))
             })
             .collect::<crate::error::Result<Vec<_>>>()?;

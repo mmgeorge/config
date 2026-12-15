@@ -1,10 +1,10 @@
 use super::{Client, initialize, service, settled};
-use forge_harness::error::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     width::WidthProfile,
 };
 use forge_harness::buffer::session::PresentationRequest;
+use forge_harness::error::{Context, Result};
 use forge_harness::{exchange::ExchangeState, session::SessionStore, storage::SqliteStore};
 use forge_test::Test;
 use std::time::Duration;

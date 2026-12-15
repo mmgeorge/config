@@ -1,5 +1,5 @@
-use crate::storage::SqliteStore;
 use crate::error::Result;
+use crate::storage::SqliteStore;
 use forge_harness_storage::retention::sweep;
 
 impl SqliteStore {
@@ -29,10 +29,9 @@ impl SqliteStore {
         sweep::validate_directory(&version_root)?;
         let plan_files = self.event_plan_files()?;
         let candidates = candidates.into_iter().map(|(session, cleanup)| {
-            (
-                session,
-                move || cleanup().map_err(forge_harness_storage::StorageError::from),
-            )
+            (session, move || {
+                cleanup().map_err(forge_harness_storage::StorageError::from)
+            })
         });
         sweep::sweep(
             &mut self.connection,
@@ -40,8 +39,11 @@ impl SqliteStore {
             candidates,
             super::graph::task_checkpoints,
             |session, plan, revision| {
-                plan_files.remove_unreachable_submitted_revision(session, plan, revision).map_err(forge_harness_storage::StorageError::from)
+                plan_files
+                    .remove_unreachable_submitted_revision(session, plan, revision)
+                    .map_err(forge_harness_storage::StorageError::from)
             },
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 }

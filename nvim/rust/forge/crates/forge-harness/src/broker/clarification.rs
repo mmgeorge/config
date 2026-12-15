@@ -59,10 +59,9 @@ impl HarnessBroker {
                 if let Some(owner) = owner_by_exchange.get(question.exchange_id.as_str()) {
                     owner.clone()
                 } else {
-                    let presentation = self
-                        .presentation
-                        .lock()
-                        .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+                    let presentation = self.presentation.lock().map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?;
                     let owner = presentation
                         .resident_exchange(&question.exchange_id)
                         .map(TimelineOwner::exchange)

@@ -600,7 +600,20 @@ impl DisplayCursor {
     /// Groups nearby edits while omitting ordinary context outside each group.
     /// Structural context and unchanged rows between grouped edits remain visible.
     pub fn new(diff: AnalysisHandle, context: usize) -> Self {
-        let group = group_hunks(&diff, context);
+        let mut group = group_hunks(&diff, context);
+        // A display-only payload is reviewed as one file. Keep the raw edit identities
+        // and bounded row delivery without advertising separately selectable hunks.
+        if diff.source().display_only() && group.len() > 1 {
+            let last = group.last().expect("multiple groups");
+            let (old_end, new_end, raw_end) =
+                (last.old_lines.end, last.new_lines.end, last.raw_range.end);
+            group.truncate(1);
+            let first = &mut group[0];
+            first.old_lines.end = old_end;
+            first.new_lines.end = new_end;
+            first.raw_range.end = raw_end;
+            first.raw_ids = diff.hunks().iter().map(|hunk| hunk.id).collect();
+        }
         Self {
             diff,
             group: Arc::new(group),

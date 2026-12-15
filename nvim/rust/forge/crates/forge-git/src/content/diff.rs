@@ -6,7 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::error::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, ensure};
+use forge_diff::body::DiffContent;
 use forge_syntax::source::{Representation, SourceIdentity, SourcePair, SourceVersion};
 
 use super::{
@@ -21,6 +22,21 @@ use crate::{
 struct LfsPointer {
     object: gix::ObjectId,
     size: usize,
+}
+
+enum Side {
+    Text(SourceVersion),
+    Binary(usize),
+    MissingPayload(usize),
+}
+
+impl Side {
+    fn size(&self) -> usize {
+        match self {
+            Self::Text(source) => source.bytes().len(),
+            Self::Binary(size) | Self::MissingPayload(size) => *size,
+        }
+    }
 }
 
 impl LfsPointer {
@@ -75,7 +91,7 @@ impl LfsPointer {
     }
 
     /// Read only a locally stored payload and verify its size and SHA-256 before text decoding.
-    fn read(&self, storage: &Path, check: &mut dyn FnMut() -> Result<()>) -> Result<SourceVersion> {
+    fn read(&self, storage: &Path, check: &mut dyn FnMut() -> Result<()>) -> Result<Side> {
         check()?;
         let object = self.object.to_string();
         let path = storage
@@ -101,7 +117,7 @@ impl LfsPointer {
             let mut file = match options.open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    bail!("LFS content not downloaded: {object}")
+                    return Ok(Side::MissingPayload(self.size));
                 }
                 Err(error) => return Err(error).context("open local LFS content"),
             };
@@ -122,32 +138,36 @@ impl LfsPointer {
             identity.content_hash.as_slice() == self.object.as_bytes(),
             "LFS object SHA-256 mismatch: {object}"
         );
-        SourceVersion::new(bytes, Representation::DisplayOnly)
-            .context("LFS payload is not supported UTF-8 text")
+        match SourceVersion::new(bytes, Representation::DisplayOnly) {
+            Ok(source) => Ok(Side::Text(source)),
+            Err(
+                forge_syntax::source::SourceError::Binary
+                | forge_syntax::source::SourceError::UnsupportedEncoding(_),
+            ) => Ok(Side::Binary(self.size)),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
 impl RepositoryState {
-    /// Resolve local LFS text for display without changing canonical acquisition or executing filters.
-    ///
-    /// Both selected sides belong to `path`; absent sides represent additions or deletions.
-    /// Non-LFS attributes return `None`. Missing payloads, unsupported pointers or text, failed
-    /// integrity checks, and invalidated reads return errors without publishing a source pair.
-    pub async fn lfs_diff_sources(
+    /// Read a display comparison, expanding verified LFS pointers only from local storage.
+    pub async fn diff_content(
         self: &Arc<Self>,
         store: &RepositoryStore,
-        path: RepositoryPath,
+        paths: [RepositoryPath; 2],
         sources: [Option<ContentSource>; 2],
-    ) -> Result<RepositoryRead<Option<SourcePair>>> {
-        let input_bytes =
-            sources
+    ) -> Result<RepositoryRead<DiffContent>> {
+        let input_bytes = sources.iter().flatten().try_fold(
+            paths
                 .iter()
-                .flatten()
-                .try_fold(path.retained_bytes(), |total, source| {
-                    total
-                        .checked_add(source.retained_bytes())
-                        .context("LFS input accounting overflow")
-                })?;
+                .map(RepositoryPath::retained_bytes)
+                .sum::<usize>(),
+            |total, source| {
+                total
+                    .checked_add(source.retained_bytes())
+                    .context("diff input accounting overflow")
+            },
+        )?;
         let worker = Arc::clone(self);
         let generation = self.generation();
         store
@@ -163,16 +183,19 @@ impl RepositoryState {
                         }
                         ensure!(
                             started.elapsed() < Duration::from_secs(30),
-                            "LFS content acquisition exceeded 30-second deadline"
+                            "diff content acquisition exceeded 30-second deadline"
                         );
                         Ok(())
                     };
                     let mut session =
                         ConversionSession::new(&mut local, &worker.identity, &mut check)?;
-                    if !session.is_lfs(&local, &worker.identity, &path, &mut check)? {
-                        session.verify(&mut local, &worker.identity, &mut check)?;
-                        return Ok(None);
-                    }
+                    let old_lfs =
+                        session.is_lfs(&local, &worker.identity, &paths[0], &mut check)?;
+                    let new_lfs = if paths[0] == paths[1] {
+                        old_lfs
+                    } else {
+                        session.is_lfs(&local, &worker.identity, &paths[1], &mut check)?
+                    };
                     let configured = local
                         .config_snapshot()
                         .string("lfs.storage")
@@ -183,10 +206,33 @@ impl RepositoryState {
                             .unwrap_or_else(|| "lfs".into()),
                     );
                     let [old, new] = sources;
-                    let old = read_side(&mut local, &worker, old, &storage, &mut check)?;
-                    let new = read_side(&mut local, &worker, new, &storage, &mut check)?;
+                    let old = read_side(
+                        &mut local,
+                        &worker,
+                        old,
+                        old_lfs.then_some(storage.as_path()),
+                        &mut check,
+                    )?;
+                    let new = read_side(
+                        &mut local,
+                        &worker,
+                        new,
+                        new_lfs.then_some(storage.as_path()),
+                        &mut check,
+                    )?;
                     session.verify(&mut local, &worker.identity, &mut check)?;
-                    Ok(Some(SourcePair { old, new }))
+                    let (before, after) = (old.size(), new.size());
+                    Ok(match (old, new) {
+                        (Side::Binary(_), _) | (_, Side::Binary(_)) => {
+                            DiffContent::Binary { before, after }
+                        }
+                        (Side::MissingPayload(_), _) | (_, Side::MissingPayload(_)) => {
+                            DiffContent::MissingPayload { before, after }
+                        }
+                        (Side::Text(old), Side::Text(new)) => {
+                            DiffContent::Text(SourcePair { old, new })
+                        }
+                    })
                 },
             )
             .await
@@ -238,20 +284,23 @@ fn read_side(
     local: &mut gix::Repository,
     repository: &RepositoryState,
     source: Option<ContentSource>,
-    storage: &Path,
+    storage: Option<&Path>,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<SourceVersion> {
+) -> Result<Side> {
+    let representation = if storage.is_some() {
+        Representation::DisplayOnly
+    } else {
+        Representation::GitCanonical
+    };
     let Some(source) = source else {
-        return Ok(SourceVersion::empty(Representation::DisplayOnly));
+        return Ok(Side::Text(SourceVersion::empty(representation)));
     };
     let source = match source {
-        ContentSource::Worktree { path, .. } => ContentSource::Worktree {
+        ContentSource::Worktree { path, .. } if storage.is_some() => ContentSource::Worktree {
             path,
             conversion: WorktreeConversion::Raw,
         },
-        source @ (ContentSource::Object(_)
-        | ContentSource::IndexStage { .. }
-        | ContentSource::Supplied(_)) => source,
+        source => source,
     };
     local.objects.ignore_replacements = true;
     let content = match super::acquire(
@@ -265,15 +314,23 @@ fn read_side(
     )? {
         ContentResult::Ready(content) => content.source,
         ContentResult::Failed(error) => return Err(error),
-        ContentResult::Binary => bail!("LFS source is binary; only text LFS diffs are supported"),
-        ContentResult::Missing => bail!("LFS diff source is missing"),
-        ContentResult::Unavailable(reason) => bail!("LFS source unavailable: {reason:?}"),
+        ContentResult::Binary(size)
+        | ContentResult::Unavailable(super::ContentUnavailable::UnsupportedEncoding(size)) => {
+            return Ok(Side::Binary(size));
+        }
+        ContentResult::Missing => return Ok(Side::Text(SourceVersion::empty(representation))),
+        ContentResult::Unavailable(reason) => {
+            return Err(super::SourceUnavailable(format!("source unavailable: {reason:?}")).into());
+        }
+    };
+    let Some(storage) = storage else {
+        return Ok(Side::Text(content));
     };
     if let Some(pointer) = LfsPointer::parse(content.text())? {
         return pointer.read(storage, check);
     }
-    Ok(SourceVersion::new(
+    Ok(Side::Text(SourceVersion::new(
         content.bytes().to_vec(),
         Representation::DisplayOnly,
-    )?)
+    )?))
 }

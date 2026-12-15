@@ -17,7 +17,9 @@ pub(super) fn mcp_launches(
     launches
         .iter()
         .map(|launch| {
-            if launch.name == crate::tools::permission::HOST_TOOL_SERVER || !names.insert(&launch.name) {
+            if launch.name == crate::tools::permission::HOST_TOOL_SERVER
+                || !names.insert(&launch.name)
+            {
                 return Err(ProviderError::failure(
                     operation,
                     forge_provider_api::ProviderFailureKind::Rejected,

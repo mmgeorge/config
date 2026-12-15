@@ -1,7 +1,7 @@
 //! Allocate and release private runtime profiles.
 
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
 use forge_provider_api::session::{ResourceLease, SessionRequest};
+use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
 use forge_provider_runtime::error::{LockUnpoisoned, failure};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

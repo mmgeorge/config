@@ -1,5 +1,5 @@
-use crate::{document::TranscriptChange, presentation::OpenPresentation};
 use crate::error::{Context, Result};
+use crate::{document::TranscriptChange, presentation::OpenPresentation};
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_exchange::timeline::order::DisplayOrder;
 use std::{

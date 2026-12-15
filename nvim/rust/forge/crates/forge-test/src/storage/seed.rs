@@ -1,9 +1,9 @@
 //! Arrange recovery states in disposable history without running external commands.
 use super::archive;
 use crate::Test;
-use forge_harness::{error::Result, ensure};
 use forge_checks::CheckState;
 use forge_harness::exchange::Exchange;
+use forge_harness::{ensure, error::Result};
 use forge_harness_storage::{
     check::{CheckOwner, record},
     exchange::ExchangeOwner,

@@ -609,10 +609,9 @@ impl PlanFileStore {
         let directory = self.plan_dir(session_id, plan_id);
         fs::create_dir_all(&directory)?;
         let key = fs::canonicalize(&directory)?;
-        let mut gates = GATES
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate registry poisoned"))?;
+        let mut gates = GATES.get_or_init(Default::default).lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("plan mutation gate registry poisoned")
+        })?;
         if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
             return Ok(gate);
         }
@@ -1122,7 +1121,8 @@ impl PlanFileStore {
             )?;
             return Ok(review.into_parts());
         }
-        let (document, rendered, checksum) = self.persist_review_draft_locked(session_id, review)?;
+        let (document, rendered, checksum) =
+            self.persist_review_draft_locked(session_id, review)?;
         let revision_directory = self.plan_dir(session_id, plan_id).join("revisions");
         fs::create_dir_all(&revision_directory)?;
         let stem = format!("submitted-{revision:04}");
@@ -1345,7 +1345,8 @@ impl PlanFileStore {
         let path = self
             .plan_dir(session_id, &revision.document.plan_id)
             .join("working.json");
-        let (document, rendered, checksum) = self.persist_review_draft_locked(session_id, revision)?;
+        let (document, rendered, checksum) =
+            self.persist_review_draft_locked(session_id, revision)?;
         let (retained, _) = review_annotation::relocate_annotations(before, &rendered, annotation);
         if !retained.is_empty() {
             review_annotation::ReviewAnnotationStore::open(path.clone(), digest(&fs::read(path)?))?

@@ -73,7 +73,10 @@ impl OwnedCheckCompletion {
                             forge_protocol::contract::SessionEventName::ProviderEvent,
                             ProviderErrorEvent {
                                 kind: "error",
-                                text: format!("Automatic checks failed: {}", crate::broker::display_error_chain(&error)),
+                                text: format!(
+                                    "Automatic checks failed: {}",
+                                    crate::broker::display_error_chain(&error)
+                                ),
                             },
                         )
                         .expect("provider error contains only text"),

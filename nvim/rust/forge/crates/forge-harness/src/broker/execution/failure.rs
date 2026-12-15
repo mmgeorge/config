@@ -277,7 +277,9 @@ impl AdmissionCleanupJob {
                                 .await
                                 .context("admission checkpoint worker failed")
                                 .and_then(|result| {
-                                    result.map(Box::new).map_err(crate::error::HarnessError::from)
+                                    result
+                                        .map(Box::new)
+                                        .map_err(crate::error::HarnessError::from)
                                 }),
                         ),
                         None => None,
@@ -391,13 +393,14 @@ impl HarnessBroker {
                 error.kind(),
                 crate::error::HarnessError::ProviderError(provider_error)
                     if provider_error.is_clean_cancellation()
-            ))
-        {
+            )) {
             TurnCancelled.into()
         } else {
             error
         };
-        if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) && transaction.collection.is_none() {
+        if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_))
+            && transaction.collection.is_none()
+        {
             transaction.collection = Some(ForegroundCollection::Cancel(
                 crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed,
             ));
@@ -467,8 +470,10 @@ impl HarnessBroker {
     /// exchange's native turn through its scope and failure settlement later commits that turn's
     /// ticket. Every other failure closes the engine.
     pub(crate) fn collects_exchange_scope(original: &crate::error::HarnessError) -> bool {
-        matches!(original.kind(), crate::error::HarnessError::TurnCancelled(_))
-            || matches!(original.kind(), crate::error::HarnessError::ToolTimeout(_))
+        matches!(
+            original.kind(),
+            crate::error::HarnessError::TurnCancelled(_)
+        ) || matches!(original.kind(), crate::error::HarnessError::ToolTimeout(_))
     }
 
     /// Commit a scoped-collected invocation's settlement after failure settlement drains.
@@ -522,9 +527,9 @@ impl HarnessBroker {
                 )))
             }
             Err(error) => {
-                failure
-                    .secondary
-                    .push(crate::HarnessError::from(error).context("prepare collected settlement commit"));
+                failure.secondary.push(
+                    crate::HarnessError::from(error).context("prepare collected settlement commit"),
+                );
                 Ok(None)
             }
         }
@@ -635,14 +640,17 @@ impl HarnessBroker {
                         error.kind(),
                         crate::error::HarnessError::ProviderError(provider_error)
                             if provider_error.is_clean_cancellation()
-                    )
-                {
+                    ) {
                     TurnCancelled.into()
                 } else {
                     error
                 };
                 if let Some(failure) = &mut admission.failure {
-                    if matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_)) && matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) {
+                    if matches!(
+                        failure.original.kind(),
+                        crate::error::HarnessError::TurnCancelled(_)
+                    ) && matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_))
+                    {
                         return Ok(ForegroundAction::Wait);
                     }
                     failure
@@ -681,7 +689,9 @@ impl HarnessBroker {
                 admission,
             } => {
                 if let Some(failure) = &mut admission.failure {
-                    failure.secondary.push(error.context("additional foreground failure"));
+                    failure
+                        .secondary
+                        .push(error.context("additional foreground failure"));
                     Ok(ForegroundAction::Wait)
                 } else {
                     self.fail_foreground(transaction, error)
@@ -729,8 +739,10 @@ impl HarnessBroker {
                 .secondary
                 .push(error.context("record rejected input"));
         }
-        if matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_))
-            && let Err(error) = staged.submission.cancel()
+        if matches!(
+            failure.original.kind(),
+            crate::error::HarnessError::TurnCancelled(_)
+        ) && let Err(error) = staged.submission.cancel()
         {
             failure
                 .secondary
@@ -811,11 +823,15 @@ impl HarnessBroker {
                     .as_mut()
                     .context("failed staged baseline lost its exchange")?;
                 if let Err(error) = collected {
-                    failure
-                        .secondary
-                        .push(crate::HarnessError::from(error).context("collect failed admission baseline"));
+                    failure.secondary.push(
+                        crate::HarnessError::from(error)
+                            .context("collect failed admission baseline"),
+                    );
                 }
-                let cancelled = matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_));
+                let cancelled = matches!(
+                    failure.original.kind(),
+                    crate::error::HarnessError::TurnCancelled(_)
+                );
                 staged.exchange.set_awaiting_input(false);
                 self.retire_stopped_questions(Some(&staged.exchange.id))?;
                 staged.exchange.finalization_error =
@@ -846,7 +862,9 @@ impl HarnessBroker {
             let applied = if runtime.exchange_id == staged.exchange.id {
                 self.finish_initial_checkpoint(&mut runtime, &mut staged.exchange, checkpoint)
             } else {
-                Err(crate::error::HarnessError::Rejected("staged checkpoint crossed exchange ownership".to_string()))
+                Err(crate::error::HarnessError::Rejected(
+                    "staged checkpoint crossed exchange ownership".to_string(),
+                ))
             };
             self.exchange_runtime = Some(runtime);
             if let Err(error) = applied {
@@ -874,8 +892,10 @@ impl HarnessBroker {
         if failure.admission_checkpoint_pending {
             return Ok(ForegroundAction::Wait);
         }
-        if matches!(failure.original.kind(), crate::error::HarnessError::TurnRetracted(_))
-            && staged.exchange.execution_started_at_ms().is_none()
+        if matches!(
+            failure.original.kind(),
+            crate::error::HarnessError::TurnRetracted(_)
+        ) && staged.exchange.execution_started_at_ms().is_none()
             && matches!(
                 staged.submission.record()?.delivery,
                 crate::provider::submission::SendAttemptState::Prepared
@@ -899,7 +919,10 @@ impl HarnessBroker {
             return self.prepare_foreground_failure_publication(admission);
         }
         if !staged.exchange.is_finished() && failure.admission_baseline_failed {
-            let outcome = if matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_)) {
+            let outcome = if matches!(
+                failure.original.kind(),
+                crate::error::HarnessError::TurnCancelled(_)
+            ) {
                 crate::exchange::ExchangeOutcome::Cancelled
             } else {
                 crate::exchange::ExchangeOutcome::Failed
@@ -927,7 +950,10 @@ impl HarnessBroker {
             }
         }
         if !staged.exchange.is_finished() && !failure.admission_baseline_failed {
-            let outcome = if matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_)) {
+            let outcome = if matches!(
+                failure.original.kind(),
+                crate::error::HarnessError::TurnCancelled(_)
+            ) {
                 crate::exchange::ExchangeOutcome::Cancelled
             } else {
                 crate::exchange::ExchangeOutcome::Failed
@@ -961,7 +987,8 @@ impl HarnessBroker {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    staged.exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
+                    staged.exchange.finalization_error =
+                        Some(crate::broker::display_error_chain(&error));
                     if let Some(outcome) = staged.exchange.finalization_outcome()
                         && let Err(save) =
                             self.finish_failed_exchange(&mut staged.exchange, outcome)
@@ -1162,8 +1189,11 @@ impl HarnessBroker {
         if restores_prompt && admission.owner_collection_pending() {
             return Ok(ForegroundAction::Wait);
         }
-        let restoration_authorized =
-            matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_)) && failure.cleanup.is_none() && restores_prompt;
+        let restoration_authorized = matches!(
+            failure.original.kind(),
+            crate::error::HarnessError::TurnCancelled(_)
+        ) && failure.cleanup.is_none()
+            && restores_prompt;
         let never_consumed = if restoration_authorized
             && matches!(failure.baseline_cleanup, FailureBaselinePhase::Unexamined)
             && let Some(submission) = &transaction.request.submission
@@ -1184,7 +1214,10 @@ impl HarnessBroker {
                 && never_consumed.is_none()
                 && matches!(failure.baseline_cleanup, FailureBaselinePhase::Unexamined)
         });
-        let cancelled = matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_));
+        let cancelled = matches!(
+            failure.original.kind(),
+            crate::error::HarnessError::TurnCancelled(_)
+        );
         let (baseline_blocked, baseline_committed) =
             transaction
                 .state
@@ -1288,7 +1321,10 @@ impl HarnessBroker {
         if failure.checkpoint_pending {
             return Ok(ForegroundAction::Wait);
         }
-        if matches!(failure.original.kind(), crate::error::HarnessError::TurnRetracted(_)) {
+        if matches!(
+            failure.original.kind(),
+            crate::error::HarnessError::TurnRetracted(_)
+        ) {
             failure.checkpoint_done = true;
         }
         if !failure.checkpoint_done {
@@ -1296,7 +1332,10 @@ impl HarnessBroker {
             if interaction.record().is_finished() {
                 failure.checkpoint_done = true;
             } else {
-                let outcome = if matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_)) {
+                let outcome = if matches!(
+                    failure.original.kind(),
+                    crate::error::HarnessError::TurnCancelled(_)
+                ) {
                     crate::exchange::ExchangeOutcome::Cancelled
                 } else {
                     crate::exchange::ExchangeOutcome::Failed
@@ -1368,7 +1407,9 @@ impl HarnessBroker {
                         {
                             self.host_settlement.end_settlement(&scope);
                         }
-                        interaction.append_checkpoint_diagnostic(crate::broker::display_error_chain(&error));
+                        interaction.append_checkpoint_diagnostic(
+                            crate::broker::display_error_chain(&error),
+                        );
                         if let Some(outcome) = interaction.record().finalization_outcome()
                             && let Err(save) = interaction.finish_failed_exchange(self, outcome)
                         {
@@ -1396,7 +1437,10 @@ impl HarnessBroker {
             // Accepted prompts no longer have an admission rejection to refresh their
             // presentation. Publish the settled exchange through the same ordered
             // failure delivery before releasing its foreground owner.
-            if !matches!(failure.original.kind(), crate::error::HarnessError::TurnRetracted(_)) {
+            if !matches!(
+                failure.original.kind(),
+                crate::error::HarnessError::TurnRetracted(_)
+            ) {
                 let interaction = transaction.state.interaction.record();
                 let patch = (|| {
                     let exchange = self
@@ -1457,7 +1501,9 @@ impl HarnessBroker {
                 }
                 Ok(Err(error)) => error,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    crate::error::HarnessError::Rejected("child interrupt ended without reporting".to_owned())
+                    crate::error::HarnessError::Rejected(
+                        "child interrupt ended without reporting".to_owned(),
+                    )
                 }
             };
             failure
@@ -1534,7 +1580,9 @@ impl HarnessBroker {
                 ));
             }
             Ok(BaselineDisposition::Retained) => {}
-            Err(error) => failure.secondary.push(error.context("collect failed baseline or roll back cancelled native turn")),
+            Err(error) => failure
+                .secondary
+                .push(error.context("collect failed baseline or roll back cancelled native turn")),
         }
         self.advance_foreground_failure(dispatch)
     }
@@ -1636,7 +1684,10 @@ impl HarnessBroker {
                 .push(error.context("restore question state"));
         }
         if let Some(failure) = &mut admission.failure
-            && matches!(failure.original.kind(), crate::error::HarnessError::TurnRetracted(_))
+            && matches!(
+                failure.original.kind(),
+                crate::error::HarnessError::TurnRetracted(_)
+            )
             && !failure.retraction_prepared
         {
             failure.retraction_waiting = true;
@@ -1663,9 +1714,13 @@ impl HarnessBroker {
                 // A requested cancellation, retraction, or reconfiguration restart succeeded at
                 // what it asked for, so the transcript's cancelled heading reports it and no
                 // error diagnostic does.
-                if matches!(failure.original.kind(), crate::error::HarnessError::TurnRetracted(_))
-                    || matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_))
-                {
+                if matches!(
+                    failure.original.kind(),
+                    crate::error::HarnessError::TurnRetracted(_)
+                ) || matches!(
+                    failure.original.kind(),
+                    crate::error::HarnessError::TurnCancelled(_)
+                ) {
                     effects
                 } else {
                     let diagnostic = crate::broker::publication::DiagnosticView {
@@ -1777,7 +1832,9 @@ impl HarnessBroker {
                     if let Some(document) = document {
                         self.presentation
                             .lock()
-                            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                            .map_err(|_| {
+                                crate::HarnessError::Poisoned("session presentation lock poisoned")
+                            })?
                             .retract_submission(&document, token)
                     } else {
                         Ok(Some(publication::SubmissionUpdate {
@@ -1840,9 +1897,7 @@ impl HarnessBroker {
             .context("failure state missing")?;
         match result {
             Ok(events) => admission.events.extend(events),
-            Err(error) => failure
-                .secondary
-                .push(error.context("failure publication")),
+            Err(error) => failure.secondary.push(error.context("failure publication")),
         }
         Ok(ForegroundAction::WaitForPublicationDrain)
     }
@@ -1931,12 +1986,12 @@ impl HarnessBroker {
             },
             TurnTransaction::Done(_) | TurnTransaction::Transitioning => None,
         };
-        if !restarting
-            && let Some(permit) = failed_task
-        {
-            let _ = self
-                .task_controller
-                .observe_foreground_failure(&mut self.store, &permit, self.clock.now_ms())?;
+        if !restarting && let Some(permit) = failed_task {
+            let _ = self.task_controller.observe_foreground_failure(
+                &mut self.store,
+                &permit,
+                self.clock.now_ms(),
+            )?;
         }
         let settlement = match &*dispatch {
             TurnTransaction::Running { transaction, .. }
@@ -2000,7 +2055,10 @@ impl HarnessBroker {
                     )
                     .expect("retracted prompt contains only text"),
                 )
-            } else if matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_)) {
+            } else if matches!(
+                failure.original.kind(),
+                crate::error::HarnessError::TurnCancelled(_)
+            ) {
                 Some(Response::failure(
                     admission.request.id,
                     if admission.owner_collection_restarts() {

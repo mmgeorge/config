@@ -99,14 +99,21 @@ pub fn path_starts_with(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
-fn command_pattern_score(pattern: &str, invocation: &CommandInvocation) -> Result<Option<usize>, PermissionEvaluationError> {
+fn command_pattern_score(
+    pattern: &str,
+    invocation: &CommandInvocation,
+) -> Result<Option<usize>, PermissionEvaluationError> {
     if let Some(exact) = pattern.strip_prefix(EXACT_COMMAND_PREFIX) {
         let tokens = command_token_list(exact)?;
-        return Ok((!tokens.is_empty() && tokens == invocation.token_list)
-            .then_some(tokens.len() * 2 + 1));
+        return Ok(
+            (!tokens.is_empty() && tokens == invocation.token_list).then_some(tokens.len() * 2 + 1)
+        );
     }
     let pattern_token_list = command_token_list(pattern)?;
-    Ok(super::command_adapter::pattern_score(&pattern_token_list, invocation))
+    Ok(super::command_adapter::pattern_score(
+        &pattern_token_list,
+        invocation,
+    ))
 }
 
 fn qualified_pattern_score(pattern: &str, target: &str) -> Option<usize> {
@@ -119,7 +126,11 @@ fn qualified_pattern_score(pattern: &str, target: &str) -> Option<usize> {
     (pattern == target).then_some(pattern.len() * 2 + 1)
 }
 
-fn path_pattern_score(pattern: &str, target: &str, workspace: &Path) -> Result<Option<usize>, PermissionEvaluationError> {
+fn path_pattern_score(
+    pattern: &str,
+    target: &str,
+    workspace: &Path,
+) -> Result<Option<usize>, PermissionEvaluationError> {
     if pattern == "*" {
         return Ok(Some(0));
     }
@@ -131,8 +142,10 @@ fn path_pattern_score(pattern: &str, target: &str, workspace: &Path) -> Result<O
     } else {
         workspace.join(pattern.trim_start_matches("./"))
     };
-    let root = normalized_path(&root).ok_or(super::directory::ResolvePathError::EscapesFilesystemRoot)?;
-    let target = normalized_path(Path::new(target)).ok_or(super::directory::ResolvePathError::EscapesFilesystemRoot)?;
+    let root =
+        normalized_path(&root).ok_or(super::directory::ResolvePathError::EscapesFilesystemRoot)?;
+    let target = normalized_path(Path::new(target))
+        .ok_or(super::directory::ResolvePathError::EscapesFilesystemRoot)?;
     let score = root.components().count();
     if path_starts_with(&target, &root) {
         return Ok(Some(score));
@@ -190,14 +203,19 @@ impl CompiledPermissionDocument {
                 let explicit_deny = invocation.is_some() && *decision == PermissionDecision::Deny;
                 let exact = invocation.is_some() && pattern.starts_with(EXACT_COMMAND_PREFIX);
                 let rank = (score, explicit_deny, exact);
-                if best.as_ref().is_none_or(|(previous, _, _)| rank >= *previous) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(previous, _, _)| rank >= *previous)
+                {
                     best = Some((rank, *decision, pattern.as_str()));
                 }
             }
         }
-        Ok(best.map_or((PermissionDecision::Ask, None), |(_, decision, pattern)| {
-            (decision, Some(pattern))
-        }))
+        Ok(
+            best.map_or((PermissionDecision::Ask, None), |(_, decision, pattern)| {
+                (decision, Some(pattern))
+            }),
+        )
     }
 
     /// Match one reported file path under the execution workspace's saved rules.
@@ -228,7 +246,8 @@ impl CompiledPermissionDocument {
             return Err(CommandAnalysisError {
                 shell: shell.unwrap_or_default(),
                 failure,
-            }.into());
+            }
+            .into());
         }
         invocation_list
             .iter()

@@ -54,16 +54,18 @@ async fn local_lfs_diff_uses_shared_and_configured_storage_without_filters() {
                 conversion: forge_git::content::WorktreeConversion::GitCanonical,
             },
         ] {
-            let source = repository
-                .lfs_diff_sources(
+            let forge_git::content::DiffContent::Text(source) = repository
+                .diff_content(
                     &store,
-                    path("source.ts"),
+                    ["source.ts"; 2].map(path),
                     [Some(ContentSource::Object(old_object)), Some(current)],
                 )
                 .await
                 .unwrap()
                 .value
-                .unwrap();
+            else {
+                panic!("expected hydrated text")
+            };
             assert_eq!(source.old.text(), "const value = 1;\n");
             assert_eq!(source.new.text(), "const value = 2;\n");
             assert_eq!(
@@ -92,14 +94,14 @@ async fn local_lfs_diff_uses_shared_and_configured_storage_without_filters() {
         canonical_worktree,
         ContentResult::Unavailable(ContentUnavailable::ExternalFilter)
     ));
-    assert!(
+    assert!(matches!(
         repository
-            .lfs_diff_sources(&store, path("normal.txt"), [None, None])
+            .diff_content(&store, ["normal.txt"; 2].map(path), [None, None])
             .await
             .unwrap()
-            .value
-            .is_none()
-    );
+            .value,
+        forge_git::content::DiffContent::Text(_)
+    ));
 }
 
 /// Report missing, corrupt, binary, and malformed LFS inputs rather than rendering pointer text.
@@ -147,15 +149,34 @@ async fn local_lfs_diff_reports_unavailable_and_invalid_payloads() {
             _ => {}
         }
         let object = local.write_blob(pointer.as_bytes()).unwrap().detach();
-        let error = repository
-            .lfs_diff_sources(
+        let result = repository
+            .diff_content(
                 &store,
-                path("source.ts"),
+                ["source.ts"; 2].map(path),
                 [Some(ContentSource::Object(object)), None],
             )
-            .await
-            .err()
-            .expect("invalid LFS content must fail");
+            .await;
+        if scenario == "missing" {
+            assert!(matches!(
+                result.unwrap().value,
+                forge_git::content::DiffContent::MissingPayload {
+                    before: 3,
+                    after: 0
+                }
+            ));
+            continue;
+        }
+        if matches!(scenario, "binary" | "encoding") {
+            assert!(matches!(
+                result.unwrap().value,
+                forge_git::content::DiffContent::Binary {
+                    before: 3,
+                    after: 0
+                }
+            ));
+            continue;
+        }
+        let error = result.err().expect("invalid LFS content must fail");
         assert!(
             format!("{error:#}").contains(diagnostic),
             "{scenario}: {error:#}"
@@ -173,16 +194,18 @@ async fn empty_lfs_payload_and_missing_side_render_as_empty_text() {
     let repository = store.open(root.to_owned()).await.unwrap().unwrap();
     let (empty, _) = support::lfs_pointer(&root.join(".git/lfs"), b"");
     let object = local.write_blob(empty.as_bytes()).unwrap().detach();
-    let source = repository
-        .lfs_diff_sources(
+    let forge_git::content::DiffContent::Text(source) = repository
+        .diff_content(
             &store,
-            path("source.ts"),
+            ["source.ts"; 2].map(path),
             [None, Some(ContentSource::Object(object))],
         )
         .await
         .unwrap()
         .value
-        .unwrap();
+    else {
+        panic!("expected empty text")
+    };
     assert!(source.old.text().is_empty() && source.new.text().is_empty());
 }
 
@@ -264,10 +287,10 @@ async fn worktree_reads_distinguish_binary_unsupported_encoding_and_absent_files
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
     let read = |name: &str| read_source(&repository, &store, raw_worktree(name));
-    assert!(matches!(read("binary").await, ContentResult::Binary));
+    assert!(matches!(read("binary").await, ContentResult::Binary(_)));
     assert!(matches!(
         read("encoding").await,
-        ContentResult::Unavailable(ContentUnavailable::UnsupportedEncoding)
+        ContentResult::Unavailable(ContentUnavailable::UnsupportedEncoding(_))
     ));
     assert!(matches!(read("missing").await, ContentResult::Missing));
     assert!(matches!(

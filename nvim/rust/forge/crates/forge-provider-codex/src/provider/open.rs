@@ -69,11 +69,9 @@ impl CodexProvider {
         }
         validate_model_selection(&request.configuration.model)?;
         let security = CodexSecurity::new(&request.configuration.access)?;
-        let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|source| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown)
-                    .with_source(source)
-            })?;
+        let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
+            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown).with_source(source)
+        })?;
         let session_scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
         };
@@ -180,11 +178,10 @@ impl CodexProvider {
                 result => break result?,
             }
         };
-        let mut result = result
-            .map_err(|source| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
-                    .with_source(source)
-            })?;
+        let mut result = result.map_err(|source| {
+            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
+                .with_source(source)
+        })?;
         let thread_id = result
             .thread
             .as_ref()
@@ -194,8 +191,8 @@ impl CodexProvider {
             .map(str::to_owned)
             .or_else(|| resume.as_ref().map(|id| id.as_str().to_owned()))
             .ok_or_else(|| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
-        let session_id = forge_provider_api::ProviderSessionId::try_from(thread_id)
-            .map_err(|source| {
+        let session_id =
+            forge_provider_api::ProviderSessionId::try_from(thread_id).map_err(|source| {
                 failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
                     .with_source(source)
             })?;
@@ -303,8 +300,7 @@ impl CodexProvider {
             Ok(binding) => binding,
             Err(primary) => {
                 return Err(
-                    match crate::operation::cleanup(self.collect_open_operation(&operation)).await
-                    {
+                    match crate::operation::cleanup(self.collect_open_operation(&operation)).await {
                         Ok(()) => primary,
                         Err(secondary) => combine_primary(primary, secondary),
                     },
@@ -454,7 +450,6 @@ pub(super) async fn initialize_connection(
     command: &[String],
     operation: ProviderOperation,
 ) -> Result<forge_provider_api::version::ValidatedRuntime, ProviderError> {
-    
     async {
         let initialized = rpc
             .request::<Initialization>("initialize", requests::Initialize::FORGE, operation)

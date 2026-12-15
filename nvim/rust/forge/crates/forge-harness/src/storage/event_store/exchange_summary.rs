@@ -118,13 +118,16 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
         ) = group.definitions;
         (summary.check_case_passed_count, summary.check_case_count) = group.cases;
     }
-    summary.write_row(connection).map_err(crate::HarnessError::from)
+    summary
+        .write_row(connection)
+        .map_err(crate::HarnessError::from)
 }
 
 impl SqliteStore {
     /// Test whether this session has a settled summary for the exact exchange.
     pub fn has_exchange_summary(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
-        persisted::has_exchange_summary(&self.connection, session_id, exchange_id).map_err(crate::HarnessError::from)
+        persisted::has_exchange_summary(&self.connection, session_id, exchange_id)
+            .map_err(crate::HarnessError::from)
     }
 }
 

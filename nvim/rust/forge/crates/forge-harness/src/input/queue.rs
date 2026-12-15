@@ -135,7 +135,7 @@ impl SessionInputQueue {
         let state = self
             .state
             .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
         let snapshot = &state.snapshot;
         if snapshot.suspended || snapshot.control_operation_id.as_deref() != Some(hold) {
             return Ok(false);
@@ -166,7 +166,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         let mut update = InputUpdate::default();
         for index in (0..mutation.messages().len()).rev() {
@@ -230,10 +230,9 @@ impl SessionInputQueue {
             "input operation identity is required"
         );
         let request = serde_json::to_string(&operation)?;
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         if let Some((original, receipt)) = retained.operation.get(&operation.id) {
             ensure!(original == &request, "input operation identity was reused");
             return Ok(receipt.replay(&retained.snapshot));
@@ -544,10 +543,9 @@ impl SessionInputQueue {
     }
 
     pub fn suspend(&self, suspended: bool, operation_id: Option<&str>) -> Result<InputUpdate> {
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         mutation.set_suspended(suspended);
         mutation.set_control(operation_id.map(str::to_owned));
@@ -592,10 +590,9 @@ impl SessionInputQueue {
         &self,
         operation_id: &str,
     ) -> Result<Option<InputUpdate>> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut state = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         let mut update = InputUpdate {
             operation_id: Some(operation_id.to_owned()),
             ..Default::default()
@@ -636,10 +633,9 @@ impl SessionInputQueue {
         exchange: &mut crate::exchange::Exchange,
         input_ids: &[crate::exchange::command::InputId],
     ) -> Result<InputUpdate> {
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         ensure!(
             !retained.snapshot.suspended && exchange.is_waiting(),
             "steering transfer no longer eligible"
@@ -648,9 +644,9 @@ impl SessionInputQueue {
             .journal
             .as_ref()
             .map(|journal| {
-                journal
-                    .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected("input journal lock poisoned".to_owned()))
+                journal.lock().map_err(|_| {
+                    crate::error::HarnessError::Rejected("input journal lock poisoned".to_owned())
+                })
             })
             .transpose()?;
         let mut update = InputUpdate::default();
@@ -765,10 +761,9 @@ impl SessionInputQueue {
         if unsent.is_empty() {
             return Ok(());
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut state = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         let mut mutation = QueueMutation::new(&mut state.snapshot);
         let mut update = InputUpdate::default();
         let mut restored = Vec::new();
@@ -809,7 +804,9 @@ impl SessionInputQueue {
         if let Some(journal) = &self.journal {
             journal
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected("input journal lock poisoned".to_owned()))?
+                .map_err(|_| {
+                    crate::error::HarnessError::Rejected("input journal lock poisoned".to_owned())
+                })?
                 .retire_unsent_steering(restored.iter().map(|(id, _)| *id))?;
         }
         mutation.commit();
@@ -829,10 +826,9 @@ impl SessionInputQueue {
         _interrupted: Option<&forge_provider_api::SubmissionId>,
         discard_queued: bool,
     ) -> Result<InputUpdate> {
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         let mut update = InputUpdate::default();
         if let Some(submissions) = &self.submissions {
@@ -956,10 +952,9 @@ impl SessionInputQueue {
         &self,
         operation_id: &str,
     ) -> Result<Option<InputUpdate>> {
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         if retained.snapshot.suspended {
             return Ok(None);
         }
@@ -1008,10 +1003,9 @@ impl SessionInputQueue {
         guard: InputDeliveryGuard<'_>,
         stop: Option<&str>,
     ) -> Result<Option<InputUpdate>> {
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         let Some(index) = retained
             .snapshot
             .messages
@@ -1123,10 +1117,9 @@ impl SessionInputQueue {
         route: InputRoute,
         steering_order: bool,
     ) -> Result<Option<InputClaim>> {
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         let snapshot = &retained.snapshot;
         let Some(index) = snapshot
             .messages
@@ -1256,10 +1249,9 @@ impl SessionInputQueue {
         error: Option<String>,
         intent: Option<InputIntent>,
     ) -> Result<Option<InputUpdate>> {
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
+        let mut retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
         let Some(index) = retained
             .snapshot
             .messages

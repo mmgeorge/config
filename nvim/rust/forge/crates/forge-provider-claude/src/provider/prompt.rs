@@ -1,16 +1,16 @@
 //! Admit a root prompt and follow the native turn through settlement.
 
-use super::{ClaudeProvider, ClaudeBinding};
+use super::configure::{configure_model, validate_configuration};
+use super::error::unanswered_interrupt;
+use super::history::{history_tip, reconcile_or_release_stopped_input};
+use super::input::{DeliveryTurn, deliver_input, user_text};
+use super::interrupt::{INTERRUPT_GRACE, withdraw_unanswered_request};
 use super::operation::OperationRecord;
 use super::turn::{
     ActiveExecution, ClaudeTurnDriver, PromptInvocation, collect_invocation, covered_inputs,
     record_ledger_turn,
 };
-use super::interrupt::{INTERRUPT_GRACE, withdraw_unanswered_request};
-use super::history::{reconcile_or_release_stopped_input, history_tip};
-use super::input::{DeliveryTurn, deliver_input, user_text};
-use super::configure::{validate_configuration, configure_model};
-use super::error::unanswered_interrupt;
+use super::{ClaudeBinding, ClaudeProvider};
 use crate::recovery::RepairIntent;
 use crate::transport::wire::stdin::UserInput;
 use forge_provider_api::retained_operation::Interruption;
@@ -19,7 +19,9 @@ use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
     ProviderPhase,
 };
-use forge_provider_runtime::error::{LockUnpoisoned, failure, reject_before_dispatch, with_cleanup};
+use forge_provider_runtime::error::{
+    LockUnpoisoned, failure, reject_before_dispatch, with_cleanup,
+};
 use forge_provider_runtime::pending_input::PendingInput;
 use std::sync::Arc;
 use tokio::sync::Mutex;

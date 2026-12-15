@@ -1,6 +1,6 @@
 //! Persist the per-turn context measurements a resident exchange collected.
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, params};
 

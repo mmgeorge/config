@@ -122,7 +122,10 @@ pub struct WriterPanic(std::sync::Mutex<Box<dyn std::any::Any + Send>>);
 impl WriterPanic {
     /// Inspect the payload type without exposing its contents to diagnostics.
     pub fn is<T: 'static>(&self) -> bool {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is::<T>()
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is::<T>()
     }
 }
 
@@ -1090,7 +1093,9 @@ mod tests {
         let mut files = Files::open(TestStorage(root.path().to_owned()))?;
         files.file = Some(File::open(&files.path).unwrap());
 
-        let error = files.write_record(0, "session", "example", &()).unwrap_err();
+        let error = files
+            .write_record(0, "session", "example", &())
+            .unwrap_err();
         assert!(error.is_diagnostic());
         let TraceError::Combined { primary, secondary } = error else {
             panic!("expected failures from both trace destinations");

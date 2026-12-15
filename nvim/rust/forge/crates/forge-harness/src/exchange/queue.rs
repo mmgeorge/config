@@ -233,11 +233,7 @@ impl CommandQueue {
         self.publications = Some(publications);
     }
     /// Fence admission and terminate pending observers when committed output cannot be retained.
-    pub(super) fn retention_failed(
-        &mut self,
-        session: &str,
-        step: u64,
-    ) {
+    pub(super) fn retention_failed(&mut self, session: &str, step: u64) {
         tracing::error!(session, step, "command retention failed");
         if matches!(
             *self.availability.borrow(),
@@ -515,16 +511,11 @@ impl CommandQueue {
     }
 
     /// Notify disconnected response observers that this exact durable result can be read once.
-    fn publish_completion(
-        &self,
-        record: &CommandRecord,
-        session: &str,
-        step: u64,
-    ) {
+    fn publish_completion(&self, record: &CommandRecord, session: &str, step: u64) {
         let Some(publications) = &self.publications else {
             return;
         };
-            if let Err(error) = publications.publish_batch(vec![
+        if let Err(error) = publications.publish_batch(vec![
             forge_protocol::message::SessionEvent::new(
                 session.into(),
                 forge_protocol::contract::SessionEventName::CommandCompleted,
@@ -534,9 +525,9 @@ impl CommandQueue {
                 },
             )
             .expect("session notification is serializable"),
-            ]) {
-                tracing::error!(step, error = %error, command_id = record.request.id.as_str(), "command completion publication failed");
-            }
+        ]) {
+            tracing::error!(step, error = %error, command_id = record.request.id.as_str(), "command completion publication failed");
+        }
     }
 
     /// Terminate live observation after a failed write; never require a second failing write.
@@ -606,11 +597,7 @@ impl CommandQueue {
     }
 
     /// Close admission after a storage failure without pretending the rejected wait committed.
-    fn storage_failed(
-        &mut self,
-        error: CommandJournalError,
-        reply: CommandReply,
-    ) {
+    fn storage_failed(&mut self, error: CommandJournalError, reply: CommandReply) {
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
         let failure = ExecuteCommandError::OutcomeUncommittedWithCause(std::sync::Arc::new(error));
@@ -646,18 +633,13 @@ pub(super) struct QueuedCommand {
 
 impl QueuedCommand {
     /// End live observation while retaining the command and its in-flight resource ownership.
-    fn lose_observation(
-        &mut self,
-    ) {
+    fn lose_observation(&mut self) {
         for waiter in self.waiters.drain(..) {
             let _ = waiter.send(Err(ExecuteCommandError::OutcomeUncommitted));
         }
     }
     /// Notify each attached observer after the journal proves the terminal outcome.
-    fn notify(
-        self,
-        record: CommandRecord,
-    ) -> Result<(), CommandJournalError> {
+    fn notify(self, record: CommandRecord) -> Result<(), CommandJournalError> {
         let Some(completion) = record.completion() else {
             self.fail_observers(ExecuteCommandError::ObservationLost);
             return Err(CommandJournalError::NotActive);
@@ -669,10 +651,7 @@ impl QueuedCommand {
     }
 
     /// Release observers after storage failure without retrying the unavailable journal per waiter.
-    fn fail_observers(
-        self,
-        error: ExecuteCommandError,
-    ) {
+    fn fail_observers(self, error: ExecuteCommandError) {
         for reply in self.waiters {
             let _ = reply.send(Err(error.clone()));
         }

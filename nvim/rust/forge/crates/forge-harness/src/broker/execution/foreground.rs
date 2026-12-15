@@ -400,7 +400,9 @@ impl TurnTransaction {
                 }
             }
             Self::Done(_) => crate::error::bail!("settled foreground dispatch cannot be polled"),
-            Self::Transitioning => crate::error::bail!("foreground dispatch is transferring ownership"),
+            Self::Transitioning => {
+                crate::error::bail!("foreground dispatch is transferring ownership")
+            }
         }
     }
 }

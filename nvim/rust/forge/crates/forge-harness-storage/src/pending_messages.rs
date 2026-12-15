@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use forge_provider_api::forge::AgentMessage;
 use rusqlite::{Connection, OptionalExtension, params};

@@ -26,10 +26,7 @@ pub struct ExcerptCache {
     pub code: HashMap<MarkdownCodeSource, CodeCaptures>,
     fragment_owner: HashMap<BlockId, BlockId>,
     fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
-    failure: HashMap<
-        BlockId,
-        HashMap<LinkedCodeFence, Arc<dyn std::error::Error + Send + Sync>>,
-    >,
+    failure: HashMap<BlockId, HashMap<LinkedCodeFence, Arc<dyn std::error::Error + Send + Sync>>>,
     pub math: HashMap<BlockId, HashMap<String, String>>,
     /// Suggestion targets for settled response blocks, resolved from the prompt
     /// of the exchange that owns each response.
@@ -334,8 +331,7 @@ pub async fn declaration_context(
     };
     let source_row = |row: usize, text: &str| -> Result<ContextRow> {
         let mut metadata = BlockMetadata::default();
-        forge_diff_view::projection::append_syntax_row(&mut metadata, &syntax, row, 0, text)
-            ?;
+        forge_diff_view::projection::append_syntax_row(&mut metadata, &syntax, row, 0, text)?;
         for span in &mut metadata.visible_decoration {
             span.priority = span.priority.saturating_add(20);
         }

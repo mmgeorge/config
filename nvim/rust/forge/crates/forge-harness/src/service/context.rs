@@ -1,10 +1,10 @@
 use super::SessionController;
 use crate::broker::{Clock, SystemClock};
+use crate::error::{Context, Result, ensure};
 use crate::provider::{Provider, ProviderCatalogRequest, mcp};
 use crate::session::{ContextRead, ContextUsage};
 use crate::settings::SessionResources;
 use crate::storage::HistoryReader;
-use crate::error::{Context, Result, ensure};
 use forge_protocol::message::{Request, Response};
 use forge_protocol::outbound::MessageSender;
 use forge_provider_api::BindingId;
@@ -127,7 +127,9 @@ pub(super) async fn respond(
 }
 
 /// Read the current binding's accounting and retained transcript evidence.
-pub(super) async fn inspect(controller: &SessionController) -> crate::error::Result<ContextSnapshot> {
+pub(super) async fn inspect(
+    controller: &SessionController,
+) -> crate::error::Result<ContextSnapshot> {
     let provider = controller.provider_handle();
     let request = controller.catalog_request.read().await.clone();
     let last_usage = controller.observer.context_usage()?;

@@ -78,7 +78,8 @@ impl SqliteStore {
                 },
             )
         })
-        .await?.map_err(crate::HarnessError::from)
+        .await?
+        .map_err(crate::HarnessError::from)
     }
 
     /// Save a composer draft for recall independently of queue ownership.

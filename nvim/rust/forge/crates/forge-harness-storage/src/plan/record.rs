@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::{Connection, Row, params};
 
 use super::{PlanRow, PlanState};
@@ -156,9 +156,8 @@ mod tests {
             crate::bail!("missing plan state context");
         };
         assert_eq!(message, "decode plan lifecycle state");
-        let crate::StorageError::Sqlite(
-            rusqlite::Error::FromSqlConversionFailure(_, _, source),
-        ) = *source
+        let crate::StorageError::Sqlite(rusqlite::Error::FromSqlConversionFailure(_, _, source)) =
+            *source
         else {
             crate::bail!("expected SQLite conversion failure");
         };

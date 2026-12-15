@@ -105,7 +105,10 @@ impl AnnotationSession for ReviewAnnotationStore {
     }
 
     /// Rebuild display ranges without collapsing repeated semantic targets.
-    fn reanchor(&mut self, current: &super::PlanNavigationIndex) -> forge_plan_review::error::Result<()> {
+    fn reanchor(
+        &mut self,
+        current: &super::PlanNavigationIndex,
+    ) -> forge_plan_review::error::Result<()> {
         let mut updated = self.annotation.to_vec();
         for annotation in &mut updated {
             let anchor = annotation
@@ -123,14 +126,21 @@ impl AnnotationSession for ReviewAnnotationStore {
         Ok(())
     }
 
-    fn replace(&mut self, annotation: Vec<ReviewAnnotation>) -> forge_plan_review::error::Result<()> {
+    fn replace(
+        &mut self,
+        annotation: Vec<ReviewAnnotation>,
+    ) -> forge_plan_review::error::Result<()> {
         let annotation = AnnotationSet::new(annotation)?;
         let source = super::review_source::read_source(&self.source_path)?;
         if digest(&source) != self.source_digest {
-            return Err(forge_plan_review::PlanReviewError::Rejected("physical plan source changed before saving annotations".into()));
+            return Err(forge_plan_review::PlanReviewError::Rejected(
+                "physical plan source changed before saving annotations".into(),
+            ));
         }
         if read_optional_review_file(&self.path)? != self.saved {
-            return Err(forge_plan_review::PlanReviewError::Rejected("plan annotations changed in another review".into()));
+            return Err(forge_plan_review::PlanReviewError::Rejected(
+                "plan annotations changed in another review".into(),
+            ));
         }
         let replacement = serde_json::to_vec(&SavedAnnotation {
             source_digest: self.source_digest.clone(),
@@ -143,7 +153,10 @@ impl AnnotationSession for ReviewAnnotationStore {
     }
 
     /// Capture planner feedback without prefixing generated context to an authored skill selector.
-    fn feedback_input(&self, annotation: &ReviewAnnotation) -> forge_plan_review::error::Result<PlanAnnotationInput> {
+    fn feedback_input(
+        &self,
+        annotation: &ReviewAnnotation,
+    ) -> forge_plan_review::error::Result<PlanAnnotationInput> {
         let mut input = annotation.source.clone();
         input.attachments.clone_from(&annotation.attachments);
         if input.body.trim().is_empty() && !input.attachments.is_empty() {

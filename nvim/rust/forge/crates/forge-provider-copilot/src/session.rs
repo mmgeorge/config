@@ -266,7 +266,7 @@ pub async fn open(
                     ) => crate::CopilotError::from(super::error::sdk_failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::SessionMissing,
-                            error,
+                        error,
                     )),
                     _ => error.into(),
                 })
@@ -331,11 +331,7 @@ pub async fn open(
         Ok(session)
     }
     .await;
-    result.map_err(|error| {
-        error
-            .into_provider()
-            .unwrap_or_else(startup_failure)
-    })
+    result.map_err(|error| error.into_provider().unwrap_or_else(startup_failure))
 }
 
 /// Keep only SDK-provided message text from a failed native open.
@@ -379,17 +375,17 @@ pub(super) async fn confirm_isolated_instructions(
         "session.options.update",
         session.inner.rpc().options().update(patch),
     )
-        .await
-        .map_err(|error| {
-            ProviderError::from_failure(
-                ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Policy)
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Preparation,
-                        forge_provider_api::FailureDisposition::Invalidated,
-                    ),
-                super::error::sdk_message(&error).map(str::to_owned),
-            )
-        })?;
+    .await
+    .map_err(|error| {
+        ProviderError::from_failure(
+            ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Policy)
+                .at_phase(
+                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::FailureDisposition::Invalidated,
+                ),
+            super::error::sdk_message(&error).map(str::to_owned),
+        )
+    })?;
     if !result.success {
         return Err(ProviderError::from(
             ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Policy)

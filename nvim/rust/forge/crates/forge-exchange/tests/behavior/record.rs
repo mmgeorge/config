@@ -36,7 +36,11 @@ fn started(name: &str) -> (Exchange, forge_provider_api::TurnAddress) {
     (exchange, address)
 }
 
-pub(super) fn finish_turn(exchange: &mut Exchange, address: &forge_provider_api::TurnAddress, at: i64) {
+pub(super) fn finish_turn(
+    exchange: &mut Exchange,
+    address: &forge_provider_api::TurnAddress,
+    at: i64,
+) {
     let outcome = forge_exchange::turn::TurnOutcome::Completed {
         stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
     };
@@ -79,7 +83,9 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> forge_exchange::erro
     let before = exchange.clone();
     for result in [
         Ok((false, false)),
-        Err(forge_exchange::ExchangeError::Rejected("start write failed".into())),
+        Err(forge_exchange::ExchangeError::Rejected(
+            "start write failed".into(),
+        )),
     ] {
         let rejected = exchange.edit(&address.scope)?.apply_start(
             &address,
@@ -101,13 +107,18 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> forge_exchange::erro
     }
     let mut edit = exchange.edit(&address.scope)?;
     assert!(matches!(
-        edit.apply_start(&address, &start, None, |_, _| Ok::<_, forge_exchange::ExchangeError>((true, false)))?,
+        edit.apply_start(&address, &start, None, |_, _| Ok::<
+            _,
+            forge_exchange::ExchangeError,
+        >((true, false)))?,
         ExchangeChange::Started {
             resumed_steering: false
         }
     ));
     assert!(matches!(
-        edit.apply_start::<forge_exchange::ExchangeError>(&address, &start, None, |_, _| panic!("duplicate start"))?,
+        edit.apply_start::<forge_exchange::ExchangeError>(&address, &start, None, |_, _| panic!(
+            "duplicate start"
+        ))?,
         ExchangeChange::Unchanged
     ));
     Ok(())
@@ -267,8 +278,8 @@ fn consumption(exchange: &Exchange, id: &str) -> InputConsumption {
 }
 
 #[test]
-fn pending_checks_keep_steering_with_the_request_until_the_complete_results() -> forge_exchange::error::Result<()>
-{
+fn pending_checks_keep_steering_with_the_request_until_the_complete_results()
+-> forge_exchange::error::Result<()> {
     let (mut exchange, original) = started("original");
     let runs = ["build", "test"];
     completed_response(
@@ -368,7 +379,8 @@ fn replaced_response_yields_to_the_first_streaming_text() -> forge_exchange::err
 }
 
 #[test]
-fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> forge_exchange::error::Result<()> {
+fn continuation_keeps_the_previous_answer_until_its_checks_arrive()
+-> forge_exchange::error::Result<()> {
     let (mut exchange, first) = started("first");
     let result = |run: &str, complete| InputIntent::User {
         content: forge_exchange::input::UserInputContent::CheckResult {
@@ -710,7 +722,8 @@ fn rejected_first_tool_event_leaves_the_item_unadmitted() -> forge_exchange::err
 
 /// Reject each durable transition and verify that its retry still changes the original call.
 #[test]
-fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> forge_exchange::error::Result<()> {
+fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> forge_exchange::error::Result<()>
+{
     let (mut exchange, turn) = started("first");
     let call = forge_exchange::turn::ToolAddress {
         turn,
@@ -740,7 +753,9 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> forge_exchange
             .edit(&call.turn.scope)?
             .apply_tool(&call, &event, 8, |_, edit| {
                 assert!(matches!(edit, ToolEdit::Lifecycle(_)));
-                Err(forge_exchange::ExchangeError::Rejected("rejected tool write".into()))
+                Err(forge_exchange::ExchangeError::Rejected(
+                    "rejected tool write".into(),
+                ))
             });
         assert_eq!(rejected.unwrap_err().to_string(), "rejected tool write");
         assert_eq!(exchange, before);
@@ -751,13 +766,18 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> forge_exchange
         assert!(matches!(
             exchange
                 .edit(&call.turn.scope)?
-                .apply_tool(&call, &event, 9, |_, _| Ok::<_, forge_exchange::ExchangeError>(()))?,
+                .apply_tool(&call, &event, 9, |_, _| Ok::<
+                    _,
+                    forge_exchange::ExchangeError,
+                >(()))?,
             ExchangeChange::Tool(ToolEdit::Lifecycle(_))
         ));
         assert!(matches!(
             exchange
                 .edit(&call.turn.scope)?
-                .apply_tool::<forge_exchange::ExchangeError>(&call, &event, 10, |_, _| panic!("duplicate write"))?,
+                .apply_tool::<forge_exchange::ExchangeError>(&call, &event, 10, |_, _| panic!(
+                    "duplicate write"
+                ))?,
             ExchangeChange::Unchanged
         ));
     }
@@ -768,7 +788,8 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> forge_exchange
 }
 
 #[test]
-fn running_tool_index_preserves_ties_and_detached_owners_after_reload() -> forge_exchange::error::Result<()> {
+fn running_tool_index_preserves_ties_and_detached_owners_after_reload()
+-> forge_exchange::error::Result<()> {
     use forge_provider_api::ToolOutcome;
     use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 
@@ -971,7 +992,9 @@ fn rejected_question_feedback_restores_the_input_tail() -> forge_exchange::error
     let error = exchange
         .commit_question_feedback("feedback".into(), question.clone(), 2, |staged| {
             assert!(staged.has_input_node(&prompt));
-            Err::<(), _>(forge_exchange::ExchangeError::Rejected("feedback rejected".into()))
+            Err::<(), _>(forge_exchange::ExchangeError::Rejected(
+                "feedback rejected".into(),
+            ))
         })
         .unwrap_err();
     assert_eq!(error.to_string(), "feedback rejected");
@@ -1021,7 +1044,9 @@ fn stop_receipt_owns_only_messages_still_streaming() -> forge_exchange::error::R
         assert_eq!(turn.messages()[1].state(), MessageState::Interrupted);
         assert_eq!(ids[0], turn.messages()[1].id());
         assert!(turns.next().is_none());
-        Err::<(), _>(forge_exchange::ExchangeError::Rejected("Stop write refused".into()))
+        Err::<(), _>(forge_exchange::ExchangeError::Rejected(
+            "Stop write refused".into(),
+        ))
     });
     assert_eq!(error.unwrap_err().to_string(), "Stop write refused");
     assert_eq!(exchange, before);
@@ -1029,7 +1054,8 @@ fn stop_receipt_owns_only_messages_still_streaming() -> forge_exchange::error::R
 }
 
 #[test]
-fn checkpoint_finish_restores_running_execution_on_commit_failure() -> forge_exchange::error::Result<()> {
+fn checkpoint_finish_restores_running_execution_on_commit_failure()
+-> forge_exchange::error::Result<()> {
     let running = || -> forge_exchange::error::Result<Exchange> {
         let (mut exchange, address) = started("first");
         exchange.observe_event(
@@ -1069,7 +1095,9 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> forge_exc
             forge_exchange::turn::MessageState::Interrupted
         );
         assert!(staged.has_final_assistant());
-        Err::<(), _>(forge_exchange::ExchangeError::Rejected("checkpoint write refused".into()))
+        Err::<(), _>(forge_exchange::ExchangeError::Rejected(
+            "checkpoint write refused".into(),
+        ))
     });
     assert_eq!(failure.unwrap_err().to_string(), "checkpoint write refused");
     assert_eq!(exchange, before);
@@ -1081,7 +1109,9 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> forge_exc
 
     let mut expected = running()?;
     expected.finish(ExchangeOutcome::Failed, 9)?;
-    exchange.commit_finish(ExchangeOutcome::Failed, 9, |_, _| Ok::<_, forge_exchange::ExchangeError>(()))?;
+    exchange.commit_finish(ExchangeOutcome::Failed, 9, |_, _| {
+        Ok::<_, forge_exchange::ExchangeError>(())
+    })?;
     assert_eq!(exchange, expected);
     assert_eq!(exchange.tool_duration(9), expected.tool_duration(9));
     Ok(())
@@ -1157,7 +1187,8 @@ fn foreign_evidence_cannot_consume_input() {
 
 /// Roll back the source and entry indexes before accepting the same read once.
 #[test]
-fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> forge_exchange::error::Result<()> {
+fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> forge_exchange::error::Result<()>
+{
     use forge_exchange::ReadEvidence;
     let (mut exchange, address) = started("first");
     let read = forge_provider_api::InstructionRead {
@@ -1193,7 +1224,8 @@ fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> forge_exchan
 }
 
 #[test]
-fn failed_native_echo_admission_restores_steering_and_source_order() -> forge_exchange::error::Result<()> {
+fn failed_native_echo_admission_restores_steering_and_source_order()
+-> forge_exchange::error::Result<()> {
     let (mut exchange, address) = started("first");
     let pending = submission("pending");
     let prompt = acknowledge(&mut exchange, &address, &pending, 2);
@@ -1221,7 +1253,9 @@ fn failed_native_echo_admission_restores_steering_and_source_order() -> forge_ex
             forge_exchange::ResponseDependencies::default(),
             |_, change| {
                 assert!(change.input.is_some());
-                Err(forge_exchange::ExchangeError::Rejected("rejected native input".into()))
+                Err(forge_exchange::ExchangeError::Rejected(
+                    "rejected native input".into(),
+                ))
             },
         );
         assert_eq!(rejected.unwrap_err().to_string(), "rejected native input");

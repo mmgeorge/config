@@ -8,10 +8,10 @@ use crate::error::{combine_errors, failure};
 use crate::runtime::CodexRuntime;
 use crate::transport::requests;
 use crate::transport::rpc::NativeRpc;
-use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::BindingId;
+use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_runtime::error::LockUnpoisoned;
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
@@ -292,16 +292,13 @@ impl CodexProvider {
         session.fenced.store(true, Ordering::Release);
         session.forced.store(true, Ordering::Release);
         let runtime = session.runtime.lock().await.clone();
-        runtime
-            .shutdown()
-            .await
-            .map_err(|error| {
-                crate::error::shutdown_runtime_failure(
-                    error,
-                    ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Runtime,
-                )
-            })?;
+        runtime.shutdown().await.map_err(|error| {
+            crate::error::shutdown_runtime_failure(
+                error,
+                ProviderOperation::ThreadClose,
+                ProviderFailureKind::Runtime,
+            )
+        })?;
         if let Some(profile) = session.profile.lock().await.as_mut() {
             // Keep the binding's cleanup owner available while its profile still needs collection.
             profile
@@ -369,10 +366,12 @@ pub(super) async fn release_native_thread_writer(
         struct UnsubscribeReply {
             status: String,
         }
-        let response = response.map_err(|source| {
-            uncertain(ProviderFailureKind::Protocol).with_source(source)
-        })?;
-        if !matches!(response.status.as_str(), "unsubscribed" | "notSubscribed" | "notLoaded") {
+        let response = response
+            .map_err(|source| uncertain(ProviderFailureKind::Protocol).with_source(source))?;
+        if !matches!(
+            response.status.as_str(),
+            "unsubscribed" | "notSubscribed" | "notLoaded"
+        ) {
             return Err(uncertain(ProviderFailureKind::Protocol).with_source(
                 crate::error::CodexError::ProtocolInvariant(
                     "thread unsubscribe returned an unrecognized status",
@@ -398,9 +397,8 @@ pub(super) async fn release_native_thread_writer(
                 data: Vec<String>,
                 next_cursor: Option<String>,
             }
-            let page = page.map_err(|source| {
-                uncertain(ProviderFailureKind::Protocol).with_source(source)
-            })?;
+            let page = page
+                .map_err(|source| uncertain(ProviderFailureKind::Protocol).with_source(source))?;
             if page.data.iter().any(|id| id == target.as_str()) {
                 break true;
             }
@@ -423,9 +421,10 @@ pub(super) async fn release_native_thread_writer(
             if closed.borrow_and_update().get(target).copied() != prior_close {
                 return Ok(());
             }
-            closed.changed().await.map_err(|source| {
-                uncertain(ProviderFailureKind::Transport).with_source(source)
-            })?;
+            closed
+                .changed()
+                .await
+                .map_err(|source| uncertain(ProviderFailureKind::Transport).with_source(source))?;
         }
     };
     match crate::operation::current() {

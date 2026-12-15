@@ -455,7 +455,6 @@ async fn absent_or_unsupported_attribution_uses_aggregate_context_without_invent
 
 #[tokio::test]
 async fn checkpoint_lookup_rejects_foreign_history_and_delegated_events() -> Result<()> {
-
     let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
     let binding = &opened.binding.id;
     let history = opened
@@ -537,9 +536,7 @@ async fn attach_persisted_history(
 
 /// Both attempts translate the selected native event to the same exclusive successor.
 #[tokio::test]
-async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -> Result<()>
-{
-
+async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -> Result<()> {
     let (provider, opened, root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
     let binding = &opened.binding.id;
     let history = opened
@@ -605,7 +602,6 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
 
 #[tokio::test]
 async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
-
     let (provider, opened, root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
     let binding = &opened.binding.id;
     let history = opened
@@ -761,9 +757,11 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
                 ),
                 "missing terminal evidence manufactured a completion"
             ),
-            Err(forge_provider_api::events::EventDeliveryError::Observation(
-                failure,
-            )) if failure == forge_provider_api::ObservationFailure::LifecycleUnavailable => break,
+            Err(forge_provider_api::events::EventDeliveryError::Observation(failure))
+                if failure == forge_provider_api::ObservationFailure::LifecycleUnavailable =>
+            {
+                break;
+            }
             other => panic!("missing explicit lifecycle failure: {other:?}"),
         }
     }
@@ -1011,7 +1009,12 @@ async fn tracked_steer_confirms_its_own_dispatch() {
     )))
     .await;
     let binding = opened.binding.id;
-    let session = opened.binding.provider_session_id.as_ref().unwrap().as_str();
+    let session = opened
+        .binding
+        .provider_session_id
+        .as_ref()
+        .unwrap()
+        .as_str();
     let scope = forge_provider_api::InvocationScope::new(opened.binding.thread_id, "steer-root");
     let initial = Arc::new(AcceptedReceipt {
         id: "initial".try_into().unwrap(),
@@ -1043,30 +1046,58 @@ async fn tracked_steer_confirms_its_own_dispatch() {
     );
     let request = SteeringRequest {
         scope: scope.clone(),
-        delivery: SteeringDelivery::Tracked { receipt: receipt.clone() },
+        delivery: SteeringDelivery::Tracked {
+            receipt: receipt.clone(),
+        },
         dispatch: Some(dispatch),
-        input: forge_provider_api::forge::TurnInput::user(
-            forge_provider_api::PromptInput::Text("change direction".into()),
-        ),
+        input: forge_provider_api::forge::TurnInput::user(forge_provider_api::PromptInput::Text(
+            "change direction".into(),
+        )),
         attachments: Arc::from([]),
     };
-    let accepted = provider.turn_steer(context("steer"), &binding, request).await.unwrap();
-    assert_eq!(accepted, SteeringAcceptance::Tracked { submission_id: receipt.id.clone() });
+    let accepted = provider
+        .turn_steer(context("steer"), &binding, request)
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted,
+        SteeringAcceptance::Tracked {
+            submission_id: receipt.id.clone()
+        }
+    );
     assert_eq!(receipt.accepted.load(Ordering::Acquire), 1);
     let confirmation = observer.current().unwrap().expect("steer dispatch");
     assert_eq!(confirmation.attempt_id(), &receipt.attempt);
     assert_eq!(confirmation.scope(), &scope);
     let requests = peer.requests();
-    let mut sends = requests.iter().filter(|request| request.method == "session.send");
-    let steer = sends.nth(1).unwrap().params::<github_copilot_sdk::rpc::SendRequest>();
+    let mut sends = requests
+        .iter()
+        .filter(|request| request.method == "session.send");
+    let steer = sends
+        .nth(1)
+        .unwrap()
+        .params::<github_copilot_sdk::rpc::SendRequest>();
     assert_eq!(steer.prompt, "change direction");
-    assert_eq!(steer.mode, Some(github_copilot_sdk::rpc::SendMode::Immediate));
+    assert_eq!(
+        steer.mode,
+        Some(github_copilot_sdk::rpc::SendMode::Immediate)
+    );
     assert!(sends.next().is_none());
-    provider.turn_interrupt(context("stop"), &binding, CancelRequest {
-        scope,
-        input: forge_provider_api::operations::InterruptInput::Retain,
-    }).await.unwrap();
-    provider.thread_close(context("close"), &binding).await.unwrap();
+    provider
+        .turn_interrupt(
+            context("stop"),
+            &binding,
+            CancelRequest {
+                scope,
+                input: forge_provider_api::operations::InterruptInput::Retain,
+            },
+        )
+        .await
+        .unwrap();
+    provider
+        .thread_close(context("close"), &binding)
+        .await
+        .unwrap();
     provider.shutdown(context("shutdown")).await.unwrap();
 }
 

@@ -439,7 +439,9 @@ impl QuestionCreation {
             .validate_scope()
             .map_err(QuestionEventError::Authority)?;
         let presentation = services.presentation.lock().map_err(|_| {
-            QuestionEventError::State(crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))
+            QuestionEventError::State(crate::error::HarnessError::Rejected(
+                "session presentation lock poisoned".to_owned(),
+            ))
         })?;
         let source = presentation
             .resident_exchange(self.exchange.as_str())

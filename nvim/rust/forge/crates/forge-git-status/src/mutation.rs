@@ -633,6 +633,18 @@ impl SelectionVersion {
                     .get(actual)
                     .context("selected row is not a hunk")?;
                 ensure!(*owner == *file, "selected hunk belongs to another file");
+                if source
+                    .analysis
+                    .as_ref()
+                    .is_some_and(|analysis| analysis.source().display_only())
+                {
+                    ensure!(
+                        matches!(unit, SelectionUnit::DisplayedHunk),
+                        "LFS text changes can only be selected as a whole file"
+                    );
+                    selected.entry(*file).or_default().whole = true;
+                    return Ok(());
+                }
                 match unit {
                     SelectionUnit::DisplayedHunk if source.changed_row.contains_key(block) => {
                         let heading = source
@@ -1428,6 +1440,9 @@ impl StatusService {
             let Some(analysis) = &source.analysis else {
                 continue;
             };
+            if analysis.source().display_only() {
+                continue;
+            }
             let path = &source.observed.change.path;
             if !affected.contains(path) {
                 continue;

@@ -245,11 +245,11 @@ impl CopilotRuntime {
                 options = options.with_prefix_args(self.command.iter().skip(1));
             }
         }
-        let client = Client::start(options)
-            .await
-            .map_err(start_error)?;
+        let client = Client::start(options).await.map_err(start_error)?;
         if let (Some(owner), Some(process_id)) = (owner, client.pid()) {
-            owner.adopt_external(process_id).map_err(|_| process_error())?;
+            owner
+                .adopt_external(process_id)
+                .map_err(|_| process_error())?;
         }
         Ok(CopilotClient::new(client, spill_directory))
     }
@@ -344,16 +344,14 @@ impl CopilotRuntime {
         let mut shutdown = self.shutdown.lock().await;
         if matches!(*shutdown, Shutdown::Idle | Shutdown::Complete(Err(_))) {
             let client = self.client.lock().await.clone();
-            *shutdown = Shutdown::Running(tokio::spawn(
-                async move {
-                    match client {
-                        Some(client) => client.client().stop().await.map_err(|error| {
-                            std::sync::Arc::new(super::error::shutdown_failure(error))
-                        }),
-                        None => Ok(()),
-                    }
+            *shutdown = Shutdown::Running(tokio::spawn(async move {
+                match client {
+                    Some(client) => client.client().stop().await.map_err(|error| {
+                        std::sync::Arc::new(super::error::shutdown_failure(error))
+                    }),
+                    None => Ok(()),
                 }
-            ));
+            }));
         }
         if let Shutdown::Running(task) = &mut *shutdown {
             let result = task.await.unwrap_or_else(|_| {

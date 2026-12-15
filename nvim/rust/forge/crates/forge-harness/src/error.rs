@@ -83,7 +83,9 @@ pub enum HarnessError {
     ToolTimeout(#[source] Box<crate::provider::tool_timeout::ToolTimeout>),
     SessionOwnerUnavailable(#[from] crate::session::SessionOwnerUnavailable),
     ExistingCompactionOwner(#[from] crate::storage::ExistingCompactionOwner),
-    ProviderLifecycleFailure(#[source] Box<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>),
+    ProviderLifecycleFailure(
+        #[source] Box<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>,
+    ),
     RepositoryAccessError(#[source] Box<crate::workspace_lock::RepositoryAccessError>),
     WorkingDocumentChanged(#[from] crate::plan::WorkingDocumentChanged),
     StorageError(#[source] Box<forge_harness_storage::StorageError>),
@@ -503,7 +505,8 @@ impl From<&str> for HarnessError {
 impl HarnessError {
     /// Report all completed operations in order, keeping the first failure primary.
     pub(crate) fn collect_failures(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
-        results.into_iter()
+        results
+            .into_iter()
             .filter_map(Result::err)
             .reduce(Self::with_secondary)
             .map_or(Ok(()), Err)
@@ -514,7 +517,10 @@ impl HarnessError {
         let source = Box::new(self);
         match message.into() {
             Self::Rejected(message) => Self::Context { message, source },
-            classification => Self::Classified { classification: Box::new(classification), source },
+            classification => Self::Classified {
+                classification: Box::new(classification),
+                source,
+            },
         }
     }
 
@@ -522,7 +528,10 @@ impl HarnessError {
     pub fn with_secondary(self, secondary: impl Into<Self>) -> Self {
         let additional = secondary.into();
         match self {
-            Self::Combined { source, mut secondary } => {
+            Self::Combined {
+                source,
+                mut secondary,
+            } => {
                 secondary.push(additional);
                 Self::Combined { source, secondary }
             }
@@ -578,12 +587,15 @@ impl HarnessError {
         for cause in std::iter::successors(Some(error), |cause| cause.source()) {
             // A boxed source can appear as the box itself in the standard error chain.
             // Inspect its owner before following a provider's private source.
-            let harness = cause.downcast_ref::<Self>()
+            let harness = cause
+                .downcast_ref::<Self>()
                 .or_else(|| cause.downcast_ref::<Box<Self>>().map(Box::as_ref));
             let detail = cause.to_string();
             if !detail.is_empty()
                 && message != detail
-                && !message.strip_suffix(&detail).is_some_and(|prefix| prefix.ends_with(": "))
+                && !message
+                    .strip_suffix(&detail)
+                    .is_some_and(|prefix| prefix.ends_with(": "))
             {
                 if !message.is_empty() {
                     message.push_str(": ");
@@ -598,8 +610,14 @@ impl HarnessError {
             if cause.is::<NativeMcpError>() {
                 return (message, false);
             }
-            if matches!(harness, Some(Self::ProviderError(_) | Self::ObservationFailure(_) | Self::ForegroundFailureContext(_)))
-                || cause.is::<ProviderError>()
+            if matches!(
+                harness,
+                Some(
+                    Self::ProviderError(_)
+                        | Self::ObservationFailure(_)
+                        | Self::ForegroundFailureContext(_)
+                )
+            ) || cause.is::<ProviderError>()
                 || cause.is::<Box<ProviderError>>()
                 || cause.is::<Box<forge_provider_api::lifecycle::ObservationFailure>>()
                 || cause.is::<forge_provider_api::lifecycle::ObservationFailure>()
@@ -618,7 +636,9 @@ impl HarnessError {
 
     /// Visit diagnostic sources in order from the failed operation to its cause.
     pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
+        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
+            error.source()
+        })
     }
 }
 
@@ -648,7 +668,10 @@ impl From<crate::exchange::provider_lifecycle::ProviderLifecycleFailure> for Har
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
     /// Describe the failed operation.
-    fn context(self, message: impl Into<HarnessError>) -> Result<T> where Self: Sized {
+    fn context(self, message: impl Into<HarnessError>) -> Result<T>
+    where
+        Self: Sized,
+    {
         self.with_context(|| message)
     }
 

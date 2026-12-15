@@ -1,10 +1,10 @@
 //! Discover models, skills, instructions and MCP servers.
 
-use crate::error::native_failure;
-use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
-use forge_provider_api::catalog::{InstructionSource, McpQuery, QueryContext};
-use std::path::PathBuf;
 use super::CopilotProvider;
+use crate::error::native_failure;
+use forge_provider_api::catalog::{InstructionSource, McpQuery, QueryContext};
+use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
+use std::path::PathBuf;
 
 impl CopilotProvider {
     pub(super) async fn models(
@@ -47,7 +47,7 @@ impl CopilotProvider {
             crate::transport::request::typed(
                 "session.instructions.getSources",
                 instructions.get_sources(),
-            )
+            ),
         )
         .await
         .map_err(|error| {

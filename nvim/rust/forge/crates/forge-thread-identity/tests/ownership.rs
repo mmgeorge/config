@@ -30,8 +30,10 @@ fn foreign_thread_conversion_keeps_its_typed_identity_cause() {
     let thread = forge_provider_api::ThreadId::new("thread:invalid-json").unwrap();
     let failure = ThreadOwner::from_thread_id(&thread).unwrap_err();
     let provider_error: forge_provider_api::ProviderError = failure.into();
-    assert!(std::error::Error::source(&provider_error)
-        .is_some_and(|source| source.downcast_ref::<ThreadOwnerError>().is_some()));
+    assert!(
+        std::error::Error::source(&provider_error)
+            .is_some_and(|source| source.downcast_ref::<ThreadOwnerError>().is_some())
+    );
     assert_eq!(
         provider_error.primary_failure().unwrap().kind(),
         forge_provider_api::ProviderFailureKind::Protocol

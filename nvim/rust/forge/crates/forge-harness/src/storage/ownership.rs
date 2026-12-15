@@ -71,7 +71,9 @@ impl SqliteStore {
         roots: &[String],
     ) -> Result<()> {
         self.read_snapshot(|| {
-            indexed_rollback_scope(&self.connection, session_id, roots).map(|_| ()).map_err(crate::HarnessError::from)
+            indexed_rollback_scope(&self.connection, session_id, roots)
+                .map(|_| ())
+                .map_err(crate::HarnessError::from)
         })
     }
 
@@ -135,7 +137,8 @@ impl SqliteStore {
 
     /// Resolve a child selection to the primary exchange that owns its checkpoint.
     pub(crate) fn checkpoint_owner(&self, session_id: &str, exchange_id: &str) -> Result<String> {
-        indexed_checkpoint_owner(&self.connection, session_id, exchange_id).map_err(crate::HarnessError::from)
+        indexed_checkpoint_owner(&self.connection, session_id, exchange_id)
+            .map_err(crate::HarnessError::from)
     }
 }
 

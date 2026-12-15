@@ -1,7 +1,7 @@
 //! Check rows used for lifecycle validation and saved timeline expansion.
 
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -677,9 +677,8 @@ mod tests {
         assert_eq!(active[0].id, "active");
 
         let error = current(&transaction, check("future")).unwrap_err();
-        let crate::StorageError::Sqlite(
-            rusqlite::Error::FromSqlConversionFailure(_, _, source),
-        ) = error
+        let crate::StorageError::Sqlite(rusqlite::Error::FromSqlConversionFailure(_, _, source)) =
+            error
         else {
             crate::bail!("expected SQLite conversion failure");
         };

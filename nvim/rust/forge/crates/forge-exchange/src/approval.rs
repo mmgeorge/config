@@ -253,9 +253,7 @@ impl PermissionApprovalChoice {
         }
         Ok(Self {
             choice_id: ApprovalChoiceId::new(choice_id)
-                    .map_err(|error| {
-                        ApprovalChoiceError::InvalidIdentity(Box::new(error))
-                    })?,
+                .map_err(|error| ApprovalChoiceError::InvalidIdentity(Box::new(error)))?,
             label,
             decision,
             rules,
@@ -288,9 +286,9 @@ impl PermissionApprovalChoice {
 pub enum ApprovalChoiceError {
     #[error("approval choice identity is empty")]
     EmptyIdentity,
-        /// The identity parser rejected the supplied choice identifier.
-        #[error("approval choice identity is invalid")]
-        InvalidIdentity(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The identity parser rejected the supplied choice identifier.
+    #[error("approval choice identity is invalid")]
+    InvalidIdentity(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("timeout cannot be offered as a user choice")]
     TimeoutOffered,
     #[error("once-only choice contains persistent effects")]

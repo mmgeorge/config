@@ -3,6 +3,7 @@ mod tests;
 
 use super::logs::{LogFilter, LogSnapshot};
 use super::page::InspectionPage;
+use crate::error::{Context, Result, ensure};
 use crate::exchange::{
     ConversationSection, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition,
     InputIntent,
@@ -17,7 +18,6 @@ use crate::settings::SettingsStore;
 use crate::storage::inspection::SessionReader;
 use crate::tools::ControlToolResult;
 use crate::turn::{MessageDelivery, MessageKind, MessageState};
-use crate::error::{Context, Result, ensure};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -207,11 +207,9 @@ impl InspectionLease {
         &self,
         authority: Option<crate::tools::TaskAuthority>,
     ) -> Result<()> {
-        *self
-            .0
-            .authority
-            .write()
-            .map_err(|_| crate::error::HarnessError::Poisoned("inspection authority lock poisoned"))? = authority;
+        *self.0.authority.write().map_err(|_| {
+            crate::error::HarnessError::Poisoned("inspection authority lock poisoned")
+        })? = authority;
         Ok(())
     }
 }
@@ -281,7 +279,9 @@ impl HarnessInspectionScope {
         if let Some(authority) = self
             .authority
             .read()
-            .map_err(|_| crate::error::HarnessError::Poisoned("inspection authority lock poisoned"))?
+            .map_err(|_| {
+                crate::error::HarnessError::Poisoned("inspection authority lock poisoned")
+            })?
             .clone()
         {
             authority.validate_scope()?;
@@ -371,10 +371,9 @@ impl HarnessInspectionScope {
                 .rsplit_once(':')
                 .context("invalid inspection cursor")?;
             let offset = offset.parse::<u64>().context("invalid inspection offset")?;
-            let mut pages = self
-                .pages
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("inspection snapshot lock poisoned"))?;
+            let mut pages = self.pages.lock().map_err(|_| {
+                crate::error::HarnessError::Poisoned("inspection snapshot lock poisoned")
+            })?;
             let page = pages
                 .get_mut(id)
                 .context("cursor expired or belongs to another interaction")?;
@@ -649,10 +648,9 @@ impl HarnessInspectionScope {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let result = self.page_response(&id, &mut page, 0)?;
-        let mut pages = self
-            .pages
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("inspection snapshot lock poisoned"))?;
+        let mut pages = self.pages.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("inspection snapshot lock poisoned")
+        })?;
         self.check(name)?;
         pages.insert(id, page);
         Ok(result)

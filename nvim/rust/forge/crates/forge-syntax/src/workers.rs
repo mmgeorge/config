@@ -37,7 +37,9 @@ impl std::fmt::Display for PoolError {
             Self::Busy => formatter.write_str("syntax worker pool is busy"),
             Self::WorkerUnavailable => formatter.write_str("syntax worker is unavailable"),
             Self::Stopped(WorkStop::Cancelled) => formatter.write_str("syntax work was cancelled"),
-            Self::Stopped(WorkStop::Deadline) => formatter.write_str("syntax work deadline expired"),
+            Self::Stopped(WorkStop::Deadline) => {
+                formatter.write_str("syntax work deadline expired")
+            }
         }
     }
 }

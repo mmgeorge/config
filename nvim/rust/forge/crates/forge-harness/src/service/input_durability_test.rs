@@ -456,7 +456,11 @@ impl SteeringReceiptFixture {
             controller
                 .presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
+                .map_err(|_| {
+                    crate::error::HarnessError::Rejected(
+                        "session presentation lock poisoned".to_owned(),
+                    )
+                })?
                 .update_live_with_questions(Some(exchange), status, false, None)?;
             let (sender, stream) = crate::provider::events::channel(scope.clone());
             (Some(sender), Some((scope, stream)))
@@ -542,10 +546,9 @@ impl SteeringReceiptFixture {
         exchange.apply_terminal_turn(&terminal);
         exchange.finish(crate::exchange::ExchangeOutcome::Complete, now_ms)?;
         store.save_event_exchange_close(&exchange)?;
-        let mut presentation = controller
-            .presentation
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?;
+        let mut presentation = controller.presentation.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned())
+        })?;
         presentation.update_live(
             Some(exchange.clone()),
             crate::session::state_machine::SessionPhase::Idle,

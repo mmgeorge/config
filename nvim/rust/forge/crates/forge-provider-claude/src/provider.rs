@@ -20,18 +20,18 @@ mod usage;
 
 use self::operation::{OperationRecord, Operations};
 use self::turn::ActiveExecution;
-use crate::transport::conversation::ClaudeConversation;
 use crate::process::{ClaudeLauncher, ProcessLauncher};
 use crate::recovery::RepairJournal;
 use crate::session::ClaudeSessionState;
+use crate::transport::conversation::ClaudeConversation;
 use async_trait::async_trait;
-use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
-    ProviderPhase, ThreadId,
-};
 use forge_provider_api::events::ProviderEventSink;
 use forge_provider_api::session::{
     BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringRequest,
+};
+use forge_provider_api::{
+    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    ProviderPhase, ThreadId,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure};
 use forge_provider_runtime::pending_input::PendingInputs;
@@ -197,7 +197,9 @@ impl ClaudeBinding {
         match self.state.ensure_admission(operation) {
             Ok(()) => Ok(()),
             Err(error) => match &error {
-                ProviderError::Failure { failure, message, .. } => {
+                ProviderError::Failure {
+                    failure, message, ..
+                } => {
                     let classified = ProviderError::from_failure(
                         failure.at_phase(ProviderPhase::Observation, failure.disposition()),
                         message.clone(),
@@ -409,7 +411,8 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         history: &forge_provider_api::ProviderSessionId,
         checkpoint: &forge_provider_api::CheckpointId,
     ) -> Result<bool, ProviderError> {
-        self.contains_checkpoint(context, binding, history, checkpoint).await
+        self.contains_checkpoint(context, binding, history, checkpoint)
+            .await
     }
 
     async fn thread_compact(

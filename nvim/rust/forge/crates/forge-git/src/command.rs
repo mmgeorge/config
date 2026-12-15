@@ -247,7 +247,10 @@ fn command_runtime() -> Result<tokio::runtime::Handle> {
                 .enable_all()
                 .build()
                 .map_err(|error| {
-                    Arc::new(crate::GitError::external("build native command runtime", error))
+                    Arc::new(crate::GitError::external(
+                        "build native command runtime",
+                        error,
+                    ))
                 })
         })
         .as_ref()

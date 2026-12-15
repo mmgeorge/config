@@ -10,8 +10,8 @@ use crate::session::{
     SessionStore,
 };
 
-use crate::protocol::session::ForkSession;
 use crate::error::{Context, Result};
+use crate::protocol::session::ForkSession;
 use forge_protocol::message::SessionEvent;
 
 use std::time::Instant;

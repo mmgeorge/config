@@ -1,5 +1,5 @@
-use crate::storage::{RetainedRead, SqliteStore};
 use crate::error::Result;
+use crate::storage::{RetainedRead, SqliteStore};
 use forge_exchange::{Exchange, ExchangeNode, ReadEvidence};
 use forge_harness_storage::exchange::read;
 use forge_provider_api::TurnAddress;
@@ -44,7 +44,8 @@ impl SqliteStore {
             evidence,
             settled_only,
             now_ms,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Retain addressed read rows and elapsed time in their original source order.
@@ -61,6 +62,7 @@ impl SqliteStore {
             address,
             occurred_at_ms,
             rows,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 }

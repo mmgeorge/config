@@ -67,11 +67,11 @@ pub(crate) mod writer;
 
 use crate::agent::Agent;
 use crate::checkpoint::CheckpointRecord;
+use crate::error::{Context, Result};
 use crate::exchange::Exchange;
 use crate::plan::{PlanExecutionRecord, PlanLifecycleRecord, PlanRecord};
 use crate::session::{HarnessPreference, HarnessSession, SessionStore};
 use crate::timeline::SessionEventRecord;
-use crate::error::{Context, Result};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -133,14 +133,10 @@ pub fn error_message(error: &crate::HarnessError) -> String {
     distinct_cause_message(error)
 }
 
-fn storage_sqlite_error(
-    error: &forge_harness_storage::StorageError,
-) -> Option<&rusqlite::Error> {
+fn storage_sqlite_error(error: &forge_harness_storage::StorageError) -> Option<&rusqlite::Error> {
     match error {
         forge_harness_storage::StorageError::Sqlite(error) => Some(error),
-        forge_harness_storage::StorageError::Context { source, .. } => {
-            storage_sqlite_error(source)
-        }
+        forge_harness_storage::StorageError::Context { source, .. } => storage_sqlite_error(source),
         _ => None,
     }
 }
@@ -346,7 +342,8 @@ impl SqliteStore {
         provider: &str,
         preference: &HarnessPreference,
     ) -> Result<()> {
-        preferences::save_preference(&self.data_root, workspace, provider, preference).map_err(Into::into)
+        preferences::save_preference(&self.data_root, workspace, provider, preference)
+            .map_err(Into::into)
     }
 
     /// Acquires durable session ownership while holding its process lock.
@@ -663,7 +660,8 @@ impl SqliteStore {
             &self.connection,
             session_id,
             owner.thread_id().as_str(),
-        ).map_err(Into::into)
+        )
+        .map_err(Into::into)
     }
 
     /// Read only the waiting question fields used by an execution snapshot.
@@ -676,7 +674,8 @@ impl SqliteStore {
 
     /// Confirm an approval's exchange belongs to the primary session timeline.
     pub(crate) fn is_root_exchange(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
-        forge_harness_storage::exchange::is_root_exchange(&self.connection, session_id, exchange_id).map_err(Into::into)
+        forge_harness_storage::exchange::is_root_exchange(&self.connection, session_id, exchange_id)
+            .map_err(Into::into)
     }
 
     /// Load one accepted-plan execution by stable identifier.
@@ -804,7 +803,8 @@ impl SqliteStore {
                     exchange,
                     role,
                     id,
-                ).map_err(Into::into)
+                )
+                .map_err(Into::into)
             })
         }
     }
@@ -1126,7 +1126,9 @@ pub(crate) mod test {
         let error = store
             .save_initial_checkpoint(&checkpoint, &exchange, "check-owner")
             .expect_err("checkpoint insert must fail");
-        assert!(crate::storage::distinct_cause_message(&error).contains("initial checkpoint rejected"));
+        assert!(
+            crate::storage::distinct_cause_message(&error).contains("initial checkpoint rejected")
+        );
         assert!(store.load_checkpoint(&checkpoint_id)?.is_none());
         let loaded = store
             .load_exchange(&exchange.id)?
@@ -1159,7 +1161,10 @@ pub(crate) mod test {
             .save_initial_checkpoint(&checkpoint, &exchange, "stale-owner")
             .expect_err("stale baseline must fail");
         let expected = "initial checkpoint conflicts with the committed owner or baseline";
-        assert!(crate::storage::distinct_cause_message(&error).contains(expected), "{error}");
+        assert!(
+            crate::storage::distinct_cause_message(&error).contains(expected),
+            "{error}"
+        );
         assert!(store.load_checkpoint(&stale_id)?.is_none());
         Ok(())
     }

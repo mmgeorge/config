@@ -1,6 +1,6 @@
 use super::turn::addressed_owner;
-use crate::storage::SqliteStore;
 use crate::error::Result;
+use crate::storage::SqliteStore;
 use forge_exchange::ThreadUsageBaseline;
 pub(in crate::storage) use forge_harness_storage::usage::{
     SessionTokenSpend, SettledUsage, UsageTurn, commit_completion, commit_resident_usage,
@@ -44,7 +44,8 @@ impl SqliteStore {
         session_id: &str,
     ) -> Result<Option<(String, Vec<ThreadUsageBaseline>)>> {
         self.read_snapshot(|| {
-            forge_harness_storage::usage::following_session_metrics(&self.connection, session_id).map_err(crate::HarnessError::from)
+            forge_harness_storage::usage::following_session_metrics(&self.connection, session_id)
+                .map_err(crate::HarnessError::from)
         })
     }
     pub(in crate::storage) fn save_event_settled_usage(
@@ -59,6 +60,7 @@ impl SqliteStore {
             owner,
             address,
             report,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 }

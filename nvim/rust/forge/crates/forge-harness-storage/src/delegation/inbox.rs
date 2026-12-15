@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use forge_provider_api::forge::{AgentMessage as ProviderMessage, ROOT_AGENT_PATH};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 

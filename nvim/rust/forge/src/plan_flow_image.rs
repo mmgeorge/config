@@ -96,9 +96,13 @@ pub(super) fn write(
     let fonts = NativeFontOptions::default()
         .with_system_fonts(true)
         .load(&control)
-        .map_err(|source| crate::HostError::Diagram { operation: "Load fonts for the plan diagram", source: Box::new(source) })?;
-    let environment =
-        merman::svg::SvgEnvironment::deterministic().with_native_font_context(fonts).map_err(|source| crate::HostError::Diagram {
+        .map_err(|source| crate::HostError::Diagram {
+            operation: "Load fonts for the plan diagram",
+            source: Box::new(source),
+        })?;
+    let environment = merman::svg::SvgEnvironment::deterministic()
+        .with_native_font_context(fonts)
+        .map_err(|source| crate::HostError::Diagram {
             operation: "Configure fonts for the plan diagram",
             source: Box::new(source),
         })?;
@@ -144,7 +148,10 @@ fn align_to_grid(png: Vec<u8>, width: u32, height: u32, grid: &InlineGrid) -> Re
         return Ok(png);
     }
 
-    let image = Pixmap::decode_png(&png).map_err(|source| crate::HostError::Diagram { operation: "Decode diagram PNG for padding", source: Box::new(source) })?;
+    let image = Pixmap::decode_png(&png).map_err(|source| crate::HostError::Diagram {
+        operation: "Decode diagram PNG for padding",
+        source: Box::new(source),
+    })?;
     let mut canvas = Pixmap::new(padded_width, padded_height).context("Allocate padded diagram")?;
     canvas.fill(Color::BLACK);
     canvas.draw_pixmap(
@@ -155,7 +162,12 @@ fn align_to_grid(png: Vec<u8>, width: u32, height: u32, grid: &InlineGrid) -> Re
         Transform::identity(),
         None,
     );
-    canvas.encode_png().map_err(|source| crate::HostError::Diagram { operation: "Encode padded diagram PNG", source: Box::new(source) })
+    canvas
+        .encode_png()
+        .map_err(|source| crate::HostError::Diagram {
+            operation: "Encode padded diagram PNG",
+            source: Box::new(source),
+        })
 }
 
 #[cfg(test)]

@@ -15,10 +15,14 @@ pub(super) fn retained_history(
         connection,
         deleting,
         task_checkpoints,
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }
 
-pub(super) fn task_checkpoints(json: &str, checkpoints: &mut BTreeSet<String>) -> forge_harness_storage::Result<()> {
+pub(super) fn task_checkpoints(
+    json: &str,
+    checkpoints: &mut BTreeSet<String>,
+) -> forge_harness_storage::Result<()> {
     let task: Task = crate::codec::from_str(json)?;
     match &task.workflow {
         WorkflowSnapshot::Goal { goal } => {

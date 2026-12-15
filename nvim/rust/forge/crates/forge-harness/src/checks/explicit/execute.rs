@@ -335,7 +335,12 @@ fn outcome(result: Result<RunExit, AdapterError>) -> Result<Outcome, AdapterErro
         Err(error @ (AdapterError::Launch(_) | AdapterError::ToolLaunch { .. })) => {
             Outcome::LaunchFailed(error.to_string())
         }
-        Err(error @ (AdapterError::Storage(_) | AdapterError::Process(_) | AdapterError::Source { .. } | AdapterError::Combined { .. })) => return Err(error),
+        Err(
+            error @ (AdapterError::Storage(_)
+            | AdapterError::Process(_)
+            | AdapterError::Source { .. }
+            | AdapterError::Combined { .. }),
+        ) => return Err(error),
         Err(
             error @ (AdapterError::Unsupported(_)
             | AdapterError::Protocol(_)

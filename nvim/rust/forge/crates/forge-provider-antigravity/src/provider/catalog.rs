@@ -25,10 +25,7 @@ impl AcpProvider {
         session
             .state
             .ensure_admission(ProviderOperation::ModelList)?;
-        session
-            .conversation
-            .models()
-            .await
+        session.conversation.models().await
     }
 
     async fn list_skills(
@@ -122,11 +119,8 @@ impl AcpProvider {
                 .map_err(|error| crate::error::acp(error, ProviderOperation::ModelList))?;
             let vision = initialized.agent_capabilities.prompt_capabilities.image;
             let session = session.map_err(|source| {
-                ProviderError::failure(
-                    ProviderOperation::ModelList,
-                    ProviderFailureKind::Protocol,
-                )
-                .with_source(source)
+                ProviderError::failure(ProviderOperation::ModelList, ProviderFailureKind::Protocol)
+                    .with_source(source)
             })?;
             Ok(crate::conversation::decode_model_catalog(&session, vision))
         }
@@ -188,7 +182,8 @@ pub(super) async fn model_list(
     // Workspace discovery owns a disposable native process; interruption must collect it.
     let cleanup = adapter.cleanup.scope();
     let interrupt_cleanup = cleanup.clone();
-    adapter.operations
+    adapter
+        .operations
         .models
         .observe(
             context,
@@ -217,7 +212,8 @@ pub(super) async fn skill_list(
 ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
     let provider = adapter.clone();
     let payload = query.clone();
-    adapter.operations
+    adapter
+        .operations
         .skills
         .observe(
             context,
@@ -240,7 +236,8 @@ pub(super) async fn mcp_list(
 ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
     let provider = adapter.clone();
     let payload = query.clone();
-    adapter.operations
+    adapter
+        .operations
         .mcp
         .observe(
             context,

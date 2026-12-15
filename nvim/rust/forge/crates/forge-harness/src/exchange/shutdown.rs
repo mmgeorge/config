@@ -193,9 +193,9 @@ impl OwnerShutdown {
                             "shutdown recovery worker could not be joined"
                         );
                         self.state = ShutdownState::Lost;
-                        Some(TransitionFailure::Domain(
-                            shutdown_worker_failure("recovery", &error),
-                        ))
+                        Some(TransitionFailure::Domain(shutdown_worker_failure(
+                            "recovery", &error,
+                        )))
                     }
                 };
                 ShutdownProgress {
@@ -223,9 +223,10 @@ impl OwnerShutdown {
                             cancelled = error.is_cancelled(),
                             "shutdown retirement worker could not be joined"
                         );
-                        Some(TransitionFailure::Domain(
-                            shutdown_worker_failure("retirement", &error),
-                        ))
+                        Some(TransitionFailure::Domain(shutdown_worker_failure(
+                            "retirement",
+                            &error,
+                        )))
                     }
                 };
                 ShutdownProgress {
@@ -267,8 +268,15 @@ impl OwnerShutdown {
 }
 
 /// Identify a failed shutdown worker without exposing its panic payload.
-fn shutdown_worker_failure(phase: &str, error: &tokio::task::JoinError) -> crate::error::HarnessError {
-    let outcome = if error.is_cancelled() { "was cancelled" } else { "panicked" };
+fn shutdown_worker_failure(
+    phase: &str,
+    error: &tokio::task::JoinError,
+) -> crate::error::HarnessError {
+    let outcome = if error.is_cancelled() {
+        "was cancelled"
+    } else {
+        "panicked"
+    };
     crate::error::HarnessError::Rejected(format!(
         "shutdown {phase} worker {} {outcome}",
         error.id()

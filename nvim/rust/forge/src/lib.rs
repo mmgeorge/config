@@ -64,7 +64,9 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 Some(plan_flow_image::InlineGrid::new(width, height, columns)?)
             }
             (None, None, None) => None,
-            _ => crate::error::bail!("An inline diagram requires cell width, cell height, and columns"),
+            _ => crate::error::bail!(
+                "An inline diagram requires cell width, cell height, and columns"
+            ),
         };
         return plan_flow_image::write(std::io::stdin().lock(), std::io::stdout().lock(), grid);
     }

@@ -1,5 +1,5 @@
 //! Persist command receipts in the transaction that owns each terminal effect.
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};

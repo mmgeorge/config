@@ -544,10 +544,14 @@ syntax colors and hunk context. A syntax failure reports the error and still sho
 An expanded editable file's heading counts the additions and removals in Forge's loaded
 comparison. Those counts can change when matching by declaration exposes moved lines.
 
-Use `S` or `U` on a Git LFS file heading or a whole section to stage or unstage it.
-A section can contain both ordinary and LFS files. Git handles LFS filters when
-staging. ForgeStatus shows no diff or line counts for LFS files, so there are no
-hunks or lines to select. Discard still rejects selections containing LFS files.
+LFS files show a muted `lfs` label instead of line counts. Expand a locally
+available text payload to review its changes as one group. `S` and `U` on that
+group act on the whole file. Visual line writes and discard are not supported
+for LFS payloads. Forge does not download missing objects.
+
+Expanding a binary file shows its before and after sizes in decimal MB, the
+size difference, and the percentage change when the original size is nonzero.
+The same row applies to ordinary Git blobs and LFS payloads.
 
 Completed stage and unstage actions invalidate the native Git index cache before
 settlement. Files retain their settled section even when the replacement index has

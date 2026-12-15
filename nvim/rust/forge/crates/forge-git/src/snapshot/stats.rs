@@ -72,8 +72,8 @@ pub(crate) fn collect(
             }
         }
         if opaque {
-            path.change.staged_stats = LineStats::Unknown;
-            path.change.unstaged_stats = LineStats::Unknown;
+            path.change.staged_stats = LineStats::Lfs;
+            path.change.unstaged_stats = LineStats::Lfs;
             path.analysis = Default::default();
             timing.eligible_pairs += eligible_pairs;
             timing.skipped_pairs += eligible_pairs;
@@ -357,7 +357,7 @@ fn source(
             source: empty.clone(),
             origin: ContentOrigin::Supplied,
         })),
-        ContentResult::Binary | ContentResult::Unavailable(_) => Ok(None),
+        ContentResult::Binary(_) | ContentResult::Unavailable(_) => Ok(None),
         ContentResult::Failed(error) => Err(error),
     }
 }

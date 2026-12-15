@@ -29,7 +29,9 @@ impl TaskAuthorityProgress {
         Ok(self
             .current
             .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("task authority progress lock poisoned"))?
+            .map_err(|_| {
+                crate::error::HarnessError::Poisoned("task authority progress lock poisoned")
+            })?
             .clone())
     }
 }
@@ -52,9 +54,9 @@ impl TaskAuthority {
     /// Admit new work only while this invocation has no terminal request.
     pub(crate) fn admit_mutation(&self) -> Result<()> {
         if let Some(admission) = &self.admission {
-            let state = admission
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("mutation admission lock poisoned"))?;
+            let state = admission.lock().map_err(|_| {
+                crate::error::HarnessError::Poisoned("mutation admission lock poisoned")
+            })?;
             ensure!(
                 matches!(*state, MutationAdmission::Open),
                 "This invocation has a pending terminal request. Finish the response; new mutations require a new turn."
@@ -70,9 +72,9 @@ impl TaskAuthority {
                 .admission
                 .as_ref()
                 .context("invocation mutation admission is missing")?;
-            let mut state = admission
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("mutation admission lock poisoned"))?;
+            let mut state = admission.lock().map_err(|_| {
+                crate::error::HarnessError::Poisoned("mutation admission lock poisoned")
+            })?;
             ensure!(
                 matches!(*state, MutationAdmission::Open),
                 "a terminal request is already pending for this invocation"
@@ -139,10 +141,9 @@ impl TaskAuthority {
             .generation
             .context("task callback generation was not captured")?;
         controller.with_callback_authority(generation, Some(&next), || {
-            let mut current = progress
-                .current
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("task authority progress lock poisoned"))?;
+            let mut current = progress.current.lock().map_err(|_| {
+                crate::error::HarnessError::Poisoned("task authority progress lock poisoned")
+            })?;
             ensure!(
                 current.receipt() == next.receipt(),
                 "task authority advancement lost its invocation"

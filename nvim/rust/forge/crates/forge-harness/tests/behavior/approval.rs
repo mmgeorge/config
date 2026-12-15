@@ -136,7 +136,10 @@ fn malformed_permissions_block_a_rule_merge() -> Result<()> {
             PermissionDecision::Allow,
         )])
         .unwrap_err();
-    assert!(forge_harness::storage::distinct_cause_message(&error).contains("validate permission document"));
+    assert!(
+        forge_harness::storage::distinct_cause_message(&error)
+            .contains("validate permission document")
+    );
     assert_eq!(std::fs::read_to_string(path)?, "{ not json");
     Ok(())
 }

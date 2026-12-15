@@ -579,7 +579,11 @@ mod tests {
         drop(sender);
         let failure = EngineError::WorkerResultClosed(receiver.changed().await.unwrap_err());
 
-        assert!(std::error::Error::source(&failure).unwrap().is::<watch::error::RecvError>());
+        assert!(
+            std::error::Error::source(&failure)
+                .unwrap()
+                .is::<watch::error::RecvError>()
+        );
     }
 
     fn pair(before: &str, after: &str) -> SourcePair {

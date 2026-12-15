@@ -28,7 +28,8 @@ impl HistoryOwner for SessionHistory {
         reason = "the writer opens the store borrowed by its leases"
     )]
     fn open(root: &Path) -> forge_harness_storage::Result<Self::Store> {
-        SqliteStore::open(root).map_err(|error| forge_harness_storage::StorageError::Owner(Box::new(error)))
+        SqliteStore::open(root)
+            .map_err(|error| forge_harness_storage::StorageError::Owner(Box::new(error)))
     }
 
     #[expect(
@@ -36,7 +37,8 @@ impl HistoryOwner for SessionHistory {
         reason = "the reader pool opens its read-only handles here"
     )]
     fn read_only(root: &Path) -> forge_harness_storage::Result<Self::Store> {
-        SqliteStore::read_only(root).map_err(|error| forge_harness_storage::StorageError::Owner(Box::new(error)))
+        SqliteStore::read_only(root)
+            .map_err(|error| forge_harness_storage::StorageError::Owner(Box::new(error)))
     }
 
     fn connection(store: &Self::Store) -> &Connection {

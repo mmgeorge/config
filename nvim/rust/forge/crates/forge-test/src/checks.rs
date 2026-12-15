@@ -1,10 +1,10 @@
 //! Intercept check commands before the supervisor can start a process.
-use forge_harness::error::{Context, Result};
 use forge_checks::explicit::Definition;
 use forge_harness::checks::{
     CheckCommandExecutor,
     adapter::{AdapterError, AdapterProcesses, ProcessSpec, RunExit},
 };
+use forge_harness::error::{Context, Result};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -87,9 +87,12 @@ impl Command {
 
     /// Complete collection with the given process exit code.
     pub fn exit(self, code: i32) -> Result<()> {
-        self.finish
-            .send(code)
-            .map_err(|_| forge_harness::HarnessError::Rejected(format!("check {} ended before exit {code}", self.program)))
+        self.finish.send(code).map_err(|_| {
+            forge_harness::HarnessError::Rejected(format!(
+                "check {} ended before exit {code}",
+                self.program
+            ))
+        })
     }
 }
 

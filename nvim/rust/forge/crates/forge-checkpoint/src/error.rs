@@ -8,10 +8,7 @@ pub enum CheckpointError {
     Rejected(String),
     /// The operation failed with a more specific cause.
     #[error("{message}")]
-    Context {
-        message: String,
-        source: Box<Self>,
-    },
+    Context { message: String, source: Box<Self> },
     /// An operation failed with a source outside the checkpoint error conversions.
     #[error("{operation}: {source}")]
     External {
@@ -90,14 +87,20 @@ impl CheckpointError {
     pub(crate) fn combine<T>(result: Result<T>, mut secondary: Vec<Self>) -> Result<T> {
         match result {
             Err(primary) if secondary.is_empty() => Err(primary),
-            Err(primary) => Err(Self::Combined { primary: Box::new(primary), secondary }),
+            Err(primary) => Err(Self::Combined {
+                primary: Box::new(primary),
+                secondary,
+            }),
             Ok(value) if secondary.is_empty() => Ok(value),
             Ok(_) => {
                 let primary = secondary.remove(0);
                 if secondary.is_empty() {
                     Err(primary)
                 } else {
-                    Err(Self::Combined { primary: Box::new(primary), secondary })
+                    Err(Self::Combined {
+                        primary: Box::new(primary),
+                        secondary,
+                    })
                 }
             }
         }
@@ -105,7 +108,10 @@ impl CheckpointError {
 
     /// Attach diagnostic context without changing the recovery decision.
     pub fn context(self, message: impl Into<String>) -> Self {
-        Self::Context { message: message.into(), source: Box::new(self) }
+        Self::Context {
+            message: message.into(),
+            source: Box::new(self),
+        }
     }
 
     /// Get the classified failure beneath operation descriptions.
@@ -119,7 +125,9 @@ impl CheckpointError {
 
     /// Visit diagnostic sources in order from the failed operation to its cause.
     pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
+        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
+            error.source()
+        })
     }
 
     /// Visit the primary error and each independent cause retained by an aggregate.
@@ -159,7 +167,10 @@ impl From<forge_git::GitError> for CheckpointError {
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
     /// Describe the failed operation.
-    fn context(self, message: impl Into<String>) -> Result<T> where Self: Sized {
+    fn context(self, message: impl Into<String>) -> Result<T>
+    where
+        Self: Sized,
+    {
         self.with_context(|| message)
     }
 

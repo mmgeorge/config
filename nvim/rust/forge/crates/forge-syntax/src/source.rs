@@ -58,6 +58,14 @@ pub struct SourcePair {
     pub new: SourceVersion,
 }
 
+impl SourcePair {
+    /// Identify display bytes that must never be reused as a canonical patch.
+    pub fn display_only(&self) -> bool {
+        self.old.representation == Representation::DisplayOnly
+            || self.new.representation == Representation::DisplayOnly
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceError {
     Binary,

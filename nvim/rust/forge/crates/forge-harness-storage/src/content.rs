@@ -1,4 +1,4 @@
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 

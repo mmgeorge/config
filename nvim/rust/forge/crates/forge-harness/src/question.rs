@@ -770,10 +770,12 @@ impl QuestionController {
     #[cfg(test)]
     pub(crate) fn admitted(&self, id: &str) -> Result<()> {
         let key = journal::pending_key(&self.session_id, id);
-        self.writer.commit_borrowed(
-            crate::storage::writer::WriteScope::Session(self.session_id.clone()),
-            |transaction| transaction.remove_pending(&self.session_id, &key),
-        ).map_err(crate::HarnessError::from)
+        self.writer
+            .commit_borrowed(
+                crate::storage::writer::WriteScope::Session(self.session_id.clone()),
+                |transaction| transaction.remove_pending(&self.session_id, &key),
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Get the exact question continuation reserved by this live command owner.
@@ -1029,7 +1031,9 @@ impl QuestionController {
         let result = self.wait_result(&ids)?;
         self.waiting
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("question wait registry poisoned".to_owned()))?
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected("question wait registry poisoned".to_owned())
+            })?
             .extend(ids.iter().cloned());
         Ok(LocalQuestionWait {
             observation: Some(QuestionWaitObservation {
@@ -1200,7 +1204,9 @@ impl QuestionController {
         let result = self.wait_result(&ids)?;
         self.waiting
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("question wait registry poisoned".to_owned()))?
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected("question wait registry poisoned".to_owned())
+            })?
             .extend(ids.iter().cloned());
         let wait = LocalQuestionWait {
             observation: Some(QuestionWaitObservation {
@@ -1595,7 +1601,9 @@ impl QuestionController {
                     }
                 }
                 QuestionMessageKind::Reply => {
-                    crate::error::bail!("a discussion reply cannot be submitted as a question response")
+                    crate::error::bail!(
+                        "a discussion reply cannot be submitted as a question response"
+                    )
                 }
             };
             let reply = forge_provider_api::QuestionReply {
@@ -2055,7 +2063,8 @@ pub(crate) fn retire_event_task(
     task_id: &str,
     _now_ms: i64,
 ) -> Result<BTreeSet<String>> {
-    crate::storage::event_questions::retire_task_questions(connection, session_id, task_id).map_err(crate::HarnessError::from)
+    crate::storage::event_questions::retire_task_questions(connection, session_id, task_id)
+        .map_err(crate::HarnessError::from)
 }
 
 /// Freeze structured user content before admission or delivery chooses its transcript position.

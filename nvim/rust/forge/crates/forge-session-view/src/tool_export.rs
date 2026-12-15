@@ -17,9 +17,7 @@ impl OwnedToolExport {
         for chunk in saved.chunks() {
             file.write_all(chunk.as_bytes())?;
         }
-        Ok(Self {
-            file: Some(file),
-        })
+        Ok(Self { file: Some(file) })
     }
 
     pub fn path(&self) -> Option<&Path> {

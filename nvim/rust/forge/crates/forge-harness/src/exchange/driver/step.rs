@@ -368,76 +368,75 @@ impl ExchangeDriver {
                             .expect("failed execution retains its cause"),
                     )
                 };
-                self.commands
-                    .finish(queued, Err(failure), session_id, step);
+                self.commands.finish(queued, Err(failure), session_id, step);
             } else {
-                    if matches!(
-                        &queued.record.request.command,
-                        Command::ConfigureSession(
-                            crate::exchange::command::ConfigurationChange::Settings(_)
-                        )
-                    ) {
-                        self.deferred_configuration = None;
-                        self.configuration_attempt = Some(ConfigurationAttempt {
-                            command: queued.record.request.id.clone(),
-                            availability: services
-                                .observer
-                                .session_events()
-                                .configuration_availability(),
-                        });
-                    }
-                    // Between collection and dispatch the original turn is no longer
-                    // foreground, but a Cancel addressed to it still owns the handoff.
-                    let cancels_handoff = foreground.is_none()
-                        && matches!((&queued.record.request.command, command.as_ref()),
+                if matches!(
+                    &queued.record.request.command,
+                    Command::ConfigureSession(
+                        crate::exchange::command::ConfigurationChange::Settings(_)
+                    )
+                ) {
+                    self.deferred_configuration = None;
+                    self.configuration_attempt = Some(ConfigurationAttempt {
+                        command: queued.record.request.id.clone(),
+                        availability: services
+                            .observer
+                            .session_events()
+                            .configuration_availability(),
+                    });
+                }
+                // Between collection and dispatch the original turn is no longer
+                // foreground, but a Cancel addressed to it still owns the handoff.
+                let cancels_handoff = foreground.is_none()
+                    && matches!((&queued.record.request.command, command.as_ref()),
                             (Command::CancelExchange(request), Some(ActiveCommand::NativeCommand(run)))
                                 if request.steering.is_empty() && matches!(request.foreground,
                                     crate::exchange::command::StopForeground::Exact(id) if run.steering_foreground() == Some(id)));
-                    let foreground_changed = matches!(
-                        &queued.record.request.command,
-                        Command::CancelExchange(request) if !request.foreground.admits(
-                            foreground.as_ref().map(|turn| turn.id), &services.observer, &services.checks
+                let foreground_changed = matches!(
+                    &queued.record.request.command,
+                    Command::CancelExchange(request) if !request.foreground.admits(
+                        foreground.as_ref().map(|turn| turn.id), &services.observer, &services.checks
+                    )
+                );
+                let accepts_settled_foreground = matches!(
+                    &queued.record.request.command,
+                    Command::CancelExchange(request)
+                        if matches!(request.foreground,
+                            crate::exchange::command::StopForeground::Checks { .. }
+                            | crate::exchange::command::StopForeground::ObservedIdle { .. }
                         )
+                );
+                let invocation_changed = (!accepts_settled_foreground || foreground.is_some())
+                    && queued.stop_target.as_ref().is_some_and(|target| {
+                        foreground.as_ref().is_none_or(|turn| {
+                            turn.id != target.foreground
+                                || target.invocation.as_ref().is_some_and(|scope| {
+                                    turn.transaction.invocation_scope().ok().flatten().as_ref()
+                                        != Some(scope)
+                                })
+                        })
+                    });
+                if !cancels_handoff && (foreground_changed || invocation_changed) {
+                    self.commands.finish(
+                        queued,
+                        Ok(CommandOutcome::Cancelled(
+                            crate::exchange::command::CancellationOutcome::NoWork,
+                        )),
+                        session_id,
+                        step,
                     );
-                    let accepts_settled_foreground = matches!(
+                    return;
+                }
+                if matches!(&queued.record.request.command, Command::CancelExchange(request) if request.steering.is_empty())
+                    || matches!(
                         &queued.record.request.command,
-                        Command::CancelExchange(request)
-                            if matches!(request.foreground,
-                                crate::exchange::command::StopForeground::Checks { .. }
-                                | crate::exchange::command::StopForeground::ObservedIdle { .. }
-                            )
-                    );
-                    let invocation_changed = (!accepts_settled_foreground || foreground.is_some())
-                        && queued.stop_target.as_ref().is_some_and(|target| {
-                            foreground.as_ref().is_none_or(|turn| {
-                                turn.id != target.foreground
-                                    || target.invocation.as_ref().is_some_and(|scope| {
-                                        turn.transaction.invocation_scope().ok().flatten().as_ref()
-                                            != Some(scope)
-                                    })
-                            })
-                        });
-                    if !cancels_handoff && (foreground_changed || invocation_changed) {
-                        self.commands.finish(
-                            queued,
-                            Ok(CommandOutcome::Cancelled(
-                                crate::exchange::command::CancellationOutcome::NoWork,
-                            )),
-                            session_id,
-                            step,
-                        );
-                        return;
-                    }
-                    if matches!(&queued.record.request.command, Command::CancelExchange(request) if request.steering.is_empty())
-                        || matches!(
-                            &queued.record.request.command,
-                            Command::Task(crate::exchange::command::TaskCommand::Pause(_))
-                        )
-                    {
-                        self.commit_explicit_stop(env, state, queued, step).await;
-                        return;
-                    }
-                    *command = Some(ActiveCommand::start(queued, services));
+                        Command::Task(crate::exchange::command::TaskCommand::Pause(_))
+                    )
+                {
+                    self.commit_explicit_stop(env, state, queued, step).await;
+                    return;
+                }
+                *command = Some(ActiveCommand::start(queued, services));
             }
         }
     }
@@ -537,17 +536,15 @@ impl ExchangeDriver {
                     || provider_work
                     || task_has_work
                     || broker.exchange_waits_for_deliverables()?);
-            if stops_work
-                && (provider_work || child_work) {
-                    services.cancellation.request();
-                    let hold = services.children.begin_quiescence();
-                    quiescence = Some((hold, Vec::new()));
-                    {
-                        let (_, children) =
-                            quiescence.as_mut().expect("termination owns quiescence");
-                        *children = broker.owner_stop_child_targets()?;
-                    }
+            if stops_work && (provider_work || child_work) {
+                services.cancellation.request();
+                let hold = services.children.begin_quiescence();
+                quiescence = Some((hold, Vec::new()));
+                {
+                    let (_, children) = quiescence.as_mut().expect("termination owns quiescence");
+                    *children = broker.owner_stop_child_targets()?;
                 }
+            }
             let task = task?;
             let mut input = Vec::new();
 
@@ -724,13 +721,13 @@ impl ExchangeDriver {
             && let Ok(Some(actor)) = broker
                 .execution_registry()
                 .existing_owner(&crate::provider::ThreadOwner::root(session_id))
-            {
-                if interrupt {
-                    engine = Some(actor);
-                } else {
-                    actor.begin_forced_stop();
-                }
+        {
+            if interrupt {
+                engine = Some(actor);
+            } else {
+                actor.begin_forced_stop();
             }
+        }
         let settlement = broker.host_settlement();
         drop(broker);
         if stops_work {
@@ -877,8 +874,7 @@ impl ExchangeDriver {
         {
             tracing::warn!(step, %error, "idle activity publication failed");
         }
-        self.commands
-            .finish(queued, Ok(outcome), session_id, step);
+        self.commands.finish(queued, Ok(outcome), session_id, step);
     }
 
     /// Advance a provider restart once the owner is idle.
@@ -905,7 +901,11 @@ impl ExchangeDriver {
                 .observation_recovery
                 .request_after_failure(services.observer.session_events())
         {
-            tracing::warn!(session_id, step, "recovering closed provider observation stream");
+            tracing::warn!(
+                session_id,
+                step,
+                "recovering closed provider observation stream"
+            );
         }
         if self.observation_recovery.active() {
             let progress = if self.commands.storage_unavailable() {
@@ -991,9 +991,24 @@ impl ExchangeDriver {
             .flatten();
         use crate::exchange::publication::PublicationProgress;
         match publication_delivery.update(&services.publications, publication_transport) {
-            Ok(Some(PublicationProgress::Offering(sequence))) => tracing::debug!(session_id, step, sequence = sequence.get(), "offering publication"),
-            Ok(Some(PublicationProgress::Admitted(sequence))) => tracing::debug!(session_id, step, sequence = sequence.get(), "publication admitted"),
-            Ok(Some(PublicationProgress::Uncertain(sequence))) => tracing::warn!(session_id, step, sequence = sequence.get(), "publication delivery uncertain"),
+            Ok(Some(PublicationProgress::Offering(sequence))) => tracing::debug!(
+                session_id,
+                step,
+                sequence = sequence.get(),
+                "offering publication"
+            ),
+            Ok(Some(PublicationProgress::Admitted(sequence))) => tracing::debug!(
+                session_id,
+                step,
+                sequence = sequence.get(),
+                "publication admitted"
+            ),
+            Ok(Some(PublicationProgress::Uncertain(sequence))) => tracing::warn!(
+                session_id,
+                step,
+                sequence = sequence.get(),
+                "publication delivery uncertain"
+            ),
             Ok(None) => {}
             Err(error) => tracing::warn!(session_id, step, %error, "publication delivery failed"),
         }
@@ -1035,8 +1050,7 @@ impl ExchangeDriver {
             return;
         };
         tracing::error!(session_id = %env.session_id, step, ?failure, "session history write failed");
-        self.commands
-            .retention_failed(&env.session_id, step);
+        self.commands.retention_failed(&env.session_id, step);
         env.services.execution.close();
     }
 
@@ -1112,7 +1126,9 @@ impl ExchangeDriver {
             let permissions = broker.lock().await.permission_coordinator();
             failed_foregrounds.spawn(collect_failed_foreground(
                 Some(runtime),
-                crate::error::HarnessError::Rejected("foreground state cannot be committed after owner storage failure".to_owned()),
+                crate::error::HarnessError::Rejected(
+                    "foreground state cannot be committed after owner storage failure".to_owned(),
+                ),
                 ForegroundRetirement::Interrupt,
                 permissions,
                 session_id.clone(),
@@ -1356,12 +1372,11 @@ impl ExchangeDriver {
                 request.reject();
             }
         }
-        if let Err(error) = self
-            .question_waits
-            .update(services, session_id, step)
-            && error.error().requires_storage_fence() {
-                self.commands.retention_failed(session_id, step);
-                services.execution.close();
-            }
+        if let Err(error) = self.question_waits.update(services, session_id, step)
+            && error.error().requires_storage_fence()
+        {
+            self.commands.retention_failed(session_id, step);
+            services.execution.close();
+        }
     }
 }

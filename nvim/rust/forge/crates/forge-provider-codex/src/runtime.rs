@@ -1,5 +1,5 @@
-use crate::transport::connection::CodexConnection;
 use crate::error::CodexError;
+use crate::transport::connection::CodexConnection;
 use forge_process::process;
 use forge_provider_api::{ProviderError, error::RuntimeLaunchFailure};
 use process_wrap::tokio::ChildWrapper;
@@ -93,10 +93,7 @@ impl CodexAppServer {
         self.child
             .start_kill()
             .map_err(CodexError::TerminateServer)?;
-        self.child
-            .wait()
-            .await
-            .map_err(CodexError::CollectServer)?;
+        self.child.wait().await.map_err(CodexError::CollectServer)?;
         self.diagnostics.stop().await
     }
 
@@ -165,7 +162,10 @@ impl CodexRuntime {
     }
 
     /// Check whether the app-server that owns this socket can still hold native threads.
-    pub(super) async fn owns_connection(&self, rpc: &crate::transport::rpc::NativeRpc) -> Result<bool> {
+    pub(super) async fn owns_connection(
+        &self,
+        rpc: &crate::transport::rpc::NativeRpc,
+    ) -> Result<bool> {
         if let ServerSource::Local { models, .. } = &self.source {
             return Ok(
                 !self.closed.load(Ordering::Acquire) && models.same_runtime(rpc.model_catalog())
@@ -283,14 +283,11 @@ impl CodexRuntime {
     }
 
     fn start(&self, command: &[String]) -> Result<CodexAppServer> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
-            .map_err(CodexError::ReservePort)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(CodexError::ReservePort)?;
         let address = listener.local_addr()?;
         drop(listener);
         let endpoint = format!("ws://{address}");
-        let (program, argument_list) = command
-            .split_first()
-            .ok_or(CodexError::EmptyCommand)?;
+        let (program, argument_list) = command.split_first().ok_or(CodexError::EmptyCommand)?;
         let mut command = process::command(program, argument_list);
         command
             .arg("--listen")
@@ -301,7 +298,8 @@ impl CodexRuntime {
         let mut child = match &self.process_owner {
             Some(owner) => owner.spawn(command),
             None => process::spawn_owned(command),
-        }.map_err(|error| {
+        }
+        .map_err(|error| {
             ProviderError::RuntimeLaunch {
                 provider: crate::REGISTRATION.identity(),
                 runtime: program.into(),
@@ -310,7 +308,8 @@ impl CodexRuntime {
                     std::io::ErrorKind::PermissionDenied => RuntimeLaunchFailure::PermissionDenied,
                     _ => RuntimeLaunchFailure::Unavailable,
                 },
-            }.with_source(error)
+            }
+            .with_source(error)
         })?;
         // SAFETY: Taking stderr preserves the process identity and lifecycle owned by the wrappers.
         let stderr_pipe = unsafe { child.try_inner_child_mut() }

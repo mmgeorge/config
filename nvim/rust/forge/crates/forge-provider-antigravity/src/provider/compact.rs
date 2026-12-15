@@ -34,7 +34,8 @@ pub(super) async fn thread_compact(
     let cleanup_binding = binding.clone();
     let payload = (binding.clone(), request.clone());
     let worker_context = context.clone();
-    adapter.operations
+    adapter
+        .operations
         .compact
         .observe(
             context,

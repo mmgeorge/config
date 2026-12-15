@@ -148,7 +148,8 @@ impl SqliteStore {
             &self.connection,
             session_id,
             turn,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     pub(crate) fn load_active_task(&self, session_id: &str) -> Result<Option<Task>> {

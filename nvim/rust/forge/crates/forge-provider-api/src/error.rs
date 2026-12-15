@@ -574,12 +574,13 @@ impl ProviderError {
     }
 
     /// Retain a native error source without exposing its display text to users.
-    pub fn with_source(
-        self,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
+    pub fn with_source(self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         match self {
-            Self::Failure { failure, message, source: retained } => {
+            Self::Failure {
+                failure,
+                message,
+                source: retained,
+            } => {
                 let mut retained = retained.unwrap_or_default();
                 retained.push(source);
                 Self::Failure {
@@ -588,9 +589,15 @@ impl ProviderError {
                     source: Some(retained),
                 }
             }
-            Self::WithSource { error, source: mut retained } => {
+            Self::WithSource {
+                error,
+                source: mut retained,
+            } => {
                 retained.push(source);
-                Self::WithSource { error, source: retained }
+                Self::WithSource {
+                    error,
+                    source: retained,
+                }
             }
             error => {
                 let mut retained = RetainedSources::default();
@@ -606,8 +613,13 @@ impl ProviderError {
     /// Get every source attached through [`with_source`](Self::with_source).
     pub fn attached_sources(&self) -> Vec<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Failure { source: Some(sources), .. }
-            | Self::WithSource { source: sources, .. } => sources.iter().collect(),
+            Self::Failure {
+                source: Some(sources),
+                ..
+            }
+            | Self::WithSource {
+                source: sources, ..
+            } => sources.iter().collect(),
             _ => Vec::new(),
         }
     }

@@ -90,5 +90,8 @@ fn malformed_permission_payload_retains_its_decode_source() {
             .and_then(|source| source.downcast_ref::<serde_json::Error>())
             .is_some()
     );
-    assert_eq!(error.to_string(), "provider permission data could not be decoded");
+    assert_eq!(
+        error.to_string(),
+        "provider permission data could not be decoded"
+    );
 }

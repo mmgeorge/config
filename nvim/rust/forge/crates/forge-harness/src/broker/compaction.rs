@@ -394,7 +394,8 @@ impl HarnessBroker {
                 return match self.save_owned_compaction(&mut state) {
                     Ok(()) => Err(error),
                     Err(persistence) => {
-                        Err(error.with_secondary(persistence.context("record failed compaction start")))
+                        Err(error
+                            .with_secondary(persistence.context("record failed compaction start")))
                     }
                 };
             }
@@ -673,7 +674,9 @@ impl HarnessBroker {
         let authority = match &state.task {
             Some(permit) => permit.validate(current_task.as_ref()),
             None if current_task.is_none() => Ok(()),
-            None => Err(crate::error::HarnessError::Rejected("task changed during compaction".to_owned())),
+            None => Err(crate::error::HarnessError::Rejected(
+                "task changed during compaction".to_owned(),
+            )),
         }
         .and_then(|()| {
             crate::error::ensure!(

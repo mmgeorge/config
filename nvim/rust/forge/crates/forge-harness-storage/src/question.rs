@@ -1,6 +1,6 @@
 //! Read and commit durable question records and interaction receipts.
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use forge_exchange::question::{
@@ -487,7 +487,8 @@ mod tests {
     }
 
     #[test]
-    fn interaction_questions_persist_timeout_and_skipped_answers_with_their_set() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn interaction_questions_persist_timeout_and_skipped_answers_with_their_set()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         use forge_plan::{PlanElicitation, PlanQuestion, PlanQuestionOption, PlanQuestionSet};
 
         let mut connection = crate::tests::history_database()?;

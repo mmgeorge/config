@@ -1,8 +1,8 @@
 //! Send prompts and steering through the same user frame and receipt lifecycle.
 
 use super::ClaudeBinding;
-use super::interrupt::INTERRUPT_GRACE;
 use super::error::unanswered_interrupt;
+use super::interrupt::INTERRUPT_GRACE;
 use crate::transport::conversation::wait_command;
 use crate::transport::wire::stdin::UserInput;
 use crate::transport::wire::stdout::CommandState;
@@ -77,15 +77,15 @@ pub(super) async fn deliver_input(
                 .record_accepted(accepted)
                 .await
                 .map_err(|error| match &error {
-                    ProviderError::Failure { failure, message, .. } => {
-                        ProviderError::from_failure(
-                            failure
-                                .for_operation(operation)
-                                .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain),
-                            message.clone(),
-                        )
-                        .with_source(error)
-                    }
+                    ProviderError::Failure {
+                        failure, message, ..
+                    } => ProviderError::from_failure(
+                        failure
+                            .for_operation(operation)
+                            .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain),
+                        message.clone(),
+                    )
+                    .with_source(error),
                     _ => ProviderError::Combined {
                         primary: Box::new(
                             ProviderFailure::new(operation, ProviderFailureKind::Unknown)

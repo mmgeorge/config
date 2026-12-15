@@ -298,7 +298,8 @@ impl SessionIntake {
             crate::error::native_failure(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Protocol,
-            ).with_source(error)
+            )
+            .with_source(error)
         })?;
         task.take();
         result
@@ -501,7 +502,8 @@ mod tests {
 
     /// Report each idle diagnostic once, without assigning it to a turn.
     #[tokio::test]
-    async fn provider_error_message_idle_session_keeps_binding_scope() -> crate::failure::Result<()> {
+    async fn provider_error_message_idle_session_keeps_binding_scope() -> crate::failure::Result<()>
+    {
         let thread_id = forge_provider_api::testing::root_thread("session");
         let (sink, mut stream) = forge_provider_api::events::channel(
             BindingId::new("intake").unwrap(),
@@ -588,7 +590,8 @@ mod tests {
 
     /// Runtime discovery requires a successful original tool and deduplicates repeated load reports.
     #[tokio::test]
-    async fn instruction_discovery_requires_native_provenance_and_success() -> crate::failure::Result<()> {
+    async fn instruction_discovery_requires_native_provenance_and_success()
+    -> crate::failure::Result<()> {
         let (mut context, mut stream) = context("instructions").await;
         let instruction = "\n<system_reminder>\nCustom instructions from nested/AGENTS.md. Apply these to any code you write here:\n\nRules\n</system_reminder>";
         decode(
@@ -663,7 +666,8 @@ mod tests {
 
     /// The retraction request owns its truncation result, so the echoed notification is silent.
     #[tokio::test]
-    async fn history_truncation_echo_is_not_reported_as_unsupported() -> crate::failure::Result<()> {
+    async fn history_truncation_echo_is_not_reported_as_unsupported() -> crate::failure::Result<()>
+    {
         let (mut context, mut stream) = context("rewind").await;
         decode(
             &mut context,
@@ -759,10 +763,8 @@ mod tests {
             panic!("subscription worker panic detail");
         });
         completed.await.unwrap();
-        let intake = SessionIntake::new(
-            SessionEventStream::fixture(receiver, producer),
-            generation,
-        );
+        let intake =
+            SessionIntake::new(SessionEventStream::fixture(receiver, producer), generation);
 
         let error = intake.close().await.unwrap_err();
         let ProviderError::Combined { primary, secondary } = error else {

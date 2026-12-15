@@ -184,7 +184,11 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         let prior = self
             .provisional
             .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot provisional session registry poisoned".into()))?
+            .map_err(|_| {
+                crate::CopilotError::Rejected(
+                    "Copilot provisional session registry poisoned".into(),
+                )
+            })?
             .get(&selection.execution_owner)
             .cloned();
         if let Some(previous) = prior {
@@ -200,11 +204,17 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                 })?;
             self.provisional
                 .lock()
-                .map_err(|_| crate::CopilotError::Rejected("Copilot provisional session registry poisoned".into()))?
+                .map_err(|_| {
+                    crate::CopilotError::Rejected(
+                        "Copilot provisional session registry poisoned".into(),
+                    )
+                })?
                 .remove(&selection.execution_owner);
             self.leases
                 .lock()
-                .map_err(|_| crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into()))?
+                .map_err(|_| {
+                    crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
+                })?
                 .remove(&selection.execution_owner);
         }
         if let Some(binding) = active.as_mut().filter(|binding| {
@@ -266,36 +276,29 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         if let Some(profile) = &profile {
             self.leases
                 .lock()
-                .map_err(|_| crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into()))?
+                .map_err(|_| {
+                    crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
+                })?
                 .insert(selection.execution_owner.clone(), profile.clone());
         }
         let worker_profile = profile.clone();
         let native_operation = super::operation::current();
-        let task = tokio::spawn(
-            super::operation::scope(native_operation, async move {
-                let _profile = worker_profile;
-                let session = Arc::new(
-                    super::session::open(
-                        &client,
-                        options,
-                        permissions,
-                        tools,
-                        &correlation_id,
+        let task = tokio::spawn(super::operation::scope(native_operation, async move {
+            let _profile = worker_profile;
+            let session = Arc::new(
+                super::session::open(&client, options, permissions, tools, &correlation_id).await?,
+            );
+            provisional
+                .lock()
+                .map_err(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderFailureKind::Protocol,
                     )
-                    .await?,
-                );
-                provisional
-                    .lock()
-                    .map_err(|_| {
-                        super::error::native_failure(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::Protocol,
-                        )
-                    })?
-                    .insert(startup_key, session.clone());
-                Ok(session)
-            })
-        );
+                })?
+                .insert(startup_key, session.clone());
+            Ok(session)
+        }));
         let startup = Arc::new(Mutex::new(Some(task)));
         self.startups
             .lock()
@@ -351,11 +354,19 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                 }
                 self.provisional
                     .lock()
-                    .map_err(|_| crate::CopilotError::Rejected("Copilot provisional session registry poisoned".into()))?
+                    .map_err(|_| {
+                        crate::CopilotError::Rejected(
+                            "Copilot provisional session registry poisoned".into(),
+                        )
+                    })?
                     .remove(&selection.execution_owner);
                 self.leases
                     .lock()
-                    .map_err(|_| crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into()))?
+                    .map_err(|_| {
+                        crate::CopilotError::Rejected(
+                            "Copilot resource lease registry poisoned".into(),
+                        )
+                    })?
                     .remove(&selection.execution_owner);
                 return Err(cause.into());
             }
@@ -376,11 +387,17 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         });
         self.provisional
             .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot provisional session registry poisoned".into()))?
+            .map_err(|_| {
+                crate::CopilotError::Rejected(
+                    "Copilot provisional session registry poisoned".into(),
+                )
+            })?
             .remove(&selection.execution_owner);
         self.leases
             .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into()))?
+            .map_err(|_| {
+                crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
+            })?
             .remove(&selection.execution_owner);
         Ok(session)
     }
@@ -941,19 +958,29 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         let provisional = self
             .provisional
             .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot provisional session registry poisoned".into()))?
+            .map_err(|_| {
+                crate::CopilotError::Rejected(
+                    "Copilot provisional session registry poisoned".into(),
+                )
+            })?
             .get(key)
             .cloned();
         if let Some(session) = provisional {
             session.disconnect().await?;
             self.provisional
                 .lock()
-                .map_err(|_| crate::CopilotError::Rejected("Copilot provisional session registry poisoned".into()))?
+                .map_err(|_| {
+                    crate::CopilotError::Rejected(
+                        "Copilot provisional session registry poisoned".into(),
+                    )
+                })?
                 .remove(key);
         }
         self.leases
             .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into()))?
+            .map_err(|_| {
+                crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
+            })?
             .remove(key);
         self.subscriptions.lock().await.remove(key);
         self.turns.lock().await.remove(key);
@@ -1224,14 +1251,22 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                 if matches!(&error, ProviderError::PreparationCleanup { .. }) {
                     self.failed_startups
                         .lock()
-                        .map_err(|_| crate::CopilotError::Rejected("Copilot startup failure registry poisoned".into()))?
+                        .map_err(|_| {
+                            crate::CopilotError::Rejected(
+                                "Copilot startup failure registry poisoned".into(),
+                            )
+                        })?
                         .insert(key.to_owned(), Arc::new(error));
                     self.ensure_startup_collected(key)?;
                     unreachable!()
                 }
                 self.leases
                     .lock()
-                    .map_err(|_| crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into()))?
+                    .map_err(|_| {
+                        crate::CopilotError::Rejected(
+                            "Copilot resource lease registry poisoned".into(),
+                        )
+                    })?
                     .remove(key);
                 Err(error.into())
             }
@@ -1242,7 +1277,11 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                 ));
                 self.failed_startups
                     .lock()
-                    .map_err(|_| crate::CopilotError::Rejected("Copilot startup failure registry poisoned".into()))?
+                    .map_err(|_| {
+                        crate::CopilotError::Rejected(
+                            "Copilot startup failure registry poisoned".into(),
+                        )
+                    })?
                     .insert(key.to_owned(), error);
                 self.ensure_startup_collected(key)?;
                 unreachable!()
@@ -1255,7 +1294,9 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         if let Some(error) = self
             .failed_startups
             .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot startup failure registry poisoned".into()))?
+            .map_err(|_| {
+                crate::CopilotError::Rejected("Copilot startup failure registry poisoned".into())
+            })?
             .get(key)
         {
             return Err(ProviderError::PreparationCleanup {

@@ -974,7 +974,8 @@ mod tests {
     }
 
     #[test]
-    fn commit_watch_only_wakes_after_the_batch_persists() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn commit_watch_only_wakes_after_the_batch_persists()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (_root, writer, observer) = fixture()?;
         let mut commits = writer.commits();
 
@@ -1133,17 +1134,18 @@ mod tests {
         let scope = scope("session");
         let (release, holder) = park(&writer);
         let failed = queue_commit(&writer, "session", 1, |transaction| {
-                transaction.authorizer(Some(|context: AuthContext<'_>| match context.action {
-                    AuthAction::Savepoint {
-                        operation: TransactionOperation::Rollback,
-                        ..
-                    } | AuthAction::Transaction {
-                        operation: TransactionOperation::Rollback,
-                    } => Authorization::Deny,
-                    _ => Authorization::Allow,
-                }))?;
-                insert_notice(transaction, "missing", "orphan")
-            });
+            transaction.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Savepoint {
+                    operation: TransactionOperation::Rollback,
+                    ..
+                }
+                | AuthAction::Transaction {
+                    operation: TransactionOperation::Rollback,
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+            insert_notice(transaction, "missing", "orphan")
+        });
         let skipped = queue_commit(&writer, "other", 2, |transaction| {
             insert_notice(transaction, "other", "not executed")
         });
@@ -1163,10 +1165,12 @@ mod tests {
             crate::StorageError::Shared(source)
                 if matches!(source.0.as_ref(), crate::StorageError::RollbackFailure { .. })
         ));
-        assert!(secondary
-            .0
-            .iter()
-            .any(|failure| matches!(failure, crate::StorageError::Sqlite(_))));
+        assert!(
+            secondary
+                .0
+                .iter()
+                .any(|failure| matches!(failure, crate::StorageError::Sqlite(_)))
+        );
         assert!(std::sync::Arc::ptr_eq(
             &batch.0,
             match &skipped_error {

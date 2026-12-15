@@ -179,12 +179,11 @@ impl ForgeRuntime {
                         )));
                     }
                     // A failed receipt must not skip the remaining accepted writes.
-                    let receipt = serde_json::to_vec(&result).map_err(crate::HostError::from)
+                    let receipt = serde_json::to_vec(&result)
+                        .map_err(crate::HostError::from)
                         .and_then(|mut bytes| {
                             bytes.push(b'\n');
-                            let mut file = std::fs::OpenOptions::new()
-                                .append(true)
-                                .open(path)?;
+                            let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
                             file.write_all(&bytes)?;
                             Ok(())
                         });
@@ -247,9 +246,11 @@ impl ForgeRuntime {
             )));
         }
         for (service, errors) in [("review", review.failures), ("issue", issues.failures)] {
-            failures.extend(errors.into_iter().map(|source| crate::HostError::GithubWorker {
-                service, source,
-            }));
+            failures.extend(
+                errors
+                    .into_iter()
+                    .map(|source| crate::HostError::GithubWorker { service, source }),
+            );
         }
         if let Err(error) = remote {
             failures.push(crate::HostError::from(error).context("shut down native GitHub reads"));

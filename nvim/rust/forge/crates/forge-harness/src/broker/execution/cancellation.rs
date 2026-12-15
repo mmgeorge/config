@@ -2,10 +2,10 @@
 
 use super::ForegroundTransaction;
 use crate::broker::ForegroundCollection;
+use crate::error::Result;
 use crate::exchange::Exchange;
 use crate::exchange::command::InputId;
 use crate::provider::InvocationScope;
-use crate::error::Result;
 
 /// Reject a stale selection even if the selected exchange is still resident.
 pub(in crate::broker) fn validate_target(

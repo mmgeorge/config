@@ -289,15 +289,15 @@ impl CopilotTerminalMonitor {
                                 "session.tasks.refresh",
                                 session.rpc().tasks().refresh(),
                             )
-                                .await
-                                .context("refresh Copilot background terminals")?;
+                            .await
+                            .context("refresh Copilot background terminals")?;
                         }
                         let result = crate::transport::request::typed(
                             "session.tasks.list",
                             session.rpc().tasks().list(),
                         )
-                            .await
-                            .context("list Copilot background terminals")?;
+                        .await
+                        .context("list Copilot background terminals")?;
                         Ok(crate::task::parse_snapshot(
                             result.tasks.iter().map(crate::transport::wire::fields),
                         )

@@ -1,8 +1,8 @@
 use std::{cmp::Reverse, collections::BTreeMap};
 
 use super::{compaction, delegation, exchange, session, turn::InterruptionCause};
-use crate::storage::{ExchangeCloseIntent, SqliteStore};
 use crate::error::{Context, Result, ensure};
+use crate::storage::{ExchangeCloseIntent, SqliteStore};
 pub(super) use forge_harness_storage::recovery::detached_elapsed_ms;
 use forge_harness_storage::recovery::{
     detached_exchanges, interrupt_remaining_background, settle_owned_rows, write_detached_summary,
@@ -301,7 +301,10 @@ mod tests {
              WHEN NEW.id = 1 BEGIN SELECT raise(ABORT, 'fixture rejects the parent close'); END;",
         )?;
         let error = store.recover_event_work("session", 90_000).unwrap_err();
-        assert!(crate::storage::distinct_cause_message(&error).contains("fixture rejects the parent close"));
+        assert!(
+            crate::storage::distinct_cause_message(&error)
+                .contains("fixture rejects the parent close")
+        );
         let child_after_rollback =
             store
                 .connection()

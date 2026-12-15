@@ -59,17 +59,19 @@ impl SqliteStore {
         exchange_id: &str,
     ) -> Result<()> {
         let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            crate::storage::writer::WriteScope::Session(session_id.to_owned()),
-            |transaction| {
-                if let Some(inbox) = writer.pending(session_id) {
-                    for (row, _) in inbox.pending_check_results(exchange_id) {
-                        transaction.remove_pending(session_id, &row.id)?;
+        writer
+            .commit_borrowed(
+                crate::storage::writer::WriteScope::Session(session_id.to_owned()),
+                |transaction| {
+                    if let Some(inbox) = writer.pending(session_id) {
+                        for (row, _) in inbox.pending_check_results(exchange_id) {
+                            transaction.remove_pending(session_id, &row.id)?;
+                        }
                     }
-                }
-                Ok(())
-            },
-        ).map_err(crate::HarnessError::from)
+                    Ok(())
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Freeze the stopped foreground before its owner collects the native interrupt.
@@ -204,7 +206,8 @@ fn settle_resident_stop(
         exchange_id,
         stopped_at,
         cause,
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }
 
 /// Settle this exchange's unresolved turns and their owned work before recording its next phase.
@@ -275,7 +278,8 @@ fn settle_unfinished_execution(
         exchange_id,
         now_ms,
     )?;
-    super::super::tool::entity::settle_unfinished_foreground(connection, exchange_id, now_ms, cause).map_err(crate::HarnessError::from)
+    super::super::tool::entity::settle_unfinished_foreground(connection, exchange_id, now_ms, cause)
+        .map_err(crate::HarnessError::from)
 }
 
 fn settlement_owner<'exchange>(
@@ -318,5 +322,6 @@ fn settle_resident_turn(
             reported_duration_ms: turn.duration_ms(),
             cause,
         },
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }

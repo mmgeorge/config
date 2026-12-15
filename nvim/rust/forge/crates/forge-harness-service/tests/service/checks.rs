@@ -1,5 +1,5 @@
-use super::{Client, initialize, service, settled};
 use super::projection::{Transcript, text};
+use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::CommandCompletionState;
 use forge_harness::protocol::SessionCommand;
@@ -10,11 +10,11 @@ use forge_harness::{
     exchange::{Exchange, ExchangeState},
     storage::SqliteStore,
 };
+use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_provider_api::{
     AdapterActivity, ProviderFailure, ProviderFailureKind, ProviderOperation, TestMessageContent,
     TurnMetadataEvent,
 };
-use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::{
     Test,
     checks::Command,
@@ -277,12 +277,9 @@ async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
     let transcript = Transcript::open(&test, Default::default()).await?;
     let prompt = test.submit("Make the edit").await?;
     let turn = turns.recv().await.context("missing provider turn")?;
-    let started: StartedReply = forge_test::provider::query_tool(
-        &turn.request,
-        "check_run",
-        step::check_request("verify"),
-    )
-    .await?;
+    let started: StartedReply =
+        forge_test::provider::query_tool(&turn.request, "check_run", step::check_request("verify"))
+            .await?;
     let check = test.checks.started("verify").await?;
     for event in message(
         &address(&turn.request.scope),
@@ -297,7 +294,8 @@ async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
     assert!(waiting.response().is_none());
     check.exit(0)?;
     let follow_up = turns.recv().await.context("missing check follow-up")?;
-    let forge_provider_api::forge::TurnKind::CheckResult { result } = follow_up.request.input.kind()
+    let forge_provider_api::forge::TurnKind::CheckResult { result } =
+        follow_up.request.input.kind()
     else {
         forge_harness::bail!("expected a check result continuation");
     };
@@ -316,7 +314,10 @@ async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
             thread_id: follow_up.request.thread_id.clone(),
             turn_id: follow_up.request.turn_id.clone(),
             event: TurnMetadataEvent::Error {
-                error: ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime),
+                error: ProviderFailure::new(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::Runtime,
+                ),
                 message: None,
             },
         })
@@ -326,10 +327,17 @@ async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
     transcript.reopen().await?;
     let saved = text(&transcript.snapshot().await?);
     assert_eq!(saved.matches("The edit is ready.").count(), 1, "{saved}");
-    assert!(saved.contains("Provider turn error: provider TurnStart failed: Runtime"), "{saved}");
+    assert!(
+        saved.contains("Provider turn error: provider TurnStart failed: Runtime"),
+        "{saved}"
+    );
     assert!(!saved.contains("Reading the check result."), "{saved}");
     assert_eq!(
-        exchange.response().context("missing fallback answer")?.1.text(),
+        exchange
+            .response()
+            .context("missing fallback answer")?
+            .1
+            .text(),
         "The edit is ready."
     );
     test.wait_idle().await?;

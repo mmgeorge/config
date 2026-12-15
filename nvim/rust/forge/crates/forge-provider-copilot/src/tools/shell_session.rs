@@ -452,15 +452,17 @@ impl ShellSession {
     ) -> Result<(), ProviderError> {
         let stopped = crate::transport::request::typed(
             "session.tasks.cancel",
-            shell.session.rpc().tasks().cancel(github_copilot_sdk::rpc::TasksCancelRequest {
-                id: native_id.to_owned(),
-            }),
+            shell
+                .session
+                .rpc()
+                .tasks()
+                .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
+                    id: native_id.to_owned(),
+                }),
         )
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                crate::error::sdk_failure(operation, ProviderFailureKind::Runtime, error)
-            });
+        .await
+        .map(|_| ())
+        .map_err(|error| crate::error::sdk_failure(operation, ProviderFailureKind::Runtime, error));
         // The inventory is re-read even after a failed stop, so it reports what still runs.
         let refreshed = self.refresh(shell).await;
         stopped.and(refreshed)
@@ -546,11 +548,13 @@ impl ShellSession {
                         for id in tasks {
                             if let Err(error) = crate::transport::request::typed(
                                 "session.tasks.cancel",
-                                shell.session.rpc().tasks().cancel(github_copilot_sdk::rpc::TasksCancelRequest {
-                                    id: id.as_str().to_owned(),
-                                }),
+                                shell.session.rpc().tasks().cancel(
+                                    github_copilot_sdk::rpc::TasksCancelRequest {
+                                        id: id.as_str().to_owned(),
+                                    },
+                                ),
                             )
-                                .await
+                            .await
                             {
                                 task_failures.push(crate::error::sdk_failure(
                                     ProviderOperation::ThreadClose,
@@ -642,11 +646,7 @@ impl ShellSession {
                 shell.session.stop_event_loop().await;
                 cleanup.disconnect = CollectionPhase::Complete;
             } else {
-                match shell
-                    .session
-                    .disconnect()
-                    .await
-                {
+                match shell.session.disconnect().await {
                     Ok(()) => cleanup.disconnect = CollectionPhase::Complete,
                     Err(error) => failures.push(crate::error::sdk_failure(
                         ProviderOperation::ThreadClose,
@@ -1119,13 +1119,14 @@ impl ShellSession {
             _ = shutdown.changed() => return Ok(()),
             result = crate::transport::request::typed("session.tasks.list", tasks_api.list()) => result.map_err(|error| crate::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, error))?,
         };
-        let native = crate::task::parse_snapshot(tasks.tasks.iter().map(crate::transport::wire::fields))
-            .map_err(|error| {
-                forge_provider_api::ProviderFailure::terminal_inventory(
-                    ProviderOperation::TerminalList,
-                    error,
-                )
-            })?;
+        let native =
+            crate::task::parse_snapshot(tasks.tasks.iter().map(crate::transport::wire::fields))
+                .map_err(|error| {
+                    forge_provider_api::ProviderFailure::terminal_inventory(
+                        ProviderOperation::TerminalList,
+                        error,
+                    )
+                })?;
         let handles = self.handles.lock().await;
         let terminal = native
             .terminal
@@ -1173,11 +1174,7 @@ async fn open(
     let callbacks: Arc<dyn NativeCallbackRouter> = Arc::new(HelperCallbacks { target: callbacks });
     // Main-history exclusivity is established before a tool can reach this lazy allocation.
     // A fresh runtime may collect only this deterministic, adapter-owned stale helper history.
-    if let Err(error) = preparation
-        .client
-        .inner
-        .delete_session(&id)
-        .await
+    if let Err(error) = preparation.client.inner.delete_session(&id).await
         && !matches!(
             error.kind(),
             github_copilot_sdk::ErrorKind::Session(github_copilot_sdk::SessionErrorKind::NotFound(
@@ -1250,9 +1247,10 @@ async fn open(
     );
     let admitted = crate::transport::request::typed(
         "session.queue.setDrainPaused",
-        session.rpc().queue().set_drain_paused(
-            github_copilot_sdk::rpc::QueueSetDrainPausedRequest { paused: true },
-        ),
+        session
+            .rpc()
+            .queue()
+            .set_drain_paused(github_copilot_sdk::rpc::QueueSetDrainPausedRequest { paused: true }),
     )
     .await
     .map_err(|error| {
@@ -1327,7 +1325,8 @@ async fn open(
                     break;
                 };
                 if let Some(call) =
-                    crate::transport::wire::fields::<crate::transport::wire::Identity>(&event.data).tool_call_id
+                    crate::transport::wire::fields::<crate::transport::wire::Identity>(&event.data)
+                        .tool_call_id
                 {
                     for target in owner.handles.lock().await.values_mut() {
                         if target.launch_call == call {
@@ -1347,20 +1346,18 @@ async fn open(
 
 /// Read authoritative live native tasks for collection without relying on a presentation cache.
 async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderError> {
-    let tasks = crate::transport::request::typed(
-        "session.tasks.list",
-        shell.session.rpc().tasks().list(),
-    )
-        .await
+    let tasks =
+        crate::transport::request::typed("session.tasks.list", shell.session.rpc().tasks().list())
+            .await
+            .map_err(|error| {
+                crate::error::sdk_failure(
+                    ProviderOperation::ThreadClose,
+                    ProviderFailureKind::Transport,
+                    error,
+                )
+            })?;
+    crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::transport::wire::fields))
         .map_err(|error| {
-            crate::error::sdk_failure(
-                ProviderOperation::ThreadClose,
-                ProviderFailureKind::Transport,
-                error,
-            )
-        })?;
-    crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::transport::wire::fields)).map_err(
-        |error| {
             forge_provider_api::ProviderFailure::terminal_inventory(
                 ProviderOperation::ThreadClose,
                 error,
@@ -1370,8 +1367,7 @@ async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderEr
                 forge_provider_api::FailureDisposition::Invalidated,
             )
             .into()
-        },
-    )
+        })
 }
 
 /// Capture a running command's own processes while its wrapper is still alive.
@@ -1387,11 +1383,13 @@ async fn command_processes(
 ) -> Vec<forge_process::process_tree::ProcessIdentity> {
     let progress = crate::transport::request::typed(
         "session.tasks.getProgress",
-        shell.session.rpc().tasks().get_progress(github_copilot_sdk::rpc::TasksGetProgressRequest {
-            id: native_id.to_owned(),
-        }),
+        shell.session.rpc().tasks().get_progress(
+            github_copilot_sdk::rpc::TasksGetProgressRequest {
+                id: native_id.to_owned(),
+            },
+        ),
     )
-        .await;
+    .await;
     let Some(wrapper) = progress
         .ok()
         .and_then(|progress| {
@@ -1439,11 +1437,15 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
     for id in native_tasks(shell).await? {
         if let Err(error) = crate::transport::request::typed(
             "session.tasks.cancel",
-            shell.session.rpc().tasks().cancel(github_copilot_sdk::rpc::TasksCancelRequest {
-                id: id.as_str().to_owned(),
-            }),
+            shell
+                .session
+                .rpc()
+                .tasks()
+                .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
+                    id: id.as_str().to_owned(),
+                }),
         )
-            .await
+        .await
         {
             failures.push(crate::error::sdk_failure(
                 ProviderOperation::ThreadClose,
@@ -1486,10 +1488,7 @@ async fn delete_native_history(
     client: &github_copilot_sdk::Client,
     id: &SessionId,
 ) -> Result<(), ProviderError> {
-    match client
-        .delete_session(id)
-        .await
-    {
+    match client.delete_session(id).await {
         Ok(()) => Ok(()),
         Err(error)
             if matches!(

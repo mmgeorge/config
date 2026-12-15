@@ -167,7 +167,11 @@ impl SelectedSource {
                 )
                 .await
             {
-                Ok((analysis, old, new, diagnostic)) => {
+                Ok(crate::service::LoadedBody::Summary(_)) if whole => return Ok(()),
+                Ok(crate::service::LoadedBody::Summary(_)) => {
+                    crate::error::bail!("binary files have no selectable lines")
+                }
+                Ok(crate::service::LoadedBody::Text(analysis, old, new, diagnostic)) => {
                     if let Some(diagnostic) = diagnostic {
                         crate::error::bail!(
                             "cannot classify a collapsed Public selection: {diagnostic}"

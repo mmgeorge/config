@@ -1,4 +1,5 @@
 //! Settle detached execution from the retained exchange, turn and tool rows.
+use crate::Result;
 use crate::{
     check, compaction,
     exchange::{self, lifecycle::ExchangeCloseIntent},
@@ -7,7 +8,6 @@ use crate::{
     state_code::StateCode,
     turn::{self, InterruptionCause, TurnFinish, TurnOwner},
 };
-use crate::Result;
 use forge_exchange::{ExchangeOutcome, ExchangeState};
 use forge_provider_api::turn::TurnOutcome;
 use rusqlite::{Connection, OptionalExtension, params};

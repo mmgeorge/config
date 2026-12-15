@@ -215,7 +215,9 @@ impl From<AdapterActivity> for ProviderEvent {
                 thread_id,
                 turn_id,
                 event: match event {
-                    TurnMetadataEvent::Error { error, message } => TurnEvent::Error { error, message },
+                    TurnMetadataEvent::Error { error, message } => {
+                        TurnEvent::Error { error, message }
+                    }
                     TurnMetadataEvent::ModelResolved(model) => TurnEvent::ModelResolved(model),
                     TurnMetadataEvent::Usage(usage) => TurnEvent::Usage(usage),
                     TurnMetadataEvent::TodosChanged => TurnEvent::TodosChanged,

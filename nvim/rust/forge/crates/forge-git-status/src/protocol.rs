@@ -88,6 +88,7 @@ pub struct StatusFile {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum StatusStatistics {
     Unknown,
+    Lfs,
     Exact { added: u64, deleted: u64 },
 }
 
@@ -107,9 +108,9 @@ pub struct FileCount {
     #[serde(flatten)]
     pub target: CountTarget,
     pub stats: StatusStatistics,
-    /// Highlighted heading suffix for an exact count.
+    /// Highlighted line count or storage label.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<[forge_buffer::block::TextChunk; 4]>,
+    pub suffix: Option<Vec<forge_buffer::block::TextChunk>>,
 }
 
 #[derive(Clone, Debug, Serialize)]

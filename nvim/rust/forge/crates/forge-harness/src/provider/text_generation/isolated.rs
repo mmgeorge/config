@@ -130,14 +130,9 @@ impl TextGenerationJobs {
             ));
         }
         let input = std::mem::take(&mut request.input);
-        self.prepare(
-            provider,
-            access,
-            request,
-            request_cancellation.is_some(),
-        )?
-        .submit(input, request_cancellation)
-        .await
+        self.prepare(provider, access, request, request_cancellation.is_some())?
+            .submit(input, request_cancellation)
+            .await
     }
 
     /// Start opening and validating a temporary conversation without dispatching input.
@@ -165,26 +160,28 @@ impl TextGenerationJobs {
         state
             .jobs
             .retain(|job| !matches!(job.collection.clone().now_or_never(), Some(Ok(()))));
-        let worker = tokio::spawn(
-            async move {
-                let mut send = Some(send);
-                let mut operations = api::provider::TemporaryGenerationOperations::default();
-                let result = generate(
-                    provider.clone(), access, request, observer, &mut operations,
-                    (turn, ready),
-                    |text| {
-                        if early_delivery && let Some(send) = send.take() {
-                            let _ = send.send(Ok(text.to_owned()));
-                        }
-                    },
-                )
-                .await;
-                let _ = provider.release_temporary_generation(operations).await;
-                if let Some(send) = send {
-                    let _ = send.send(result);
-                }
+        let worker = tokio::spawn(async move {
+            let mut send = Some(send);
+            let mut operations = api::provider::TemporaryGenerationOperations::default();
+            let result = generate(
+                provider.clone(),
+                access,
+                request,
+                observer,
+                &mut operations,
+                (turn, ready),
+                |text| {
+                    if early_delivery && let Some(send) = send.take() {
+                        let _ = send.send(Ok(text.to_owned()));
+                    }
+                },
+            )
+            .await;
+            let _ = provider.release_temporary_generation(operations).await;
+            if let Some(send) = send {
+                let _ = send.send(result);
             }
-        );
+        });
         let collection = async move {
             worker
                 .await

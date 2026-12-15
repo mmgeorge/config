@@ -289,26 +289,32 @@ impl MessageSender {
             .to_string();
         let completion = TransferComplete::from(&transfer);
         for part in transfer {
-            self.send_wait_traced(Message::Event(SessionEvent {
-                session_id: session_id.clone(),
-                event: "event.part".into(),
-                payload: serde_json::to_value(EventPart {
-                    transfer_id: &transfer_id,
-                    part,
-                })
-                .map_err(io::Error::other)?,
-            }), trace.clone())
+            self.send_wait_traced(
+                Message::Event(SessionEvent {
+                    session_id: session_id.clone(),
+                    event: "event.part".into(),
+                    payload: serde_json::to_value(EventPart {
+                        transfer_id: &transfer_id,
+                        part,
+                    })
+                    .map_err(io::Error::other)?,
+                }),
+                trace.clone(),
+            )
             .await?;
         }
-        self.send_wait_traced(Message::Event(SessionEvent {
-            session_id,
-            event: "event.complete".into(),
-            payload: serde_json::to_value(EventPart {
-                transfer_id: &transfer_id,
-                part: completion,
-            })
-            .map_err(io::Error::other)?,
-        }), trace)
+        self.send_wait_traced(
+            Message::Event(SessionEvent {
+                session_id,
+                event: "event.complete".into(),
+                payload: serde_json::to_value(EventPart {
+                    transfer_id: &transfer_id,
+                    part: completion,
+                })
+                .map_err(io::Error::other)?,
+            }),
+            trace,
+        )
         .await
     }
 
@@ -355,19 +361,25 @@ impl MessageSender {
         };
         let complete = TransferComplete::from(&transfer);
         for part in transfer {
-            self.send_wait_traced(Message::RequestEvent(RequestEvent {
-                request_id,
-                event: "result.part".into(),
-                payload: serde_json::to_value(part).map_err(io::Error::other)?,
-            }), trace.clone())
+            self.send_wait_traced(
+                Message::RequestEvent(RequestEvent {
+                    request_id,
+                    event: "result.part".into(),
+                    payload: serde_json::to_value(part).map_err(io::Error::other)?,
+                }),
+                trace.clone(),
+            )
             .await?;
             tokio::task::yield_now().await;
         }
-        self.send_wait_traced(Message::RequestEvent(RequestEvent {
-            request_id,
-            event: "result.complete".into(),
-            payload: serde_json::to_value(complete).map_err(io::Error::other)?,
-        }), trace)
+        self.send_wait_traced(
+            Message::RequestEvent(RequestEvent {
+                request_id,
+                event: "result.complete".into(),
+                payload: serde_json::to_value(complete).map_err(io::Error::other)?,
+            }),
+            trace,
+        )
         .await?;
         Ok(())
     }
@@ -535,11 +547,7 @@ impl MessageSender {
         self.publish_frame(frame)
     }
 
-    async fn send_wait_traced(
-        &self,
-        message: impl Serialize,
-        trace: FrameTrace,
-    ) -> io::Result<()> {
+    async fn send_wait_traced(&self, message: impl Serialize, trace: FrameTrace) -> io::Result<()> {
         let frame = self.reserve_frame_wait(false, None).await?;
         let result = self.encode_and_publish(frame, message, None, trace);
         result
@@ -636,7 +644,8 @@ impl MessageSender {
         trace: FrameTrace,
     ) -> io::Result<()> {
         let frame = self.reserve_frame(control, terminal)?;
-        self.encode_and_publish(frame, message, None, trace).map(|_| ())
+        self.encode_and_publish(frame, message, None, trace)
+            .map(|_| ())
     }
 
     fn encode_and_publish(
@@ -796,11 +805,17 @@ mod tests {
             let mut source = std::error::Error::source(error);
             let mut found = false;
             while let Some(cause) = source {
-                found |= cause.is::<TypedOutputCause>() || cause.downcast_ref::<io::Error>()
-                    .and_then(io::Error::get_ref).is_some_and(|inner| inner.is::<TypedOutputCause>());
+                found |= cause.is::<TypedOutputCause>()
+                    || cause
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::get_ref)
+                        .is_some_and(|inner| inner.is::<TypedOutputCause>());
                 source = cause.source();
             }
-            assert!(found, "the original output error source must remain inspectable");
+            assert!(
+                found,
+                "the original output error source must remain inspectable"
+            );
         }
     }
 

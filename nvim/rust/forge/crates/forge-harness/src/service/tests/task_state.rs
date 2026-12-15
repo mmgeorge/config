@@ -1,7 +1,7 @@
 use super::bootstrap::{initialize, service};
+use crate::error::{Context, Result};
 use crate::plan::WorkspaceDesign;
 use crate::storage::SqliteStore;
-use crate::error::{Context, Result};
 
 use std::time::Duration;
 

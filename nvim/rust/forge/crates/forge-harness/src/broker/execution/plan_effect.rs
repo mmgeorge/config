@@ -235,8 +235,7 @@ impl PlanSubmissionJob {
                 if matches!(
                     error.kind(),
                     crate::error::HarnessError::WorkingDocumentChanged(_)
-                )
-                    || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
+                ) || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
                 {
                     return Err(error.after_cleanup(guard.cancel_definite()));
                 }
@@ -446,28 +445,31 @@ impl PlanMutationJob {
             }
             HostEffectAdmission::Apply(guard) => guard,
         };
-        let updated = match mutation {
-            PlanMutation::Edit(request) => {
-                if request.plan_id != plan.id {
-                    guard.cancel_definite()?;
-                    crate::error::bail!("edited plan id does not match active plan");
-                }
-                match crate::plan::apply_plan_edit(&original, *request) {
-                    Ok(result) => result.document,
-                    Err(error) => {
-                        return Err(crate::HarnessError::from(error).after_cleanup(guard.cancel_definite()));
+        let updated =
+            match mutation {
+                PlanMutation::Edit(request) => {
+                    if request.plan_id != plan.id {
+                        guard.cancel_definite()?;
+                        crate::error::bail!("edited plan id does not match active plan");
+                    }
+                    match crate::plan::apply_plan_edit(&original, *request) {
+                        Ok(result) => result.document,
+                        Err(error) => {
+                            return Err(crate::HarnessError::from(error)
+                                .after_cleanup(guard.cancel_definite()));
+                        }
                     }
                 }
-            }
-            PlanMutation::Design(request) => {
-                match original.patch_design(&crate::plan::PlanWorkspace(&workspace), request) {
-                    Ok(document) => document,
-                    Err(error) => {
-                        return Err(crate::HarnessError::from(error).after_cleanup(guard.cancel_definite()));
+                PlanMutation::Design(request) => {
+                    match original.patch_design(&crate::plan::PlanWorkspace(&workspace), request) {
+                        Ok(document) => document,
+                        Err(error) => {
+                            return Err(crate::HarnessError::from(error)
+                                .after_cleanup(guard.cancel_definite()));
+                        }
                     }
                 }
-            }
-        };
+            };
         if plan.state == PlanState::AwaitingReview {
             if let Err(error) =
                 PlanStateMachine::apply(&mut plan, PlanEvent::ChangesRequested, now_ms)
@@ -489,8 +491,7 @@ impl PlanMutationJob {
             if matches!(
                 error.kind(),
                 crate::error::HarnessError::WorkingDocumentChanged(_)
-            )
-                || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
+            ) || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
             {
                 return Err(error.after_cleanup(guard.cancel_definite()));
             }
@@ -633,8 +634,7 @@ impl HarnessBroker {
                     if matches!(
                         error.kind(),
                         crate::error::HarnessError::WorkingDocumentChanged(_)
-                    )
-                        || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
+                    ) || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
                     {
                         return Err(error.after_cleanup(guard.cancel_definite()));
                     }

@@ -162,3 +162,5 @@ cfgs
 recs
 
 knip
+
+unviewed

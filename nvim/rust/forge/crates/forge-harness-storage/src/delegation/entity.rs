@@ -1,8 +1,8 @@
 //! Settle child results and queue their prepared provider input together.
 
 use super::{decode_source, source_code};
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use forge_provider_api::forge::{AgentResult, ROOT_AGENT_PATH, TurnInput};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -161,7 +161,13 @@ pub fn prepare_assignment_close(
             .final_response
             .clone()
             .filter(|_| state == ExchangeState::Complete),
-        error: assignment_diagnostic(state, task.error.as_deref(), task.cancelled_by, stopped_with_parent, finalization_error),
+        error: assignment_diagnostic(
+            state,
+            task.error.as_deref(),
+            task.cancelled_by,
+            stopped_with_parent,
+            finalization_error,
+        ),
     };
     let pending = enqueue_report(
         connection,
@@ -201,7 +207,9 @@ pub fn publish_recovered_assignment(
             },
         )
         .optional()?;
-    let Some((name, saved_error, saved_cancellation, parent_close_cause, finalization_error)) = assignment else {
+    let Some((name, saved_error, saved_cancellation, parent_close_cause, finalization_error)) =
+        assignment
+    else {
         return Ok(());
     };
     let cancelled_by = saved_cancellation
@@ -242,8 +250,13 @@ pub fn publish_recovered_assignment(
             task_id: owner.exchange_id.to_owned(),
             status: result_status(outcome).to_owned(),
             response,
-            error: assignment_diagnostic(state, error.as_deref(), cancelled_by,
-                parent_close_cause.as_deref() == Some("stopped"), finalization_error.as_deref()),
+            error: assignment_diagnostic(
+                state,
+                error.as_deref(),
+                cancelled_by,
+                parent_close_cause.as_deref() == Some("stopped"),
+                finalization_error.as_deref(),
+            ),
         },
     )?;
     Ok(())
@@ -265,7 +278,10 @@ fn assignment_diagnostic(
     };
     let primary = error.filter(|_| state != ExchangeState::Complete && error != reason);
     let mut details = Vec::new();
-    for detail in [primary, cancellation, finalization_error].into_iter().flatten() {
+    for detail in [primary, cancellation, finalization_error]
+        .into_iter()
+        .flatten()
+    {
         if !details.contains(&detail) {
             details.push(detail);
         }

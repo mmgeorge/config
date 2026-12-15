@@ -1,12 +1,12 @@
 //! Route native callbacks to the invocation that owns their tools and permissions.
 
-use async_trait::async_trait;
 use crate::handle::CopilotSession;
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use async_trait::async_trait;
 use forge_provider_api::control::{ProviderTools, ToolCall};
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
 use forge_provider_api::session::{BindingId, ResourceLease};
 use forge_provider_api::turn_control::{HostTurnStatus, TurnControl};
+use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -118,9 +118,9 @@ impl CallbackRouter {
 
     async fn record_callback_failure(&self, error: ProviderError) {
         if error.is_clean_cancellation()
-            || error.primary_failure().is_some_and(|failure| {
-                failure.kind() == ProviderFailureKind::BindingClosed
-            })
+            || error
+                .primary_failure()
+                .is_some_and(|failure| failure.kind() == ProviderFailureKind::BindingClosed)
         {
             return;
         }
@@ -202,9 +202,12 @@ impl CallbackRouter {
         };
         let Ok(Ok(tools)) = crate::operation::wait(crate::transport::request::typed(
             "session.mcp.listTools",
-            native.rpc().mcp().list_tools(github_copilot_sdk::rpc::McpListToolsRequest {
-                server_name: server.to_owned(),
-            }),
+            native
+                .rpc()
+                .mcp()
+                .list_tools(github_copilot_sdk::rpc::McpListToolsRequest {
+                    server_name: server.to_owned(),
+                }),
         ))
         .await
         else {
@@ -232,7 +235,10 @@ impl CallbackRouter {
         Some(format!("{server}/{canonical}"))
     }
 
-    pub(super) async fn install(&self, mut callbacks: InvocationCallbacks) -> Result<(), ProviderError> {
+    pub(super) async fn install(
+        &self,
+        mut callbacks: InvocationCallbacks,
+    ) -> Result<(), ProviderError> {
         {
             let mut admission = self
                 .revoked
@@ -1055,8 +1061,8 @@ mod callback_tests {
 mod retained_recovery_tests {
     use super::*;
     use crate::support::{self, AcceptedReceipt, context, queued_request};
-    use forge_provider_api::{CancelRequest, ProviderEvent};
     use forge_provider_api::provider::Provider;
+    use forge_provider_api::{CancelRequest, ProviderEvent};
 
     /// A native terminal result waits for admitted callbacks before any root completion is published.
     #[tokio::test(start_paused = true)]

@@ -1,10 +1,10 @@
 //! Admit provider scope through the owner of the effective request and submission.
 use super::admitted_input::AdmittedTurnInput;
+use crate::error::Result;
 use crate::{
     provider::ProviderRequest,
     storage::{PromptId, SqliteStore, writer::HistoryWriter},
 };
-use crate::error::Result;
 pub(super) use forge_harness_storage::admission::{
     ExchangeAdmission, allocate_exchange, allocate_turn,
 };
@@ -44,16 +44,19 @@ impl SqliteStore {
         exchange_id: ExchangeId,
         requested_at_ms: i64,
     ) -> Result<InvocationScope> {
-        HistoryWriter::for_root(root)?.commit(move |transaction| {
-            allocate_scope(
-                transaction,
-                &request,
-                &provider,
-                exchange_id,
-                None,
-                requested_at_ms,
-            ).map_err(forge_harness_storage::StorageError::from)
-        }).map_err(crate::HarnessError::from)
+        HistoryWriter::for_root(root)?
+            .commit(move |transaction| {
+                allocate_scope(
+                    transaction,
+                    &request,
+                    &provider,
+                    exchange_id,
+                    None,
+                    requested_at_ms,
+                )
+                .map_err(forge_harness_storage::StorageError::from)
+            })
+            .map_err(crate::HarnessError::from)
     }
 }
 

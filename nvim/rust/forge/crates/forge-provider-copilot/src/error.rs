@@ -19,11 +19,7 @@ pub(super) fn sdk_failure(
     error: github_copilot_sdk::Error,
 ) -> ProviderError {
     let message = sdk_message(&error).map(str::to_owned);
-    ProviderError::from_failure(
-        ProviderFailure::new(operation, kind),
-        message,
-    )
-    .with_source(error)
+    ProviderError::from_failure(ProviderFailure::new(operation, kind), message).with_source(error)
 }
 
 /// Report a subscription collection failure without exposing native reader payloads.
@@ -36,7 +32,10 @@ pub(crate) fn subscription_cleanup_failure(error: crate::failure::CopilotError) 
             _ => "the Copilot subscription reader could not be collected",
         };
         ProviderError::from_failure(
-            ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Transport),
+            ProviderFailure::new(
+                ProviderOperation::ThreadClose,
+                ProviderFailureKind::Transport,
+            ),
             Some(reason.into()),
         )
         .with_source(error)
@@ -70,10 +69,10 @@ pub(super) fn shutdown_failure(errors: github_copilot_sdk::StopErrors) -> Provid
         .collect::<Vec<_>>();
     let mut messages = messages.into_iter();
     let primary = ProviderError::from_failure(
-            ProviderFailure::new(ProviderOperation::Shutdown, ProviderFailureKind::Transport),
-            messages.next().flatten(),
-        )
-        .with_source(errors);
+        ProviderFailure::new(ProviderOperation::Shutdown, ProviderFailureKind::Transport),
+        messages.next().flatten(),
+    )
+    .with_source(errors);
     let secondary = messages
         .map(|message| {
             ProviderError::from_failure(
@@ -194,13 +193,16 @@ pub(crate) fn after_input_dispatch(
     operation: ProviderOperation,
 ) -> ProviderError {
     match error {
-        ProviderError::Failure { failure, message, source }
-            if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
-                && matches!(
-                    failure.phase(),
-                    forge_provider_api::ProviderPhase::Admission
-                        | forge_provider_api::ProviderPhase::Preparation
-                ) =>
+        ProviderError::Failure {
+            failure,
+            message,
+            source,
+        } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
+            && matches!(
+                failure.phase(),
+                forge_provider_api::ProviderPhase::Admission
+                    | forge_provider_api::ProviderPhase::Preparation
+            ) =>
         {
             ProviderError::Failure {
                 failure: failure.for_operation(operation).at_phase(
@@ -228,7 +230,11 @@ pub(super) fn configuration_failure(primary: ProviderError, cause: ProviderError
                 message: None,
                 source: None,
             },
-            ProviderError::Failure { failure, message, source },
+            ProviderError::Failure {
+                failure,
+                message,
+                source,
+            },
         ) if classification.kind() == failure.kind()
             && matches!(
                 failure.operation(),
@@ -305,8 +311,9 @@ mod tests {
             );
             let retained = after_input_dispatch(cause, ProviderOperation::TurnSteer);
             assert_eq!(retained.message(), expected);
-            assert!(std::error::Error::source(&retained)
-                .is_some_and(|source| source.downcast_ref::<github_copilot_sdk::Error>().is_some()));
+            assert!(std::error::Error::source(&retained).is_some_and(|source| {
+                source.downcast_ref::<github_copilot_sdk::Error>().is_some()
+            }));
             let facts = retained.primary_failure().unwrap();
             assert_eq!(facts.operation(), ProviderOperation::TurnSteer);
             assert_eq!(

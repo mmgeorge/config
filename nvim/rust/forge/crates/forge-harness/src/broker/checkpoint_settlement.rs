@@ -450,9 +450,9 @@ impl HarnessBroker {
         let close = match capture {
             Some(Ok(capture)) => match self.commit_final_checkpoint(&mut exchange, capture) {
                 Ok(FinalCheckpointCommit::Committed(_)) => Ok(()),
-                Ok(FinalCheckpointCommit::Stale) => {
-                    Err(crate::error::HarnessError::Rejected("stopped checkpoint became stale".to_owned()))
-                }
+                Ok(FinalCheckpointCommit::Stale) => Err(crate::error::HarnessError::Rejected(
+                    "stopped checkpoint became stale".to_owned(),
+                )),
                 Err(error) => Err(error),
             },
             Some(Err(error)) => Err(error),

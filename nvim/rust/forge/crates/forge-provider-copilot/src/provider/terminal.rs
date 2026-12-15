@@ -1,10 +1,10 @@
 //! List and terminate native terminal tasks.
 
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
-use forge_provider_api::session::BindingId;
-use forge_provider_runtime::error::failure;
-use super::callbacks::NativeCallbackRouter;
 use super::CopilotProvider;
+use super::callbacks::NativeCallbackRouter;
+use forge_provider_api::session::BindingId;
+use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_runtime::error::failure;
 
 impl CopilotProvider {
     pub(super) async fn terminals(

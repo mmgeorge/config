@@ -12,7 +12,8 @@ pub(crate) async fn plan(
         return Ok(Vec::new());
     };
     if let Some(definitions) = &snapshot.explicit {
-        return preview::explicit(definitions, &design.document.check_invocations).map_err(crate::HarnessError::from);
+        return preview::explicit(definitions, &design.document.check_invocations)
+            .map_err(crate::HarnessError::from);
     }
     let files = design.changed_paths();
     let mut config = snapshot.config.clone();
@@ -44,5 +45,6 @@ pub(crate) async fn plan(
         &files,
         design.document.checks.clone(),
         &planned,
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }

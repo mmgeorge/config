@@ -261,10 +261,9 @@ pub(super) fn capture_steering_interrupt(
     let admitted = controller.exchange_owner.admitted_prompts()?;
     let queue = controller.coordinator.submissions.snapshot()?;
     let steering = {
-        let presentation = controller
-            .presentation
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
+        let presentation = controller.presentation.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+        })?;
         crate::input::interrupt_candidates(
             Some(exchange_id),
             presentation.live_exchange(exchange_id.as_str()),

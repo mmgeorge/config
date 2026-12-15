@@ -75,8 +75,10 @@ impl AgentRuntime {
             Err(error) => {
                 drop(self.lsp_lease.take());
                 let output = if *self.cancellation.borrow() {
-                    Err(crate::error::HarnessError::from(crate::broker::TurnCancelled)
-                        .context("child assignment cancelled before repository admission"))
+                    Err(
+                        crate::error::HarnessError::from(crate::broker::TurnCancelled)
+                            .context("child assignment cancelled before repository admission"),
+                    )
                 } else {
                     Err(error.context("child repository admission failed"))
                 };
@@ -256,9 +258,9 @@ impl AgentRuntime {
                 if let Some(error) = observation_failure {
                     preserve_child_failure(&mut result, error);
                 }
-                cancelled |= result
-                    .as_ref()
-                    .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)));
+                cancelled |= result.as_ref().is_err_and(|error| {
+                    matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_))
+                });
                 if cancelled || result.is_err() {
                     let mut result = result;
                     if let Some(submission) = &request.submission
@@ -359,9 +361,12 @@ impl AgentRuntime {
                         if output.is_ok() {
                             output = Err(crate::HarnessError::ChildShutdownUnconfirmed);
                         }
-                        Some(first.context("Initial attempt")
-                            .with_secondary(retry.context("Retry"))
-                            .context("Child shutdown is still unconfirmed after retry."))
+                        Some(
+                            first
+                                .context("Initial attempt")
+                                .with_secondary(retry.context("Retry"))
+                                .context("Child shutdown is still unconfirmed after retry."),
+                        )
                     }
                     (Some(first), None) => {
                         preserve_child_failure(
@@ -377,7 +382,8 @@ impl AgentRuntime {
                 if output.is_ok() {
                     output = Err(crate::HarnessError::ChildShutdownUnconfirmed);
                 }
-                let timeout = crate::HarnessError::from(elapsed).context("Child cleanup exceeded 30 seconds");
+                let timeout =
+                    crate::HarnessError::from(elapsed).context("Child cleanup exceeded 30 seconds");
                 Some(match initial_failure {
                     Some(first) => first.context("Initial attempt").with_secondary(timeout),
                     None => timeout,
@@ -483,10 +489,15 @@ where
 }
 
 /// Keep the original child failure while retaining later observation failures as context.
-fn preserve_child_failure(output: &mut Result<ProviderCompletion>, additional: crate::error::HarnessError) {
+fn preserve_child_failure(
+    output: &mut Result<ProviderCompletion>,
+    additional: crate::error::HarnessError,
+) {
     let prior = std::mem::replace(
         output,
-        Err(crate::error::HarnessError::Rejected("child failure is being recorded".to_owned())),
+        Err(crate::error::HarnessError::Rejected(
+            "child failure is being recorded".to_owned(),
+        )),
     );
     let mut failure = prior.err();
     retain_observation_failure(&mut failure, additional);
@@ -624,7 +635,9 @@ impl ChildObservation {
 }
 
 /// Preserve observation failures as provider errors across the child event boundary.
-fn child_delivery_error(error: crate::provider::events::EventDeliveryError) -> crate::error::HarnessError {
+fn child_delivery_error(
+    error: crate::provider::events::EventDeliveryError,
+) -> crate::error::HarnessError {
     match error {
         crate::provider::events::EventDeliveryError::Observation(failure) => {
             crate::provider::ProviderError::Observation(failure).into()

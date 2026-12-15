@@ -4,8 +4,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::tools::ControlToolResult;
 use crate::error::{Context, Result, ensure};
+use crate::tools::ControlToolResult;
 use forge_diff::engine::{DiffEngine, DiffRequest};
 use forge_git::RepositoryPath;
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
@@ -117,11 +117,9 @@ impl RepositoryToolLease {
         &self,
         authority: Option<crate::tools::TaskAuthority>,
     ) -> Result<()> {
-        *self
-            .0
-            .authority
-            .write()
-            .map_err(|_| crate::error::HarnessError::Poisoned("repository authority lock poisoned"))? = authority;
+        *self.0.authority.write().map_err(|_| {
+            crate::error::HarnessError::Poisoned("repository authority lock poisoned")
+        })? = authority;
         Ok(())
     }
 }
@@ -174,7 +172,9 @@ impl RepositoryToolScope {
         if let Some(authority) = self
             .authority
             .read()
-            .map_err(|_| crate::error::HarnessError::Poisoned("repository authority lock poisoned"))?
+            .map_err(|_| {
+                crate::error::HarnessError::Poisoned("repository authority lock poisoned")
+            })?
             .clone()
         {
             authority.validate_scope()?;
@@ -297,13 +297,12 @@ impl RepositoryToolScope {
             .path_hex
             .as_deref()
             .map(|path| {
-                RepositoryPath::new(
-                    hex::decode(path)
-                        .map_err(|error| forge_git::GitError::External {
-                            operation: "path_hex must encode exact repository path bytes".into(),
-                            source: Box::new(error),
-                        })?,
-                )
+                RepositoryPath::new(hex::decode(path).map_err(|error| {
+                    forge_git::GitError::External {
+                        operation: "path_hex must encode exact repository path bytes".into(),
+                        source: Box::new(error),
+                    }
+                })?)
             })
             .transpose()?;
         if name == "repository_file_diff" {
@@ -483,7 +482,11 @@ impl RepositoryToolScope {
                 priority: WorkPriority::Foreground,
             })
             .await
-            .map_err(|error| crate::error::HarnessError::Rejected(format!("repository diff unavailable: {error:?}")))?;
+            .map_err(|error| {
+                crate::error::HarnessError::Rejected(format!(
+                    "repository diff unavailable: {error:?}"
+                ))
+            })?;
         self.check()?;
         let mut hunks = Vec::new();
         for hunk in analysis.hunks() {
@@ -532,7 +535,7 @@ impl RepositoryToolScope {
                 Vec::new(),
                 Representation::GitCanonical,
             )?),
-            ContentResult::Binary => Err("binary"),
+            ContentResult::Binary(_) => Err("binary"),
             ContentResult::Unavailable(_) => Err("unavailable"),
             ContentResult::Failed(error) => return Err(error.into()),
         })

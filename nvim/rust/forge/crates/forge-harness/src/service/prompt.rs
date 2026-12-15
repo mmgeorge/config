@@ -73,7 +73,9 @@ pub(super) async fn apply(
         controller
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
+            .map_err(|_| {
+                crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+            })?
             .begin_submission(
                 &document,
                 token,
@@ -101,10 +103,9 @@ pub(super) async fn apply(
         let projected: Result<(Option<SessionEvent>, Response)> = (|| {
             let event = if let Some(admission) = admission {
                 let transition = {
-                    let mut presentation = admission
-                        .presentation
-                        .lock()
-                        .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
+                    let mut presentation = admission.presentation.lock().map_err(|_| {
+                        crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?;
                     presentation.complete_submission(
                         &admission.document,
                         admission.token,

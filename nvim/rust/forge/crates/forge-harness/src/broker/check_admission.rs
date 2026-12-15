@@ -421,10 +421,9 @@ impl HarnessBroker {
             self.observer.completion_queue.finish()?;
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
         }
-        let interaction = self
-            .store
-            .load_exchange(&tx.exchange_id)?
-            .ok_or_else(|| crate::error::HarnessError::Rejected("automatic check exchange disappeared".to_owned()))?;
+        let interaction = self.store.load_exchange(&tx.exchange_id)?.ok_or_else(|| {
+            crate::error::HarnessError::Rejected("automatic check exchange disappeared".to_owned())
+        })?;
         let foreground_finalizing = tx.foreground_finalizing;
         if !foreground_finalizing
             && interaction

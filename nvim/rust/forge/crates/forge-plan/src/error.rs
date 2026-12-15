@@ -14,10 +14,7 @@ pub enum PlanError {
     Rejected(String),
     /// The operation failed with a more specific cause.
     #[error("{message}")]
-    Context {
-        message: String,
-        source: Box<Self>,
-    },
+    Context { message: String, source: Box<Self> },
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -82,7 +79,10 @@ impl From<crate::edit::PlanMutationError> for PlanError {
 impl PlanError {
     /// Attach diagnostic context without changing the recovery decision.
     pub fn context(self, message: impl Into<String>) -> Self {
-        Self::Context { message: message.into(), source: Box::new(self) }
+        Self::Context {
+            message: message.into(),
+            source: Box::new(self),
+        }
     }
 
     /// Get the classified failure beneath operation descriptions.
@@ -96,14 +96,19 @@ impl PlanError {
 
     /// Visit diagnostic sources in order from the failed operation to its cause.
     pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
+        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
+            error.source()
+        })
     }
 }
 
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
     /// Describe the failed operation.
-    fn context(self, message: impl Into<String>) -> Result<T> where Self: Sized {
+    fn context(self, message: impl Into<String>) -> Result<T>
+    where
+        Self: Sized,
+    {
         self.with_context(|| message)
     }
 

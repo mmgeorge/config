@@ -1,9 +1,9 @@
+use super::configure::resolve_native_model;
 use super::operation::OperationRecord;
 use super::turn::ActiveExecution;
-use super::configure::resolve_native_model;
 use super::usage::{
-    reset_time_text, normalize_usage, AntigravityUsageData, AntigravityUsageBucket,
-    AntigravityUsageGroup,
+    AntigravityUsageBucket, AntigravityUsageData, AntigravityUsageGroup, normalize_usage,
+    reset_time_text,
 };
 use forge_provider_api::{ProviderError, ProviderOperation};
 use std::sync::Arc;
@@ -54,7 +54,6 @@ fn usage_ignores_antigravity_epoch_reset_placeholder() {
     let ambiguous = normalize_usage(data(), None, Some("Shared"));
     assert!(ambiguous.groups.iter().all(|group| !group.active));
 }
-
 
 /// Restore the opening effort on reset and let the CLI choose effort on a model switch.
 #[test]
@@ -117,8 +116,7 @@ async fn close_stops_active_prompt_publication_before_waiting_for_queued_prepara
         .insert(scope.clone(), settlement.clone());
     *binding.active.lock().unwrap() =
         Some(ActiveExecution::new(scope.clone(), cancellation.clone()));
-    let queued_scope =
-        forge_provider_api::InvocationScope::new(binding.owner.clone(), "queued");
+    let queued_scope = forge_provider_api::InvocationScope::new(binding.owner.clone(), "queued");
     let pending =
         provider
             .pending_inputs

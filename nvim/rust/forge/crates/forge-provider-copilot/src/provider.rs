@@ -19,26 +19,26 @@ mod todos;
 mod turn;
 mod usage;
 
-use async_trait::async_trait;
+use self::callbacks::{CallbackRouter, NativeCallbackRouter};
+use self::profile::{ProfileSlot, RetainedResources};
 use crate::handle::CopilotSession;
 use crate::runtime::CopilotRuntime;
 use crate::sessions::CopilotSessions;
 use crate::turn::CopilotTurnEvent;
-use forge_provider_api::{
-    CancelRequest, CompactionResult, ConfiguredSession, InputRetractOutcome, InputRetractRequest,
-    OpenedSession, OperationContext, SessionConfiguration, SessionForkRequest, TurnInterruptResult,
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
-};
+use async_trait::async_trait;
 use forge_provider_api::catalog::{InstructionSource, McpQuery, QueryContext};
 use forge_provider_api::events::{self, ProviderEventSink, ProviderEventStream};
 use forge_provider_api::session::{
-    BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest,
-    SteeringAcceptance, SteeringRequest,
+    BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringAcceptance,
+    SteeringRequest,
 };
 use forge_provider_api::usage::{NativeUsageBreakdown, ProviderUsage};
+use forge_provider_api::{
+    CancelRequest, CompactionResult, ConfiguredSession, InputRetractOutcome, InputRetractRequest,
+    OpenedSession, OperationContext, ProviderError, ProviderFailure, ProviderFailureKind,
+    ProviderOperation, SessionConfiguration, SessionForkRequest, TurnInterruptResult,
+};
 use forge_provider_runtime::error::failure;
-use self::callbacks::{CallbackRouter, NativeCallbackRouter};
-use self::profile::{ProfileSlot, RetainedResources};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -653,9 +653,13 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             if !state.closing.load(Ordering::Acquire) {
                 let _ = crate::transport::request::typed(
                     "session.name.set",
-                    session.inner.rpc().name().set(github_copilot_sdk::rpc::NameSetRequest { name }),
+                    session
+                        .inner
+                        .rpc()
+                        .name()
+                        .set(github_copilot_sdk::rpc::NameSetRequest { name }),
                 )
-                    .await;
+                .await;
             }
         });
     }
@@ -715,7 +719,8 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         history: &forge_provider_api::ProviderSessionId,
         checkpoint: &forge_provider_api::CheckpointId,
     ) -> Result<bool, ProviderError> {
-        self.contains_checkpoint(context, binding, history, checkpoint).await
+        self.contains_checkpoint(context, binding, history, checkpoint)
+            .await
     }
 
     async fn thread_compact(
@@ -1056,7 +1061,8 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         target: Option<&forge_provider_api::ProviderSessionId>,
         include_token_credits: bool,
     ) -> Result<Option<NativeUsageBreakdown>, ProviderError> {
-        self.read_usage_breakdown(context, binding, target, include_token_credits).await
+        self.read_usage_breakdown(context, binding, target, include_token_credits)
+            .await
     }
 
     async fn get_todos(

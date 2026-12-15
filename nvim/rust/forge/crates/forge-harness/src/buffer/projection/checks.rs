@@ -98,7 +98,11 @@ impl CheckRows for TimelineRenderer<'_> {
         action: Option<CheckAction>,
     ) -> forge_transcript::error::Result<()> {
         let action = action.map(|action| match action {
-            CheckAction::File { mut path, line, column } => {
+            CheckAction::File {
+                mut path,
+                line,
+                column,
+            } => {
                 if let Some(root) = &self.check_source_root
                     && std::path::Path::new(&path).is_relative()
                 {

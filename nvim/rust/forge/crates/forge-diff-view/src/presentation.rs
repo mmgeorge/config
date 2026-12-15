@@ -292,7 +292,12 @@ impl DiffPresenter {
         path: &str,
         counts: Option<(u64, u64)>,
     ) -> Result<BufferBlock, ContractError> {
-        self.heading(id, change.header(path, counts, false))
+        use crate::file_header::FileSummary;
+        let summary = counts.map_or(FileSummary::None, |(added, deleted)| FileSummary::Lines {
+            added,
+            deleted,
+        });
+        self.heading(id, change.header(path, summary))
     }
 
     /// Projects a semantic diff row with optional one-based old/new declaration lines.

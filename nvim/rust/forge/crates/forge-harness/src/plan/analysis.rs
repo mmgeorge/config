@@ -1,7 +1,7 @@
 //! Bind broker observations to shared syntax. Reuse graph results only for verified source views.
 
-use crate::storage::objects::{FileStamp, source_stamp};
 use crate::error::Result;
+use crate::storage::objects::{FileStamp, source_stamp};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,

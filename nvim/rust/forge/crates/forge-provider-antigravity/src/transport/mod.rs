@@ -691,10 +691,9 @@ where
                         succeeded = result.is_ok(),
                         duration_ms = started.elapsed().as_millis() as u64,
                     );
-                    result
-                        .map_err(|error| {
-                            agent_client_protocol::util::internal_error(format!("{error:#}"))
-                        })
+                    result.map_err(|error| {
+                        agent_client_protocol::util::internal_error(format!("{error:#}"))
+                    })
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
@@ -711,9 +710,12 @@ where
                             method = %method,
                         );
                         let started = std::time::Instant::now();
-                        let callback =
-                            crate::events::ClientRequest::decode(request.method(), request.params());
-                        let permission = !matches!(callback, crate::events::ClientRequest::Unsupported);
+                        let callback = crate::events::ClientRequest::decode(
+                            request.method(),
+                            request.params(),
+                        );
+                        let permission =
+                            !matches!(callback, crate::events::ClientRequest::Unsupported);
                         let work = handler.request(callback);
                         let (response, cancelled) = if permission {
                             let cancellation = responder.cancellation();
@@ -1008,10 +1010,10 @@ impl AcpConnection {
         let options = &catalog.config_options;
         let mut ids = std::collections::HashSet::new();
         if options.is_empty()
-                || options.len() != parsed.config_options.len()
-                || !options
-                    .iter()
-                    .all(|option| !option.id.is_empty() && ids.insert(&option.id))
+            || options.len() != parsed.config_options.len()
+            || !options
+                .iter()
+                .all(|option| !option.id.is_empty() && ids.insert(&option.id))
         {
             return Err(ConfigOptionError::InvalidOptions);
         }
@@ -1227,7 +1229,7 @@ impl AcpConnection {
             method = "session/cancel",
         ),
         ret,
-        err(level = "trace"),
+        err(level = "trace")
     )]
     fn cancel(&self, session_id: &str) -> Result<(), AcpConnectionError> {
         let method = "session/cancel";

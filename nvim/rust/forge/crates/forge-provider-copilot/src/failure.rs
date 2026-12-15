@@ -8,10 +8,7 @@ pub enum CopilotError {
     Rejected(String),
     /// The operation failed with a more specific cause.
     #[error("{message}")]
-    Context {
-        message: String,
-        source: Box<Self>,
-    },
+    Context { message: String, source: Box<Self> },
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -46,7 +43,10 @@ pub type Result<T, E = CopilotError> = std::result::Result<T, E>;
 impl CopilotError {
     /// Attach diagnostic context without changing the recovery decision.
     pub fn context(self, message: impl Into<String>) -> Self {
-        Self::Context { message: message.into(), source: Box::new(self) }
+        Self::Context {
+            message: message.into(),
+            source: Box::new(self),
+        }
     }
 
     /// Get the classified failure beneath operation descriptions.
@@ -57,7 +57,6 @@ impl CopilotError {
         }
         failure
     }
-
 
     /// Get a normalized failure if the operation already classified it.
     pub(crate) fn provider(&self) -> Option<&forge_provider_api::ProviderError> {
@@ -78,7 +77,6 @@ impl CopilotError {
         }
         Err(self)
     }
-
 }
 
 impl From<github_copilot_sdk::Error> for CopilotError {
@@ -96,7 +94,10 @@ impl From<forge_provider_api::ProviderError> for CopilotError {
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
     /// Describe the failed operation.
-    fn context(self, message: impl Into<String>) -> Result<T> where Self: Sized {
+    fn context(self, message: impl Into<String>) -> Result<T>
+    where
+        Self: Sized,
+    {
         self.with_context(|| message)
     }
 

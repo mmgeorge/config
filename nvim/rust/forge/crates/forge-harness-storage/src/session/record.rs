@@ -2,9 +2,9 @@
 use std::collections::HashSet;
 
 use super::{ForkState, SessionParent, SessionType, row::ProviderForkPoint};
+use crate::ensure;
 use crate::state_code::StateCode;
 use crate::{Context, Result};
-use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 /// Keep the selected source turn and any native preparation required to materialize it.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -75,10 +75,8 @@ pub(crate) enum CodexError {
 pub(crate) fn codex(error: CodexConnectionError, operation: ProviderOperation) -> ProviderError {
     if matches!(&error, CodexConnectionError::Overflow) {
         return ProviderError::Observation(
-            forge_provider_api::lifecycle::ObservationFailure::Overflow.with_cause(
-                "Codex native event queue overflowed",
-                error,
-            ),
+            forge_provider_api::lifecycle::ObservationFailure::Overflow
+                .with_cause("Codex native event queue overflowed", error),
         );
     }
     let kind = match &error {
@@ -124,11 +122,10 @@ pub(crate) fn shutdown_runtime_failure(
         _ => "collect the owned Codex runtime".into(),
     };
     ProviderError::from_failure(
-        ProviderFailure::new(operation, kind)
-            .at_phase(
-                forge_provider_api::ProviderPhase::Close,
-                forge_provider_api::FailureDisposition::Invalidated,
-            ),
+        ProviderFailure::new(operation, kind).at_phase(
+            forge_provider_api::ProviderPhase::Close,
+            forge_provider_api::FailureDisposition::Invalidated,
+        ),
         Some(reason),
     )
     .with_source(error)

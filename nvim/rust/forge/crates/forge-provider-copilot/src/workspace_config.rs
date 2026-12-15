@@ -161,13 +161,10 @@ pub(super) async fn apply_exclusions(
     };
     super::operation::check()?;
     let options = rpc.options();
-    let response = super::operation::wait(
-        options
-            .update(SessionUpdateOptionsParams {
-                disabled_instruction_sources: Some(ids.iter().cloned().collect()),
-                ..Default::default()
-            })
-    )
+    let response = super::operation::wait(options.update(SessionUpdateOptionsParams {
+        disabled_instruction_sources: Some(ids.iter().cloned().collect()),
+        ..Default::default()
+    }))
     .await?
     .context("set Copilot workspace instruction exclusions")?;
     ensure!(

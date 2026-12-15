@@ -5,8 +5,8 @@ use super::conformance::{self, declaration_mismatch};
 use super::execution::SemanticProgress;
 use super::implementation_report::ImplementationFile;
 use crate::checkpoint::CheckpointRecord;
-use crate::storage::objects::ObjectStore;
 use crate::error::Result;
+use crate::storage::objects::ObjectStore;
 use forge_syntax::syntax::{ConfigurationFormat, DeclarationOverview};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -361,7 +361,9 @@ fn stamp(workspace: &Path, path: &str) -> Result<Option<crate::storage::objects:
                         .starts_with(workspace.canonicalize()?),
                 "invalid comparison source"
             );
-            crate::storage::objects::source_stamp(&target).map(Some).map_err(crate::HarnessError::from)
+            crate::storage::objects::source_stamp(&target)
+                .map(Some)
+                .map_err(crate::HarnessError::from)
         }
     }
 }

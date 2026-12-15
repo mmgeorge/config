@@ -116,10 +116,7 @@ impl SqliteStore {
                     pending.push(session_id);
                 }
                 Err(error)
-                    if matches!(
-                        error.kind(),
-                        crate::HarnessError::SessionLeaseConflict(_)
-                    ) =>
+                    if matches!(error.kind(), crate::HarnessError::SessionLeaseConflict(_)) =>
                 {
                     continue;
                 }

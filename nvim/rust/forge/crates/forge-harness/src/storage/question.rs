@@ -26,7 +26,8 @@ impl SqliteStore {
         session: &str,
     ) -> Result<Option<(String, PlanElicitation)>> {
         self.read_snapshot(|| {
-            forge_harness_storage::question::interaction::latest(&self.connection, session).map_err(crate::HarnessError::from)
+            forge_harness_storage::question::interaction::latest(&self.connection, session)
+                .map_err(crate::HarnessError::from)
         })
     }
 
@@ -415,7 +416,10 @@ mod tests {
         assert_eq!(latest.answer[0].response, newer.response);
         {
             let failure = store.save_interaction_question(&exchange, 33).unwrap_err();
-            assert!(crate::storage::distinct_cause_message(&failure).contains("interaction question revision changed"));
+            assert!(
+                crate::storage::distinct_cause_message(&failure)
+                    .contains("interaction question revision changed")
+            );
         }
         let retained = store
             .load_exchange("1")?

@@ -6,8 +6,8 @@
 use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::output::Output;
-use crate::storage::SqliteStore;
 use crate::error::{Context, Result};
+use crate::storage::SqliteStore;
 use forge_protocol::message::{Message, Request, Response};
 use forge_tools::plan::{Complete, Explanation};
 use serde::Deserialize;

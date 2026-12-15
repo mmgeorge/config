@@ -13,11 +13,11 @@ use crate::resources::CodexResources;
 use crate::security::CodexSecurity;
 use crate::transport::requests::{History, Model, OpenThread};
 use crate::transport::rpc::NativeRpc;
-use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::generation::ReasoningSelection;
 use forge_provider_api::session::{BindingId, ModelSelection};
+use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
 use forge_provider_runtime::error::LockUnpoisoned;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -322,7 +322,11 @@ impl CodexProvider {
 /// Preserve the live observer and unchanged binding disposition after read-only configuration preflight fails.
 fn configuration_preflight_error(error: ProviderError) -> ProviderError {
     match error {
-        ProviderError::Failure { failure, message, source } => {
+        ProviderError::Failure {
+            failure,
+            message,
+            source,
+        } => {
             let error = ProviderError::from_failure(
                 failure
                     .for_operation(ProviderOperation::ThreadConfigure)
@@ -365,7 +369,11 @@ fn invalidate_configuration(
         ),
     ));
     match error {
-        ProviderError::Failure { failure, message, source } => {
+        ProviderError::Failure {
+            failure,
+            message,
+            source,
+        } => {
             let phase = match failure.phase() {
                 forge_provider_api::ProviderPhase::Admission => fallback_phase,
                 phase => phase,
@@ -397,9 +405,9 @@ fn configuration_failure(
     error: &ProviderError,
     fallback_phase: forge_provider_api::ProviderPhase,
 ) -> ProviderFailure {
-    use forge_provider_api::version::{RuntimeProbeFailure, RuntimeVersionError};
-    use forge_provider_api::lifecycle::ObservationFailureKind as Observation;
     use forge_provider_api::ProviderPhase as Phase;
+    use forge_provider_api::lifecycle::ObservationFailureKind as Observation;
+    use forge_provider_api::version::{RuntimeProbeFailure, RuntimeVersionError};
     let (kind, phase) = match error {
         ProviderError::Failure { failure: cause, .. } => (
             cause.kind(),

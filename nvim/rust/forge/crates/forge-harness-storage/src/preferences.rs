@@ -1,5 +1,5 @@
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;

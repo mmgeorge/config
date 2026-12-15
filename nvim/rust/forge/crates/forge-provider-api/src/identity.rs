@@ -120,11 +120,9 @@ impl ThreadId {
             .0
             .strip_prefix(HOST_THREAD_PREFIX)
             .ok_or(HostThreadIdentityError::Invalid(IdentityError))?;
-        let (namespace, _): (String, String) =
-            serde_json::from_str(encoded)
-                .map_err(|error| HostThreadIdentityError::MalformedEncoding(Arc::new(error)))?;
-        Self::host(&namespace, agent_id.as_str())
-            .map_err(HostThreadIdentityError::Invalid)
+        let (namespace, _): (String, String) = serde_json::from_str(encoded)
+            .map_err(|error| HostThreadIdentityError::MalformedEncoding(Arc::new(error)))?;
+        Self::host(&namespace, agent_id.as_str()).map_err(HostThreadIdentityError::Invalid)
     }
 
     /// Encode a host thread identity from its namespace and agent identity.
@@ -154,9 +152,8 @@ impl ThreadId {
             .0
             .strip_prefix(HOST_THREAD_PREFIX)
             .ok_or(HostThreadIdentityError::Invalid(IdentityError))?;
-        let (namespace, agent_id): (String, String) =
-            serde_json::from_str(encoded)
-                .map_err(|error| HostThreadIdentityError::MalformedEncoding(Arc::new(error)))?;
+        let (namespace, agent_id): (String, String) = serde_json::from_str(encoded)
+            .map_err(|error| HostThreadIdentityError::MalformedEncoding(Arc::new(error)))?;
         if namespace.trim().is_empty() || agent_id.trim().is_empty() {
             return Err(HostThreadIdentityError::Invalid(IdentityError));
         }

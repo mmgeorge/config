@@ -1,8 +1,8 @@
-use forge_session_view::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
 use forge_buffer::width::WidthProfile;
+use forge_session_view::error::{Context, Result};
 use forge_session_view::source_excerpt::{ExcerptCache, MessageProjection};
 use forge_transcript::message::{MarkdownRole, TailEdit, replace, replace_suffix};
 use forge_transcript::transcript::TranscriptRenderer;
@@ -49,7 +49,8 @@ impl LiveMessage {
         Ok(Self {
             template,
             turn,
-            item: forge_provider_api::ItemId::new(id).map_err(forge_exchange::ExchangeError::from)?,
+            item: forge_provider_api::ItemId::new(id)
+                .map_err(forge_exchange::ExchangeError::from)?,
         })
     }
 

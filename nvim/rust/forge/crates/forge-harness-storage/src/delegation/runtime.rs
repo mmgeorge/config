@@ -1,5 +1,7 @@
 //! Persist the parent exchange, assignment controls and managed identity.
 use super::{decode_source, entity};
+use crate::Result;
+use crate::ensure;
 use crate::{
     admission::{ExchangeAdmission, allocate_exchange},
     content,
@@ -7,8 +9,6 @@ use crate::{
     identity::{read_id, row_id},
     session,
 };
-use crate::{Result};
-use crate::ensure;
 use forge_exchange::{
     Exchange, ExchangeState, ManagedSpawnHistory,
     agent::{AgentSource, AgentTask},

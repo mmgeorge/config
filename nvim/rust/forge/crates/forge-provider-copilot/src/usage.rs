@@ -261,12 +261,15 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
     .await
     .ok()?
     .ok()?;
-    let client_identity =
-        crate::transport::request::call::<Account>(client, "account.getCurrentAuth", Some(CurrentAuth {}))
-            .await
-            .ok()?
-            .ok()?
-            .auth_info;
+    let client_identity = crate::transport::request::call::<Account>(
+        client,
+        "account.getCurrentAuth",
+        Some(CurrentAuth {}),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .auth_info;
     if !matches!(
         session_identity.kind,
         AuthInfoType::User

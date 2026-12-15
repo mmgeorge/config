@@ -1,5 +1,5 @@
-use crate::events::decode::CallbackReply;
 use crate::error::CodexError;
+use crate::events::decode::CallbackReply;
 use crate::transport::protocol::NativeMessage;
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{
@@ -46,8 +46,7 @@ impl<'de> Deserialize<'de> for FileProposal {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
         // The revision covers native diffs and extension fields, even when paths stay unchanged.
         let native = Value::deserialize(input)?;
-        let changes = Vec::<FileChange>::deserialize(&native)
-            .map_err(CodexError::ProposalChanges);
+        let changes = Vec::<FileChange>::deserialize(&native).map_err(CodexError::ProposalChanges);
         Ok(Self {
             revision: digest(native.to_string().as_bytes()),
             targets: changes
@@ -144,8 +143,7 @@ impl ApprovalContext {
         subject: PermissionSubject,
     ) -> Result<PreparedApproval> {
         let method = message.method.as_str();
-        let params = Proposal::deserialize(&message.params)
-            .map_err(CodexError::ApprovalRequest)?;
+        let params = Proposal::deserialize(&message.params).map_err(CodexError::ApprovalRequest)?;
         let mut request = permission_from_provider(method, message, "", subject)?;
         let mut observation = None;
         if method == "item/fileChange/requestApproval" {
@@ -166,9 +164,7 @@ impl ApprovalContext {
             if observation.is_none()
                 && let Some(changes) = params.changes
             {
-                request.target_list = changes
-                    .targets
-                    .map_err(CodexError::ProposalTargets)?;
+                request.target_list = changes.targets.map_err(CodexError::ProposalTargets)?;
             }
         }
         Ok(PreparedApproval {
@@ -384,12 +380,11 @@ pub(crate) fn provider_command(
         Script(&'a str),
         Arguments(Vec<String>),
     }
-    let Invocation { command, args } = Invocation::deserialize(params).map_err(|source| {
-        CodexError::CommandInput {
+    let Invocation { command, args } =
+        Invocation::deserialize(params).map_err(|source| CodexError::CommandInput {
             classification: parse_error(),
             source,
-        }
-    })?;
+        })?;
     let invocation = if let Some(mut arguments) = args {
         if let Some(Command::Script(executable)) = command {
             arguments.insert(0, executable.to_owned());

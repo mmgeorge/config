@@ -1,10 +1,10 @@
-use forge_harness::error::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
     width::WidthProfile,
 };
 use forge_exchange::test_support::running_exchange;
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     buffer::{projection::TranscriptAction, session::SessionPresentation},
     exchange::ExchangeCollection,

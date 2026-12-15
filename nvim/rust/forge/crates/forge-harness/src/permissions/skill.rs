@@ -1,7 +1,7 @@
 use super::document::PermissionDecision;
 use super::matcher::{PermissionEvaluation, PermissionTarget};
-use crate::skill::SkillAccess;
 use crate::error::Result;
+use crate::skill::SkillAccess;
 
 /// Apply the selected bundles to an existing policy evaluation. A script grant
 /// still requires checking the canonical source against the caller's read policy.

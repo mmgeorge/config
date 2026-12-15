@@ -1,10 +1,10 @@
-use forge_harness::error::{Context, Result};
 use forge_buffer::{
     block::BufferBlock,
     document::BufferDocument,
     identity::{DocumentId, ViewId},
     width::WidthProfile,
 };
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     buffer::session::SessionPresentation,
     session::state_machine::{SessionPhase, WorkflowActivity},

@@ -1,10 +1,10 @@
+use crate::error::{Result, ensure};
 use crate::{
     exchange::{Exchange, ExchangeState, HistoryDisposition},
     provider::ThreadOwner,
     storage::{AutomaticCompactionSource, RetainedCompaction, SqliteStore},
     timeline::SessionEventRecord,
 };
-use crate::error::{Result, ensure};
 pub(super) use compaction::{Scope, settle_running, unconfirm_detached_session};
 use forge_harness_storage::compaction::{self, DisplayFacts};
 use forge_provider_api::{Compaction, TurnAddress};
@@ -29,7 +29,8 @@ impl SqliteStore {
             capture,
             event,
             compaction,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Commit progress from the broker's exact resident owned compaction.
@@ -49,7 +50,8 @@ impl SqliteStore {
             previous,
             compaction,
             observed_at_ms,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Commit the resident transition under its original exchange and timeline position.
@@ -78,7 +80,8 @@ impl SqliteStore {
             compaction,
             now,
             address,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Retain a first late observation under the exact admitted native turn.
@@ -96,7 +99,8 @@ impl SqliteStore {
             address,
             compaction,
             now_ms,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Amend the addressed compaction without modifying its closed exchange.
@@ -114,7 +118,8 @@ impl SqliteStore {
             exchange_id,
             compaction,
             now_ms,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Open a host-owned restart attempt under the parked exchange.
@@ -130,7 +135,8 @@ impl SqliteStore {
             exchange,
             compaction,
             now,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Read the addressed host-owned restart attempt.
@@ -140,7 +146,8 @@ impl SqliteStore {
         exchange: &str,
         compaction: &Compaction,
     ) -> Result<Option<Compaction>> {
-        compaction::load_indexed_restart_compaction(&self.connection, session, exchange, compaction).map_err(crate::HarnessError::from)
+        compaction::load_indexed_restart_compaction(&self.connection, session, exchange, compaction)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Apply native evidence to the pinned owner of the restart attempt.
@@ -158,7 +165,8 @@ impl SqliteStore {
             exchange,
             compaction,
             now,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Mark root-owned compactions unconfirmed when the owner's worker loses evidence.
@@ -174,7 +182,8 @@ impl SqliteStore {
             session,
             thread,
             now,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Load the newest exchange's started local turn and any retained native compaction.
@@ -182,7 +191,8 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<AutomaticCompactionSource>> {
-        compaction::indexed_automatic_compaction_source(&self.connection, session_id).map_err(crate::HarnessError::from)
+        compaction::indexed_automatic_compaction_source(&self.connection, session_id)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Load the original exchange by the native operation identity.
@@ -197,7 +207,8 @@ impl SqliteStore {
             session_id,
             thread_id,
             operation_id,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Save a standalone compaction under its original session timeline identity.
@@ -206,7 +217,8 @@ impl SqliteStore {
         event: &SessionEventRecord,
         compaction: &Compaction,
     ) -> Result<()> {
-        compaction::save_event_session_compaction(&mut self.connection, capture, event, compaction).map_err(crate::HarnessError::from)
+        compaction::save_event_session_compaction(&mut self.connection, capture, event, compaction)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Resolve a standalone compaction by provider identity without opening its summary.
@@ -221,7 +233,8 @@ impl SqliteStore {
             session_id,
             thread_id,
             operation_id,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Read the newest standalone compaction that may have replaced native history.
@@ -229,7 +242,8 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<i64>> {
-        compaction::event_newest_session_compaction(&self.connection, session_id).map_err(crate::HarnessError::from)
+        compaction::event_newest_session_compaction(&self.connection, session_id)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Read a standalone compaction by its saved timeline identity.
@@ -238,6 +252,7 @@ impl SqliteStore {
         session_id: &str,
         item_id: &str,
     ) -> Result<Option<SessionEventRecord>> {
-        compaction::read_event_session_compaction_item(&self.connection, session_id, item_id).map_err(crate::HarnessError::from)
+        compaction::read_event_session_compaction_item(&self.connection, session_id, item_id)
+            .map_err(crate::HarnessError::from)
     }
 }

@@ -5,7 +5,8 @@ mod tools;
 
 use planning::planning_steps;
 use tools::{
-    FileArguments, configure_unset_checks, mock_call_id, run_file_write, run_native_subagent, run_tool_call,
+    FileArguments, configure_unset_checks, mock_call_id, run_file_write, run_native_subagent,
+    run_tool_call,
 };
 
 /// Track dispatch separately from acceptance, including terminal-only acknowledgments.

@@ -2,9 +2,9 @@
 
 #![recursion_limit = "256"]
 
-use forge_harness::error::{Context, Result};
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     broker::InitializeRequest,
     buffer::session::PresentationRequest,
@@ -448,7 +448,10 @@ fn initialize_failure(request_id: u64, error: &forge_harness::HarnessError) -> R
 }
 
 /// Encode a lease failure with the exact requested or selected session identity.
-pub fn session_lease_conflict_response(request_id: u64, error: &forge_harness::HarnessError) -> Option<Response> {
+pub fn session_lease_conflict_response(
+    request_id: u64,
+    error: &forge_harness::HarnessError,
+) -> Option<Response> {
     let forge_harness::HarnessError::SessionLeaseConflict(conflict) = error.kind() else {
         return None;
     };

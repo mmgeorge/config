@@ -242,7 +242,12 @@ impl RepositoryWriteGateway {
                     runtime.block_on(async {
                         tokio::time::timeout(Duration::from_secs(2), sink.send_wait(message))
                             .await
-                            .map_err(|error| forge_git::GitError::external("Git progress delivery exceeded its bounded wait", error))??;
+                            .map_err(|error| {
+                                forge_git::GitError::external(
+                                    "Git progress delivery exceeded its bounded wait",
+                                    error,
+                                )
+                            })??;
                         Ok(())
                     })
                 }));

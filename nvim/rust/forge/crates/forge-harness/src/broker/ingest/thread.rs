@@ -1,8 +1,8 @@
 use crate::broker::{HarnessBroker, OwnedForegroundTransaction, SessionUpdate};
+use crate::error::Result;
 use crate::exchange::RunningTurn;
 use crate::exchange::metrics::context::{ContextChange, ContextObservation};
 use crate::provider::{EventScope, NativeBindingStatus, ScopeOwner};
-use crate::error::Result;
 use forge_provider_api::{BindingId, ThreadId};
 
 /// Apply a thread reading once, independently of whether a turn can claim it.

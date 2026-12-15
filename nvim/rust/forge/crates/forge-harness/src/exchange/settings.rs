@@ -123,8 +123,10 @@ impl SettingsRun {
                 Err(OperationFailure::Validation(source.into()))
             }
             Err(OperationFailure::Domain(source))
-                if matches!(source.kind(), crate::error::HarnessError::ConfigurationRejection(_))
-                    || matches!(source.kind(), crate::error::HarnessError::ProviderError(error)
+                if matches!(
+                    source.kind(),
+                    crate::error::HarnessError::ConfigurationRejection(_)
+                ) || matches!(source.kind(), crate::error::HarnessError::ProviderError(error)
                         if ConfigurationReconcileJob::unchanged_failure(error)) =>
             {
                 Err(OperationFailure::Validation(source))
@@ -169,8 +171,7 @@ impl SettingsRun {
                                     let operation =
                                         forge_provider_api::ProviderOperation::ModelList;
                                     let cause = crate::provider::lifecycle_error::classify_source(
-                                        operation,
-                                        &error,
+                                        operation, &error,
                                     );
                                     let rejection =
                                         ConfigurationRejection::provider(operation, &cause);

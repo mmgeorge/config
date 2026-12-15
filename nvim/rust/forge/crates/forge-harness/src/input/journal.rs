@@ -1,6 +1,6 @@
 use super::{InputSnapshot, InputUpdate, SteeringTransfer};
-use crate::storage::{pending_messages::PendingMessage, writer::WriteScope};
 use crate::error::{Result, ensure};
+use crate::storage::{pending_messages::PendingMessage, writer::WriteScope};
 
 /// Persist active input separately from immutable idempotency receipts.
 pub(super) struct InputJournal {
@@ -67,15 +67,17 @@ impl InputJournal {
         &mut self,
         input: impl IntoIterator<Item = &'input str>,
     ) -> Result<()> {
-        self.writer.commit_borrowed(
-            WriteScope::Session(self.session_id.clone()),
-            |transaction| {
-                for id in input {
-                    transaction.remove_pending(&self.session_id, id)?;
-                }
-                Ok(())
-            },
-        ).map_err(crate::HarnessError::from)
+        self.writer
+            .commit_borrowed(
+                WriteScope::Session(self.session_id.clone()),
+                |transaction| {
+                    for id in input {
+                        transaction.remove_pending(&self.session_id, id)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Save authored inputs while keeping the live queue on its session owner.
@@ -196,7 +198,8 @@ impl InputJournal {
                         &self.session_id,
                         id,
                         outcome,
-                    ).map_err(crate::HarnessError::from)?);
+                    )
+                    .map_err(crate::HarnessError::from)?);
                 }
                 Ok(None)
             },

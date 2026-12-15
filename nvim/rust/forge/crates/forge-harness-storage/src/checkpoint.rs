@@ -1,7 +1,7 @@
 //! Retain the exact checkpoint pair attached to a single exchange.
-use crate::{artifact, exchange::ExchangeOwner};
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
+use crate::{artifact, exchange::ExchangeOwner};
 use forge_checkpoint::{CheckpointRecord, ObjectStore};
 use forge_exchange::{Exchange, ExchangeState};
 use rusqlite::{Connection, OptionalExtension, params};

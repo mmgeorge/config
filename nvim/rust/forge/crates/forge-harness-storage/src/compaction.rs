@@ -1,4 +1,6 @@
 //! Retain compaction observations under their original exchange or session.
+use crate::ensure;
+use crate::{Context, Result};
 use crate::{
     content,
     exchange::ExchangeOwner,
@@ -6,8 +8,6 @@ use crate::{
     state_code::StateCode,
     turn::addressed_owner,
 };
-use crate::{Context, Result};
-use crate::ensure;
 use forge_exchange::{
     CompactionPredecessor, Exchange, ExchangeNode, ExchangeState, HistoryDisposition,
     timeline::{SessionEventKind, SessionEventRecord, TimelineOwner},

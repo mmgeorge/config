@@ -303,7 +303,11 @@ impl BackgroundManager {
             Err(error) => {
                 forward.abort();
                 let mut error = error;
-                if let Err(forward) = forward.await.context("Background publication worker failed").and_then(|result| result) {
+                if let Err(forward) = forward
+                    .await
+                    .context("Background publication worker failed")
+                    .and_then(|result| result)
+                {
                     error = error.with_secondary(forward);
                 }
                 if let Err(release) = broker.release_lease() {
@@ -716,7 +720,10 @@ impl BackgroundManager {
                 Err(error) => {
                     retain_background_failure(
                         &mut cleanup_failure,
-                        error.context(format!("collect Background session {}", previous.session_id)),
+                        error.context(format!(
+                            "collect Background session {}",
+                            previous.session_id
+                        )),
                     );
                 }
             }
@@ -883,8 +890,10 @@ impl BackgroundManager {
                         if let Err(error) = trace.close() {
                             retain_background_failure(
                                 &mut failure,
-                                crate::error::HarnessError::from(error)
-                                    .context(format!("collect Background trace for {}", path.display())),
+                                crate::error::HarnessError::from(error).context(format!(
+                                    "collect Background trace for {}",
+                                    path.display()
+                                )),
                             );
                         }
                     }
@@ -987,7 +996,11 @@ impl BackgroundManager {
             } else if let PresentationRequest::Highlight { document } = request {
                 let job = presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Poisoned("Background presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::error::HarnessError::Poisoned(
+                            "Background presentation lock poisoned",
+                        )
+                    })?
                     .capture_syntax(&document)?;
                 if let Some(job) = job {
                     let highlighted = job
@@ -999,14 +1012,18 @@ impl BackgroundManager {
                         .await?;
                     presentation
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Poisoned("Background presentation lock poisoned"))?
+                        .map_err(|_| {
+                            crate::error::HarnessError::Poisoned(
+                                "Background presentation lock poisoned",
+                            )
+                        })?
                         .apply_syntax(&document, &job, highlighted)?;
                 }
                 Some(BackgroundPresentation::Highlighted {})
             } else {
-                let mut presentation = presentation
-                    .lock()
-                    .map_err(|_| crate::error::HarnessError::Poisoned("Background presentation lock poisoned"))?;
+                let mut presentation = presentation.lock().map_err(|_| {
+                    crate::error::HarnessError::Poisoned("Background presentation lock poisoned")
+                })?;
                 Some(match request {
                     PresentationRequest::Open {
                         document,
@@ -1051,17 +1068,14 @@ fn retain_background_failure(
     additional: crate::error::HarnessError,
 ) {
     *failure = Some(match failure.take() {
-        Some(primary) => {
-            primary.with_secondary(additional)
-        }
+        Some(primary) => primary.with_secondary(additional),
         None => additional,
     });
 }
 
-fn generation_after_cancellation(
-    result: Result<String>,
-) -> Result<String> {
-    let cancellation = crate::error::HarnessError::Rejected("Background generation cancelled".into());
+fn generation_after_cancellation(result: Result<String>) -> Result<String> {
+    let cancellation =
+        crate::error::HarnessError::Rejected("Background generation cancelled".into());
     match result {
         Err(error) => Err(error.with_secondary(cancellation)),
         Ok(_) => Err(cancellation),

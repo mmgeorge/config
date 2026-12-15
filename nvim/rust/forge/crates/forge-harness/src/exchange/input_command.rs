@@ -133,14 +133,14 @@ fn prepare_attachments(
             if !checked.insert(path.clone()) {
                 continue;
             }
-            let result = crate::attachment::InputAttachment::select(&workspace, &path).map_err(crate::HarnessError::from).and_then(
-                |attachment| {
+            let result = crate::attachment::InputAttachment::select(&workspace, &path)
+                .map_err(crate::HarnessError::from)
+                .and_then(|attachment| {
                     crate::attachment::prepare(
                         &attachment,
                         forge_provider_api::input::ImageAttachmentDelivery::SourcePath,
                     )
-                },
-            );
+                });
             if let Err(error) = result {
                 prepared
                     .warnings
@@ -189,14 +189,15 @@ pub(super) fn apply_input(
     if committed_question {
         return Ok(InputUpdate::question_committed(operation.id, policy));
     }
-    services.input.apply(operation).map_err(|error| {
-        match error.into_kind() {
+    services
+        .input
+        .apply(operation)
+        .map_err(|error| match error.into_kind() {
             crate::error::HarnessError::InputRejection(rejection) => {
                 InputCommandFailure::Rejected((*rejection).into())
             }
             error => InputCommandFailure::Domain(error),
-        }
-    })
+        })
 }
 
 /// Preserve typed rejections separately from storage/legacy-domain commit failures.

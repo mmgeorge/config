@@ -229,11 +229,10 @@ impl CheckToolLease {
         &self,
         sink: Option<crate::broker::publication::SessionUpdateSink>,
     ) -> Result<()> {
-        let mut delivery = self
-            .0
-            .delivery
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?;
+        let mut delivery =
+            self.0.delivery.lock().map_err(|_| {
+                crate::error::HarnessError::Poisoned("check delivery lock poisoned")
+            })?;
         let delivery = delivery
             .as_mut()
             .context("check tools belong to an inactive interaction")?;
@@ -304,7 +303,9 @@ impl CheckToolScope {
                 && self
                     .delivery
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Poisoned(
+                        "check delivery lock poisoned"
+                    ))?
                     .is_some(),
             "check tools belong to an inactive interaction"
         );
@@ -515,7 +516,9 @@ impl CheckToolScope {
                         && self
                             .delivery
                             .lock()
-                            .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?
+                            .map_err(|_| crate::error::HarnessError::Poisoned(
+                                "check delivery lock poisoned"
+                            ))?
                             .is_some(),
                     "check configuration was interrupted during review"
                 );
@@ -993,7 +996,9 @@ fn visible_checks<'a>(
 impl CheckSupervisor {
     /// Get check names hidden by this worktree's personal preferences.
     fn ignored_checks(&self) -> Result<std::collections::BTreeSet<String>> {
-        WorkspaceExclusion::Check.load(&self.data_root, &self.workspace).map_err(crate::HarnessError::from)
+        WorkspaceExclusion::Check
+            .load(&self.data_root, &self.workspace)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Projects saved configuration, task controls, and history without inventing defaults.

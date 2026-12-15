@@ -82,10 +82,9 @@ impl HarnessBroker {
             Some(turn_id) => turn_id,
             None => {
                 let active = self.owner_current_exchange()?;
-                let presentation = self
-                    .presentation
-                    .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+                let presentation = self.presentation.lock().map_err(|_| {
+                    crate::HarnessError::Poisoned("session presentation lock poisoned")
+                })?;
                 active
                     .as_ref()
                     .or_else(|| presentation.latest_resident_exchange())

@@ -1,7 +1,7 @@
 //! Store the original prompt and its accepted invocation without a preflight read.
-use crate::{identity::row_id, turn::TurnOwner};
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
+use crate::{identity::row_id, turn::TurnOwner};
 use forge_exchange::input::PromptId;
 use rusqlite::{Connection, params};
 pub fn retain_row(

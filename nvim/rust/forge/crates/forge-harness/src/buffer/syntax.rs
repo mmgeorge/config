@@ -114,8 +114,7 @@ impl SavedDiffSyntax {
             for (hunk_index, hunk) in file.hunk.iter().enumerate() {
                 let syntax = PatchHunkSource::capture(hunk, language)?
                     .analyze(engine, deadline)
-                    .await
-                    ?;
+                    .await?;
                 let hunk_id = format!("{file_id}:hunk:{hunk_index}");
                 for (batch, rows) in hunk.row.chunks(128).enumerate() {
                     let mut result = BufferBlock {

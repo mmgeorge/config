@@ -20,9 +20,7 @@ impl ExchangeDriver {
             >,
         ),
     ) -> WakeEnd {
-        let DriverEnv {
-            session_id, ..
-        } = env;
+        let DriverEnv { session_id, .. } = env;
         let DriverState {
             foreground,
             command,
@@ -47,7 +45,7 @@ impl ExchangeDriver {
                     TurnDispatch::NotStarted | TurnDispatch::InFlight { .. } => {}
                 }
             }
-        } 
+        }
         WakeEnd::Finished
     }
 
@@ -297,7 +295,8 @@ impl ExchangeDriver {
                     let mut broker = broker.lock().await;
                     for (owner, task) in collected_children {
                         if let Err(error) = broker.owner_release_stopped_child(&owner, &task) {
-                            finalization.push(error.context(format!("release stopped child task {task}")));
+                            finalization
+                                .push(error.context(format!("release stopped child task {task}")));
                         }
                     }
                 }
@@ -310,7 +309,10 @@ impl ExchangeDriver {
                     };
                     let result = broker.lock().await.finish_stopped_close(captured);
                     if let Err(error) = result.and_then(|events| {
-                        services.publications.publish_batch(events).map_err(Into::into)
+                        services
+                            .publications
+                            .publish_batch(events)
+                            .map_err(Into::into)
                     }) {
                         finalization.push(error.context("finish stopped exchange"));
                     }
@@ -352,8 +354,14 @@ impl ExchangeDriver {
                         )
                         .expect("provider diagnostic is serializable"),
                     };
-                    if let Err(error) = services.publications.publish(event, command_messages.as_ref()) {
-                        finalization.push(crate::HarnessError::from(error).context("publish stopped cleanup result"));
+                    if let Err(error) = services
+                        .publications
+                        .publish(event, command_messages.as_ref())
+                    {
+                        finalization.push(
+                            crate::HarnessError::from(error)
+                                .context("publish stopped cleanup result"),
+                        );
                     }
                 }
                 if stop.is_some()
@@ -364,7 +372,10 @@ impl ExchangeDriver {
                         .await
                         .observe_stopped_steers(&mut runtime.transaction);
                     if let Err(error) = recovered.and_then(|events| {
-                        services.publications.publish_batch(events).map_err(Into::into)
+                        services
+                            .publications
+                            .publish_batch(events)
+                            .map_err(Into::into)
                     }) {
                         finalization.push(error.context("recover stopped steering"));
                     }
@@ -412,7 +423,9 @@ impl ExchangeDriver {
                         notify(
                             queued.completion,
                             queued.id,
-                            Err(crate::error::HarnessError::Rejected((reason.clone()).to_string())),
+                            Err(crate::error::HarnessError::Rejected(
+                                (reason.clone()).to_string(),
+                            )),
                             session_id,
                             step,
                         );

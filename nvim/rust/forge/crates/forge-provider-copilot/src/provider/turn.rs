@@ -12,8 +12,10 @@ use tokio::sync::Mutex;
 
 /// Retain the original native prompt and callback collection behind the shared runner.
 pub(super) struct CopilotTurnDriver {
-    pub(super) native: forge_provider_runtime::retained_task::RetainedTask<forge_provider_api::TurnResult>,
-    pub(super) start: Mutex<Option<tokio::sync::oneshot::Sender<forge_provider_api::NativeTurnStart>>>,
+    pub(super) native:
+        forge_provider_runtime::retained_task::RetainedTask<forge_provider_api::TurnResult>,
+    pub(super) start:
+        Mutex<Option<tokio::sync::oneshot::Sender<forge_provider_api::NativeTurnStart>>>,
     pub(super) state: Arc<BindingState>,
     pub(super) sessions: Arc<CopilotSessions<RetainedResources>>,
     pub(super) session: Arc<CopilotSession>,

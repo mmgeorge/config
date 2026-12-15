@@ -9,7 +9,8 @@ use crate::storage::{preferences, state::StateLease};
 /// Open a trace lease and initialize state only for a new writer.
 pub fn open(root: &Path) -> TraceResult<TraceStore> {
     TraceStore::open(root, |root| {
-        let saved = preferences::host_get(root, "logging").map_err(|source| TraceError::State(Box::new(source)))?;
+        let saved = preferences::host_get(root, "logging")
+            .map_err(|source| TraceError::State(Box::new(source)))?;
         let lease = StateLease::open(root).map_err(|source| TraceError::State(Box::new(source)))?;
         Ok(LoggingStorage {
             root: root.to_owned(),
@@ -35,6 +36,7 @@ impl TraceStorage for LoggingStorage {
     }
 
     fn save_level(&self, level: LogLevel) -> TraceResult<()> {
-        preferences::host_set(&self.root, "logging", &level).map_err(|source| TraceError::State(Box::new(source)))
+        preferences::host_set(&self.root, "logging", &level)
+            .map_err(|source| TraceError::State(Box::new(source)))
     }
 }

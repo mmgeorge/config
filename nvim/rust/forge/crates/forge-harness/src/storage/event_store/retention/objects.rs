@@ -1,5 +1,5 @@
-use crate::task::{Task, WorkflowSnapshot};
 use crate::error::Result;
+use crate::task::{Task, WorkflowSnapshot};
 use forge_harness_storage::retention::objects::{self, WorkflowObjects};
 use std::path::Path;
 
@@ -21,7 +21,12 @@ impl WorkflowObjects for Workflow {
         check: &mut dyn FnMut() -> forge_harness_storage::Result<()>,
         mut mark: impl FnMut(&str) -> forge_harness_storage::Result<()>,
     ) -> forge_harness_storage::Result<()> {
-        crate::plan::capture_store::visit_objects(directory, &mut || check().map_err(Into::into), |key| mark(key).map_err(Into::into)).map_err(Into::into)
+        crate::plan::capture_store::visit_objects(
+            directory,
+            &mut || check().map_err(Into::into),
+            |key| mark(key).map_err(Into::into),
+        )
+        .map_err(Into::into)
     }
 }
 
@@ -40,5 +45,10 @@ pub fn reclaim_idle_objects(
     mut check: impl FnMut() -> Result<()>,
     on_complete: impl FnOnce() -> Result<()>,
 ) -> Result<Option<u64>> {
-    objects::reclaim_idle_objects::<Workflow>(root, || check().map_err(Into::into), || on_complete().map_err(Into::into)).map_err(crate::HarnessError::from)
+    objects::reclaim_idle_objects::<Workflow>(
+        root,
+        || check().map_err(Into::into),
+        || on_complete().map_err(Into::into),
+    )
+    .map_err(crate::HarnessError::from)
 }

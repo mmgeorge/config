@@ -163,16 +163,17 @@ impl TryFrom<TargetWire> for Target {
     type Error = TargetError;
 
     fn try_from(target: TargetWire) -> Result<Self, Self::Error> {
-        if target.symbol.as_ref().is_some_and(|symbol| symbol.trim().is_empty()) {
+        if target
+            .symbol
+            .as_ref()
+            .is_some_and(|symbol| symbol.trim().is_empty())
+        {
             return Err(TargetError::EmptySymbol);
         }
         if target.path.as_ref().is_some_and(String::is_empty) {
             return Err(TargetError::EmptyPath);
         }
-        let position = |value| {
-            std::num::NonZeroU32::new(value)
-                .ok_or(TargetError::ZeroPosition)
-        };
+        let position = |value| std::num::NonZeroU32::new(value).ok_or(TargetError::ZeroPosition);
         match (target.path, target.symbol, target.line, target.column) {
             (path, Some(symbol), None, None) => Ok(Self::Symbol { path, symbol }),
             (Some(path), symbol, Some(line), Some(column)) => Ok(Self::Position {

@@ -1,6 +1,6 @@
+use crate::error::{Context, Result, ensure};
 use crate::exchange::{Exchange, TerminalTurn};
 use crate::turn::TurnState;
-use crate::error::{Context, Result, ensure};
 use forge_provider_api::{CompletedTurn, TurnAddress};
 
 use super::SqliteStore;
@@ -26,30 +26,36 @@ impl SqliteStore {
         );
         let writer = self.connection.writer(&self.data_root)?;
         let pending = writer.pending(&exchange.session_id);
-        writer.commit_borrowed(
-            super::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                if matches!(
-                    terminal.turn.completed.result().outcome(),
-                    crate::turn::TurnOutcome::Completed { .. }
-                ) {
-                    super::event_store::retain_pending_steering(
-                        transaction,
-                        &terminal.turn.address.scope,
-                        None,
-                        pending.as_deref(),
-                        pending_message_ids,
-                        terminal.turn.completed.result().completed_at_ms(),
-                    )?;
-                    for id in pending_message_ids {
-                        transaction.remove_pending(&exchange.session_id, id)?;
+        writer
+            .commit_borrowed(
+                super::writer::WriteScope::Session(exchange.session_id.clone()),
+                |transaction| {
+                    if matches!(
+                        terminal.turn.completed.result().outcome(),
+                        crate::turn::TurnOutcome::Completed { .. }
+                    ) {
+                        super::event_store::retain_pending_steering(
+                            transaction,
+                            &terminal.turn.address.scope,
+                            None,
+                            pending.as_deref(),
+                            pending_message_ids,
+                            terminal.turn.completed.result().completed_at_ms(),
+                        )?;
+                        for id in pending_message_ids {
+                            transaction.remove_pending(&exchange.session_id, id)?;
+                        }
                     }
-                }
-                super::event_store::usage::commit_resident_usage(transaction, exchange)?;
-                super::event_store::commit_terminal(transaction, &exchange.session_id, terminal)?;
-                Ok(())
-            },
-        ).map_err(crate::HarnessError::from)
+                    super::event_store::usage::commit_resident_usage(transaction, exchange)?;
+                    super::event_store::commit_terminal(
+                        transaction,
+                        &exchange.session_id,
+                        terminal,
+                    )?;
+                    Ok(())
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Commit a retained historical receipt only when durable accounting and activity agree.
@@ -76,7 +82,8 @@ impl SqliteStore {
                     transaction,
                     exchange,
                     terminal,
-                ).map_err(forge_harness_storage::StorageError::from)
+                )
+                .map_err(forge_harness_storage::StorageError::from)
             },
         )?;
         if committed {
@@ -518,7 +525,10 @@ mod tests {
             .save_retained_terminal_turn(&exchange, &terminal)
             .err()
             .context("fixture must reject final usage after staging the native receipt")?;
-        assert!(crate::storage::distinct_cause_message(&failure).contains("rejected_late_usage.receipt"));
+        assert!(
+            crate::storage::distinct_cause_message(&failure)
+                .contains("rejected_late_usage.receipt")
+        );
         assert_eq!(turn()?, (None, 3, None, 1));
         assert_eq!(summary()?, (4, 3, None, 3, 1));
         assert!(exchange.can_apply_terminal_turn(&terminal));
@@ -668,7 +678,10 @@ mod tests {
             let error = store
                 .settled_terminal_replay(&exchange.session_id, &address, &conflict)
                 .expect_err("an evicted receipt must retain all its original facts");
-            assert!(crate::storage::distinct_cause_message(&error).contains("collected turn result cannot change"));
+            assert!(
+                crate::storage::distinct_cause_message(&error)
+                    .contains("collected turn result cannot change")
+            );
             assert!(
                 store
                     .save_settled_terminal_turn(&exchange.session_id, &address, &conflict, 19)

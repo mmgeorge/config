@@ -239,13 +239,11 @@ pub(super) async fn configure_model(
             }
             crate::conversation::ConfigureError::Provider(source) => source,
             crate::conversation::ConfigureError::Unsupported(source) => source.into(),
-            crate::conversation::ConfigureError::Json(source) => {
-                ProviderError::failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Protocol,
-                )
-                .with_source(source)
-            }
+            crate::conversation::ConfigureError::Json(source) => ProviderError::failure(
+                ProviderOperation::ThreadConfigure,
+                ProviderFailureKind::Protocol,
+            )
+            .with_source(source),
             crate::conversation::ConfigureError::InvalidSelection(message) => {
                 ProviderError::from_failure(
                     ProviderFailure::new(
@@ -348,7 +346,8 @@ pub(super) async fn thread_configure(
     let cleanup_binding = binding.clone();
     let payload = (binding.clone(), configuration.clone());
     let worker_context = context.clone();
-    adapter.operations
+    adapter
+        .operations
         .configure
         .observe(
             context,

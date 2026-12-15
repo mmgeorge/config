@@ -20,11 +20,9 @@ mod todos;
 pub use fixtures::held_instance;
 
 use crate::REGISTRATION;
+use async_trait::async_trait;
 use configure::validate_model_selection;
 use fixtures::MockControl;
-use input::{MockInputPhase, MockSteering, render_turn};
-use operation::{MockOperation, MockOperations, NativeDispatch};
-use async_trait::async_trait;
 use forge_provider_api::retained_operation::{IdentityRegistry, Interruption, Store};
 use forge_provider_api::{
     ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
@@ -45,6 +43,8 @@ use forge_provider_api::{
     *,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure, now_ms, reject_before_dispatch};
+use input::{MockInputPhase, MockSteering, render_turn};
+use operation::{MockOperation, MockOperations, NativeDispatch};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -150,7 +150,8 @@ impl Provider for MockProvider {
         history: &ProviderSessionId,
         checkpoint: &CheckpointId,
     ) -> Result<bool, ProviderError> {
-        self.contains_checkpoint(context, binding, history, checkpoint).await
+        self.contains_checkpoint(context, binding, history, checkpoint)
+            .await
     }
 
     async fn thread_compact(

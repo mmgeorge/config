@@ -1,8 +1,8 @@
+use crate::error::{Context, Result};
 use crate::{
     exchange::{ConversationSection, Exchange},
     session::HarnessSession,
 };
-use crate::error::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Reads committed history without initializing schemas, hydrating output, or acquiring ownership.
@@ -50,8 +50,12 @@ impl SessionReader {
             &self.connection,
             &self.root,
             &session.id,
-            |exchange| visit(ConversationSection::whole(exchange)).map_err(forge_harness_storage::StorageError::from),
-        ).map_err(crate::HarnessError::from)
+            |exchange| {
+                visit(ConversationSection::whole(exchange))
+                    .map_err(forge_harness_storage::StorageError::from)
+            },
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     pub(crate) fn exchange(&self, session: &str, id: &str) -> Result<Exchange> {

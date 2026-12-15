@@ -298,7 +298,8 @@ fn repository() -> tempfile::TempDir {
 
 /// Compare submodule commit pointers without requiring their objects in the parent repository.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> forge_checkpoint::error::Result<()> {
+async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits()
+-> forge_checkpoint::error::Result<()> {
     let repository = repository();
     let data = Arc::new(tempfile::tempdir()?);
     let objects = ObjectStore::with_lease(Lease(Arc::clone(&data)))?;
@@ -308,7 +309,9 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> fo
     forge_git::test_support::stage_gitlink(
         repository.path(),
         "submodule",
-        "1725b6e1be1f349e0250000824d92d3dc2193e64".parse().map_err(forge_git::GitError::from)?,
+        "1725b6e1be1f349e0250000824d92d3dc2193e64"
+            .parse()
+            .map_err(forge_git::GitError::from)?,
     );
     forge_git::test_support::commit_index(repository.path(), "record submodule pointer");
     let initial = checkpoint
@@ -325,7 +328,9 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> fo
     forge_git::test_support::stage_gitlink(
         repository.path(),
         "submodule",
-        "2725b6e1be1f349e0250000824d92d3dc2193e64".parse().map_err(forge_git::GitError::from)?,
+        "2725b6e1be1f349e0250000824d92d3dc2193e64"
+            .parse()
+            .map_err(forge_git::GitError::from)?,
     );
     forge_git::test_support::commit_index(repository.path(), "change submodule pointer");
     let changed = checkpoint
@@ -363,7 +368,8 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> fo
 
 /// Compare the same bytes across a checkpoint and its committed baseline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_equivalence_survives_committing_unchanged_worktree() -> forge_checkpoint::error::Result<()> {
+async fn checkpoint_equivalence_survives_committing_unchanged_worktree()
+-> forge_checkpoint::error::Result<()> {
     let repository = repository();
     let data = Arc::new(tempfile::tempdir()?);
     let objects = ObjectStore::with_lease(Lease(Arc::clone(&data)))?;

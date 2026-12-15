@@ -79,13 +79,17 @@ impl ResolutionDeadline {
                     work()
                 })
             }))
-            .await.map_err(crate::PlanError::from)?
+            .await
+            .map_err(crate::PlanError::from)?
         })
         .await
     }
 
     /// Bind synchronous broker preparation to its remaining budget.
-    pub fn scope<T, E: From<crate::PlanError>>(self, work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    pub fn scope<T, E: From<crate::PlanError>>(
+        self,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         self.remaining()?;
         PROCESSING.sync_scope(self, work)
     }

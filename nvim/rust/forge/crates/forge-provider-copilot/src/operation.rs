@@ -128,17 +128,19 @@ pub(super) async fn wait<T>(work: impl Future<Output = T>) -> Result<T, Provider
     let Some(deadline) = admission.context.deadline() else {
         return Ok(work.await);
     };
-    tokio::time::timeout_at(deadline, work).await.map_err(|error| {
-        forge_provider_api::ProviderError::from(
-            forge_provider_api::ProviderFailure::new(
-            admission.operation,
-            forge_provider_api::ProviderFailureKind::Timeout,
-        )
-        .at_phase(
-            forge_provider_api::ProviderPhase::Observation,
-            forge_provider_api::FailureDisposition::Uncertain,
-        )
-        )
-        .with_source(error)
-    })
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .map_err(|error| {
+            forge_provider_api::ProviderError::from(
+                forge_provider_api::ProviderFailure::new(
+                    admission.operation,
+                    forge_provider_api::ProviderFailureKind::Timeout,
+                )
+                .at_phase(
+                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::FailureDisposition::Uncertain,
+                ),
+            )
+            .with_source(error)
+        })
 }

@@ -1,13 +1,13 @@
 //! Commit keyed status, tool and task notices and hydrate their original display rows.
 mod plan;
 mod task;
+use crate::{Context, Result};
 use crate::{
     artifact::record::ArtifactId,
     state_code::{StoredState, UnknownStateCode},
     stored_state,
 };
-use crate::{Context, Result};
-use crate::{ensure, bail};
+use crate::{bail, ensure};
 pub use plan::{PlanReviewDetail, read_plan_review, record_amendment_row, record_plan_row};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};

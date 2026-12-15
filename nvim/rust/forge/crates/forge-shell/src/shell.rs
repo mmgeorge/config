@@ -1,4 +1,6 @@
-use super::command::{CommandInvocation, CommandNormalization, CommandTokenError, shell_token_list};
+use super::command::{
+    CommandInvocation, CommandNormalization, CommandTokenError, shell_token_list,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::ops::{ControlFlow, Range};
@@ -461,7 +463,8 @@ fn invocation(
     {
         return Ok(None);
     }
-    let name_token = shell_token_list(name_text, shell).map_err(CommandAnalysisFailure::Tokenization)?;
+    let name_token =
+        shell_token_list(name_text, shell).map_err(CommandAnalysisFailure::Tokenization)?;
     let executable = name_token.join(" ").trim_start_matches('^').to_owned();
     if executable.is_empty() || executable.starts_with('$') {
         return Err(CommandAnalysisFailure::Unsupported(
@@ -567,7 +570,8 @@ fn invocation(
     let command = trim_invocation(raw, shell).to_owned();
     let source_start = node.start_byte() + raw.len() - raw.trim_start().len();
     let source_range = source_start..source_start + command.len();
-    let mut token_list = shell_token_list(&command, shell).map_err(CommandAnalysisFailure::Tokenization)?;
+    let mut token_list =
+        shell_token_list(&command, shell).map_err(CommandAnalysisFailure::Tokenization)?;
     if token_list.is_empty() {
         return Err(CommandAnalysisFailure::Unsupported(
             "empty executable".into(),

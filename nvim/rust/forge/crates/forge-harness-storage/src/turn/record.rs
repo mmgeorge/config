@@ -1,7 +1,7 @@
 //! Maintain the scalar turn row alongside the observations that establish its facts.
 
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use forge_provider_api::{CheckpointId, CompletedTurn, TurnId, turn::TurnOutcome};
 use rusqlite::{Connection, OptionalExtension, params};
 

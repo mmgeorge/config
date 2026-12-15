@@ -997,10 +997,12 @@ mod tests {
         ));
         let error = snapshot_failure(source.clone());
 
-        assert!(error
-            .chain()
-            .filter_map(|cause| cause.downcast_ref::<crate::HarnessError>())
-            .any(|cause| std::ptr::eq(cause, source.as_ref())));
+        assert!(
+            error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<crate::HarnessError>())
+                .any(|cause| std::ptr::eq(cause, source.as_ref()))
+        );
         assert!(crate::storage::distinct_cause_message(&error).contains("invalid type"));
     }
 }

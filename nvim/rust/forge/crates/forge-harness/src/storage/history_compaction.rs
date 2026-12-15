@@ -64,7 +64,8 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
-        forge_harness_storage::compaction::status_root(&self.connection, session_id).map_err(crate::HarnessError::from)
+        forge_harness_storage::compaction::status_root(&self.connection, session_id)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Resolve the original compaction owner from the source-node index.
@@ -101,10 +102,10 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Context;
     use crate::exchange::TerminalCompactionPolicy;
     use crate::provider::CompactionState;
     use crate::session::SessionStore;
-    use crate::error::Context;
     use forge_exchange::CompactionPredecessor;
 
     fn indexed_compaction_turn(
@@ -220,7 +221,10 @@ mod tests {
         let error = store
             .admit_late_exchange_compaction(session, &address, &late, 50)
             .expect_err("the refused event must abort admission");
-        assert!(crate::storage::distinct_cause_message(&error).contains("late compaction append refused"));
+        assert!(
+            crate::storage::distinct_cause_message(&error)
+                .contains("late compaction append refused")
+        );
         let restored = store
             .load_exchange(&original.id)?
             .context("missing original exchange")?;
@@ -319,7 +323,10 @@ mod tests {
         let error = store
             .recover_event_work(session, 120)
             .expect_err("compaction write failure must abort recovery");
-        assert!(crate::storage::distinct_cause_message(&error).contains("compaction recovery append refused"));
+        assert!(
+            crate::storage::distinct_cause_message(&error)
+                .contains("compaction recovery append refused")
+        );
         let previous = store
             .load_exchange(&exchange.id)?
             .context("missing unsettled exchange")?;

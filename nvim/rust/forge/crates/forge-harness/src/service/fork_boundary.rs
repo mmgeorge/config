@@ -169,9 +169,7 @@ pub(super) fn spawn_waiting(
                 };
                 run_provider_fork(registry, child, gate, request, Ok(None), publication).await
             }
-            Err(error) => {
-                complete_fork_gate(&registry, &child_id, &gate, Err(error)).await
-            }
+            Err(error) => complete_fork_gate(&registry, &child_id, &gate, Err(error)).await,
         }
     });
 }
@@ -218,7 +216,9 @@ async fn wait_for_boundary(
                 turn_id,
                 ..
             } if source_session_id == source && turn_id == turn => return Ok(state),
-            _ => crate::error::bail!("durable fork state changed while awaiting source turn {turn}"),
+            _ => {
+                crate::error::bail!("durable fork state changed while awaiting source turn {turn}")
+            }
         }
         tokio::select! {
             () = cancellation.cancelled() => {},

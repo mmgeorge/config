@@ -73,7 +73,8 @@ fn review_cycle_distinguishes_retained_and_consumed_questions() -> forge_plan::e
 }
 
 #[test]
-fn transition_failure_clears_questions_and_still_allows_cancellation() -> forge_plan::error::Result<()> {
+fn transition_failure_clears_questions_and_still_allows_cancellation()
+-> forge_plan::error::Result<()> {
     let failure = State::AwaitingInput.transition(Event::TransitionFailed, 1, None)?;
     assert_eq!(
         failure,

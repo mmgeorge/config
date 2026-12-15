@@ -124,7 +124,14 @@ async fn a_late_title_cannot_name_a_replacement_opening() -> Result<()> {
     let mut stale = RenameSession::new(&test.session, "FirstTopic");
     stale.opening_exchange_id = Some(first.id);
     assert!(test.client.rpc(Some(&test.session), stale).await.is_err());
-    assert!(test.client.state(&test.session).await?.session.name.is_empty());
+    assert!(
+        test.client
+            .state(&test.session)
+            .await?
+            .session
+            .name
+            .is_empty()
+    );
     test.shutdown().await
 }
 

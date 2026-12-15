@@ -1,5 +1,6 @@
 use super::HarnessBroker;
 use crate::checkpoint::GitCheckpoint;
+use crate::error::{Context, Result};
 use crate::exchange::{Exchange, ExchangeNode};
 use crate::goal::GoalState;
 use crate::plan::comparison::{ExecutionComparison, Observations};
@@ -7,7 +8,6 @@ use crate::plan::execution::SemanticProgress;
 use crate::plan::implementation_report::ReportStore;
 use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState};
 use crate::timeline::stream::TimelinePatch;
-use crate::error::{Context, Result};
 use forge_plan::verification::ExecutionStatus;
 use serde::Serialize;
 
@@ -430,7 +430,8 @@ impl WorkspaceCaptureJob {
         if repositories.open(workspace.clone()).await?.is_some() {
             return GitCheckpoint::new(workspace.clone())
                 .capture(&objects, &repositories, &session_id, captured_at_ms)
-                .await.map_err(Into::into);
+                .await
+                .map_err(Into::into);
         }
         tokio::task::spawn_blocking(move || {
             crate::checkpoint::capture_directory(
@@ -441,7 +442,8 @@ impl WorkspaceCaptureJob {
                 captured_at_ms,
             )
         })
-        .await?.map_err(Into::into)
+        .await?
+        .map_err(Into::into)
     }
 }
 
@@ -1485,13 +1487,13 @@ impl HarnessBroker {
             })?;
         if phase_completion
             && execution.state == PlanExecutionState::Complete
-                && let Some(lifecycle) = execution.lifecycle.last().cloned()
-                && let Some((exchange_id, event)) =
-                    crate::timeline::execution_event(&execution.id, lifecycle)
-                && exchange_id == current_interaction.id
-            {
-                current_interaction.append_projected_plan_event(std::sync::Arc::new(event));
-            }
+            && let Some(lifecycle) = execution.lifecycle.last().cloned()
+            && let Some((exchange_id, event)) =
+                crate::timeline::execution_event(&execution.id, lifecycle)
+            && exchange_id == current_interaction.id
+        {
+            current_interaction.append_projected_plan_event(std::sync::Arc::new(event));
+        }
         let projection = if phase_completion {
             None
         } else {

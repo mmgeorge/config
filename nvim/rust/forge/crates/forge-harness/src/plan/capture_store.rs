@@ -1,8 +1,8 @@
 //! Per-source capture evidence. Only whole-draft consumers enumerate these records.
 
 use super::{DeclarationFile, PlanFileStore, authoring::checked_destination, codec};
-use crate::storage::objects::ObjectStore;
 use crate::error::{Context, Result, ensure};
+use crate::storage::objects::ObjectStore;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

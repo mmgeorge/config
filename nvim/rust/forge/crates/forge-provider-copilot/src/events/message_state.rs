@@ -6,7 +6,10 @@ use std::result::Result;
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum CopilotMessageStateError {
     #[error("Copilot message changed phase from {from:?} to {to:?}")]
-    PhaseConflict { from: CopilotPhaseMetadata, to: CopilotPhaseMetadata },
+    PhaseConflict {
+        from: CopilotPhaseMetadata,
+        to: CopilotPhaseMetadata,
+    },
     #[error("Copilot message identity is empty")]
     EmptyIdentity,
     #[error("completed Copilot message rejects a text delta")]
@@ -168,7 +171,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interruption_preserves_text_and_checks_late_completions() -> Result<(), CopilotMessageStateError> {
+    fn interruption_preserves_text_and_checks_late_completions()
+    -> Result<(), CopilotMessageStateError> {
         let mut store = CopilotMessageStore::default();
         let message = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
         CopilotMessageStore::append(message, "α reply")?;

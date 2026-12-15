@@ -15,7 +15,9 @@ fn check_file<T: serde::Serialize>(checks: Vec<T>) -> forge_checks::error::Resul
 }
 
 /// Exercise the saved configuration reader, including validation of each named entry.
-pub(super) fn read_definition(check: impl serde::Serialize) -> forge_checks::error::Result<Definition> {
+pub(super) fn read_definition(
+    check: impl serde::Serialize,
+) -> forge_checks::error::Result<Definition> {
     let workspace = tempfile::tempdir()?;
     let root = workspace.path();
     std::fs::create_dir(root.join(".forge"))?;

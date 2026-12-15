@@ -1,6 +1,6 @@
 use super::projection::SavedCheckpoint;
-use crate::{checkpoint::CheckpointRecord, storage::objects::ObjectStore};
 use crate::error::{Context, Result, ensure};
+use crate::{checkpoint::CheckpointRecord, storage::objects::ObjectStore};
 use forge_diff::{
     patch::UnifiedPatch,
     saved_source::{SavedDiffSource, SavedFileSource},
@@ -44,7 +44,8 @@ pub(crate) async fn capture_indexed(
         })
         .await?
         .finish()
-        .await.map_err(Into::into)
+        .await
+        .map_err(Into::into)
 }
 
 /// Read the structured operations at the selected tool's saved history boundary.
@@ -60,7 +61,8 @@ pub(crate) async fn capture_reported(
         })
         .await?
         .finish()
-        .await?}
+        .await?
+}
 
 /// Open the exact patch stream used by a saved plan result.
 pub(crate) async fn capture_plan_patch(
@@ -75,7 +77,8 @@ pub(crate) async fn capture_plan_patch(
         })
         .await?
         .finish()
-        .await?}
+        .await?
+}
 
 fn capture_sources(
     text: Arc<String>,
@@ -100,9 +103,9 @@ fn capture_sources(
                 let captured = captured
                     .as_ref()
                     .context("complete captured sources are unavailable")?;
-                let (before, after, objects) = captured
-                    .as_ref()
-                    .map_err(|failure| crate::error::HarnessError::Rejected(format!("{failure:#}")))?;
+                let (before, after, objects) = captured.as_ref().map_err(|failure| {
+                    crate::error::HarnessError::Rejected(format!("{failure:#}"))
+                })?;
                 Ok(SourcePair {
                     old: read_source(before, objects, file.old_path.as_deref())?,
                     new: read_source(after, objects, file.new_path.as_deref())?,

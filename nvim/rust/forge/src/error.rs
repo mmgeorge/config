@@ -30,10 +30,7 @@ pub enum HostError {
     CodeDecoration(#[from] forge_diff_view::code::CodeDecorationError),
     /// The operation failed with a more specific cause.
     #[error("{message}")]
-    Context {
-        message: String,
-        source: Box<Self>,
-    },
+    Context { message: String, source: Box<Self> },
     /// The operation and one or more independent follow-up operations failed.
     #[error("{primary}{additional}", additional = additional_failures(.secondary))]
     Combined {
@@ -156,15 +153,24 @@ pub type Result<T, E = HostError> = std::result::Result<T, E>;
 impl HostError {
     /// Attach diagnostic context without changing the recovery decision.
     pub fn context(self, message: impl Into<String>) -> Self {
-        Self::Context { message: message.into(), source: Box::new(self) }
+        Self::Context {
+            message: message.into(),
+            source: Box::new(self),
+        }
     }
 
     /// Keep the primary failure and every independent failure from the same operation.
     pub fn combine(primary: Self, secondary: Self) -> Self {
         match primary {
-            Self::Combined { primary, secondary: mut prior } => {
+            Self::Combined {
+                primary,
+                secondary: mut prior,
+            } => {
                 prior.push(secondary);
-                Self::Combined { primary, secondary: prior }
+                Self::Combined {
+                    primary,
+                    secondary: prior,
+                }
             }
             primary => Self::Combined {
                 primary: Box::new(primary),
@@ -204,7 +210,11 @@ impl HostError {
     /// Get the classified failure beneath operation descriptions.
     pub fn kind(&self) -> &Self {
         let mut failure = self;
-        while let Self::Context { source, .. } | Self::Combined { primary: source, .. } = failure {
+        while let Self::Context { source, .. }
+        | Self::Combined {
+            primary: source, ..
+        } = failure
+        {
             failure = source;
         }
         failure
@@ -212,7 +222,11 @@ impl HostError {
 
     /// Take the classified failure when recovery needs its payload.
     pub fn into_kind(mut self) -> Self {
-        while let Self::Context { source, .. } | Self::Combined { primary: source, .. } = self {
+        while let Self::Context { source, .. }
+        | Self::Combined {
+            primary: source, ..
+        } = self
+        {
             self = *source;
         }
         self
@@ -220,7 +234,9 @@ impl HostError {
 
     /// Visit diagnostic sources in order from the failed operation to its cause.
     pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
+        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
+            error.source()
+        })
     }
 }
 
@@ -245,7 +261,10 @@ impl From<merman::RenderError> for HostError {
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
     /// Describe the failed operation.
-    fn context(self, message: impl Into<String>) -> Result<T> where Self: Sized {
+    fn context(self, message: impl Into<String>) -> Result<T>
+    where
+        Self: Sized,
+    {
         self.with_context(|| message)
     }
 
@@ -314,8 +333,12 @@ mod tests {
         let HostError::Combined { primary, secondary } = combined else {
             unreachable!();
         };
-        assert!(matches!(primary.as_ref(), HostError::Diagram { source, .. } if source.is::<PrimaryCause>()));
-        assert!(matches!(&secondary[..], [HostError::Diagram { source, .. }] if source.is::<CleanupCause>()));
+        assert!(
+            matches!(primary.as_ref(), HostError::Diagram { source, .. } if source.is::<PrimaryCause>())
+        );
+        assert!(
+            matches!(&secondary[..], [HostError::Diagram { source, .. }] if source.is::<CleanupCause>())
+        );
     }
 
     #[test]

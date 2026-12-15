@@ -1,4 +1,6 @@
 //! Resolve and store the exact fork boundary under the admitting transaction.
+use crate::ensure;
+use crate::{Context, Result};
 use crate::{
     fork_lineage, identity as admission,
     session::{
@@ -9,8 +11,6 @@ use crate::{
         },
     },
 };
-use crate::{Context, Result};
-use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Serialize, de::DeserializeOwned};
 

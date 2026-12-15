@@ -14,5 +14,6 @@ pub(super) fn apply_configuration(
         &intent.workspace,
         &intent.provider,
         preference,
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }

@@ -1,13 +1,13 @@
 //! Interrupt the addressed invocation and collect native work.
 
-use forge_provider_api::{
-    CancelRequest, TurnInterruptResult, ProviderError, ProviderFailure, ProviderFailureKind,
-    ProviderOperation,
-};
-use forge_provider_api::session::BindingId;
-use forge_provider_runtime::error::failure;
-use super::{BindingState, CopilotProvider};
 use super::callbacks::NativeCallbackRouter;
+use super::{BindingState, CopilotProvider};
+use forge_provider_api::session::BindingId;
+use forge_provider_api::{
+    CancelRequest, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    TurnInterruptResult,
+};
+use forge_provider_runtime::error::failure;
 
 impl CopilotProvider {
     /// Interrupt and collect exactly the addressed turn without reclassifying its native outcome.

@@ -116,10 +116,7 @@ impl RetainedTurn {
             let collected_at_ms = now_ms();
             publisher.completed(result, collected_at_ms).await
         };
-        let worker = RetainedTask::new(
-            ProviderOperation::TurnStart,
-            tokio::spawn(work),
-        );
+        let worker = RetainedTask::new(ProviderOperation::TurnStart, tokio::spawn(work));
         Self {
             driver,
             worker,
@@ -201,7 +198,8 @@ fn invalidates_binding(error: &ProviderError) -> bool {
         ProviderError::Combined { primary, secondary } => {
             invalidates_binding(primary) || secondary.iter().any(invalidates_binding)
         }
-        ProviderError::PreparationFailed(cause) | ProviderError::WithSource { error: cause, .. } => invalidates_binding(cause),
+        ProviderError::PreparationFailed(cause)
+        | ProviderError::WithSource { error: cause, .. } => invalidates_binding(cause),
         ProviderError::PreparationCleanup { cause, cleanup } => {
             invalidates_binding(cause) || invalidates_binding(cleanup)
         }

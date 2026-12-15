@@ -128,8 +128,14 @@ async fn submit(
                 let forge_plan::PlanError::CapturedSourceChanged(stale) = plan.kind() else {
                     return Err(error.into());
                 };
-                return refresh_baselines(runtime, authoring, document, stale.paths.clone(), deadline)
-                    .await;
+                return refresh_baselines(
+                    runtime,
+                    authoring,
+                    document,
+                    stale.paths.clone(),
+                    deadline,
+                )
+                .await;
             }
         };
         let warnings = grouped_warnings(validated.warnings());
@@ -270,10 +276,9 @@ async fn refresh_baselines(
     let scope = authoring.clone();
     let (document, changes) = deadline
         .process(move || -> crate::error::Result<_> {
-            let design = document
-                .design
-                .as_ref()
-                .ok_or_else(|| crate::error::HarnessError::Rejected("missing declaration design".to_owned()))?;
+            let design = document.design.as_ref().ok_or_else(|| {
+                crate::error::HarnessError::Rejected("missing declaration design".to_owned())
+            })?;
             let changes = scope.baseline_changes(design, &paths)?;
             Ok((document, changes))
         })

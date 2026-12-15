@@ -234,8 +234,7 @@ pub fn snapshot_symbols(
         .iter()
         .filter(|(path, _)| path.ends_with(".lua"))
     {
-        let index =
-            crate::analysis::index(path, text)?;
+        let index = crate::analysis::index(path, text)?;
         for symbol in index
             .symbol
             .iter()

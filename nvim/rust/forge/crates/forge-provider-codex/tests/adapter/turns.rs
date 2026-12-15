@@ -453,8 +453,7 @@ async fn completed_invocation_settles_once_and_late_cancel_preserves_successor()
 /// The session log keeps Codex's explanation when the terminal code has no typed category.
 #[tokio::test]
 async fn failed_turn_records_native_reason_under_the_admitting_span()
-    -> Result<(), Box<dyn std::error::Error>>
-{
+-> Result<(), Box<dyn std::error::Error>> {
     let (provider, session, mut events, mut socket) = open_durable().await;
     let reason = "failed to load workspace requirements: invalid data";
     let terminal = peer::failed("other", Some(reason), Some("private payload"));

@@ -1,8 +1,8 @@
 //! Read and write retained plan data within the calling history transaction.
 use super::PlanRow;
-use crate::{notice::PlanNotice, state_code::StateCode};
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
+use crate::{notice::PlanNotice, state_code::StateCode};
 use forge_exchange::timeline::TimelineOwner;
 use forge_plan::{ExchangeAnchor, PlanDeviation, PlanLifecycleRecord};
 use forge_protocol::codec;

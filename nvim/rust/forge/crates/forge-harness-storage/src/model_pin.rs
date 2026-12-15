@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::params;
 

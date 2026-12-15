@@ -1,6 +1,6 @@
 //! Persist one native compaction under its admitted owner.
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use forge_provider_api::{Compaction, CompactionState, ProviderFailureKind, ProviderPhase};
 use rusqlite::{Connection, OptionalExtension, Row, params};

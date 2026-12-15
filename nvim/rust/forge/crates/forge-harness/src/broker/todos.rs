@@ -2,8 +2,8 @@
 
 use super::{ForegroundTransaction, HarnessBroker, OwnerObservation, native_turn_address};
 use crate::buffer::session::SessionPresentation;
-use crate::provider::{HarnessEvent, NativeBindingStatus, Provider, ProviderError, ScopeOwner};
 use crate::error::Result;
+use crate::provider::{HarnessEvent, NativeBindingStatus, Provider, ProviderError, ScopeOwner};
 use forge_provider_api::{BindingId, ProviderEvent, Todo, TurnAddress, TurnEvent};
 use futures_util::future::{BoxFuture, MaybeDone, maybe_done};
 use std::pin::Pin;

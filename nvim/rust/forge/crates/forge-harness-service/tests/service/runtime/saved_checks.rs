@@ -1,5 +1,4 @@
 use super::{super::settled, native::capture};
-use forge_harness::error::{Context, Result};
 use forge_checks::{
     adapter_result::AdapterResult,
     request::{DetailCursor, DetailRequest},
@@ -7,6 +6,7 @@ use forge_checks::{
         Diagnostic, DiagnosticResult, RelatedInformation, Severity, TargetResult, TargetStatus,
     },
 };
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     checks::{CheckRun, CheckState, CommandCheck},
     session::{HarnessSession, SessionStore},

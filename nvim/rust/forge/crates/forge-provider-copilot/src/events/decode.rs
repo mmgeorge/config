@@ -112,7 +112,9 @@ type ChangeList = Vec<Row<Change>>;
 fn present_changes<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<Option<ChangeList>, D::Error> {
-    Ok(Some(crate::transport::wire::optional(input)?.unwrap_or_default()))
+    Ok(Some(
+        crate::transport::wire::optional(input)?.unwrap_or_default(),
+    ))
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -292,7 +294,9 @@ mod tests {
         ] {
             let completion = crate::fixture::failed("call", code, Some(message), None);
             assert_eq!(
-                super::denial_reason(&crate::transport::wire::fields(&crate::test_peer::encode(completion))),
+                super::denial_reason(&crate::transport::wire::fields(&crate::test_peer::encode(
+                    completion
+                ))),
                 reason,
                 "{message}"
             );

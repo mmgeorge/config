@@ -51,7 +51,8 @@ pub(crate) fn begin_application(
     );
     let mut application = application(transaction, id)?;
     application.begin(operation, revision);
-    session::set_settings_application(transaction, id, &application).map_err(crate::HarnessError::from)
+    session::set_settings_application(transaction, id, &application)
+        .map_err(crate::HarnessError::from)
 }
 
 /// Confirm only the current operation and its desired revision.
@@ -64,7 +65,8 @@ pub(crate) fn confirm_application(
 ) -> Result<()> {
     let mut application = application(transaction, id)?;
     application.confirm(operation, revision, effective)?;
-    session::set_settings_application(transaction, id, &application).map_err(crate::HarnessError::from)
+    session::set_settings_application(transaction, id, &application)
+        .map_err(crate::HarnessError::from)
 }
 
 /// Save applied provider settings and replay evidence in the caller's owned history transaction.
@@ -100,7 +102,8 @@ pub(super) fn commit_effect(
         &session::SessionSettings::from(configured),
         configured.provider_session_id.as_deref(),
         configured.updated_at_ms,
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }
 
 /// Apply the pending effect through the writable attached settings connection, then acknowledge it.

@@ -423,7 +423,9 @@ impl ForegroundFinalization {
             Ok(None) => {
                 exchange.finalization_error = Some("closing checkpoint became stale".into());
             }
-            Err(error) => exchange.finalization_error = Some(crate::broker::display_error_chain(&error)),
+            Err(error) => {
+                exchange.finalization_error = Some(crate::broker::display_error_chain(&error))
+            }
         }
         self.phase = FinalizationPhase::FinalDrain;
         Ok(ForegroundAction::Wait)
@@ -1212,7 +1214,10 @@ impl HarnessBroker {
                     events.push(self.event(
                         forge_protocol::contract::SessionEventName::BackgroundError,
                         FailureTrace {
-                            error: format!("Automatic compaction failed: {}", crate::broker::display_error_chain(&error)),
+                            error: format!(
+                                "Automatic compaction failed: {}",
+                                crate::broker::display_error_chain(&error)
+                            ),
                         },
                     )?);
                 }
@@ -1345,7 +1350,8 @@ impl HarnessBroker {
                                 );
                             }
                             Err(error) if interaction.record().is_finished() => return Err(error),
-                            Err(error) => interaction.set_finalization_error(crate::broker::display_error_chain(&error)),
+                            Err(error) => interaction
+                                .set_finalization_error(crate::broker::display_error_chain(&error)),
                         }
                     }
                     if !interaction.record().is_finished() {
@@ -1947,7 +1953,10 @@ impl HarnessBroker {
                 Err(error) => result.1.push(self.event(
                     forge_protocol::contract::SessionEventName::BackgroundError,
                     FailureTrace {
-                        error: format!("Automatic compaction failed: {}", crate::broker::display_error_chain(&error)),
+                        error: format!(
+                            "Automatic compaction failed: {}",
+                            crate::broker::display_error_chain(&error)
+                        ),
                     },
                 )?),
             }
@@ -2057,7 +2066,9 @@ impl HarnessBroker {
             progressed || draft_changed,
             self.clock.now_ms(),
         ) {
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(()),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => {
+                Ok(())
+            }
             result => result,
         }
     }
@@ -2478,7 +2489,10 @@ impl HarnessBroker {
                 Ok(changed) => changed,
                 Err(error) => {
                     if matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
-                        || matches!(error.kind(), crate::error::HarnessError::WorkingDocumentChanged(_))
+                        || matches!(
+                            error.kind(),
+                            crate::error::HarnessError::WorkingDocumentChanged(_)
+                        )
                     {
                         guard.cancel_definite()?;
                     }

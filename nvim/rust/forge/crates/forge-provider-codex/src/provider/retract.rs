@@ -61,8 +61,11 @@ impl CodexProvider {
             )
             .await?;
         let history = history.map_err(|source| {
-            failure(ProviderOperation::InputRetract, ProviderFailureKind::Protocol)
-                .with_source(source)
+            failure(
+                ProviderOperation::InputRetract,
+                ProviderFailureKind::Protocol,
+            )
+            .with_source(source)
         })?;
         let turns = history.thread.turns;
         let Some(turn) = turns.last() else {

@@ -142,7 +142,11 @@ impl MockControl {
         }
     }
 
-    pub(super) fn find(&self, owner: &ThreadId, id: &TestHoldId) -> Result<Arc<ResponseHold>, ProviderError> {
+    pub(super) fn find(
+        &self,
+        owner: &ThreadId,
+        id: &TestHoldId,
+    ) -> Result<Arc<ResponseHold>, ProviderError> {
         self.holds
             .lock()
             .unwrap()

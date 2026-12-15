@@ -1,7 +1,7 @@
 //! Revalidate live question authority and apply plan decisions inside their original transaction.
+use crate::error::{Context, Result, ensure};
 use crate::exchange::command::ExchangeContinuationAuthority as _;
 use crate::question::QuestionId;
-use crate::error::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
 
 mod presentation;
@@ -186,5 +186,6 @@ pub(crate) fn open_from_tool(
         &scope.turn_id,
         native_item,
         call.saved_tool_id(),
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }

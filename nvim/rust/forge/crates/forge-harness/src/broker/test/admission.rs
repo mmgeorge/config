@@ -73,9 +73,9 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
                 async move {
                     start.observed(10).await?;
                     if let Some(answer) = answer.lock().unwrap().take() {
-                        questions.apply(answer).map_err(|error| {
-                            io_failure(std::io::Error::other(error))
-                        })?;
+                        questions
+                            .apply(answer)
+                            .map_err(|error| io_failure(std::io::Error::other(error)))?;
                     }
                     Ok(forge_provider_api::TurnResult::new(
                         TurnOutcome::Completed {

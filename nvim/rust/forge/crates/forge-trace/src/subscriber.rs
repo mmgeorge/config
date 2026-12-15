@@ -286,8 +286,7 @@ impl Visit for DiagnosticFields {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         // Paired instrument(ret, err) events identify the outcome by field name.
         // Never format the underlying provider reply or error.
-        if matches!(self.source, FieldSource::Result)
-            && matches!(field.name(), "return" | "error")
+        if matches!(self.source, FieldSource::Result) && matches!(field.name(), "return" | "error")
         {
             self.values
                 .insert("succeeded".into(), (field.name() == "return").into());

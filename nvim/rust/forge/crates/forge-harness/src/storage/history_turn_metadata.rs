@@ -87,8 +87,8 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::SessionStore;
     use crate::error::Context;
+    use crate::session::SessionStore;
     use forge_provider_api::{
         ModelId, ProviderEvent, ProviderFailure, ProviderFailureKind, ProviderOperation,
         ResolvedModel, turn::TurnCompletionReason,

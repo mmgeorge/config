@@ -1,9 +1,9 @@
 use super::super::{ExchangeAdmission, PromptMode, ProviderEvent, ProviderInput};
 use super::test_support::{completed_message, fixture_broker, repository};
+use crate::error::{Context, Result, ensure};
 use crate::input::{InputAction, InputMessage, InputOperation, InputRoute, SessionInputQueue};
 use crate::provider::ScopeOwner;
 use crate::provider::test_support::host_fixture_provider;
-use crate::error::{Context, Result, ensure};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 

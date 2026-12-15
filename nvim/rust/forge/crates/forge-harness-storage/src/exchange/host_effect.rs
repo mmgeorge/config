@@ -1,4 +1,6 @@
 //! Load committed host file operations and their original attribution.
+use crate::ensure;
+use crate::{Context, Result};
 use crate::{
     artifact::record::artifact_put,
     identity::row_id,
@@ -9,8 +11,6 @@ use crate::{
     artifact::record::{ArtifactId, artifact_get},
     objects::ObjectStore,
 };
-use crate::{Context, Result};
-use crate::ensure;
 use forge_exchange::{Exchange, HistoryDisposition, HostFileChange, HostFileChangeEdit};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};

@@ -88,16 +88,17 @@ pub fn totals_label(
     }
     if let (Some(total), Some(successful)) =
         (totals.agent_tool_count, totals.agent_tool_success_count)
-        && total > 0 {
-            let mut tools = format!("{successful}/{total} tools");
-            if let Some(denied) = totals.agent_tool_denial_count.filter(|count| *count > 0) {
-                tools.push_str(&format!(" · {denied} denied"));
-            }
-            if let Some(duration) = totals.agent_tool_duration_ms {
-                tools.push_str(&format!(" · {}", crate::duration::duration_label(duration)));
-            }
-            sections.push(tools);
+        && total > 0
+    {
+        let mut tools = format!("{successful}/{total} tools");
+        if let Some(denied) = totals.agent_tool_denial_count.filter(|count| *count > 0) {
+            tools.push_str(&format!(" · {denied} denied"));
         }
+        if let Some(duration) = totals.agent_tool_duration_ms {
+            tools.push_str(&format!(" · {}", crate::duration::duration_label(duration)));
+        }
+        sections.push(tools);
+    }
     if display.token_usage {
         let usage = forge_provider_api::usage::TokenUsage {
             input: totals.agent_token_input_count,

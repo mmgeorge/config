@@ -579,9 +579,9 @@ async fn individual_lfs_file_stages_and_unstages_without_touching_its_neighbor()
     }
 }
 
-/// Keep hydrated LFS payloads out of the body and reject discard and body-row writes.
+/// Display local LFS text without enabling line writes or running a clean filter.
 #[tokio::test]
-async fn hydrated_lfs_has_no_diff_or_line_actions() {
+async fn hydrated_lfs_displays_payload_diff_without_line_writes() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     let (old, _) = lfs_pointer(&root.join(".git/lfs"), b"export const value = 1;\n");
@@ -609,12 +609,13 @@ async fn hydrated_lfs_has_no_diff_or_line_actions() {
             .demand(input(&snapshot, "sample.spec.ts", 2, "demand"))
             .await
             .unwrap();
-        assert!(
-            matches!(&delivery.state, BodyState::Unavailable(reason) if reason.contains("Git LFS"))
-        );
-        assert!(!delivery.more && delivery.file_record.is_none());
         let loaded = delivery.snapshot.as_ref().unwrap();
-        assert_eq!(rows(loaded), ["Git LFS file: no diff or line counts"]);
+        let text = rows(loaded).join("\n");
+        assert!(
+            text.contains("value = 1") && text.contains("value = 2"),
+            "{text}"
+        );
+        assert!(!text.contains("oid sha256:"));
         let mut hunk = input(&snapshot, "sample.spec.ts", 3, "stage");
         hunk.location = body_location(
             file(&snapshot, "sample.spec.ts", None),
@@ -622,7 +623,10 @@ async fn hydrated_lfs_has_no_diff_or_line_actions() {
             &loaded.block[0],
             0,
         );
-        assert!(service.act(hunk, None).await.is_err());
+        let selection = forge_git_status::StatusSelection {
+            target: vec![hunk.location.clone()],
+        };
+        assert!(service.act(hunk, Some(selection)).await.is_err());
         let error = service
             .act(input(&snapshot, "sample.spec.ts", 4, "discard"), None)
             .await
@@ -634,6 +638,105 @@ async fn hydrated_lfs_has_no_diff_or_line_actions() {
             content
         );
         assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
+    }
+}
+
+#[tokio::test]
+async fn separated_lfs_text_edits_unstage_together_from_a_body_row() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let gap = "unchanged\n".repeat(12);
+    let (old, _) = lfs_pointer(
+        &root.join(".git/lfs"),
+        format!("before\n{gap}old end\n").as_bytes(),
+    );
+    let (new, _) = lfs_pointer(
+        &root.join(".git/lfs"),
+        format!("after\n{gap}new end\n").as_bytes(),
+    );
+    fs::write(root.join(".gitattributes"), "*.lfs filter=lfs -text\n").unwrap();
+    fs::write(root.join("source.lfs"), &old).unwrap();
+    stage_and_commit(root, &[".gitattributes", "source.lfs"], "text baseline");
+    fs::write(root.join("source.lfs"), &new).unwrap();
+    stage(root, &["source.lfs"]);
+    let snapshot = service
+        .open(DocumentId("whole-lfs".into()), root.into())
+        .await
+        .unwrap();
+    let file = file(&snapshot, "source.lfs", Some(StatusSection::Staged));
+    let delivery = service
+        .demand(input(&snapshot, "source.lfs", 1, "demand"))
+        .await
+        .unwrap();
+    let body = delivery.snapshot.unwrap();
+    assert_eq!(
+        body.block
+            .iter()
+            .map(|block| block.metadata.fold.len())
+            .sum::<usize>(),
+        1
+    );
+    let row = body
+        .block
+        .iter()
+        .find(|block| {
+            block
+                .text
+                .wire_rows()
+                .iter()
+                .any(|text| text.contains("new end"))
+        })
+        .unwrap();
+    service
+        .input(captured(
+            &snapshot,
+            body_location(file, &body, row, 0),
+            2,
+            "unstage",
+        ))
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(
+        forge_git::test_support::git(root, &["show", ":source.lfs"]),
+        old.as_bytes()
+    );
+    assert_eq!(fs::read(root.join("source.lfs")).unwrap(), new.as_bytes());
+}
+
+#[tokio::test]
+async fn binary_size_summary_uses_payload_bytes_for_git_and_lfs() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let old = vec![0; 100_000];
+    let (pointer, _) = lfs_pointer(&root.join(".git/lfs"), &old);
+    fs::write(root.join(".gitattributes"), "*.lfs filter=lfs -text\n").unwrap();
+    fs::write(root.join("plain.bin"), &old).unwrap();
+    fs::write(root.join("stored.lfs"), pointer).unwrap();
+    stage_and_commit(
+        root,
+        &[".gitattributes", "plain.bin", "stored.lfs"],
+        "binary baseline",
+    );
+    for path in ["plain.bin", "stored.lfs"] {
+        fs::write(root.join(path), vec![0; 75_000]).unwrap();
+    }
+    let snapshot = service
+        .open(DocumentId("binary".into()), root.into())
+        .await
+        .unwrap();
+    for (sequence, path) in [(1, "plain.bin"), (2, "stored.lfs")] {
+        let body = service
+            .demand(input(&snapshot, path, sequence, "demand"))
+            .await
+            .unwrap();
+        assert_eq!(body.state, BodyState::Ready);
+        assert_eq!(
+            rows(body.snapshot.as_ref().unwrap()),
+            ["Binary: 0.100 → 0.075 MB (−0.025 MB, −25.00%)"]
+        );
     }
 }
 
@@ -674,11 +777,19 @@ async fn lfs_count_page_keeps_both_sides_unknown() {
         .line_counts(&snapshot.document, targets.to_vec())
         .await
         .unwrap();
+    for count in &page[..2] {
+        let chunks = count.suffix.as_ref().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            (chunks[0].text.as_str(), chunks[0].capture.as_str()),
+            (" lfs", "Comment")
+        );
+    }
     assert_eq!(
         page.iter().map(|count| &count.stats).collect::<Vec<_>>(),
         [
-            &StatusStatistics::Unknown,
-            &StatusStatistics::Unknown,
+            &StatusStatistics::Lfs,
+            &StatusStatistics::Lfs,
             &StatusStatistics::Exact {
                 added: 1,
                 deleted: 1

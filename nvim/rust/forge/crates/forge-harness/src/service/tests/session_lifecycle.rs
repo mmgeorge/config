@@ -9,7 +9,8 @@ use std::time::Duration;
 /// A deletion that fails after it stopped the target's input evicts that controller, so the
 /// session answers requests again and a retried deletion succeeds.
 #[tokio::test]
-async fn failed_deletion_evicts_the_stopping_controller() -> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn failed_deletion_evicts_the_stopping_controller()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let fixture = tempfile::tempdir()?;
     let service = service();
     service

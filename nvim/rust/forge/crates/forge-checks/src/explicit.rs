@@ -671,7 +671,9 @@ impl Definition {
                     Selector::Case(CaseAddress::Ids { ids }) => {
                         super::adapter::vitest_cases(ids)?;
                     }
-                    _ => crate::error::bail!("vitest supports run.all, run.file and exact case IDs"),
+                    _ => {
+                        crate::error::bail!("vitest supports run.all, run.file and exact case IDs")
+                    }
                 }
             }
             Backend::Builtin { .. } => {

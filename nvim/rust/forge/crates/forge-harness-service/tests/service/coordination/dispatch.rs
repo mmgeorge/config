@@ -162,7 +162,12 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
     assert!(test.client.rpc(Some(&test.session), stale).await.is_err());
     let mut automatic = RenameSession::new(&test.session, "Automatic");
     automatic.opening_exchange_id = Some(opening.id);
-    assert!(test.client.rpc(Some(&test.session), automatic).await.is_err());
+    assert!(
+        test.client
+            .rpc(Some(&test.session), automatic)
+            .await
+            .is_err()
+    );
     assert_eq!(
         test.store
             .load_session(&test.session)?
@@ -175,10 +180,11 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
         names.last().context("native conversation name missing")?.1,
         "Manual"
     );
-    assert!(!names.iter().any(|(_, name)| matches!(
-        name.as_str(),
-        "Generated" | "Automatic" | "First prompt"
-    )));
+    assert!(
+        !names
+            .iter()
+            .any(|(_, name)| matches!(name.as_str(), "Generated" | "Automatic" | "First prompt"))
+    );
     test.shutdown().await
 }
 
@@ -219,18 +225,23 @@ async fn child_failure_waits_for_provider_collection() -> Result<()> {
 
 #[tokio::test]
 async fn parent_report_keeps_child_failure_and_both_shutdown_attempts() -> Result<()> {
-    use forge_provider_api::{ObservationFailure, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+    use forge_provider_api::{
+        ObservationFailure, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut test = open(Test::new(), 1).await?;
     let attempts = AtomicUsize::new(0);
     let child = EventFixtureProvider::new(descriptor(), |_, _, start, _| async move {
         start.observed(1).await?;
-        Err(ProviderError::Observation(ObservationFailure::Protocol.with_cause(
-            "missing tool completion identity",
-            std::io::Error::other("private native payload"),
-        )))
-    }).with_shutdown(move || {
+        Err(ProviderError::Observation(
+            ObservationFailure::Protocol.with_cause(
+                "missing tool completion identity",
+                std::io::Error::other("private native payload"),
+            ),
+        ))
+    })
+    .with_shutdown(move || {
         let attempt = attempts.fetch_add(1, Ordering::SeqCst);
         async move {
             let reason = match attempt {
@@ -245,9 +256,14 @@ async fn parent_report_keeps_child_failure_and_both_shutdown_attempts() -> Resul
         }
     });
     test.providers.child(child);
-    test.client.rpc(Some(&test.session), assignment("failure")).await?;
+    test.client
+        .rpc(Some(&test.session), assignment("failure"))
+        .await?;
     let task = &wait_for_children(&test.store, &test.session, 1).await?[0];
-    let report = test.store.pending_messages(&test.session)?.into_iter()
+    let report = test
+        .store
+        .pending_messages(&test.session)?
+        .into_iter()
         .find(|message| message.id == AgentTask::report_id(&task.id))
         .context("parent did not receive a child report")?;
     let (input, _) = report.decode()?.into_input_and_source()?;
@@ -255,8 +271,16 @@ async fn parent_report_keeps_child_failure_and_both_shutdown_attempts() -> Resul
     assert_eq!(result.status, "failed");
     let diagnostic = result.error.as_deref().context("missing failure")?;
     assert!(!diagnostic.contains("private native payload"));
-    for reason in ["violated its protocol", "missing tool completion identity", "reader join failed", "binding release failed"] {
-        assert!(diagnostic.contains(reason), "missing {reason} in {diagnostic}");
+    for reason in [
+        "violated its protocol",
+        "missing tool completion identity",
+        "reader join failed",
+        "binding release failed",
+    ] {
+        assert!(
+            diagnostic.contains(reason),
+            "missing {reason} in {diagnostic}"
+        );
     }
     test.shutdown().await
 }

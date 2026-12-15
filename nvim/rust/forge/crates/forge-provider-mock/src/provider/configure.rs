@@ -86,7 +86,9 @@ impl MockProvider {
 }
 
 /// Validate every normalized model option the deterministic mock advertises.
-pub(super) fn validate_model_selection(model: &session::ModelSelection) -> Result<(), ProviderError> {
+pub(super) fn validate_model_selection(
+    model: &session::ModelSelection,
+) -> Result<(), ProviderError> {
     let descriptor = REGISTRATION.registration().descriptor();
     model
         .service_tier

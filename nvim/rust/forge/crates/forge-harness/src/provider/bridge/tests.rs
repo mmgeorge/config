@@ -828,7 +828,10 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
 }
 
 /// Verify collection, foreground ownership and the returned proof for one native refusal.
-async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> crate::error::Result<()> {
+async fn assert_native_rejection(
+    rejection: ProviderError,
+    unconsumed: bool,
+) -> crate::error::Result<()> {
     let root = tempfile::tempdir()?;
     let native = BridgeFixtureProvider::new(false);
     *native.input_failure.lock().unwrap() = Some(rejection.clone());
@@ -848,7 +851,9 @@ async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> 
     )?;
     let error = bridge.turn_start(request, scope.clone()).await.unwrap_err();
     match rejection {
-        ProviderError::Failure { failure, message, .. } => {
+        ProviderError::Failure {
+            failure, message, ..
+        } => {
             let cause = match error {
                 ProviderError::PreparationFailed(cause) if unconsumed => *cause,
                 error if !unconsumed => error,
@@ -907,7 +912,8 @@ async fn rejection_releases_only_input_proven_unsent() -> crate::error::Result<(
 }
 
 #[tokio::test]
-async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> crate::error::Result<()> {
+async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> crate::error::Result<()>
+{
     use crate::permissions::document::{CATEGORY_TOOL, PermissionDecision};
     use crate::provider::approval_view::ApprovalAnswer;
 
@@ -1067,7 +1073,9 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     effect
         .reply
         .send(Ok(crate::provider::LiveHostCommit::Committed))
-        .map_err(|_| crate::error::HarnessError::Rejected("callback lost its commit waiter".to_owned()))?;
+        .map_err(|_| {
+            crate::error::HarnessError::Rejected("callback lost its commit waiter".to_owned())
+        })?;
     let reply = pending.await?;
     assert_eq!(concurrent.await?.message, reply.message);
     invocation.cancel();
@@ -1082,7 +1090,8 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
 
 /// Release an unchanged writer rejection before the next explicit resume.
 #[tokio::test]
-async fn provider_error_message_active_writer_conflict_releases_resume() -> crate::error::Result<()> {
+async fn provider_error_message_active_writer_conflict_releases_resume() -> crate::error::Result<()>
+{
     for message in [
         Some("thread fixture-thread already has an active writer"),
         None,
@@ -1366,7 +1375,8 @@ async fn restart_after_forced_stop_with_a_streamed_event(
 /// the stop failed with "provider event delivery closed; cleanup: provider ThreadClose failed",
 /// which left the session unavailable for its lifetime.
 #[tokio::test(start_paused = true)]
-async fn restart_after_streamed_event_respects_forced_termination_result() -> crate::error::Result<()> {
+async fn restart_after_streamed_event_respects_forced_termination_result()
+-> crate::error::Result<()> {
     for fails in [false, true] {
         let root = tempfile::tempdir()?;
         let native = BridgeFixtureProvider::new(true);

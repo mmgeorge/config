@@ -62,11 +62,17 @@ impl ContextCompactionFailure {
                 CompactionEvidenceError::AuthorityChanged
                 | CompactionEvidenceError::ConversationChanged,
             ) => Self::AuthorityChanged,
-            crate::error::HarnessError::CompactionEvidenceError(CompactionEvidenceError::Unconfirmed) => Self::Unconfirmed,
-            crate::error::HarnessError::CompactionEvidenceError(CompactionEvidenceError::Declined { explanation }) => Self::Declined {
+            crate::error::HarnessError::CompactionEvidenceError(
+                CompactionEvidenceError::Unconfirmed,
+            ) => Self::Unconfirmed,
+            crate::error::HarnessError::CompactionEvidenceError(
+                CompactionEvidenceError::Declined { explanation },
+            ) => Self::Declined {
                 explanation: explanation.clone(),
             },
-            crate::error::HarnessError::CompactionEvidenceError(CompactionEvidenceError::Failed { kind }) => Self::Provider {
+            crate::error::HarnessError::CompactionEvidenceError(
+                CompactionEvidenceError::Failed { kind },
+            ) => Self::Provider {
                 kind: *kind,
                 message: None,
             },

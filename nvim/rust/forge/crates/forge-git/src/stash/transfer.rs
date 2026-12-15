@@ -129,7 +129,8 @@ struct Trees {
 
 impl Trees {
     fn load(local: &gix::Repository, source: &StashSource, empty: ObjectId) -> Result<Self> {
-        let tree = |commit| Ok::<_, crate::GitError>(local.find_commit(commit)?.tree_id()?.detach());
+        let tree =
+            |commit| Ok::<_, crate::GitError>(local.find_commit(commit)?.tree_id()?.detach());
         Ok(Self {
             base: tree(source.base)?,
             index: tree(source.index)?,

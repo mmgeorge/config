@@ -1,11 +1,11 @@
 use super::AcpKind as ProviderKind;
+use super::{AcpConnectionError, AcpHandler};
+use crate::events as wire;
 use crate::tools::permission::permission_reply;
 use crate::tools::{ToolKind, normalize_descriptor};
-use crate::events as wire;
-use super::{AcpConnectionError, AcpHandler};
 use async_trait::async_trait;
-use forge_provider_api::permissions::{PermissionResponse, ScopedPermissions};
 use forge_provider_api::lifecycle::ObservationFailure;
+use forge_provider_api::permissions::{PermissionResponse, ScopedPermissions};
 use forge_provider_api::*;
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
 use serde::Deserialize;
@@ -707,10 +707,9 @@ impl AcpSessionState {
             .await
             .filter(|address| address.scope == steer.scope)
             .ok_or_else(|| provider_failure(ProviderFailureKind::WrongInvocation))?;
-        let item_id = ItemId::new(format!("steering:{}", steer.submission_id.as_str()))
-            .map_err(|source| {
-                provider_failure(ProviderFailureKind::Protocol).with_source(source)
-            })?;
+        let item_id = ItemId::new(format!("steering:{}", steer.submission_id.as_str())).map_err(
+            |source| provider_failure(ProviderFailureKind::Protocol).with_source(source),
+        )?;
         for activity in AdapterActivity::input_consumed(
             &address.thread_id,
             &address.turn_id,
@@ -860,8 +859,7 @@ impl AcpSessionState {
                     },
                     _ => None,
                 };
-                self.finish_messages(&address, outcome, replies)
-                    .await?;
+                self.finish_messages(&address, outcome, replies).await?;
                 self.finish_tools(&address).await?;
             }
             Ok(())
@@ -933,10 +931,9 @@ impl AcpSessionState {
             .await?;
         let following_count = split.following.len();
         for (index, text) in split.following.into_iter().enumerate() {
-            let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
-                .map_err(|source| {
-                    provider_failure(ProviderFailureKind::Protocol).with_source(source)
-                })?;
+            let item_id = ItemId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
+                provider_failure(ProviderFailureKind::Protocol).with_source(source)
+            })?;
             let text = Arc::new(text);
             let outcome = if index + 1 == following_count && !split.last_completed {
                 MessageOutcome::Interrupted
@@ -1020,7 +1017,8 @@ impl AcpSessionState {
         if !self.is_admitting() {
             return Ok(permission_reply(None));
         }
-        let Some(options) = crate::tools::permission::OncePermissionOptions::parse(&request.options)
+        let Some(options) =
+            crate::tools::permission::OncePermissionOptions::parse(&request.options)
         else {
             return Ok(permission_reply(None));
         };
@@ -1036,13 +1034,11 @@ impl AcpSessionState {
         }
         let (parent_scope, permissions, revocation, generation) = {
             let active = self.active.read().await;
-            let active = active
-                .as_ref()
-                .ok_or_else(|| {
-                    ProviderError::Observation(ObservationFailure::new(
-                        forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
-                    ))
-                })?;
+            let active = active.as_ref().ok_or_else(|| {
+                ProviderError::Observation(ObservationFailure::new(
+                    forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                ))
+            })?;
             (
                 active.sink.invocation_scope()?.clone(),
                 active.permissions.clone(),
@@ -1060,14 +1056,11 @@ impl AcpSessionState {
             }
             let address = match address {
                 Some(address) => address,
-                None => self
-                    .address(session_id)
-                    .await
-                    .ok_or_else(|| {
-                        ProviderError::Observation(ObservationFailure::new(
-                            forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
-                        ))
-                    })?,
+                None => self.address(session_id).await.ok_or_else(|| {
+                    ProviderError::Observation(ObservationFailure::new(
+                        forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                    ))
+                })?,
             };
             self.observe_native_start(now_ms()).await?;
             if parent_scope != address.scope {
@@ -1094,9 +1087,12 @@ impl AcpSessionState {
                 },
             );
             let mcp_server_names = self.mcp_server_names.get().map_or(&[][..], Vec::as_slice);
-            let Ok(request) =
-                crate::tools::permission::permission_request(self.kind, &tool, subject, mcp_server_names)
-            else {
+            let Ok(request) = crate::tools::permission::permission_request(
+                self.kind,
+                &tool,
+                subject,
+                mcp_server_names,
+            ) else {
                 return Ok(permission_reply(None));
             };
             let mounted_host_tool = mcp_server_names
@@ -1339,11 +1335,8 @@ impl AcpSessionState {
                 category: forge_provider_api::ProviderFailureKind::Unknown,
             },
             message: SanitizedMessage::new(text).map_err(|source| {
-                ProviderError::failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Protocol,
-                )
-                .with_source(source)
+                ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    .with_source(source)
             })?,
         }))
         .await?;
@@ -1373,11 +1366,8 @@ impl AcpSessionState {
                 "ACP agent reported session update `{update_kind}`, which Forge does not apply"
             ))
             .map_err(|source| {
-                ProviderError::failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Protocol,
-                )
-                .with_source(source)
+                ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    .with_source(source)
             })?,
         }))
         .await?;
@@ -1599,10 +1589,9 @@ impl AcpSessionState {
         }
         let initial_kind =
             initial_kind.ok_or_else(|| provider_failure(ProviderFailureKind::Protocol))?;
-        let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|source| {
-                provider_failure(ProviderFailureKind::Protocol).with_source(source)
-            })?;
+        let item_id = ItemId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
+            provider_failure(ProviderFailureKind::Protocol).with_source(source)
+        })?;
         items.insert(
             key.clone(),
             AcpToolItem {
@@ -1650,7 +1639,7 @@ fn tool_output(update: &wire::Tool) -> Result<Option<String>> {
                 ObservationFailure::new(
                     forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
                 )
-                    .with_cause("Antigravity tool output could not be serialized", source),
+                .with_cause("Antigravity tool output could not be serialized", source),
             )
         })
 }
@@ -1776,26 +1765,26 @@ impl AcpHandler for AcpSessionState {
         }
         let observation: Result<()> = async {
             let wire::Notification { session_id, kind } =
-                wire::Notification::deserialize(parameter)
-                    .map_err(|source| {
-                        ProviderError::Observation(
-                            ObservationFailure::new(
-                                forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
-                            )
-                                .with_cause("Antigravity session update could not be decoded", source),
+                wire::Notification::deserialize(parameter).map_err(|source| {
+                    ProviderError::Observation(
+                        ObservationFailure::new(
+                            forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
                         )
-                    })?;
+                        .with_cause("Antigravity session update could not be decoded", source),
+                    )
+                })?;
             if self.admit_update(&session_id, &kind).await? {
-                let update = kind
-                    .decode(parameter)
-                    .map_err(|source| {
-                        ProviderError::Observation(
-                            ObservationFailure::new(
-                                forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
-                            )
-                                .with_cause("Antigravity session update payload could not be decoded", source),
+                let update = kind.decode(parameter).map_err(|source| {
+                    ProviderError::Observation(
+                        ObservationFailure::new(
+                            forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
                         )
-                    })?;
+                        .with_cause(
+                            "Antigravity session update payload could not be decoded",
+                            source,
+                        ),
+                    )
+                })?;
                 self.apply_update(&session_id, update).await?;
             }
             Ok(())
@@ -1805,17 +1794,13 @@ impl AcpHandler for AcpSessionState {
             Ok(()) => Ok(()),
             Err(error) => {
                 let observation = match error.primary_cause() {
-                    ProviderError::Observation(failure) => failure.clone().with_cause(
-                        "Antigravity session update callback failed",
-                        error.clone(),
-                    ),
+                    ProviderError::Observation(failure) => failure
+                        .clone()
+                        .with_cause("Antigravity session update callback failed", error.clone()),
                     _ => forge_provider_api::lifecycle::ObservationFailure::new(
                         forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
                     )
-                    .with_cause(
-                        "Antigravity session update callback failed",
-                        error.clone(),
-                    ),
+                    .with_cause("Antigravity session update callback failed", error.clone()),
                 };
                 let cause = error;
                 self.invalidate_binding(cause.clone()).await;
@@ -1834,12 +1819,10 @@ impl AcpHandler for AcpSessionState {
         let response = match request {
             wire::ClientRequest::Permission(request) => self.authorize(*request).await,
             wire::ClientRequest::MalformedPermission => Ok(permission_reply(None)),
-            wire::ClientRequest::Unsupported => {
-                Err(ProviderError::failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Protocol,
-                ))
-            }
+            wire::ClientRequest::Unsupported => Err(ProviderError::failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Protocol,
+            )),
         };
         match response {
             Ok(response) => Ok(response),
@@ -1945,14 +1928,12 @@ impl AcpSessionState {
 
     /// Retain the server names sent at native open separately from display catalog updates.
     pub(super) fn set_mcp_server_names(&self, names: Vec<String>) -> Result<()> {
-        self.mcp_server_names
-            .set(names)
-            .map_err(|_| {
-                ProviderError::failure(
-                    ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::Initialization,
-                )
-            })
+        self.mcp_server_names.set(names).map_err(|_| {
+            ProviderError::failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Initialization,
+            )
+        })
     }
 
     /// Get the current model and mode configuration.

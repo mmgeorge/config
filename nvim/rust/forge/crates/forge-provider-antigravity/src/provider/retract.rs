@@ -79,7 +79,8 @@ pub(super) async fn input_retract(
     let provider = adapter.clone();
     let binding = binding.clone();
     let payload = (binding.clone(), request.clone());
-    adapter.operations
+    adapter
+        .operations
         .retract
         .observe(
             context,

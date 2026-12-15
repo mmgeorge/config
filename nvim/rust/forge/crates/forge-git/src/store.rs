@@ -48,9 +48,21 @@ impl Default for RepositoryStore {
 impl RepositoryStore {
     /// Resident repositories and their cached line counts, without refreshing recency.
     pub fn cache_counts(&self) -> (usize, usize) {
-        let repositories: Vec<_> = self.state.lock().expect("repository store poisoned")
-            .entries.values().map(|entry| entry.repository.clone()).collect();
-        (repositories.len(), repositories.iter().map(|repo| repo.line_stats.entry_count()).sum())
+        let repositories: Vec<_> = self
+            .state
+            .lock()
+            .expect("repository store poisoned")
+            .entries
+            .values()
+            .map(|entry| entry.repository.clone())
+            .collect();
+        (
+            repositories.len(),
+            repositories
+                .iter()
+                .map(|repo| repo.line_stats.entry_count())
+                .sum(),
+        )
     }
 
     pub fn new(max_repositories: usize, read_jobs: usize) -> Result<Self> {

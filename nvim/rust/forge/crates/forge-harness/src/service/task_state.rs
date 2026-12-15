@@ -133,7 +133,11 @@ async fn apply_owned_command(
                     });
                     match selected {
                         Some(id) => crate::storage::HistoryReader::current(&controller.data_root)
-                            .and_then(|store| store.load_plan(id).map_err(forge_harness_storage::StorageError::from))
+                            .and_then(|store| {
+                                store
+                                    .load_plan(id)
+                                    .map_err(forge_harness_storage::StorageError::from)
+                            })
                             .map_err(|_| {
                                 ExecuteCommandError::Failed(CommandFailure::Task(
                                     TaskCommandFailure::StateUnavailable,
@@ -143,7 +147,11 @@ async fn apply_owned_command(
                     }
                 }
                 (_, Some(plan)) => crate::storage::HistoryReader::current(&controller.data_root)
-                    .and_then(|store| store.load_plan(plan).map_err(forge_harness_storage::StorageError::from))
+                    .and_then(|store| {
+                        store
+                            .load_plan(plan)
+                            .map_err(forge_harness_storage::StorageError::from)
+                    })
                     .map_err(|_| {
                         ExecuteCommandError::Failed(CommandFailure::Task(
                             TaskCommandFailure::StateUnavailable,
@@ -931,5 +939,6 @@ async fn refresh_edited_review(
     validate()?;
     controller
         .plan_review
-        .update(document, source, expected_version).map_err(crate::HarnessError::from)
+        .update(document, source, expected_version)
+        .map_err(crate::HarnessError::from)
 }

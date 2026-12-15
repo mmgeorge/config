@@ -9,7 +9,10 @@ pub struct CheckFailure {
 
 impl CheckFailure {
     /// Preserves the original diagnostic while assigning its terminal check state.
-    pub fn classified(state: CheckState, detail: impl Into<crate::error::HarnessError>) -> crate::error::HarnessError {
+    pub fn classified(
+        state: CheckState,
+        detail: impl Into<crate::error::HarnessError>,
+    ) -> crate::error::HarnessError {
         Self {
             state,
             detail: Box::new(detail.into()),

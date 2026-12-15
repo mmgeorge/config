@@ -201,7 +201,7 @@ local M = {}
 ---@field issues integer[]
 ---@field branch_prefix? string
 
----@alias ForgeRepoStatistics {state:"unknown"}|{state:"exact", added:integer, deleted:integer}
+---@alias ForgeRepoStatistics {state:"unknown"|"lfs"}|{state:"exact", added:integer, deleted:integer}
 ---@alias ForgeRepoFileCount {target:ForgeRepoCountTarget, stats:ForgeRepoStatistics, suffix?:ForgeGithubTextChunk[]}
 ---@class ForgeRepoStatusFile
 ---@field header ForgeGithubTextChunk[]

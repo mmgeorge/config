@@ -126,7 +126,11 @@ fn resumes_after_interruption_between_unlinks() -> Result<()> {
         Ok(())
     })
     .unwrap_err();
-    assert!(error.chain_display().contains("maintenance lost its time budget"));
+    assert!(
+        error
+            .chain_display()
+            .contains("maintenance lost its time budget")
+    );
     assert_ne!(first.try_exists()?, second.try_exists()?);
     assert!(retained_path.is_file());
 
@@ -143,7 +147,8 @@ fn reclaim(root: &Path) -> Result<Option<u64>> {
 }
 
 fn path(root: &Path, id: &str) -> Result<PathBuf> {
-    forge_checkpoint::object_path(&state::directory(root).join("objects/sha256"), id).map_err(Into::into)
+    forge_checkpoint::object_path(&state::directory(root).join("objects/sha256"), id)
+        .map_err(Into::into)
 }
 
 #[test]
@@ -221,7 +226,9 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
     drop(store);
     drop(objects);
     let error = reclaim(root.path()).unwrap_err();
-    assert!(forge_harness::storage::distinct_cause_message(&error).contains("object digest mismatch"));
+    assert!(
+        forge_harness::storage::distinct_cause_message(&error).contains("object digest mismatch")
+    );
     assert!(orphan.is_file());
     fs::write(&manifest_path, original)?;
 

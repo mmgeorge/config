@@ -1,14 +1,13 @@
 //! Reconcile an input with the native queue before withdrawing it.
 
-use forge_provider_api::{
-    InputRetractOutcome, InputRetractRequest, ProviderError, ProviderFailureKind,
-    ProviderOperation,
-};
+use super::{CopilotProvider, RetainedRetraction};
 use forge_provider_api::session::BindingId;
+use forge_provider_api::{
+    InputRetractOutcome, InputRetractRequest, ProviderError, ProviderFailureKind, ProviderOperation,
+};
 use forge_provider_runtime::error::failure;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use super::{RetainedRetraction, CopilotProvider};
 
 impl CopilotProvider {
     pub(super) async fn retract_input(
@@ -129,7 +128,8 @@ impl CopilotProvider {
                 failure(
                     ProviderOperation::InputRetract,
                     ProviderFailureKind::Protocol,
-                ).with_source(error)
+                )
+                .with_source(error)
             })?;
         let Some(target) = target else {
             return Ok(InputRetractOutcome::Unavailable(

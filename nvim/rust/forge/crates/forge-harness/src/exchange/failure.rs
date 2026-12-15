@@ -101,7 +101,7 @@ impl OperationFailure {
             // Contentious writes roll back and can be retried. If a provider mutation may
             // have taken effect, the command stays uncommitted so its caller can settle it.
             Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error))
-                    if crate::storage::database::storage_busy(&error)
+                if crate::storage::database::storage_busy(&error)
                     && !mutation_unconfirmed(&error) =>
             {
                 StoppedCommand::Failed(CommandFailure::StorageBusy)
@@ -135,9 +135,7 @@ impl OperationFailure {
             | Self::Reconciliation(_)
             | Self::Transition(
                 TransitionFailure::Uncertain | TransitionFailure::UncertainProvider(_),
-            ) => {
-                StoppedCommand::Failed(CommandFailure::StopFailed)
-            }
+            ) => StoppedCommand::Failed(CommandFailure::StopFailed),
         }
     }
 
@@ -145,7 +143,7 @@ impl OperationFailure {
     pub(super) fn storage_cause(&self) -> Option<&'static str> {
         match self {
             Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error)) => {
-                    crate::storage::database::storage_cause(error)
+                crate::storage::database::storage_cause(error)
             }
             _ => None,
         }
@@ -172,10 +170,9 @@ impl OperationFailure {
             Self::JobDeadline => "operation_timeout",
             Self::JobObservationLost(_) => "operation_observation_lost",
             Self::Validation(source) => {
-                if let Some(reason) = source
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<super::command::ConfigurationRejection>())
-                {
+                if let Some(reason) = source.chain().find_map(|cause| {
+                    cause.downcast_ref::<super::command::ConfigurationRejection>()
+                }) {
                     reason.code()
                 } else if let Some(reason) = source
                     .chain()
@@ -196,10 +193,9 @@ impl OperationFailure {
         let reason = match self {
             Self::InputObservation(error) => format!("Input send observation failed: {error}"),
             Self::Validation(source) => {
-                if let Some(reason) = source
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<super::command::ConfigurationRejection>())
-                {
+                if let Some(reason) = source.chain().find_map(|cause| {
+                    cause.downcast_ref::<super::command::ConfigurationRejection>()
+                }) {
                     reason.to_string()
                 } else if let Some(reason) = source
                     .chain()

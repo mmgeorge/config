@@ -1,11 +1,11 @@
 //! Apply model, diagnostic and elapsed time facts under the addressed turn.
 use super::TurnOwner;
+use crate::ensure;
+use crate::{Context, Result};
 use crate::{
     identity::row_id,
     notice::{self, NoticeOwner, StatusNotice},
 };
-use crate::{Context, Result};
-use crate::ensure;
 use forge_exchange::{
     TerminalTurn,
     turn::{TurnMetadataChange, TurnMetadataEdit, TurnState},

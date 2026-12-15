@@ -176,9 +176,11 @@ pub(super) fn pending_reply(
         use crate::question::{ReplyContext, ReplyDisposition};
         let (reply, additional_replies) = match input.turn().kind() {
             TurnKind::QuestionResponse { response } => (response, &[][..]),
-            TurnKind::QuestionBatch { responses } => responses
-                .split_first()
-                .ok_or_else(|| crate::error::HarnessError::Rejected("pending question reply batch is empty".to_owned()))?,
+            TurnKind::QuestionBatch { responses } => responses.split_first().ok_or_else(|| {
+                crate::error::HarnessError::Rejected(
+                    "pending question reply batch is empty".to_owned(),
+                )
+            })?,
             _ => crate::error::bail!("pending question reply has a different provider input kind"),
         };
         let task = services.tasks.current()?;
@@ -379,14 +381,20 @@ pub(super) fn pending_continuation(
     let resident = services
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
+        .map_err(|_| {
+            crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned())
+        })?
         .resident_exchange(&exchange)
         .filter(|source| source.session_id == session_id)
         .map(|source| source.prompt.clone());
     let original = match resident {
         Some(prompt) => prompt,
         None => crate::storage::HistoryReader::current(&services.root)
-            .and_then(|reader| reader.exchange_opening_prompt(session_id, &exchange).map_err(forge_harness_storage::StorageError::from))
+            .and_then(|reader| {
+                reader
+                    .exchange_opening_prompt(session_id, &exchange)
+                    .map_err(forge_harness_storage::StorageError::from)
+            })
             .map_err(|error| QuestionInputError::SourceState(error.into()))?
             .ok_or(QuestionInputError::SourceMissing)?,
     };
@@ -418,20 +426,18 @@ pub(super) fn pending_continuation(
 /// no broker lock, because a caller may hold the broker while it waits for the acknowledgement.
 pub(super) fn present_question_change(services: &OwnerServices) -> crate::error::Result<()> {
     let exchange_id = {
-        let presentation = services
-            .presentation
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?;
+        let presentation = services.presentation.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned())
+        })?;
         let Some(presented) = presentation.unfinished_exchange() else {
             return Ok(());
         };
         presented.id.clone()
     };
     let questions = services.questions.exchange_questions(&exchange_id)?;
-    let mut presentation = services
-        .presentation
-        .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?;
+    let mut presentation = services.presentation.lock().map_err(|_| {
+        crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned())
+    })?;
     let Some(presented) = presentation
         .unfinished_exchange()
         .filter(|exchange| exchange.id == exchange_id)

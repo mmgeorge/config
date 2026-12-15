@@ -1,12 +1,12 @@
 use super::super::{checkpoint::EditsSummary, exchange_summary};
 use super::ExchangeOwner;
+use crate::error::{Context, Result, ensure};
 use crate::{
     exchange::{Exchange, HistoryDisposition, HostFileChangeEdit, ProviderDiffBuilder},
     provider::ScopeOwner,
     storage::objects::ObjectStore,
     tools::lsp::HostFileChange,
 };
-use crate::error::{Context, Result, ensure};
 use forge_harness_storage::exchange::host_effect;
 pub(in crate::storage::event_store) use host_effect::read_saved;
 use rusqlite::Connection;
@@ -60,7 +60,8 @@ pub(in crate::storage::event_store) fn write(
             && exchange.disposition() == HistoryDisposition::Current,
         "host file effect crosses original exchange ownership"
     );
-    host_effect::write(connection, objects, exchange, edit, occurred_at_ms, heading).map_err(crate::HarnessError::from)
+    host_effect::write(connection, objects, exchange, edit, occurred_at_ms, heading)
+        .map_err(crate::HarnessError::from)
 }
 
 fn heading(change: &HostFileChange) -> Option<String> {

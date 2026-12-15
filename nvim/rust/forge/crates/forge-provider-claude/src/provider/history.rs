@@ -1,9 +1,9 @@
 //! Repair interrupted sessions and rewind native history to a known checkpoint.
 
-use super::{ClaudeProvider, ClaudeBinding, LedgerTurn};
-use crate::transport::conversation::{ClaudeConversation, wait_command};
+use super::{ClaudeBinding, ClaudeProvider, LedgerTurn};
 use crate::process::SessionStart;
 use crate::recovery::{RepairJournal, RepairStatus};
+use crate::transport::conversation::{ClaudeConversation, wait_command};
 use crate::transport::wire::control::{OutboundControl, RewindRefusal, RewindResponse};
 use crate::transport::wire::stdin::UserInput;
 use crate::transport::wire::stdout::CommandState;
@@ -159,11 +159,9 @@ pub(super) async fn reconcile_or_release_stopped_input(
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
     match reconcile_stopped_input(conversation, journal, operation).await {
-        Err(error) if repair_unproven(&error) => {
-            journal
-                .clear()
-                .map_err(|cause| crate::recovery::failure(operation, cause))
-        }
+        Err(error) if repair_unproven(&error) => journal
+            .clear()
+            .map_err(|cause| crate::recovery::failure(operation, cause)),
         result => result,
     }
 }
@@ -252,10 +250,8 @@ async fn rewind_live(
     let response = confirmed.and_then(|response| {
         response.map_err(|error| {
             ProviderError::from(
-                ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol).at_phase(
-                    ProviderPhase::Observation,
-                    FailureDisposition::Uncertain,
-                ),
+                ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol)
+                    .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
             )
             .with_source(error)
         })

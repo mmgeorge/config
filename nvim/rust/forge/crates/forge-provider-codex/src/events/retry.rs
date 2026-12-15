@@ -121,22 +121,18 @@ mod tests {
 
     #[test]
     fn reports_only_safe_codex_error_codes() {
-        let known: Failure<'_> = serde_json::from_str(
-            r#"{"codexErrorInfo":"serverOverloaded"}"#,
-        )
-        .expect("known error code deserializes");
+        let known: Failure<'_> = serde_json::from_str(r#"{"codexErrorInfo":"serverOverloaded"}"#)
+            .expect("known error code deserializes");
         assert_eq!(known.code(), Some("serverOverloaded"));
 
-        let unknown: Failure<'_> = serde_json::from_str(
-            r#"{"codexErrorInfo":"secret-bearing-provider-text"}"#,
-        )
-        .expect("unknown error code deserializes");
+        let unknown: Failure<'_> =
+            serde_json::from_str(r#"{"codexErrorInfo":"secret-bearing-provider-text"}"#)
+                .expect("unknown error code deserializes");
         assert_eq!(unknown.code(), Some("unknownCode"));
 
-        let extension: Failure<'_> = serde_json::from_str(
-            r#"{"codexErrorInfo":{"futureCode":{"detail":"private"}}}"#,
-        )
-        .expect("extension error deserializes");
+        let extension: Failure<'_> =
+            serde_json::from_str(r#"{"codexErrorInfo":{"futureCode":{"detail":"private"}}}"#)
+                .expect("extension error deserializes");
         assert_eq!(extension.code(), Some("extensionError"));
     }
 }

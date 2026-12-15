@@ -1,6 +1,6 @@
 //! Select delegated exchange identities under their admitted parent session.
-use crate::identity::read_id;
 use crate::Result;
+use crate::identity::read_id;
 use rusqlite::{Connection, params};
 
 const MANAGED_SESSION_TREE: &str = "

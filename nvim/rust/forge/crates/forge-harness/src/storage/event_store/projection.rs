@@ -339,7 +339,8 @@ impl SqliteStore {
         session_id: &str,
         address: &crate::turn::ToolAddress,
     ) -> Result<Option<i64>> {
-        persisted::indexed_tool_opening(&self.connection, session_id, address).map_err(crate::HarnessError::from)
+        persisted::indexed_tool_opening(&self.connection, session_id, address)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Read saved entries through the same renderer used by the transcript.
@@ -427,7 +428,8 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, String)>> {
-        persisted::indexed_preview_scope(&self.connection, session_id).map_err(crate::HarnessError::from)
+        persisted::indexed_preview_scope(&self.connection, session_id)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Read a session preview without acquiring a runtime owner or reading its operational events.

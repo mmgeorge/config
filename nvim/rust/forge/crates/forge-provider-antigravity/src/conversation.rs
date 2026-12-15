@@ -1,8 +1,8 @@
 use super::AcpKind as ProviderKind;
-use crate::transport::PromptCancellation;
 use super::session::AcpSessionState;
-use crate::events::{self as wire, Catalog, Choice, ConfigOption, Handshake};
 use super::{AcpConnection, AcpConnectionError, AcpLaunch};
+use crate::events::{self as wire, Catalog, Choice, ConfigOption, Handshake};
+use crate::transport::PromptCancellation;
 use agent_client_protocol::schema::v1 as acp;
 use forge_provider_api::error::RuntimeLaunchFailure;
 use forge_provider_api::generation::ReasoningSelection;
@@ -104,13 +104,16 @@ impl AcpConversation {
             .map_err(|source| {
                 launch_failure(&requirement, ProviderOperation::ThreadOpen, source)
             })?;
-        let result: std::result::Result<(
-            String,
-            Handshake,
-            ModelSelection,
-            InstructionDelivery,
-            Option<String>,
-        ), OpenError> = async {
+        let result: std::result::Result<
+            (
+                String,
+                Handshake,
+                ModelSelection,
+                InstructionDelivery,
+                Option<String>,
+            ),
+            OpenError,
+        > = async {
             let initialized =
                 initialize(&transport, &requirement, ProviderOperation::ThreadOpen).await?;
             let mut servers = Vec::new();
@@ -178,9 +181,10 @@ impl AcpConversation {
                 .or_else(|| options.session_id.clone())
                 .ok_or(OpenError::MissingIdentity)?;
             if let Some(expected) = &options.session_id
-                && &id != expected {
-                    return Err(OpenError::WrongIdentity);
-                }
+                && &id != expected
+            {
+                return Err(OpenError::WrongIdentity);
+            }
             let initial_model = ModelSelection {
                 model: current_model_id(&response.catalog).map(str::to_owned),
                 reasoning: effort_option(&response.catalog)
@@ -203,7 +207,8 @@ impl AcpConversation {
             Ok((id, initialized, initial_model, instructions, usage_plan)) => Ok(Self {
                 usage_launch,
                 usage_plan,
-                transcript: profile.and_then(|profile| crate::events::transcript::path(profile, &id)),
+                transcript: profile
+                    .and_then(|profile| crate::events::transcript::path(profile, &id)),
                 id,
                 transport,
                 state,
@@ -265,7 +270,9 @@ impl AcpConversation {
     }
 
     /// Observe the CLI's transcript from the point before this invocation starts.
-    pub(super) async fn transcript_cursor(&self) -> Option<crate::events::transcript::TranscriptCursor> {
+    pub(super) async fn transcript_cursor(
+        &self,
+    ) -> Option<crate::events::transcript::TranscriptCursor> {
         crate::events::transcript::TranscriptCursor::capture(self.transcript.as_deref()?).await
     }
 
@@ -356,10 +363,7 @@ impl AcpConversation {
         cancellation
             .notify(&self.transport, &self.id)
             .map_err(|error| {
-                crate::error::acp(
-                    error,
-                    forge_provider_api::ProviderOperation::TurnInterrupt,
-                )
+                crate::error::acp(error, forge_provider_api::ProviderOperation::TurnInterrupt)
             })
     }
 
@@ -420,9 +424,10 @@ impl AcpConversation {
                     });
                 };
                 if !(option_selection(&response, &option.id) == Some(effort)
-                        && find_option(&catalog, "model").is_none_or(|model| {
-                            option_selection(&response, &model.id) == model.current_value.as_deref()
-                        })) {
+                    && find_option(&catalog, "model").is_none_or(|model| {
+                        option_selection(&response, &model.id) == model.current_value.as_deref()
+                    }))
+                {
                     return Err(ConfigureError::InvalidSelection(
                         "ACP effort setter did not confirm the requested selection for the current model",
                     ));
@@ -687,7 +692,8 @@ pub(super) fn launch_failure(
         provider: requirement.provider().clone(),
         runtime: requirement.runtime().to_owned(),
         failure,
-    }.with_source(error)
+    }
+    .with_source(error)
 }
 
 /// Preserve the native read failure alongside the saved-conversation explanation.

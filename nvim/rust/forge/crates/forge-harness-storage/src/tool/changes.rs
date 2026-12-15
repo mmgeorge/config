@@ -1,7 +1,7 @@
 //! Retain the latest reported operations and their measured display fields.
 use super::ToolOwner;
-use crate::identity::row_id;
 use crate::Result;
+use crate::identity::row_id;
 use forge_provider_api::ProviderChangeSet;
 use rusqlite::{Connection, OptionalExtension, params};
 

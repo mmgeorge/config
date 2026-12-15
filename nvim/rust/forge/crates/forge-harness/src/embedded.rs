@@ -1,4 +1,5 @@
 //! Embed the resource and policy layer without a host, database or native provider.
+use crate::error::{Context, Result, ensure};
 use crate::{
     agent::AgentProfiles,
     checks::{self, ConfigSnapshot, Definition},
@@ -10,7 +11,6 @@ use crate::{
     settings::{PortableSettings, SkillResource, select_skills},
     skill::{SkillAccess, SkillFiles, expand_skill},
 };
-use crate::error::{Context, Result, ensure};
 use forge_provider_api::{PromptInput, ProviderDescriptor};
 use std::{
     collections::{BTreeSet, HashMap},

@@ -26,9 +26,7 @@ use crate::command::{CommandAdmission, CommandIdentity, ExecutionPermit, Session
 use crate::generation::TextGenerationConfig;
 use crate::plan::analysis::PlanCacheCounts;
 use crate::protocol::{RuntimeMethod, validate_root_control};
-use crate::session::{
-    ProviderForkState, SessionOwnerUnavailable, SessionStore,
-};
+use crate::session::{ProviderForkState, SessionOwnerUnavailable, SessionStore};
 use crate::storage::SqliteStore;
 use crate::task::command as session_command;
 
@@ -430,7 +428,9 @@ impl SessionRuntime {
             self.providers.select(provider)?;
             crate::storage::preferences::host_set(root, "provider", &provider)?;
         }
-        Ok(crate::storage::preferences::host_get::<String>(root, "provider")?)
+        Ok(crate::storage::preferences::host_get::<String>(
+            root, "provider",
+        )?)
     }
 
     /// Snapshot live plan caches without opening sessions or acquiring broker locks.
@@ -509,9 +509,11 @@ impl SessionRuntime {
             let result: Result<()> = async {
                 loop {
                     let job = {
-                        let mut state = presentation
-                            .lock()
-                            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
+                        let mut state = presentation.lock().map_err(|_| {
+                            crate::error::HarnessError::Poisoned(
+                                "session presentation lock poisoned",
+                            )
+                        })?;
                         if !state.owns_syntax(&token) || owner.strong_count() == 0 {
                             return Ok(());
                         }
@@ -526,9 +528,11 @@ impl SessionRuntime {
                         .analyze(&engine, Some(&workspace), math.as_deref())
                         .await?;
                     {
-                        let mut state = presentation
-                            .lock()
-                            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
+                        let mut state = presentation.lock().map_err(|_| {
+                            crate::error::HarnessError::Poisoned(
+                                "session presentation lock poisoned",
+                            )
+                        })?;
                         if !state.owns_syntax(&token) || owner.strong_count() == 0 {
                             return Ok(());
                         }
@@ -1072,7 +1076,11 @@ impl SessionRuntime {
                     controller
                         .presentation
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
+                        .map_err(|_| {
+                            crate::error::HarnessError::Poisoned(
+                                "session presentation lock poisoned",
+                            )
+                        })?
                         .close_all()?;
                     controller.broker.lock().await.release_lease()?;
                 }
@@ -1252,7 +1260,11 @@ impl SessionRuntime {
                 registry
                     .initial_session_id
                     .set(snapshot.session.id.clone())
-                    .map_err(|_| crate::error::HarnessError::Rejected("Harness is already initialized".to_owned()))?;
+                    .map_err(|_| {
+                        crate::error::HarnessError::Rejected(
+                            "Harness is already initialized".to_owned(),
+                        )
+                    })?;
             }
             None => {
                 *harness = Some(SessionControllerRegistry::new(
@@ -1265,7 +1277,8 @@ impl SessionRuntime {
         startup_timing.controller_ready_ms = Some(startup_started.elapsed().as_secs_f64() * 1000.0);
         // The session is registered, so no later failure can discard a notice this start took.
         // A failed take leaves the session usable and the notice pending for the next start.
-        let storage_notice = crate::storage::layout::take_reset_notice(&data_root).unwrap_or_default();
+        let storage_notice =
+            crate::storage::layout::take_reset_notice(&data_root).unwrap_or_default();
         Ok(InitializationReply::Session(StartedSession {
             snapshot: serialized_snapshot,
             startup_timing: StartupTiming {
@@ -1447,7 +1460,9 @@ impl SessionController {
         broker
             .presentation()
             .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
+            .map_err(|_| {
+                crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+            })?
             .enable_document_batching();
         let controller = Arc::new(Self {
             publications,
@@ -1559,7 +1574,10 @@ impl SessionController {
             match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, &mut startup.task).await {
                 Ok(Ok(())) => {
                     if let Some(error) = startup.failure() {
-                        retain_shutdown_failure(&mut failure, crate::error::HarnessError::from(error));
+                        retain_shutdown_failure(
+                            &mut failure,
+                            crate::error::HarnessError::from(error),
+                        );
                     }
                 }
                 Ok(Err(error)) => retain_shutdown_failure(
@@ -1658,10 +1676,7 @@ impl SessionController {
         match self.presentation.lock() {
             Ok(mut presentation) => {
                 if let Err(error) = presentation.close_all() {
-                    retain_shutdown_failure(
-                        &mut failure,
-                        error,
-                    );
+                    retain_shutdown_failure(&mut failure, error);
                 }
             }
             Err(_) => retain_shutdown_failure(
@@ -2350,7 +2365,9 @@ impl SessionControllerRegistry {
         match provider_fork_state {
             ProviderForkState::Ready => return Ok(()),
             ProviderForkState::Failed { .. } => {}
-            ProviderForkState::BoundaryUnavailable { message, .. } => crate::error::bail!("{message}"),
+            ProviderForkState::BoundaryUnavailable { message, .. } => {
+                crate::error::bail!("{message}")
+            }
             ProviderForkState::WaitingForTurn { turn_id, .. } => {
                 let gate = fork_boundary::resume_waiting(self, controller, message_sink).await?;
                 if let Some(gate) = gate {
@@ -2440,10 +2457,11 @@ impl SessionControllerRegistry {
                             for event in status_events {
                                 // A closed editor connection leaves nothing to show the row to;
                                 // the attempt still runs for the input that waits on it.
-                                if let Err(error) = controller.publish_request_event(event, message_sink).await {
-                                    publication_failures.push(
-                                        error.context("publish provider fork retry status"),
-                                    );
+                                if let Err(error) =
+                                    controller.publish_request_event(event, message_sink).await
+                                {
+                                    publication_failures
+                                        .push(error.context("publish provider fork retry status"));
                                 }
                             }
                             fork_task.spawn(run_provider_fork(
@@ -2479,7 +2497,9 @@ impl SessionControllerRegistry {
 /// Report whether a native fork failed only because its source conversation is executing.
 fn fork_source_is_executing(error: &crate::error::HarnessError) -> bool {
     match error.kind() {
-        crate::error::HarnessError::ProviderError(error) => provider_fork_source_is_executing(error),
+        crate::error::HarnessError::ProviderError(error) => {
+            provider_fork_source_is_executing(error)
+        }
         _ => false,
     }
 }
@@ -2507,12 +2527,9 @@ fn shared_fork_failure(error: Arc<crate::error::HarnessError>) -> crate::error::
     } else {
         forge_provider_api::ProviderFailureKind::Unknown
     };
-    crate::provider::ProviderError::failure(
-        forge_provider_api::ProviderOperation::ThreadFork,
-        kind,
-    )
-    .with_source(error)
-    .into()
+    crate::provider::ProviderError::failure(forge_provider_api::ProviderOperation::ThreadFork, kind)
+        .with_source(error)
+        .into()
 }
 
 /// Keep the fork response and session creation ahead of the provider outcome.
@@ -2557,7 +2574,9 @@ async fn run_provider_fork(
     // The source started a turn after the fork selected its live conversation. The recorded
     // checkpoint names the same history the child inherited, and stays readable meanwhile.
     if copies_live_conversation
-        && result.as_ref().is_err_and(|error| fork_source_is_executing(error))
+        && result
+            .as_ref()
+            .is_err_and(|error| fork_source_is_executing(error))
     {
         let checkpoint_request = child_controller
             .broker
@@ -2577,11 +2596,9 @@ async fn run_provider_fork(
                         .as_ref()
                         .expect_err("fallback is requested after a failed fork"),
                 );
-                result = Err(Arc::new(
-                    shared_fork_failure(primary).context(
-                        "the source session is running and recorded no checkpoint to fork from",
-                    ),
-                ));
+                result = Err(Arc::new(shared_fork_failure(primary).context(
+                    "the source session is running and recorded no checkpoint to fork from",
+                )));
             }
             Err(secondary) => {
                 let primary = Arc::clone(
@@ -2589,7 +2606,9 @@ async fn run_provider_fork(
                         .as_ref()
                         .expect_err("fallback is requested after a failed fork"),
                 );
-                result = Err(Arc::new(shared_fork_failure(primary).with_secondary(secondary)));
+                result = Err(Arc::new(
+                    shared_fork_failure(primary).with_secondary(secondary),
+                ));
             }
         }
     }
@@ -2601,24 +2620,24 @@ async fn run_provider_fork(
             duration_ms: provider_started.elapsed().as_secs_f64() * 1000.0,
         });
     }
-    publish_provider_fork(
-        registry,
-        child_controller,
-        gate,
-        result,
-        publication,
-    )
-    .await;
+    publish_provider_fork(registry, child_controller, gate, result, publication).await;
 }
 
 async fn publish_provider_fork(
     registry: Arc<SessionControllerRegistry>,
     child_controller: Arc<SessionController>,
     gate: Arc<ProviderForkGate>,
-    result: std::result::Result<crate::provider::ProviderForkResult, Arc<crate::error::HarnessError>>,
+    result: std::result::Result<
+        crate::provider::ProviderForkResult,
+        Arc<crate::error::HarnessError>,
+    >,
     publication: ProviderForkPublication,
 ) {
-    let ProviderForkPublication { announcement, failures: publication_failures, message_sink } = publication;
+    let ProviderForkPublication {
+        announcement,
+        failures: publication_failures,
+        message_sink,
+    } = publication;
     let child_session_id = child_controller.observer.session_id().to_owned();
     if let Some(announcement) = announcement {
         let _ = announcement.await;
@@ -2644,15 +2663,18 @@ async fn publish_provider_fork(
         }
     };
     if let Err(error) = transport {
-        readiness = merge_fork_failure(
-            readiness,
-            error.context("attach provider fork publication"),
-        );
+        readiness =
+            merge_fork_failure(readiness, error.context("attach provider fork publication"));
     }
     match completion {
         Ok((event, status_events)) => {
-            if matches!(child_controller.broker.lock().await.provider_fork_state(), ProviderForkState::Ready) {
-                child_controller.provider_fork_ready.store(true, Ordering::Release);
+            if matches!(
+                child_controller.broker.lock().await.provider_fork_state(),
+                ProviderForkState::Ready
+            ) {
+                child_controller
+                    .provider_fork_ready
+                    .store(true, Ordering::Release);
             }
             let status_events = match status_events {
                 Ok(events) => events,
@@ -2665,7 +2687,10 @@ async fn publish_provider_fork(
                 }
             };
             for event in std::iter::once(event).chain(status_events) {
-                if let Err(error) = child_controller.publish_request_event(event, &message_sink).await {
+                if let Err(error) = child_controller
+                    .publish_request_event(event, &message_sink)
+                    .await
+                {
                     readiness = merge_fork_failure(
                         readiness,
                         error.context("deliver provider fork outcome"),
@@ -2674,10 +2699,8 @@ async fn publish_provider_fork(
             }
         }
         Err(error) => {
-            readiness = merge_fork_failure(
-                readiness,
-                error.context("persist provider fork outcome"),
-            );
+            readiness =
+                merge_fork_failure(readiness, error.context("persist provider fork outcome"));
         }
     }
     if readiness.is_ok() {
@@ -2723,9 +2746,8 @@ async fn analyze_plan_source(
     syntax: &Arc<SourceAnalysis>,
     check: impl Fn() -> Result<()> + Send + Sync,
 ) -> Result<()> {
-    let review_check = || {
-        check().map_err(|error| forge_plan_review::PlanReviewError::Callback(Box::new(error)))
-    };
+    let review_check =
+        || check().map_err(|error| forge_plan_review::PlanReviewError::Callback(Box::new(error)));
     source.analyze_narrative(syntax, &review_check).await?;
     if let Some(design) = &source.revision.document.design {
         let parsed = design.parsed()?;
@@ -2798,7 +2820,11 @@ async fn analyze_plan_source(
                     deadline: Some(Instant::now() + Duration::from_secs(10)),
                 })
                 .await
-                .map_err(|error| crate::error::HarnessError::Rejected(format!("PlanReview syntax analysis failed: {error:?}")))?,
+                .map_err(|error| {
+                    crate::error::HarnessError::Rejected(format!(
+                        "PlanReview syntax analysis failed: {error:?}"
+                    ))
+                })?,
         );
     }
     Ok(())
@@ -3623,13 +3649,7 @@ async fn start_session_fork(
                     message_sink.clone(),
                 ),
                 Err(error) => {
-                    complete_fork_gate(
-                        &registry,
-                        &child_session_id,
-                        &gate,
-                        Err(error),
-                    )
-                    .await
+                    complete_fork_gate(&registry, &child_session_id, &gate, Err(error)).await
                 }
             }
         }
@@ -3817,11 +3837,13 @@ async fn delete_stopping_session(
 /// Reject deletion while any local execution, input, child, or check still owns session work.
 fn require_idle_deletion(controller: &SessionController) -> Result<()> {
     // A closed semaphore means a failed collection fenced the session, not that work is running.
-    let blocked = |error: tokio::sync::TryAcquireError, work: &str| match error {
+    let blocked = |error: tokio::sync::TryAcquireError, work: &str| {
+        match error {
         tokio::sync::TryAcquireError::NoPermits => {
             crate::error::HarnessError::Rejected(format!("cannot delete a session with active {work}"))
         }
         tokio::sync::TryAcquireError::Closed => crate::error::HarnessError::Rejected("cannot delete this session because its last execution could not be confirmed stopped; restart Harness and delete it again".to_string()),
+    }
     };
     let _control = controller
         .coordinator

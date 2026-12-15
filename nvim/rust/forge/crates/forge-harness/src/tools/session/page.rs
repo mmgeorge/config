@@ -1,6 +1,6 @@
 use super::logs::LogSnapshot;
-use crate::tools::ControlToolResult;
 use crate::error::{Context, Result, ensure};
+use crate::tools::ControlToolResult;
 use forge_tools::session::Inspection;
 use serde_json::value::RawValue;
 

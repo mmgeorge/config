@@ -1,5 +1,5 @@
-use crate::exchange::command::ExchangeContinuationAuthority as _;
 use crate::error::{Context, Result, ensure};
+use crate::exchange::command::ExchangeContinuationAuthority as _;
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -363,7 +363,8 @@ impl SqliteStore {
             files.settings_root(),
             &plan,
             record,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     pub(in crate::storage) fn event_plan_append_submission(
@@ -378,7 +379,8 @@ impl SqliteStore {
             files.settings_root(),
             &plan,
             submission,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Locate the exchange that submitted the exact revision selected for approval.
@@ -392,7 +394,8 @@ impl SqliteStore {
             session_id,
             selection.id().as_str(),
             selection.model_revision(),
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     pub(in crate::storage) fn event_plan_append_amendment(
@@ -409,7 +412,8 @@ impl SqliteStore {
             &plan,
             execution,
             amendment,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Read plan lifecycle operations in their committed order.
@@ -457,7 +461,8 @@ impl SqliteStore {
             &exchange.id,
             decision,
             &anchor,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Find the current plan revision request before it receives an exchange anchor.
@@ -472,7 +477,8 @@ impl SqliteStore {
         else {
             return Ok(None);
         };
-        records::unanchored_revision(&self.connection, session_id, id, record.user_revision).map_err(crate::HarnessError::from)
+        records::unanchored_revision(&self.connection, session_id, id, record.user_revision)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Commit task-owned timeline evidence with the task slot that produced it.
@@ -527,7 +533,8 @@ impl SqliteStore {
         session_id: &str,
         request_id: &str,
     ) -> Result<Option<crate::timeline::TimelineOwner>> {
-        records::terminal_owner(&self.connection, session_id, request_id).map_err(crate::HarnessError::from)
+        records::terminal_owner(&self.connection, session_id, request_id)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Read task timeline records from the session's saved notice rows.
@@ -548,7 +555,8 @@ impl SqliteStore {
             &self.connection,
             session_id,
             Some(super::super::admission::row_id(exchange_id)?),
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Read one committed task event by its stable session-scoped identity.
@@ -603,7 +611,8 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<PlanExecutionRecord>> {
-        super::execution_record::list(&self.connection, session_id).map_err(crate::HarnessError::from)
+        super::execution_record::list(&self.connection, session_id)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Retain the deviation and its latest disposition under its original plan.
@@ -643,7 +652,8 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<PlanDeviation>> {
-        records::evidence_list(&self.connection, session, DEVIATION).map_err(crate::HarnessError::from)
+        records::evidence_list(&self.connection, session, DEVIATION)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Retain the final audit under the owning plan and execution.
@@ -694,7 +704,8 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<PlanResolutionRecord>> {
-        records::evidence_list(&self.connection, session, RESOLUTION).map_err(crate::HarnessError::from)
+        records::evidence_list(&self.connection, session, RESOLUTION)
+            .map_err(crate::HarnessError::from)
     }
 
     fn event_plan_evidence_save(

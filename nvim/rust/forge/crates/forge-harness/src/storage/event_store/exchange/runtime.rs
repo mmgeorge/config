@@ -31,17 +31,19 @@ impl SqliteStore {
         elapsed_ms: u64,
     ) -> Result<()> {
         let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            crate::storage::writer::WriteScope::Session(session_id.to_owned()),
-            |transaction| {
-                let owner = ExchangeOwner {
-                    session_id,
-                    exchange_id,
-                };
-                write_close_cause(transaction, owner, InterruptionCause::Stopped)?;
-                retain_observed_elapsed(transaction, owner, elapsed_ms)
-            },
-        ).map_err(crate::HarnessError::from)
+        writer
+            .commit_borrowed(
+                crate::storage::writer::WriteScope::Session(session_id.to_owned()),
+                |transaction| {
+                    let owner = ExchangeOwner {
+                        session_id,
+                        exchange_id,
+                    };
+                    write_close_cause(transaction, owner, InterruptionCause::Stopped)?;
+                    retain_observed_elapsed(transaction, owner, elapsed_ms)
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     pub(in crate::storage) fn event_next_exchange_ordinal(&self, session_id: &str) -> Result<u64> {
@@ -62,22 +64,29 @@ impl SqliteStore {
             "restart pause lost its resident exchange predecessor"
         );
         let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                super::stop::interrupt_unsettled_execution(transaction, exchange, now_ms, None)?;
-                super::super::message::entity::retire_replaced_responses(
-                    transaction,
-                    row_id(&exchange.id)?,
-                )?;
-                let owner = ExchangeOwner {
-                    session_id: &exchange.session_id,
-                    exchange_id: &exchange.id,
-                };
-                lifecycle::clear_restart_intent(transaction, owner)?;
-                retain_observed_elapsed(transaction, owner, exchange.elapsed(now_ms))
-            },
-        ).map_err(crate::HarnessError::from)
+        writer
+            .commit_borrowed(
+                crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+                |transaction| {
+                    super::stop::interrupt_unsettled_execution(
+                        transaction,
+                        exchange,
+                        now_ms,
+                        None,
+                    )?;
+                    super::super::message::entity::retire_replaced_responses(
+                        transaction,
+                        row_id(&exchange.id)?,
+                    )?;
+                    let owner = ExchangeOwner {
+                        session_id: &exchange.session_id,
+                        exchange_id: &exchange.id,
+                    };
+                    lifecycle::clear_restart_intent(transaction, owner)?;
+                    retain_observed_elapsed(transaction, owner, exchange.elapsed(now_ms))
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Commit a task-owned close, leaving transient wait state on the resident exchange.
@@ -209,10 +218,12 @@ impl SqliteStore {
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| write_finalization(transaction, exchange, now_ms),
-        ).map_err(crate::HarnessError::from)
+        writer
+            .commit_borrowed(
+                crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+                |transaction| write_finalization(transaction, exchange, now_ms),
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Record the collected foreground's failure before its checkpoint or terminal publication.
@@ -223,25 +234,32 @@ impl SqliteStore {
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let writer = self.connection.writer(&self.data_root)?;
-        writer.commit_borrowed(
-            crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                super::super::tool::timeout::retain(transaction, exchange)?;
-                super::stop::settle_failed_execution(transaction, exchange, now_ms)?;
-                if let Some(inbox) = writer.pending(&exchange.session_id) {
-                    for id in inbox.pending_steer_ids(&exchange.id) {
-                        transaction.remove_pending(&exchange.session_id, &id)?;
+        writer
+            .commit_borrowed(
+                crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
+                |transaction| {
+                    super::super::tool::timeout::retain(transaction, exchange)?;
+                    super::stop::settle_failed_execution(transaction, exchange, now_ms)?;
+                    if let Some(inbox) = writer.pending(&exchange.session_id) {
+                        for id in inbox.pending_steer_ids(&exchange.id) {
+                            transaction.remove_pending(&exchange.session_id, &id)?;
+                        }
                     }
-                }
-                match exchange.state() {
-                    ExchangeState::Finalizing => write_finalization(transaction, exchange, now_ms),
-                    ExchangeState::Failed | ExchangeState::Cancelled => {
-                        Self::write_event_exchange_close(transaction, exchange).map_err(forge_harness_storage::StorageError::from)
+                    match exchange.state() {
+                        ExchangeState::Finalizing => {
+                            write_finalization(transaction, exchange, now_ms)
+                        }
+                        ExchangeState::Failed | ExchangeState::Cancelled => {
+                            Self::write_event_exchange_close(transaction, exchange)
+                                .map_err(forge_harness_storage::StorageError::from)
+                        }
+                        _ => forge_harness_storage::bail!(
+                            "foreground failure must be finalizing or settled"
+                        ),
                     }
-                    _ => forge_harness_storage::bail!("foreground failure must be finalizing or settled"),
-                }
-            },
-        ).map_err(crate::HarnessError::from)
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 
     /// Complete a finalization that has no workspace checkpoint to publish.
@@ -250,7 +268,10 @@ impl SqliteStore {
         let writer = self.connection.writer(&self.data_root)?;
         writer.commit_borrowed(
             crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| Self::write_event_exchange_close(transaction, exchange).map_err(forge_harness_storage::StorageError::from),
+            |transaction| {
+                Self::write_event_exchange_close(transaction, exchange)
+                    .map_err(forge_harness_storage::StorageError::from)
+            },
         )?;
         self.publish_checkpoint_exchange(exchange)
     }
@@ -269,7 +290,10 @@ impl SqliteStore {
 impl SqliteStore {
     /// Read the exchange IDs that own unresolved required questions for this session.
     pub(in crate::storage) fn event_waiting_exchanges(&self, session: &str) -> Result<Vec<String>> {
-        self.read_snapshot(|| lifecycle::waiting_exchanges(&self.connection, session).map_err(crate::HarnessError::from))
+        self.read_snapshot(|| {
+            lifecycle::waiting_exchanges(&self.connection, session)
+                .map_err(crate::HarnessError::from)
+        })
     }
 }
 
@@ -322,7 +346,9 @@ fn opening_facts(exchange: &Exchange, prompt_id: Option<String>) -> Result<Openi
             ExchangeOpening::TaskContinuation { reason } => OpeningInput::TaskContinuation {
                 reason: reason.clone(),
             },
-            ExchangeOpening::NativeAgent => crate::error::bail!("native child cannot open an exchange"),
+            ExchangeOpening::NativeAgent => {
+                crate::error::bail!("native child cannot open an exchange")
+            }
         },
     })
 }

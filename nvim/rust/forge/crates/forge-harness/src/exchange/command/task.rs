@@ -838,9 +838,10 @@ impl TaskCommandFailure {
     /// Refuse a preparation for the domain reason in `error`, so the editor can say why.
     pub(crate) fn preparation(error: &crate::error::HarnessError) -> Self {
         if let crate::error::HarnessError::TaskCommandFailure(refused) = error.kind()
-            && let Self::PreparationRefused { .. } = refused.as_ref() {
-                return refused.as_ref().clone();
-            }
+            && let Self::PreparationRefused { .. } = refused.as_ref()
+        {
+            return refused.as_ref().clone();
+        }
         Self::PreparationRefused {
             reason: format!("{error:#}"),
             stale_paths: Vec::new(),

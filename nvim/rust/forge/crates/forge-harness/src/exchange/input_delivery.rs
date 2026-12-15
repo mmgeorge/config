@@ -723,7 +723,12 @@ impl InputDeliveryRun {
                     )
                     && request.input.authored_prompt_id().is_none()
                 {
-                    return Err(OperationFailure::Domain(crate::error::HarnessError::Rejected("user steering requires its original authored prompt before dispatch".to_string())));
+                    return Err(OperationFailure::Domain(
+                        crate::error::HarnessError::Rejected(
+                            "user steering requires its original authored prompt before dispatch"
+                                .to_string(),
+                        ),
+                    ));
                 }
                 let policy = self
                     .message
@@ -1017,7 +1022,9 @@ impl InputDeliveryRun {
                         },
                         result.event,
                     ),
-                    Err(error) if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) => {
+                    Err(error)
+                        if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) =>
+                    {
                         (InputExecutionResult::Cancelled, Vec::new())
                     }
                     Err(error) => (InputExecutionResult::Failed(error.to_string()), Vec::new()),
@@ -1686,7 +1693,10 @@ pub(super) enum InputDeliveryEvent {
     Compaction(CompactionEvent),
     Transition(TransitionEvent),
     Attachments(
-        Result<crate::error::Result<Vec<crate::attachment::InputAttachment>>, tokio::task::JoinError>,
+        Result<
+            crate::error::Result<Vec<crate::attachment::InputAttachment>>,
+            tokio::task::JoinError,
+        >,
     ),
     Receipt(
         Result<Result<Arc<Submission>, crate::provider::ProviderError>, tokio::task::JoinError>,

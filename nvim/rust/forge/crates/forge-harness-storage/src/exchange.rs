@@ -2,8 +2,8 @@ pub mod current;
 pub mod hydrate;
 pub mod read;
 pub mod report;
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 

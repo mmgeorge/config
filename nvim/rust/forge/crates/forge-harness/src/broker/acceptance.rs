@@ -115,13 +115,9 @@ impl BrokerObserver {
                     target: PlanEntitySelection::Symbol(symbol),
                     name,
                 } => {
-                    let (previous, document, _, checksum) =
-                        self.plan_file.rename_symbol_from_document(
-                            &self.session_id,
-                            &document,
-                            symbol,
-                            name,
-                        )?;
+                    let (previous, document, _, checksum) = self
+                        .plan_file
+                        .rename_symbol_from_document(&self.session_id, &document, symbol, name)?;
                     Ok((
                         document,
                         checksum,
@@ -702,9 +698,9 @@ impl BrokerObserver {
     ) -> std::result::Result<ValidatedPlanExecution, crate::exchange::command::TaskCommandFailure>
     {
         let request = selection.normalized_request();
-        let captured = self.capture_execution(&request).map_err(|error| {
-            crate::exchange::command::TaskCommandFailure::preparation(&error)
-        })?;
+        let captured = self
+            .capture_execution(&request)
+            .map_err(|error| crate::exchange::command::TaskCommandFailure::preparation(&error))?;
         selection.source().validate(&captured.plan)?;
         let store = crate::storage::HistoryReader::current(&self.data_root)
             .map_err(|_| crate::exchange::command::TaskCommandFailure::StateUnavailable)?;
@@ -1470,7 +1466,9 @@ impl HarnessBroker {
             {
                 design
                     .baseline_drift("execution checkpoint", |path| {
-                        baseline.read(&self.store.objects, path).map_err(crate::HarnessError::from)
+                        baseline
+                            .read(&self.store.objects, path)
+                            .map_err(crate::HarnessError::from)
                     })?
                     .require_fresh()?;
             } else {
@@ -1568,7 +1566,9 @@ impl HarnessBroker {
             Some(record) => match self.execution_baseline(record)? {
                 Some(baseline) => !design
                     .baseline_drift("execution checkpoint", |path| {
-                        baseline.read(&self.store.objects, path).map_err(crate::HarnessError::from)
+                        baseline
+                            .read(&self.store.objects, path)
+                            .map_err(crate::HarnessError::from)
                     })?
                     .paths()
                     .is_empty(),

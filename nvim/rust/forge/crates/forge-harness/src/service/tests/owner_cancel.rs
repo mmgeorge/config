@@ -1,7 +1,7 @@
 //! Races at admission, commit, and shutdown that a service client cannot pause.
 use super::super::{HarnessBroker, SessionController};
-use crate::storage::SqliteStore;
 use crate::error::{Context, Result};
+use crate::storage::SqliteStore;
 use forge_protocol::message::Request;
 use forge_protocol::outbound::MessageSender;
 

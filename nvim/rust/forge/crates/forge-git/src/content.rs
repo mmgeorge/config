@@ -18,9 +18,10 @@ use crate::{
 
 mod batch;
 pub(crate) mod conversion;
-mod lfs;
+mod diff;
 pub(crate) use batch::ContentBatch;
 pub use conversion::ConversionIdentity;
+pub use forge_diff::body::DiffContent;
 
 /// Explain why a requested source cannot participate in the comparison.
 #[derive(Debug)]
@@ -173,7 +174,7 @@ pub struct FileContent {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContentUnavailable {
-    UnsupportedEncoding,
+    UnsupportedEncoding(usize),
     NotBlob(gix::objs::Kind),
     Directory,
     SpecialFile,
@@ -185,7 +186,7 @@ pub enum ContentUnavailable {
 /// Keeps unavailable content separate from acquisition failures and successful empty sources.
 pub enum ContentResult {
     Ready(FileContent),
-    Binary,
+    Binary(usize),
     Missing,
     Unavailable(ContentUnavailable),
     Failed(crate::GitError),
@@ -429,7 +430,9 @@ fn read_worktree(
         .context("worktree source has no identity")?;
     let stamp = read_worktree_stamp(root, &path)?;
     let bytes = match &stamp {
-        WorktreeStamp::Unobserved => crate::error::bail!("content read requires inspected metadata"),
+        WorktreeStamp::Unobserved => {
+            crate::error::bail!("content read requires inspected metadata")
+        }
         WorktreeStamp::Missing => return Ok(ContentResult::Missing),
         WorktreeStamp::Directory(_) => {
             return Ok(ContentResult::Unavailable(ContentUnavailable::Directory));
@@ -459,10 +462,7 @@ fn read_worktree(
                 .open(validate_path(root, &path)?)
                 .context("open worktree content without following a leaf symlink")?;
             let opened = file.metadata()?;
-            if !opened.is_file()
-                || opened.is_symlink()
-                || *metadata != metadata_stamp(&opened)?
-            {
+            if !opened.is_file() || opened.is_symlink() || *metadata != metadata_stamp(&opened)? {
                 return Err(crate::GitError::WorktreeChangedBeforeContentAcquisition);
             }
             let expected = usize::try_from(metadata.length).context("worktree length overflow")?;
@@ -596,9 +596,11 @@ fn finish_bytes(
                 );
             }
             return Ok(if failure.as_bytes().contains(&0) {
-                ContentResult::Binary
+                ContentResult::Binary(failure.as_bytes().len())
             } else {
-                ContentResult::Unavailable(ContentUnavailable::UnsupportedEncoding)
+                ContentResult::Unavailable(ContentUnavailable::UnsupportedEncoding(
+                    failure.as_bytes().len(),
+                ))
             });
         }
     };
@@ -615,10 +617,10 @@ fn finish_bytes(
     }
     let source = match source {
         Ok(source) => source,
-        Err(SourceError::Binary) => return Ok(ContentResult::Binary),
+        Err(SourceError::Binary) => return Ok(ContentResult::Binary(bytes.len())),
         Err(SourceError::UnsupportedEncoding(_)) => {
             return Ok(ContentResult::Unavailable(
-                ContentUnavailable::UnsupportedEncoding,
+                ContentUnavailable::UnsupportedEncoding(bytes.len()),
             ));
         }
         Err(error) => return Err(error.into()),

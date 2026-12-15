@@ -1,7 +1,7 @@
 //! Retain operation results and collect interrupted work.
 
+use super::{CopilotProvider, InterruptedResource};
 use forge_provider_api::{CancelRequest, OperationContext, ProviderError, ProviderOperation};
-use super::{InterruptedResource, CopilotProvider};
 
 impl CopilotProvider {
     /// Retain typed native work independently of observation deadlines and dropped awaiters.

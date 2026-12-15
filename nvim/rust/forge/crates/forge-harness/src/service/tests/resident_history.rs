@@ -4,6 +4,7 @@ use super::super::{InitializeRequest, SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::owner_transition::submit_input;
 use crate::buffer::session::PresentationRequest;
+use crate::error::{Context, Result, ensure};
 use crate::exchange::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
     CommandOutcome, CommandRequest, InputControl,
@@ -12,7 +13,6 @@ use crate::protocol::input::{ApplyInput, InputIntent};
 use crate::provider::mock_response::{MockResponseCommand, MockResponseControl};
 use crate::storage::test::raw_connection;
 use crate::storage::writer::HistoryWriter;
-use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     patch::BufferSnapshot,

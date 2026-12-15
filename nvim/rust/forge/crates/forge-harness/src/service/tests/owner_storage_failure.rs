@@ -1,9 +1,9 @@
 use super::super::native_permission;
 use super::super::{HarnessBroker, SessionController, prompt};
 use super::bootstrap::initialize;
+use crate::error::{Context, Result};
 use crate::protocol::configuration::{PermissionChange, PermissionCommand};
 use crate::storage::writer::{HistoryWriter, WriteScope};
-use crate::error::{Context, Result};
 use forge_protocol::RpcRequest;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -180,7 +180,8 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         };
         let error = history
             .commit_scoped(scope.clone(), move |transaction| {
-                crate::storage::test::write_task_notice(transaction, &notice).map_err(forge_harness_storage::StorageError::from)
+                crate::storage::test::write_task_notice(transaction, &notice)
+                    .map_err(forge_harness_storage::StorageError::from)
             })
             .expect_err("the failed write must report its cause");
         {

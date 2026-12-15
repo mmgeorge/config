@@ -4,8 +4,8 @@ use std::{
     path::Path,
 };
 
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::{Connection, OpenFlags, Statement};
 
 use crate::check::history::{decode_saved_record, read_baseline_checkpoint};
@@ -302,7 +302,9 @@ fn read_artifact(
         "artifact {} is missing its plain object",
         artifact.id,
     );
-    let bytes = objects::read_immutable_file(&path, &artifact.content.object_key, &mut || check().map_err(Into::into))?;
+    let bytes = objects::read_immutable_file(&path, &artifact.content.object_key, &mut || {
+        check().map_err(Into::into)
+    })?;
     ensure!(
         u64::try_from(bytes.len())? == artifact.content.byte_length,
         "artifact {} length differs from stored metadata",
@@ -381,7 +383,9 @@ fn mark_checkpoint_cache(
     }
     each_entry(&git.join("verified"), check, |identity, path, check| {
         if hex(&identity, 64) && plain_file(path)? {
-            visit_cached_objects(checked_reader(path, check)?, |key| marks.add(key).map_err(Into::into))?;
+            visit_cached_objects(checked_reader(path, check)?, |key| {
+                marks.add(key).map_err(Into::into)
+            })?;
         }
         Ok(())
     })

@@ -3,11 +3,11 @@ use super::admission::row_id;
 #[cfg(test)]
 use super::state_code::StateCode;
 #[cfg(test)]
+use crate::error::Result;
+#[cfg(test)]
 use crate::exchange::ExchangeOutcome;
 #[cfg(test)]
 use crate::exchange::HistoryDisposition;
-#[cfg(test)]
-use crate::error::Result;
 pub(in crate::storage) use forge_harness_storage::exchange::*;
 #[cfg(test)]
 use rusqlite::{Connection, params};

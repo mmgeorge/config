@@ -957,7 +957,9 @@ impl HarnessBroker {
                 && self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| crate::HarnessError::Poisoned(
+                        "session presentation lock poisoned"
+                    ))?
                     .permits_parked_resume(&selected.id),
             "parked exchange changed before reconfiguration dispatch"
         );

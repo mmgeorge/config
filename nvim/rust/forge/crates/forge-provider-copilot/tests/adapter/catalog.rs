@@ -87,7 +87,10 @@ async fn model_list_failure_preserves_native_cause_without_rpc_payload() {
         )]
     })
     .await;
-    let error = provider.model_list(context("models"), query).await.unwrap_err();
+    let error = provider
+        .model_list(context("models"), query)
+        .await
+        .unwrap_err();
     assert_eq!(error.message(), Some("native-catalog-cause"));
     assert!(!error.to_string().contains("private-rpc-data"));
     provider.shutdown(context("shutdown")).await.unwrap();

@@ -1,12 +1,12 @@
 //! Admit steering on the active invocation and track its immediate delivery.
 
+use super::{CopilotProvider, NativeCallbackRouter};
 use crate::{handle::CopilotSession, input, operation, turn};
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use forge_provider_api::session::{BindingId, SteeringAcceptance, SteeringRequest};
+use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use github_copilot_sdk::DeliveryMode;
 use std::sync::{Arc, atomic::Ordering};
-use super::{CopilotProvider, NativeCallbackRouter};
 
 impl CopilotProvider {
     pub(super) async fn steer_input(
@@ -54,7 +54,9 @@ impl CopilotProvider {
             ));
         }
         let submission_id = request.delivery.submission_id().cloned();
-        let covered_input = request.delivery.receipt()
+        let covered_input = request
+            .delivery
+            .receipt()
             .map(|receipt| {
                 receipt.attempt_id().map(|attempt| {
                     forge_provider_api::CoveredInput::new(receipt.id().clone(), attempt)
@@ -102,7 +104,8 @@ impl CopilotProvider {
                     failure(
                         ProviderOperation::TurnSteer,
                         ProviderFailureKind::WrongInvocation,
-                    ).with_source(error)
+                    )
+                    .with_source(error)
                 })?;
         }
         let callbacks = state
@@ -130,12 +133,9 @@ impl CopilotProvider {
             )
             .await
             .map_err(|error| {
-                error
-                    .provider()
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol)
-                    })
+                error.provider().cloned().unwrap_or_else(|| {
+                    failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol)
+                })
             })?;
         Ok(match submission_id {
             Some(submission_id) => SteeringAcceptance::Tracked { submission_id },
@@ -167,8 +167,8 @@ impl CopilotSession {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-        let message = input::message(prompt, request.attachments.iter())
-            .with_mode(DeliveryMode::Immediate);
+        let message =
+            input::message(prompt, request.attachments.iter()).with_mode(DeliveryMode::Immediate);
         let receipt = request.delivery.receipt();
         let scope = &request.scope;
         if let Some(receipt) = receipt {

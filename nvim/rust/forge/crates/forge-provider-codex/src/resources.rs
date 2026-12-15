@@ -344,7 +344,10 @@ impl CodexResources {
     }
 
     /// Project each selected server's most recent startup event using its canonical name.
-    pub(super) fn status_rows(&self, statuses: &crate::transport::rpc::McpStatuses) -> Vec<McpDefinition> {
+    pub(super) fn status_rows(
+        &self,
+        statuses: &crate::transport::rpc::McpStatuses,
+    ) -> Vec<McpDefinition> {
         self.selection
             .mcp
             .iter()

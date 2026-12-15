@@ -1141,11 +1141,14 @@ impl Exchange {
     /// Restore the answer selected at close without replaying hidden check deliveries.
     pub fn restore_selected_response(&mut self, turn_id: &str, message_id: &str) -> Result<()> {
         let id = format!("{turn_id}:content:{message_id}");
-        let handle = self.content_node_handle(&id).context("saved answer is missing")?;
+        let handle = self
+            .content_node_handle(&id)
+            .context("saved answer is missing")?;
         let position = self.node_list.position(handle);
         ensure!(
             self.content_index.responses.contains(&position)
-                && self.message_for_node(&self.node_list[handle])
+                && self
+                    .message_for_node(&self.node_list[handle])
                     .is_some_and(|message| message.state() == MessageState::Completed),
             "saved answer is not a completed response"
         );

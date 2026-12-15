@@ -364,14 +364,18 @@ impl RunRequest {
                         definition.id
                     )
                 }
-                (super::CheckRunner::Adapter(_), CheckSelection::Inputs { .. }) => crate::error::bail!(
-                    "{}: adapter checks require tests or all, not custom inputs",
-                    definition.id
-                ),
-                (super::CheckRunner::Adapter(_), CheckSelection::Files { .. }) => crate::error::bail!(
-                    "{}: adapter checks require tests, paths, or all",
-                    definition.id
-                ),
+                (super::CheckRunner::Adapter(_), CheckSelection::Inputs { .. }) => {
+                    crate::error::bail!(
+                        "{}: adapter checks require tests or all, not custom inputs",
+                        definition.id
+                    )
+                }
+                (super::CheckRunner::Adapter(_), CheckSelection::Files { .. }) => {
+                    crate::error::bail!(
+                        "{}: adapter checks require tests, paths, or all",
+                        definition.id
+                    )
+                }
                 _ => {}
             }
             match (&selection, definition.category) {

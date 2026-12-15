@@ -1,7 +1,7 @@
 //! Select the Harness task and settings records used for provider forks.
 use super::session::{SessionRow, SessionSettings};
-use crate::task::Task;
 use crate::error::Result;
+use crate::task::Task;
 pub(super) use forge_harness_storage::fork::{Boundary, admit, newest_compaction};
 use rusqlite::Connection;
 
@@ -11,7 +11,8 @@ pub(super) fn advance_waiting(
     now_ms: i64,
     stops_at_compaction: bool,
 ) -> Result<SessionRow> {
-    forge_harness_storage::fork::advance_waiting(transaction, child_id, now_ms, stops_at_compaction).map_err(crate::HarnessError::from)
+    forge_harness_storage::fork::advance_waiting(transaction, child_id, now_ms, stops_at_compaction)
+        .map_err(crate::HarnessError::from)
 }
 
 impl crate::storage::SqliteStore {
@@ -26,7 +27,8 @@ impl crate::storage::SqliteStore {
                 &self.connection,
                 session_id,
                 stops_at_compaction,
-            ).map_err(crate::HarnessError::from)
+            )
+            .map_err(crate::HarnessError::from)
         })
     }
 }

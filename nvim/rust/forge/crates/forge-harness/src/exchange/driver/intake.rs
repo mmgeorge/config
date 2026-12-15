@@ -105,7 +105,14 @@ impl ExchangeDriver {
                     .err()
                     .map(crate::exchange::QuestionEventError::code);
                 let observed = reply.send(result).is_ok();
-                tracing::debug!(session, step, ?operation, ?code, observed, "plan question answer resolved");
+                tracing::debug!(
+                    session,
+                    step,
+                    ?operation,
+                    ?code,
+                    observed,
+                    "plan question answer resolved"
+                );
             }
             OwnerEvent::QuestionChange { change, reply } => {
                 if self.commands.storage_unavailable() {
@@ -119,10 +126,11 @@ impl ExchangeDriver {
                     return;
                 }
                 if let Err(error) = self.question_waits.update(services, session, step)
-                    && error.error().requires_storage_fence() {
-                        self.commands.retention_failed(session, step);
-                        services.execution.close();
-                    }
+                    && error.error().requires_storage_fence()
+                {
+                    self.commands.retention_failed(session, step);
+                    services.execution.close();
+                }
                 let result = change.apply(&services.questions, &services.tasks);
                 if result.is_ok() {
                     self.question_inputs.request();
@@ -303,13 +311,7 @@ impl ExchangeDriver {
                         ),
                     );
                     if let Some(update) = claim.update {
-                        publish_input_observation(
-                            update,
-                            Some(&output),
-                            services,
-                            session,
-                            step,
-                        );
+                        publish_input_observation(update, Some(&output), services, session, step);
                     }
                     Ok(true)
                 }
@@ -489,9 +491,7 @@ impl ExchangeDriver {
                                 other => {
                                     let outcome =
                                         other.map(|_| false).map_err(InputOfferError::Queue);
-                                    notify_input_offer(
-                                        reply, outcome, session, &input, step,
-                                    );
+                                    notify_input_offer(reply, outcome, session, &input, step);
                                     return;
                                 }
                             }
@@ -733,13 +733,7 @@ impl ExchangeDriver {
                 let observed = observed
                     .and_then(|events| {
                         for event in events {
-                            retain_publication(
-                                event,
-                                output.as_ref(),
-                                services,
-                                session,
-                                step,
-                            )?;
+                            retain_publication(event, output.as_ref(), services, session, step)?;
                         }
                         Ok(())
                     })
@@ -749,8 +743,7 @@ impl ExchangeDriver {
                         cause.downcast_ref::<forge_provider_api::ObservationFailure>()
                             == Some(&forge_provider_api::ObservationFailure::OwnershipConflict)
                     })
-                {
-                }
+                {}
                 let _ = reply.send(observed);
             }
             OwnerEvent::ReconnectSnapshot { reply } => {

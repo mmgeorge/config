@@ -3,10 +3,10 @@ use super::matcher::{
     CompiledPermissionDocument, PermissionEvaluation, PermissionRequest, PermissionTarget,
     path_starts_with,
 };
+use crate::error::{Context, Result};
 use crate::session::WriteScope;
 use crate::session::{AccessPolicy, DirectoryScope};
 use crate::settings::{SettingScope, SettingsStore};
-use crate::error::{Context, Result};
 pub(crate) use forge_permissions::directory::resolve_path;
 use std::path::{Path, PathBuf};
 

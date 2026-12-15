@@ -1,11 +1,11 @@
 use super::matcher::PermissionRequest;
+use crate::error::Result;
 use crate::provider::ScopeOwner;
 use crate::provider::approval::{
     ApprovalAuthority, ApprovalResolution, PermissionCoordinator, protected_target,
 };
 use crate::provider::{HarnessEventSink, ProviderError};
 use crate::session::ApprovalMode;
-use crate::error::Result;
 use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionResponse, PermissionTarget, ProviderPermissions};
 use std::sync::{Arc, Mutex as StandardMutex};
@@ -117,9 +117,11 @@ impl ProviderPermissionContext {
         &self,
         fence: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        self.provider_fence
-            .set(fence)
-            .map_err(|_| crate::error::HarnessError::Rejected("provider permission fence already installed".to_owned()))
+        self.provider_fence.set(fence).map_err(|_| {
+            crate::error::HarnessError::Rejected(
+                "provider permission fence already installed".to_owned(),
+            )
+        })
     }
 
     /// Bind callbacks to the current invocation while retaining its native session directory.
@@ -134,10 +136,9 @@ impl ProviderPermissionContext {
             !*self.retired.borrow(),
             "provider permission context is retired"
         );
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("provider permission context lock poisoned"))?;
+        let mut state = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("provider permission context lock poisoned")
+        })?;
         self.coordinator
             .record_approval_mode(&owner, approval_mode)?;
         *state = PermissionState {
@@ -167,10 +168,9 @@ impl ProviderPermissionContext {
         &self,
         context: Option<&crate::tools::ControlTurnContext>,
     ) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("provider permission context lock poisoned"))?;
+        let mut state = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("provider permission context lock poisoned")
+        })?;
         state.checkpoint = context.and_then(|context| context.checkpoint.clone());
         state.lsp_mutations = context.is_some_and(|context| {
             crate::tools::lsp::allowed_mode(context.mode)
@@ -335,14 +335,15 @@ impl ProviderPermissionContext {
             };
         // A mode change applies to callbacks already bound to this turn, so the coordinator's
         // current mode for the owner wins over the one captured when the turn started.
-        let current_mode = || {
-            match owner.as_ref().map(|owner| self.coordinator.approval_mode(owner)) {
-                Some(Ok(Some(mode))) => mode,
-                Some(Ok(None)) | None => approval_mode,
-                Some(Err(error)) => {
-                    tracing::warn!(error = %error, "could not refresh permission approval mode");
-                    approval_mode
-                }
+        let current_mode = || match owner
+            .as_ref()
+            .map(|owner| self.coordinator.approval_mode(owner))
+        {
+            Some(Ok(Some(mode))) => mode,
+            Some(Ok(None)) | None => approval_mode,
+            Some(Err(error)) => {
+                tracing::warn!(error = %error, "could not refresh permission approval mode");
+                approval_mode
             }
         };
         let approval_mode = current_mode();
@@ -453,8 +454,10 @@ impl ProviderPermissionContext {
                 .map(|store| store.compiled().evaluate(&request));
             return match evaluation {
                 Ok(Ok(evaluation))
-                    if evaluation.decision == crate::permissions::document::PermissionDecision::Allow
-                        || (evaluation.decision == crate::permissions::document::PermissionDecision::Ask
+                    if evaluation.decision
+                        == crate::permissions::document::PermissionDecision::Allow
+                        || (evaluation.decision
+                            == crate::permissions::document::PermissionDecision::Ask
                             && evaluation.matched_pattern_list.is_empty()) =>
                 {
                     RequestDecision::Respond(PermissionResponse::Allow)
@@ -488,7 +491,9 @@ impl ProviderPermissionContext {
                 .coordinator
                 .store()
                 .read()
-                .map_err(|_| crate::error::HarnessError::Rejected("permission store unavailable".to_owned()))
+                .map_err(|_| {
+                    crate::error::HarnessError::Rejected("permission store unavailable".to_owned())
+                })
                 .and_then(|store| {
                     store
                         .compiled()
@@ -816,8 +821,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn terminal_seal_blocks_already_allowed_and_pending_native_writes() -> crate::error::Result<()>
-    {
+    async fn terminal_seal_blocks_already_allowed_and_pending_native_writes()
+    -> crate::error::Result<()> {
         terminal_seal_permission_case(false).await?;
         terminal_seal_permission_case(true).await
     }

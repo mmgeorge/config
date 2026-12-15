@@ -206,7 +206,10 @@ impl SessionOpening {
             );
             return Err(conflict);
         }
-        if let Err(primary) = core.operations().bind_open(operation.id(), opened.binding.id.clone()) {
+        if let Err(primary) = core
+            .operations()
+            .bind_open(operation.id(), opened.binding.id.clone())
+        {
             let OpenedSession {
                 binding,
                 capabilities: _,

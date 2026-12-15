@@ -134,7 +134,10 @@ pub async fn validate_command_resolution(
         .env(
             "FORGE_COMMAND_NAMES",
             serde_json::to_string(&names).map_err(|error| {
-                unavailable_with_source("PowerShell command discovery could not encode its request", error)
+                unavailable_with_source(
+                    "PowerShell command discovery could not encode its request",
+                    error,
+                )
             })?,
         )
         .current_dir(working_directory)
@@ -198,8 +201,9 @@ fn discovery_names(
 
 /// An empty JSON list means every invocation resolved.
 fn resolution_result(output: &[u8]) -> Result<(), ResolutionFailure> {
-    let missing: Vec<String> = serde_json::from_slice(output)
-        .map_err(|error| unavailable_with_source("PowerShell command discovery returned invalid data", error))?;
+    let missing: Vec<String> = serde_json::from_slice(output).map_err(|error| {
+        unavailable_with_source("PowerShell command discovery returned invalid data", error)
+    })?;
     if missing.is_empty() {
         return Ok(());
     }

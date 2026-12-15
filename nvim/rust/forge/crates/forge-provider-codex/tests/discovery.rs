@@ -30,7 +30,12 @@ async fn catalog_launch_permission_denied_retains_cause() {
         .model_list(context("models"), query)
         .await
         .unwrap_err();
-    assert!(error.attached_sources().iter().any(|cause| cause.is::<std::io::Error>()));
+    assert!(
+        error
+            .attached_sources()
+            .iter()
+            .any(|cause| cause.is::<std::io::Error>())
+    );
     assert!(matches!(
         error.outcome(),
         ProviderError::RuntimeLaunch {

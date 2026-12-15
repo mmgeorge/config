@@ -69,7 +69,8 @@ pub(super) async fn thread_fork(
     let source = request.source.clone();
     let payload = request.clone();
     let worker_context = context.clone();
-    adapter.operations
+    adapter
+        .operations
         .fork
         .observe(
             context,

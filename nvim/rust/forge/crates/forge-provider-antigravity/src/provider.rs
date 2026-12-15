@@ -1,7 +1,5 @@
 //! Route the provider contract to ACP operations and own live binding state.
 
-use operation::{AcpOperations, OperationRecord};
-use turn::ActiveExecution;
 use crate::AcpKind;
 use crate::conversation::AcpConversation;
 use crate::runtime::AcpRuntime;
@@ -20,11 +18,13 @@ use forge_provider_runtime::error::{
     LockUnpoisoned, failure, operation_failure, reject_before_dispatch,
 };
 use forge_provider_runtime::pending_input::PendingInputs;
+use operation::{AcpOperations, OperationRecord};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::{Mutex, RwLock};
+use turn::ActiveExecution;
 
 mod catalog;
 mod close;
@@ -344,7 +344,10 @@ fn wrong_invocation() -> ProviderError {
 }
 
 /// Explain how to resolve an unavailable runtime without exposing launch arguments.
-fn runtime_unavailable(operation: ProviderOperation, error: crate::runtime::RuntimeError) -> ProviderError {
+fn runtime_unavailable(
+    operation: ProviderOperation,
+    error: crate::runtime::RuntimeError,
+) -> ProviderError {
     ProviderError::from_failure(
         ProviderFailure::new(operation, ProviderFailureKind::Runtime),
         Some(error.to_string()),

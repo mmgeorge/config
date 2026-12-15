@@ -2,13 +2,13 @@ use super::explicit::ScopeBinding;
 use super::model::{CheckCommand, CheckEventKind, CheckRunContext, PreparedCheckRun};
 use super::publication::CheckNotification;
 use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot, RunRequest};
+use crate::error::{Context, Result, ensure};
 use crate::session::ShellCommand;
 use crate::{
     broker::publication::{SessionUpdate, SessionUpdateSink},
     buffer::session::SessionPresentation,
     exchange::SessionPublications,
 };
-use crate::error::{Context, Result, ensure};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -582,10 +582,9 @@ impl CheckSupervisor {
             tokio::pin!(waiting);
             waiting.as_mut().enable();
             let (summary, running) = {
-                let state = self
-                    .state
-                    .lock()
-                    .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))?;
+                let state = self.state.lock().map_err(|_| {
+                    crate::error::HarnessError::Poisoned("check state lock poisoned")
+                })?;
                 let run = state.records.get(id).context("unknown check run")?;
                 (
                     super::response::summary(run),
@@ -1276,15 +1275,17 @@ impl CheckSupervisor {
         run.lifecycle
             .retain(|event| !matches!(event.kind, CheckEventKind::Started));
         run.record(kind, None, message);
-        let cancellation = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("check state lock poisoned")
-        }).and_then(|state| {
-            state
-                .active
-                .get(&run.id)
-                .map(|active| Arc::clone(&active.cancellation))
-                .context("queued check lost ownership before collection")
-        });
+        let cancellation = self
+            .state
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))
+            .and_then(|state| {
+                state
+                    .active
+                    .get(&run.id)
+                    .map(|active| Arc::clone(&active.cancellation))
+                    .context("queued check lost ownership before collection")
+            });
         let cancellation = match cancellation {
             Ok(cancellation) => cancellation,
             Err(error) => {
@@ -1490,7 +1491,9 @@ impl CheckSupervisor {
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("non-text panic payload");
-            Err(crate::error::HarnessError::Rejected(format!("check worker panicked: {cause}")))
+            Err(crate::error::HarnessError::Rejected(format!(
+                "check worker panicked: {cause}"
+            )))
         });
         if let Some(planned) = &mut run.planned_tests {
             planned.record_results(&run.commands);
@@ -2038,7 +2041,9 @@ impl CheckSupervisor {
             let executable = run.executable.as_ref().ok_or_else(|| {
                 super::failure::CheckFailure::classified(
                     CheckState::Blocked,
-                    crate::error::HarnessError::Rejected("configured check shell is unavailable".to_owned()),
+                    crate::error::HarnessError::Rejected(
+                        "configured check shell is unavailable".to_owned(),
+                    ),
                 )
             })?;
             run.shell
@@ -2171,8 +2176,8 @@ impl CheckSupervisor {
         external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<()> {
         use super::adapter::{
-            AdapterContext, AdapterError, AdapterProcesses, AdapterResult,
-            RustNextestAdapter, RustNextestOptions, VitestAdapter,
+            AdapterContext, AdapterError, AdapterProcesses, AdapterResult, RustNextestAdapter,
+            RustNextestOptions, VitestAdapter,
         };
         use super::explicit::Builtin;
         use super::explicit::execute::{
@@ -2215,7 +2220,10 @@ impl CheckSupervisor {
                     let forge_check_adapters::CategoryAdapter::Diagnostics(adapter) =
                         forge_check_adapters::build(&config, command.category)?
                     else {
-                        crate::error::bail!("expected a diagnostic adapter for {}", definition.name());
+                        crate::error::bail!(
+                            "expected a diagnostic adapter for {}",
+                            definition.name()
+                        );
                     };
                     Box::new(DiagnosticCheck(definition, adapter))
                 }
@@ -2778,10 +2786,9 @@ impl CheckSupervisor {
             state.active.remove(&run.id);
         }
         let activity = state.check_status();
-        let mut presentation = self
-            .presentation
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("check presentation lock poisoned"))?;
+        let mut presentation = self.presentation.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("check presentation lock poisoned")
+        })?;
         if run.completed_at_ms.is_some() && run.owner.exchange_id().is_some() {
             presentation.remember_check_output(run);
         }
@@ -2875,7 +2882,9 @@ impl CheckSupervisor {
                 sender,
                 publications,
             })
-            .map_err(|_| crate::error::HarnessError::Rejected("check owner already installed".to_owned()))
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected("check owner already installed".to_owned())
+            })
     }
 
     /// Get the installed owner route without allowing unowned check admission.
@@ -2893,10 +2902,7 @@ impl CheckSupervisor {
         sink: Option<SessionUpdateSink>,
         external_cancelled: tokio::sync::watch::Receiver<bool>,
         ticket: Option<super::serial_group::Ticket>,
-    ) -> Result<(
-        String,
-        tokio::sync::oneshot::Receiver<Result<CheckRun>>,
-    )> {
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<Result<CheckRun>>)> {
         self.admit_and_launch(run, sink, Some(external_cancelled), None, None, ticket)
     }
 
@@ -2907,10 +2913,7 @@ impl CheckSupervisor {
         external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
         admission: Option<crate::command::ExecutionPermit>,
         deadline: Option<CheckDeadline>,
-    ) -> Result<(
-        String,
-        tokio::sync::oneshot::Receiver<Result<CheckRun>>,
-    )> {
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<Result<CheckRun>>)> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let ticket =
             super::serial_group::Ticket::register(Path::new(&run.workspace), &run, wake.clone());
@@ -2949,15 +2952,13 @@ impl CheckSupervisor {
         admission: Option<crate::command::ExecutionPermit>,
         deadline: Option<CheckDeadline>,
         ticket: Option<super::serial_group::Ticket>,
-    ) -> Result<(
-        String,
-        tokio::sync::oneshot::Receiver<Result<CheckRun>>,
-    )> {
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<Result<CheckRun>>)> {
         std::fs::create_dir_all(self.root.join(&run.id))?;
         let admitted = self.admit(run, admission, deadline)?;
         let id = admitted.run.id.clone();
         if let Err(error) = self.update(&admitted.initial, sink.as_ref()) {
-            let cleanup = self.state
+            let cleanup = self
+                .state
                 .lock()
                 .map_err(|_| crate::error::HarnessError::Poisoned("check state lock poisoned"))
                 .map(|mut state| {

@@ -261,7 +261,9 @@ fn inventory_path(root: &Path, filename: &str) -> Result<RepositoryPath> {
         filename.starts_with(&prefix)
     };
     ensure!(matches, "Sem entity is outside the resolved worktree");
-    Ok(RepositoryPath::new(filename.as_bytes()[prefix.len()..].to_vec())?)
+    Ok(RepositoryPath::new(
+        filename.as_bytes()[prefix.len()..].to_vec(),
+    )?)
 }
 
 fn run(
@@ -279,7 +281,9 @@ fn run(
             Ok(()) => Ok(()),
             Err(error) => {
                 interruption = Some(error);
-                Err(forge_git::GitError::Rejected("Sem inventory owner ended collection".into()))
+                Err(forge_git::GitError::Rejected(
+                    "Sem inventory owner ended collection".into(),
+                ))
             }
         },
     );

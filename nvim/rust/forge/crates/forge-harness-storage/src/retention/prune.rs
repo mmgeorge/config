@@ -1,6 +1,6 @@
 //! Delete unreachable history in the same transaction as tombstone cleanup.
 use super::graph::RetainedHistory;
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::{
     Connection, params,

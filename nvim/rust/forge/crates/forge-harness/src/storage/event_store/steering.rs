@@ -258,5 +258,6 @@ fn retain_row(
         submission_id,
         consumption_observed,
         display_at_ms,
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }

@@ -84,7 +84,9 @@ pub(super) fn admit_child_fixture(
         crate::storage::SqliteStore::admit_manual_agent_task,
     )? {
         crate::agent::AgentCommit::Admitted(work) => work,
-        crate::agent::AgentCommit::Existing(_) => crate::error::bail!("fixture reused a child admission"),
+        crate::agent::AgentCommit::Existing(_) => {
+            crate::error::bail!("fixture reused a child admission")
+        }
     };
     broker.agent_registry.insert(admission.agent.clone());
     Ok(admission)

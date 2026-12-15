@@ -8,10 +8,7 @@ use forge_git::{
     snapshot::{ChangeKind, ObjectState, PathRecord, PathState},
     store::RepositoryStore,
 };
-use forge_syntax::{
-    source::{Representation, SourcePair},
-    syntax::SyntaxLanguage,
-};
+use forge_syntax::{source::SourcePair, syntax::SyntaxLanguage};
 
 use crate::StatusSection;
 
@@ -68,15 +65,33 @@ pub(crate) async fn body_sources(
     record: &PathRecord,
     section: StatusSection,
     prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
-) -> Result<SourcePair> {
+) -> Result<forge_diff::body::DiffContent> {
     if let Some(prepared) = prepared
         && let Some(analysis) = prepared.load(repository, store).await?
     {
-        return Ok(analysis.source().clone());
+        return Ok(forge_diff::body::DiffContent::Text(
+            analysis.source().clone(),
+        ));
     }
-    sources(store, repository, record, section)
-        .await
-        .map(|(source, _)| source)
+    let selected = selection(record, section)?;
+    let old_path = match (&record.state, section) {
+        (
+            PathState::Tracked {
+                relocation: Some(move_),
+                ..
+            },
+            StatusSection::Staged,
+        ) => &move_.origin,
+        _ => &record.path,
+    };
+    Ok(repository
+        .diff_content(
+            store,
+            [old_path.clone(), record.path.clone()],
+            [selected.old, selected.new],
+        )
+        .await?
+        .value)
 }
 
 pub(crate) async fn sources(
@@ -108,9 +123,7 @@ pub(crate) fn diff_language(
     path: &forge_git::RepositoryPath,
     source: &SourcePair,
 ) -> Option<SyntaxLanguage> {
-    if source.old.identity().representation == Representation::DisplayOnly
-        || source.new.identity().representation == Representation::DisplayOnly
-    {
+    if source.display_only() {
         return None;
     }
     SyntaxLanguage::for_path(&path.display_label())

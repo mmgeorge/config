@@ -112,7 +112,9 @@ impl Permissions {
             ));
         }
         if let Some(profiles) = &self.agent_profiles {
-            lines.push(format!("Available agent profiles for agent_spawn\n{profiles}"));
+            lines.push(format!(
+                "Available agent profiles for agent_spawn\n{profiles}"
+            ));
         }
         writer.element("permissions", &[], &lines.join("\n"));
     }

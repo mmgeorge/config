@@ -15,11 +15,17 @@ impl ReviewStorage for SavedReview {
     ) -> forge_plan_review::error::Result<(std::path::PathBuf, std::path::PathBuf)> {
         let absolute = dunce::canonicalize(target).context("definition file is unavailable")?;
         if !absolute.is_file() {
-            return Err(forge_plan_review::PlanReviewError::Rejected("definition target is not a file".into()));
+            return Err(forge_plan_review::PlanReviewError::Rejected(
+                "definition target is not a file".into(),
+            ));
         }
         Ok((absolute, dunce::canonicalize(workspace)?))
     }
-    fn workspace_source(&self, workspace: &Path, path: &str) -> forge_plan_review::error::Result<Option<String>> {
+    fn workspace_source(
+        &self,
+        workspace: &Path,
+        path: &str,
+    ) -> forge_plan_review::error::Result<Option<String>> {
         super::workspace_source(workspace, path).map_err(Into::into)
     }
     fn annotations(
@@ -36,9 +42,14 @@ impl ReviewStorage for SavedReview {
             return Ok(Default::default());
         };
         serde_json::from_slice(&bytes)
-            .with_context(|| format!("decode viewed plan files {}", path.display())).map_err(Into::into)
+            .with_context(|| format!("decode viewed plan files {}", path.display()))
+            .map_err(Into::into)
     }
-    fn save_progress(&self, path: &Path, progress: &ReviewProgress) -> forge_plan_review::error::Result<()> {
+    fn save_progress(
+        &self,
+        path: &Path,
+        progress: &ReviewProgress,
+    ) -> forge_plan_review::error::Result<()> {
         super::write_json_atomically(path, progress).map_err(Into::into)
     }
 }

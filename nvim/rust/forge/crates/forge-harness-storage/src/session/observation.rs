@@ -1,5 +1,5 @@
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use forge_provider_api::CheckpointId;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};

@@ -1,9 +1,9 @@
 //! Verify private submission ordering, native terminal evidence and callback withdrawal.
 
 use super::{AcpConnection, AcpHandler, AcpLaunch, input::AcpSubmission};
+use crate::events::ClientRequest;
 use crate::support::peer::{Empty, RequestId, call, reply};
 use crate::support::{FixtureReceipt, InMemoryPeer, wire_peer_handler};
-use crate::events::ClientRequest;
 use agent_client_protocol::schema::v1::RequestPermissionResponse;
 use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, RequestPermissionOutcome};
 use async_trait::async_trait;
@@ -522,7 +522,9 @@ impl AcpHandler for PendingPermissionCallbacks {
             "unrelated" => {
                 self.unrelated_started.notify_one();
                 self.unrelated_release.notified().await;
-                Ok(crate::tools::permission::permission_reply(Some("fixture-choice")))
+                Ok(crate::tools::permission::permission_reply(Some(
+                    "fixture-choice",
+                )))
             }
             _ => panic!("unexpected permission callback"),
         }

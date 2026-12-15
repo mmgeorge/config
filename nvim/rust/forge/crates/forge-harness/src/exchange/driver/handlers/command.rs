@@ -159,7 +159,7 @@ impl ExchangeDriver {
                             crate::exchange::configuration::ConfigurationCommitError::Settings(
                                 error,
                             ),
-                            ) if crate::storage::database::storage_busy(&error) => {
+                        ) if crate::storage::database::storage_busy(&error) => {
                             // Contention rolled the settings write back, so nothing is unknown.
                             self.commands.finish(
                                 queued,
@@ -293,7 +293,13 @@ impl ExchangeDriver {
                 let id = run.command.record.request.id.clone();
                 let source_plan = run.captured_plan();
                 let task = run.captured_task();
-                tracing::debug!(session_id, step, has_plan = source_plan.is_some(), has_task = task.is_some(), "updating task command");
+                tracing::debug!(
+                    session_id,
+                    step,
+                    has_plan = source_plan.is_some(),
+                    has_task = task.is_some(),
+                    "updating task command"
+                );
                 let progress = match self.input_receipts.observe_acceptance(services) {
                     Ok(()) => run.update(
                         event,
@@ -338,7 +344,12 @@ impl ExchangeDriver {
                                 .expect("task input identity was validated before its claim"),
                             revision: start.message.revision,
                         };
-                        tracing::debug!(session_id, step, revision = input.revision, "delivering task input");
+                        tracing::debug!(
+                            session_id,
+                            step,
+                            revision = input.revision,
+                            "delivering task input"
+                        );
                         services.cancellation.arm();
                         self.input_delivery = Some(InputDeliveryRun::start(
                             start.message,
@@ -378,7 +389,13 @@ impl ExchangeDriver {
                         let steered = self
                             .steer_task_notice(env, *start, command_messages.clone())
                             .await;
-                        tracing::debug!(session_id, step, ?input, steered, "task steering resolved");
+                        tracing::debug!(
+                            session_id,
+                            step,
+                            ?input,
+                            steered,
+                            "task steering resolved"
+                        );
                         publish_task_state(env, &id, step).await;
                         *command = Some(ActiveCommand::Task(run));
                     }
@@ -454,20 +471,17 @@ impl ExchangeDriver {
                                 session_id,
                                 step,
                             ),
-                            Err(error) => self.commands.uncommitted(
-                                run.command,
-                                error,
-                                session_id,
-                                step,
-                            ),
+                            Err(error) => {
+                                self.commands
+                                    .uncommitted(run.command, error, session_id, step)
+                            }
                         }
                     }
                     Err(OperationFailure::Transition(TransitionFailure::Rejected(failure))) => {
                         self.failed_parking_command = Some(id.clone());
                         let (queued, retained) = run.into_retained();
                         drop(retained);
-                        self.commands
-                            .finish(queued, Err(failure), session_id, step);
+                        self.commands.finish(queued, Err(failure), session_id, step);
                     }
                     Err(error) => {
                         self.failed_parking_command = Some(id.clone());
@@ -696,11 +710,15 @@ impl ExchangeDriver {
                             }
 
                             let reason = match error.kind() {
-                                crate::error::HarnessError::ConfigurationRejection(reason) => reason.clone(),
-                                crate::error::HarnessError::ProviderError(provider_error) => ConfigurationRejection::provider(
-                                    forge_provider_api::ProviderOperation::ThreadConfigure,
-                                    provider_error,
-                                ),
+                                crate::error::HarnessError::ConfigurationRejection(reason) => {
+                                    reason.clone()
+                                }
+                                crate::error::HarnessError::ProviderError(provider_error) => {
+                                    ConfigurationRejection::provider(
+                                        forge_provider_api::ProviderOperation::ThreadConfigure,
+                                        provider_error,
+                                    )
+                                }
                                 _ => ConfigurationRejection::Unavailable,
                             };
                             self.commands.finish(
@@ -715,8 +733,7 @@ impl ExchangeDriver {
                         {
                             self.failed_parking_command = Some(id.clone());
                             let (queued, _) = run.into_retained();
-                            self.commands
-                                .finish(queued, Err(failure), session_id, step);
+                            self.commands.finish(queued, Err(failure), session_id, step);
                         } else {
                             self.failed_parking_command = Some(id.clone());
                             self.execution_stop_begin(services);
@@ -785,17 +802,15 @@ impl ExchangeDriver {
                                         step,
                                     )
                                 }
-                                    OperationFailure::Transition(
-                                        TransitionFailure::Uncertain
-                                        | TransitionFailure::UncertainProvider(_),
-                                    ) => {
-                                    self.commands.finish(
-                                        queued,
-                                        Err(CommandFailure::StopFailed),
-                                        session_id,
-                                        step,
-                                    )
-                                }
+                                OperationFailure::Transition(
+                                    TransitionFailure::Uncertain
+                                    | TransitionFailure::UncertainProvider(_),
+                                ) => self.commands.finish(
+                                    queued,
+                                    Err(CommandFailure::StopFailed),
+                                    session_id,
+                                    step,
+                                ),
                                 OperationFailure::SteeringAcceptanceUnconfirmed => {
                                     self.commands.finish(
                                         queued,
@@ -866,14 +881,11 @@ impl ExchangeDriver {
         queued: crate::exchange::queue::QueuedCommand,
         failure: OperationFailure,
     ) {
-        let DriverEnv {
-            session_id, ..
-        } = env;
+        let DriverEnv { session_id, .. } = env;
         let operation = queued.record.request.command.name();
         match failure.into_stopped_command(operation) {
             crate::exchange::failure::StoppedCommand::Failed(failure) => {
-                self.commands
-                    .finish(queued, Err(failure), session_id, step)
+                self.commands.finish(queued, Err(failure), session_id, step)
             }
             crate::exchange::failure::StoppedCommand::Uncommitted => self.commands.uncommitted(
                 queued,

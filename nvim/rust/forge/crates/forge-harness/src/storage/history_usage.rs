@@ -29,9 +29,9 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Context;
     use crate::exchange::Exchange;
     use crate::session::SessionStore;
-    use crate::error::Context;
     use forge_provider_api::usage::TokenUsage;
     use forge_provider_api::{ProviderEvent, TurnEvent, UsageReportId};
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};

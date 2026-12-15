@@ -30,7 +30,6 @@ use crate::error::failure;
 use crate::runtime::CodexRuntime;
 use crate::transport::rpc::NativeRpc;
 use async_trait::async_trait;
-use forge_provider_api::{OperationContext, ProviderError, ProviderModel};
 use forge_provider_api::catalog::{McpQuery, QueryContext};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::provider::Provider;
@@ -38,6 +37,7 @@ use forge_provider_api::session::{
     BindingId, InputAcceptance, PromptRequest, SessionRequest, SteeringAcceptance, SteeringRequest,
 };
 use forge_provider_api::usage::ProviderUsage;
+use forge_provider_api::{OperationContext, ProviderError, ProviderModel};
 use forge_provider_runtime::error::LockUnpoisoned;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -274,10 +274,8 @@ impl Provider for CodexProvider {
         binding: &BindingId,
         request: forge_provider_api::CompactionRequest,
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
-        let native = crate::operation::NativeContext::new(
-            context.clone(),
-            ProviderOperation::ThreadCompact,
-        );
+        let native =
+            crate::operation::NativeContext::new(context.clone(), ProviderOperation::ThreadCompact);
         let payload = (binding.clone(), request.clone());
         let target = CleanupTarget::Binding {
             binding: binding.clone(),
@@ -364,10 +362,8 @@ impl Provider for CodexProvider {
         binding: &BindingId,
         request: forge_provider_api::CancelRequest,
     ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
-        let native = crate::operation::NativeContext::new(
-            context.clone(),
-            ProviderOperation::TurnInterrupt,
-        );
+        let native =
+            crate::operation::NativeContext::new(context.clone(), ProviderOperation::TurnInterrupt);
         let payload = (binding.clone(), request.clone());
         let target = CleanupTarget::None;
         let binding = binding.clone();

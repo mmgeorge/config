@@ -1,6 +1,6 @@
 use super::import::{ImportedServer, ImportedTransport, NativeValues};
-use crate::provider::ResourceScope;
 use crate::error::{Context, Result, ensure};
+use crate::provider::ResourceScope;
 use forge_provider_api::session::{McpLaunch, McpTransport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -485,7 +485,9 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     if shutdown.is_finished() {
         drop(broker_guard);
         let outcome = shutdown.await.context("shutdown worker failed")?;
-        crate::error::bail!("shutdown released its owner before queued evidence drained: {outcome:?}");
+        crate::error::bail!(
+            "shutdown released its owner before queued evidence drained: {outcome:?}"
+        );
     }
     assert!(SqliteStore::read_only(&data_root)?.session_owner_live(&session_id)?);
     drop(broker_guard);

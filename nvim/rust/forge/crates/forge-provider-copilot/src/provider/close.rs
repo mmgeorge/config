@@ -1,15 +1,13 @@
 //! Retire bindings and collect their processes and resources.
 
-use forge_provider_api::{
-    SessionHistory, ProviderError, ProviderFailureKind, ProviderOperation,
-};
+use super::CopilotProvider;
+use super::callbacks::NativeCallbackRouter;
+use super::profile::collect_profiles;
 use forge_provider_api::session::BindingId;
+use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation, SessionHistory};
 use forge_provider_runtime::error::failure;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use super::callbacks::NativeCallbackRouter;
-use super::CopilotProvider;
-use super::profile::collect_profiles;
 
 impl CopilotProvider {
     pub(super) async fn close_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
@@ -80,15 +78,13 @@ impl CopilotProvider {
                     }
                     state.native_retired.store(true, Ordering::Release);
                 }
-                Ok(Err(error)) => {
-                    failures.push(error.into_provider().unwrap_or_else(|error| {
-                        crate::error::contextual_failure(
-                            ProviderOperation::ThreadClose,
-                            ProviderFailureKind::Transport,
-                            error,
-                        )
-                    }))
-                }
+                Ok(Err(error)) => failures.push(error.into_provider().unwrap_or_else(|error| {
+                    crate::error::contextual_failure(
+                        ProviderOperation::ThreadClose,
+                        ProviderFailureKind::Transport,
+                        error,
+                    )
+                })),
                 Err(error) => failures.push(error),
             }
         }
@@ -103,10 +99,7 @@ impl CopilotProvider {
             );
             if temporary && !state.history_deleted.load(Ordering::Acquire) {
                 match crate::operation::wait(
-                    session
-                        .inner
-                        .client()
-                        .delete_session(session.inner.id())
+                    session.inner.client().delete_session(session.inner.id()),
                 )
                 .await
                 {

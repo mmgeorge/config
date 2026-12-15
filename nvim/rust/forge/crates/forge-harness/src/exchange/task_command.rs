@@ -119,8 +119,9 @@ impl TaskCommandRun {
                 id: format!("{session}:terminal:{id}"),
                 session_id: session.into(),
                 owner: owner.clone(),
-                created_at_ms: owner_now_ms()
-                    .map_err(|error| crate::error::HarnessError::Rejected((error.diagnostic()).to_string()))?,
+                created_at_ms: owner_now_ms().map_err(|error| {
+                    crate::error::HarnessError::Rejected((error.diagnostic()).to_string())
+                })?,
                 detail: crate::timeline::SessionEventKind::TaskAdvancement {
                     message: message.into(),
                 },
@@ -217,7 +218,10 @@ impl TaskCommandRun {
     /// state the command found, so the failure leaves a task the user can resume or clear.
     /// Returns whether the task was paused; a task that a Stop already paused, or that another
     /// change replaced or revised, is left as it is.
-    pub(super) fn pause_undispatched_task(&self, services: &OwnerServices) -> crate::error::Result<bool> {
+    pub(super) fn pause_undispatched_task(
+        &self,
+        services: &OwnerServices,
+    ) -> crate::error::Result<bool> {
         let committed = match &self.checkpoint {
             Some(TaskCommandCheckpoint::InputPending { task, .. }) => task,
             Some(TaskCommandCheckpoint::WorkflowInputPending {
@@ -243,7 +247,9 @@ impl TaskCommandRun {
             return Ok(false);
         }
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
-        let now_ms = owner_now_ms().map_err(|error| crate::error::HarnessError::Rejected((error.diagnostic()).to_string()))?;
+        let now_ms = owner_now_ms().map_err(|error| {
+            crate::error::HarnessError::Rejected((error.diagnostic()).to_string())
+        })?;
         match services.tasks.change(
             &mut store,
             Some(committed.revision()),
@@ -251,7 +257,9 @@ impl TaskCommandRun {
             now_ms,
         ) {
             Ok(_) => Ok(true),
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => {
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
@@ -1234,10 +1242,7 @@ impl TaskCommandRun {
                 .validate_target(current.as_ref())
                 .map_err(rejected)?;
             let now_ms = owner_now_ms()?;
-            let preparation = match services.observer.prepare_plan_execution(
-                &selection,
-                now_ms,
-            ) {
+            let preparation = match services.observer.prepare_plan_execution(&selection, now_ms) {
                 Ok(preparation) => preparation,
                 Err(failure) => {
                     self.withdraw_refused_acceptance(&failure, services)?;
@@ -1892,7 +1897,6 @@ pub(super) enum TaskCommandEvent {
     Ready,
 }
 
-
 /// Distinguish task progress, an internal effect request, and finite command completion.
 pub(super) enum TaskCommandProgress {
     /// Retain the command slot while publishing already-committed observations.
@@ -2106,9 +2110,8 @@ fn validate_question_continuation(
     let WorkflowContinuationTarget::Questions(selection) = &request.target else {
         return Ok(());
     };
-    let store =
-        crate::storage::HistoryReader::current(&services.root)
-            .map_err(|error| OperationFailure::Domain(error.into()))?;
+    let store = crate::storage::HistoryReader::current(&services.root)
+        .map_err(|error| OperationFailure::Domain(error.into()))?;
     match &selection.workflow {
         QuestionWorkflow::PlanReview(source) => {
             source.validate_target(current).map_err(rejected)?;
@@ -2169,9 +2172,8 @@ fn prepare_workflow_continuation(
     services: &OwnerServices,
 ) -> Result<TaskCommit, OperationFailure> {
     use super::command::{QuestionWorkflow, WorkflowContinuationTarget};
-    let store =
-        crate::storage::HistoryReader::current(&services.root)
-            .map_err(|error| OperationFailure::Domain(error.into()))?;
+    let store = crate::storage::HistoryReader::current(&services.root)
+        .map_err(|error| OperationFailure::Domain(error.into()))?;
     let now_ms = owner_now_ms()?;
     let prior = current.map(|task| task.permit());
     let mut effects = crate::storage::TaskEffects::default();

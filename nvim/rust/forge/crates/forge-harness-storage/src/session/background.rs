@@ -1,7 +1,7 @@
 //! Query active Background conversations without loading their task history.
 use super::{SessionType, row::read_json};
-use crate::state_code::StateCode;
 use crate::Result;
+use crate::state_code::StateCode;
 use rusqlite::{Connection, params};
 use serde::de::DeserializeOwned;
 

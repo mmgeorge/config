@@ -1,17 +1,17 @@
 //! Validate the Claude runtime and open a retained binding.
 
-use super::{ClaudeProvider, ClaudeBinding, HistoryReservation};
+use super::configure::{effort_level, mcp_servers, validate_configuration};
 use super::history::reconcile_or_release_stopped_input;
-use super::configure::{validate_configuration, effort_level, mcp_servers};
-use crate::transport::conversation::{ClaudeConversation, ConversationOptions};
+use super::{ClaudeBinding, ClaudeProvider, HistoryReservation};
 use crate::process::SessionStart;
 use crate::session::ClaudeSessionState;
+use crate::transport::conversation::{ClaudeConversation, ConversationOptions};
+use forge_provider_api::retained_operation::Interruption;
+use forge_provider_api::session::{BindingId, SessionBinding, SessionRequest};
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
     ProviderPhase, events,
 };
-use forge_provider_api::retained_operation::Interruption;
-use forge_provider_api::session::{BindingId, SessionBinding, SessionRequest};
 use forge_provider_runtime::error::{LockUnpoisoned, failure, with_cleanup};
 use forge_provider_runtime::resource_cleanup::ResourceCleanup;
 use std::collections::HashMap;
@@ -64,7 +64,10 @@ impl ClaudeProvider {
     }
 
     /// Validate the selected CLI before each catalog probe or replacement process.
-    pub(super) async fn validate_runtime(&self, context: &OperationContext) -> Result<(), ProviderError> {
+    pub(super) async fn validate_runtime(
+        &self,
+        context: &OperationContext,
+    ) -> Result<(), ProviderError> {
         let requirement = crate::process::runtime_requirement(self.launcher.executable());
         if !self.launcher.available() {
             return Err(requirement
@@ -182,10 +185,11 @@ impl ClaudeProvider {
                 (session_id.clone(), SessionStart::Fresh { session_id })
             }
         };
-        let provider_session_id: forge_provider_api::ProviderSessionId = session_id
-            .clone()
-            .try_into()
-            .map_err(|error| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol).with_source(error))?;
+        let provider_session_id: forge_provider_api::ProviderSessionId =
+            session_id.clone().try_into().map_err(|error| {
+                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
+                    .with_source(error)
+            })?;
         {
             let mut reservations = self.history_reservations.lock().await;
             let entries = reservations.entry(provider_session_id.clone()).or_default();
@@ -200,8 +204,9 @@ impl ClaudeProvider {
             });
         }
         context.check_admission(ProviderOperation::ThreadOpen)?;
-        let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|error| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown).with_source(error))?;
+        let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string()).map_err(|error| {
+            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown).with_source(error)
+        })?;
         let scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
         };

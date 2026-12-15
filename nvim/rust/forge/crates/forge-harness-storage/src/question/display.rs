@@ -1,7 +1,7 @@
 //! Save historical question wording, choices, resolution, and discussion.
 
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 use rusqlite::{Connection, Row, named_params, params};
 use serde::{Deserialize, Serialize};
 
@@ -155,7 +155,8 @@ pub(super) fn local_id(session: &str, stored: &str) -> Result<QuestionId> {
             .strip_prefix(&prefix)
             .context("question ID does not belong to its exchange session")?
             .to_owned(),
-    ).map_err(Into::into)
+    )
+    .map_err(Into::into)
 }
 
 /// Scope an interaction's question ID to its particular opening.
@@ -167,7 +168,8 @@ pub(super) fn interaction_id(
     let set_digest = forge_plan::digest(set_id.as_bytes());
     QuestionId::try_from(format!(
         "interaction-item:{exchange_id}-{set_digest}:{question_id}"
-    )).map_err(Into::into)
+    ))
+    .map_err(Into::into)
 }
 
 /// Replace a workflow question set while preserving sealed versions and their streams.

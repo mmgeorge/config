@@ -62,7 +62,10 @@ pub struct AgentEntry {
 
 impl super::HarnessBroker {
     /// Include the parent only when the same prefix would select its root path.
-    pub(super) fn list_managed_agents(&self, prefix: Option<&str>) -> crate::error::Result<AgentReply> {
+    pub(super) fn list_managed_agents(
+        &self,
+        prefix: Option<&str>,
+    ) -> crate::error::Result<AgentReply> {
         let mut agents = Vec::new();
         if prefix.is_none_or(|prefix| "/root".starts_with(prefix)) {
             agents.push(AgentEntry {

@@ -44,7 +44,10 @@ pub(crate) struct Call {
     name: Option<String>,
     #[serde(default = "crate::transport::wire::empty_object")]
     arguments: Value,
-    #[serde(rename = "_meta", deserialize_with = "crate::transport::wire::optional_field")]
+    #[serde(
+        rename = "_meta",
+        deserialize_with = "crate::transport::wire::optional_field"
+    )]
     metadata: Option<Metadata>,
 }
 

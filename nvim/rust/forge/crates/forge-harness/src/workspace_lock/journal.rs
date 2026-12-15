@@ -711,7 +711,8 @@ mod tests {
 
     /// A completed borrowed operation cannot erase its enclosing writer's missing result.
     #[test]
-    fn child_publication_preserves_unresolved_parent() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn child_publication_preserves_unresolved_parent()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
@@ -743,7 +744,8 @@ mod tests {
 
     /// Recovery retires abandoned preparation and confirmed publication, retaining started work.
     #[test]
-    fn recovery_retires_only_safe_journals_after_owner_exit() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn recovery_retires_only_safe_journals_after_owner_exit()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         for (started, published) in [(false, false), (true, false), (true, true)] {
             let directory = tempfile::tempdir()?;
             let workspace = tempfile::tempdir()?;
@@ -863,7 +865,8 @@ mod tests {
 
     /// Validate ancestry and access restrictions before replacing a previously valid record.
     #[test]
-    fn borrowed_ownership_rejects_upgrades_and_foreign_parents() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fn borrowed_ownership_rejects_upgrades_and_foreign_parents()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);

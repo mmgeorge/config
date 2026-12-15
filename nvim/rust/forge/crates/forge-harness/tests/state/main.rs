@@ -10,7 +10,10 @@ mod projection;
 mod timeline;
 mod transcript;
 
-fn running_exchange(id: &str, prompt: &str) -> forge_harness::error::Result<forge_exchange::Exchange> {
+fn running_exchange(
+    id: &str,
+    prompt: &str,
+) -> forge_harness::error::Result<forge_exchange::Exchange> {
     let mut exchange = forge_exchange::test_support::running_exchange(id);
     exchange.prompt = prompt.into();
     exchange.opening = forge_exchange::ExchangeOpening::user_text(prompt.into());

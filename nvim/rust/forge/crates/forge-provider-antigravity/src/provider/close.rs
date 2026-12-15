@@ -233,7 +233,8 @@ pub(super) async fn thread_close(
     let cleanup_provider = adapter.clone();
     let binding = binding.clone();
     let cleanup_binding = binding.clone();
-    adapter.operations
+    adapter
+        .operations
         .close
         .observe(
             context,
@@ -260,7 +261,8 @@ pub(super) async fn thread_terminate(
     let provider = adapter.clone();
     let binding = binding.clone();
     let worker_context = context.clone();
-    adapter.operations
+    adapter
+        .operations
         .terminate_binding
         .observe(
             context,
@@ -268,8 +270,7 @@ pub(super) async fn thread_terminate(
             binding.clone(),
             async move {
                 worker_context.check_admission(ProviderOperation::ThreadClose)?;
-                let Ok(session) = provider.binding(&binding, ProviderOperation::ThreadClose)
-                else {
+                let Ok(session) = provider.binding(&binding, ProviderOperation::ThreadClose) else {
                     return Ok(());
                 };
                 session.close_prompt_admission();
@@ -331,7 +332,8 @@ pub(super) async fn shutdown(
     let cleanup_provider = adapter.clone();
     let operation = context.id().clone();
     let cleanup_operation = operation.clone();
-    adapter.operations
+    adapter
+        .operations
         .shutdown
         .observe(
             context,

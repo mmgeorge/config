@@ -426,12 +426,15 @@ impl SteerCommand {
                 Ok(None)
             }
             Err(error) => {
-                let not_consumed = if let crate::error::HarnessError::ProviderError(error) = error.kind() {
-                    matches!(
-                        error.outcome(),
-                        ProviderError::NotConsumed | ProviderError::PreparationFailed(_)
-                    )
-                } else { false };
+                let not_consumed =
+                    if let crate::error::HarnessError::ProviderError(error) = error.kind() {
+                        matches!(
+                            error.outcome(),
+                            ProviderError::NotConsumed | ProviderError::PreparationFailed(_)
+                        )
+                    } else {
+                        false
+                    };
                 // A refusal ends only the notice. Observation and persistence failures
                 // still reach foreground recovery, even for an optional notification.
                 if matches!(self.input, SteeringInput::TaskNotice { .. })
@@ -482,7 +485,9 @@ impl SteerCommand {
                 .persist(move |submission| submission.failed(failure))
                 .await
             {
-                result = result.map_err(|original| original.with_secondary(persist.context("record failed steering")));
+                result = result.map_err(|original| {
+                    original.with_secondary(persist.context("record failed steering"))
+                });
             }
         }
         if result.is_ok()

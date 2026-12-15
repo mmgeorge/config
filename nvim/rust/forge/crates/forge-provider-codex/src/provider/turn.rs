@@ -9,10 +9,10 @@ use crate::error::{combine_errors, failure};
 use crate::transport::protocol::NativeMessage;
 use crate::transport::requests;
 use async_trait::async_trait;
-use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::PromptRequest;
+use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -331,7 +331,9 @@ impl CompletionParameters<'_> {
                 .as_ref()
                 .and_then(|error| error.message)
                 .map(str::to_owned),
-            category: error.as_ref().and_then(crate::events::retry::transient_category),
+            category: error
+                .as_ref()
+                .and_then(crate::events::retry::transient_category),
         }
     }
 }
@@ -646,10 +648,8 @@ async fn observe_execution(
                     Some(diagnostic.to_owned()),
                 )
                 .with_source(Arc::clone(&error)),
-                forge_provider_api::lifecycle::ObservationFailure::Protocol.with_cause(
-                    diagnostic,
-                    error,
-                ),
+                forge_provider_api::lifecycle::ObservationFailure::Protocol
+                    .with_cause(diagnostic, error),
             )
             .await);
         }
@@ -757,12 +757,14 @@ async fn observe_execution(
         None,
         covered_inputs,
         session.normalization.lock().await.final_usage(&address),
-        Some(forge_provider_api::CheckpointId::new(native_address.turn_id.as_str()).map_err(
-            |source| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-                    .with_source(source)
-            },
-        )?),
+        Some(
+            forge_provider_api::CheckpointId::new(native_address.turn_id.as_str()).map_err(
+                |source| {
+                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                        .with_source(source)
+                },
+            )?,
+        ),
     )
     .map(|turn| turn.with_failure_message(result.message))
     .map_err(|source| {

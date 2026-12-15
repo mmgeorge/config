@@ -61,7 +61,11 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
     controller
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected("question fixture presentation unavailable".to_owned()))?
+        .map_err(|_| {
+            crate::error::HarnessError::Rejected(
+                "question fixture presentation unavailable".to_owned(),
+            )
+        })?
         .update_live(
             Some(exchange),
             crate::session::state_machine::SessionPhase::Idle,
@@ -97,7 +101,11 @@ fn close_fixture_exchange(
     controller
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected("question fixture presentation unavailable".to_owned()))?
+        .map_err(|_| {
+            crate::error::HarnessError::Rejected(
+                "question fixture presentation unavailable".to_owned(),
+            )
+        })?
         .update_live(
             Some(exchange),
             crate::session::state_machine::SessionPhase::Idle,

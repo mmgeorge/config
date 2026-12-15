@@ -1,10 +1,10 @@
 //! Inspect and rewind persisted conversation history.
 
-use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
+use super::CopilotProvider;
 use forge_provider_api::session::BindingId;
+use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use std::sync::atomic::Ordering;
-use super::CopilotProvider;
 
 impl CopilotProvider {
     pub(super) async fn contains_checkpoint(

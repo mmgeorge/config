@@ -16,7 +16,9 @@ fn invalid_permission_pattern_preserves_token_error() {
     let rules = compiled(r#"{"permission":{"bash":{"*":"allow","git 'push":"deny"}}}"#);
     assert!(matches!(
         rules.evaluate(&command_request("git push", CommandShell::Zsh)),
-        Err(PermissionEvaluationError::Pattern(CommandTokenError::AmbiguousQuoting))
+        Err(PermissionEvaluationError::Pattern(
+            CommandTokenError::AmbiguousQuoting
+        ))
     ));
 }
 

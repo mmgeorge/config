@@ -1684,7 +1684,8 @@ mod native_agent_replay_tests {
     }
 
     #[tokio::test]
-    async fn capture_failure_preserves_output_and_explains_missing_errors() -> crate::failure::Result<()> {
+    async fn capture_failure_preserves_output_and_explains_missing_errors()
+    -> crate::failure::Result<()> {
         let scope = InvocationScope::new(
             forge_provider_api::testing::root_thread("session"),
             "exchange",
@@ -1991,7 +1992,12 @@ mod native_agent_replay_tests {
             decoder
                 .decode(&event, &mut output, &writer)
                 .await
-                .map_err(|error| crate::CopilotError::Rejected(format!("{} was refused: {error}", event.event_type)))?;
+                .map_err(|error| {
+                    crate::CopilotError::Rejected(format!(
+                        "{} was refused: {error}",
+                        event.event_type
+                    ))
+                })?;
         }
         let mut published = Vec::new();
         while let Some(envelope) = stream.try_next()? {
@@ -2030,8 +2036,8 @@ mod native_agent_replay_tests {
     /// published it again under the native event identity, so the transcript drew two
     /// `Context compacted` rows for one compaction.
     #[tokio::test]
-    async fn root_compaction_notifications_are_left_to_the_compaction_monitor() -> crate::failure::Result<()>
-    {
+    async fn root_compaction_notifications_are_left_to_the_compaction_monitor()
+    -> crate::failure::Result<()> {
         let published = replay([
             native(
                 "compaction-start",

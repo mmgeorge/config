@@ -1,6 +1,6 @@
 use super::{CheckRun, CheckState, CommandCheck};
-use crate::session::ShellCommand;
 use crate::error::{Context, Result, ensure};
+use crate::session::ShellCommand;
 use forge_checks::OutputStream;
 use forge_checks::adapter::TestItemId;
 use forge_checks::request::{DetailCursor, DetailRequest, ResultCollection, ResultPageCursor};

@@ -1,23 +1,23 @@
 //! Open and publish a binding after native session preparation.
 
+use super::callbacks::{CallbackRouter, NativeCallbackRouter};
+use super::configure::resolve_model_selection;
+use super::profile::make_profile;
+use super::{BindingState, CopilotProvider, InterruptedResource};
 use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
-use forge_provider_api::{
-    OpenedSession, OperationContext, SessionHistory, ProviderError, ProviderFailure,
-    ProviderFailureKind, ProviderOperation,
-};
 use forge_provider_api::control::ProviderTools;
 use forge_provider_api::events;
 use forge_provider_api::permissions::ProviderPermissions;
 use forge_provider_api::session::{BindingId, SessionBinding, SessionRequest};
+use forge_provider_api::{
+    OpenedSession, OperationContext, ProviderError, ProviderFailure, ProviderFailureKind,
+    ProviderOperation, SessionHistory,
+};
 use forge_provider_runtime::error::failure;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use super::{InterruptedResource, BindingState, CopilotProvider};
-use super::callbacks::{CallbackRouter, NativeCallbackRouter};
-use super::configure::resolve_model_selection;
-use super::profile::make_profile;
 use tokio::sync::{Mutex, RwLock};
 
 impl CopilotProvider {
@@ -46,16 +46,18 @@ impl CopilotProvider {
                         Ok(opened) => Ok(opened),
                         Err(error) => match provider.retire_unbound_runtime(&owner).await {
                             Ok(()) => Err(match error {
-                                ProviderError::Failure { failure, message, source } => {
-                                    ProviderError::Failure {
-                                        failure: failure.at_phase(
-                                            forge_provider_api::ProviderPhase::Collection,
-                                            forge_provider_api::FailureDisposition::Closed,
-                                        ),
-                                        message,
-                                        source,
-                                    }
-                                }
+                                ProviderError::Failure {
+                                    failure,
+                                    message,
+                                    source,
+                                } => ProviderError::Failure {
+                                    failure: failure.at_phase(
+                                        forge_provider_api::ProviderPhase::Collection,
+                                        forge_provider_api::FailureDisposition::Closed,
+                                    ),
+                                    message,
+                                    source,
+                                },
                                 error => error,
                             }),
                             Err(cleanup) => Err(ProviderError::Combined {
@@ -114,7 +116,10 @@ impl CopilotProvider {
             .await
     }
 
-    pub(super) async fn open_binding(&self, request: SessionRequest) -> Result<OpenedSession, ProviderError> {
+    pub(super) async fn open_binding(
+        &self,
+        request: SessionRequest,
+    ) -> Result<OpenedSession, ProviderError> {
         crate::operation::check()?;
         let _initialization = self.initialization_lock.lock().await;
         if self.closed.load(Ordering::Acquire) {

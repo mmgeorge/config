@@ -1,5 +1,6 @@
 //! Rehydrate one local exchange from its indexed records under the caller's read snapshot.
 use super::{ExchangeOwner, OpeningInput, lifecycle::ExchangeCloseIntent, read, read_opening};
+use crate::{Context, Result};
 use crate::{
     compaction, content,
     delegation::history as delegation,
@@ -10,7 +11,6 @@ use crate::{
     turn::{InterruptionCause, TurnOwner, record},
     usage,
 };
-use crate::{Context, Result};
 use forge_exchange::{
     Exchange, ExchangeClock, ExchangeNode, ExchangeOpening, ExchangeOutcome, ExchangePhase,
     ExchangeState, HistoryDisposition,
@@ -192,8 +192,9 @@ pub fn load(
         {
             exchange.metrics.saved_model_active_ms = model_active_ms;
             if read_messages
-                && let Some((turn_id, message_id)) =
-                    response_stream.as_deref().and_then(message::display_address)
+                && let Some((turn_id, message_id)) = response_stream
+                    .as_deref()
+                    .and_then(message::display_address)
             {
                 exchange.restore_selected_response(turn_id, message_id)?;
             }

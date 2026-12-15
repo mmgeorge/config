@@ -440,11 +440,7 @@ impl CheckOwnerRuns {
         let run_id = run.id.clone();
         self.admitted.insert(key, receipt);
         self.queued.push_back(QueuedToolCheck {
-            ticket: super::serial_group::Ticket::register(
-                target,
-                &run,
-                self.group_ready.clone(),
-            ),
+            ticket: super::serial_group::Ticket::register(target, &run, self.group_ready.clone()),
             scope,
             purpose,
             run,
@@ -508,11 +504,7 @@ impl CheckOwnerRuns {
                     Ok(receiver) => receiver
                         .await
                         .map_err(|error| CheckOwnerFailure::Worker(error.into()))
-                        .and_then(|result| {
-                            result
-                                .map(|_| ())
-                                .map_err(CheckOwnerFailure::Worker)
-                        }),
+                        .and_then(|result| result.map(|_| ()).map_err(CheckOwnerFailure::Worker)),
                     Err(settled) => settled,
                 };
                 drop(launch_hold);
@@ -602,9 +594,9 @@ impl CheckOwnerRuns {
 
 fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> crate::error::Result<()> {
     use std::io::Write;
-    let directory = path
-        .parent()
-        .ok_or_else(|| crate::error::HarnessError::Rejected("check receipt has no parent".to_owned()))?;
+    let directory = path.parent().ok_or_else(|| {
+        crate::error::HarnessError::Rejected("check receipt has no parent".to_owned())
+    })?;
     std::fs::create_dir_all(directory)?;
     let temporary = directory.join(format!(".receipt-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
@@ -624,7 +616,10 @@ fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> crate::err
 
 /// Encode an admitted tool receipt for a held check.
 #[cfg(test)]
-pub(super) fn admitted_receipt(scope: &InvocationScope, run_id: &str) -> crate::error::Result<Vec<u8>> {
+pub(super) fn admitted_receipt(
+    scope: &InvocationScope,
+    run_id: &str,
+) -> crate::error::Result<Vec<u8>> {
     Ok(crate::codec::to_vec(&CheckToolReceipt {
         scope: scope.clone(),
         call_id: ToolCallId::new(run_id)?,

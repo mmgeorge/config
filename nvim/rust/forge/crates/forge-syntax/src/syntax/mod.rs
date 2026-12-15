@@ -117,7 +117,10 @@ mod error_tests {
     #[test]
     fn syntax_failures_have_stable_error_classification_and_sources() {
         let error = SyntaxError::Pool(crate::workers::PoolError::Busy);
-        assert_eq!(error.to_string(), "syntax analysis pool failed: syntax worker pool is busy");
+        assert_eq!(
+            error.to_string(),
+            "syntax analysis pool failed: syntax worker pool is busy"
+        );
         assert!(std::error::Error::source(&error).is_some());
     }
 }

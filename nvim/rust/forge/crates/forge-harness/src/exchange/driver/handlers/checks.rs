@@ -75,7 +75,7 @@ impl ExchangeDriver {
                 .is_some_and(InputDeliveryRun::blocks_input_admission)
             || !matches!(self.execution_state, ExecutionState::Ready)
             || services.tasks.configuration_is_uncertain()
-        || services.observer.input_readiness()?.has_approval
+            || services.observer.input_readiness()?.has_approval
         {
             return Ok(());
         }
@@ -160,9 +160,7 @@ impl ExchangeDriver {
         _closed: &mut bool,
         wake: std::io::Result<Option<crate::broker::publication::SessionUpdate>>,
     ) -> WakeEnd {
-        let DriverEnv {
-            session_id, ..
-        } = env;
+        let DriverEnv { session_id, .. } = env;
         let DriverState {
             command_messages,
             deferred_publications,
@@ -205,7 +203,9 @@ impl ExchangeDriver {
             && let Some(checks) = automatic_checks.as_mut()
         {
             let result = if self.commands.storage_unavailable() {
-                Err(crate::error::HarnessError::Rejected("owner storage is unavailable for automatic check completion".to_string()))
+                Err(crate::error::HarnessError::Rejected(
+                    "owner storage is unavailable for automatic check completion".to_string(),
+                ))
             } else {
                 match result {
                     Ok(result) => checks.apply(&mut *broker.lock().await, result),
@@ -284,14 +284,18 @@ impl ExchangeDriver {
             let result = result.and_then(|result| match result.response {
                 crate::broker::PreparedResponse::Success(_, reply) => Ok((reply, result.event)),
                 crate::broker::PreparedResponse::Failure(_) => {
-                    Err(crate::error::HarnessError::Rejected("automatic repair foreground failed".to_owned()))
+                    Err(crate::error::HarnessError::Rejected(
+                        "automatic repair foreground failed".to_owned(),
+                    ))
                 }
             });
             let result = match result {
                 Ok(result) if !self.commands.storage_unavailable() => {
                     checks.repaired(&mut *broker.lock().await, result)
                 }
-                Ok(_) => Err(crate::error::HarnessError::Rejected("owner storage is unavailable for automatic repair".to_string())),
+                Ok(_) => Err(crate::error::HarnessError::Rejected(
+                    "owner storage is unavailable for automatic repair".to_string(),
+                )),
                 Err(error) => Err(error),
             };
             if let Err(error) = result {

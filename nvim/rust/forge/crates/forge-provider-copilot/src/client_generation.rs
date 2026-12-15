@@ -193,14 +193,12 @@ impl ClientGeneration {
         let mut collection = self.0.collection.lock().await;
         if matches!(*collection, Collection::Idle) {
             let client = self.0.client.clone();
-            *collection = Collection::Running(tokio::spawn(
-                async move {
-                    client
-                        .stop()
-                        .await
-                        .map_err(|error| Arc::new(super::error::shutdown_failure(error)))
-                }
-            ));
+            *collection = Collection::Running(tokio::spawn(async move {
+                client
+                    .stop()
+                    .await
+                    .map_err(|error| Arc::new(super::error::shutdown_failure(error)))
+            }));
         }
         if let Collection::Running(task) = &mut *collection {
             let result = super::operation::wait(task).await.map_err(|_| {

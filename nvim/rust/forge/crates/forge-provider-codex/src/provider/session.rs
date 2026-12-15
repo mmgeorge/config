@@ -10,10 +10,10 @@ use crate::runtime::CodexRuntime;
 use crate::transport::protocol::NativeMessage;
 use crate::transport::requests;
 use crate::transport::rpc::{NativeRpc, RpcHandle};
-use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events::{ProviderEventSink, ProviderEventStream};
 use forge_provider_api::session::{BindingId, ModelSelection, PromptRequest, SessionBinding};
+use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -91,10 +91,9 @@ pub(super) fn resolve_native_model(
     model
         .map(|model| {
             Ok(forge_provider_api::ResolvedModel {
-                model_id: forge_provider_api::ModelId::new(model)
-                    .map_err(|source| {
-                        failure(operation, ProviderFailureKind::Protocol).with_source(source)
-                    })?,
+                model_id: forge_provider_api::ModelId::new(model).map_err(|source| {
+                    failure(operation, ProviderFailureKind::Protocol).with_source(source)
+                })?,
                 observed_at_ms: now_ms(),
             })
         })

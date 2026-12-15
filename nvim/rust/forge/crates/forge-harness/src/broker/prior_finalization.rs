@@ -169,7 +169,8 @@ impl HarnessBroker {
                 cancellation: self.turn_cancellation.capture(),
             }))),
             Err(error) => {
-                state.exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
+                state.exchange.finalization_error =
+                    Some(crate::broker::display_error_chain(&error));
                 self.close_prior_without_checkpoint(state, outcome, events)
             }
         }
@@ -188,7 +189,9 @@ impl HarnessBroker {
         let applied = if runtime.exchange_id == state.exchange.id {
             self.finish_initial_checkpoint(&mut runtime, &mut state.exchange, result)
         } else {
-            Err(crate::error::HarnessError::Rejected("prior checkpoint crossed exchange ownership".to_string()))
+            Err(crate::error::HarnessError::Rejected(
+                "prior checkpoint crossed exchange ownership".to_string(),
+            ))
         };
         self.exchange_runtime = Some(runtime);
         applied
@@ -201,10 +204,9 @@ impl HarnessBroker {
         result: Result<checkpoint_settlement::FinalCheckpointResult>,
         events: &mut Vec<SessionEvent>,
     ) -> Result<PriorFinalizationAction> {
-        if result
-            .as_ref()
-            .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)))
-        {
+        if result.as_ref().is_err_and(|error| {
+            matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_))
+        }) {
             return Err(TurnCancelled.into());
         }
         let diagnostic = match result

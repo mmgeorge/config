@@ -1,8 +1,8 @@
 //! Capture a child’s profile and access ceiling with the session that owns them.
 use super::{SessionParent, row::SessionRow};
-use crate::state_code::StateCode;
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
+use crate::state_code::StateCode;
 use forge_exchange::agent::{AgentSelection, AgentSource, BuiltinAgentId};
 use forge_provider_api::{
     ProviderId, ServiceTier,

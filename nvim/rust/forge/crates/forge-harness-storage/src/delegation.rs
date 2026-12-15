@@ -1,4 +1,6 @@
 //! Persist child assignment identities and frozen provider handoffs in admission order.
+use crate::ensure;
+use crate::{Context, Result};
 use crate::{
     admission::{ExchangeAdmission, allocate_exchange},
     content,
@@ -6,8 +8,6 @@ use crate::{
     identity::{read_id, row_id},
     session,
 };
-use crate::{Context, Result};
-use crate::ensure;
 use forge_exchange::{ExchangeState, ManagedSpawnHistory, agent::AgentSource};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;

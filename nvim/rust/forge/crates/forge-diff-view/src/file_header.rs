@@ -1,5 +1,56 @@
 use forge_buffer::{ContractError, block::TextChunk, width::LayoutWidth};
 
+/// Select the metadata displayed after a file path.
+#[derive(Clone, Copy)]
+pub enum FileSummary {
+    None,
+    New,
+    Lines { added: u64, deleted: u64 },
+    Lfs,
+}
+
+impl FileSummary {
+    /// Render one suffix for a full heading or a deferred count update.
+    pub fn chunks(self) -> Vec<TextChunk> {
+        let (text, capture) = match self {
+            Self::None => return Vec::new(),
+            Self::Lines { added, deleted } => return line_count_suffix(added, deleted).into(),
+            Self::New => (" new", "ForgeStatusPath"),
+            Self::Lfs => (" lfs", "Comment"),
+        };
+        vec![TextChunk {
+            text: text.into(),
+            capture: capture.into(),
+        }]
+    }
+}
+
+/// Render binary metadata even when a supplied patch omits the original sizes.
+pub fn binary_summary(sizes: Option<(usize, usize)>) -> String {
+    sizes.map_or_else(
+        || "Binary file".into(),
+        |(before, after)| format!("Binary: {}", size_change(before, after)),
+    )
+}
+
+/// Compare payload sizes in decimal megabytes, using the original bytes for the percentage.
+pub fn size_change(before: usize, after: usize) -> String {
+    let mb = |bytes: usize| bytes as f64 / 1_000_000.0;
+    let delta = before.abs_diff(after);
+    let sign = if after < before { "−" } else { "+" };
+    let percent = if before == 0 {
+        String::new()
+    } else {
+        format!(", {sign}{:.2}%", delta as f64 * 100.0 / before as f64)
+    };
+    format!(
+        "{:.3} → {:.3} MB ({sign}{:.3} MB{percent})",
+        mb(before),
+        mb(after),
+        mb(delta)
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 /// The file-level change rendered by status and saved-patch views.
 pub enum FileChange {
@@ -28,16 +79,9 @@ impl FileChange {
     }
 
     /// Format one logical file row without applying prose wrapping to its path.
-    pub fn header(self, path: &str, counts: Option<(u64, u64)>, untracked: bool) -> Vec<TextChunk> {
+    pub fn header(self, path: &str, summary: FileSummary) -> Vec<TextChunk> {
         let mut chunks = self.heading_prefix(path);
-        if let Some((added, removed)) = counts {
-            chunks.extend(line_count_suffix(added, removed));
-        } else if untracked {
-            chunks.push(TextChunk {
-                text: " new".into(),
-                capture: "ForgeStatusPath".into(),
-            });
-        }
+        chunks.extend(summary.chunks());
         chunks
     }
 

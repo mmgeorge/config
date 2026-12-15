@@ -9,8 +9,8 @@ use forge_provider_api::ProviderError;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
 use forge_provider_api::usage::{
-    EarnedResets, ProviderUsage, SessionUsageAmount, SessionUsageUnit, UsageBalance,
-    UsageGroup, UsageSource, UsageStatus, UsageWindow,
+    EarnedResets, ProviderUsage, SessionUsageAmount, SessionUsageUnit, UsageBalance, UsageGroup,
+    UsageSource, UsageStatus, UsageWindow,
 };
 use forge_provider_runtime::error::now_ms;
 use serde::Deserialize;
@@ -36,12 +36,9 @@ impl CodexProvider {
             )
         };
         // A legacy parameter rejection may lack a request ID. Keep it away from turn waiters.
-        let Some(connection) = runtime
-            .connect_for_usage(&rpc)
-            .await
-            .map_err(|source| {
-                failure(operation, ProviderFailureKind::Transport).with_source(source)
-            })?
+        let Some(connection) = runtime.connect_for_usage(&rpc).await.map_err(|source| {
+            failure(operation, ProviderFailureKind::Transport).with_source(source)
+        })?
         else {
             return Ok(None);
         };
@@ -129,8 +126,9 @@ impl CodexProvider {
             errors.push(error);
         }
         if !errors.is_empty() {
-            return Err(crate::error::combine_errors(errors)
-                .expect_err("usage failures were collected"));
+            return Err(
+                crate::error::combine_errors(errors).expect_err("usage failures were collected")
+            );
         }
         let mut reading = reading.take().flatten();
         let _admission = session.admission.lock().await;
@@ -140,13 +138,9 @@ impl CodexProvider {
         {
             return Ok(None);
         }
-        if !runtime
-            .owns_connection(&rpc)
-            .await
-            .map_err(|source| {
-                failure(operation, ProviderFailureKind::Transport).with_source(source)
-            })?
-        {
+        if !runtime.owns_connection(&rpc).await.map_err(|source| {
+            failure(operation, ProviderFailureKind::Transport).with_source(source)
+        })? {
             return Ok(None);
         }
         if !amounts.is_empty() {
@@ -200,12 +194,9 @@ async fn read_codex_quota(
         reply = rpc.method_request(method, (), operation).await?;
     }
     match reply {
-        MethodReply::Answered(reply) => reply
-            .map(decode_codex_usage)
-            .map_err(|source| {
-                failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol)
-                    .with_source(source)
-            }),
+        MethodReply::Answered(reply) => reply.map(decode_codex_usage).map_err(|source| {
+            failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol).with_source(source)
+        }),
         MethodReply::UnknownMethod | MethodReply::UsageUnavailable => Ok(None),
         MethodReply::LegacyUsageParameters | MethodReply::InvalidUsageThread => {
             Err(failure(operation, ProviderFailureKind::Protocol))

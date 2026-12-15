@@ -1,8 +1,8 @@
-use forge_harness::error::{Context, Result};
 use forge_buffer::identity::{DocumentId, ViewId};
 use forge_diff::{cache::CacheLimits, engine::DiffEngine};
 use forge_git::store::RepositoryStore;
 use forge_harness::buffer::session::PresentationRequest;
+use forge_harness::error::{Context, Result};
 use forge_harness::generation::{
     BackgroundContext, BackgroundManager, BackgroundPresentation, BackgroundRequest,
     BackgroundTimelineRequest, TextGenerationConfig,

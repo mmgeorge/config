@@ -729,7 +729,7 @@ impl DeclarationDesign {
         for (path, file) in &self.baseline {
             validate_path(path)?;
             super::analysis::validated(path, &file.text)
-            .with_context(|| format!("validate baseline {path}"))?;
+                .with_context(|| format!("validate baseline {path}"))?;
         }
         for path in self.proposed_source.keys() {
             validate_path(path)?;
@@ -761,7 +761,7 @@ impl DeclarationDesign {
             );
             for (path, text) in &parsed.proposed {
                 super::analysis::validated(path, text)
-                .with_context(|| format!("validate {path}"))?;
+                    .with_context(|| format!("validate {path}"))?;
             }
             for (path, calls) in &parsed.proposed_calls {
                 let text = parsed
@@ -875,11 +875,12 @@ impl DeclarationDesign {
                     }
                 }
                 Err(error) => {
-                    let (line, reason) =
-                        match error.kind() {
-                            crate::PlanError::Structure(structure) => (structure.line, structure.message.clone()),
-                            _ => (1, format!("{error:#}")),
-                        };
+                    let (line, reason) = match error.kind() {
+                        crate::PlanError::Structure(structure) => {
+                            (structure.line, structure.message.clone())
+                        }
+                        _ => (1, format!("{error:#}")),
+                    };
                     diagnostic.push(crate::declaration::DeclarationDiagnostic {
                         path: path.clone(),
                         line: u32::try_from(line)?,

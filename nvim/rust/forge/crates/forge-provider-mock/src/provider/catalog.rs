@@ -218,9 +218,15 @@ impl MockProvider {
                 source_path: None,
                 name: launch.name.clone(),
                 transport: match &launch.transport {
-                    session::McpTransport::Stdio { .. } => forge_provider_api::catalog::McpTransportKind::Stdio,
-                    session::McpTransport::Http { .. } => forge_provider_api::catalog::McpTransportKind::Http,
-                    session::McpTransport::Sse { .. } => forge_provider_api::catalog::McpTransportKind::Sse,
+                    session::McpTransport::Stdio { .. } => {
+                        forge_provider_api::catalog::McpTransportKind::Stdio
+                    }
+                    session::McpTransport::Http { .. } => {
+                        forge_provider_api::catalog::McpTransportKind::Http
+                    }
+                    session::McpTransport::Sse { .. } => {
+                        forge_provider_api::catalog::McpTransportKind::Sse
+                    }
                 },
                 enabled: true,
                 status: forge_provider_api::catalog::McpStatus::Connected,

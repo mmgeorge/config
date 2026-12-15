@@ -1,6 +1,6 @@
 //! Read saved Thought activity from its owning rows and immutable stream references.
 
-use crate::{Result};
+use crate::Result;
 use crate::bail;
 use forge_provider_api::CompactionState;
 use rusqlite::{Connection, Row, ToSql};

@@ -1,6 +1,6 @@
 //! Store execution workflow evidence under the plan that owns the run.
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};

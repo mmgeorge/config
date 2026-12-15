@@ -65,52 +65,56 @@ impl SqliteStore {
         let detail = crate::codec::to_string(event)?;
         let writer = self.connection.writer(&self.data_root)?;
 
-        writer.commit_borrowed(
-            WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                notice::insert_row(
-                    transaction,
-                    notice::NoticeRowWrite {
-                        owner: notice_owner,
-                        item_id: Some(&key),
-                        detail_json: Some(&detail),
-                        display_at_ms,
-                        heading: "",
-                        body: None,
-                        kind: notice::NoticeKind::Status(notice::StatusNotice::ApprovalDecision),
-                    },
-                )?;
-                let Some((call, turn_id)) = item.as_ref().zip(local_turn_id) else {
-                    return Ok(());
-                };
-                if let Some(diagnostic) = tool_outcome::approval_line(event) {
-                    let diagnostic = tool_outcome::timed_out(exchange, call)
-                        .map_or(diagnostic, tool_outcome::timeout_line);
-                    ToolOwner {
-                        display: super::super::tool::DISPLAY,
-                        turn: TurnOwner {
-                            session_id,
-                            exchange_id: &exchange.id,
-                            turn_id,
-                        },
-                        item_id: call.id,
-                    }
-                    .retain_diagnostic(transaction, &diagnostic)?;
-                }
-                if let Some(resolution) = timeout {
-                    let detail = tool_outcome::approval_timeout_body(exchange, call)?;
-                    notice::record_approval_timeout(
+        writer
+            .commit_borrowed(
+                WriteScope::Session(exchange.session_id.clone()),
+                |transaction| {
+                    notice::insert_row(
                         transaction,
-                        notice_owner,
-                        resolution.request_id.as_str(),
-                        display_at_ms,
-                        tool_outcome::APPROVAL_TIMEOUT_HEADING,
-                        &detail,
+                        notice::NoticeRowWrite {
+                            owner: notice_owner,
+                            item_id: Some(&key),
+                            detail_json: Some(&detail),
+                            display_at_ms,
+                            heading: "",
+                            body: None,
+                            kind: notice::NoticeKind::Status(
+                                notice::StatusNotice::ApprovalDecision,
+                            ),
+                        },
                     )?;
-                }
-                Ok(())
-            },
-        ).map_err(crate::HarnessError::from)
+                    let Some((call, turn_id)) = item.as_ref().zip(local_turn_id) else {
+                        return Ok(());
+                    };
+                    if let Some(diagnostic) = tool_outcome::approval_line(event) {
+                        let diagnostic = tool_outcome::timed_out(exchange, call)
+                            .map_or(diagnostic, tool_outcome::timeout_line);
+                        ToolOwner {
+                            display: super::super::tool::DISPLAY,
+                            turn: TurnOwner {
+                                session_id,
+                                exchange_id: &exchange.id,
+                                turn_id,
+                            },
+                            item_id: call.id,
+                        }
+                        .retain_diagnostic(transaction, &diagnostic)?;
+                    }
+                    if let Some(resolution) = timeout {
+                        let detail = tool_outcome::approval_timeout_body(exchange, call)?;
+                        notice::record_approval_timeout(
+                            transaction,
+                            notice_owner,
+                            resolution.request_id.as_str(),
+                            display_at_ms,
+                            tool_outcome::APPROVAL_TIMEOUT_HEADING,
+                            &detail,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(crate::HarnessError::from)
     }
 }
 

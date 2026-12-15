@@ -1,5 +1,5 @@
 //! Store indexed plan metadata, revision identities and execution evidence.
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use forge_plan::PlanState;
 use rusqlite::{Connection, OptionalExtension, params};

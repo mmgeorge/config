@@ -1,9 +1,9 @@
 //! Read admission facts without hydrating a conversation.
+use crate::Result;
 use crate::{
     identity::{read_id, read_optional_id},
     state_code::StateCode,
 };
-use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 #[derive(Default, PartialEq)]

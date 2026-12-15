@@ -93,8 +93,11 @@ impl ClaudeProvider {
                 Ok(ended) => Some(ended),
                 Err(error) => {
                     session.state.finish_compaction().await;
-                    let cause = failure(ProviderOperation::ThreadCompact, ProviderFailureKind::Protocol)
-                        .with_source(error);
+                    let cause = failure(
+                        ProviderOperation::ThreadCompact,
+                        ProviderFailureKind::Protocol,
+                    )
+                    .with_source(error);
                     session.invalidate(cause.clone()).await;
                     return Err(cause);
                 }

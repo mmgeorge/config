@@ -94,10 +94,9 @@ pub(super) async fn apply(
             },
         )?,
         Err(
-            error
-                @ (ExecuteCommandError::OutcomeUncommitted
-                | ExecuteCommandError::OutcomeUncommittedWithCause(_)
-                | ExecuteCommandError::ObservationLost),
+            error @ (ExecuteCommandError::OutcomeUncommitted
+            | ExecuteCommandError::OutcomeUncommittedWithCause(_)
+            | ExecuteCommandError::ObservationLost),
         ) => Response::success(
             request.id,
             Receipt::Compact {

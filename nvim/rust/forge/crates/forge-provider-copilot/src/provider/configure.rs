@@ -1,21 +1,21 @@
 //! Apply model and resource changes to an idle binding.
 
+use super::CopilotProvider;
+use super::callbacks::NativeCallbackRouter;
+use super::profile::make_profile;
 use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
-use forge_provider_api::{
-    ConfiguredSession, SessionConfiguration, SessionHistory, ProviderError, ProviderFailure,
-    ProviderFailureKind, ProviderOperation,
-};
 use forge_provider_api::control::ProviderTools;
 use forge_provider_api::generation::ReasoningSelection;
 use forge_provider_api::permissions::ProviderPermissions;
 use forge_provider_api::session::{BindingId, ModelSelection};
+use forge_provider_api::{
+    ConfiguredSession, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    SessionConfiguration, SessionHistory,
+};
 use forge_provider_runtime::error::failure;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use super::callbacks::NativeCallbackRouter;
-use super::CopilotProvider;
-use super::profile::make_profile;
 use tokio::sync::Mutex;
 
 impl CopilotProvider {

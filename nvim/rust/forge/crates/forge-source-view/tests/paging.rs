@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use forge_source_view::error::Result;
 use forge_buffer::{
     block::TextPosition,
     delivery::BodyState,
@@ -9,6 +8,7 @@ use forge_buffer::{
 };
 use forge_diff::{cache::CacheLimits, engine::DiffEngine};
 use forge_git::store::RepositoryStore;
+use forge_source_view::error::Result;
 use forge_source_view::source_document::SourceDocumentService;
 use forge_syntax::syntax::SourceAnalysis;
 

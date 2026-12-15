@@ -266,7 +266,8 @@ pub(super) async fn turn_steer(
     let cleanup_binding = binding.clone();
     let payload = (binding.clone(), request.identity());
     let worker_context = context.clone();
-    adapter.operations
+    adapter
+        .operations
         .steer
         .observe(
             context,

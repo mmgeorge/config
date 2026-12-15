@@ -167,7 +167,12 @@ fn detailed_logs_exclude_bodies_isolate_sessions_and_redact_credentials() {
     assert!(!contents.contains("credential-value") && !contents.contains("header-value"));
     assert!(!contents.contains("other conversation"));
     trace.configure(LogLevel::None).unwrap();
-    record(&trace, "session-a", "model.sent", ModelText { text: "disabled" });
+    record(
+        &trace,
+        "session-a",
+        "model.sent",
+        ModelText { text: "disabled" },
+    );
     assert_eq!(
         contents,
         std::fs::read_to_string(trace.session_status("session-a").path).unwrap()

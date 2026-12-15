@@ -113,8 +113,8 @@ impl CopilotClient {
                     working_directory: Some(workspace.to_owned()),
                 }),
             )
-                .await
-                .context("discover configured Copilot MCP servers")?;
+            .await
+            .context("discover configured Copilot MCP servers")?;
             let mut servers = discovery
                 .servers
                 .into_iter()
@@ -163,10 +163,10 @@ impl CopilotClient {
                     to_event_id: checkpoint,
                 }),
             )
-                .await
-                .context("fork Copilot session")?
-                .session_id
-                .to_string())
+            .await
+            .context("fork Copilot session")?
+            .session_id
+            .to_string())
         }
         .await;
         result.map_err(|error| {
@@ -192,15 +192,17 @@ impl CopilotClient {
             |cursor| async move {
                 crate::transport::request::typed(
                     "sessions.readPersistedEvents",
-                    self.inner.rpc().sessions().read_persisted_events(SessionsReadPersistedEventsRequest {
-                        session_id: SessionId::new(session_id),
-                        cursor,
-                        direction: Some(EventsReadDirection::Forward),
-                        max: Some(100),
-                    }),
+                    self.inner.rpc().sessions().read_persisted_events(
+                        SessionsReadPersistedEventsRequest {
+                            session_id: SessionId::new(session_id),
+                            cursor,
+                            direction: Some(EventsReadDirection::Forward),
+                            max: Some(100),
+                        },
+                    ),
                 )
-                    .await
-                    .map_err(|error| transport_failure(ProviderOperation::ThreadFork, error))
+                .await
+                .map_err(|error| transport_failure(ProviderOperation::ThreadFork, error))
             },
         )
         .await
@@ -223,8 +225,8 @@ impl CopilotSession {
                     ..crate::transport::request::history_page(cursor)
                 }),
             )
-                .await
-                .map_err(|error| transport_failure(operation, error))
+            .await
+            .map_err(|error| transport_failure(operation, error))
         })
         .await
     }
@@ -288,14 +290,15 @@ impl CopilotSession {
                 (Ok(()), result) | (result, Ok(())) => result,
             };
         }
-        let native = crate::transport::request::typed("session.disconnect", self.inner.disconnect())
-            .await
-            .map_err(|error| {
-                transport_failure(
-                    forge_provider_api::error::ProviderOperation::TurnInterrupt,
-                    error,
-                )
-            });
+        let native =
+            crate::transport::request::typed("session.disconnect", self.inner.disconnect())
+                .await
+                .map_err(|error| {
+                    transport_failure(
+                        forge_provider_api::error::ProviderOperation::TurnInterrupt,
+                        error,
+                    )
+                });
         match (intake, native) {
             (Err(cause), Err(cleanup)) => Err(ProviderError::PreparationCleanup {
                 cause: Box::new(cause),
@@ -314,10 +317,13 @@ impl CopilotSession {
     ) -> Result<Withdrawal, ProviderError> {
         let response = crate::transport::request::typed(
             "session.queue.withdrawMessage",
-            self.inner.rpc().queue().withdraw_message(QueueWithdrawMessageRequest {
-                message_id: message,
-                expected_prompt: prompt,
-            }),
+            self.inner
+                .rpc()
+                .queue()
+                .withdraw_message(QueueWithdrawMessageRequest {
+                    message_id: message,
+                    expected_prompt: prompt,
+                }),
         )
         .await;
         match response {
@@ -347,20 +353,20 @@ impl CopilotSession {
             "session.abort",
             self.inner.rpc().abort(AbortRequest::default()),
         )
-            .await
-            .map_err(|error| {
-                ProviderError::from_failure(
-                    forge_provider_api::ProviderFailure::new(
-                        forge_provider_api::ProviderOperation::TurnInterrupt,
-                        forge_provider_api::ProviderFailureKind::Transport,
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Interruption,
-                        forge_provider_api::FailureDisposition::Uncertain,
-                    ),
-                    super::error::sdk_message(&error).map(str::to_owned),
+        .await
+        .map_err(|error| {
+            ProviderError::from_failure(
+                forge_provider_api::ProviderFailure::new(
+                    forge_provider_api::ProviderOperation::TurnInterrupt,
+                    forge_provider_api::ProviderFailureKind::Transport,
                 )
-            })?;
+                .at_phase(
+                    forge_provider_api::ProviderPhase::Interruption,
+                    forge_provider_api::FailureDisposition::Uncertain,
+                ),
+                super::error::sdk_message(&error).map(str::to_owned),
+            )
+        })?;
         if !result.success {
             return Err(ProviderError::from_failure(
                 forge_provider_api::ProviderFailure::new(
@@ -384,8 +390,7 @@ impl CopilotSession {
         let snapshot = super::operation::wait(crate::transport::request::typed(
             "session.plan.readSqlTodosWithDependencies",
             self.inner.rpc().plan().read_sql_todos_with_dependencies(),
-        )
-        )
+        ))
         .await?
         .map_err(|error| transport_failure(operation, error))?;
         crate::events::decode::todos(snapshot.rows)
@@ -397,24 +402,28 @@ impl CopilotSession {
         &self,
     ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
-        let inventory = crate::task::parse_snapshot(tasks.tasks.iter().map(crate::transport::wire::fields))
-            .map_err(|error| {
-                forge_provider_api::ProviderFailure::terminal_inventory(
-                    forge_provider_api::ProviderOperation::TerminalList,
-                    error,
-                )
-            })?;
+        let inventory =
+            crate::task::parse_snapshot(tasks.tasks.iter().map(crate::transport::wire::fields))
+                .map_err(|error| {
+                    forge_provider_api::ProviderFailure::terminal_inventory(
+                        forge_provider_api::ProviderOperation::TerminalList,
+                        error,
+                    )
+                })?;
         Ok(inventory)
     }
 
     /// Refresh native liveness before reading task rows for display or cancellation.
     async fn native_terminal_tasks(&self) -> Result<TaskList, ProviderError> {
         self.ensure_healthy()?;
-        crate::transport::request::typed("session.tasks.refresh", self.inner.rpc().tasks().refresh())
-            .await
-            .map_err(|error| {
-                transport_failure(forge_provider_api::ProviderOperation::TerminalList, error)
-            })?;
+        crate::transport::request::typed(
+            "session.tasks.refresh",
+            self.inner.rpc().tasks().refresh(),
+        )
+        .await
+        .map_err(|error| {
+            transport_failure(forge_provider_api::ProviderOperation::TerminalList, error)
+        })?;
         crate::transport::request::typed("session.tasks.list", self.inner.rpc().tasks().list())
             .await
             .map_err(|error| {
@@ -425,14 +434,15 @@ impl CopilotSession {
     /// Stop every detached shell before closing the entire binding.
     pub async fn terminate_all(&self) -> Result<(), ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
-        let identities =
-            crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::transport::wire::fields))
-                .map_err(|error| {
-                    forge_provider_api::ProviderFailure::terminal_inventory(
-                        forge_provider_api::ProviderOperation::TerminalTerminate,
-                        error,
-                    )
-                })?;
+        let identities = crate::task::copilot_task_identities(
+            tasks.tasks.iter().map(crate::transport::wire::fields),
+        )
+        .map_err(|error| {
+            forge_provider_api::ProviderFailure::terminal_inventory(
+                forge_provider_api::ProviderOperation::TerminalTerminate,
+                error,
+            )
+        })?;
         for id in identities {
             self.terminate_terminal(id.as_str()).await?;
         }
@@ -456,16 +466,17 @@ impl CopilotSession {
     ) -> Result<(), ProviderError> {
         crate::transport::request::typed(
             "session.model.switchTo",
-            self.inner.set_model(model, Some(model_options(effort, context)?)),
+            self.inner
+                .set_model(model, Some(model_options(effort, context)?)),
         )
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                transport_failure(
-                    forge_provider_api::error::ProviderOperation::ThreadConfigure,
-                    error,
-                )
-            })
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            transport_failure(
+                forge_provider_api::error::ProviderOperation::ThreadConfigure,
+                error,
+            )
+        })
     }
 
     /// Confirm that an idle configuration update applied instead of accepting a queued switch.
@@ -486,13 +497,13 @@ impl CopilotSession {
                 ..Default::default()
             }),
         )
-            .await
-            .map_err(|error| {
-                transport_failure(
-                    forge_provider_api::ProviderOperation::ThreadConfigure,
-                    error,
-                )
-            })?;
+        .await
+        .map_err(|error| {
+            transport_failure(
+                forge_provider_api::ProviderOperation::ThreadConfigure,
+                error,
+            )
+        })?;
         confirm_model_switch(model, &result)
     }
     pub async fn skills(&self) -> Result<Vec<SkillDefinition>, ProviderError> {
@@ -501,8 +512,8 @@ impl CopilotSession {
                 "session.skills.list",
                 self.inner.rpc().skills().list(),
             )
-                .await
-                .context("list Copilot skills")?;
+            .await
+            .context("list Copilot skills")?;
             Ok(skill_list
                 .skills
                 .into_iter()
@@ -587,14 +598,17 @@ impl CopilotSession {
         context.check_admission(OPERATION)?;
         let reply = crate::transport::request::typed(
             "session.metadata.contextInfo",
-            self.inner.rpc().metadata().context_info(MetadataContextInfoRequest {
-                output_token_limit: 0,
-                prompt_token_limit: 0,
-                provider_id: None,
-                selected_model: None,
-            }),
+            self.inner
+                .rpc()
+                .metadata()
+                .context_info(MetadataContextInfoRequest {
+                    output_token_limit: 0,
+                    prompt_token_limit: 0,
+                    provider_id: None,
+                    selected_model: None,
+                }),
         )
-            .await;
+        .await;
         match reply {
             Ok(reply) => reply
                 .context_info
@@ -611,9 +625,12 @@ impl CopilotSession {
         let mcp = rpc.mcp();
         let metadata = rpc.metadata();
         let (tools, attribution) = tokio::join!(
-            crate::transport::request::typed("session.mcp.listTools", mcp.list_tools(McpListToolsRequest {
-                server_name: row.name.clone()
-            })),
+            crate::transport::request::typed(
+                "session.mcp.listTools",
+                mcp.list_tools(McpListToolsRequest {
+                    server_name: row.name.clone()
+                })
+            ),
             crate::transport::request::typed(
                 "session.metadata.getContextAttribution",
                 metadata.get_context_attribution(),
@@ -672,9 +689,12 @@ impl CopilotSession {
             )?;
             let result = crate::transport::request::typed(
                 "session.tasks.cancel",
-                self.inner.rpc().tasks().cancel(github_copilot_sdk::rpc::TasksCancelRequest { id: id.into() }),
+                self.inner
+                    .rpc()
+                    .tasks()
+                    .cancel(github_copilot_sdk::rpc::TasksCancelRequest { id: id.into() }),
             )
-                .await?;
+            .await?;
             crate::failure::ensure!(
                 result.cancelled,
                 "Background terminal could not be cancelled"
@@ -694,11 +714,14 @@ impl CopilotSession {
     }
     /// Capture a durable event anchor before sending, independently of process-local cursors.
     pub async fn delivery_boundary(&self) -> Result<(String, Option<String>), ProviderError> {
-        let tail = crate::transport::request::typed("session.eventLog.tail", self.inner.rpc().event_log().tail())
-            .await
-            .map_err(|error| {
-                transport_failure(forge_provider_api::ProviderOperation::TurnStart, error)
-            })?;
+        let tail = crate::transport::request::typed(
+            "session.eventLog.tail",
+            self.inner.rpc().event_log().tail(),
+        )
+        .await
+        .map_err(|error| {
+            transport_failure(forge_provider_api::ProviderOperation::TurnStart, error)
+        })?;
         let history = crate::transport::request::typed(
             "session.eventLog.read",
             self.inner.rpc().event_log().read(EventLogReadRequest {
@@ -712,10 +735,10 @@ impl CopilotSession {
                 wait_ms: Some(0),
             }),
         )
-            .await
-            .map_err(|error| {
-                transport_failure(forge_provider_api::ProviderOperation::TurnStart, error)
-            })?;
+        .await
+        .map_err(|error| {
+            transport_failure(forge_provider_api::ProviderOperation::TurnStart, error)
+        })?;
         if history.cursor_status != EventsCursorStatus::Ok {
             return Err(native_failure(
                 forge_provider_api::ProviderOperation::TurnStart,
@@ -756,8 +779,8 @@ impl CopilotSession {
                         wait_ms: Some(0),
                     }),
                 )
-                    .await
-                    .context("check exact cancelled input before native truncation")?;
+                .await
+                .context("check exact cancelled input before native truncation")?;
                 crate::failure::ensure!(
                     history.cursor_status == EventsCursorStatus::Ok,
                     "Copilot retraction boundary expired"
@@ -770,7 +793,10 @@ impl CopilotSession {
                     crate::failure::ensure!(
                         !found
                             && event.id == event_id
-                            && crate::transport::wire::fields::<crate::transport::wire::Identity>(&event.data).message_id
+                            && crate::transport::wire::fields::<crate::transport::wire::Identity>(
+                                &event.data
+                            )
+                            .message_id
                                 == Some(message_id.as_str()),
                         "Copilot retraction would remove another input"
                     );
@@ -792,10 +818,13 @@ impl CopilotSession {
             super::operation::dispatch_for(forge_provider_api::ProviderOperation::InputRetract)?;
             let result = crate::transport::request::typed(
                 "session.history.truncate",
-                self.inner.rpc().history().truncate(HistoryTruncateRequest { event_id }),
+                self.inner
+                    .rpc()
+                    .history()
+                    .truncate(HistoryTruncateRequest { event_id }),
             )
-                .await
-                .context("rewind output-free Copilot turn")?;
+            .await
+            .context("rewind output-free Copilot turn")?;
             crate::failure::ensure!(
                 result.events_removed > 0,
                 "Copilot rewind removed no history events"
@@ -827,9 +856,12 @@ impl CopilotSession {
         super::operation::dispatch_for(OPERATION)?;
         let result = crate::transport::request::typed(
             "session.history.truncate",
-            self.inner.rpc().history().truncate(HistoryTruncateRequest { event_id }),
+            self.inner
+                .rpc()
+                .history()
+                .truncate(HistoryTruncateRequest { event_id }),
         )
-            .await;
+        .await;
         if result.is_err() || self.first_input_after(after).await?.is_some() {
             return Err(ProviderError::from_failure(
                 forge_provider_api::ProviderFailure::new(OPERATION, ProviderFailureKind::Transport)
@@ -874,8 +906,8 @@ impl CopilotSession {
                     wait_ms: Some(0),
                 }),
             )
-                .await
-                .map_err(|error| transport_failure(OPERATION, error))?;
+            .await
+            .map_err(|error| transport_failure(OPERATION, error))?;
             if history.cursor_status != EventsCursorStatus::Ok {
                 return Err(transport());
             }
@@ -943,21 +975,19 @@ impl CopilotSession {
                 },
                 native_compaction_result(native),
             )),
-            Err(error) if error.rpc_code().is_some() => {
-                Ok(compaction(
-                    CompactionState::Failed,
-                    forge_provider_api::compaction::CompactionResult {
-                        error: Some(forge_provider_api::ProviderFailure::new(
-                            OPERATION,
-                            forge_provider_api::ProviderFailureKind::Rejected,
-                        )),
-                        provider_explanation: super::error::sdk_message(&error).and_then(
-                            |reason| forge_provider_api::SanitizedMessage::new(reason.trim()).ok(),
-                        ),
-                        ..Default::default()
-                    },
-                ))
-            }
+            Err(error) if error.rpc_code().is_some() => Ok(compaction(
+                CompactionState::Failed,
+                forge_provider_api::compaction::CompactionResult {
+                    error: Some(forge_provider_api::ProviderFailure::new(
+                        OPERATION,
+                        forge_provider_api::ProviderFailureKind::Rejected,
+                    )),
+                    provider_explanation: super::error::sdk_message(&error).and_then(|reason| {
+                        forge_provider_api::SanitizedMessage::new(reason.trim()).ok()
+                    }),
+                    ..Default::default()
+                },
+            )),
             Err(error) => Err(transport_failure(OPERATION, error)),
         }
     }
@@ -970,8 +1000,8 @@ impl CopilotSession {
                     "session.skills.list",
                     self.inner.rpc().skills().list(),
                 )
-                    .await
-                    .context("inspect Copilot skill selection")?;
+                .await
+                .context("inspect Copilot skill selection")?;
                 for skill in loaded.skills.iter().filter(|skill| {
                     skill.enabled
                         && !selected
@@ -984,18 +1014,16 @@ impl CopilotSession {
                             name: skill.name.clone(),
                         }),
                     )
-                        .await
-                        .with_context(|| {
-                            format!("exclude unselected Copilot skill {}", skill.name)
-                        })?;
+                    .await
+                    .with_context(|| format!("exclude unselected Copilot skill {}", skill.name))?;
                 }
                 stage = "verify Copilot skill selection";
                 let loaded = crate::transport::request::typed(
                     "session.skills.list",
                     self.inner.rpc().skills().list(),
                 )
-                    .await
-                    .context("verify Copilot skill selection")?;
+                .await
+                .context("verify Copilot skill selection")?;
                 for skill in selected {
                     let enabled = loaded
                         .skills

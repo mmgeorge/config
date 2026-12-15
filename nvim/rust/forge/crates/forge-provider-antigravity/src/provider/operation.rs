@@ -42,12 +42,14 @@ impl<T: Clone> OperationRecord<T> {
 /// Retain the provider's complete typed operation namespace independently of observers.
 pub(super) struct AcpOperations {
     identities: Arc<IdentityRegistry>,
-    pub(super) open: Store<forge_provider_api::SessionRequestIdentity, forge_provider_api::OpenedSession>,
+    pub(super) open:
+        Store<forge_provider_api::SessionRequestIdentity, forge_provider_api::OpenedSession>,
     pub(super) configure: Store<
         (BindingId, forge_provider_api::SessionConfiguration),
         forge_provider_api::ConfiguredSession,
     >,
-    pub(super) fork: Store<forge_provider_api::SessionForkRequest, forge_provider_api::ProviderForkResult>,
+    pub(super) fork:
+        Store<forge_provider_api::SessionForkRequest, forge_provider_api::ProviderForkResult>,
     pub(super) compact: Store<
         (BindingId, forge_provider_api::CompactionRequest),
         forge_provider_api::CompactionResult,
@@ -58,7 +60,8 @@ pub(super) struct AcpOperations {
         (BindingId, forge_provider_api::CancelRequest),
         forge_provider_api::TurnInterruptResult,
     >,
-    pub(super) submit: Store<(BindingId, forge_provider_api::PromptRequestIdentity), InputAcceptance>,
+    pub(super) submit:
+        Store<(BindingId, forge_provider_api::PromptRequestIdentity), InputAcceptance>,
     pub(super) steer: Store<
         (BindingId, forge_provider_api::SteeringRequestIdentity),
         forge_provider_api::SteeringAcceptance,

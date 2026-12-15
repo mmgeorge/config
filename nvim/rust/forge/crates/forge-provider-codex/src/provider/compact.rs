@@ -6,10 +6,10 @@ use super::session::CodexBinding;
 use super::turn::{collect_settled_execution, publish_event};
 use crate::error::{combine_primary, failure};
 use crate::transport::requests;
-use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::BindingId;
+use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -65,11 +65,13 @@ impl CodexProvider {
                 }
             }
             session.sink.fail(events::EventDeliveryError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable
-                    .with_cause(
-                        "Codex compaction could not be collected",
-                        result.as_ref().expect_err("failure branch retains its error").clone(),
-                    ),
+                forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable.with_cause(
+                    "Codex compaction could not be collected",
+                    result
+                        .as_ref()
+                        .expect_err("failure branch retains its error")
+                        .clone(),
+                ),
             ));
             // The native reader can return interruption before the retained supervisor
             // selects its cleanup hook. Collect this binding's exclusive runtime here too.

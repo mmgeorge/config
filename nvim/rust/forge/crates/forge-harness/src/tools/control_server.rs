@@ -1,7 +1,7 @@
 use super::ControlToolDefinition;
 use super::control_session::{ControlEndpoint, ControlReply};
-use crate::tools::mcp::{CallResult, Empty, Initialization, RequestId, Response};
 use crate::error::{Context, Result, ensure};
+use crate::tools::mcp::{CallResult, Empty, Initialization, RequestId, Response};
 use forge_provider_api::control::{ToolCall, ToolCallId, ToolOutcome};
 use forge_tools::ToolRequest;
 use serde::{Deserialize, Serialize};

@@ -1,7 +1,7 @@
 //! Retain advisory discovery observations separately from execution evidence.
 
-use crate::{DeclarationDesign, PlanTestChange};
 use crate::error::{Result, ensure};
+use crate::{DeclarationDesign, PlanTestChange};
 use forge_checks::DiscoveryInputs;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

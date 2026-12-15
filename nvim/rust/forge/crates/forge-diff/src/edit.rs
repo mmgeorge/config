@@ -104,7 +104,9 @@ impl PartialEq for EditError {
             | (Self::AmbiguousScope, Self::AmbiguousScope)
             | (Self::Overlap, Self::Overlap)
             | (Self::SizeOverflow, Self::SizeOverflow) => true,
-            (Self::Allocation(left), Self::Allocation(right)) => left.to_string() == right.to_string(),
+            (Self::Allocation(left), Self::Allocation(right)) => {
+                left.to_string() == right.to_string()
+            }
             (Self::Source(left), Self::Source(right)) => left.to_string() == right.to_string(),
             _ => false,
         }

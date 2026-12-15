@@ -284,8 +284,8 @@ impl Drop for Execution<'_> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::provider::PromptMode;
     use crate::error::Result;
+    use crate::provider::PromptMode;
 
     #[tokio::test]
     async fn task_replacement_invalidates_running_and_queued_goal_controls() -> Result<()> {
@@ -343,7 +343,9 @@ mod test {
         // scope check after the replacement, so it is refused by the replacement's name.
         assert!(running.is::<crate::task::StaleTask>(), "{running}");
         assert!(
-            queued.chain().any(|cause| cause.is::<crate::tools::invocation::TaskReplaced>()),
+            queued
+                .chain()
+                .any(|cause| cause.is::<crate::tools::invocation::TaskReplaced>()),
             "{queued}"
         );
         assert_eq!(
@@ -353,7 +355,9 @@ mod test {
         // A call admitted after it is refused by name, as an ordinary tool answer the turn survives.
         let refused = executor.execute(decoded.clone()).await.unwrap_err();
         assert!(
-            refused.chain().any(|cause| cause.is::<crate::tools::invocation::TaskReplaced>())
+            refused
+                .chain()
+                .any(|cause| cause.is::<crate::tools::invocation::TaskReplaced>())
                 && refused.to_string().contains("the goal \"Replacement\""),
             "{refused}"
         );

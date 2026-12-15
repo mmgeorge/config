@@ -709,7 +709,9 @@ impl SessionTaskController {
             })
         });
         match result {
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => {
+                Ok(false)
+            }
             result => result,
         }
     }
@@ -764,18 +766,26 @@ impl SessionTaskController {
                 .map(|acknowledged| acknowledged.unwrap_or(false)),
             // User control rotated the observation fence. The same task keeps the input identity,
             // so the acknowledgement commits under the task revision read above.
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) && receipt.names(&current) => store
-                .commit_task_change(
+            Err(error)
+                if matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
+                    && receipt.names(&current) =>
+            {
+                store.commit_task_change(
                     &self.session_id,
                     Some(&current.revision),
                     now_ms,
                     acknowledge,
-                ),
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => return Ok(false),
+                )
+            }
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => {
+                return Ok(false);
+            }
             Err(error) => return Err(error),
         };
         match result {
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => {
+                Ok(false)
+            }
             result => result,
         }
     }
@@ -1093,7 +1103,9 @@ impl SessionTaskController {
             })
         });
         match result {
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => {
+                Ok(false)
+            }
             result => result,
         }
     }
@@ -1881,7 +1893,9 @@ impl SessionTaskController {
         });
         match committed {
             Ok(result) => result.context("foreground failure unexpectedly reused a command"),
-            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(None),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -2369,7 +2383,9 @@ pub(super) fn goal_view(task: &super::active::TaskSnapshot) -> Result<super::Goa
             observed_checkpoint: execution.record.observed_checkpoint.clone(),
             reported_status: None,
         },
-        WorkflowSnapshot::Plan { .. } => crate::error::bail!("goal evidence requires Goal or Execute"),
+        WorkflowSnapshot::Plan { .. } => {
+            crate::error::bail!("goal evidence requires Goal or Execute")
+        }
     })
 }
 

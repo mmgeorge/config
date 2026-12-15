@@ -1,5 +1,5 @@
-use crate::input::InputMessage;
 use crate::error::Result;
+use crate::input::InputMessage;
 pub(crate) use forge_harness_storage::pending_messages::*;
 
 impl crate::storage::SqliteStore {

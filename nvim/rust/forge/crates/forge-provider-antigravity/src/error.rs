@@ -97,7 +97,9 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
                 Some(AcpRemoteFailure::AuthenticationRequired) => {
                     ProviderFailureKind::Authentication
                 }
-                Some(AcpRemoteFailure::Rejected) if operation == ProviderOperation::ThreadConfigure => {
+                Some(AcpRemoteFailure::Rejected)
+                    if operation == ProviderOperation::ThreadConfigure =>
+                {
                     ProviderFailureKind::Protocol
                 }
                 Some(AcpRemoteFailure::RequestCancelled | AcpRemoteFailure::Rejected) => {
@@ -223,18 +225,25 @@ mod startup_diagnostic_tests {
             panic!("both collection failures remain independent");
         };
         assert_eq!(secondary.len(), 3);
-        assert!(std::error::Error::source(primary.as_ref())
-            .is_some_and(|source| source.downcast_ref::<std::io::Error>().is_some()));
-        assert!(std::error::Error::source(&secondary[0])
-            .is_some_and(|source| source.downcast_ref::<tokio::task::JoinError>().is_some()));
-        assert!(std::error::Error::source(&secondary[1])
-            .is_some_and(|source| {
+        assert!(
+            std::error::Error::source(primary.as_ref())
+                .is_some_and(|source| source.downcast_ref::<std::io::Error>().is_some())
+        );
+        assert!(
+            std::error::Error::source(&secondary[0])
+                .is_some_and(|source| source.downcast_ref::<tokio::task::JoinError>().is_some())
+        );
+        assert!(
+            std::error::Error::source(&secondary[1]).is_some_and(|source| {
                 source
                     .downcast_ref::<agent_client_protocol::Error>()
                     .is_some()
-            }));
-        assert!(std::error::Error::source(&secondary[2])
-            .is_some_and(|source| source.downcast_ref::<tokio::task::JoinError>().is_some()));
+            })
+        );
+        assert!(
+            std::error::Error::source(&secondary[2])
+                .is_some_and(|source| source.downcast_ref::<tokio::task::JoinError>().is_some())
+        );
         let display = error.to_string();
         assert!(!display.contains("private process path"), "{display}");
         assert!(!display.contains("private reader detail"), "{display}");
@@ -245,11 +254,9 @@ mod startup_diagnostic_tests {
     /// Preserve internal callback classification across the ACP driver boundary.
     #[test]
     fn callback_error_retains_provider_classification() {
-        let callback = ProviderError::failure(
-            ProviderOperation::TurnStart,
-            ProviderFailureKind::Rejected,
-        )
-        .with_source(std::io::Error::other("private callback detail"));
+        let callback =
+            ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+                .with_source(std::io::Error::other("private callback detail"));
         let error = acp(
             AcpConnectionError::Callback(Box::new(callback)),
             ProviderOperation::TurnStart,

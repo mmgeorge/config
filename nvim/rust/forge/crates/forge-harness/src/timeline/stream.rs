@@ -3683,7 +3683,10 @@ impl TimelineStream {
                         operation.push(TimelineOperation::Replace { index, entry });
                     }
                 } else if !settled_owner && !self.removed_exchange.contains(owner) {
-                    crate::error::bail!("check event owner is absent from the timeline: {}", run.id);
+                    crate::error::bail!(
+                        "check event owner is absent from the timeline: {}",
+                        run.id
+                    );
                 }
             } else {
                 let entry = TimelineEntry::Checks {
@@ -4152,9 +4155,11 @@ mod test {
             })?
         );
         let receipt = source.commit_finish(ExchangeOutcome::Complete, 90, |source, receipt| {
-            Ok::<_, crate::HarnessError>(receipt
-                .expect("ordinary managed completion")
-                .child_projection(source, 0, edits, None))
+            Ok::<_, crate::HarnessError>(
+                receipt
+                    .expect("ordinary managed completion")
+                    .child_projection(source, 0, edits, None),
+            )
         })?;
         let TimelineEntry::Status { agents, .. } = &mut stream.entry_list[1] else {
             unreachable!("retained status");

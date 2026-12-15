@@ -1,10 +1,10 @@
 //! Read usage and token credit details for the requested session.
 
+use super::{CopilotProvider, InterruptedResource};
 use crate::error::native_failure;
-use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
 use forge_provider_api::usage::{NativeUsageBreakdown, ProviderUsage};
-use super::{InterruptedResource, CopilotProvider};
+use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
 
 impl CopilotProvider {
     pub(super) async fn read_copilot_usage(
@@ -58,7 +58,10 @@ impl CopilotProvider {
                     })?;
                 let mut breakdown = crate::usage::breakdown(metrics);
                 if include_token_credits
-                    && let Ok(split) = crate::usage::token_credits(&client.inner, id).await { breakdown.token_credits = split }
+                    && let Ok(split) = crate::usage::token_credits(&client.inner, id).await
+                {
+                    breakdown.token_credits = split
+                }
                 Ok(Some(breakdown))
             },
         )

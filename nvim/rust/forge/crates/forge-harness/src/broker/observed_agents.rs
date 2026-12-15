@@ -1,7 +1,7 @@
 //! Route provider diagnostics independently of native child execution.
 use super::{AppliedProviderEvent, HarnessBroker, SessionUpdate};
-use crate::provider::{HarnessEvent, ScopeOwner};
 use crate::error::Result;
+use crate::provider::{HarnessEvent, ScopeOwner};
 use forge_provider_api::ProviderEvent;
 
 impl HarnessBroker {

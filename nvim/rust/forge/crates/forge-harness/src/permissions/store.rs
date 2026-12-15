@@ -221,7 +221,8 @@ fn permission_writer_lock(path: &Path) -> Result<fs::File> {
     crate::storage::exclusive_file_lock(
         &path.with_extension("json.lock"),
         "permission document writer",
-    ).map_err(crate::HarnessError::from)
+    )
+    .map_err(crate::HarnessError::from)
 }
 
 /// Read and validate the document on disk, or `None` when no document exists yet.

@@ -27,7 +27,6 @@ use forge_git::{
     },
 };
 use forge_syntax::{
-    source::Representation,
     syntax::{HighlightedSource, ParseRequest, SourceAnalysis},
     workers::WorkPriority,
 };
@@ -44,6 +43,16 @@ use crate::{
 };
 
 const OPEN_STAGE_DEADLINE: Duration = Duration::from_secs(8);
+
+pub(crate) enum LoadedBody {
+    Text(
+        forge_diff::cache::AnalysisHandle,
+        Option<HighlightedSource>,
+        Option<HighlightedSource>,
+        Option<String>,
+    ),
+    Summary(String),
+}
 
 #[derive(Debug, Serialize)]
 pub struct BodyDelivery {
@@ -480,6 +489,8 @@ impl StatusService {
             }
             let stats = if file.section == StatusSection::Staged {
                 observed.change.staged_stats
+            } else if observed.change.unstaged_stats == LineStats::Lfs {
+                LineStats::Lfs
             } else if observed.worktree == file.stamp {
                 file.worktree_count = observed.worktree_count;
                 observed.change.unstaged_stats
@@ -489,9 +500,13 @@ impl StatusService {
             let (stats, suffix) = match stats {
                 LineStats::Exact { added, deleted } => (
                     StatusStatistics::Exact { added, deleted },
-                    Some(line_count_suffix(added, deleted)),
+                    Some(line_count_suffix(added, deleted).into()),
                 ),
                 LineStats::Unknown => (StatusStatistics::Unknown, None),
+                LineStats::Lfs => (
+                    StatusStatistics::Lfs,
+                    Some(forge_diff_view::file_header::FileSummary::Lfs.chunks()),
+                ),
             };
             result.push(FileCount {
                 target,
@@ -946,12 +961,13 @@ impl StatusService {
                 "status demand document closed"
             );
             document = owner.lock().await;
-            let statistics = loaded.as_ref().ok().and_then(|(analysis, _, _, _)| {
-                let source = analysis.source();
-                if source.old.identity().representation == Representation::DisplayOnly
-                    || source.new.identity().representation == Representation::DisplayOnly
-                {
+            let statistics = loaded.as_ref().ok().and_then(|loaded| {
+                let LoadedBody::Text(analysis, _, _, _) = loaded else {
                     return None;
+                };
+                let source = analysis.source();
+                if source.display_only() {
+                    return Some(LineStats::Lfs);
                 }
                 let counts = analysis.line_counts();
                 Some(LineStats::Exact {
@@ -973,7 +989,10 @@ impl StatusService {
                 "status demand was superseded"
             );
             match loaded {
-                Ok((analysis, old_syntax, new_syntax, diagnostic)) => {
+                Ok(LoadedBody::Summary(summary)) => {
+                    file.projection = crate::document::SourceProjection::Summary(summary)
+                }
+                Ok(LoadedBody::Text(analysis, old_syntax, new_syntax, diagnostic)) => {
                     if let Some(statistics) = statistics {
                         file.retain_statistics(statistics);
                     }
@@ -1646,8 +1665,10 @@ impl StatusService {
             BodyState::Ready | BodyState::Unavailable(_) | BodyState::Failed(_)
         ) {
             let patch = if !file.notice_delivered {
-                match &file.projection.state() {
-                    BodyState::Unavailable(diagnostic) | BodyState::Failed(diagnostic) => {
+                match &file.projection {
+                    crate::document::SourceProjection::Summary(diagnostic)
+                    | crate::document::SourceProjection::Unavailable(diagnostic)
+                    | crate::document::SourceProjection::Failed(diagnostic) => {
                         let block = label(
                             BlockId(document.next_id("notice")?),
                             &diagnostic.replace(['\n', '\r'], " "),
@@ -1677,28 +1698,40 @@ impl StatusService {
         section: StatusSection,
         prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
         projected: Option<&crate::mutation::ProjectedIndex>,
-    ) -> Result<(
-        forge_diff::cache::AnalysisHandle,
-        Option<HighlightedSource>,
-        Option<HighlightedSource>,
-        Option<String>,
-    )> {
+    ) -> Result<LoadedBody> {
         let generation = repository.generation();
-        if !repository
-            .lfs_paths(&self.store, record.source_paths().cloned().collect())
-            .await?
-            .value
-            .is_empty()
+        if projected.is_some()
+            && !repository
+                .lfs_paths(&self.store, record.source_paths().cloned().collect())
+                .await?
+                .value
+                .is_empty()
         {
             return Err(forge_git::content::SourceUnavailable(
-                "Git LFS file: no diff or line counts".into(),
+                "LFS content awaits index settlement".into(),
             )
             .into());
         }
         let source = if let Some(projected) = projected {
             projected.sources(self, repository, section).await?.0
         } else {
-            crate::source::body_sources(&self.store, repository, record, section, prepared).await?
+            match crate::source::body_sources(&self.store, repository, record, section, prepared)
+                .await?
+            {
+                forge_diff::body::DiffContent::Text(source) => source,
+                forge_diff::body::DiffContent::Binary { before, after } => {
+                    return Ok(LoadedBody::Summary(
+                        forge_diff_view::file_header::binary_summary(Some((before, after))),
+                    ));
+                }
+                forge_diff::body::DiffContent::MissingPayload { before, after } => {
+                    return Err(forge_git::content::SourceUnavailable(format!(
+                        "LFS content not downloaded: {}",
+                        forge_diff_view::file_header::size_change(before, after)
+                    ))
+                    .into());
+                }
+            }
         };
         let (old_syntax, new_syntax, diagnostic) =
             if let Some(language) = crate::source::diff_language(&record.path, &source) {
@@ -1748,7 +1781,9 @@ impl StatusService {
             projected.is_some() || generation == repository.generation(),
             "status body source generation changed"
         );
-        Ok((analysis, old_syntax, new_syntax, diagnostic))
+        Ok(LoadedBody::Text(
+            analysis, old_syntax, new_syntax, diagnostic,
+        ))
     }
 }
 
