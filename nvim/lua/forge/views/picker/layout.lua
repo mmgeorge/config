@@ -5,6 +5,7 @@ local PickerLayout = {}
 ---@field first integer First one-based rendered row.
 ---@field last integer Last one-based rendered row, inclusive.
 ---@field spans? ForgePickerColumnSpan[] Byte spans attached to the first row.
+---@field key_start? integer First byte of an option shortcut.
 ---@field key_end? integer Exclusive byte end of an option shortcut.
 ---@field group? string Highlight group for content rows.
 ---@field priority? integer Highlight priority for content rows.
@@ -25,9 +26,6 @@ local PickerLayout = {}
 ---@field highlight_selected_text boolean Whether selection receives foreground styling.
 ---@field search_start? integer Rendered search editor anchor.
 ---@field input_start? integer Rendered input editor anchor.
----@field content_column? integer Zero-based display column of page content.
----@field content_width? integer Display width allocated to page content.
----@field body_start_by_line? table<integer, integer> Byte offset of page content on each composed row.
 ---@field [string] any Existing viewport, input, selection, and scrolling metadata.
 
 ---@class ForgePickerColumnSpan
@@ -373,7 +371,8 @@ function PickerLayout.build(page, selected_index, width, options)
       previous_section = option.section
     end
     local key = option.key and (option.key .. "  ") or ""
-    local prefix = "  " .. key
+    local gutter = option.pinned and " " or "  "
+    local prefix = gutter .. key
     prefix = prefix .. string.rep(" ", prefix_width - vim.fn.strdisplaywidth(prefix))
     local first = #lines + 1
     local values = option.columns or { option.label or "", option.detail or "" }
@@ -449,7 +448,8 @@ function PickerLayout.build(page, selected_index, width, options)
       append_content(lines, content_range, content_span_list, content, usable_width)
     end
     option_range[index] = { first = first, last = #lines }
-    primary_range[index] = { first = first, last = primary_last, spans = primary.spans, key_end = option.key and (2 + #option.key) }
+    primary_range[index] = { first = first, last = primary_last, spans = primary.spans,
+      key_start = option.key and #gutter, key_end = option.key and (#gutter + #option.key) }
     if primary_last < #lines then child_range[index] = { first = primary_last + 1, last = #lines } end
   end
   if #page.option_list == 0 then append(lines, wrap(page.empty_text or "No matching options.", usable_width, "  ")) end
@@ -595,7 +595,7 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
         local mapped = vim.deepcopy(range)
         mapped.first, mapped.last = first, final
         if not row_map[range.first] then
-          mapped.spans, mapped.key_end = nil, nil
+          mapped.spans, mapped.key_start, mapped.key_end = nil, nil, nil
         end
         projected[field][index] = mapped
       end

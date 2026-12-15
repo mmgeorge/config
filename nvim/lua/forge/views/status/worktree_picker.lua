@@ -72,7 +72,7 @@ local function option(entry, repository)
   if checkout.path == repository.source then name = name .. " (current)" end
   local upstream = revision.upstream
   local head = checkout.commit:sub(1, 7)
-  local remote = upstream and upstream.commit:sub(1, 7) or "—"
+  local remote = upstream and upstream.commit:sub(1, 7) or ""
   local reference = upstream and upstream.reference:gsub("^refs/remotes/", "") or ""
   local pr = status_render.pr_chunks(entry.pr or { state = "fetching", text = "" })
   local activity = datetime.relative(revision.committed_at)
@@ -83,14 +83,12 @@ local function option(entry, repository)
     id = checkout.path, value = checkout, pinned = entry.pinned, section = section,
     label = (checkout.branch or "[detached]") .. "  " .. path,
     search_text = table.concat({ name, path, head, remote, reference, subject }, " "),
-    columns = { entry.pinned and "" or "", activity, name, head .. " " .. subject,
-      upstream and (remote .. " " .. reference) or remote, pr[1][1] },
+    columns = { activity, name, head .. " " .. subject, pr[1][1] },
     column_segments = {
-      [2] = { { activity, "ForgeStatusDate" } },
-      [3] = { { name, "ForgeStatusBranch" } },
-      [4] = { { head, "ForgeStatusObjectId" } },
-      [5] = { { remote, "ForgeStatusObjectId" }, { " " .. reference, "ForgeStatusRemote" } },
-      [6] = pr,
+      [1] = { { activity, "ForgeStatusDate" } },
+      [2] = { { name, "ForgeStatusBranch" } },
+      [3] = { { head, "ForgeStatusObjectId" } },
+      [4] = pr,
     },
   }
 end
@@ -134,6 +132,7 @@ function M.open(repository, window, parent_alive, select_checkout)
   for _, entry in ipairs(list) do by_path[entry.checkout.path] = entry end
   local archived, closed = false, false
   local function alive() return not closed and parent_alive() end
+  local preview = require("forge.views.status.worktree_preview").new(window, alive)
   local refresh, next_pr, cancel_pr
   local looking_up = false
   local removing = false
@@ -161,6 +160,12 @@ function M.open(repository, window, parent_alive, select_checkout)
   end
 
   local function spec()
+    -- Size the modal against the tab while keeping the invoking window as its control.
+    local tab = vim.api.nvim_win_get_tabpage(window)
+    local windows = vim.tbl_filter(function(candidate)
+      local config = vim.api.nvim_win_get_config(candidate)
+      return config.relative == "" and not config.external
+    end, vim.api.nvim_tabpage_list_wins(tab))
     local options = {}
     rows = {}
     table.sort(list, before)
@@ -173,9 +178,11 @@ function M.open(repository, window, parent_alive, select_checkout)
     end
     return {
       owner = "worktrees", title = archived and "Open worktree · Archived" or "Open worktree",
-      host = { window_list = { window } }, width_ratio = 1, size_ratio = 0.6,
+      host = { control_win = window, window_list = windows }, width_ratio = 1, height_ratio = 0.6,
+      placement = "bottom",
       page_list = { {
-        id = "checkout", option_list = options, column_headers = { " ", "Activity", "Name", "HEAD", "Upstream", "PR" },
+        id = "checkout", option_list = options, column_headers = { "Activity", "Name", "HEAD", "PR" },
+        compact_sections = true,
         search = { start_in_normal = true, preserve_sections = true, show_hint = true },
         wrap_selection = false, empty_text = "No matching worktrees", confirm_description = "Open selected worktree",
         action_list = {
@@ -195,8 +202,12 @@ function M.open(repository, window, parent_alive, select_checkout)
             show_hint = "after_help", callback = delete },
         },
       } },
+      on_change = function(context)
+        preview.select(context.option and by_path[context.option.id], windows, context.preview_height)
+      end,
       on_dispose = function()
         closed = true
+        preview.close()
         if cancel_pr then cancel_pr() end
       end,
       on_confirm = function(result)
@@ -241,8 +252,9 @@ function M.open(repository, window, parent_alive, select_checkout)
             end
             local row = rows[checkout.path]
             if row then
+              preview.update_pr(entry)
               local chunks = status_render.pr_chunks(presentation)
-              row.columns[6], row.column_segments[6] = chunks[1][1], chunks
+              row.columns[4], row.column_segments[4] = chunks[1][1], chunks
               picker.redraw("worktrees")
             end
           end)

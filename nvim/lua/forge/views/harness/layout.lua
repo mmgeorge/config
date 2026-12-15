@@ -169,7 +169,7 @@ end
 function M.open(timeline_key, open_mode)
   local placeholder_buffer
   if open_mode ~= "current" then
-    vim.cmd("tabnew")
+    vim.cmd("$tabnew")
     -- `tabnew` shows a fresh empty buffer, which the transcript replaces below; deleting it keeps
     -- each opened tab from leaving an unnamed buffer behind.
     placeholder_buffer = vim.api.nvim_get_current_buf()

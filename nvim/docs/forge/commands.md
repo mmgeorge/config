@@ -5,6 +5,11 @@ describes the current local plugin configuration. The source registration define
 argument parsing and completion. Contributor documentation starts at
 [Contributing to Forge](../../contributing/forge/README.md).
 
+Forge pickers show at least 12 content rows when space allows. In shorter
+windows, they fit the available space. Bottom-aligned pickers place their lower
+border over the status line. The top border shows the picker name and highlights
+the active tab. A pin at the left border marks a pinned worktree, session or model.
+
 [Local text correction](text-correction.md) documents the optional local spelling service,
 its eligible prose regions, and immediate Backspace rejection. It does not add a slash
 command or a provider request.
@@ -49,7 +54,7 @@ In a Harness timeline or composer, press `Space a` in Normal mode to make its
 session active, or press it again to deactivate it. The active session's timeline
 winbar displays `active`. Press `oa` to run `:ForgeHarnessNew` and create a
 fresh session. When the current tab has a single window showing an empty unnamed
-buffer, Harness opens there. Otherwise it opens a new tab.
+buffer, Harness opens there. Otherwise it opens a new rightmost tab.
 
 In those same buffers, `Space f` opens the `/fork-at` exchange picker,
 `Space b` focuses the composer and prefixes its draft with `/btw `, and
@@ -280,9 +285,15 @@ Press `wo` in `:ForgeStatus` to choose an existing checkout by branch and path.
 Run `:ForgeWorktreeOpen` or press `og` with the current window's working
 directory at the shared root (`D:/code/ferrous`) or inside a linked checkout
 (`D:/code/ferrous/main`). Both locations show the same linked checkouts.
-The picker shows the branch name or a detached path, the short HEAD revision
-and subject, and the locally known upstream revision and ref. **Activity**
-uses the HEAD commit time so opening the list skips file scans and fetches.
+The picker floats at the bottom of the tab. Its height follows the list
+within the shared minimum and the space available across the tab.
+Highlight a checkout to preview its read-only ForgeStatus snapshot above
+the list. The preview shows branch, upstream and PR information, changed files and
+recent commits. When you move through the list or search, the previous snapshot
+stays visible until the next one is ready.
+The picker shows the branch name or detached path alongside the short HEAD
+revision and commit subject. **Activity**
+uses the HEAD commit time. Only the highlighted checkout needs a status scan.
 Forge fills the PR column in the background using the same lookup and labels
 as Status. It groups checkouts with a matching WezTerm workspace under **Active**
 and the rest under **Inactive**. Each group shows pins first, then recent commits.
@@ -2067,7 +2078,7 @@ directories, sandbox settings, Mode, and both timeouts. The tab shows the sessio
 effective values. A running session never follows a change another editor makes to the
 defaults; only sessions started afterwards begin from it.
 
-The picker groups settings under **Models**, **Workflow**, **Permissions**, **Tools**,
+The **Settings** picker groups settings under **Models**, **Workflow**, **Permissions**, **Tools**,
 **Providers**, and **System**. It fills the bottom 80% of the host at full width.
 Tab and Shift-Tab cycle through tabs. Up and Down select settings without wrapping.
 Enter activates a setting, Space also toggles booleans, and Left/Right cycle choices.

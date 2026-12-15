@@ -1173,7 +1173,7 @@ do
   state.session.service_tier = "default"
   controller.select_model()
   local model_page = picker._state_for_test().spec.page_list[1]
-  eq(model_page.column_headers, { " ", "Model", "Context", "Speed", "Description" })
+  eq(model_page.column_headers, { "Model", "Context", "Speed", "Description" })
   keymap.invoke("<Right>")
   keymap.invoke("<Tab>")
   keymap.invoke("<Right>")
@@ -3274,7 +3274,7 @@ do
   assert(#request_list == count, "pin writes overlapped")
   assert(first().id == "older", "unacknowledged pin changed ordering")
   write:reply({ "newer" })
-  eq({ first().id, first().columns[1], first().columns[2] }, { "newer", "", "newer" })
+  eq({ first().id, first().pinned, first().columns[1] }, { "newer", true, "newer" })
   assert(selected().id == "newer" and selected().value.picker_reasoning == "high")
   assert(confirmed == nil, "pinning configured the model")
   keymap.invoke("p")
@@ -3286,7 +3286,7 @@ do
   write = host:take(rpc.provider_model_pin_set)
   write:reply({})
   assert(first().id == "older" and selected().id == "newer", "unpin lost the original order or selection")
-  eq(selected().columns[1], "")
+  eq(selected().pinned, false)
   keymap.invoke("p")
   write = host:take(rpc.provider_model_pin_set)
   picker.close()
@@ -3592,9 +3592,14 @@ T["oa_creates_a_fresh_session_from_the_active_timeline"] = function()
   vim.keymap.set("n", open_harness[1], open_harness[2])
   local first = broker.open()
   keymap.invoke("<leader>a", { window = first.transcript_win })
+  vim.cmd("$tabnew")
+  local tabs = vim.api.nvim_list_tabpages()
+  vim.api.nvim_set_current_tabpage(first.timeline_tab)
   keymap.feed("oa")
   wait_until(function() return session.harness.session and session.harness.session.id == "session-3" end,
     "oa did not open the fresh session")
+  tabs[#tabs + 1] = session.harness.timeline_tab
+  eq(vim.api.nvim_list_tabpages(), tabs)
   eq(broker.session_new_count, 2)
   eq(session.active_session_id(), first.session.id)
 end
@@ -4536,6 +4541,12 @@ T["subagent_spawn_access"] = function()
   picker.close()
 end
 
+local function selected_tab(window)
+  for _, chunk in ipairs(vim.api.nvim_win_get_config(window).title) do
+    if chunk[2] == "ForgePickerSelected" then return chunk[1] end
+  end
+end
+
 local function usage_fixture(provider, lines)
   local session = require("forge.session")
   local state = session.new_harness_state()
@@ -4556,7 +4567,7 @@ local function usage_fixture(provider, lines)
   require("forge.views.harness.controller").submit()
   local window = vim.api.nvim_get_current_win()
   local host = require("forge.views.picker.layout").host_bounds({ state.transcript_win, state.composer_win })
-  eq(vim.api.nvim_win_get_height(window), math.floor(host.height * 0.3) - 2)
+  eq(vim.api.nvim_win_get_height(window), math.max(12, math.floor(host.height * 0.3) - 2))
   return state, window, vim.api.nvim_get_current_buf()
 end
 
@@ -4617,9 +4628,9 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   eq(winbar:find("73%", 1, true), nil)
   eq(winbar:find("resets available", 1, true), nil)
   local namespace = vim.api.nvim_get_namespaces().ForgePicker
-  local tabs = assert(buffer.find_row(panel_buf, "[Overview]"))
+  eq(selected_tab(panel_win), "Overview")
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(panel_buf, namespace, 0, -1, { details = true })) do
-    if mark[4].hl_group == "ForgePickerSelected" then eq(mark[2] + 1, tabs) end
+    eq(mark[4].hl_group == "ForgePickerSelected", false)
     eq(mark[4].line_hl_group == "ForgePickerSelectedLine", false)
   end
   local cursor = vim.api.nvim_win_get_cursor(panel_win)
@@ -4629,7 +4640,7 @@ T["usage_draws_quota_and_earned_reset_counts"] = function()
   local bindings = { window = panel_win, buffer = panel_buf }
   keymap.invoke("<Right>", bindings)
   wait_until(function() return buffer.find_row(panel_buf, "Subagents") end, "Session totals were not shown")
-  eq(buffer.find_row(panel_buf, "[By session]") ~= nil, true)
+  eq(selected_tab(panel_win), "By session")
   eq(buffer.find_row(panel_buf, "Account limits"), nil)
   eq(#requests, 2)
   eq(requests[2].spec.session_id, "usage-session")
@@ -4889,7 +4900,7 @@ T["usage_loads_profile_and_token_type_tabs_on_demand"] = function()
   local height = vim.api.nvim_win_get_height(win)
   eq(height, math.floor(host.height * 0.3) - 2)
   eq(#requests, 1)
-  eq(buffer.find_row(buf, "[Overview]") ~= nil, true)
+  eq(selected_tab(win), "Overview")
   keymap.invoke("<Right>", bindings)
   wait_until(function() return buffer.find_row(buf, "0.04") end, "Session credits were not shown")
   local session_tokens = assert(buffer.find_row(buf, "Session tokens"))
@@ -4941,9 +4952,13 @@ T["usage_leaves_missing_codex_measurements_blank"] = function()
   mock:handle(rpc.session.usage_breakdown_get, function(request) request:reply(report[request.spec.params.view]) end)
   local _, win, buf = usage_fixture("codex")
   local bindings = { window = win, buffer = buf }
-  for _, content in ipairs({ "[By session]", "model-a", "explore", "Cache hit rate" }) do
+  for _, content in ipairs({ "By session", "model-a", "explore", "Cache hit rate" }) do
     keymap.invoke("<Right>", bindings)
-    wait_until(function() return buffer.find_row(buf, content) ~= nil end, content .. " was not shown")
+    if content == "By session" then
+      eq(selected_tab(win), content)
+    else
+      wait_until(function() return buffer.find_row(buf, content) ~= nil end, content .. " was not shown")
+    end
     eq(buffer.find_row(buf, "Credits"), nil)
     eq(buffer.find_row(buf, "Share"), nil)
     eq(buffer.text(buf):lower():find("unavailable", 1, true), nil)

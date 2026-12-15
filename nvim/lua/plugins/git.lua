@@ -1,7 +1,5 @@
 -- test
 
-local key = require("keyboard_layout").key
-
 return {
   {
     'akinsho/git-conflict.nvim',
@@ -16,17 +14,11 @@ return {
   {
     "NeogitOrg/neogit",
     commit = "0f48491ae0046796841aaa97d439267982fe72db",
+    cmd = "Neogit",
     dependencies = {
       "nvim-lua/plenary.nvim",  -- required
       "sindrets/diffview.nvim", -- optional - Diff integration
       "folke/snacks.nvim",
-    },
-    keys = {
-      {
-        key("og"),
-        "<cmd>ForgeStatus<cr>",
-        desc = "ForgeStatus",
-      }
     },
     config = function()
       local neogit = require("neogit")

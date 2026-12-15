@@ -246,6 +246,11 @@ The decoration provider draws the band per window. Ordinary selections
 skip it, while explicit gutter selection copies the displayed control once.
 
 The shared picker owns its modal buffer, mappings, input overlays, and cleanup.
+It renders the pin in the first cell inside the border, followed by one space.
+Unpinned rows and headings reserve the same two cells so their columns align.
+It gives the picker 12 content rows or more when the host can fit them, with
+two additional rows for the border. Bottom placement uses the status line
+for the lower border and leaves the command line clear.
 The Usage picker shares that lifecycle and stops its reset countdown timer on disposal.
 A picker page with `read_only = true` uses the shared column and section layout
 for scrollable content and leaves row selection and confirmation disabled. An
@@ -257,14 +262,11 @@ preserves nested label indentation, and wraps values beneath that column. Labels
 that leave no room for values stack above them. Existing `child_line_list` entries
 retain prose wrapping, and both forms belong to the option's child row range.
 Its optional `page_navigation = "tabs"` presentation uses the same `page_list`
-and per-page selection state as ordinary pickers. `page_navigation.measure`
-reserves two header rows before `layout.build` wraps the page, and
-`page_navigation.compose` adds category text after `layout.viewport` selects
-visible content. Tabs leave the full popup width available to settings. When the
-labels do not fit, the strip retains the active tab and nearby categories, with
-arrows indicating more categories. Navigation still reaches every page.
-Composition shifts row anchors and preserves content byte offsets, so Unicode
-tab labels do not displace highlights or input overlays.
+and per-page selection state as ordinary pickers. `page_navigation.title`
+places tab labels after the picker name in the top border, separated by middle
+dots. The active label uses `ForgePickerSelected`. Narrow headers keep the
+selected tab and nearby labels, with arrows for hidden tabs when space allows.
+Tabs leave every content row available to the page and its input overlays.
 
 Configuration uses one row per setting. Its `size_ratio = 0.8` and
 `width_ratio = 1` fix the bordered window to the host's full width and 80% of its

@@ -56,9 +56,9 @@ local function set_activity(row, seconds)
   row.working_seconds = seconds
   if seconds then row.awaiting_close = true end
   local text = seconds and ("  Working %ds"):format(seconds) or datetime.relative_ms(last_activity_at_ms(row.value))
-  row.columns[2] = text
-  row.label = ("%-24s  %s"):format(text, row.columns[3])
-  row.column_spans = seconds and { [2] = { { first = 0, last = 1, group = "ForgeTimelineStatusSpinner" } } } or nil
+  row.columns[1] = text
+  row.label = ("%-24s  %s"):format(text, row.columns[2])
+  row.column_spans = seconds and { [1] = { { first = 0, last = 1, group = "ForgeTimelineStatusSpinner" } } } or nil
 end
 
 ---@param entry table
@@ -76,7 +76,7 @@ local function option(entry, scope, owner_session_id)
     label = label .. " (open, disconnected)"
   end
   local artifact_count = entry.artifact_count or 0
-  local columns = { entry.pinned and "" or "", "", label, entry.provider or "",
+  local columns = { "", label, entry.provider or "",
     artifact_count > 0 and tostring(artifact_count) or "" }
   if scope == "all" then columns[#columns + 1] = entry.workspace or "" end
   local row = {
@@ -438,14 +438,13 @@ build_spec = function(instance)
     for index, candidate in ipairs(option_list) do
       if candidate.id == instance.owner_session_id then current_index = index break end
     end
-    local column_headers = { " ", "Activity", "Session", "Harness", "Artifacts" }
+    local column_headers = { "Activity", "Session", "Harness", "Artifacts" }
     if scope == "all" then column_headers[#column_headers + 1] = "Workspace" end
     page_list[#page_list + 1] = {
       id = scope,
       title = scope == "repo" and "Workspace" or "All",
-      header_title = instance.show_archived and "Select Session · Archived" or nil,
       column_headers = column_headers,
-      fixed_column = { index = 3, width_ratio = 0.4 },
+      fixed_column = { index = 2, width_ratio = 0.4 },
       option_list = option_list,
       action_list = row_action_list,
       selected_index = current_index,
@@ -465,7 +464,7 @@ build_spec = function(instance)
   return {
     owner = "sessions",
     host = instance.host,
-    title = "Select Session",
+    title = instance.show_archived and "Select Session · Archived" or "Select Session",
     size_ratio = 0.35,
     width_ratio = 1,
     placement = "bottom",

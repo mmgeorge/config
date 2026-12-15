@@ -96,12 +96,23 @@ ID through the branch prompt unchanged. The prompt previews the destination.
 Only the branch name determines the relative path. Closing either prompt
 before submission has no Git or terminal effect.
 
-`worktree_picker.lua` opens from local revision data. One asynchronous pane
-list groups checkouts using the same matching rules as launch. The picker
-preserves the selection by path during regrouping. It requests PRs one at a
+`worktree_picker.lua` opens from local revision data and fits the list within
+the shared minimum height and a cap based on the tab's regular windows.
+The float anchors to the bottom of the tab.
+The invoking window retains command context.
+One asynchronous pane list groups checkouts using the same matching rules as
+launch. The picker preserves the selection by path during regrouping. It requests PRs one at a
 time through Status's lookup, cache and renderer and stops scheduling on close.
 Independent pin and archive files under `stdpath("state")/forge/worktrees`
 use a hash of the canonical path. Successful removal clears both markers.
+
+`worktree_preview.lua` requests one Status snapshot at a time for the highlighted
+checkout. The picker opens a non-focusable float immediately and displays a
+loading message until the first snapshot arrives. After delivery the preview
+closes the host document and uses `status_render` with the row's PR presentation.
+It keeps the last completed snapshot visible while preparing the next buffer,
+then swaps buffers in the same float. It skips intermediate selections while a
+read is pending. Empty results and picker disposal clear the preview.
 
 The [Git backend](git-repositories.md#linked-checkouts) owns repository identity,
 creation, copying, removal and verification. Lua matches the canonical root to trusted

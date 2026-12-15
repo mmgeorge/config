@@ -188,6 +188,17 @@ T["flexible_column_recovers_source_text_after_resize"] = function()
   vim.api.nvim_buf_delete(text_buf, { force = true })
 end
 
+T["short pickers use at least twelve rows when space allows"] = function()
+  local picker = setup_picker()
+  vim.o.lines = 40
+  local spec = { page_list = { { id = "short", option_list = { { label = "Only choice" } } } } }
+  for _, options in ipairs({ {}, { fit_content = true }, { size_ratio = 0.2 } }) do
+    local _, window = picker.open(vim.tbl_extend("force", spec, options))
+    eq(vim.api.nvim_win_get_height(window), 12)
+    picker.close(false)
+  end
+end
+
 T["host_resize_preserves_selected_result"] = function()
   local picker = setup_picker()
   local rows = {}
@@ -196,18 +207,17 @@ T["host_resize_preserves_selected_result"] = function()
   picker.open({ height_ratio = 0.3, host = { control_win = origin_win, window_list = { origin_win } },
     page_list = { { id = "height-limit", option_list = rows } } })
   local bounded_picker = picker._state_for_test()
-  eq(vim.api.nvim_win_get_height(bounded_picker.win),
-    math.min(24, math.max(4, math.floor(vim.api.nvim_win_get_height(origin_win) * 0.3))),
-    { fail_reason = "fractional picker height must reserve the host preview" })
+  eq(vim.api.nvim_win_get_height(bounded_picker.win), 12)
   for index = 1, 39 do keymap.invoke("<Down>") end
   assert(bounded_picker.frame.option_range[40] ~= nil,
     "height-limited picker must scroll to the final result")
   vim.api.nvim_set_current_win(origin_win)
   vim.cmd("aboveleft split")
   local resize_window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_height(origin_win, 7)
   vim.api.nvim_exec_autocmds("WinResized", {})
   wait_until(function()
-    local expected = math.min(24, math.max(4, math.floor(vim.api.nvim_win_get_height(origin_win) * 0.3)))
+    local expected = vim.api.nvim_win_get_height(origin_win) - 2
     return vim.api.nvim_win_get_height(bounded_picker.win) == expected
   end, "resizing the host must recompute the fractional height")
   assert(bounded_picker.frame.option_range[40] ~= nil,
@@ -256,7 +266,7 @@ local function open_feedback()
   return picker._state_for_test(), feedback
 end
 
-T["feedback_grows_up_from_host_bottom"] = function()
+T["feedback_keeps_the_minimum_height_and_bottom_anchor"] = function()
   local active, feedback = open_feedback()
   local layout = require("forge.views.picker.layout")
   eq(vim.api.nvim_get_current_win(), active.win, { fail_reason = "presentation picker should own modal focus" })
@@ -266,14 +276,14 @@ T["feedback_grows_up_from_host_bottom"] = function()
   local bounds = layout.host_bounds(feedback.host.window_list)
   local popup_config = vim.api.nvim_win_get_config(active.win)
   eq(popup_config.col, bounds.left, { fail_reason = "picker should align with the host left edge" })
-  eq(popup_config.row, bounds.bottom - popup_config.height - 2, { fail_reason = "picker should anchor to the host bottom" })
+  eq(popup_config.row + popup_config.height + 1, bounds.bottom, { fail_reason = "the border should cover the status line" })
   local parent_row = popup_config.row
   local compact_height = popup_config.height
   keymap.invoke("<Tab>")
   assert(vim.api.nvim_win_is_valid(active.input_win), "Tab should open attached feedback input")
   local expanded_config = vim.api.nvim_win_get_config(active.win)
-  assert(expanded_config.height > compact_height, "Tab should grow the picker only when feedback opens")
-  assert(expanded_config.row < parent_row, "an expanded bottom-anchored picker should grow upward")
+  eq(compact_height, 12)
+  eq(expanded_config.height, compact_height)
   eq(expanded_config.row + expanded_config.height, parent_row + compact_height,
     { fail_reason = "feedback expansion should preserve the picker's bottom edge" })
 end
@@ -334,12 +344,11 @@ T["feedback_survives_page_changes_and_submits_with_selected_option"] = function(
   local active, feedback = open_feedback()
   keymap.invoke("e")
   keymap.invoke("<Tab>")
-  local expanded_config = vim.api.nvim_win_get_config(active.win)
   buffer.set(active.input_buf, { "Use this for refactors", "and reviews" })
   keymap.invoke("<Tab>", { mode = "i" })
   keymap.invoke("<Right>")
-  assert(vim.api.nvim_win_get_config(active.win).height < expanded_config.height,
-    "leaving feedback should shrink the picker to the destination page's natural height")
+  eq(vim.api.nvim_win_get_config(active.win).height, 12,
+    { fail_reason = "the destination page should keep the minimum picker height" })
   eq(active.frame.input_start, nil, { fail_reason = "leaving feedback should release attached editor rows" })
   eq(active.state.page_index, 2, { fail_reason = "Right should move to the next page" })
   keymap.invoke("<Left>")
@@ -386,8 +395,8 @@ T["clearing_feedback_restores_focus_without_closing_picker"] = function()
   assert(not vim.api.nvim_buf_is_valid(cleared_input_buf), "Ctrl-c should destroy the picker input buffer")
   eq(clear_instance.state.draft_by_page.clear, "", { fail_reason = "Ctrl-c should clear the page feedback draft" })
   eq(vim.api.nvim_get_current_win(), clear_instance.win, { fail_reason = "Ctrl-c should restore picker focus" })
-  assert(vim.api.nvim_win_get_config(clear_instance.win).height < expanded_clear_height,
-    "Ctrl-c should shrink the picker after closing input")
+  eq(vim.api.nvim_win_get_config(clear_instance.win).height, expanded_clear_height,
+    { fail_reason = "closing short feedback should keep the minimum picker height" })
   assert(picker.is_open(), "Ctrl-c should keep the picker itself open")
   eq(vim.o.guicursor, "n:block-ForgeHiddenCursor",
     { fail_reason = "Ctrl-c should hide the cursor after returning to picker controls" })
@@ -560,9 +569,9 @@ T["model_reasoning_obeys_updated_keymaps"] = function()
   })
   local active = picker._state_for_test()
   eq(active.spec.page_list[1].column_headers,
-    { " ", "Model", "Reasoning", "Context", "Description" }, { fail_reason = "the unlabeled pin column precedes the model fields" })
+    { "Model", "Reasoning", "Context", "Description" })
   eq(active.spec.page_list[1].subtitle, nil, { fail_reason = "model picker should omit the instructional subtitle" })
-  eq(#active.spec.page_list[1].option_list[1].columns, 5,
+  eq(#active.spec.page_list[1].option_list[1].columns, 4,
     { fail_reason = "model values should align with the visible headers" })
   local original_reasoning = active.spec.page_list[1].option_list[1].value.picker_reasoning
   keymap.invoke("h")
@@ -839,11 +848,23 @@ local function field_spec(callback)
   }
 end
 
+local function tab_header(chunks)
+  local text, active = {}, nil
+  for _, chunk in ipairs(chunks) do
+    if chunk[2] == "FloatBorder" then break end
+    text[#text + 1] = chunk[1]
+    if chunk[2] == "ForgePickerSelected" then
+      eq(active, nil, { fail_reason = "multiple selected tabs" })
+      active = chunk[1]
+    end
+  end
+  return vim.trim(table.concat(text)), active
+end
+
 T["tabs_preserve_page_highlights"] = function()
   vim.o.columns, vim.o.lines = 110, 38
   local picker = setup_picker()
   local layout = require("forge.views.picker.layout")
-  local navigation = require("forge.views.picker.page_navigation")
   local popup_window = require("forge.infra.popup_window")
   local spec = field_spec(function() end)
   local page = spec.page_list[1]
@@ -851,79 +872,60 @@ T["tabs_preserve_page_highlights"] = function()
   page.option_list[1].section = "Models"
   page.option_list[1].child_line_list = { "Child detail" }
   page.option_list[1].fields[1].value = string.rep("界", 95) .. "tail"
-  local geometry = navigation.measure(spec.page_list, spec.page_navigation, 100, 16)
-  local logical = layout.build(page, 1, geometry.content_width, { input_visible = true, search_visible = true })
-  local visible = layout.viewport(logical, 16 - geometry.header_height)
-  local original = vim.deepcopy(visible)
-  local composed = navigation.compose(visible, geometry, spec.page_list, 1)
-  eq(visible, original, { fail_reason = "composition mutated its source viewport" })
-  eq(geometry.mode, "tabs")
-  eq(geometry.content_width, 100)
-  eq(composed.lines[1], "  [模型]  Tools")
-  for line, content in ipairs(original.lines) do
-    eq(composed.lines[line + geometry.header_height], content)
-  end
-  for _, name in ipairs({ "option_range", "primary_range", "child_range", "content_range" }) do
-    for index, range in pairs(original[name]) do
-      eq(composed[name][index].first, range.first + geometry.header_height)
-      eq(composed[name][index].last, range.last + geometry.header_height)
-      eq(composed[name][index].spans, range.spans)
-    end
-  end
-  eq(composed.input_start, original.input_start + geometry.header_height)
-  eq(composed.search_start, original.search_start + geometry.header_height)
   picker.open(spec)
   local instance = picker._state_for_test()
-  require("forge.views.picker.render").apply(instance.buf, composed)
-  local active_tab = false
-  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(instance.buf, -1, 0, -1, { details = true })) do
-    if mark[2] == 0 and mark[4].hl_group == "ForgePickerSelected" then
-      eq(composed.lines[1]:sub(mark[3] + 1, mark[4].end_col), "[模型]")
-      active_tab = true
-    end
-  end
-  assert(active_tab, "active Unicode tab is not highlighted")
   local parent = vim.api.nvim_win_get_config(instance.win)
-  for _, module in ipairs({ "forge.views.picker.input", "forge.views.picker.search_input" }) do
-    local _, window = require(module).open(instance.win, composed, "draft", instance.origin, function() end)
+  eq({ tab_header(parent.title) }, { "Configuration · 模型 · Tools", "模型" })
+  eq(buffer.line(instance.buf, 1), "  Models")
+  local logical = layout.build(page, 1, parent.width, { input_visible = true, search_visible = true })
+  local visible = layout.viewport(logical, parent.height)
+  for _, module in ipairs({ "input", "search_input" }) do
+    local _, window = require("forge.views.picker." .. module).open(instance.win, visible, "draft", instance.origin, function() end)
     MiniTest.finally(function()
       if vim.api.nvim_win_is_valid(window) then pcall(popup_window.close, window, false) end
     end)
     local position = vim.api.nvim_win_get_config(window)
     eq(position.col, parent.col + 2)
-    eq(position.width, geometry.content_width - 4)
+    eq(position.width, parent.width - 4)
+    eq(position.row, parent.row + (module == "input" and visible.input_start or visible.search_start))
     popup_window.close(window, false)
   end
-  picker.close(false)
 end
 
 T["overflowing_tabs_keep_active_page_visible"] = function()
-  vim.o.columns, vim.o.lines = 110, 38
-  setup_picker()
-  local layout = require("forge.views.picker.layout")
   local navigation = require("forge.views.picker.page_navigation")
   local pages = {}
   for _, title in ipairs({ "Models", "Workflow", "Access", "Tools", "System", string.rep("界", 40) }) do
     pages[#pages + 1] = { title = title }
   end
-  local frame = layout.build({ option_list = {} }, 1, 100)
   for _, width in ipairs({ 20, 32, 50, 100 }) do
     for selected, page in ipairs(pages) do
-      local geometry = navigation.measure(pages, "tabs", width, 20)
-      local composed = navigation.compose(frame, geometry, pages, selected)
-      local strip = composed.lines[1]
-      assert(vim.fn.strdisplaywidth(strip) <= width, "tab strip overflowed")
-      local span = composed.content_span_list[#composed.content_span_list]
-      local active = strip:sub(span.first + 1, span.last)
-      assert(active:match("^%[.*%]$"), "active tab lost its brackets")
-      if vim.fn.strdisplaywidth(page.title) < width - 10 then
-        eq(active, "[" .. page.title .. "]")
+      local chunks = navigation.title("Settings", pages, selected, width)
+      local _, active = tab_header(chunks)
+      local used = 0
+      for _, chunk in ipairs(chunks) do used = used + vim.fn.strdisplaywidth(chunk[1]) end
+      assert(used <= width, "tab strip overflowed")
+      if vim.fn.strdisplaywidth(page.title) <= width - 3 then
+        eq(active, page.title)
+      else
+        eq(vim.endswith(active, "…"), true)
       end
-      eq(composed.content_width, width)
-      eq(composed.content_column, 0)
     end
   end
-  eq(navigation.measure({ pages[1] }, "tabs", 40, 20).mode, "none")
+end
+
+T["tabbed questions preserve the requirement and page count when space is tight"] = function()
+  local picker = setup_picker()
+  local spec = field_spec(function() end)
+  spec.title, spec.show_page_counter = "Questions", true
+  local page = spec.page_list[1]
+  page.header_title_suffix = " · Required"
+  page.title = string.rep("界", 100) .. page.header_title_suffix
+  picker.open(spec)
+  local config = vim.api.nvim_win_get_config(picker._state_for_test().win)
+  local _, active = tab_header(config.title)
+  eq(vim.endswith(active, "… · Required"), true)
+  eq(vim.trim(config.title[#config.title][1]), "1/2")
 end
 
 T["fixed_help_does_not_resize_the_list"] = function()
@@ -994,8 +996,7 @@ T["tab_navigation_survives_resize"] = function()
   vim.api.nvim_win_set_height(host, 14)
   picker.update(spec)
   local instance = picker._state_for_test()
-  eq(instance.frame.content_column, 0)
-  assert(instance.frame.lines[1]:find("[模型]", 1, true), "active category tab is missing")
+  eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { "Configuration · 模型 · Tools", "模型" })
   local footer = vim.api.nvim_win_get_config(instance.win).footer
   eq(vim.trim(footer[1][1]), "? help", { fail_reason = "narrow layout clipped its help shortcut" })
   eq(buffer.find_row(instance.buf, action_label), nil)
@@ -1010,7 +1011,7 @@ T["tab_navigation_survives_resize"] = function()
   vim.api.nvim_win_set_height(host, host_height)
   picker.update(spec)
   instance = picker._state_for_test()
-  eq(instance.frame.content_column, 0)
+  eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { "Configuration · 模型 · Tools", "模型" })
   eq(picker_state.selected_field(instance.state, instance.spec).id, "main-model")
   for _, line in ipairs(instance.frame.lines) do
     assert(vim.fn.strdisplaywidth(line) <= vim.api.nvim_win_get_width(instance.win), "resized row overflow")
@@ -1184,8 +1185,7 @@ T["ordinary_picker_keeps_existing_behavior"] = function()
   local cursor = vim.o.guicursor
   picker.open(spec)
   local instance = picker._state_for_test()
-  eq(instance.frame.content_column, nil)
-  eq(instance.frame.body_start_by_line, nil)
+  eq(tab_header(vim.api.nvim_win_get_config(instance.win).title), "First  1/2")
   keymap.invoke("]", { buffer = picker._state_for_test().buf })
   eq(picker._state_for_test().state.page_index, 2)
   keymap.invoke("[", { buffer = picker._state_for_test().buf })
@@ -1262,6 +1262,15 @@ local function open_settings()
   return picker, pending, state
 end
 
+T["settings_header_shows_each_category_and_highlights_the_current_one"] = function()
+  local picker = open_settings()
+  local instance = picker._state_for_test()
+  local title = "Settings · Models · Workflow · Permissions · Tools · Providers · System"
+  eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { title, "Models" })
+  keymap.invoke("<Tab>", { buffer = instance.buf })
+  eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { title, "Workflow" })
+end
+
 T["jumplist_restores_focus_and_applies_all_model_options"] = function()
   local picker, pending, state = open_settings()
   local picker_state = require("forge.views.picker.state")
@@ -1286,8 +1295,10 @@ T["saved_model_pins_load_before_selection_and_return_to_field"] = function()
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
   assert(not picker.is_open("harness-config"), "main selector did not open")
   local first_model = picker._state_for_test().spec.page_list[1].option_list[1]
-  eq({ first_model.columns[1], first_model.columns[2] }, { "", "second" },
+  eq({ first_model.pinned, first_model.columns[1] }, { true, "second" },
     { fail_reason = "opening the model picker from settings must show saved pins on a cold cache" })
+  local list = picker._state_for_test().buf
+  eq(buffer.find_row(list, "^ second", { pattern = true }) ~= nil, true)
   keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
   assert(pending.configure and not picker.is_open(), "model completion was not deferred")
   pending.configure()
@@ -1570,7 +1581,7 @@ local function open_session_list(status)
       if self.ticks[draw] then draw(frame) end
     end
   end
-  local current = { id = "current", name = "Current", active = true, last_activity_at_ms = 880000 }
+  local current = { id = "current", name = "Current", active = true, pinned = true, last_activity_at_ms = 880000 }
   local other = { id = "other", name = "Other", active = true, last_activity_at_ms = 820000 }
   session.harness.session = current
   session.register_harness(current.id, session.harness)
@@ -1600,7 +1611,8 @@ end
 
 T["session_activity_follows_the_working_clock_without_reloading_the_preview"] = function()
   local view = open_session_list({ kind = "working", duration_ms = 1800, started_at_ms = 990100 })
-  eq(view.shows("2 minutes ago +Current"), true)
+  eq(view.shows("^  Activity"), true)
+  eq(view.shows("^ 2 minutes ago +Current"), true)
   eq(view.shows("Working 12s +Other"), true)
   keymap.invoke("<Down>", { buffer = view.list })
   local selected = vim.api.nvim_win_get_cursor(0)

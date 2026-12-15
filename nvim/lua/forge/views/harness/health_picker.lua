@@ -118,6 +118,7 @@ function M.open(host, session_id)
   local function spec(pages)
     return {
       owner = owner,
+      title = "Health",
       host = host,
       on_dispose = function() disposed = true end,
       page_navigation = #pages > 1 and "tabs" or nil,

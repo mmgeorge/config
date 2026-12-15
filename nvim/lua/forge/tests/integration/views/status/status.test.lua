@@ -2654,6 +2654,18 @@ local function worktree_picker()
   stub(github, "current_pr_async", function(_, done) done({ ok = true }) end)
   stub(require("forge.integrations.datetime"), "now", function() return 1700000120 end)
   local method = require("forge.rpc").repository_status_context
+  local status_document = require("forge.rpc").repository_status_document
+  flow.closed = {}
+  host:handle(status_document, function(request)
+    local params = request.spec.params
+    if params.operation == "close" then
+      flow.closed[params.document] = true
+      request:reply({ closed = true })
+    else
+      eq(params.operation, "open")
+    end
+  end)
+  function flow.preview() return host:take(status_document) end
   host:defer(method)
   function flow.request() return host:take(method) end
   function flow.open()
@@ -2667,14 +2679,108 @@ local function worktree_picker()
   return flow
 end
 
+local function worktree_preview_window()
+  for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.bo[vim.api.nvim_win_get_buf(window)].filetype == "ForgeWorktreePreview" then return window end
+  end
+end
+
+T["worktree preview follows selection and releases late Status documents"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local flow = worktree_picker()
+  vim.bo.filetype = "ForgeHarness"
+  flow.open()
+  local window = assert(worktree_preview_window())
+  local loading = vim.api.nvim_win_get_buf(window)
+  eq(buffer.find_row(loading, "Loading worktree status") ~= nil, true)
+  local first = flow.preview()
+  eq(first.spec.params.workspace, flow.repository.checkouts[1].path)
+  keymap.invoke("<Down>")
+  first:reply(fixture.snapshot(first.spec.params.document, { path = "stale.txt" }))
+  local second = flow.preview()
+  eq(flow.closed[first.spec.params.document], true)
+  eq(worktree_preview_window(), window)
+  eq(vim.api.nvim_win_get_buf(window), loading)
+  eq(second.spec.params.workspace, flow.repository.checkouts[2].path)
+  second:reply(fixture.snapshot(second.spec.params.document, { path = "selected.txt" }))
+  wait_until(function() return vim.api.nvim_win_get_buf(window) ~= loading end, "selected worktree status did not appear")
+  eq(vim.api.nvim_buf_is_valid(loading), false)
+  local preview = vim.api.nvim_win_get_buf(window)
+  eq(buffer.find_row(preview, "Unstaged changes (1)") ~= nil, true)
+  eq(buffer.find_row(preview, "selected.txt") ~= nil, true)
+  eq(vim.bo[preview].modifiable, false)
+  eq(vim.api.nvim_get_current_win(), flow.active.win)
+  eq(vim.api.nvim_win_get_config(window).focusable, false)
+  eq(vim.api.nvim_win_get_height(window), vim.api.nvim_win_get_config(flow.active.win).row)
+  eq(flow.closed[second.spec.params.document], true)
+  keymap.invoke("<Up>")
+  local last = flow.preview()
+  eq(vim.api.nvim_win_get_buf(window), preview)
+  flow.close()
+  eq(vim.api.nvim_buf_is_valid(preview), false)
+  last:reply(fixture.snapshot(last.spec.params.document))
+  eq(flow.closed[last.spec.params.document], true)
+  eq(worktree_preview_window(), nil)
+end
+
+T["an empty worktree search clears the preview and leaves the search focused"] = function()
+  local flow = worktree_picker()
+  flow.open()
+  local request = flow.preview()
+  request:reply(dofile("nvim/lua/forge/tests/support/status_fixture.lua").snapshot(request.spec.params.document))
+  wait_until(function()
+    return buffer.find_row(vim.api.nvim_win_get_buf(worktree_preview_window()), "source.txt")
+  end, "worktree status did not appear")
+  keymap.invoke("/")
+  buffer.set(flow.active.search_buf, "no such checkout")
+  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = flow.active.search_buf })
+  eq(worktree_preview_window(), nil)
+  eq(vim.api.nvim_get_current_win(), flow.active.search_win)
+end
+
+T["three worktrees fit in twelve rows at the tab bottom from a short split"] = function()
+  local flow = worktree_picker()
+  vim.o.laststatus = 3
+  vim.cmd("botright 5split")
+  local origin = vim.api.nvim_get_current_win()
+  local third = vim.tbl_extend("force", flow.repository.checkouts[1], {
+    path = flow.repository.root .. "/topic", branch = "topic",
+  })
+  flow.repository.checkouts[3] = third
+  flow.repository.revisions[third.path] = flow.repository.revisions[flow.repository.checkouts[1].path]
+  flow.open()
+  eq(vim.api.nvim_win_get_height(origin), 5)
+  eq(vim.api.nvim_win_get_config(flow.active.win).relative, "editor")
+  eq(vim.api.nvim_win_get_height(flow.active.win), 12)
+  local bottom = vim.api.nvim_win_get_position(origin)[1] + vim.api.nvim_win_get_height(origin)
+  local popup = vim.api.nvim_win_get_config(flow.active.win)
+  eq(popup.row + popup.height + 1, bottom)
+  flow.workspaces(function(_, checkout) return checkout.path == third.path end)
+  eq(vim.api.nvim_win_get_config(flow.active.win).row, popup.row)
+  eq(vim.api.nvim_win_get_height(flow.active.win), popup.height)
+  eq(vim.tbl_count(flow.active.frame.option_range), 3)
+  flow.close()
+  eq(vim.api.nvim_get_current_win(), origin)
+end
+
 T["worktree search and selection survive workspace grouping and the Status PR lookup"] = function()
   local flow = worktree_picker()
   local list = flow.open()
+  local request = flow.preview()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  request:reply(fixture.snapshot(request.spec.params.document, {
+    context = { branch = "main", issues = {}, recent = {} },
+  }))
+  wait_until(function()
+    return buffer.find_row(vim.api.nvim_win_get_buf(worktree_preview_window()), "source.txt")
+  end, "worktree status did not appear")
+  local preview = vim.api.nvim_win_get_buf(worktree_preview_window())
   eq(buffer.find_row(list, "2 minutes ago") ~= nil, true)
-  eq(buffer.find_row(list, "bbbbbbb origin/main") ~= nil, true)
+  eq(buffer.find_row(list, "Upstream"), nil)
+  eq(buffer.find_row(list, "origin/main"), nil)
   keymap.invoke("/")
   eq(vim.api.nvim_get_current_win(), flow.active.search_win)
-  buffer.set(flow.active.search_buf, "main")
+  buffer.set(flow.active.search_buf, "origin/main")
   vim.api.nvim_exec_autocmds("TextChangedI", { buffer = flow.active.search_buf })
   flow.workspaces(function(_, checkout) return checkout.branch == nil end)
   isolation.drain_scheduled_work()
@@ -2682,8 +2788,10 @@ T["worktree search and selection survive workspace grouping and the Status PR lo
   eq(flow.number, 4)
   flow.detail({ ok = true, pr = { number = 4, title = "Open review" } })
   eq(buffer.find_row(list, "Open review") ~= nil, true)
+  eq(buffer.find_row(preview, "Open review") ~= nil, true)
+  eq(vim.api.nvim_get_current_win(), flow.active.search_win)
   eq(buffer.find_row(list, "[detached]"), nil)
-  eq(buffer.text(flow.active.search_buf), "main")
+  eq(buffer.text(flow.active.search_buf), "origin/main")
   keymap.invoke("<CR>", { window = flow.active.win })
   eq(flow.request().spec.params.checkout, flow.repository.checkouts[1])
 end
@@ -2699,12 +2807,15 @@ T["worktree pins and archives survive reopening and keep the active section firs
   flow.close()
   list = flow.open()
   eq(buffer.find_row(list, "aaaaaaa"), nil)
-  eq(buffer.find_row(list, "") ~= nil, true)
+  eq(buffer.find_row(list, "^ 2 minutes ago", { pattern = true }) ~= nil, true)
   keymap.invoke("<C-a>")
   eq(buffer.find_row(list, "aaaaaaa") ~= nil, true)
   keymap.invoke("A")
   keymap.invoke("<C-a>")
   flow.workspaces(function(_, checkout) return checkout.branch == "main" end)
+  eq(buffer.find_row(list, "^  Activity", { pattern = true }) ~= nil, true)
+  eq(buffer.find_row(list, "^  Active$", { pattern = true }) ~= nil, true)
+  eq(buffer.find_row(list, "^  2 minutes ago", { pattern = true }) ~= nil, true)
   eq(buffer.find_row(list, "Active") < buffer.find_row(list, "aaaaaaa"), true)
   eq(buffer.find_row(list, "aaaaaaa") < buffer.find_row(list, "Inactive"), true)
   eq(buffer.find_row(list, "Inactive") < buffer.find_row(list, "[detached]"), true)
@@ -2723,7 +2834,9 @@ T["worktree deletion shows all changes and sends consent only on yes"] = functio
   flow.workspaces(function(_, checkout) return checkout.branch == "main" end)
   for _, change in ipairs(preview.changes) do eq(buffer.find_row(0, change) ~= nil, true) end
   keymap.invoke("n")
-  eq(#flow.host.requests, 2)
+  eq(vim.iter(flow.host.requests):filter(function(item)
+    return item.spec.params.operation == "worktree_remove"
+  end):totable(), { request })
   keymap.invoke("J", { window = flow.active.win })
   flow.request():reply(preview)
   keymap.invoke("y")
@@ -2789,7 +2902,7 @@ T["worktree commands copy selected paths and preserve the editor without Nushell
   MiniTest.finally(function() vim.env.PATH = previous_path end)
   vim.env.PATH = vim.fs.dirname(vim.fn.exepath("git"))
   eq(vim.fn.executable("nu"), 0)
-  require("forge").setup({ harness = { config_dir = started.config }, about_auto_generate = false,
+  require("forge").setup({ harness = { config_dir = started.config, provider = "mock" }, about_auto_generate = false,
     worktree = { repositories = { [root] = { copy_paths = { "Cargo.lock" } } } },
     pr_lookup_mode = "mock-delay" })
   local opened = {}
@@ -2827,8 +2940,18 @@ T["worktree commands copy selected paths and preserve the editor without Nushell
   vim.fn.delete(root .. "/team/topic/Cargo.lock")
   keymap.invoke("wo")
   wait_until(picker.is_open, "no checkout picker", guard)
+  wait_until(worktree_preview_window, "no worktree preview", guard)
+  local preview_window = worktree_preview_window()
+  wait_until(function()
+    return buffer.find_row(vim.api.nvim_win_get_buf(preview_window), "Cargo.lock")
+  end, "main worktree status did not appear", guard)
   keymap.invoke("<Down>")
+  eq(worktree_preview_window(), preview_window, { fail_reason = "navigation exposed the underlying window" })
+  wait_until(function()
+    return buffer.find_row(vim.api.nvim_win_get_buf(preview_window), "team/topic")
+  end, "no preview for team/topic", guard)
   keymap.invoke("<CR>")
+  eq(worktree_preview_window(), nil)
   wait_until(function() return #opened == 2 end, "checkout did not reopen", guard)
   eq(opened, { root .. "/team/topic", root .. "/team/topic" })
   eq(vim.fn.filereadable(root .. "/team/topic/Cargo.lock"), 0)

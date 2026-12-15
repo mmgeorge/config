@@ -153,47 +153,45 @@ end
 ---@param host_height integer
 ---@return integer
 local function window_height(spec, content_height, host_height)
-  if spec.size_ratio then return fixed_dimension(host_height, spec.size_ratio) end
-  local available = math.max(4, host_height - 2)
+  local available = math.max(1, host_height - 2)
+  local minimum = math.min(12, available)
+  if spec.size_ratio then return math.max(minimum, fixed_dimension(host_height, spec.size_ratio)) end
   if spec.height_ratio ~= nil then
     assert(type(spec.height_ratio) == "number" and spec.height_ratio > 0 and spec.height_ratio <= 1,
       "picker height ratio must be greater than zero and at most one")
     available = math.min(available, math.max(4, math.floor(host_height * spec.height_ratio)))
   end
-  return math.min(content_height, spec.fit_content and available or config.options.picker.max_height, available)
+  return math.max(minimum,
+    math.min(content_height, spec.fit_content and available or config.options.picker.max_height, available))
 end
 
-local function clip_title(text, width)
-  if width <= 0 then return "" end
-  if vim.fn.strdisplaywidth(text) <= width then return text end
-  local count = vim.fn.strchars(text)
-  repeat count = count - 1 until count == 0 or vim.fn.strdisplaywidth(vim.fn.strcharpart(text, 0, count)) < width
-  return vim.fn.strcharpart(text, 0, count) .. "…"
-end
+local clip_title = page_navigation.clip
 
 local function title_chunks(instance, width)
   local page = picker_state.page(instance.state, instance.spec)
-  local title = page.header_title
-    or (instance.spec.page_navigation and instance.spec.title) or page.title or instance.spec.title or "Select"
-  local page_counter = instance.spec.show_page_counter and ("%d/%d"):format(instance.state.page_index, #instance.spec.page_list)
-  local counter = not page_counter and not instance.spec.page_navigation and #instance.spec.page_list > 1
-      and (" %d/%d "):format(instance.state.page_index, #instance.spec.page_list)
-    or ""
-  local suffix = page.header_title_suffix or ""
+  local pages = instance.spec.page_list
+  local tabs = instance.spec.page_navigation == "tabs" and #pages > 1
+  local page_counter = instance.spec.show_page_counter and ("%d/%d"):format(instance.state.page_index, #pages)
+  local title_width = width
   if page_counter then
     local counter_width = vim.fn.strdisplaywidth(page_counter)
     if width <= counter_width + 5 then return { { page_counter, "ForgePickerHint" } } end
-    local available = width - counter_width - 6
-    local suffix_width = vim.fn.strdisplaywidth(suffix)
-    title = suffix_width < available and clip_title(title, available - suffix_width) .. suffix
-      or clip_title(title .. suffix, available)
-  else
-    title = title .. suffix
+    title_width = width - counter_width - 3
   end
-  local chunks = {
-    { "  " .. title .. " ", "ForgePickerSection" },
-    { counter, "ForgePickerHint" },
-  }
+  local chunks
+  if tabs then
+    local name = instance.spec.title or page.header_title or "Select"
+    chunks = page_navigation.title(name, pages, instance.state.page_index, title_width)
+  else
+    local title = page.header_title or (instance.spec.page_navigation and instance.spec.title)
+      or page.title or instance.spec.title or "Select"
+    title = title .. (page.header_title_suffix or "")
+    if page_counter then title = clip_title(title, title_width - 3, page.header_title_suffix) end
+    chunks = { { "  " .. title .. " ", "ForgePickerSection" } }
+    if not page_counter and #pages > 1 then
+      chunks[#chunks + 1] = { (" %d/%d "):format(instance.state.page_index, #pages), "ForgePickerHint" }
+    end
+  end
   local right = page.header_right or instance.spec.header_right
   local deadline = instance.spec.deadline
   if type(deadline) == "table" and type(deadline.expires_at_ms) == "number" then
@@ -224,7 +222,8 @@ local function title_chunks(instance, width)
     right = "Waiting for typing to stop" .. (right and right ~= "" and " · " .. right or "")
   end
   if page_counter or right and right ~= "" then
-    local left_width = vim.fn.strdisplaywidth("  " .. title .. " " .. counter)
+    local left_width = 0
+    for _, chunk in ipairs(chunks) do left_width = left_width + vim.fn.strdisplaywidth(chunk[1]) end
     local available = math.max(0, width - left_width - 3)
     if available > 0 then
       if page_counter then
@@ -514,9 +513,7 @@ render_view = function(instance)
   end
   local input_visible = instance.input_visible == true
   local border_footer = Picker._border_footer(instance, page, width)
-  local available_height = window_height(instance.spec, math.huge, bounds.height)
-  local geometry = page_navigation.measure(instance.spec.page_list, instance.spec.page_navigation, width, available_height)
-  local frame = layout.build(page, selected, geometry.content_width, {
+  local frame = layout.build(page, selected, width, {
     input_visible = input_visible,
     search_visible = (not page.search or not page.search.start_in_normal
       or instance.search_visible or valid_window(instance.search_win)) == true,
@@ -538,14 +535,13 @@ render_view = function(instance)
     end
   end
   frame.input_height = page.input_height or config.options.picker.input_height
-  local height = window_height(instance.spec, math.max(#frame.lines + geometry.header_height, geometry.minimum_height), bounds.height)
+  local height = window_height(instance.spec, #frame.lines, bounds.height)
   local previous = instance.frame and instance.frame.page_id == page.id and instance.frame or nil
   local option_offset = previous and previous.selected_index == selected
     and (instance.option_offset or previous.option_offset) or 0
-  frame = layout.viewport(frame, math.max(1, height - geometry.header_height), previous and previous.viewport_top,
+  frame = layout.viewport(frame, height, previous and previous.viewport_top,
     instance.content_offset or (previous and previous.content_offset),
-    option_offset, instance.spec.size_ratio ~= nil)
-  frame = page_navigation.compose(frame, geometry, instance.spec.page_list, instance.state.page_index)
+    option_offset, instance.spec.size_ratio ~= nil or #frame.lines < height)
   frame.page_id = page.id
   frame.asking = instance.input_kind == "ask"
   instance.content_offset = nil
@@ -564,8 +560,7 @@ render_view = function(instance)
   popup_window.set_focusable(instance.win, true)
   local selected_range = frame.option_range[selected]
   if selected_range then
-    vim.api.nvim_win_set_cursor(instance.win, { selected_range.first,
-      frame.body_start_by_line and frame.body_start_by_line[selected_range.first] or 0 })
+    vim.api.nvim_win_set_cursor(instance.win, { selected_range.first, 0 })
     vim.api.nvim_win_call(instance.win, function() vim.fn.winrestview({ topline = 1 }) end)
   else
     vim.api.nvim_win_set_cursor(instance.win, { 1, 0 })
@@ -573,7 +568,9 @@ render_view = function(instance)
       vim.fn.winrestview({ topline = 1, lnum = 1, col = 0, curswant = 0 })
     end)
   end
-  notify_selection(instance)
+  local width_changed = instance.preview_width ~= bounds.width
+  instance.preview_width = bounds.width
+  notify_selection(instance, width_changed)
 end
 
 ---Repaint changed option text without replacing the picker or reissuing its selection.
@@ -1217,10 +1214,9 @@ function Picker.open(spec)
   local bounds = layout.host_bounds(spec.host.window_list)
   local width = window_width(spec, bounds.width)
   local initial_page = picker_state.page(state, spec)
-  local geometry = page_navigation.measure(spec.page_list, spec.page_navigation, width, window_height(spec, math.huge, bounds.height))
-  local initial_frame = layout.build(initial_page, picker_state.selected_index(state, spec), geometry.content_width,
+  local initial_frame = layout.build(initial_page, picker_state.selected_index(state, spec), width,
     { search_visible = not initial_page.search or not initial_page.search.start_in_normal })
-  local height = window_height(spec, math.max(#initial_frame.lines + geometry.header_height, geometry.minimum_height), bounds.height)
+  local height = window_height(spec, #initial_frame.lines, bounds.height)
   local instance = {
     spec = spec,
     state = state,

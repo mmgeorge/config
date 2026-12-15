@@ -10,13 +10,9 @@ local function position(bounds, width, height, placement)
       col = bounds.left + math.max(0, math.floor((bounds.width - width - 2) / 2)),
     }
   end
-  if placement == "bottom" then
-    return {
-      row = math.max(bounds.top, bounds.bottom - height - 2),
-      col = bounds.left,
-    }
-  end
-  return { row = math.max(bounds.top, bounds.bottom - height - 2), col = bounds.left }
+  -- Let the bottom border use the host's status line, leaving the command line clear.
+  local bottom = math.min(bounds.bottom + 1, vim.o.lines - vim.o.cmdheight)
+  return { row = math.max(bounds.top, bottom - height - 2), col = bounds.left }
 end
 
 ---@param host table

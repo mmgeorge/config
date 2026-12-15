@@ -181,7 +181,7 @@ local function show(options, owner, pinned_id_set)
   local function build_spec()
     local selected_index = 1
     local option_list = {}
-    local column_headers = { " ", "Model" }
+    local column_headers = { "Model" }
     if layout.reasoning.width > 0 then column_headers[#column_headers + 1] = "Reasoning" end
     if layout.context_window.width > 0 then column_headers[#column_headers + 1] = "Context" end
     if layout.speed.width > 0 then column_headers[#column_headers + 1] = "Speed" end
@@ -191,7 +191,7 @@ local function show(options, owner, pinned_id_set)
       if model.id == selected_model_id then selected_index = index end
       local active = model.id == selected_model_id and active_field(model) or nil
       local model_label = model.label or model.id
-      local columns = { pinned_id_set[model.id] and "" or "", model_label }
+      local columns = { model_label }
       if layout.reasoning.width > 0 then
         columns[#columns + 1] = picker_field.render(model.picker_reasoning, active == "reasoning", layout.reasoning)
       end
@@ -205,6 +205,7 @@ local function show(options, owner, pinned_id_set)
       columns[#columns + 1] = model.description or ""
       option_list[#option_list + 1] = {
         id = model.id,
+        pinned = pinned_id_set[model.id] == true,
         label = model_label,
         detail = model_detail(model, active, layout),
         columns = columns,
