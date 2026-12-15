@@ -5,6 +5,7 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local github_image = dofile("nvim/lua/forge/tests/support/github_image.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local eq = MiniTest.expect.equality
 
@@ -375,6 +376,54 @@ T["E updates the selected review draft by identity without publishing it"] = fun
   request:reply({ outcome = "saved", draft = { revision = "r2", summary = "", comment = { comment } } })
   wait_until(function() return vim.api.nvim_get_current_buf() == state.replica.buffer end, "draft did not close")
   assert(buffer.find_row(0, "Updated draft"))
+end
+
+T["PR comment preview shows a staged image and sync uses its GitHub URL"] = function()
+  local github = require("forge.rpc").github
+  local placed = github_image.placements()
+  local host, _, state = open_comment_review("inline", true)
+  state.repository = { hostname = "github.com", owner = "sample", name = "project" }
+  host:defer(github.issue_document)
+  keymap.invoke("E")
+  vim.cmd.stopinsert()
+  keymap.feed("dd")
+  vim.paste({ '"' .. github_image.file() .. '"' }, -1)
+  keymap.invoke("<C-s>")
+  wait_until(function() return placed[state.replica.buffer] end, "missing PR image preview")
+  eq(placed[state.replica.buffer], { 1, 1, 1 })
+  vim.cmd.write()
+  local upload = host:take(github.issue_document)
+  eq(upload.spec.params.operation, "upload_image")
+  local url = "https://github.com/user-attachments/assets/abc-123"
+  upload:reply({ url = url })
+  local capture = host:take(github.review_document_comment).spec.params.capture
+  eq(capture[1].text, "![capture.png](" .. url .. ")")
+end
+
+T["review submission replaces local images once and submits the rewritten draft revision"] = function()
+  local github = require("forge.rpc").github
+  local host, card, state = open_comment_review("draft", true)
+  state.mode = "batched"
+  state.repository = { hostname = "github.com", owner = "sample", name = "project" }
+  state.verdict_provider = function(choose) choose("comment") end
+  local uri = "forge-image://abcdef"
+  state.staged_images = { [uri] = { uri = uri, path = "screen.png", digest = "0123" } }
+  local markdown = "![screen](" .. uri .. ")"
+  state.draft.comment[1].text = markdown .. "\n" .. markdown
+  host:defer(github.issue_document)
+  host:defer(github.review_document_batch_submit)
+  require("forge.review_document").submit_batched(state)
+  local upload = host:take(github.issue_document)
+  eq(upload.spec.params.operation, "upload_image")
+  host:expect_no_request(github.review_document_batch_submit)
+  local url = "https://github.com/user-attachments/assets/abc-123"
+  upload:reply({ url = url })
+  local rewrite = host:take(github.review_document_batch_draft_apply)
+  local hosted = "![screen](" .. url .. ")"
+  eq(rewrite.spec.params.draft, { operation = "upsert", comment = 7, text = hosted .. "\n" .. hosted })
+  card.text = rewrite.spec.params.draft.text
+  rewrite:reply({ outcome = "saved", draft = { revision = "r2", summary = "", comment = { card } } })
+  eq(host:take(github.review_document_batch_submit).spec.params.revision, "r2")
 end
 
 T["PR picker anchors to the value even when opened from the label and survives help"] = function()

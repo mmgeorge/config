@@ -66,6 +66,7 @@ local function update_preview(state)
     vim.bo[preview.buffer].modifiable = false
     vim.api.nvim_buf_clear_namespace(preview.buffer, preview.namespace, 0, -1)
     if result then renderer.paint(result, preview.buffer, preview.namespace, 0) end
+    if state.staged_images then require("github.image_preview").refresh(preview.buffer) end
   end
   paint(nil)
   renderer.request(preview.id, source, width, function(result, failure)
@@ -85,6 +86,7 @@ function M.preview(state)
   local preview_buffer = vim.api.nvim_create_buf(false, true)
   vim.bo[preview_buffer].bufhidden = "wipe"
   vim.bo[preview_buffer].filetype = "ForgeGithubIssuePreview"
+  if state.staged_images then require("github.images").preview(state, preview_buffer) end
   vim.api.nvim_cmd({ cmd = "vsplit", mods = { split = "belowright" } }, {})
   local window = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(window, preview_buffer)
@@ -366,7 +368,7 @@ end
 
 -- A reply is a separate GitHub write. Retire each confirmed draft before sending
 -- the next one, so a later rejection cannot replay earlier comments.
-local function publish_replies(state, replies, index)
+local function publish_replies(state, replies, index, bodies)
   local reply = replies[index]
   if not reply then
     state.saving = false
@@ -377,12 +379,13 @@ local function publish_replies(state, replies, index)
   end
   state.saving = true
   local operation = vim.text.hexencode(assert(vim.uv.random(16)))
-  request(state, "reply", { document = state.document, comment_id = reply.comment_id, body = reply.body, operation_id = operation },
+  request(state, "reply", { document = state.document, comment_id = reply.comment_id, body = bodies[index], operation_id = operation },
     function(result, failure)
       if not state.active then return end
       if not failure and type(result) == "table" and result.outcome == "confirmed" then
+        reply.body = bodies[index]
         thread.remove(state, reply, true)
-        publish_replies(state, replies, index + 1)
+        publish_replies(state, replies, index + 1, bodies)
         return
       end
       state.saving = false
@@ -398,38 +401,11 @@ local function publish_replies(state, replies, index)
     end)
 end
 
-function M.save(state, capture, confirmed)
-  if not current(state) or not state.replica then return false end
-  if state.fresh_required then
-    report(state, "Issue requires a fresh remote observation before saving. Press R to refresh.")
-    return false
-  end
-  if not field_editor.can_save(state) then return false end
-  if not confirmed and field_editor.confirm(state, function() M.save(state, capture, true) end) then return true end
-  if not capture then capture = editable.capture_draft(state.replica.editable) end
-  if state.saving and thread.dirty(state) then return false end
-  if state.saving and vim.deep_equal(capture, state.submitted) and not state.save_pending then return true end
-  if state.saving or state.host_lost then state.save_pending = capture return true end
-  local replies = vim.list_extend({}, state.replies or {})
-  for _, reply in ipairs(replies) do
-    if reply.uncertain then
-      report(state, "Check GitHub and resolve the unconfirmed reply before saving. Remove the local copy with J.")
-      return false
-    end
-  end
-  if field_editor.save_projects(state, function(success)
-    sync_editing(state)
-    if success and (#capture > 0 or has_dirty_fields(state) or #replies > 0) then
-      M.save(state, capture, true)
-    end
-  end) then return true end
-  for _, reply in ipairs(replies) do reply.posting = true end
-  state.save_pending, state.saving = nil, true
+local function save_prepared(state, capture, replies, bodies)
   if #replies > 0 and #capture == 0 and not has_dirty_fields(state) then
-    publish_replies(state, replies, 1)
-    return true
+    publish_replies(state, replies, 1, bodies)
+    return
   end
-  state.submitted = capture
   for _, field in ipairs(capture) do field.base = state.replica.editable.region[field.region].revision end
   request(state, "save", { document = state.document, capture = capture }, function(result, failure)
     if type(result) == "table" and result.fields then
@@ -442,7 +418,7 @@ function M.save(state, capture, confirmed)
       adopt_save_state(state, result)
       if #replies > 0 and not result.fresh_required and not has_dirty_fields(state)
         and (not result.diagnostic or result.diagnostic == vim.NIL) then
-        publish_replies(state, replies, 1)
+        publish_replies(state, replies, 1, bodies)
         return
       end
       if #capture > 0 and not result.fresh_required and not has_dirty_fields(state)
@@ -477,6 +453,51 @@ function M.save(state, capture, confirmed)
       end)
     end
     settled(state)
+  end)
+end
+
+function M.save(state, capture, confirmed)
+  if not current(state) or not state.replica then return false end
+  if state.fresh_required then
+    report(state, "Issue requires a fresh remote observation before saving. Press R to refresh.")
+    return false
+  end
+  if not field_editor.can_save(state) then return false end
+  if not confirmed and field_editor.confirm(state, function() M.save(state, capture, true) end) then return true end
+  if not capture then capture = editable.capture_draft(state.replica.editable) end
+  if state.saving and thread.dirty(state) then return false end
+  if state.saving and vim.deep_equal(capture, state.submitted) and not state.save_pending then return true end
+  if state.saving or state.host_lost then state.save_pending = capture return true end
+  local replies = vim.list_extend({}, state.replies or {})
+  for _, reply in ipairs(replies) do
+    if reply.uncertain then
+      report(state, "Check GitHub and resolve the unconfirmed reply before saving. Remove the local copy with J.")
+      return false
+    end
+  end
+  if field_editor.save_projects(state, function(success)
+    sync_editing(state)
+    if success and (#capture > 0 or has_dirty_fields(state) or #replies > 0) then
+      M.save(state, capture, true)
+    end
+  end) then return true end
+  for _, reply in ipairs(replies) do reply.posting = true end
+  state.save_pending, state.saving = nil, true
+  state.submitted = capture
+  local texts = {}
+  for _, reply in ipairs(replies) do table.insert(texts, reply.body) end
+  for _, field in ipairs(capture) do table.insert(texts, field.text) end
+  local document = state.document
+  require("github.images").prepare(state, texts, function(prepared, failure)
+    if not state.active then return end
+    if not prepared or state.host_lost or state.document ~= document then
+      state.submitted, state.saving = nil, false
+      for _, reply in ipairs(replies) do reply.posting = nil end
+      report(state, failure or "Issue changed during image upload. Save again.")
+      return
+    end
+    for index, field in ipairs(capture) do field.text = prepared[#replies + index] end
+    save_prepared(state, capture, replies, prepared)
   end)
   return true
 end

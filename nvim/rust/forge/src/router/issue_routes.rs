@@ -21,6 +21,11 @@ use crate::runtime::ForgeRuntime;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum IssueRequest {
+    UploadImage {
+        repository: GithubRepositoryId,
+        path: PathBuf,
+        digest: String,
+    },
     Projects {
         repository: GithubRepositoryId,
         number: u64,
@@ -88,6 +93,16 @@ enum IssueRequest {
 
 pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Response> {
     Ok(match request.decode_params()? {
+        IssueRequest::UploadImage {
+            repository,
+            path,
+            digest,
+        } => Response::success(
+            request.id,
+            host.github_remote
+                .upload_image(&repository, path, digest)
+                .await?,
+        )?,
         IssueRequest::Projects { repository, number } => Response::success(
             request.id,
             host.github_remote.projects(&repository, number).await?,

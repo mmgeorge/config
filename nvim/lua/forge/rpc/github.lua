@@ -452,6 +452,7 @@ local M = {}
 ---@alias ForgeGithubProjectChange { action: 'add'|'remove'|'set'|'clear', content_id:string, project_id:string, item_id?:string, field_id?:string, kind?:ForgeGithubProjectKind, value?:string|string[] }
 
 ---@alias ForgeGithubIssueDocumentRequest
+---| { operation: 'upload_image', repository: ForgeGithubRepositoryId, path: string, digest: string }
 ---| { operation: 'projects', repository: ForgeGithubRepositoryId, number: integer }
 ---| { operation: 'project_change', repository: ForgeGithubRepositoryId, change: ForgeGithubProjectChange }
 ---| { operation: 'choices', repository: ForgeGithubRepositoryId, field: 'assignees'|'reviewers'|'labels'|'milestone'|'base' }
@@ -505,6 +506,7 @@ local M = {}
 ---@field url string
 
 ---@alias ForgeGithubIssueDocumentResult
+---| { url: string }
 ---| { content_id: string, projects: ForgeGithubProject[] }
 ---| { item_id: string }
 ---| string[]

@@ -370,6 +370,7 @@ function M.attach(state, delivery, recovery)
     end
   end
   local function after_render(_, _, projection)
+    if state.staged_images then require("github.image_preview").refresh(replica.buffer) end
     local anchor = {}
     local present = {}
     for _, annotation in ipairs(local_state and local_state.annotation_list or annotation) do present[annotation.id] = true end
@@ -755,7 +756,7 @@ function M.edit_published(state, comment)
   local pending = entry and entry.pending
   local initial = pending and table.concat(pending.text, "\n") or comment.text
   require("forge.shared.comment_input").open(target, false, function() end, nil, {
-    plain = true, filetype = "ForgeReviewCommentInput", heading = "GitHub comment", source_caption = "Edit comment",
+    plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = "GitHub comment", source_caption = "Edit comment",
     save_view = "review", save_action = "sync", initial_text = initial,
     is_current = function() return state.active and state.local_comment_view == view end,
     confirm = function(draft, done)
@@ -933,7 +934,7 @@ function M.compose(state, save)
     reply_to = reply_to }
   local heading = reply_to and "GitHub reply" or "GitHub comment"
   require("forge.shared.comment_input").open(target, false, function() end, nil, {
-    plain = true, filetype = "ForgeReviewCommentInput", heading = heading, source_caption = heading,
+    plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = heading, source_caption = heading,
     save_view = "review", save_action = "sync", initial_text = existing and existing.text or nil,
     is_current = function() return state.active and state.local_comment_view == view end,
     confirm = function(draft, done)

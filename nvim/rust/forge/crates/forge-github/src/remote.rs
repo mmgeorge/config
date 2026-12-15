@@ -10,11 +10,11 @@ use crate::pull_request::{
 };
 
 mod api;
-pub use api::ReviewReceipt;
 pub use api::project_change::ProjectChange;
 pub use api::projects;
 pub(crate) use api::rest_prefix;
 pub use api::{CreationContext, GithubClient, PendingReviewExpected, ReviewSubmissionContext};
+pub use api::{ReviewReceipt, UploadedImage};
 
 /// Repository collections available for GitHub field completion.
 #[derive(Clone, Copy, Debug, Deserialize)]

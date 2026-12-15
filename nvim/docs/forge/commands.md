@@ -690,6 +690,10 @@ one edit.
 
 Review drafts stay local until you submit. Nothing reaches GitHub while you write a summary, inline comment, or reply.
 
+Drop a PNG, JPEG, GIF or WebP file into an issue or PR description, comment editor or review summary. A terminal paste of a single absolute image path works too. Forge inserts Markdown with the filename as editable alt text. Graphics-capable terminals show a local preview. Non-PNG previews require ImageMagick or FFmpeg.
+
+Keep the file unchanged until you save the document or submit the review. Forge uploads to GitHub.com and replaces the local reference with the hosted URL. This requires [push access](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli). Remove the image tag to skip the upload. If you reopen a draft after restarting Neovim, replace any remaining `forge-image://` tags by dropping the files again.
+
 | Key | Where | Action |
 | --- | --- | --- |
 | `C` | Review | Open the composer on the selected diff rows, a saved draft card, or a published thread. Saving stores the comment or reply as a draft. |

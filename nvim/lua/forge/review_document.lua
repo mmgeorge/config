@@ -919,6 +919,22 @@ function M.drain_diff_controls(state)
   return false
 end
 
+-- Only explicit publication resolves attachments. Reattach and local draft
+-- operations must preserve their Markdown without starting uploads.
+local function publish_capture(state, operation, params, receive)
+  local texts = {}
+  for index, field in ipairs(params.capture) do texts[index] = field.text end
+  require("github.images").prepare(state, texts, function(prepared, failure)
+    if not state.active then return end
+    if not prepared or state.host_lost or state.document ~= params.document then
+      receive(nil, failure or "PR changed during image upload. Save again.")
+      return
+    end
+    for index, field in ipairs(params.capture) do field.text = prepared[index] end
+    request(state, operation, params, receive)
+  end)
+end
+
 ---@param state table
 dispatch_save = function(state)
   if publication_unavailable(state) or not state.pending_operation
@@ -936,7 +952,7 @@ dispatch_save = function(state)
   local capture = state.saving.capture
   for _, field in ipairs(capture) do field.base = state.replica.editable.region[field.region].revision end
   state.snapshot_required = true
-  request(state, rpc.github.review_document_save, { document = state.document, capture = capture }, function(result, failure)
+  publish_capture(state, rpc.github.review_document_save, { document = state.document, capture = capture }, function(result, failure)
     state.saving = nil
     state.save_generation = (state.save_generation or 0) + 1
     local snapshot = type(result) == "table" and type(result.snapshot) == "table" and result.snapshot
@@ -1358,8 +1374,33 @@ dispatch_submission = function(state)
   if not pending or not state.active or not state.draft or state.submission_running or state.draft_running
     or state.rebinding or state.host_lost then return false end
   state.pending_submission, state.submission_running = nil, true
-  local params = { document = state.document, verdict = pending.verdict, revision = state.draft.revision, summary = pending.summary }
-  request(state, rpc.github.review_document_batch_submit, params, finish_submission(state, pending))
+  local document, draft = state.document, state.draft
+  local texts = { pending.summary }
+  for _, card in ipairs(draft.comment or {}) do table.insert(texts, card.text) end
+  local finish = finish_submission(state, pending)
+  require("github.images").prepare(state, texts, function(prepared, failure)
+    if not state.active then return end
+    if not prepared then return finish(nil, failure) end
+    -- The host submits its saved cards by revision. Commit only rewritten
+    -- cards, advancing the revision once per successful local write.
+    local function advance(index, expected)
+      if not state.active then return end
+      if state.host_lost or state.document ~= document or not state.draft or state.draft.revision ~= expected then
+        return finish(nil, "The review changed during upload. Check the draft before submitting.")
+      end
+      while index < #texts and texts[index + 1] == prepared[index + 1] do index = index + 1 end
+      if index == #texts then
+        local params = { document = document, verdict = pending.verdict, revision = expected, summary = prepared[1] }
+        request(state, rpc.github.review_document_batch_submit, params, finish)
+        return
+      end
+      local edit = { operation = "upsert", comment = draft.comment[index].comment, text = prepared[index + 1] }
+      if not M.apply_draft(state, edit, function(delivery, problem)
+        if problem then finish(nil, problem) else advance(index + 1, delivery.draft.revision) end
+      end) then finish(nil, "The review draft is busy. Try submitting again.") end
+    end
+    advance(1, draft.revision)
+  end)
   return true
 end
 
@@ -1547,7 +1588,7 @@ function M.comment(state, command, callback, submitted)
     local entry = state.replica.editable.region[field.region]
     if entry then field.base = entry.revision end
   end
-  request(state, rpc.github.review_document_comment, { document = state.document, command = pending.command, capture = capture },
+  publish_capture(state, rpc.github.review_document_comment, { document = state.document, command = pending.command, capture = capture },
     function(delivery, failure)
     state.comment_running = false
     if not failure and type(delivery) ~= "table" then failure = "Missing native comment delivery" end

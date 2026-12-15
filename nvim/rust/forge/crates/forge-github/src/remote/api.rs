@@ -37,6 +37,8 @@ mod source;
 mod submission;
 pub use submission::{PendingReviewExpected, ReviewSubmissionContext};
 mod token;
+mod upload_image;
+pub use upload_image::UploadedImage;
 mod users;
 
 use token::TokenStore;
@@ -68,6 +70,7 @@ pub(super) fn request_not_sent(error: &GithubError) -> bool {
 enum ApiEndpoint {
     Graphql,
     Rest(String),
+    Attachment(reqwest::Url),
 }
 
 /// One GitHub request with explicit host routing.
@@ -144,6 +147,7 @@ impl ApiRequest {
     fn url(&self) -> String {
         match &self.endpoint {
             ApiEndpoint::Graphql => graphql_url(&self.hostname),
+            ApiEndpoint::Attachment(url) => url.to_string(),
             ApiEndpoint::Rest(route) => {
                 format!(
                     "{}{}",
@@ -301,6 +305,15 @@ impl GithubClient {
             "gh executable must not be empty"
         );
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().first().and_then(reqwest::Url::host_str)
+                    == Some("uploads.github.com")
+                {
+                    attempt.stop()
+                } else {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                }
+            }))
             .timeout(REQUEST_TIMEOUT)
             .build()
             .context("build GitHub HTTP client")?;
@@ -403,8 +416,12 @@ impl GithubClient {
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .header(AUTHORIZATION, format!("Bearer {token}"));
             if let Some(body) = &request.body {
+                let content_type = match request.endpoint {
+                    ApiEndpoint::Attachment(_) => "application/octet-stream",
+                    _ => "application/json",
+                };
                 builder = builder
-                    .header(CONTENT_TYPE, "application/json")
+                    .header(CONTENT_TYPE, content_type)
                     .body(body.clone());
             }
             let response = match builder.send().await {

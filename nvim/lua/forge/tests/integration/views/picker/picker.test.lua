@@ -7,6 +7,7 @@ local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
+local github_image = dofile("nvim/lua/forge/tests/support/github_image.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
@@ -1966,7 +1967,8 @@ local function issue_picker_editor(handle, choices, projects, configure_snapshot
     elseif params.operation == "choices" and choices then
       request:reply(assert(choices[params.field]))
     elseif handle and (params.operation == "save" or params.operation == "choices" or params.operation == "snapshot"
-        or params.operation == "reply" or params.operation == "refresh" or params.operation == "project_change") then
+        or params.operation == "reply" or params.operation == "refresh" or params.operation == "project_change"
+        or params.operation == "upload_image") then
       handle(request)
     elseif params.operation == "close" then
       request:reply({ collected = true })
@@ -2417,6 +2419,100 @@ T["issue document save publishes a staged reply once and refreshes on confirmati
   eq(requests[2].spec.params.operation, "refresh")
   eq(requests[2].spec.params.document, params.document)
   eq(vim.bo[issue].modified, false)
+end
+
+local issue_image = github_image.file
+
+local function stage_issue_image(issue, path)
+  open_issue_composer("A")
+  vim.paste({ path }, -1)
+  wait_until(function() return buffer.find_row(0, "forge-image://") end, "drop did not insert image Markdown")
+  local markdown = buffer.text(0)
+  assert(markdown:match("^!%[[^%]]+%]%(forge%-image://%x+%)$"), "expected an opaque image reference")
+  eq(markdown:find("github-images", 1, true), nil)
+  keymap.invoke("<C-s>")
+  isolation.drain_scheduled_work()
+  eq(vim.api.nvim_get_current_buf(), issue)
+  assert(buffer.find_row(issue, markdown))
+  eq(buffer.find_row(issue, "github-images"), nil)
+  eq(vim.bo[issue].modified, true)
+  return markdown
+end
+
+T["rendered issue cards preview dropped PNGs from Markdown link marks"] = function()
+  local placed = github_image.placements()
+  local issue = issue_picker_editor()
+  open_issue_composer("A")
+  local path = issue_image()
+  vim.paste({ vim.uri_from_fname(path) }, -1)
+  local uri = assert(buffer.text(0):match("forge%-image://%x+"))
+  stub(require("forge.render.markdown_preview"), "request", function(id, _, _, receive)
+    receive({ generation = 2, link = { { target = "image", destination = uri } },
+      block = { id = id, text = { "capture.png" }, metadata = { target = { {
+        id = "image", range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 11 } },
+      } } } } })
+  end)
+  keymap.invoke("<C-s>")
+  wait_until(function() return placed[issue] end, "missing image preview in issue")
+  eq(placed[issue], { 1, 1, 1 })
+  eq(buffer.find_row(issue, uri), nil)
+  local namespace = vim.api.nvim_get_namespaces()["github.image_preview"]
+  local mark = vim.api.nvim_buf_get_extmarks(issue, namespace, 0, -1, { details = true })[1]
+  local frame = mark[4].virt_lines[1]
+  eq({ frame[1] and frame[1][1], frame[3] and frame[3][1] }, { "│ ", "│" })
+end
+
+T["issue save uploads a dropped image before publishing the rewritten reply"] = function()
+  local requests = {}
+  local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
+  local path = issue_image()
+  local markdown = stage_issue_image(issue, path)
+  eq(#requests, 0)
+  vim.cmd.write()
+  wait_until(function() return requests[1] end, "missing image upload")
+  local params = requests[1].spec.params
+  eq(params.operation, "upload_image")
+  eq(params.repository, { hostname = "github.com", owner = "sample", name = "project" })
+  eq(vim.fs.normalize(params.path), vim.fs.normalize(path))
+  assert(params.digest:match("^%x+$"))
+  eq(#requests, 1)
+  local url = "https://github.com/user-attachments/assets/4e882118-01ff-4269-8de7-d49347c15e60"
+  requests[1]:reply({ url = url })
+  wait_until(function() return requests[2] end, "upload did not resume reply publication")
+  local reply = requests[2].spec.params
+  eq(reply.operation, "reply")
+  eq(reply.body, (markdown:gsub("forge%-image://%x+", url)))
+end
+
+T["a failed image upload leaves the issue reply editable without posting"] = function()
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local requests = {}
+  local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
+  local markdown = stage_issue_image(issue, issue_image())
+  vim.cmd.write()
+  wait_until(function() return requests[1] end, "missing image upload")
+  eq(requests[1].spec.params.operation, "upload_image")
+  requests[1]:fail("Image rejected")
+  wait_until(function() return table.concat(errors:messages(), "\n"):find("Image rejected", 1, true) end,
+    "missing upload failure diagnostic")
+  eq(vim.bo[issue].modified, true)
+  open_issue_composer("E", markdown)
+  eq(buffer.text(0), markdown)
+  keymap.invoke("<Esc>")
+  isolation.drain_scheduled_work()
+  eq(#requests, 1)
+end
+
+T["typing local image Markdown in an issue reply never uploads the file"] = function()
+  local requests = {}
+  local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
+  local markdown = "![manual](" .. issue_image() .. ")"
+  stage_issue_reply(issue, markdown)
+  vim.cmd.write()
+  wait_until(function() return requests[1] end, "missing reply")
+  local params = requests[1].spec.params
+  eq({ params.operation, params.body }, { "reply", markdown })
+  eq(#requests, 1)
 end
 
 T["a rejected issue reply reports the failure and keeps the editable draft"] = function()

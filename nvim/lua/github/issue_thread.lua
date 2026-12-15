@@ -83,6 +83,7 @@ function M.attach(state, sync)
     after_render = function()
       editable.applying(replica.editable, false)
       replica.changedtick = vim.api.nvim_buf_get_changedtick(buffer)
+      if state.staged_images then require("github.image_preview").refresh(buffer) end
     end,
     sync_editability = function()
       vim.bo[buffer].modifiable = false
@@ -172,7 +173,7 @@ function M.compose(state, editing)
   if not target then return end
   local title = item == thread.root and "Edit issue description" or item and "Edit issue reply" or "Issue reply"
   composer.open(target, false, function() end, nil, {
-    plain = true, filetype = "ForgeReviewCommentInput", heading = title,
+    plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = title,
     source_caption = not vim.fn.mode():match("^[vV]") and title or nil,
     save_view = "github", save_action = "sync", initial_text = item and item.body,
     is_current = function() return state.active and state.thread == thread end,

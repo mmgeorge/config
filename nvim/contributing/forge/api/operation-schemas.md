@@ -417,6 +417,14 @@ Select `operation = "open_diff"`. The native declaration is in [SessionSourceReq
 
 Producer: [nvim/lua/forge/source_document.lua:185](../../../../nvim/lua/forge/source_document.lua).
 
+## github.issue.document / IssueRequest / upload_image
+
+Issue and PR editors send `operation = "upload_image"`, `repository`, an absolute
+`path` and the lowercase SHA-256 `digest` captured at drop time. The host checks
+the file and repository, uploads the original bytes and returns `{ url }`.
+Only GitHub.com PNG, JPEG, GIF and WebP attachments are supported. A failed
+upload stops publication and leaves the local draft available for correction.
+
 ## github.issue.document / IssueRequest / projects
 
 Send `operation = "projects"`, `repository` and the issue or PR `number`.

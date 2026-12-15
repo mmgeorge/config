@@ -16,7 +16,8 @@ local prompt = require("forge.shared.prompt")
 ---@field discussion_sent? fun(sent?: ForgePromptDraft)
 ---@field prepare_send? fun(done: fun(failure?: string)) Capture the reviewed source before first submission.
 ---@field confirm? fun(draft: ForgePromptDraft, done: fun(failure?: string))
----@field plain? boolean Edit GitHub comment text without prompt commands or attachments.
+---@field plain? boolean Edit GitHub comment text without agent prompt commands.
+---@field image_document? table Owner of dropped GitHub images.
 ---@field initial_text? string
 ---@field save_view? string
 ---@field save_action? string
@@ -58,6 +59,9 @@ function M.open(target, question, save, harness, options)
   local buf, win = popup.open({ parent_win = parent, bufpos = { row, 0 }, row = offset or 1, col = indent,
     width = width, height = height, filetype = options.filetype or "ForgePlanCommentInput", wrap = true, linebreak = true,
     title = options.plain and title or nil })
+  if options.image_document then
+    require("github.images").attach(buf, options.image_document)
+  end
   local discussion = options.discussion
   if discussion and not options.heading then
     local state = require("forge.session").harness_by_id[discussion.link.fork_session_id]

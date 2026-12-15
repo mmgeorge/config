@@ -126,7 +126,12 @@ end, function(lines, phase, previous)
     or not editors[buffer] or paste.state ~= editors[buffer].replica.editable
     or paste.region ~= M.current(paste.state) then return false end
   local text = table.concat(paste.parts)
-  return previous(vim.split(text, "\n", { plain = true }), -1)
+  local rows = vim.split(text, "\n", { plain = true })
+  if paste.region == "body" or paste.region == "review_summary" or paste.region:match("^comment%-%d+/body$") then
+    local markdown = require("github.images").markdown(editors[buffer], rows)
+    if markdown then rows = { markdown } end
+  end
+  return previous(rows, -1)
 end)
 
 local function jump(document, direction)
@@ -446,6 +451,7 @@ function M.attach(document)
     saving = function() return document.saving or document.project_saving or document.save_pending or document.pending_operation end }
   state.policy = policy
   editors[buffer] = document
+  if document.staged_images then require("github.images").preview(document, buffer) end
   local group = vim.api.nvim_create_augroup("ForgeGithubFields" .. buffer, { clear = true })
   local function listen(events, callback)
     vim.api.nvim_create_autocmd(events, { group = group, buffer = buffer, callback = callback })

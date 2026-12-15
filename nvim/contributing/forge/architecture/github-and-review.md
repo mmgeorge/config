@@ -16,6 +16,12 @@ The client decodes each commit or user page into typed records under one admissi
 
 `github.pull_request.creation.context` resolves the repository from the checkout's Git remotes, as `gh` does: a remote marked `gh-resolved = base` wins, then `upstream`, `github`, and `origin`. It reads the canonical name and node identity through GraphQL.
 
+## Dropped images
+
+The GitHub editor keeps a document-local map from opaque Markdown destinations to dropped files and their SHA-256 digests. The terminal preview looks up those destinations in source lines or rendered URL marks. Markdown alone cannot grant access to a file. Local file references expire when the editor releases the document.
+
+At publication the host checks the digest against the bytes it will send, resolves the numeric repository ID and uploads to `uploads.github.com` without following redirects. The editor reuses confirmed URLs for identical content in that document. The normal save and recovery paths receive hosted Markdown. Batched reviews first update the saved cards by revision and then submit the resulting revision. An upload and the following publication are separate writes. A lost upload response may leave an unreferenced asset.
+
 ## Repository storage and leases
 
 Repository data lives under `stdpath("data")/forge/github/<host>/repos/<owner>/<repo>/`. `RepositoryLease` coordinates processes through lock files beside the repository directory, so deleting and recreating the directory cannot split cooperating hosts across different locks. Ordinary operations take a shared lease, deletion takes an exclusive lease, and an incompatible request reports Busy immediately.
