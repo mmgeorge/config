@@ -134,6 +134,22 @@ T["one workspace snapshot recognizes shell subdirectories and rejects a same-nam
   eq(#state.commands, 1)
 end
 
+T["reuses another editor's named workspace when WezTerm omits the directory"] = function()
+  local state = session()
+  state.pane(7, "team project:team/topic", "nvim.exe", nil)
+  eq(state.open(), { done = true })
+  eq(state.switches, { 7 })
+  eq(state.launches, 0)
+end
+
+T["a missing directory cannot mask a conflicting workspace path"] = function()
+  local state = session()
+  state.pane(7, "team project:team/topic", "nvim.exe", nil)
+  state.pane(8, "team project:team/topic", "shell", state.target.path .. "-other")
+  eq(state.open().failure:find("Cannot verify", 1, true) ~= nil, true)
+  eq(#state.commands, 1)
+end
+
 T["rejects an unrelated checkout in a same-named workspace"] = function()
   local state = session()
   state.pane(9, "team project:team/topic", "nvim.exe", state.target.path .. "-other")

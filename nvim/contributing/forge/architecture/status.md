@@ -129,8 +129,10 @@ checkout goes straight from verification to launch.
 
 `worktree_terminal.lua` runs `wezterm cli --no-auto-start` asynchronously.
 It checks the invoking pane before creation and lists panes again at launch.
-The CLI exposes working directories and titles. Forge checks the checkout
-path before trusting a workspace name and recognizes editor titles. It also
+Forge matches reported pane directories against the checkout path. When a
+pane omits its directory, Forge accepts an exact workspace name if no other
+pane in that workspace reports a conflicting path. It recognizes editor
+titles so it can activate an existing Neovim pane across sessions. It also
 remembers the pane and process IDs of editors it started in this session.
 The new Neovim process confirms startup in a private temporary file, which
 the caller removes on completion or timeout. A pending launch reserves its

@@ -2828,6 +2828,25 @@ T["worktree search and selection survive workspace grouping and the Status PR lo
   eq(flow.request().spec.params.checkout, flow.repository.checkouts[1])
 end
 
+T["worktree picker recognizes a WezTerm workspace when Neovim reports no directory"] = function()
+  local workspaces = require("forge.views.status.worktree_terminal").workspaces
+  local flow = worktree_picker()
+  stub(vim, "env", { WEZTERM_PANE = "0" })
+  stub(vim, "system", function(arguments, _, done)
+    eq(arguments, { "wezterm", "cli", "--no-auto-start", "list", "--format", "json" })
+    done({ code = 0, signal = 0, stdout = vim.json.encode({
+      { pane_id = 0, window_id = 0, workspace = "default" },
+      { pane_id = 11, window_id = 3, workspace = "ferrous:main", title = "nvim.exe", cwd = "" },
+    }) })
+  end)
+  local list = flow.open()
+  workspaces(flow.workspaces)
+  isolation.drain_scheduled_work()
+  eq(buffer.find_row(list, "Active") ~= nil, true)
+  eq(buffer.find_row(list, "aaaaaaa") < buffer.find_row(list, "Inactive"), true)
+  eq(buffer.find_row(list, "Inactive") < buffer.find_row(list, "[detached]"), true)
+end
+
 T["worktree pins and archives survive reopening and keep the active section first"] = function()
   local flow = worktree_picker()
   local list = flow.open()

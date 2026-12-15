@@ -299,7 +299,10 @@ revision and commit subject. **Activity**
 uses the HEAD commit time. Only the highlighted checkout needs a status scan.
 Forge fills the PR column in the background using the same lookup and labels
 as Status. It groups checkouts with a matching WezTerm workspace under **Active**
-and the rest under **Inactive**. Each group shows pins first, then recent commits.
+and the rest under **Inactive**. Forge queries WezTerm once each time the picker
+opens. When a pane has no working directory, Forge uses the exact workspace
+name (for example, `ferrous:main`) unless another pane reports a conflicting
+path. Each group shows pins first, then recent commits.
 
 Use these keys in the worktree picker.
 

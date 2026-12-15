@@ -91,13 +91,18 @@ local function workspace_name(root, checkout)
   return prefix .. branch, prefix
 end
 
+local function editor_title(pane)
+  local title = type(pane.title) == "string" and pane.title:lower() or ""
+  return title:find("%f[%w]nvim%f[%W]") or title:find("%f[%w]neovim%f[%W]")
+end
+
 local function existing(panes, root, checkout)
   local workspace, prefix = workspace_name(root, checkout)
   local target = identity(checkout.path)
-  local window, collision
+  local window, conflict
+  local named_editor, named_window
   for _, pane in ipairs(panes) do
     local exact = pane.workspace == workspace
-    if exact then collision = true end
     if vim.startswith(pane.workspace, prefix) then
       local directory = pane.directory
       local matches = directory == target or (exact and directory and vim.startswith(directory, target .. "/"))
@@ -106,14 +111,23 @@ local function existing(panes, root, checkout)
         return pane.pane_id
       end
       if matches then
-        local title = type(pane.title) == "string" and pane.title:lower() or ""
-        if title:find("%f[%w]nvim%f[%W]") or title:find("%f[%w]neovim%f[%W]") then return pane.pane_id end
+        if editor_title(pane) then return pane.pane_id end
         if exact or not window then window = pane.window_id end
+      elseif exact and (pane.cwd == nil or pane.cwd == "" or pane.cwd == vim.NIL) then
+        -- Directly launched editors can leave WezTerm's cwd empty. Check the
+        -- other panes for conflicting paths before relying on the name.
+        if editor_title(pane) then named_editor = named_editor or pane.pane_id end
+        named_window = named_window or pane.window_id
+      elseif exact then
+        conflict = true
       end
     end
   end
-  if collision and not window then return nil, nil, "Cannot verify " .. workspace .. " belongs to " .. target end
-  return nil, window
+  if conflict then
+    if window then return nil, window end
+    return nil, nil, "Cannot verify " .. workspace .. " belongs to " .. target
+  end
+  return named_editor, window or named_window
 end
 
 ---@alias ForgeWorktreeActive fun(root:string, checkout:ForgeCheckout):boolean
