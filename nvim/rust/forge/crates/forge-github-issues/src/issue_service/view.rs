@@ -1,6 +1,6 @@
 use super::IssueDocumentService;
-use crate::issue::IssueEffect;
 use crate::error::Result;
+use crate::issue::IssueEffect;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     input::DocumentInput,
@@ -26,7 +26,7 @@ impl IssueDocumentService {
             return Ok(None);
         };
         let (capture, projection) = self
-            .analyze(owner.admission.clone(), 16 * 1024 * 1024, move || {
+            .analyze(Some(owner.admission.clone()), 16 * 1024 * 1024, move || {
                 let mut capture = capture;
                 let fields = std::mem::take(&mut capture.fields);
                 let projection =
@@ -51,7 +51,7 @@ impl IssueDocumentService {
             return Ok(None);
         };
         let (capture, projection) = self
-            .analyze(owner.admission.clone(), 16 * 1024 * 1024, move || {
+            .analyze(Some(owner.admission.clone()), 16 * 1024 * 1024, move || {
                 let mut capture = capture;
                 let fields = std::mem::take(&mut capture.fields);
                 let projection =

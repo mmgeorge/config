@@ -431,6 +431,20 @@ Select `operation = "open"`. The native declaration is in [IssueRequest](../../.
 
 Producer: [nvim/lua/github/issue_document.lua:510](../../../../nvim/lua/github/issue_document.lua).
 
+## github.issue.document / IssueRequest / preview
+
+The [issue picker](../../../lua/github/issue_document.lua) requests an independent snapshot at the preview window's width through [IssueRequest](../../../rust/forge/src/router/issue_routes.rs).
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"preview"` | Required discriminator |
+| `document` | `DocumentId` | Required |
+| `database` | `PathBuf` | Required |
+| `repository` | `GithubRepositoryId` | Required |
+| `number` | `u64` | Required |
+| `updated_at` | `Option<String>` | Optional |
+| `width` | `WidthProfile` | Required |
+
 ## github.issue.document / IssueRequest / snapshot
 
 Select `operation = "snapshot"`. The native declaration is in [IssueRequest](../../../rust/forge/src/router/issue_routes.rs).

@@ -26,19 +26,22 @@ local attachments = {}
 ---Metadata lists of a style reply that hold rendered-mode marks.
 local RENDER_MARK_KINDS = { "source_highlight", "conceal", "source_overlay" }
 
----@class ForgeDescriptionMarkdownOptions
----@field buffer integer Buffer that holds the editable description.
----@field editable table Editable state from `forge.editable` that owns the region anchors.
+---@class ForgeDescriptionSurface
+---@field buffer integer Buffer that holds the description.
 ---@field region string Editable region identity of the description, such as `"body"`.
 ---@field id string Host-visible identity of the styled source.
 ---@field reveal_cursor boolean Show source on the cursor row; the owner's windows use `conceallevel=2` and an empty `concealcursor`.
+
+---@class ForgeDescriptionMarkdownOptions: ForgeDescriptionSurface
+---@field editable table Editable state from `forge.editable` that owns the region anchors.
 
 ---@class ForgeDescriptionMarkdownStyle
 ---@field rows string[] Source rows the marks were computed for.
 ---@field row_marks table<integer, table> Source-row index to its `source_highlight`, `conceal`, and `source_overlay` entries.
 
 ---@class ForgeDescriptionMarkdown
----@field options ForgeDescriptionMarkdownOptions
+---@field options ForgeDescriptionSurface|ForgeDescriptionMarkdownOptions
+---@field anchor fun():ForgeEditableAnchor?
 ---@field active boolean False after detach.
 ---@field group integer Autocommand group that watches the buffer.
 ---@field generation integer Latest requested generation.
@@ -52,8 +55,7 @@ local RENDER_MARK_KINDS = { "source_highlight", "conceal", "source_overlay" }
 ---@param handle ForgeDescriptionMarkdown
 ---@return {start: {row: integer, column: integer}, finish: {row: integer, column: integer}}?
 local function region_anchor(handle)
-  local native = handle.options.editable.native
-  local anchor = native and native.anchor and native.anchor[handle.options.region]
+  local anchor = handle.anchor()
   if not anchor or anchor.start.column ~= 0 or not vim.api.nvim_buf_is_valid(handle.options.buffer) then return nil end
   return anchor
 end
@@ -89,14 +91,14 @@ local function redraw(handle)
   end
 end
 
----Start rendering a description and request its first style.
----@param options ForgeDescriptionMarkdownOptions
+---@param options ForgeDescriptionSurface
+---@param anchor fun():ForgeEditableAnchor?
 ---@return ForgeDescriptionMarkdown
-function M.attach(options)
+local function attach(options, anchor)
   local previous = attachments[options.buffer]
   if previous then M.detach(previous) end
   ---@type ForgeDescriptionMarkdown
-  local handle = { options = options, active = true, generation = 0 }
+  local handle = { options = options, anchor = anchor, active = true, generation = 0 }
   handle.group = vim.api.nvim_create_augroup("ForgeDescriptionMarkdown" .. options.buffer, { clear = true })
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = handle.group, buffer = options.buffer, callback = function() M.refresh(handle) end,
@@ -112,6 +114,26 @@ function M.attach(options)
   attachments[options.buffer] = handle
   M.refresh(handle)
   return handle
+end
+
+---Follow local edits through the editor's live region anchors.
+---@param options ForgeDescriptionMarkdownOptions
+---@return ForgeDescriptionMarkdown
+function M.attach(options)
+  return attach(options, function()
+    local native = options.editable.native
+    return native and native.anchor and native.anchor[options.region]
+  end)
+end
+
+---Style the committed description without attaching editing or text correction.
+---@param replica table
+---@return ForgeDescriptionMarkdown
+function M.attach_snapshot(replica)
+  local buffer = require("forge.buffer")
+  return attach({
+    buffer = replica.buffer, region = "body", id = replica.document .. ":description", reveal_cursor = false,
+  }, function() return buffer.region_anchor(replica, "body") end)
 end
 
 ---Request a new style when the description source changed since the last request.

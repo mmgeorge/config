@@ -131,7 +131,7 @@ function M.open(options)
     local applied = buffer.apply_snapshot(owner.replica, opened.snapshot)
     if applied.kind ~= "Applied" then notice("Tool output could not be adopted: " .. tostring(applied.kind)) owner.close() return end
     owner.ready, owner.more = true, opened.more == true
-    vim.api.nvim_buf_set_name(owner.replica.buffer, "ToolOutput://" .. owner.document)
+    vim.api.nvim_buf_set_name(owner.replica.buffer, require("forge.infra.buffer_uri")("ToolOutput", owner.document))
     require("forge.views.harness.workspace").set_buffer(window, owner.replica.buffer)
     owner.demand()
     if options.on_open then options.on_open(owner) end

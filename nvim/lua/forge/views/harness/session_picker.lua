@@ -481,10 +481,7 @@ build_spec = function(instance)
     wrap_pages = true,
     page_list = page_list,
     action_list = {
-      { id = "scope", key = "<Tab>", label = "scope", modes = { "n", "i" },
-        desc = "Switch Workspace and All sessions", callback = switch_scope },
-      { id = "scope-alternate", key = "<C-o>", modes = { "n", "i" },
-        desc = "Switch Workspace and All sessions", callback = switch_scope },
+      { command = "switch_scope", desc = "Switch Workspace and All sessions", callback = switch_scope },
     },
     on_change = function(context)
       if instance.scope ~= context.page.id then

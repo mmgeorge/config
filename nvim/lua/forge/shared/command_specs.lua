@@ -263,6 +263,7 @@ M.view_specs = {
     { id = "toggle_pin", label = "pin", desc = "Pin or unpin selected entry", modes = "n", pinned = false },
     { id = "archive_entry", label = "archive", desc = "Archive or restore selected entry", modes = "n", pinned = false },
     { id = "show_archived", label = "archived", desc = "Toggle archived entries", modes = { "n", "i" }, pinned = false },
+    { id = "switch_scope", label = "scope", desc = "Switch picker scope", modes = { "n", "i" }, pinned = false },
     { id = "help", label = "help", desc = "Show picker help", modes = "n", pinned = true },
     { id = "search", label = "search", desc = "Search picker options", modes = "n", pinned = false },
     { id = "previous", label = "previous", desc = "Highlight the previous option", modes = "n", pinned = false },

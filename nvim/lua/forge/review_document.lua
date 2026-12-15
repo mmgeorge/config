@@ -8,6 +8,7 @@ local effects = require("forge.effects")
 local log = require("forge.startup_log")
 local accepted_completion = require("forge.shared.accepted_completion")
 local description_markdown = require("forge.description_markdown")
+local document_window = require("github.document_window")
 local runner_for_test
 local finish_close
 local dispatch_save
@@ -200,50 +201,6 @@ local function load_initial_sections(state)
   end)
 end
 
----@param state table
----@param window integer
-local function mount_review(state, window)
-  local review_buffer = state.replica.buffer
-  if vim.api.nvim_win_get_buf(window) ~= review_buffer then
-    local created_tab
-    if vim.wo[window].winfixbuf then
-      if state.created_tab and vim.api.nvim_win_is_valid(state.window)
-        and vim.api.nvim_win_get_tabpage(state.window) == state.created_tab
-        and vim.api.nvim_win_get_buf(state.window) == review_buffer then
-        vim.api.nvim_set_current_win(state.window)
-        return
-      end
-      window = vim.api.nvim_win_call(window, function()
-        vim.cmd.tabnew()
-        return vim.api.nvim_get_current_win()
-      end)
-      vim.api.nvim_set_current_win(window)
-      vim.wo[window].winfixbuf = false
-      created_tab = vim.api.nvim_win_get_tabpage(window)
-    end
-    state.origin = vim.api.nvim_win_get_buf(window)
-    state.created_tab = created_tab
-    state.window = window
-    vim.api.nvim_win_set_buf(window, review_buffer)
-  else
-    state.window = window
-  end
-end
-
----@param state table
-local function unmount_review(state)
-  local window, tab = state.window, state.created_tab
-  state.created_tab = nil
-  if state.unloading or not vim.api.nvim_win_is_valid(window)
-    or vim.api.nvim_win_get_buf(window) ~= state.replica.buffer then return end
-  if tab == vim.api.nvim_win_get_tabpage(window) and #vim.api.nvim_tabpage_list_wins(tab) == 1
-    and #vim.api.nvim_list_tabpages() > 1 then
-    vim.api.nvim_win_close(window, true)
-  elseif vim.api.nvim_buf_is_valid(state.origin) then
-    vim.api.nvim_win_set_buf(window, state.origin)
-  end
-end
-
 finish_close = function(state, dispose)
   if not dispose and state.replica and vim.api.nvim_buf_is_loaded(state.replica.buffer)
     and (state.cache_key and retained[state.cache_key] == state
@@ -255,7 +212,7 @@ finish_close = function(state, dispose)
     if state.view then state.closed_view = state.view input.close(state.view) state.view = nil end
     for _, view in pairs(state.window_view or {}) do input.close(view) end
     state.window_view = nil
-    unmount_review(state)
+    document_window.unmount(state)
     return
   end
   if state.cache_key and retained[state.cache_key] == state then retained[state.cache_key] = nil end
@@ -272,7 +229,7 @@ finish_close = function(state, dispose)
   state.window_view = nil
   if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
   if state.replica then
-    unmount_review(state)
+    document_window.unmount(state)
     buffer.close(state.replica, { preserve_buffer = state.unloading })
     if not state.unloading and vim.api.nvim_buf_is_valid(state.replica.buffer) then pcall(vim.api.nvim_buf_delete, state.replica.buffer, { force = true }) end
   end
@@ -547,7 +504,7 @@ function M.refresh(state, callback)
         return
       end
       vim.bo[state.replica.buffer].buftype = "acwrite"
-      mount_review(state, state.window)
+      document_window.mount(state, state.window)
       state.shown = true
       retain(state)
       state.view = input.open(state.replica, state.window, { margin = 0, virtualedit = "", conceal = { level = 2, cursor = "" } })
@@ -1837,6 +1794,85 @@ local function browse_reference(state)
   return true
 end
 
+---@param state table
+---@param params ForgeGithubReviewOpenParams
+---@param ready fun()
+---@param reject fun(failure:string)
+local function open_header(state, params, ready, reject)
+  request(state, rpc.github.review_document_open, params, function(opened, failure)
+    if failure or type(opened) ~= "table" or type(opened.document) ~= "string" then
+      reject(failure or "Missing native review identity")
+      return
+    end
+    state.document = opened.document
+    state.generation = require("forge.client").host_get_generation()
+    state.fields = opened.field
+    state.diff_view = opened.diff_view or { visibility = "all", presentation = "full" }
+    state.save_uncertain = opened.uncertain == true
+    request(state, rpc.github.review_document_header_load, {
+      document = state.document, directory = state.directory,
+    }, function(_, header_failure)
+      if header_failure then reject(header_failure) else ready() end
+    end)
+  end)
+end
+
+---Load the same Overview header and sections as an editor, outside its retained document cache.
+---@param item GithubGhItem
+---@param directory string
+---@param width ForgeGithubWidthProfile
+---@param current fun():boolean
+---@param publish GithubPickerPublish
+---@return fun()
+function M.picker_preview(item, directory, width, current, publish)
+  local state = {
+    active = true, directory = directory, explicit_repository = true, is_current = current,
+    notice = function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge review preview" }) end,
+  }
+  local function close()
+    if not state.active then return end
+    if state.generation and state.generation ~= require("forge.client").host_get_generation() then
+      state.document = nil
+    end
+    finish_close(state, true)
+  end
+  local function reject(failure)
+    close()
+    publish(nil, failure)
+  end
+  local function render(ready)
+    request(state, rpc.github.review_document_render, {
+      document = state.document, width = width, overview = true,
+    }, function(delivery, failure)
+      if failure or not delivery or not delivery.snapshot or delivery.snapshot.document ~= state.document then
+        reject(failure or "Missing native review snapshot")
+        return
+      end
+      if not ready then close() end
+      publish(delivery.snapshot, nil, ready)
+    end)
+  end
+  local function load_sections()
+    request(state, rpc.github.review_document_load, {
+      document = state.document, directory = directory,
+    }, function(result, failure)
+      if failure then reject(failure) return end
+      for _, diagnostic in ipairs(result and result.diagnostic or {}) do state.notice(diagnostic) end
+      render()
+    end)
+  end
+  local owner, name = item.repo:match("^([^/%s]+)/([^/%s]+)$")
+  if not owner then
+    reject("GitHub pull request repository must use owner/repo")
+    return close
+  end
+  open_header(state, {
+    directory = directory, number = item.number,
+    repository = { hostname = require("github.repo_cache").hostname(), owner = owner, name = name },
+  }, function() render(load_sections) end, reject)
+  return close
+end
+
 function M.open(options)
   local started = options.started_at or vim.uv.hrtime()
   local window = options.window or vim.api.nvim_get_current_win()
@@ -1857,7 +1893,7 @@ function M.open(options)
     cached.hidden, cached.closing = false, false
     cached.on_open = options.on_open
     if options.on_error then cached.notice = options.on_error end
-    mount_review(cached, window)
+    document_window.mount(cached, window)
     window = cached.window
     if cached.host_lost or cached.generation ~= require("forge.client").host_get_generation() then
       M.rebind(cached, function(reopened)
@@ -1904,23 +1940,7 @@ function M.open(options)
   log.write("pr.open", { load_id = state.load_id, elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })
   local params = options.target and { directory = state.directory, target = vim.deepcopy(options.target) }
     or { directory = state.directory, repository = vim.deepcopy(assert(options.repository)), number = assert(options.number), initial = vim.deepcopy(options.initial) }
-  request(state, rpc.github.review_document_open, params, function(opened, failure)
-    if failure or type(opened) ~= "table" or type(opened.document) ~= "string" then
-      failed(state, failure or "Missing native review identity")
-      finish_close(state)
-      return
-    end
-    state.document = opened.document
-    state.generation = require("forge.client").host_get_generation()
-    state.fields = opened.field
-    state.diff_view = opened.diff_view or { visibility = "all", presentation = "full" }
-    state.save_uncertain = opened.uncertain == true
-    request(state, rpc.github.review_document_header_load, { document = state.document, directory = state.directory }, function(_, header_failure)
-    if header_failure then
-      failed(state, header_failure)
-      finish_close(state)
-      return
-    end
+  open_header(state, params, function()
     state.replica = buffer.open(state.document, {
       filetype = "forge", notice = state.notice, source_projected = true,
       recover = function() failed(state, "Review presentation requires explicit recovery") end,
@@ -2076,7 +2096,9 @@ function M.open(options)
         if state.save_uncertain then M.reconcile_save(state) end
       end
     end)
-    end)
+  end, function(failure)
+    failed(state, failure)
+    finish_close(state)
   end)
   return state
 end

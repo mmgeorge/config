@@ -13,6 +13,7 @@ end
 local composer_mode_group = vim.api.nvim_create_augroup("ForgeHarnessComposerMode", { clear = false })
 
 local config = require("forge.infra.config")
+local buffer_uri = require("forge.infra.buffer_uri")
 local input_gutter = require("forge.shared.input_gutter")
 
 -- Transcript windows soft-wrap rendered prose, so `list:-1` hangs a wrapped list item under its text
@@ -86,7 +87,7 @@ end
 ---@return string
 local function transcript_name(session_id)
   local name = config.options.harness.buffer_name
-  if session_id and session_id ~= "" then name = name .. "://" .. session_id end
+  if session_id and session_id ~= "" then name = buffer_uri(name, session_id) end
   return name
 end
 
@@ -109,7 +110,7 @@ end
 ---@param session_id string
 function M.rename_session_buffers(transcript_buffer, composer_buffer, session_id)
   M.rename_buffer(transcript_buffer, transcript_name(session_id))
-  M.rename_buffer(composer_buffer, config.options.harness.composer_name .. "://" .. session_id)
+  M.rename_buffer(composer_buffer, buffer_uri(config.options.harness.composer_name, session_id))
 end
 
 ---Rename `buffer` without leaving its former name behind. Neovim keeps a renamed buffer's former
@@ -219,7 +220,7 @@ end
 ---@return integer
 function M.create_composer_buffer(timeline_key)
   local options = config.options.harness
-  local buf = named_buffer(timeline_key and (options.composer_name .. "://" .. timeline_key) or options.composer_name)
+  local buf = named_buffer(timeline_key and buffer_uri(options.composer_name, timeline_key) or options.composer_name)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false

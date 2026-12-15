@@ -1,18 +1,19 @@
-use crate::issue::{IssueDocument, IssueEditResult, IssueFieldState};
 use crate::error::{Context, IssueDocumentError, Result, ensure};
+use crate::issue::{IssueDocument, IssueEditResult, IssueFieldState};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     edit::{EditBudget, RegionEdit, SaveOutcome},
     identity::DocumentId,
     patch::BufferSnapshot,
+    width::WidthProfile,
 };
 use forge_github::{
     issue_store::IssueStore,
     model::GithubRepositoryId,
     recovery::{RecoveryPhase, RecoveryRecord, RecoveryResource, RecoveryResourceKind},
-    remote::IssueDetailRequest,
+    remote::{GithubRemote, IssueDetailRequest},
     review_mutation::{GithubReviewWriteRemote, ReviewMutationRequest},
-    service::GithubService,
+    service::{GithubService, IssueOperation, IssueResult},
 };
 use serde::Serialize;
 use std::{
@@ -176,7 +177,7 @@ impl IssueDocumentService {
                 let model_id = id.clone();
                 let budget = service.budget.clone();
                 let mut document = service
-                    .analyze(admission.clone(), 8 * 1024 * 1024, move || {
+                    .analyze(Some(admission.clone()), 8 * 1024 * 1024, move || {
                         IssueDocument::new(
                             model_id,
                             repository,
@@ -257,6 +258,66 @@ impl IssueDocumentService {
             .await
             .context("issue open ended without collection")?
     }
+
+    /// Render a picker snapshot without occupying an editor slot or touching draft recovery.
+    ///
+    /// Reuse the cached conversation when it matches the selected row's update time.
+    /// Otherwise fetch and cache the remote issue before projecting it at the picker width.
+    pub async fn preview(
+        &self,
+        id: DocumentId,
+        store: IssueStore,
+        request: IssueDetailRequest,
+        updated_at: Option<String>,
+        width: WidthProfile,
+        remote: Arc<dyn GithubRemote>,
+    ) -> Result<BufferSnapshot> {
+        width.validate()?;
+        let number = request.number;
+        ensure!(
+            number > 0 && number <= i32::MAX as u64,
+            "invalid issue number"
+        );
+        let job = self.admit_job(4096)?;
+        let repository = request.repository.clone();
+        let cached = if let Some(timestamp) = updated_at.filter(|value| !value.is_empty()) {
+            let result = self
+                .github
+                .execute(store.clone(), IssueOperation::Detail { number })
+                .await?;
+            let IssueResult::Detail(entry) = result else {
+                return Err("unexpected issue detail response".into());
+            };
+            entry
+                .item
+                .filter(|item| item.number == number && item.updated_at == timestamp)
+        } else {
+            None
+        };
+        let detail = match cached {
+            Some(detail) => detail,
+            None => {
+                self.github
+                    .fetch_issue_document(remote, store, request)
+                    .await?
+            }
+        };
+        let budget = self.budget.clone();
+        self.analyze(None, 8 * 1024 * 1024, move || {
+            let _job = job;
+            let document = IssueDocument::at_width(
+                id,
+                repository,
+                detail.node_id.clone(),
+                detail,
+                budget,
+                width,
+            )?;
+            Ok(document.snapshot())
+        })
+        .await
+    }
+
     pub async fn snapshot(&self, id: &DocumentId) -> Result<IssueOpen> {
         let owner = self.get(id)?;
         owner.admission.check()?;
@@ -363,7 +424,7 @@ impl IssueDocumentService {
                 .await
             {
                 document.complete_save(SaveOutcome::Rejected)?;
-                    return Err(failure.into());
+                return Err(failure.into());
             }
             (mutation, operation, sequence, document.node_id.clone())
         };
@@ -463,7 +524,7 @@ impl IssueDocumentService {
                 };
                 let revision = capture.revision;
                 let (detail, projection, width) = service
-                    .analyze(owner.admission.clone(), 16 * 1024 * 1024, move || {
+                    .analyze(Some(owner.admission.clone()), 16 * 1024 * 1024, move || {
                         let projection = crate::issue_presentation::project(
                             &detail,
                             capture.fields,
@@ -649,7 +710,7 @@ impl IssueDocumentService {
     }
     async fn analyze<Output: Send + 'static>(
         &self,
-        admission: Arc<DocumentAdmission>,
+        admission: Option<Arc<DocumentAdmission>>,
         bytes: usize,
         work: impl FnOnce() -> Result<Output> + Send + 'static,
     ) -> Result<Output> {
@@ -665,11 +726,19 @@ impl IssueDocumentService {
                 ),
                 move |budget| {
                     let result = (|| {
-                        admission.check()?;
-                        budget.check().map_err(IssueDocumentError::AnalysisStopped)?;
+                        if let Some(owner) = &admission {
+                            owner.check()?;
+                        }
+                        budget
+                            .check()
+                            .map_err(IssueDocumentError::AnalysisStopped)?;
                         let result = work()?;
-                        admission.check()?;
-                        budget.check().map_err(IssueDocumentError::AnalysisStopped)?;
+                        if let Some(owner) = &admission {
+                            owner.check()?;
+                        }
+                        budget
+                            .check()
+                            .map_err(IssueDocumentError::AnalysisStopped)?;
                         Ok(result)
                     })();
                     let _ = sender.send(result);

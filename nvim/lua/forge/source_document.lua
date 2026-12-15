@@ -373,7 +373,8 @@ function M.open(options)
       vim.api.nvim_buf_set_name(state.replica.buffer, "GitCommit://" .. display_revision)
       vim.bo[state.replica.buffer].filetype = "gitcommit"
     else
-      vim.api.nvim_buf_set_name(state.replica.buffer, "FileRevision://" .. options.path .. "@" .. display_revision .. "#" .. next_document)
+      local name = require("forge.infra.buffer_uri")("FileRevision", options.path, display_revision)
+      vim.api.nvim_buf_set_name(state.replica.buffer, name .. "#" .. next_document)
     end
     if params.operation == "open" then
       local filetype = vim.filetype.match({ filename = options.path, buf = state.replica.buffer }) or ""

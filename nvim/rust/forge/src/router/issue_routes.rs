@@ -8,7 +8,9 @@ use forge_buffer::{
     input::DocumentInput,
     width::WidthProfile,
 };
-use forge_github::{issue_store::IssueStore, model::GithubRepositoryId};
+use forge_github::{
+    issue_store::IssueStore, model::GithubRepositoryId, remote::IssueDetailRequest,
+};
 use forge_protocol::message::{Request, Response};
 use serde::Deserialize;
 
@@ -22,6 +24,14 @@ enum IssueRequest {
         database: PathBuf,
         repository: GithubRepositoryId,
         number: u64,
+    },
+    Preview {
+        document: DocumentId,
+        database: PathBuf,
+        repository: GithubRepositoryId,
+        number: u64,
+        updated_at: Option<String>,
+        width: WidthProfile,
     },
     Snapshot {
         document: DocumentId,
@@ -64,11 +74,7 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
             repository,
             number,
         } => {
-            let store = IssueStore::new(
-                database,
-                &repository.repository_name(),
-                Duration::from_secs(1),
-            )?;
+            let store = issue_store(database, &repository)?;
             let remote = std::sync::Arc::clone(&host.github_remote);
             Response::success(
                 request.id,
@@ -76,6 +82,23 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
                     .open(document, store, repository, number, remote)
                     .await?,
             )?
+        }
+        IssueRequest::Preview {
+            document,
+            database,
+            repository,
+            number,
+            updated_at,
+            width,
+        } => {
+            let store = issue_store(database, &repository)?;
+            let detail = IssueDetailRequest { repository, number };
+            let remote = std::sync::Arc::clone(&host.github_remote);
+            let snapshot = host
+                .issues
+                .preview(document, store, detail, updated_at, width, remote)
+                .await?;
+            Response::success(request.id, snapshot)?
         }
         IssueRequest::Snapshot { document } => {
             Response::success(request.id, host.issues.snapshot(&document).await?)?
@@ -114,4 +137,13 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
             },
         )?,
     })
+}
+
+/// Open the repository's issue cache with the same lock deadline for editors and previews.
+fn issue_store(database: PathBuf, repository: &GithubRepositoryId) -> Result<IssueStore> {
+    Ok(IssueStore::new(
+        database,
+        &repository.repository_name(),
+        Duration::from_secs(1),
+    )?)
 }

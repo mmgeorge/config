@@ -448,6 +448,7 @@ local M = {}
 
 ---@alias ForgeGithubIssueDocumentRequest
 ---| { operation: 'open', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer }
+---| { operation: 'preview', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer, updated_at?: string, width: ForgeGithubWidthProfile }
 ---| { operation: 'snapshot', document: string }
 ---| { operation: 'save', document: string, capture?: ForgeGithubRegionEdit[] }
 ---| { operation: 'refresh', document: string }
@@ -491,6 +492,7 @@ local M = {}
 
 ---@alias ForgeGithubIssueDocumentResult
 ---| ForgeGithubIssueOpen
+---| ForgeGithubBufferSnapshot
 ---| ForgeGithubIssueSave
 ---| ForgeGithubIssueUpdate
 ---| ForgeGithubBufferPatch

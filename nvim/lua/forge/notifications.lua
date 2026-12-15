@@ -2,6 +2,7 @@ local rpc = require("forge.rpc")
 local M = {}
 local buffer = require("forge.buffer")
 local input = require("forge.input")
+local document_window = require("github.document_window")
 local serial = 0
 local current_state
 local demand
@@ -136,6 +137,7 @@ function M.close(state)
   for window in pairs(state.view) do close_view(state, window) end
   if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
   request(state, { operation = "close", document = state.document }, function() end)
+  if state.created_tab then document_window.unmount(state) end
   buffer.close(state.replica)
   if current_state == state then current_state = nil end
 end
@@ -144,7 +146,7 @@ function M.open(options)
   options = options or {}
   if current_state and current_state.active and options.hostname and options.hostname ~= current_state.hostname then M.close(current_state) end
   if current_state and current_state.active then
-    vim.api.nvim_set_current_buf(current_state.replica.buffer)
+    document_window.mount(current_state, options.window or vim.api.nvim_get_current_win())
     M.refresh()
     return current_state
   end
@@ -187,7 +189,10 @@ function M.open(options)
   vim.bo[state.replica.buffer].filetype = "ForgeGithubNotifications"
   pcall(vim.api.nvim_buf_set_name, state.replica.buffer, "NotificationInbox://inbox")
   state.group = vim.api.nvim_create_augroup("ForgeNotifications" .. serial, { clear = true })
-  vim.api.nvim_create_autocmd("BufWipeout", { group = state.group, buffer = state.replica.buffer, callback = function() M.close(state) end })
+  vim.api.nvim_create_autocmd("BufWipeout", { group = state.group, buffer = state.replica.buffer, callback = function()
+    state.unloading = true
+    M.close(state)
+  end })
   vim.api.nvim_create_autocmd("BufWinLeave", { group = state.group, buffer = state.replica.buffer, callback = function() close_view(state, vim.api.nvim_get_current_win()) end })
   vim.api.nvim_create_autocmd({ "BufWinEnter", "WinResized", "VimResized" }, { group = state.group, callback = function()
     if state.active and state.replica.status == "Applied" then for _, attached in ipairs(vim.fn.win_findbuf(state.replica.buffer)) do attach(state, attached) end end
@@ -202,8 +207,8 @@ function M.open(options)
     buffer.apply_snapshot(state.replica, opened.snapshot)
     state.more = opened.more == true
     if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == state.origin then
-      vim.api.nvim_win_set_buf(window, state.replica.buffer)
-      attach(state, window)
+      document_window.mount(state, window)
+      attach(state, state.window)
     end
   end)
   return state

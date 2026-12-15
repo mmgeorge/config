@@ -2014,6 +2014,27 @@ local function open_changed_line(status_buf, path, prefix)
   keymap.invoke("<CR>", { buffer = status_buf })
 end
 
+T["local diff resolves a Windows path as a buffer URI"] = function()
+  local status = require("forge.status")
+  local view = status.open_local({ filename = "D:/project/a #1.txt", bind = false, before_open = function() end })
+  MiniTest.finally(function() pcall(status.close, view) end)
+  eq(vim.api.nvim_buf_get_name(view.replica.buffer):find("%231.txt", 1, true) ~= nil, true)
+  eq(vim.uri_to_bufnr(vim.uri_from_bufnr(view.replica.buffer)), view.replica.buffer)
+end
+
+T["standalone Status has a resolvable buffer URI"] = function()
+  local status = open_revision_status()
+  eq(vim.uri_to_bufnr(vim.uri_from_bufnr(status)), status)
+end
+
+T["revision names preserve paths with spaces and URI delimiters"] = function()
+  local root = revision_source()
+  require("forge").open_file_revision(root .. "/a b@c#d.txt", "feature")
+  wait_until(function() return vim.startswith(vim.api.nvim_buf_get_name(0), "FileRevision://") end,
+    "revision did not open")
+  eq(vim.uri_to_bufnr(vim.uri_from_bufnr(0)), vim.api.nvim_get_current_buf())
+end
+
 T["file_revision"] = function()
   local captured_notifications = notify.capture()
   local status_buf = open_revision_status()

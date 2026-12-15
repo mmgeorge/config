@@ -18,6 +18,12 @@ Title and body edits are optional fields of the same route. Omitted fields stay 
 
 ## Review documents
 
+The GitHub review and PR pickers open a temporary review document for the selected row.
+They share the editor's header loader and render Overview at the preview width.
+The first snapshot shows the description while the sections load. Lua closes the
+host document after the final snapshot or when selection moves away. The preview
+replica stays outside the retained editor cache, so selection never replaces local edits.
+
 PR and commit gap controls address their retained file through the document's
 internal target map. The published control has no comment or viewed target.
 Splitting the bounding edits between Viewed and Unviewed removes their shared

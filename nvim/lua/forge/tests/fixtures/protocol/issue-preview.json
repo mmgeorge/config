@@ -1,0 +1,475 @@
+{
+  "document": "issue-picker",
+  "revision": 0,
+  "block": [
+    {
+      "id": "region:title",
+      "text": [
+        "Original title"
+      ],
+      "metadata": {
+        "target": [
+          {
+            "id": "issue:browse",
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            }
+          }
+        ],
+        "decoration": [],
+        "editable_region": [
+          {
+            "id": "title",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 14
+              }
+            }
+          }
+        ],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Title:  ",
+                "capture": "Normal"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:metadata",
+      "text": [
+        "Author:       author",
+        "State:        Open",
+        "Activity:     September 8, 2026",
+        "Subscription: subscribed",
+        "Labels:       bug"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 14
+              },
+              "end": {
+                "row": 0,
+                "column": 20
+              }
+            },
+            "capture": "Normal",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 1,
+                "column": 14
+              },
+              "end": {
+                "row": 1,
+                "column": 18
+              }
+            },
+            "capture": "ForgeStatusOpen",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 2,
+                "column": 14
+              },
+              "end": {
+                "row": 2,
+                "column": 31
+              }
+            },
+            "capture": "ForgeStatusDate",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 3,
+                "column": 14
+              },
+              "end": {
+                "row": 3,
+                "column": 24
+              }
+            },
+            "capture": "Normal",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 4,
+                "column": 14
+              },
+              "end": {
+                "row": 4,
+                "column": 17
+              }
+            },
+            "capture": "Normal",
+            "priority": 110
+          }
+        ],
+        "editable_region": []
+      }
+    },
+    {
+      "id": "region:assignees",
+      "text": [
+        "@keep @remove"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": [
+          {
+            "id": "assignees",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 13
+              }
+            }
+          }
+        ],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Assignees:    ",
+                "capture": "Normal"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:body-gap",
+      "text": [
+        ""
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": []
+      }
+    },
+    {
+      "id": "issue:body-label",
+      "text": [
+        "Description:"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeStatusHeader",
+            "priority": 200
+          }
+        ],
+        "editable_region": []
+      }
+    },
+    {
+      "id": "region:body",
+      "text": [
+        "exact\r",
+        "body",
+        ""
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": [
+          {
+            "id": "body",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 2,
+                "column": 0
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:comments-gap",
+      "text": [
+        ""
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": []
+      }
+    },
+    {
+      "id": "issue:comments-label",
+      "text": [
+        "Comments (1):"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeStatusHeader",
+            "priority": 200
+          }
+        ],
+        "editable_region": [],
+        "fold": [
+          {
+            "id": "issue:comments",
+            "start": {
+              "row": 0,
+              "column": 0
+            },
+            "end": {
+              "block": "issue:comments-end",
+              "position": {
+                "row": 0,
+                "column": 0
+              }
+            },
+            "closed": false,
+            "collapse_children": false,
+            "expand_children": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:comment:0:label",
+      "text": [
+        "󰅺 reviewer September 8, 2026  See the",
+        "fo ..."
+      ],
+      "metadata": {
+        "target": [
+          {
+            "id": "issue:comment:0:browse",
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 2,
+                "column": 0
+              }
+            }
+          }
+        ],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 2,
+                "column": 0
+              }
+            },
+            "capture": "ForgeReviewComment",
+            "priority": 90
+          }
+        ],
+        "editable_region": [],
+        "fold": [
+          {
+            "id": "issue:comment:0",
+            "start": {
+              "row": 1,
+              "column": 0
+            },
+            "end": {
+              "block": "issue:comment:0:body",
+              "position": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "closed": true,
+            "collapse_children": false,
+            "expand_children": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:comment:0:body",
+      "text": [
+        "See the follow-up for details about this change."
+      ],
+      "metadata": {
+        "markdown_segment": [
+          {
+            "display": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 4
+              }
+            },
+            "source": {
+              "start": 0,
+              "end": 4
+            }
+          },
+          {
+            "display": {
+              "start": {
+                "row": 0,
+                "column": 4
+              },
+              "end": {
+                "row": 0,
+                "column": 17
+              }
+            },
+            "source": {
+              "start": 6,
+              "end": 19
+            }
+          },
+          {
+            "display": {
+              "start": {
+                "row": 0,
+                "column": 17
+              },
+              "end": {
+                "row": 0,
+                "column": 48
+              }
+            },
+            "source": {
+              "start": 21,
+              "end": 52
+            }
+          }
+        ],
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 4
+              },
+              "end": {
+                "row": 0,
+                "column": 17
+              }
+            },
+            "capture": "@markup.strong.markdown_inline",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeReviewComment",
+            "priority": 90
+          }
+        ],
+        "editable_region": []
+      }
+    },
+    {
+      "id": "issue:comments-end",
+      "text": [
+        ""
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": []
+      }
+    }
+  ]
+}

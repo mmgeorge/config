@@ -2,6 +2,7 @@ use forge_buffer::identity::{EditSequence, RegionId, RegionRevision};
 use forge_buffer::{
     edit::{EditBudget, RegionEdit, SaveOutcome},
     identity::DocumentId,
+    width::WidthProfile,
 };
 use forge_github::{
     issue_store::IssueStore,
@@ -140,6 +141,78 @@ fn edit(id: &DocumentId, base: u64, sequence: u64, text: &str) -> RegionEdit {
         sequence: EditSequence(sequence),
         text: text.into(),
     }
+}
+
+/// Exercise the same issue in an editor and a picker with independent layouts.
+#[tokio::test]
+async fn issue_preview_uses_cached_conversation_without_replacing_open_editor() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("issues.redb");
+    let store = IssueStore::new(database, "owner/repo", Duration::from_secs(1)).unwrap();
+    let repository = GithubRepositoryId::new("github.com", "owner", "repo").unwrap();
+    let remote = Arc::new(Remote {
+        writes: AtomicUsize::new(0),
+    });
+    let service =
+        IssueDocumentService::new(GithubService::default(), EditBudget::default(), analysis());
+    let editor = DocumentId("issue-editor".into());
+    let opened = service
+        .open(
+            editor.clone(),
+            store.clone(),
+            repository.clone(),
+            7,
+            remote.clone(),
+        )
+        .await
+        .unwrap();
+    let updated_at = cache_conversation(&store);
+    let preview = service
+        .preview(
+            DocumentId("issue-picker".into()),
+            store,
+            IssueDetailRequest {
+                repository,
+                number: 7,
+            },
+            Some(updated_at),
+            WidthProfile {
+                columns: 40,
+                ..WidthProfile::default()
+            },
+            remote,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.snapshot(&editor).await.unwrap().snapshot,
+        opened.snapshot
+    );
+    assert!(service.close_collected(&editor).await);
+    forge_test_support::protocol::assert_matches_recording("issue-preview.json", &preview);
+}
+
+/// Add a newer cache entry while the editor still owns its original snapshot.
+fn cache_conversation(store: &IssueStore) -> String {
+    let mut item = detail();
+    item.updated_at = "2026-09-08T00:00:00Z".into();
+    item.comments_count = 1;
+    item.comments.push(ConversationComment {
+        body: "See **the follow-up** for details about this change.".into(),
+        author: "reviewer".into(),
+        created_at: item.updated_at.clone(),
+        updated_at: item.updated_at.clone(),
+        url: "https://github.com/owner/repo/issues/7#issuecomment-1".into(),
+    });
+    let updated_at = item.updated_at.clone();
+    let record = DetailRecord {
+        repo: item.repo.clone(),
+        number: item.number,
+        fetched_at: 1_788_825_600,
+        item,
+    };
+    store.upsert_detail(7, record).unwrap();
+    updated_at
 }
 
 #[tokio::test]

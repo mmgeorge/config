@@ -5,6 +5,7 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
@@ -1760,6 +1761,188 @@ T["toggling_an_mcp_server_uses_the_selected_scope"] = function()
   })
   eq(buffer.find_row(picker_buffer, "Global.*disabled", { pattern = true }) ~= nil, true)
   eq(buffer.find_row(picker_buffer, "Workspace.*connected", { pattern = true }) ~= nil, true)
+end
+
+local function github_picker()
+  vim.o.columns, vim.o.lines = 150, 46
+  local directory = temp.directory("github-picker")
+  local original = vim.fn.stdpath
+  stub(vim.fn, "stdpath", function(kind)
+    if kind == "state" or kind == "data" then return directory end
+    return original(kind)
+  end)
+  stub(require("github.repo_cache"), "completion_repo", function() return "sample/project" end)
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  local first = { kind = "pr", number = 7, repo = "sample/project", title = "First change",
+    author = "alice", url = "https://github.com/sample/project/pull/7", comments_count = 3,
+    updated_at = "2026-02-02T00:00:00Z" }
+  local second = vim.tbl_extend("force", first, { repo = "other/project", title = "Second change",
+    url = "https://github.com/other/project/pull/7", updated_at = "2026-02-01T00:00:00Z" })
+  local gh = require("github.gh")
+  local function list(_, reply, repository)
+    reply({ ok = true, items = repository and { first } or { second, first } })
+  end
+  stub(gh, "search_review_requests_async", list)
+  stub(gh, "search_open_prs_async", list)
+  return mock_client.new(), require("forge.rpc").github, first
+end
+
+local function preview_buffer(text)
+  for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local candidate = vim.api.nvim_win_get_buf(window)
+    if not vim.api.nvim_win_get_config(window).focusable and buffer.find_row(candidate, text) then
+      return candidate
+    end
+  end
+end
+
+T["GitHub review picker shows a read-only PR Overview and restores the origin"] = function()
+  local host, github = github_picker()
+  local origin = vim.api.nvim_get_current_buf()
+  local delivery = mock_client.recording("review-semantic.json").initial
+  host:respond(github.review_document_open, { document = delivery.snapshot.document, field = delivery.field })
+  host:respond(github.review_document_header_load, {})
+  host:defer(github.review_document_load)
+  host:defer(github.review_document_render)
+  host:defer(github.review_document_close)
+  host:defer(require("forge.rpc").markdown_source_style)
+  require("github.pickers").reviews()
+  local list = vim.api.nvim_get_current_buf()
+  local header = { document = delivery.snapshot.document, revision = 0, block = { delivery.snapshot.block[1] } }
+  host:take(github.review_document_render):reply({ snapshot = header })
+  local sections = host:take(github.review_document_load)
+  local preview = assert(preview_buffer("Initial title"))
+  sections:reply({})
+  host:take(github.review_document_render):reply(delivery)
+  host:take(github.review_document_close):reply({})
+  wait_until(function() return buffer.find_row(preview, "Initial body") end, "PR Overview did not appear")
+  eq(host:take(require("forge.rpc").markdown_source_style).spec.params.source, "Initial body")
+  eq(vim.bo[preview].modifiable, false)
+  eq(vim.api.nvim_get_current_buf(), list)
+  eq(buffer.find_row(list, "alice") ~= nil, true)
+  keymap.invoke("q")
+  eq(vim.api.nvim_get_current_buf(), origin)
+  eq(vim.api.nvim_buf_is_valid(preview), false)
+end
+
+local function issue_picker_editor()
+  local host, github, item = github_picker()
+  item.kind = "issue"
+  stub(require("forge.text"), "attach", function() end)
+  stub(require("github.issue_index"), "list", function() return { item } end)
+  stub(require("github.issue_index"), "ensure_repo", function() end)
+  host:defer(require("forge.rpc").markdown_source_style)
+  host:handle(github.issue_document, function(request)
+    local params = request.spec.params
+    if params.operation == "open" or params.operation == "preview" then
+      local snapshot = mock_client.recording("issue-preview.json")
+      snapshot.document = params.document
+      request:reply(params.operation == "open" and { snapshot = snapshot } or snapshot)
+    elseif params.operation == "close" then
+      request:reply({ collected = true })
+    else
+      request:reply(vim.NIL)
+    end
+  end)
+  require("github.pickers").issues()
+  wait_until(function() return buffer.find_row(0, item.title) end, "issue list did not open")
+  keymap.invoke("<CR>")
+  wait_until(function() return vim.bo.filetype == "ForgeGithubIssue" end, "issue did not open")
+  return vim.api.nvim_get_current_buf()
+end
+
+T["issue picker opens and closes a dedicated tab from a pinned window"] = function()
+  local window, origin = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  vim.wo[window].winfixbuf = true
+  local issue = issue_picker_editor()
+  eq(vim.api.nvim_win_get_buf(window), origin)
+  eq(vim.wo[window].winfixbuf, true)
+  eq(#vim.api.nvim_list_tabpages(), 2)
+  vim.bo[issue].modifiable = true
+  vim.api.nvim_buf_set_lines(issue, 0, 1, false, { "Local draft" })
+  keymap.invoke("q")
+  eq(vim.api.nvim_get_current_win(), window)
+  eq(#vim.api.nvim_list_tabpages(), 1)
+  require("github.pickers").issues("sample/project 7")
+  eq(vim.api.nvim_get_current_buf(), issue)
+  eq(buffer.line(issue, 1), "Local draft")
+  eq(vim.wo[window].winfixbuf, true)
+end
+
+T["issue picker buffer round trips through the URI used by Harper"] = function()
+  local issue = issue_picker_editor()
+  eq(vim.uri_to_bufnr(vim.uri_from_bufnr(issue)), issue)
+  eq(vim.bo[issue].modified, false)
+  keymap.invoke("q")
+  wait_until(function() return not vim.api.nvim_buf_is_valid(issue) end, "issue did not close")
+end
+
+T["GitHub issue picker rejects a stale document after changing selection"] = function()
+  local host, github, first = github_picker()
+  local index = require("github.issue_index")
+  first.kind, first.labels = "issue", { "defect" }
+  local second = vim.tbl_extend("force", first, { number = 8, title = "Second issue" })
+  stub(index, "list", function() return { first, second } end)
+  stub(index, "ensure_repo", function() end)
+  host:defer(github.issue_document)
+  host:defer(require("forge.rpc").markdown_source_style)
+  local timers = {}
+  stub(vim, "defer_fn", function(callback) table.insert(timers, callback) end)
+  require("github.pickers").issues()
+  local earlier = host:take(github.issue_document)
+  eq(buffer.find_row(0, "defect") ~= nil, true)
+  keymap.invoke("<Down>")
+  timers[#timers]()
+  local later = host:take(github.issue_document)
+  local snapshot = mock_client.recording("issue-preview.json")
+  snapshot.document = later.spec.params.document
+  later:reply(snapshot)
+  earlier:fail("Stale issue document")
+  isolation.drain_scheduled_work()
+  local preview = preview_buffer("Original title")
+  eq(buffer.find_row(preview, "Comments (1):") ~= nil, true)
+  eq(buffer.find_row(preview, "reviewer September 8, 2026  See the") ~= nil, true)
+  eq(buffer.find_row(preview, "See the follow-up for details"), nil)
+  eq(host:take(require("forge.rpc").markdown_source_style).spec.params.source, "exact\r\nbody\n")
+  eq(vim.bo[preview].modifiable, false)
+  eq(preview_buffer("Stale issue document"), nil)
+end
+
+T["GitHub pins and archives distinguish equal PR numbers across repositories"] = function()
+  local host, github = github_picker()
+  host:defer(github.review_document_open)
+  local gh = require("github.gh")
+  local statuses
+  stub(gh, "pr_status_async", function(_, _, callback) statuses = callback end)
+  local function open()
+    require("github.pickers").prs()
+    wait_until(function() return buffer.find_row(0, "First change") end, "PR list did not load")
+  end
+  open()
+  keymap.invoke("<Down>")
+  statuses({ ["https://github.com/other/project/pull/7"] = { review = "Approved", ci = "Passed" } })
+  eq(buffer.find_row(0, "Approved"), buffer.find_row(0, "Second change"))
+  keymap.invoke("p")
+  eq(buffer.find_row(0, "Second change") < buffer.find_row(0, "First change"), true)
+  keymap.invoke("A")
+  eq(buffer.find_row(0, "First change"), nil)
+  keymap.invoke("q")
+  require("github.pickers").prs()
+  wait_until(function() return buffer.find_row(0, "Second change") end, "pinned PR missing")
+  eq(buffer.find_row(0, ""), buffer.find_row(0, "Second change"))
+  eq(buffer.find_row(0, "First change"), nil)
+  keymap.invoke("<C-a>")
+  eq(buffer.find_row(0, "First change") ~= nil, true)
+  keymap.invoke("A")
+  keymap.invoke("<C-a>")
+  keymap.invoke("<Tab>")
+  wait_until(function() return buffer.find_row(0, "First change") end, "repository scope did not load")
+  eq(buffer.find_row(0, "Second change"), nil)
+  local opened
+  stub(require("forge"), "open_pr_number", function(number, options) opened = { number, options.repo } end)
+  keymap.invoke("<CR>")
+  eq(opened, { 7, "sample/project" })
 end
 
 return T

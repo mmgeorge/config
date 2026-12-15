@@ -1,13 +1,11 @@
 local gh = require("github.gh")
 local issue_index = require("github.issue_index")
-local issue_preview = require("github.issue_preview")
-local markdown_preview = require("forge.render.markdown_preview")
+local datetime = require("forge.integrations.datetime")
+local markers = require("forge.views.picker.markers")
+local picker = require("forge.views.picker")
 local repo_cache = require("github.repo_cache")
-local popup_window = require("forge.infra.popup_window")
 
 local M = {}
-
-local issue_preview_request_id = 0
 
 ---@param repo string
 ---@return {hostname:string, owner:string, name:string}?, string?
@@ -55,245 +53,250 @@ local function parse_open_args(args)
   return nil, "Usage: [owner/repo] <number>"
 end
 
----@param item GithubGhItem
----@return string
-local function item_label(item)
-  local prefix = item.kind == "pr" and "PR" or "Issue"
-  local draft = item.is_draft and " draft" or ""
-  return ("%s %s#%d%s %s (%d)"):format(
-    prefix,
-    item.repo,
-    item.number,
-    draft,
-    item.title,
-    tonumber(item.comments_count) or 0
-  )
-end
+---@alias GithubPickerKind "issues"|"reviews"|"prs"
 
----@param item GithubGhItem
-local function open_item(item)
-  if item.kind == "pr" then
-    require("forge").open_pr_number(item.number, {
-      repo = item.repo,
-      cwd = vim.fn.getcwd(),
-    })
-    return
+local titles = { issues = "GitHub Issues", reviews = "GitHub Review Requests", prs = "My Open GitHub PRs" }
+
+local function list_issues(cwd, repository, receive)
+  local function cached()
+    return issue_index.list(repository, { limit = 100 })
   end
-  open_issue_document(item.repo, item.number, vim.fn.getcwd())
+  local items = cached()
+  if #items > 0 then receive({ ok = true, items = items }) end
+  issue_index.ensure_repo(cwd, repository, {
+    remember_cwd = true,
+    on_complete = function(result)
+      local refreshed = cached()
+      if result.ok or #refreshed > 0 then
+        receive({ ok = true, items = refreshed })
+      else
+        receive(result)
+      end
+    end,
+  })
 end
 
----@param item GithubGhItem
----@return GithubGhDetail
-local function issue_preview_item(item)
-  local preview_item = vim.tbl_extend("force", {
-    body = "", created_at = "", labels = {}, assignees = {}, milestone = "",
-    projects = {}, subscription = "", comments = {},
-  }, item)
-  preview_item.kind = preview_item.kind or "issue"
-  return preview_item
-end
-
----@param ctx table
----@return integer?
-local function preview_buffer(ctx)
-  local preview = ctx and ctx.preview or nil
-  if not preview then return nil end
-  if type(preview.buf) == "number" and vim.api.nvim_buf_is_valid(preview.buf) then return preview.buf end
-  if type(preview.win) == "number" and vim.api.nvim_win_is_valid(preview.win) then return vim.api.nvim_win_get_buf(preview.win) end
-  if
-    type(preview.state) == "table"
-    and type(preview.state.buf) == "number"
-    and vim.api.nvim_buf_is_valid(preview.state.buf)
-  then
-    return preview.state.buf
+local function labels(item)
+  local names = {}
+  for _, label in ipairs(item.labels or {}) do
+    names[#names + 1] = type(label) == "table" and label.name or label
   end
-  if type(ctx.buf) == "number" and vim.api.nvim_buf_is_valid(ctx.buf) then return ctx.buf end
-  if type(ctx.win) == "number" and vim.api.nvim_win_is_valid(ctx.win) then return vim.api.nvim_win_get_buf(ctx.win) end
-  return nil
+  return table.concat(names, ", ")
 end
 
----@param ctx table
----@return integer?
-local function preview_window(ctx)
-  local preview = ctx and ctx.preview or nil
-  if preview and type(preview.win) == "number" and vim.api.nvim_win_is_valid(preview.win) then return preview.win end
-  if type(ctx.win) == "number" and vim.api.nvim_win_is_valid(ctx.win) then return ctx.win end
-  return nil
+local function before(left, right)
+  if left.pinned ~= right.pinned then return left.pinned end
+  if left.item.updated_at ~= right.item.updated_at then return left.item.updated_at > right.item.updated_at end
+  return left.id < right.id
 end
 
----@param ctx table
----@param title string
----@param rendered GithubIssuePreview
-local function set_preview_rendered(ctx, title, rendered)
-  if not (ctx and ctx.preview) then return end
-  pcall(function()
-    if type(ctx.preview.set_title) == "function" then ctx.preview:set_title(title) end
-    if type(ctx.preview.set_lines) == "function" then
-      ctx.preview:set_lines(rendered.lines)
+local function page_rows(kind, scope, page, archived)
+  local headers = { "Activity", "#", "Title" }
+  if kind == "issues" then headers[#headers + 1] = "Labels" end
+  if kind == "prs" then
+    vim.list_extend(headers, { "Review", "CI" })
+  else
+    headers[#headers + 1] = "Author"
+  end
+  headers[#headers + 1] = "Comments"
+  if scope == "all" then table.insert(headers, 2, "Repository") end
+  local options = {}
+  table.sort(page.entries, before)
+  for _, entry in ipairs(page.entries) do
+    if entry.archived == archived then
+      local item = entry.item
+      local title = (item.is_draft and "Draft · " or "") .. vim.fn.strtrans(item.title)
+      local columns = { datetime.relative(item.updated_at), "#" .. item.number, title }
+      if scope == "all" then table.insert(columns, 2, item.repo) end
+      if kind == "issues" then columns[#columns + 1] = labels(item) end
+      if kind == "prs" then
+        local status = page.statuses and page.statuses[item.url]
+        columns[#columns + 1] = status and status.review or "—"
+        columns[#columns + 1] = status and status.ci or "—"
+      else
+        columns[#columns + 1] = item.author
+      end
+      columns[#columns + 1] = tostring(item.comments_count)
+      options[#options + 1] = {
+        id = entry.id, label = title, pinned = entry.pinned, columns = columns,
+        search_text = item.repo .. "#" .. item.number .. " " .. table.concat(columns, " "),
+        column_segments = { [1] = { { columns[1], "ForgeStatusDate" } } },
+      }
     end
-    local buf = preview_buffer(ctx)
-    if buf then
-      issue_preview.present(buf, rendered, { set_lines = type(ctx.preview.set_lines) ~= "function" })
-    end
-  end)
+  end
+  return headers, options
 end
 
----@param ctx table
-local function preview_issue(ctx)
-  local picker_item = ctx and ctx.item
-  local item = picker_item and (picker_item.item or picker_item)
-  if not (item and item.kind == "issue") then return end
-
-  local title = "Issue #" .. tostring(item.number)
-  issue_preview_request_id = issue_preview_request_id + 1
-  local request_id = issue_preview_request_id
-  local detail_seen = false
-  local presentation
-
-  local function render(preview_item, literal)
-    local identity = {}
-    presentation = identity
-    local item_buffer = preview_buffer(ctx)
-    local window = preview_window(ctx) or vim.api.nvim_get_current_win()
-    local profile = require("forge.width").capture(window)
-    local opts = { width = profile.columns, rendered = {} }
-    set_preview_rendered(ctx, title, issue_preview.render(preview_item, opts))
-    if item_buffer then
-      local group = vim.api.nvim_create_augroup("ForgeIssuePickerPreview" .. item_buffer, { clear = true })
-      vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
-        group = group, callback = function()
-          if request_id ~= issue_preview_request_id or item_buffer ~= preview_buffer(ctx) then return end
-          local current = preview_window(ctx)
-          if current and require("forge.width").capture(current).columns ~= profile.columns then
-            vim.schedule(function()
-              if request_id == issue_preview_request_id and presentation == identity
-                and item_buffer == preview_buffer(ctx) then render(preview_item, literal) end
-            end)
-          end
-        end,
-      })
-      vim.api.nvim_create_autocmd("BufWipeout", {
-        group = group, buffer = item_buffer, once = true, callback = function()
-          pcall(vim.api.nvim_del_augroup_by_id, group)
-        end,
-      })
+---@param kind GithubPickerKind
+local function open_picker(kind)
+  local cwd = vim.fn.getcwd()
+  local repository = repo_cache.completion_repo(0, cwd)
+  local origin = vim.api.nvim_get_current_win()
+  local tab = vim.api.nvim_get_current_tabpage()
+  local windows = vim.tbl_filter(function(window)
+    local config = vim.api.nvim_win_get_config(window)
+    return config.relative == "" and not config.external
+  end, vim.api.nvim_tabpage_list_wins(0))
+  local preview = require("github.picker_preview").new(origin, windows, cwd)
+  local pages = { repo = { entries = {} }, all = { entries = {} } }
+  local by_id = {}
+  local archived, closed = false, false
+  local spec, deferred
+  local function refresh()
+    if closed or not vim.api.nvim_win_is_valid(origin) then return end
+    if vim.api.nvim_get_current_tabpage() == tab then
+      picker.update(spec())
+    elseif not deferred then
+      -- A search field can take focus when the picker updates in another tab.
+      deferred = vim.api.nvim_create_autocmd("TabEnter", { callback = function()
+        if vim.api.nvim_get_current_tabpage() ~= tab then return end
+        deferred = nil
+        vim.schedule(refresh)
+        return true
+      end })
     end
-    if literal then return end
-    local source = {}
-    local function add(body)
-      if type(body) == "string" and body ~= "" then source[body] = true end
+  end
+
+  local function load(scope)
+    local page = pages[scope]
+    if closed or page.started then return end
+    page.started = true
+    vim.defer_fn(function()
+      if closed or page.ready then return end
+      page.message = "Loading " .. titles[kind] .. "…"
+      refresh()
+    end, 100)
+
+    local function receive(result)
+      if closed then return end
+      page.ready = true
+      if not result.ok then
+        page.message = "GitHub search failed"
+        vim.notify(result.message or page.message, vim.log.levels.ERROR, { title = "GitHub" })
+        refresh()
+        return
+      end
+      page.message = "No matching entries"
+      page.entries = {}
+      local items = result.items or {}
+      for _, item in ipairs(items) do
+        local id = repo_cache.hostname() .. "/" .. item.repo:lower() .. "#" .. item.number
+        local entry = by_id[id]
+        if not entry then
+          local path = markers.path("github", id)
+          entry = { id = id, marker = path, item = item,
+            pinned = vim.fn.filereadable(path .. ".pinned") == 1,
+            archived = vim.fn.filereadable(path .. ".archived") == 1 }
+          by_id[id] = entry
+        elseif item.updated_at > entry.item.updated_at then
+          entry.item = item
+        end
+        page.entries[#page.entries + 1] = entry
+      end
+      refresh()
+      if kind == "prs" then
+        gh.pr_status_async(cwd, items, function(statuses, failure)
+          if closed then return end
+          page.statuses = statuses
+          if failure then vim.notify(failure, vim.log.levels.ERROR, { title = "GitHub PR status" }) end
+          refresh()
+        end)
+      end
     end
-    add(preview_item.body)
-    for _, comment in ipairs(preview_item.comments or {}) do add(comment.body) end
-    local pending = vim.tbl_count(source)
-    for index, body in ipairs(vim.tbl_keys(source)) do
-      local id = ("issue-picker:%d:%d"):format(request_id, index)
-      markdown_preview.request(id, body, profile, function(preview, failure)
-        if request_id ~= issue_preview_request_id or presentation ~= identity then return end
-        if item_buffer and item_buffer ~= preview_buffer(ctx) then return end
-        if failure then
-          vim.notify(failure, vim.log.levels.ERROR, { title = "GitHub issue preview" })
-        else
-          opts.rendered[body] = preview
-        end
-        if source[body] then
-          pending = pending - 1
-          source[body] = false
-        end
-        if pending == 0 then
-          if vim.api.nvim_win_is_valid(window) and require("forge.width").capture(window).columns ~= profile.columns then
-            render(preview_item)
-          else
-            set_preview_rendered(ctx, title, issue_preview.render(preview_item, opts))
-          end
-        end
+
+    local function search(repo)
+      if closed then return end
+      if kind == "reviews" then
+        gh.search_review_requests_async(cwd, receive, repo)
+      elseif kind == "prs" then
+        gh.search_open_prs_async(cwd, receive, repo)
+      elseif repo then
+        list_issues(cwd, repo, receive)
+      else
+        gh.search_issues_async(cwd, receive)
+      end
+    end
+    if scope == "all" then
+      search(nil)
+    elseif repository then
+      search(repository)
+    else
+      gh.current_repo_async(cwd, function(result)
+        if not result.ok or not result.repo then receive({ ok = false, message = result.message }) return end
+        repository = result.repo
+        search(repository)
       end)
     end
   end
 
-  issue_index.detail_async(vim.fn.getcwd(), item.repo, item.number, nil, function(result)
-    if request_id ~= issue_preview_request_id then return end
-    detail_seen = true
-    if not (result and result.ok and result.item) then
-      local message = result and result.message or "GitHub issue preview failed"
-      vim.notify("GitHub issue preview failed:\n" .. tostring(message), vim.log.levels.ERROR, { title = "GitHub" })
-      local preview_item = issue_preview_item(item)
-      preview_item.body = tostring(message)
-      render(preview_item, true)
-      return
-    end
-    if picker_item and picker_item.item then picker_item.item = result.item end
-    render(issue_preview_item(result.item))
-  end)
-
-  if not detail_seen then render(issue_preview_item(item)) end
-end
-
----@param title string
----@param items GithubGhItem[]
----@param opts? { preview?: fun(ctx: table) }
-local function open_picker(title, items, opts)
-  if _G.Snacks and Snacks.picker and type(Snacks.picker.pick) == "function" then
-    Snacks.picker.pick({
-      title = title,
-      items = vim.tbl_map(function(item)
-        return {
-          text = item_label(item),
-          item = item,
-        }
-      end, items),
-      format = function(item)
-        return {
-          { item.text, item.item.kind == "pr" and "Function" or "Identifier" },
-        }
-      end,
-      confirm = function(picker, item)
-        if picker and picker.close then picker:close() end
-        if item and item.item then open_item(item.item) end
-      end,
-      preview = opts and opts.preview or nil,
-    })
-    return
+  local function toggle(context, flag)
+    local entry = context.option and by_id[context.option.id]
+    if not entry or not markers.set(entry.marker, flag, not entry[flag]) then return end
+    local options = context.page.option_list
+    if #options > 1 then picker.move_selection(options[#options].id == entry.id and -1 or 1) end
+    entry[flag] = not entry[flag]
+    refresh()
   end
 
-  popup_window.select(items, {
-    prompt = title,
-    format_item = item_label,
-  }, function(item)
-    if item then open_item(item) end
-  end)
-end
-
----@param cwd string
----@param repo string
-local function open_synced_issue_picker(cwd, repo)
-  repo_cache.remember_cwd_repo(cwd, repo)
-  issue_index.ensure_repo(cwd, repo, { manual = false })
-  local items = issue_index.list(repo, { limit = 100 })
-  if #items == 0 then
-    vim.notify(
-      "No synced GitHub issues found for " .. repo .. ". Run :GithubIssueSync to refresh.",
-      vim.log.levels.INFO,
-      { title = "GitHub" }
-    )
-  end
-  issue_index.prefetch_details(repo, items, { limit = 100 })
-  open_picker("GitHub Issues: " .. repo, items, { preview = preview_issue })
-end
-
----@param title string
----@param loader fun(cwd: string, callback: fun(result: GithubGhListResult))
-local function load_and_pick(title, loader)
-  local cwd = vim.fn.getcwd()
-  vim.notify("Fetching " .. title .. "...", vim.log.levels.INFO, { title = "GitHub" })
-  loader(cwd, function(result)
-    if not result.ok then
-      vim.notify(result.message or "GitHub search failed", vim.log.levels.ERROR, { title = "GitHub" })
-      return
+  function spec()
+    local page_list = {}
+    for _, scope in ipairs({ "repo", "all" }) do
+      local page = pages[scope]
+      local headers, options = page_rows(kind, scope, page, archived)
+      page_list[#page_list + 1] = {
+        id = scope, title = scope == "repo" and (repository or "Repository") or "All",
+        column_headers = headers, fixed_column = { index = scope == "all" and 4 or 3, width_ratio = 0.4 },
+        option_list = options, empty_text = page.message or "", wrap_selection = false,
+        search = { start_in_normal = true, preserve_sections = true, show_hint = true },
+        confirm_description = kind == "issues" and "Open issue" or "Open pull request",
+      }
     end
-
-    open_picker(title, result.items or {})
-  end)
+    return {
+      owner = "github-" .. kind, title = titles[kind] .. (archived and " · Archived" or ""),
+      host = { control_win = origin, window_list = windows }, width_ratio = 1, size_ratio = 0.35,
+      placement = "bottom", page_navigation = "tabs", wrap_pages = true, page_list = page_list,
+      keymaps = { feedback = false },
+      action_list = {
+        { command = "switch_scope", desc = "Switch between this repository and all repositories",
+          show_hint = "after_help", callback = function(context)
+            local next_spec = spec()
+            next_spec.initial_page = context.page.id == "repo" and 2 or 1
+            picker.update(next_spec)
+          end },
+        { command = "toggle_pin", show_hint = "after_help", callback = function(context) toggle(context, "pinned") end },
+        { command = "archive_entry", label = archived and "unarchive" or "archive",
+          show_hint = "after_help", callback = function(context) toggle(context, "archived") end },
+        { command = "show_archived", label = archived and "unarchived" or "archived",
+          show_hint = "after_help", callback = function()
+            archived = not archived
+            refresh()
+          end },
+      },
+      on_change = function(context)
+        local scope = context.page.id
+        if not pages[scope].started then vim.schedule(function() load(scope) end) end
+        local entry = context.option and by_id[context.option.id]
+        preview.select(entry and entry.item, context.preview_height)
+      end,
+      on_dispose = function()
+        closed = true
+        if deferred then vim.api.nvim_del_autocmd(deferred) end
+        preview.close()
+      end,
+      on_confirm = function(result)
+        local item = by_id[result.option.id].item
+        picker.close(false)
+        if item.kind == "pr" then
+          require("forge").open_pr_number(item.number, { repo = item.repo, cwd = cwd })
+        else
+          open_issue_document(item.repo, item.number, cwd)
+        end
+      end,
+    }
+  end
+  local initial = spec()
+  initial.initial_page = kind == "issues" and 1 or 2
+  picker.open(initial)
 end
 
 ---@param args? string
@@ -325,25 +328,7 @@ function M.issues(args)
     return
   end
 
-  local cwd = vim.fn.getcwd()
-  local repo = repo_cache.completion_repo(0, cwd)
-  if repo then
-    open_synced_issue_picker(cwd, repo)
-    return
-  end
-
-  vim.notify("Resolving current GitHub repo...", vim.log.levels.INFO, { title = "GitHub" })
-  gh.current_repo_async(cwd, function(result)
-    if not (result and result.ok and result.repo) then
-      vim.notify(
-        "Could not resolve current GitHub repo:\n" .. tostring(result and result.message or "unknown error"),
-        vim.log.levels.ERROR,
-        { title = "GitHub" }
-      )
-      return
-    end
-    open_synced_issue_picker(cwd, result.repo)
-  end)
+  open_picker("issues")
 end
 
 ---@param args? string
@@ -361,11 +346,11 @@ function M.prs(args)
     return
   end
 
-  load_and_pick("My Open GitHub PRs", gh.search_open_prs_async)
+  open_picker("prs")
 end
 
 function M.reviews()
-  load_and_pick("GitHub Review Requests", gh.search_review_requests_async)
+  open_picker("reviews")
 end
 
 return M

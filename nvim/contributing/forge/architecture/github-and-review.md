@@ -8,7 +8,7 @@ A remote GitHub write can succeed while its response is lost, and two writers to
 
 Every GitHub read and write runs through one `GithubClient` owned by `ForgeRuntime`, which sends REST and GraphQL requests over a pooled HTTPS connection. At most four requests run at once across all checkouts. Each request names its host explicitly, maps it to `api.github.com` or the Enterprise `/api/v3/` and `/api/graphql` roots, and has a 120-second deadline. Dropping a request future cancels the request, so shutdown only rejects new requests and waits for admitted ones to finish.
 
-`gh` serves only as the credential source. `TokenStore` runs `gh auth token --hostname <host>` once per host and caches the result, so Forge inherits `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, or the user's `gh auth login` without reading credential storage itself. A 401 response discards that host's token and retries the request once with a fresh one. The retry is safe for writes, because GitHub rejects an unauthenticated request before acting on it. A missing login fails as `Unauthorized` and names `gh auth login`.
+For host operations, `gh` serves as the credential source. `TokenStore` runs `gh auth token --hostname <host>` once per host and caches the result, so Forge inherits `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, or the user's `gh auth login` without reading credential storage itself. A 401 response discards that host's token and retries the request once with a fresh one. The retry is safe for writes, because GitHub rejects an unauthenticated request before acting on it. A missing login fails as `Unauthorized` and names `gh auth login`.
 
 Responses are classified from documented signals rather than message text: 401 is `Unauthorized`; 429, or 403 with an exhausted `x-ratelimit-remaining` or a `retry-after` header, is `RateLimited`; 404 is `NotFound`; and the GraphQL error types `RATE_LIMITED` and `NOT_FOUND` map the same way. Any other failure status, or a GraphQL response that reports errors, is `Transport`. A request that fails during admission, token lookup, or connection establishment is marked not sent, and a mutation that fails that way is `Rejected`. Any later failure leaves the write `Uncertain`, which the remote queue holds for reconciliation. The two REST collections that `gh --paginate` used to merge follow `Link: rel="next"` within the API host; every other collection pages through its own cursor.
 
@@ -34,15 +34,33 @@ A process can die between a page commit and snapshot publication. Every preload 
 
 `#` completion filters the adopted snapshot synchronously, and never issues a storage request, disk read, or GitHub search per keystroke. Lua coalesces sync requests by database path, and it rejects a resolved hostname that differs from `repo_cache.hostname()` before dispatch.
 
+## GitHub pickers
+
+`github.pickers` uses the shared Forge picker for issues, review requests and
+the user's open PRs. The repository issue page reads the synchronized snapshot
+and adopts refreshed results when synchronization finishes. The other lists
+use the GitHub plugin's asynchronous `gh search` adapter. My PRs fetches review
+decisions and check rollups together through `gh api graphql`, matching results
+by URL. Each scope keeps its search and selected item as rows arrive.
+
+`github.picker_preview` owns the nonfocusable window above the list. Selection
+and width changes supersede pending replies. The existing document stays visible
+until the next snapshot is ready. The host's `github.issue.document` preview
+operation reads cached issue details matching the row's update time or refreshes
+them remotely. It renders a complete issue at the preview width without taking
+an editor lease or running draft recovery. PRs use the [Overview renderer](pull-request-review.md#review-documents).
+
 ## Issue details and metadata
 
 `forge-github-issues` owns issue edits, refresh and restoration. It schedules presentation work on the host's shared analysis pool and renders Markdown through `forge-markdown`. Issues and pull requests share the field revision, merge and save rules in `forge_buffer::edit` and the activity timestamps in `forge_buffer::presentation_time`.
 
 `github.detail` reads one issue through GraphQL, following every label, assignee, project item, and comment page, persists it under the repository lease, and returns a normalized `DetailRecord`. The decoder keeps every comment, label, assignee, and project item, and rejects mismatched repository or issue URLs. Lua shares one pending fetch per issue and may show a cached detail while refreshing.
 
-The issue buffer `Issue://<document>` uses `acwrite`, so `:write` produces an explicit field capture. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
+`github.document_window` mounts issues, PRs, and the inbox in a separate tab when the originating window has `winfixbuf` set. On close it releases that tab if the document still occupies its only window.
 
-The issue document applies the host's Markdown spans to the authored description and displays rendered comment blocks. `forge.description_markdown` also draws the description as rendered Markdown: it hides heading markers, emphasis delimiters, and fence lines, and draws heading bands, bullets, and fence labels. The row under the cursor shows its source in every mode. The renderer restyles the description through `markdown.source_style` whenever its text changes, and an edited row shows source until its new style arrives. The issue picker asks the host to render the selected item's description and comment excerpts at the preview window's width. A newer item, detail result, or width supersedes the matching preview request. The picker uses its cached GitHub record as the preview input and renders without a Markdown filetype.
+The issue buffer `Issue:///<document>` uses `acwrite`, so `:write` produces an explicit field capture. Initial rendering marks the buffer modified only for dirty fields or restored edits. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
+
+The issue document applies the host's Markdown spans to the authored description and displays rendered comment blocks. `forge.description_markdown` also draws the description as rendered Markdown: it hides heading markers, emphasis delimiters, and fence lines, and draws heading bands, bullets, and fence labels. The row under the cursor shows its source in every mode. The renderer restyles the description through `markdown.source_style` whenever its text changes, and an edited row shows source until its new style arrives.
 
 The native issue editor uses the host's fence language and source byte ranges to update language buffers for the editable description. Completion edits and diagnostics map back to the description using those ranges. A change to the source invalidates the previous mapping before the new ranges arrive. Saving still captures the authored description and its edit sequence.
 

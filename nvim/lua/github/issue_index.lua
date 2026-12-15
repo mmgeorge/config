@@ -17,6 +17,7 @@ local M = {}
 ---@field snapshot string
 ---@field progress table?
 ---@field on_complete? fun(result: GithubIssueSyncResult)
+---@field listeners? (fun(result: GithubIssueSyncResult))[]
 ---@class GithubIssueDetailRequest
 ---@field database string
 ---@field request {repository: {hostname: string, owner: string, name: string}, number: integer}
@@ -981,6 +982,7 @@ local function finish_sync(context, result)
   end
   close_progress(context.database, result.ok and "issues synced" or "sync failed", level)
   if context.on_complete then context.on_complete(result) end
+  for _, listener in ipairs(context.listeners or {}) do listener(result) end
 end
 
 ---@param context GithubIssueSyncContext
@@ -1117,6 +1119,13 @@ function M.ensure_repo(cwd, repo, opts)
   if not repo then return end
   opts = opts or {}
   if opts.remember_cwd == true then require("github.repo_cache").remember_cwd_repo(cwd, repo) end
+  -- A picker opened during background synchronization needs the published snapshot.
+  local pending = in_flight[M.db_path(repo)]
+  if pending and not opts.manual and opts.on_complete then
+    pending.listeners = pending.listeners or {}
+    table.insert(pending.listeners, opts.on_complete)
+    return
+  end
   M.sync_repo(cwd or vim.fn.getcwd(), repo, opts or {})
 end
 

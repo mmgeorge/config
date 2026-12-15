@@ -561,14 +561,40 @@ keep their own line-number settings when opened from Status or Harness.
 In **Ignored changes**, ForgeStatus labels untracked files `New` and tracked files
 deleted from the worktree `Deleted`.
 
+## GitHub pickers
+
+Each picker shows a read-only issue or PR Overview above the list. Move the
+selection to preview another document. Press `Enter` to open it or `q` to
+return to the original buffer.
+
+| Keys | Command | Initial list |
+| --- | --- | --- |
+| `oni` | `:GithubIssue` | Synced open issues in this repository |
+| `onr` | `:GithubReview` | Open PRs requesting your review across repositories |
+| `onp` | `:GithubPR` | Your open PRs across repositories |
+
+Press `Tab` to switch between the current repository and **All**. For issues,
+**All** searches across repositories for open issues involving you. Press
+`/` to search the loaded rows. The lists show the most recent activity first
+within pinned and unpinned entries. Review decisions and CI results arrive
+separately on your PRs.
+
+Press `p` to pin or unpin an entry, `A` to archive or restore it, and
+`Ctrl-a` to switch between the regular and archived lists. Forge remembers
+these choices locally by GitHub host, repository and number. Archiving only
+hides the entry in the regular picker list.
+
+Use `:GithubIssue 123` or `:GithubPR owner/repo 123` to open a document
+directly. Both commands accept an optional repository before the number.
+
 ## Pull request editing
 
 Press `ogp` in ForgeStatus to open PR Overview. Press `or` from any row in Overview,
 including editable fields, to switch the same buffer to Review and resume any existing draft.
 Use `:GithubReview` to pick a PR that requests your review. From a pinned window,
-such as the Harness composer, Forge opens the PR in a new tab and leaves the
-pinned buffer in place.
-PRs and issues appear as `PR://<document>` and `Issue://<document>` in the buffer
+such as the Harness composer, Forge opens PRs, issues, and the notification inbox
+in a separate tab. Pressing `q` in an issue keeps unsaved edits for reopening.
+PRs and issues appear as `PR://<document>` and `Issue:///<document>` in the buffer
 list. The issue winbar shows `Issue #<number>` when there is room beside the
 command hints. `:GithubNotifications` opens `NotificationInbox://inbox`.
 

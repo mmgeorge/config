@@ -587,6 +587,25 @@ function M.refresh_source_layout(session, locate)
   end
 end
 
+---Resolve a region against the committed document before any local edits.
+---@param session table
+---@param id string
+---@return ForgeEditableAnchor?
+function M.region_anchor(session, id)
+  local owner = session.region_owner[id]
+  if not owner then return nil end
+  local _, start_row = session.sequence:position(owner)
+  for _, region in ipairs(session.block[owner].metadata.editable_region) do
+    if region.id == id then
+      return {
+        start = { row = start_row + region.range.start.row, column = region.range.start.column },
+        finish = { row = start_row + region.range["end"].row, column = region.range["end"].column },
+      }
+    end
+  end
+  error("editable region metadata is missing")
+end
+
 local function attach_regions(session, prepared)
   if not session.edit_options then return end
   local anchor, region_state = {}, {}
@@ -604,17 +623,7 @@ local function attach_regions(session, prepared)
   end
   if session.editable.native then
     editable.update_regions(session.editable, anchor, region_state, prepared.released_region, function(id)
-      local owner = assert(session.region_owner[id], "editable region has no block owner")
-      local _, start_row = session.sequence:position(owner)
-      for _, region in ipairs(session.block[owner].metadata.editable_region) do
-        if region.id == id then
-          return {
-            start = { row = start_row + region.range.start.row, column = region.range.start.column },
-            finish = { row = start_row + region.range["end"].row, column = region.range["end"].column },
-          }
-        end
-      end
-      error("editable region metadata is missing")
+      return assert(M.region_anchor(session, id), "editable region has no block owner")
     end)
   else
     session.editable.region = region_state
@@ -1147,7 +1156,9 @@ local function publish_projection(session)
   local result
   if session.render_folded then
     result = M.apply_projected_snapshot(session, snapshot, function() session.render_folded(snapshot) end)
-  elseif session.revision == nil or session.status ~= "Applied" then
+  -- A full snapshot can introduce the first folds after a flat header.
+  -- Until this projection has committed blocks there is no base for a patch.
+  elseif session.revision == nil or session.status ~= "Applied" or #owner.blocks == 0 then
     result = M.apply_projected_snapshot(session, snapshot)
   else
     local patch = projection.patch(session, snapshot)

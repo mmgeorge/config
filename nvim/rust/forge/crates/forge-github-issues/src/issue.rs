@@ -94,6 +94,25 @@ impl IssueDocument {
         detail: IssueDetail,
         budget: EditBudget,
     ) -> Result<Self> {
+        Self::at_width(
+            id,
+            repository,
+            node_id,
+            detail,
+            budget,
+            WidthProfile::default(),
+        )
+    }
+
+    /// Project the initial issue at the known viewport width before publishing any rows.
+    pub(crate) fn at_width(
+        id: DocumentId,
+        repository: GithubRepositoryId,
+        node_id: String,
+        detail: IssueDetail,
+        budget: EditBudget,
+        width: WidthProfile,
+    ) -> Result<Self> {
         validate_detail(&repository, &node_id, &detail)?;
         let mut edits =
             EditStore::new(id.clone(), EditLimits { pending_saves: 3 }, budget.clone())?;
@@ -117,7 +136,6 @@ impl IssueDocument {
             RegionRevision(0),
             detail.body.clone(),
         )?;
-        let width = WidthProfile::default();
         let fields = ISSUE_FIELD
             .into_iter()
             .map(|name| field_block(&edits, name))

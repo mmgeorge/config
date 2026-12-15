@@ -5,7 +5,9 @@ local input = require("forge.input")
 local effects = require("forge.effects")
 local choice_popup = require("forge.infra.choice_popup")
 local issue_gutter = require("github.issue_gutter")
+local document_window = require("github.document_window")
 local description_markdown = require("forge.description_markdown")
+local rpc = require("forge.rpc")
 local runner_for_test
 local apply_patch
 local retained = {}
@@ -191,6 +193,13 @@ local function adopt_save_state(state, result)
   state.fresh_required = result.fresh_required == true
 end
 
+local function has_dirty_fields(state)
+  for _, field in ipairs(state.fields or {}) do
+    if field.dirty then return true end
+  end
+  return false
+end
+
 local function recovery_operation_id(state)
   local capture = state.recovery and state.recovery.capture or nil
   local operation_id = capture and capture.operation_id or nil
@@ -338,12 +347,8 @@ local function finish_close(state)
       if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
       if state.replica then
         issue_gutter.clear(state.replica)
+        document_window.unmount(state)
         buffer.close(state.replica)
-        if vim.api.nvim_win_is_valid(state.window)
-          and vim.api.nvim_win_get_buf(state.window) == state.replica.buffer
-          and vim.api.nvim_buf_is_valid(state.origin) then
-          vim.api.nvim_win_set_buf(state.window, state.origin)
-        end
         if vim.api.nvim_buf_is_valid(state.replica.buffer) then
           pcall(vim.api.nvim_buf_delete, state.replica.buffer, { force = true })
         end
@@ -401,9 +406,7 @@ function M.save(state, capture)
         local adopted = buffer.apply_snapshot(state.replica, snapshot)
         if adopted.kind ~= "Applied" and adopted.kind ~= "Deferred" then report(state, adopted.reason or adopted.kind) end
         if adopted.kind == "Applied" then
-          local modified = false
-          for _, field in ipairs(state.fields or {}) do modified = modified or field.dirty == true end
-          vim.bo[state.replica.buffer].modified = modified
+          vim.bo[state.replica.buffer].modified = has_dirty_fields(state)
         end
         refresh_presentation(state)
       end)
@@ -516,7 +519,7 @@ function M.close(state)
     local windows = vim.fn.win_findbuf(state.replica.buffer)
     for _, window in ipairs(windows) do
       close_view(state, window)
-      if vim.api.nvim_buf_is_valid(state.origin) then vim.api.nvim_win_set_buf(window, state.origin) end
+      document_window.unmount(state, window)
     end
     return
   end
@@ -525,7 +528,11 @@ end
 
 apply_patch = function(state, patch)
   if not patch or patch == vim.NIL then return true end
+  local modified = vim.bo[state.replica.buffer].modified
   local applied = buffer.apply_patch(state.replica, patch)
+  if applied.kind == "Applied" then
+    vim.bo[state.replica.buffer].modified = modified or has_dirty_fields(state)
+  end
   if applied.kind == "Applied" or applied.kind == "Deferred" then
     refresh_presentation(state)
     return true
@@ -581,9 +588,10 @@ local function attach(state, result)
     vim.api.nvim_buf_set_text(state.replica.buffer, anchor.start.row, anchor.start.column,
       anchor.finish.row, anchor.finish.column, vim.split(captured.text, "\n", { plain = true }))
   end
-  state.restore_capture = nil
   local native_buffer = state.replica.buffer
   vim.bo[native_buffer].buftype = "acwrite"
+  vim.bo[native_buffer].modified = has_dirty_fields(state) or #(state.restore_capture or {}) > 0
+  state.restore_capture = nil
   -- A rebind replaces the replica, so the previous attachment is released first.
   description_markdown.detach(state.markdown)
   state.markdown = description_markdown.attach({
@@ -592,7 +600,7 @@ local function attach(state, result)
   })
   vim.bo[native_buffer].buflisted = true
   if vim.api.nvim_buf_get_name(native_buffer) == "" then
-    vim.api.nvim_buf_set_name(native_buffer, "Issue://" .. state.document)
+    vim.api.nvim_buf_set_name(native_buffer, require("forge.infra.buffer_uri")("Issue", state.document))
   end
   require("github.repo_cache").enable_user_completion(
     native_buffer,
@@ -650,7 +658,7 @@ local function attach(state, result)
   if current(state) and vim.api.nvim_win_is_valid(state.window)
     and (vim.api.nvim_win_get_buf(state.window) == state.origin
       or vim.api.nvim_win_get_buf(state.window) == state.retained_buffer) then
-    vim.api.nvim_win_set_buf(state.window, native_buffer)
+    document_window.mount(state, state.window)
     state.shown = true
     attach_view(state, state.window)
     if state.on_open then state.on_open(state) end
@@ -727,6 +735,32 @@ function M.rebind(state, callback)
   return true
 end
 
+local function issue_database(repository)
+  local name = repository.owner .. "/" .. repository.name
+  return vim.fs.joinpath(require("github.repo_cache").repo_dir(name, repository.hostname), "issues", "issues.redb")
+end
+
+---Render a detached snapshot without acquiring the editable issue's document lease.
+---@param item GithubGhItem
+---@param width ForgeGithubWidthProfile
+---@param publish GithubPickerPublish
+function M.picker_preview(item, width, publish)
+  local owner, name = item.repo:match("^([^/%s]+)/([^/%s]+)$")
+  if not owner then publish(nil, "GitHub issue repository must use owner/repo") return end
+  local repository = { hostname = require("github.repo_cache").hostname(), owner = owner, name = name }
+  local document = "issue-preview:" .. tostring(vim.uv.hrtime())
+  rpc.github.issue_document({
+    operation = "preview", document = document, database = issue_database(repository),
+    repository = repository, number = item.number, updated_at = item.updated_at, width = width,
+  }, function(snapshot, failure)
+    if failure or type(snapshot) ~= "table" or snapshot.document ~= document then
+      publish(nil, failure or "Missing native issue preview")
+      return
+    end
+    publish(snapshot)
+  end)
+end
+
 function M.open(options)
   local repository = vim.deepcopy(assert(options.repository, "Issue repository is required"))
   if options.kind == "pr" then
@@ -741,10 +775,9 @@ function M.open(options)
     tostring(options.number), vim.fs.normalize(options.cwd or vim.fn.getcwd()) }, "\0")
   local previous = retained[cache_key]
   if previous and previous.active and vim.api.nvim_buf_is_loaded(previous.replica.buffer) then
-    previous.window, previous.origin = window, vim.api.nvim_win_get_buf(window)
     previous.hidden, previous.is_current = false, options.is_current
     previous.on_open = options.on_open
-    vim.api.nvim_win_set_buf(window, previous.replica.buffer)
+    document_window.mount(previous, window)
     if previous.host_lost or previous.generation and previous.generation ~= require("forge.client").host_get_generation() then
       M.rebind(previous)
     elseif options.on_open then options.on_open(previous) end
@@ -766,9 +799,7 @@ function M.open(options)
       vim.notify(message, vim.log.levels.ERROR, { title = "Forge issue" })
     end,
   }
-  local repository_name = repository.owner .. "/" .. repository.name
-  local database = options.database or vim.fs.joinpath(
-    require("github.repo_cache").repo_dir(repository_name, repository.hostname), "issues", "issues.redb")
+  local database = options.database or issue_database(repository)
   state.database = database
   request(state, "open", { document = state.document,
     database = database, repository = repository, number = state.number,

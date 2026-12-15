@@ -1,4 +1,5 @@
 local datetime = require("forge.integrations.datetime")
+local markers = require("forge.views.picker.markers")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 local rpc = require("forge.rpc")
@@ -20,32 +21,14 @@ local M = {}
 ---@field removing? boolean
 ---@field removed? boolean
 
--- Each checkout has independent markers so two editors changing different rows
--- never overwrite one another's selections.
-local function marker(entry, flag, enabled)
-  local path = entry.marker .. "." .. flag
-  local ok, failure = pcall(function()
-    if enabled then
-      vim.fn.mkdir(vim.fs.dirname(path), "p")
-      assert(vim.fn.writefile({}, path) == 0, "Could not write " .. path)
-    else
-      local removed, reason, code = vim.uv.fs_unlink(path)
-      if not removed and code ~= "ENOENT" then error(reason) end
-    end
-  end)
-  if not ok then notifications.error("Cannot update worktree " .. flag .. ": " .. tostring(failure), "ForgeStatus") end
-  return ok
-end
-
 ---@param repository ForgeWorktreeList
 ---@return ForgeWorktreeEntry[]
 local function entries(repository)
-  local directory = vim.fs.joinpath(vim.fn.stdpath("state"), "forge", "worktrees")
   local result = {}
   for _, checkout in ipairs(repository.checkouts) do
     local path = vim.fs.normalize(checkout.path, { expand_env = false })
     if vim.fn.has("win32") == 1 then path = vim.fn.tolower(path) end
-    local key = vim.fs.joinpath(directory, vim.fn.sha256(path))
+    local key = markers.path("worktrees", path)
     result[#result + 1] = {
       checkout = checkout, revision = repository.revisions[checkout.path], marker = key,
       pinned = vim.fn.filereadable(key .. ".pinned") == 1,
@@ -106,8 +89,8 @@ local function remove(repository, entry, alive, finish, confirmation)
     ---@cast result ForgeWorktreeRemoval
     if result.state == "removed" then
       entry.removed = true
-      marker(entry, "pinned", false)
-      marker(entry, "archived", false)
+      markers.set(entry.marker, "pinned", false)
+      markers.set(entry.marker, "archived", false)
       finish()
       return
     end
@@ -139,7 +122,7 @@ function M.open(repository, window, parent_alive, select_checkout)
   local rows = {}
   local function toggle(context, flag)
     local entry = context.option and by_path[context.option.id]
-    if not entry or entry.removing or not marker(entry, flag, not entry[flag]) then return end
+    if not entry or entry.removing or not markers.set(entry.marker, flag, not entry[flag]) then return end
     local options = context.page.option_list
     if #options > 1 then picker.move_selection(options[#options].id == context.option.id and -1 or 1) end
     entry[flag] = not entry[flag]

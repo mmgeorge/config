@@ -1285,6 +1285,7 @@ dependencies = [
  "forge-github-review",
  "forge-markdown",
  "forge-syntax",
+ "forge-test-support",
  "serde",
  "tempfile",
  "thiserror",

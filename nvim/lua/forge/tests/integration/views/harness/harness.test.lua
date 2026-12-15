@@ -13,6 +13,34 @@ local activity = dofile("nvim/lua/forge/tests/support/activity.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["a second saved session view has resolvable transcript and composer URIs"] = function()
+  local layout = require("forge.views.harness.layout")
+  local key = "harness:saved:sample:1234567890"
+  local transcript = layout.create_transcript_buffer(key)
+  local composer = layout.create_composer_buffer(key)
+  eq(vim.uri_to_bufnr(vim.uri_from_bufnr(transcript)), transcript)
+  eq(vim.uri_to_bufnr(vim.uri_from_bufnr(composer)), composer)
+end
+
+T["an expanded tool output has a resolvable buffer URI"] = function()
+  local host = mock_client.new()
+  local document = require("forge.rpc").active.document
+  host:handle(document, function(request)
+    local params = request.spec.params
+    if params.operation == "close" then request:reply({}) return end
+    request:reply({ more = false, snapshot = { document = params.document, revision = 0,
+      block = { { id = "output", text = { "Tool result" },
+        metadata = { decoration = {}, target = {}, editable_region = {} } } } } })
+  end)
+  local owner = require("forge.views.harness.tool_output").open({
+    session_id = "test", input = {}, window = vim.api.nvim_get_current_win(), is_current = function() return true end,
+  })
+  MiniTest.finally(function() pcall(owner.close) end)
+  wait_until(function() return buffer.find_row(0, "Tool result") end, "tool output did not open")
+  eq(vim.startswith(vim.api.nvim_buf_get_name(0), "ToolOutput://"), true)
+  eq(vim.uri_to_bufnr(vim.uri_from_bufnr(0)), owner.replica.buffer)
+end
+
 local function question(id, requirement)
   return { id = id, requirement = requirement, content = { revision = 1, header = id, question = "Which layout?", options = {
     { id = "tabs", label = "Tabs", description = "Compact" }, { id = "sidebar", label = "Sidebar", description = "Wide" },

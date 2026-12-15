@@ -230,6 +230,8 @@ Expanding an unloaded node keeps its heading visible while content loads. Closin
 
 ## Views
 
+`forge.infra.buffer_uri` encodes document IDs and file paths for Neovim buffer names. It puts IDs containing colons after an empty authority, as in `Issue:///issue:123`, so Neovim does not interpret part of the ID as a port. Diff and revision views encode the file name before appending their buffer fragment.
+
 `forge.status`, `forge.local_diff`, `forge.source_document`, and `forge.walkthrough` bind native services to editor views. Physical rows hold source text only, and gutters are inline virtual text, so selection, yank, and search see real code.
 
 `forge.window_presentation` saves window options before a view applies its own, and restores only options that still match. Forge writes temporary gutter settings with `:setlocal` scope for the displayed buffer in that window. When a source file opens, Neovim selects the file's own options without Forge rewriting them.
@@ -247,6 +249,12 @@ The decoration provider draws the band per window. Ordinary selections
 skip it, while explicit gutter selection copies the displayed control once.
 
 The shared picker owns its modal buffer, mappings, input overlays, and cleanup.
+The worktree and GitHub pickers store independent pin and archive markers under
+`stdpath("state")/forge/`, keyed by checkout path or GitHub item identity.
+GitHub previews apply snapshots to a read-only replica. When the first folds
+arrive after a flat header, the projection publishes a full snapshot to establish
+the base for later patches. Description styling reads the committed region
+directly, so the preview can render Markdown without starting text correction.
 It reserves an empty body row directly below the top border.
 It renders the pin in the first cell inside the border, followed by one space.
 Unpinned rows and headings reserve the same two cells so their columns align.

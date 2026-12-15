@@ -103,10 +103,10 @@
 --- ===========================================================================
 --- BUFFERS / VIEWS
 --- ===========================================================================
----   ForgeStatus       The main review buffer (views/status/*).
+---   Status          The main review buffer (views/status/*).
 ---   diff://<file>   Standalone single-file diff with hunk-level stage/unstage.
----   ForgeBranchDiff   Branch / single-file branch diff (a status-style buffer).
----   ForgeFileRevision A file at a past revision, red winbar, read-only.
+---   BranchDiff      Branch / single-file branch diff (a status-style buffer).
+---   FileRevision    A file at a past revision, red winbar, read-only.
 ---   PR overview     Metadata, checks, review summaries, inline comments.
 ---   Review          Draft-comment CRUD, viewed-state, verdict, submission.
 ---   Walkthrough     LLM-authored guided review: summary + anchored comment boxes.

@@ -34,6 +34,11 @@
 ---@field updated_at string
 ---@field state string
 ---@field is_draft boolean
+---@field labels? string[]
+
+---@class GithubGhPrStatus
+---@field review string
+---@field ci string
 
 ---@class GithubGhDetail: GithubGhItem
 ---@field body string
@@ -324,6 +329,7 @@ local function normalize_search_item(raw, kind)
     updated_at = as_string(raw.updatedAt or raw.updated_at),
     state = as_string(raw.state),
     is_draft = raw.isDraft == true or raw.is_draft == true,
+    labels = kind == "issue" and names(raw.labels, "name") or nil,
   }
 end
 
@@ -449,6 +455,7 @@ local function search_async(cwd, command, kind, callback)
   end)
 end
 
+---The All page searches open issues involving the signed-in user across repositories.
 ---@param cwd string?
 ---@param callback fun(result: GithubGhListResult)
 function M.search_issues_async(cwd, callback)
@@ -461,7 +468,7 @@ function M.search_issues_async(cwd, callback)
     "--state",
     "open",
     "--json",
-    issue_search_fields,
+    issue_search_fields .. ",labels",
     "-L",
     "100",
   }, "issue", callback)
@@ -542,40 +549,83 @@ function M.search_issue_references_async(cwd, repo, query, callback)
   end
 end
 
----@param cwd string?
----@param callback fun(result: GithubGhListResult)
-function M.search_open_prs_async(cwd, callback)
-  search_async(cwd, {
-    "gh",
-    "search",
-    "prs",
-    "--author",
-    "@me",
-    "--state",
-    "open",
-    "--json",
-    pr_search_fields,
-    "-L",
-    "100",
-  }, "pr", callback)
+---@param role "--author"|"--review-requested"
+---@param repo string?
+---@return GithubGhCommand
+local function pr_search_command(role, repo)
+  local command = {
+    "gh", "search", "prs", role, "@me", "--state", "open", "--json", pr_search_fields, "-L", "100",
+  }
+  if repo and repo ~= "" then vim.list_extend(command, { "--repo", repo }) end
+  return command
 end
 
 ---@param cwd string?
 ---@param callback fun(result: GithubGhListResult)
-function M.search_review_requests_async(cwd, callback)
-  search_async(cwd, {
-    "gh",
-    "search",
-    "prs",
-    "--review-requested",
-    "@me",
-    "--state",
-    "open",
-    "--json",
-    pr_search_fields,
-    "-L",
-    "100",
-  }, "pr", callback)
+---@param repo? string
+function M.search_open_prs_async(cwd, callback, repo)
+  search_async(cwd, pr_search_command("--author", repo), "pr", callback)
+end
+
+---@param cwd string?
+---@param callback fun(result: GithubGhListResult)
+---@param repo? string
+function M.search_review_requests_async(cwd, callback, repo)
+  search_async(cwd, pr_search_command("--review-requested", repo), "pr", callback)
+end
+
+local review_labels = {
+  APPROVED = "Approved", CHANGES_REQUESTED = "Changes requested", REVIEW_REQUIRED = "Required",
+}
+local check_labels = {
+  SUCCESS = "Passed", FAILURE = "Failed", ERROR = "Error", PENDING = "Pending", EXPECTED = "Expected",
+}
+
+---Resolve the exact search results in one request, even across repositories.
+---GraphQL can return usable rows alongside an error for an inaccessible PR.
+---@param cwd string?
+---@param items {url:string}[]
+---@param callback fun(status_by_url: table<string, GithubGhPrStatus>, failure: string?)
+function M.pr_status_async(cwd, items, callback)
+  if #items == 0 then
+    callback({}, nil)
+    return
+  end
+  local query = { "query {" }
+  local urls = {}
+  for index, item in ipairs(items) do
+    urls[index] = item.url
+    query[#query + 1] = ("pr%d: resource(url: %s) { ...Status }"):format(index, vim.json.encode(item.url))
+  end
+  query[#query + 1] = [[}
+    fragment Status on PullRequest {
+      reviewDecision
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    }]]
+  local input = vim.json.encode({ query = table.concat(query, "\n") })
+  system_text_async({ "gh", "api", "graphql", "--input", "-" }, input, cwd, function(result)
+    local decoded, failure = decode_json(result.stdout)
+    local errors = names(decoded and decoded.errors, "message")
+    if #errors > 0 then
+      failure = table.concat(errors, "\n")
+    elseif result.code ~= 0 then
+      failure = result_error(result)
+    end
+    local statuses = {}
+    for index, url in ipairs(urls) do
+      local pull_request = vim.tbl_get(decoded or {}, "data", "pr" .. index)
+      if type(pull_request) == "table" then
+        local state = vim.tbl_get(pull_request, "commits", "nodes", 1, "commit", "statusCheckRollup", "state")
+        statuses[url] = {
+          review = review_labels[pull_request.reviewDecision] or "—",
+          ci = check_labels[state] or "—",
+        }
+      else
+        failure = failure or "Missing GitHub pull request status for " .. url
+      end
+    end
+    callback(statuses, failure)
+  end)
 end
 
 ---@param kind "issue"|"pr"

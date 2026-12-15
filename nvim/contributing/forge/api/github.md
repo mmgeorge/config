@@ -45,7 +45,7 @@ Mutations validate the PR/comment identities and authenticated ownership, serial
 Open or operate on a native issue document.
 
 - **Context:** GitHub issue document; no session envelope.
-- **Input:** operation selects open, snapshot, save, refresh, view, close_view, act, resolve, or close; open includes document, database, repository, and number.
+- **Input** selects open, preview, snapshot, save, refresh, view, close_view, act, resolve, or close.
 - **Result and effects:** Returns document delivery, save/action/recovery outcome, or collection result.
 - **Boundary:** save/act/resolve can mutate remote or durable draft state and require captured identities.
 - **Inspected source:** [`nvim/rust/forge/src/router/issue_routes.rs`](../../../rust/forge/src/router/issue_routes.rs).
@@ -55,6 +55,8 @@ Open or operate on a native issue document.
 **Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
 
 ### Contract
+
+`preview` takes the same identity fields as `open`, a width profile and an optional `updated_at` timestamp from the issue list. It returns a [BufferSnapshot](repository-schemas.md#buffersnapshot) at that width. A matching timestamp reuses the cached issue. A missing timestamp, cache miss or differing timestamp causes a remote read and cache update. The operation leaves the editable document and its draft alone and requires no subsequent `close`.
 
 Uses the `operation` discriminator and exact [IssueRequest](operation-schemas.md) fields. `open` supplies a document ID, database, repository, and number, acquires the issue, and returns [IssueOpen](review-schemas.md#issueopen). `snapshot` returns the retained IssueOpen without refetching. `save` supplies document and optional capture array and returns [IssueSave](review-schemas.md#issuesave). `refresh` returns [IssueUpdate](review-schemas.md#issueupdate), and `resolve` returns [IssueSave](review-schemas.md#issuesave); resolve requires the retained operation ID and [RecoveryResolution](github-schemas.md#recoveryresolution). `view` supplies document/view/width, and `close_view` supplies document/view; both return an optional buffer patch. `act` supplies [DocumentInput](repository-schemas.md#documentinput) and returns [IssueEffect](review-schemas.md#issueeffect). `close` returns `{ "collected": boolean }` after document collection.
 

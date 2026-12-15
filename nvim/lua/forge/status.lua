@@ -1,6 +1,7 @@
 local rpc = require("forge.rpc")
 local M = {}
 local buffer = require("forge.status_render")
+local buffer_uri = require("forge.infra.buffer_uri")
 local input = require("forge.input")
 local history = require("forge.status_history")
 local replacement = require("forge.views.status.replacement")
@@ -1335,7 +1336,7 @@ function M.open(options)
   vim.b[state.replica.buffer].forge_native_document = true
   vim.b[state.replica.buffer].forge_workspace = options.workspace
     or (options.filename and vim.fs.dirname(options.filename)) or vim.fn.getcwd()
-  local name = options.name or ("Status://" .. document)
+  local name = options.name or buffer_uri("Status", document)
   if not pcall(vim.api.nvim_buf_set_name, state.replica.buffer, name) then
     vim.api.nvim_buf_set_name(state.replica.buffer, name .. "#" .. state.replica.buffer)
   end
@@ -1724,7 +1725,7 @@ end
 
 function M.open_local(options)
   local state = M.open(options)
-  vim.api.nvim_buf_set_name(state.replica.buffer, "diff://" .. options.filename .. "#" .. state.replica.buffer)
+  vim.api.nvim_buf_set_name(state.replica.buffer, buffer_uri("diff", options.filename) .. "#" .. state.replica.buffer)
   vim.api.nvim_create_autocmd("BufEnter", { group = state.group, buffer = state.replica.buffer, callback = function()
     if require("forge.infra.popup_window").restoring_origin then return end
     if state.replica.status == "Applied" then M.refresh(state) end

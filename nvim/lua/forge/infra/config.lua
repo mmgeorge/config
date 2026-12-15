@@ -175,6 +175,7 @@
 ---@field toggle_pin ForgeKeymap
 ---@field archive_entry ForgeKeymap
 ---@field show_archived ForgeKeymap
+---@field switch_scope ForgeKeymap
 ---@field help ForgeKeymap
 ---@field search ForgeKeymap
 ---@field previous ForgeKeymap
@@ -462,6 +463,7 @@ M.defaults = {
       toggle_pin = "p",
       archive_entry = "A",
       show_archived = "<C-a>",
+      switch_scope = { "<Tab>", "<C-o>" },
       help = "?",
       search = "/",
       previous = { "<Up>", "s" },
