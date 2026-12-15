@@ -3449,6 +3449,32 @@ T["rapid ignores address successive files before the host replies"] = function()
   eq(take("input").spec.params.input.location.id, 3)
 end
 
+local function rapid_index_moves(section, key)
+  local state, take, go = review_status(section)
+  go("B.txt", 9)
+  keymap.invoke(key)
+  local first = take("input")
+  eq(vim.api.nvim_get_current_line(), "Modified C.txt")
+  keymap.invoke(key)
+  local update = move_file(state, first, section, 2, 0)
+  first:reply({ operation_id = update.operation_id, update = update })
+  local second = take("input")
+  eq(second.spec.params.input.location.id, 3)
+  eq(vim.api.nvim_get_current_line(), "Modified D.txt")
+  update = move_file(state, second, section, 3, 1)
+  second:reply({ operation_id = update.operation_id, update = update })
+  wait_until(function() return state.replica.revision == 2 end, "second move did not publish")
+  eq(vim.api.nvim_get_current_line(), "Modified D.txt")
+end
+
+T["rapid stage captures distinct files before acceptance"] = function()
+  rapid_index_moves("unstaged", "S")
+end
+
+T["rapid unstage captures distinct files before acceptance"] = function()
+  rapid_index_moves("staged", "U")
+end
+
 T["a rejected prediction restores the file without dragging the reader back"] = function()
   local state, take, go = review_status("unstaged")
   go("B.txt", 9)

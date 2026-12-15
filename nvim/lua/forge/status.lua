@@ -60,7 +60,7 @@ end
 ---@field view table<integer, ForgeStatusView>
 ---@field active boolean
 ---@field pending boolean
----@field pending_ignore? table<integer, boolean> File headings already submitted for Ignore.
+---@field pending_file? table<integer, boolean> Source headings with an outstanding file move.
 ---@field pending_expansion? table<integer|string, integer>
 ---@field replacement? table
 ---@field deferred_updates? table[]
@@ -271,6 +271,7 @@ end
 ---@param state ForgeNativeStatus
 local function recover(state)
   state.awaiting_visible = nil
+  state.pending_file = nil
   state.replica.advance = {}
   if state.recovering then return end
   state.recovering = true
@@ -1135,26 +1136,18 @@ function M.action(state, action, visual)
   if visual then
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
   end
-  position.begin(state.replica, window, captured, selection)
-  local pending_ignore
-  if action == "ignore" and not visual and captured.location.kind == "file" then
-    local id = captured.location.id
-    local model = state.replica.file[id]
-    if model and not model.owner and (model.record.section == "unstaged" or model.record.section == "untracked"
-      or model.record.section == "staged") then
-      state.pending_ignore = state.pending_ignore or {}
-      pending_ignore = state.pending_ignore
-      if pending_ignore[id] then return end
-      pending_ignore[id] = true
-      require("forge.views.status.row_map").advance_ignore(state.replica, window, id, pending_ignore)
-    end
+  local release_file
+  if not visual then
+    local submit
+    submit, release_file = position.reserve_file(state, window, captured)
+    if not submit then return end
   end
+  position.begin(state.replica, window, captured, selection)
   local function submit()
     log.write("status.action.submit", { document = state.document, action_id = action_id,
       elapsed_us = math.floor((vim.uv.hrtime() - action_started) / 1000) })
     request(state, { operation = "input", input = captured, selection = selection,
       accepted_via_event = state.unsubscribe_document and (action == "stage" or action == "unstage") or nil }, function(result, request_failure)
-      if pending_ignore then pending_ignore[captured.location.id] = nil end
       log.write("status.action.response", { document = state.document, action_id = action_id,
         operation = result and result.operation_id, error = request_failure,
         router_serialization_us = result and result.router_serialization_us,
@@ -1163,9 +1156,14 @@ function M.action(state, action, visual)
         local advance = state.replica.advance[window]
         if advance and advance.sequence == captured.sequence then state.replica.advance[window] = nil end
       end
-      if request_failure or not result then notice(request_failure or "Missing Git write outcome") return end
+      if request_failure or not result then
+        if release_file then release_file() end
+        notice(request_failure or "Missing Git write outcome")
+        return
+      end
       if result.update or result.accepted_revision then
         local function finish(visible)
+          if release_file then release_file() end
           log.write("status.action.visible", { operation = result.operation_id, action = action, action_id = action_id,
             elapsed_us = math.floor((visible - action_started) / 1000), native_us = result.native_us or result.update.elapsed_us })
           log.watch_redraw(state.replica.buffer, state.document, input_at or action_started,
@@ -1180,7 +1178,10 @@ function M.action(state, action, visual)
         if result.update then M.apply_update(state, result.update) end
         local visible = state.applied_operation and state.applied_operation[result.operation_id]
         local revision = result.accepted_revision or result.update.delta and result.update.delta.next
-        if not revision then return end
+        if not revision or result.update and result.update.resync then
+          if release_file then release_file() end
+          return
+        end
         if visible or state.replica.revision >= revision then finish(visible or vim.uv.hrtime())
         else
           state.awaiting_visible = state.awaiting_visible or {}
@@ -1188,6 +1189,7 @@ function M.action(state, action, visual)
         end
         return
       end
+      if release_file then release_file() end
       if not result.success then
         for _, target in ipairs(result.target or {}) do
           if target.diagnostic then notice(target.diagnostic) end

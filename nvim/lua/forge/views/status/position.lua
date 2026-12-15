@@ -60,6 +60,36 @@ local function cursor_signature(session, window)
   if located then return { located.block, located.position.row, position[2] } end
 end
 
+local file_moves = {
+  stage = { unstaged = true, untracked = true, ignored = true, conflicted = true },
+  unstage = { staged = true, ignored = true },
+  ignore = { unstaged = true, untracked = true, staged = true },
+}
+
+---Reserve the captured heading before moving the cursor for the next keypress.
+---@param state ForgeNativeStatus
+---@param window integer
+---@param input table
+---@return boolean submit
+---@return function? release
+function M.reserve_file(state, window, input)
+  local session, id = state.replica, input.location.id
+  local sections = file_moves[input.action]
+  local model = input.location.kind == "file" and session.file[id]
+  if not model or model.owner or not sections or not sections[model.record.section]
+    or session.inventory.view.kind ~= "status" then return true end
+  -- Public-only staging can leave private edits under the same heading.
+  local diff_view = session.inventory.diff_view
+  if input.action ~= "ignore" and diff_view and diff_view.visibility == "public"
+    and not (input.action == "unstage" and model.record.section == "ignored") then return true end
+  state.pending_file = state.pending_file or {}
+  local pending = state.pending_file
+  if pending[id] then return false end
+  pending[id] = true
+  rows.advance_file(session, window, id, pending)
+  return true, function() pending[id] = nil end
+end
+
 ---Remember the addressed edit independently of the window at publication.
 ---@param session ForgeStatusReplica
 ---@param window integer
@@ -196,7 +226,7 @@ function M.capture(session, saved, cache)
   local screen = {}
   local window = saved.window
   local height = vim.api.nvim_win_get_height(window)
-  if current and current.stable then
+  if current and current.stable and not command then
     if current.card then screen[current.row] = windows.screen_row(window, current.row, 0) end
   else
     local stop = math.min(saved.view.topline + height, vim.api.nvim_buf_line_count(session.buffer))

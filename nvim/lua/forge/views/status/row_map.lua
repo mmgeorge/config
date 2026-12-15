@@ -148,12 +148,12 @@ local function neighbors(session, file, direction, removed)
   end
 end
 
----Move to the next visible file before a marker write returns to the editor.
+---Move to a sibling that is not already leaving the source section.
 ---@param session ForgeStatusReplica
 ---@param window integer
 ---@param id integer
 ---@param pending table<integer, boolean>
-function M.advance_ignore(session, window, id, pending)
+function M.advance_file(session, window, id, pending)
   local next_id = neighbors(session, id, 1, pending) or neighbors(session, id, -1, pending)
   local row = next_id and M.physical(session, file_key(next_id))
   if row then vim.api.nvim_win_set_cursor(window, { row + 1, vim.api.nvim_win_get_cursor(window)[2] }) end
