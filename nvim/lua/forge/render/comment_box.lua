@@ -45,7 +45,7 @@ local M = {}
 ---@field inner_width integer
 ---@field reply_start_row? integer
 ---@field reply_start_list? integer[]
----@field body_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean, preview?: ForgeMarkdownPreview, source_row: integer, offset?: integer, gutter_width?: integer }>
+---@field body_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean, preview?: ForgeMarkdownPreview, source_row: integer, fragment: ForgeRowFragment }>
 ---@field status_rows table<integer, integer> Byte length of each literal status body.
 
 ---@type ForgeCommentBoxStyle
@@ -245,7 +245,8 @@ function M.build_box_lines(desc, win_width, style)
         box_lines.body_rows[#box_lines + 1] = {
           first_col = #body_prefix, end_col = #body_prefix + #row.text,
           starts_body = row.source_row == 0 and (row.offset or 0) == 0,
-          offset = row.offset, gutter_width = gutter,
+          fragment = { offset = row.offset or 0, length = #row.text, gutter_width = gutter,
+            fill_column = body_column + row_width, fill_width = #fill },
           preview = row.preview, source_row = row.source_row,
         }
       end

@@ -1177,6 +1177,11 @@ end
 
 T["a saved change suggestion restores its source and asks before applying from the heading"] = function()
   vim.api.nvim__inspect_cell(1, 0, 0)
+  local added, removed = 0x002800, 0x280000
+  vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = added })
+  vim.api.nvim_set_hl(0, "ForgeDeleteBg", { bg = removed })
+  vim.api.nvim_set_hl(0, "ForgeAddLineNr", { fg = 0x00ff00, bg = added })
+  vim.api.nvim_set_hl(0, "ForgeDeleteLineNr", { fg = 0xff0000, bg = removed })
   local host, rpc = mock_client.new(), require("forge.rpc")
   local replica, questions, workspace = discussion_status(host, "arena.rs")
   -- Resolve the window's text offset before the first preview measures its width.
@@ -1186,7 +1191,7 @@ T["a saved change suggestion restores its source and asks before applying from t
     prompt = "Simplify", source = source }
   local opening = "```rust arena.rs#L1-L1\nfn old() {}\n```"
   local replacement = "fn new() {} // " .. ("café 界 "):rep(13) .. "end"
-  local response = "```suggestion 1-1\n" .. replacement .. "\n```"
+  local response = "```suggestion 1-1\n" .. replacement .. "\n\n```"
   host:respond(rpc.thread_list, {})
   host:respond(rpc.status_change_list, { change })
   host:handle(rpc.thread_exchange_list, function(request)
@@ -1205,24 +1210,35 @@ T["a saved change suggestion restores its source and asks before applying from t
   wait_until(function() return preview end, "missing suggestion preview")
   local params = preview.spec.params
   eq(params.suggestion, { request = change.prompt, opening = opening })
-  local heading = "arena.rs +1 -1"
-  local hunk = "@@ -1,1 +1,1 @@"
+  local heading = "arena.rs +2 -1"
+  local hunk = "@@ -1,1 +1,2 @@"
   preview:reply({ generation = params.generation, block = { id = params.id,
-    text = { "Simplified version", "suggestion 1-1", heading, hunk, "fn old() {}", replacement, "Explanation" }, metadata = {
+    text = { "Simplified version", "suggestion 1-1", heading, hunk, "fn old() {}", replacement, "", "Explanation" }, metadata = {
     fold = {
-      { id = "file", heading_marker = true, start = { row = 2, column = 0 }, ["end"] = { position = { row = 6, column = 0 } } },
-      { id = "hunk", heading_marker = true, start = { row = 3, column = 0 }, ["end"] = { position = { row = 6, column = 0 } } },
+      { id = "file", heading_marker = true, start = { row = 2, column = 0 }, ["end"] = { position = { row = 7, column = 0 } } },
+      { id = "hunk", heading_marker = true, start = { row = 3, column = 0 }, ["end"] = { position = { row = 7, column = 0 } } },
     },
-    gutter = { { position = { row = 5, column = 0 }, priority = 100,
-      chunk = { { text = " 1 ", capture = "LineNr" }, { text = "+ ", capture = "DiffAdd" } } } },
+    gutter = {
+      { position = { row = 4, column = 0 }, priority = 100, chunk = { { text = " 1 - ", capture = "ForgeDeleteLineNr" } } },
+      { position = { row = 5, column = 0 }, priority = 100, chunk = { { text = " 1 + ", capture = "ForgeAddLineNr" } } },
+      { position = { row = 6, column = 0 }, priority = 100, chunk = { { text = " 2 + ", capture = "ForgeAddLineNr" } } },
+    },
+    decoration = {
+      { capture = "ForgeDeleteBg", priority = 90,
+        range = { start = { row = 4, column = 0 }, ["end"] = { row = 5, column = 0 } } },
+      { capture = "ForgeAddBg", priority = 90,
+        range = { start = { row = 5, column = 0 }, ["end"] = { row = 6, column = 0 } } },
+      { capture = "ForgeAddBg", priority = 90,
+        range = { start = { row = 6, column = 0 }, ["end"] = { row = 7, column = 0 } } },
+    },
     visible_decoration = {
       { capture = "@comment.rust", priority = 110,
         range = { start = { row = 5, column = 12 }, ["end"] = { row = 5, column = #replacement } } },
       { capture = "@keyword.rust", priority = 110,
         range = { start = { row = 5, column = 0 }, ["end"] = { row = 5, column = 2 } } },
-    } } }, suggestion = { target = "preview", rows = { start = 2, ["end"] = 6 },
+    } } }, suggestion = { target = "preview", rows = { start = 2, ["end"] = 7 },
       edit = { path = "arena.rs", first_line = 1, original = { "fn old() {}" },
-        start_line = 1, end_line = 1, replacement = { replacement } } } })
+        start_line = 1, end_line = 1, replacement = { replacement, "" } } } })
   wait_until(function() return buffer.find_row(replica.buffer, heading) end, "missing preview heading")
   local row = buffer.find_row(replica.buffer, "fn new() {}") - 1
   local marks = vim.api.nvim_buf_get_extmarks(replica.buffer, -1, { row, 0 }, { row, -1 }, { details = true })
@@ -1238,8 +1254,22 @@ T["a saved change suggestion restores its source and asks before applying from t
   eq(vim.startswith(displayed(row - 2), border .. heading), true)
   eq(vim.startswith(displayed(row - 1), border .. hunk), true)
   eq(vim.startswith(displayed(row + 1), border .. " 1 + fn new() {}"), true)
-  local last = assert(buffer.find_row(replica.buffer, "Explanation")) - 1
+  local blank = assert(buffer.find_row(replica.buffer, "Explanation")) - 1
+  eq(buffer.line(replica.buffer, blank), "")
+  local last = blank - 1
   eq(last > row + 1, true)
+  local left = vim.fn.strdisplaywidth(border)
+  local right = left + params.width.columns
+  for index = row, blank do
+    local screen = vim.fn.screenpos(window, index, 1).row - 1
+    local background = index == row and removed or added
+    for column = left, right - 1 do
+      eq(vim.api.nvim__inspect_cell(1, screen, column)[2].background, background,
+        { fail_reason = ("diff background at line %d, column %d"):format(index, column) })
+    end
+    eq(vim.api.nvim__inspect_cell(1, screen, left - 1)[2].background == background, false)
+    eq(vim.api.nvim__inspect_cell(1, screen, right)[2].background == background, false)
+  end
   local lines = buffer.lines(replica.buffer)
   eq(table.concat(lines, "", row + 1, last), replacement)
   for index = row + 2, last do
@@ -1294,7 +1324,7 @@ T["a saved change suggestion restores its source and asks before applying from t
       keymap.invoke(key)
     end
     eq(jumps, { "answer", "answer" })
-    for line = assert(buffer.find_row(replica.buffer, "suggestion 1-1")), last do
+    for line = assert(buffer.find_row(replica.buffer, "suggestion 1-1")), blank do
       vim.api.nvim_win_set_cursor(window, { line, 0 })
       keymap.invoke(key)
       eq(jumps, { "answer", "answer" })
@@ -1312,8 +1342,8 @@ T["a saved change suggestion restores its source and asks before applying from t
   keymap.invoke("<CR>")
   keymap.invoke("y")
   local target = vim.fn.bufnr(path)
-  eq(buffer.lines(target), { replacement })
-  eq(vim.fn.readfile(path), { replacement })
+  eq(buffer.lines(target), { replacement, "" })
+  eq(vim.fn.readfile(path), { replacement, "" })
   eq(written, { target })
   eq(vim.bo[target].modified, false)
   eq(vim.api.nvim_get_current_buf(), replica.buffer)

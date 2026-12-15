@@ -181,9 +181,12 @@ diff renderer highlights the old and new hunk ranges with the same groups
 as deletion and addition counts.
 Suggestion file and hunk headings omit fold arrows like the surrounding Status diff.
 The card draws its left border and line numbers as one sequence of virtual text.
-Long diff lines wrap within the card after
-reserving the gutter. Each fragment retains its preview row and byte offset
-for highlighting and actions. The shared `W` selection reads the displayed
+Long diff lines wrap within the card after reserving the gutter. The card
+passes each fragment's source byte range and remaining display cells to
+the same row renderer that paints the surrounding diff. The row background
+fills the continuation gutter and trailing cells up to the card's inner edge.
+That padding stays virtual so copying and applying preserve the source.
+The shared `W` selection reads the displayed
 gutter from that row, including blank padding on continuations, and skips
 the card border. Tab on a suggestion heading changes its nested fold while preserving
 the parent discussion. Other card surfaces, such as pull request review,

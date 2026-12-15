@@ -51,6 +51,34 @@ end
 ---@class ForgeProjectedDecoration
 ---@field column integer
 ---@field options vim.api.keyset.set_extmark
+---@field background? string Full-row capture for virtual cells inside the row.
+
+---@class ForgeRowFragment
+---@field offset integer First source byte displayed on this row.
+---@field length integer Displayed source bytes.
+---@field gutter_width? integer Display cells reserved for the gutter.
+---@field fill_column? integer First unused window cell after the displayed text.
+---@field fill_width? integer Unused cells within the content area.
+
+---A native row extends to the window edge. An embedded row ends at its frame.
+local function project_background(decoration, row, prefix, fragment)
+  local capture = decoration.capture
+  local options = { hl_group = capture, priority = decoration.priority, end_row = row }
+  local fill
+  if fragment then
+    options.end_col = prefix + fragment.length
+    if fragment.fill_width and fragment.fill_width > 0 then
+      fill = { column = options.end_col, options = {
+        virt_text = { { (" "):rep(fragment.fill_width), capture } },
+        virt_text_win_col = fragment.fill_column, priority = decoration.priority,
+      } }
+    end
+  else
+    prefix = 0
+    options.end_col, options.hl_eol, options.line_hl_group = 0, true, capture
+  end
+  return { column = prefix, options = options, background = capture }, fill
+end
 
 ---Project an intersecting source span onto one physical row, retaining full-row backgrounds.
 ---@param decoration {range: {start: {row: integer, column: integer}, ["end"]: {row: integer, column: integer}}, capture: string, priority: integer}
@@ -58,31 +86,40 @@ end
 ---@param row integer Physical buffer row.
 ---@param length? integer Current source byte length, when edited text needs clipping.
 ---@param prefix? integer Materialized presentation columns before the source text.
+---@param fragment? ForgeRowFragment Physical bounds for a row embedded in another surface.
 ---@return ForgeProjectedDecoration? # Nil when the source row does not intersect the span or clipping removes it.
 ---@return ForgeProjectedDecoration? padding
-function M.project_row(decoration, relative, row, length, prefix)
+function M.project_row(decoration, relative, row, length, prefix, fragment)
   local first, last = decoration.range.start, decoration.range["end"]
   if relative < first.row or relative > last.row or (relative == last.row and last.column == 0) then return nil end
   local column = relative == first.row and first.column or 0
-  local full_width = M.full_width(decoration.capture)
+  prefix = prefix or 0
   local continues = last.row > relative
   local finish = continues and (length or 0) or last.column
   if length then finish = math.min(finish, length) end
   if not continues and finish <= column then return nil end
+  if M.full_width(decoration.capture) then
+    return project_background(decoration, row, prefix, fragment)
+  end
+  if fragment then
+    column = math.max(0, column - fragment.offset)
+    finish = math.min(fragment.length, finish - fragment.offset)
+    if finish <= column then return nil end
+    continues = false
+  end
   local icon, before = M.code_icon(decoration.capture, decoration.priority)
   if icon then
-    return { column = (before and column or finish) + (prefix or 0), options = icon }
+    return { column = (before and column or finish) + prefix, options = icon }
   end
   local padding = not continues and last.column == length and M.heading_padding(decoration.capture, decoration.priority)
   return {
-    column = full_width and 0 or column + (prefix or 0),
+    column = column + prefix,
     options = {
-      end_row = full_width and row or continues and row + 1 or row,
-      end_col = (continues or full_width) and 0 or finish + (prefix or 0),
-      hl_group = decoration.capture, hl_eol = full_width, priority = decoration.priority,
-      line_hl_group = full_width and decoration.capture or nil,
+      end_row = continues and row + 1 or row,
+      end_col = continues and 0 or finish + prefix,
+      hl_group = decoration.capture, priority = decoration.priority,
     },
-  }, padding and { column = finish + (prefix or 0), options = padding } or nil
+  }, padding and { column = finish + prefix, options = padding } or nil
 end
 
 ---Get the virtual text chunks that draw a source overlay, adding the filetype icon
@@ -117,9 +154,9 @@ local function emit(tree, buffer, row, relative, prefix, indent, continuation, v
   local projected = M.project_row(span, relative, row, nil, prefix)
   if projected then
     projected.options.ephemeral = true
-    if projected.options.hl_eol and indent > 0 then
+    if projected.background and indent > 0 then
       -- Repeated wrap padding also overlays the first screen line.
-      local background = visual_start == 0 and "Visual" or span.capture
+      local background = visual_start == 0 and "Visual" or projected.background
       local chunks, column = {}, 0
       for _, marker in ipairs(continuation or {}) do
         if marker.column < indent then

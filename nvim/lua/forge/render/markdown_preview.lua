@@ -7,30 +7,41 @@ M.invalidate = preview.invalidate
 ---@param source_row integer
 ---@param row integer
 ---@param prefix integer
+---@param fragment? ForgeRowFragment
 ---@return {column: integer, options: vim.api.keyset.set_extmark}[]
-function M.marks(result, source_row, row, prefix)
+function M.marks(result, source_row, row, prefix, fragment)
   local marks = {}
   local text = result.block.text[source_row + 1]
   local metadata = result.block.metadata
   local project = require("forge.decorations").project_row
-  for _, decoration in ipairs(metadata.decoration or {}) do
-    local mark, padding = project(decoration, source_row, row, #text, prefix)
-    if mark then marks[#marks + 1] = mark end
-    if padding then marks[#marks + 1] = padding end
+  local background, priority
+  local function add_decorations(spans)
+    for _, decoration in ipairs(spans or {}) do
+      local mark, padding = project(decoration, source_row, row, #text, prefix, fragment)
+      if mark then
+        marks[#marks + 1] = mark
+        if mark.background and (not priority or decoration.priority > priority) then
+          background, priority = mark.background, decoration.priority
+        end
+      end
+      if padding then marks[#marks + 1] = padding end
+    end
   end
-  for _, decoration in ipairs(metadata.visible_decoration or {}) do
-    local mark, padding = project(decoration, source_row, row, #text, prefix)
-    if mark then marks[#marks + 1] = mark end
-    if padding then marks[#marks + 1] = padding end
-  end
+  add_decorations(metadata.decoration)
+  add_decorations(metadata.visible_decoration)
+  local continuation = fragment and fragment.offset > 0
   for _, fold in ipairs(metadata.fold or {}) do
     if not result.suggestion and fold.heading_marker and fold.start.row == source_row then
       marks[#marks + 1] = { column = prefix, options = { priority = 200, virt_text_pos = "inline",
         virt_text = { { fold.closed and "▸ " or "▾ ", "Normal" } } } }
     end
   end
+  if continuation and (fragment.gutter_width or 0) > 0 then
+    local padding = { (" "):rep(fragment.gutter_width), background }
+    marks[#marks + 1] = { column = prefix, options = { virt_text_pos = "inline", virt_text = { padding } } }
+  end
   for _, gutter in ipairs(metadata.gutter or {}) do
-    if gutter.position.row == source_row then
+    if not continuation and gutter.position.row == source_row then
       local chunks = {}
       for _, chunk in ipairs(gutter.chunk) do chunks[#chunks + 1] = { chunk.text, chunk.capture } end
       marks[#marks + 1] = { column = prefix + gutter.position.column,
