@@ -552,6 +552,7 @@ impl CheckSupervisor {
         let store = crate::storage::HistoryReader::current(&self.data_root)?;
         store
             .event_check_run(id, &workspace)?
+            .filter(|run| run.owner.session_id() == self.session_id || run.workspace == workspace)
             .with_context(|| format!("unknown check run {id}"))
     }
 
@@ -783,7 +784,7 @@ impl CheckSupervisor {
         snapshot: ConfigSnapshot,
         admission: CheckAdmission,
     ) -> Result<PreparedCheckRun> {
-        self.prepare_selection(snapshot, admission, true)
+        self.prepare_selection(&self.workspace, snapshot, admission, true)
     }
 
     /// Admit only plan selections and their declared dependencies, even for an empty plan.
@@ -792,11 +793,13 @@ impl CheckSupervisor {
         snapshot: ConfigSnapshot,
         admission: CheckAdmission,
     ) -> Result<PreparedCheckRun> {
-        self.prepare_selection(snapshot, admission, false)
+        self.prepare_selection(&self.workspace, snapshot, admission, false)
     }
 
-    fn prepare_selection(
+    /// Freeze selections and relative paths against their execution workspace.
+    pub(super) fn prepare_selection(
         &self,
+        workspace: &Path,
         snapshot: ConfigSnapshot,
         admission: CheckAdmission,
         automatic: bool,
@@ -858,7 +861,7 @@ impl CheckSupervisor {
             lifecycle: Vec::new(),
             shell,
             executable: shell.executable().ok(),
-            workspace: self.workspace.to_string_lossy().into_owned(),
+            workspace: workspace.to_string_lossy().into_owned(),
             environment_digest: forge_plan::digest_serialized(
                 &std::env::vars_os()
                     .map(|(key, value)| {
@@ -961,8 +964,8 @@ impl CheckSupervisor {
                         definitions.iter().find(|item| item.name() == definition.id)
                     })
                     .context("explicit check definition is missing")?;
-                super::explicit::confined(&self.workspace, explicit.directory(), false)?;
-                explicit.bind(&self.workspace, invocation)?
+                super::explicit::confined(workspace, explicit.directory(), false)?;
+                explicit.bind(workspace, invocation)?
             } else {
                 None
             };
@@ -1116,7 +1119,7 @@ impl CheckSupervisor {
                 continue;
             };
             match super::invocation::resolve(
-                &self.workspace,
+                Path::new(&run.workspace),
                 &context.directory,
                 operation,
                 &context.selection,
@@ -1357,16 +1360,20 @@ impl CheckSupervisor {
         } else {
             super::CheckPurpose::Verify
         };
-        let workspace = super::reservation::CheckReservation::acquire(
-            &self.data_root,
-            &self.workspace,
-            purpose,
-        )?;
+        let target = Path::new(&run.workspace);
+        if target != self.workspace {
+            ensure!(
+                dunce::canonicalize(target)? == target,
+                "check workspace changed before admission"
+            );
+        }
+        let workspace =
+            super::reservation::CheckReservation::acquire(&self.data_root, target, purpose)?;
         if purpose == super::CheckPurpose::Prepare {
             super::discovery::for_run(self, &run)?;
         } else if run.context.snapshot.explicit.is_some() {
             ensure!(
-                super::load_effective(&self.workspace, &self.data_root)? == run.context.snapshot,
+                super::load_effective(target, &self.data_root)? == run.context.snapshot,
                 "check configuration changed before admission"
             );
         }
@@ -1971,13 +1978,13 @@ impl CheckSupervisor {
             planned_inputs: _,
             process_owner: _,
         } = target;
-        let directory = self
-            .workspace
+        let workspace = Path::new(&run.workspace);
+        let directory = workspace
             .join(super::config::relative_path(&context.directory)?)
             .canonicalize()
             .context("check working directory is unavailable")?;
         ensure!(
-            directory.starts_with(self.workspace.canonicalize()?),
+            directory.starts_with(workspace.canonicalize()?),
             "check directory escapes the project"
         );
         if matches!(context.selection, CheckSelection::Explicit { .. }) {
@@ -2226,7 +2233,7 @@ impl CheckSupervisor {
         let processes = AdapterProcesses::new(stopped, deadline.instant())
             .bind_output(run.commands[index].live_output.clone())
             .owner_bind(Some(target.process_owner.clone()));
-        let workspace = dunce::canonicalize(&self.workspace)?;
+        let workspace = dunce::canonicalize(&run.workspace)?;
         let context = ExecutionContext {
             executor: self.executor.as_ref(),
             adapter: AdapterContext {
@@ -2403,7 +2410,7 @@ impl CheckSupervisor {
         let processes = AdapterProcesses::new(receiver, deadline.instant())
             .bind_output(run.commands[index].live_output.clone())
             .owner_bind(Some(target.process_owner.clone()));
-        let workspace = self.workspace.canonicalize()?;
+        let workspace = Path::new(&run.workspace).canonicalize()?;
         let adapter_context = AdapterContext {
             workspace: &workspace,
             directory,
@@ -2905,7 +2912,8 @@ impl CheckSupervisor {
         tokio::sync::oneshot::Receiver<Result<CheckRun>>,
     )> {
         let wake = Arc::new(tokio::sync::Notify::new());
-        let ticket = super::serial_group::Ticket::register(&self.workspace, &run, wake.clone());
+        let ticket =
+            super::serial_group::Ticket::register(Path::new(&run.workspace), &run, wake.clone());
         if let Some(ticket) = &ticket {
             let mut cancellation = external_cancelled.clone();
             while !ticket.ready() {

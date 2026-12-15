@@ -26,7 +26,16 @@ pub(super) fn for_run(
     runner: &CheckSupervisor,
     run: &super::PreparedCheckRun,
 ) -> Result<DiscoveryInputs> {
-    let inputs = capture(runner, run.context.task_id.as_deref())?;
+    let workspace = std::path::Path::new(&run.workspace);
+    let inputs = if workspace == runner.workspace {
+        capture(runner, run.context.task_id.as_deref())?
+    } else {
+        DiscoveryInputs {
+            snapshot: super::load_effective(workspace, &runner.data_root)?,
+            task_id: None,
+            overrides: Default::default(),
+        }
+    };
     validate_context(&inputs, &run.context)?;
     Ok(inputs)
 }

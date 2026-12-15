@@ -19,6 +19,7 @@ const COMPLETED: TurnOutcome = TurnOutcome::Completed {
     stop_reason: TurnCompletionReason::Normal,
 };
 use forge_checks::explicit::{Builtin, Definition};
+use forge_checks::request::{DefinitionDetails, DefinitionList, RunToolRequest};
 use forge_harness::protocol::{
     session::SessionSnapshot,
     settings::{DeleteCheck, SetCheckIgnored},
@@ -26,6 +27,168 @@ use forge_harness::protocol::{
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// Read the other workspace's catalog instead of the calling session's catalog.
+#[tokio::test]
+async fn cross_workspace_check_catalog_uses_target_definitions() -> Result<()> {
+    let target = cross_workspace_check_target()?;
+    let (mut test, mut turns) = cross_workspace_check_session().await?;
+    test.submit("List the other workspace's checks").await?;
+    let turn = turns.recv().await.context("missing provider turn")?;
+    let catalog: CatalogReply = forge_test::provider::query_tool(
+        &turn.request,
+        "check_definition_list",
+        DefinitionList {
+            workspace: Some(target.path().into()),
+        },
+    )
+    .await?;
+    assert_eq!(
+        catalog
+            .definitions
+            .into_iter()
+            .map(|check| check.name)
+            .collect::<Vec<_>>(),
+        ["target-build"]
+    );
+    let details: DefinitionReply = forge_test::provider::query_tool(
+        &turn.request,
+        "check_definition_details",
+        DefinitionDetails {
+            check: "target-build".into(),
+            workspace: Some(target.path().into()),
+        },
+    )
+    .await?;
+    assert_eq!(details.definition.name(), "target-build");
+    turn.finish(COMPLETED)?;
+    test.shutdown().await
+}
+
+/// Run the target's definition and deliver its result to the requesting exchange.
+#[tokio::test]
+async fn cross_workspace_check_runs_in_target_and_delivers_to_requester() -> Result<()> {
+    let target = cross_workspace_check_target()?;
+    let (mut test, mut turns) = cross_workspace_check_session().await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            SetPermission::new("allow", PermissionChange::ToggleYolo),
+        )
+        .await?;
+    let prompt = test.submit("Run the target check").await?;
+    let turn = turns.recv().await.context("missing provider turn")?;
+    let started: StartedReply = forge_test::provider::query_tool(
+        &turn.request,
+        "check_run",
+        cross_workspace_invocation(target.path()),
+    )
+    .await?;
+    let command = test.checks.started("target-build").await?;
+    assert_eq!(
+        command.directory.canonicalize()?,
+        target.path().canonicalize()?
+    );
+    let exchange = turn.request.scope.exchange_id.clone();
+    turn.finish(COMPLETED)?;
+    command.exit(0)?;
+    let result = turns.recv().await.context("missing check result")?;
+    assert_eq!(result.request.scope.exchange_id, exchange);
+    let forge_provider_api::forge::TurnKind::CheckResult { result: delivered } =
+        result.request.input.kind()
+    else {
+        forge_harness::bail!("expected a check result continuation");
+    };
+    assert_eq!(delivered.run_id, started.run_id);
+    result.finish(COMPLETED)?;
+    test.settled(&prompt).await?;
+    test.shutdown().await
+}
+
+/// Refuse a repository-defined build when writes are disabled, even with approval bypassed.
+#[tokio::test]
+async fn cross_workspace_check_respects_write_off() -> Result<()> {
+    let target = cross_workspace_check_target()?;
+    let (mut test, mut turns) = cross_workspace_check_session().await?;
+    for (id, change) in [
+        ("allow", PermissionChange::ToggleYolo),
+        ("no-writes", PermissionChange::ToggleWriteEnabled),
+    ] {
+        test.client
+            .rpc(Some(&test.session), SetPermission::new(id, change))
+            .await?;
+    }
+    test.submit("Try to run the target check").await?;
+    let turn = turns.recv().await.context("missing provider turn")?;
+    let reply = call_tool(
+        &turn.request,
+        "check_run",
+        cross_workspace_invocation(target.path()),
+    )
+    .await?;
+    assert!(
+        reply.is_failure() && reply.text.contains("not authorized"),
+        "{}",
+        reply.text
+    );
+    turn.finish(COMPLETED)?;
+    test.shutdown().await
+}
+
+#[derive(Deserialize)]
+struct CatalogReply {
+    definitions: Vec<CatalogEntry>,
+}
+
+#[derive(Deserialize)]
+struct CatalogEntry {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DefinitionReply {
+    definition: Definition,
+}
+
+#[derive(Deserialize)]
+struct StartedReply {
+    run_id: String,
+}
+
+fn cross_workspace_check_target() -> Result<tempfile::TempDir> {
+    let target = tempfile::tempdir()?;
+    std::fs::create_dir(target.path().join(".forge"))?;
+    let definition = Definition::build("target-build", vec!["target-build".into()])?;
+    let config = forge_checks::config::CheckDocument {
+        source_revision: String::new(),
+        checks: forge_checks::config::SavedChecks::List(vec![definition]),
+    };
+    std::fs::write(
+        target.path().join(forge_checks::config::CHECK_CONFIG_PATH),
+        serde_json::to_vec(&config)?,
+    )?;
+    Ok(target)
+}
+
+async fn cross_workspace_check_session() -> Result<(Test, mpsc::UnboundedReceiver<HeldTurn>)> {
+    let providers = crate::MockProvider::default();
+    let (provider, turns) = held_provider(super::descriptor());
+    providers.session(crate::with_models(provider)?);
+    let test = Test::new()
+        .provider(providers)
+        .checks(["local-build", "target-build"])
+        .await?;
+    Ok((test, turns))
+}
+
+fn cross_workspace_invocation(workspace: &std::path::Path) -> RunToolRequest {
+    RunToolRequest {
+        workspace: Some(workspace.into()),
+        check: "target-build".into(),
+        operation: forge_checks::explicit::Operation::Run,
+        select: forge_checks::explicit::Selector::All,
+    }
+}
 
 /// Observe the gap between native turns before releasing the next result.
 async fn parked(store: &SqliteStore, session: &str, turns: usize) -> Result<Exchange> {

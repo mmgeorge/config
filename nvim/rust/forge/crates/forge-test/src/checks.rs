@@ -72,6 +72,8 @@ impl Checks {
 
 pub struct Command {
     program: String,
+    /// Working directory passed to the command executor.
+    pub directory: std::path::PathBuf,
     finish: oneshot::Sender<i32>,
     cancelled: oneshot::Receiver<()>,
 }
@@ -109,6 +111,7 @@ impl CheckCommandExecutor for Commands {
         self.started
             .send(Command {
                 program: command.program.into(),
+                directory: command.directory.to_owned(),
                 finish,
                 cancelled,
             })

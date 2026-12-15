@@ -39,6 +39,31 @@ apply format or lint fixes. There is no change-triggered scheduling, discovery
 tool, or automatic retry. Saved automatic-check and timing preferences are
 accepted but ignored.
 
+### Checks in another workspace
+
+Pass an absolute `workspace` root to `check_definition_list`,
+`check_definition_details`, or `check_run`. Omit it to use the current session’s
+workspace. The target supplies the check definitions, working directories,
+and file selector paths.
+
+```json
+{"workspace":"/path/to/other-project","check":"rust-format","operation":"check","select":{"type":"file","path":"src/lib.rs"}}
+```
+
+Forge checks read access before inspecting the target catalog. Running a check
+in another workspace is available in ordinary chat and requires write
+authorization, even for `check` or `run`. Saved commands may run setup steps
+or write build artifacts. Ask mode reviews the selected invocation before it
+is queued, and Deny mode refuses cross-workspace execution.
+
+The calling session keeps the run ID, results, and cancellation controls. Use
+`check_status`, `check_detail`, or `check_cancel` with that ID as usual.
+`check_detail` includes the execution workspace. Changes made in the target
+workspace are outside the calling session’s workspace checkpoint.
+`check_definition_edit` and `/checks` still operate on the session workspace.
+
+### Queue and results
+
 Forge admits `check_run` requests in the order the session receives them, without
 adding prerequisites. Consecutive verification runs can overlap. A `fix` waits
 for earlier tool checks to finish, and later checks wait for the fix. Each call

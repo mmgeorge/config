@@ -55,6 +55,7 @@ pub(in crate::buffer) fn tool_append_blocks(
     let mut renderer = TimelineRenderer {
         excerpts: &excerpts,
         workspace_error: None,
+        check_source_root: None,
         display: display.project(owner.to_owned()),
         width: profile,
         margin: RenderMargin::default(),
@@ -156,6 +157,7 @@ pub(in crate::buffer) fn first_tool_group(
     let mut renderer = TimelineRenderer {
         excerpts: &excerpts,
         workspace_error: None,
+        check_source_root: None,
         display: display.project(owner.to_owned()),
         width: profile,
         margin: RenderMargin::default(),

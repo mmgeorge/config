@@ -1,14 +1,16 @@
 use super::CheckOverrides;
 use super::{CHECK_CONFIG_PATH, CheckSupervisor, ConfigSnapshot, RunRequest};
+use crate::error::{Context, Result, ensure};
+use crate::permissions::matcher::PermissionTarget;
 use crate::provider::ScopeOwner;
 use crate::storage::preferences::WorkspaceExclusion;
 use crate::{
     provider::{HarnessEventSink, PromptMode},
     session::{ApprovalMode, CheckShell},
 };
-use crate::error::{Context, Result, ensure};
 use forge_checks::config::SavedChecks;
 use forge_checks::explicit::{Operation, SelectorCapability};
+use forge_checks::request::{DefinitionDetails, DefinitionList, RunToolRequest};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -21,11 +23,6 @@ use std::{
 };
 
 use super::ConfigureChecks;
-#[derive(Deserialize)]
-struct DefinitionQuery<'a> {
-    check: &'a str,
-}
-
 #[derive(Deserialize)]
 struct RunQuery<'a> {
     run_id: &'a str,
@@ -53,11 +50,15 @@ enum ToolResult<'a> {
         definitions: Vec<DefinitionSummary<'a>>,
         builtins: &'static [super::Builtin],
         check_editing: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace: Option<&'a Path>,
     },
     Details {
         revision: String,
         definition: &'a super::Definition,
         operations: Operations<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace: Option<&'a Path>,
     },
     Edited {
         revision: String,
@@ -67,6 +68,8 @@ enum ToolResult<'a> {
     },
     Started {
         run_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace: Option<&'a Path>,
     },
     Status(Box<super::response::Summary>),
     Active(super::response::ActiveRuns),
@@ -397,38 +400,43 @@ impl CheckToolScope {
             !*self.cancelled.borrow(),
             "check tools belong to an inactive interaction"
         );
-        let document = super::config::read_document(&self.runner.workspace)?;
-        let definitions = super::explicit::definitions(&document)?;
-        let ignored = self.runner.ignored_checks()?;
-        let available = || {
-            definitions
-                .iter()
-                .filter(|definition| !ignored.contains(definition.name()))
-        };
         let result = match name {
-            "check_definition_list" => ToolResult::Definitions {
-                revision: document.source_revision,
-                definitions: available()
-                    .map(|definition| DefinitionSummary {
-                        name: definition.name(),
-                        category: definition.category(),
-                        operations: definition.capabilities(),
-                        serial_group: definition.serial_group(),
-                    })
-                    .collect(),
-                builtins: &super::Builtin::ALL,
-                check_editing: self.editing_enabled(),
-            },
+            "check_definition_list" => {
+                let query = DefinitionList::deserialize(arguments)?;
+                let workspace = self.target_workspace(query.workspace).await?;
+                let (document, ignored) = self.read_catalog(workspace.as_deref()).await?;
+                let definitions = visible_checks(&document.checks, &ignored)?;
+                return self.respond(ToolResult::Definitions {
+                    revision: document.source_revision,
+                    definitions: definitions
+                        .into_iter()
+                        .map(|definition| DefinitionSummary {
+                            name: definition.name(),
+                            category: definition.category(),
+                            operations: definition.capabilities(),
+                            serial_group: definition.serial_group(),
+                        })
+                        .collect(),
+                    builtins: &super::Builtin::ALL,
+                    check_editing: workspace.is_none() && self.editing_enabled(),
+                    workspace: workspace.as_deref(),
+                });
+            }
             "check_definition_details" => {
-                let id = DefinitionQuery::deserialize(arguments)?.check;
-                let definition = available()
-                    .find(|definition| definition.name() == id)
-                    .with_context(|| format!("unknown check definition: {id}"))?;
-                ToolResult::Details {
+                let DefinitionDetails { check, workspace } =
+                    DefinitionDetails::deserialize(arguments)?;
+                let workspace = self.target_workspace(workspace).await?;
+                let (document, ignored) = self.read_catalog(workspace.as_deref()).await?;
+                let definition = visible_checks(&document.checks, &ignored)?
+                    .into_iter()
+                    .find(|definition| definition.name() == check)
+                    .with_context(|| format!("unknown check definition: {check}"))?;
+                return self.respond(ToolResult::Details {
                     revision: document.source_revision,
                     definition,
                     operations: definition.capabilities(),
-                }
+                    workspace: workspace.as_deref(),
+                });
             }
             crate::tools::CHECK_DEFINITION_EDIT => {
                 ensure!(
@@ -442,6 +450,7 @@ impl CheckToolScope {
                 );
                 let request = ConfigureChecks::deserialize(arguments)?;
                 let workspace = &self.runner.workspace;
+                let ignored = self.runner.ignored_checks()?;
                 let directory = super::config::checks_directory(workspace)?;
                 let review = request.review(workspace, &directory, &ignored)?;
                 let original = super::config::read_document_at(workspace, &directory)?;
@@ -534,12 +543,29 @@ impl CheckToolScope {
                 }
             }
             "check_run" => {
-                let invocation = super::explicit::Invocation::deserialize(arguments)?;
-                let definition = available()
-                    .find(|definition| definition.name() == invocation.check)
-                    .with_context(|| format!("unknown check: {}", invocation.check))?;
-                definition.validate_invocation(&invocation)?;
-                let request = RunRequest::from(invocation);
+                let RunToolRequest {
+                    check,
+                    operation,
+                    select,
+                    workspace,
+                } = RunToolRequest::deserialize(arguments)?;
+                let workspace = self.target_workspace(workspace).await?;
+                ensure!(
+                    workspace.is_none() || self.task_id.is_none(),
+                    "cross-workspace checks can run only outside Harness tasks"
+                );
+                if workspace.is_some() {
+                    ensure!(
+                        self.approval_mode()? != ApprovalMode::Deny,
+                        "cross-workspace check execution is denied by the selected approval policy"
+                    );
+                }
+                let invocation = super::explicit::Invocation {
+                    check,
+                    operation,
+                    select,
+                };
+                let request = RunRequest::from(invocation.clone());
                 ensure!(
                     self.operations.allows(request.purpose)
                         && !matches!(self.mode, PromptMode::Plan | PromptMode::PlanDiscussion),
@@ -548,15 +574,32 @@ impl CheckToolScope {
                 let call_id = identity
                     .clone()
                     .context("check_run requires authenticated tool-call identity")?;
+                let (document, ignored) = self.read_catalog(workspace.as_deref()).await?;
+                let definition = visible_checks(&document.checks, &ignored)?
+                    .into_iter()
+                    .find(|definition| definition.name() == invocation.check)
+                    .with_context(|| format!("unknown check: {}", invocation.check))?;
+                definition.validate_invocation(&invocation)?;
+                if let Some(workspace) = &workspace {
+                    self.authorize(
+                        self.approval_mode()?,
+                        vec![PermissionTarget::Write {
+                            path: workspace.display().to_string(),
+                        }],
+                        &self.authorization,
+                    )
+                    .await?;
+                }
                 let launch_hold = self.agent.hold_launches()?;
                 let retained_request = request.clone();
-                let run = self.runner.prepare_request(
+                let run = self.runner.prepare_request_at(
                     self.runner
                         .exchange_owner(self.scope.exchange_id.as_str())?,
                     request,
                     self.task_id.clone(),
                     self.shell,
                     "Agent requested".into(),
+                    workspace.as_deref(),
                 )?;
                 let run = self.runner.resolve(run).await?;
                 ensure!(
@@ -567,11 +610,14 @@ impl CheckToolScope {
                         == 1,
                     "an explicit invocation must select exactly one check"
                 );
+                if let Some(workspace) = &workspace {
+                    self.review_external_run(workspace, &run).await?;
+                }
                 ensure!(
                     self.agent.active_count() == 0,
                     "an agent started during check resolution"
                 );
-                ToolResult::Started {
+                return self.respond(ToolResult::Started {
                     run_id: self
                         .runner
                         .owner_sender()?
@@ -586,7 +632,8 @@ impl CheckToolScope {
                             launch_hold,
                         )
                         .await?,
-                }
+                    workspace: workspace.as_deref(),
+                });
             }
             "check_status" => {
                 let RunQuery {
@@ -619,6 +666,11 @@ impl CheckToolScope {
             }
             _ => crate::error::bail!("unknown checks tool"),
         };
+        self.respond(result)
+    }
+
+    /// Encode the result under the still-current task scope.
+    fn respond(&self, result: ToolResult<'_>) -> Result<String> {
         if let Some(authority) = &self.task_authority {
             authority.validate_scope()?;
         }
@@ -638,6 +690,138 @@ impl CheckToolScope {
             result,
             stopped_runs,
         })?)
+    }
+
+    /// Resolve an explicit root without changing the workspace that owns the session.
+    async fn target_workspace(&self, requested: Option<PathBuf>) -> Result<Option<PathBuf>> {
+        let Some(requested) = requested else {
+            return Ok(None);
+        };
+        ensure!(
+            requested.is_absolute(),
+            "workspace must be an absolute path"
+        );
+        let resolved = dunce::canonicalize(&requested).context("resolve check workspace")?;
+        ensure!(resolved.is_dir(), "check workspace must be a directory");
+        ensure!(resolved.to_str().is_some(), "check workspace must be UTF-8");
+        if resolved == dunce::canonicalize(&self.runner.workspace)? {
+            return Ok(None);
+        }
+        self.authorize(
+            self.approval_mode()?,
+            vec![PermissionTarget::Read {
+                path: requested.display().to_string(),
+            }],
+            &self.authorization,
+        )
+        .await?;
+        Ok(Some(resolved))
+    }
+
+    /// Read the target's configuration and apply its own check exclusions.
+    async fn read_catalog(
+        &self,
+        target: Option<&Path>,
+    ) -> Result<(
+        super::config::CheckDocument,
+        std::collections::BTreeSet<String>,
+    )> {
+        let Some(workspace) = target else {
+            let document = super::config::read_document(&self.runner.workspace)?;
+            super::explicit::validate_definitions(document.checks.entries()?)?;
+            return Ok((document, self.runner.ignored_checks()?));
+        };
+        let directory = super::config::checks_directory(workspace)?;
+        let sources = [
+            workspace.join(CHECK_CONFIG_PATH),
+            workspace.join(".forge.json"),
+        ];
+        self.authorize(
+            self.approval_mode()?,
+            sources
+                .into_iter()
+                .map(|path| PermissionTarget::Read {
+                    path: path.display().to_string(),
+                })
+                .collect(),
+            &self.authorization,
+        )
+        .await?;
+        ensure!(
+            directory == super::config::checks_directory(workspace)?,
+            "check configuration directory changed during authorization"
+        );
+        let document = super::config::read_document_at(workspace, &directory)?;
+        super::explicit::validate_definitions(document.checks.entries()?)?;
+        Ok((
+            document,
+            WorkspaceExclusion::Check.load(&self.runner.data_root, workspace)?,
+        ))
+    }
+
+    /// Bind an Ask-mode decision to the exact invocation and setup accepted by the queue.
+    async fn review_external_run(
+        &self,
+        workspace: &Path,
+        run: &super::PreparedCheckRun,
+    ) -> Result<()> {
+        let mode = self.approval_mode()?;
+        ensure!(
+            mode != ApprovalMode::Deny,
+            "cross-workspace check execution is denied by the selected approval policy"
+        );
+        if mode == ApprovalMode::Allow {
+            return Ok(());
+        }
+        let command = run
+            .commands
+            .iter()
+            .find(|command| command.selected)
+            .context("selected check is missing")?;
+        let definition = run
+            .context
+            .snapshot
+            .explicit
+            .as_ref()
+            .and_then(|definitions| {
+                definitions
+                    .iter()
+                    .find(|definition| definition.name() == command.context.definition_id)
+            })
+            .context("selected check definition is missing")?;
+        let mut detail = format!(
+            "Workspace: {}\nCheck: {}\nDirectory: {}\n{}\n",
+            workspace.display(),
+            command.context.label(),
+            definition.directory(),
+            command.command,
+        );
+        for (argv, directory) in definition.before() {
+            use std::fmt::Write as _;
+            let _ = writeln!(detail, "Setup in {directory}: {argv:?}");
+        }
+        let resolution = self
+            .permissions
+            .review(
+                "Run check in another workspace".into(),
+                detail,
+                self.scope.clone(),
+                &self.authorization,
+            )
+            .await?;
+        ensure!(
+            resolution == crate::provider::approval::ApprovalResolution::AllowOnce,
+            "cross-workspace check execution was not approved"
+        );
+        self.validate_live()
+    }
+
+    /// Resolve the requesting owner's current approval mode before external authorization.
+    fn approval_mode(&self) -> Result<ApprovalMode> {
+        Ok(self
+            .permissions
+            .approval_mode(&self.scope.owner())?
+            .unwrap_or(self.permission))
     }
 
     async fn authorize(
@@ -921,9 +1105,24 @@ impl CheckSupervisor {
         shell: CheckShell,
         trigger: String,
     ) -> Result<super::model::PreparedCheckRun> {
-        let mut snapshot = super::load_effective(&self.workspace, &self.data_root)?;
+        self.prepare_request_at(owner, request, task_id, shell, trigger, None)
+    }
+
+    /// Prepare a tool invocation against its target without rebinding the session owner.
+    fn prepare_request_at(
+        &self,
+        owner: crate::timeline::TimelineOwner,
+        request: RunRequest,
+        task_id: Option<String>,
+        shell: CheckShell,
+        trigger: String,
+        workspace: Option<&Path>,
+    ) -> Result<super::model::PreparedCheckRun> {
+        let workspace = workspace.unwrap_or(&self.workspace);
+        let mut snapshot = super::load_effective(workspace, &self.data_root)?;
         if snapshot.explicit.is_some() {
-            return self.prepare_plan(
+            return self.prepare_selection(
+                workspace,
                 snapshot,
                 super::CheckAdmission {
                     owner,
@@ -936,6 +1135,7 @@ impl CheckSupervisor {
                     task_id,
                     revision: 0,
                 },
+                false,
             );
         }
         let overrides = self.overrides(task_id.as_deref())?;

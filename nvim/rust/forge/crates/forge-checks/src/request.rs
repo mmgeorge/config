@@ -2,6 +2,43 @@
 use super::OutputStream;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// List saved check definitions in one workspace.
+#[derive(Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefinitionList {
+    /// Absolute workspace root. Omit for the session workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Inspect one saved check definition.
+#[derive(Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefinitionDetails {
+    /// Saved check name.
+    pub check: String,
+    /// Absolute workspace root. Omit for the session workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+/// Start one saved check without changing the session workspace.
+#[derive(Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunToolRequest {
+    /// Saved check name.
+    pub check: String,
+    /// Operation to invoke on the selected definition.
+    pub operation: super::explicit::Operation,
+    /// Coverage within the target workspace.
+    pub select: super::explicit::Selector,
+    /// Absolute workspace root. Omit for the session workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetailCursor {

@@ -77,6 +77,20 @@ The check definition resolves its serial group for both scheduling and
 `check_definition_list`. The Rust builtins share the `cargo` queue by default.
 An explicit group takes precedence. Saved definitions retain the authored fields.
 
+An explicit agent invocation can select another workspace without opening a
+session there. Harness checks read access to that workspace and its catalog
+paths. It checks write authorization and reviews the saved invocation in Ask
+mode before admitting external work, since even a verification command can
+write. External runs do not participate in Harness tasks or attest to the
+session workspace's source.
+
+The requesting exchange still owns the queue entry, cancellation, and result
+delivery. The run retains the canonical target root for selection binding,
+configuration revalidation, serial-group scheduling, repository reservation,
+and command execution. A tool-call retry must match the target as well as the
+check, operation, and selector. The timeline groups attempts by workspace
+before resolving source links so relative paths use the run that produced them.
+
 The session owner registers each accepted tool run against the serial groups
 in its frozen definitions. The host keeps FIFO tickets keyed by workspace and
 group name. A batch registers all its groups under one lock. Session queues

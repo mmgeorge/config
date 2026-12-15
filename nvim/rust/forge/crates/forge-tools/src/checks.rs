@@ -58,9 +58,9 @@ fn definition_details() -> ControlToolDefinition {
     ControlToolDefinition {
         name: DEFINITION_DETAILS,
         description: "Inspect one named check's argv templates or builtin identity, working directory, \
-                supported operations, selector fields, and what its filter string matches without launching it.",
-        input_schema: strict_object_input_schema(vec![("check", string_schema())], &["check"])
-            .into_schema(),
+                supported operations, selector fields, and what its filter string matches without launching it. \
+                Pass workspace to inspect another workspace's definition.",
+        input_schema: schemars::schema_for!(forge_checks::request::DefinitionDetails),
     }
 }
 
@@ -84,8 +84,9 @@ fn definition_list() -> ControlToolDefinition {
         name: DEFINITION_LIST,
         description: "List saved checks, their categories, and the operations and selectors each supports. \
                 Does not run commands or list test cases. Use check_definition_details with a listed check name \
-                for argv templates and directory, or check_run to execute an invocation.",
-        input_schema: strict_object_input_schema(vec![], &[]).into_schema(),
+                for argv templates and directory, or check_run to execute an invocation. Pass workspace to \
+                list another workspace's checks.",
+        input_schema: schemars::schema_for!(forge_checks::request::DefinitionList),
     }
 }
 
@@ -132,9 +133,11 @@ fn run() -> ControlToolDefinition {
                 What a filter matches varies by check. Never assume it matches names, paths, or regex. \
                 Use select:{type:\"case\",ids:[...]} for one or more exact IDs when advertised. For example, \
                 {check:\"rust-format\",operation:\"check\",select:{type:\"file\",path:\"src/lib.rs\"}}. \
-                Paths are repository-relative. Forge rejects unsupported scopes without widening. \
+                Selector paths are relative to the selected workspace. Pass workspace to target another \
+                workspace in ordinary chat. Cross-workspace execution requires write authorization and is \
+                reviewed in Ask mode. Forge rejects unsupported scopes without widening. \
                 Returns run_id after queue acceptance. Harness delivers check_result after collection.",
-        input_schema: schemars::schema_for!(forge_checks::explicit::Invocation),
+        input_schema: schemars::schema_for!(forge_checks::request::RunToolRequest),
     }
 }
 

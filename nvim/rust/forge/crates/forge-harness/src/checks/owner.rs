@@ -178,6 +178,8 @@ struct CheckToolReceipt {
     scope: InvocationScope,
     call_id: ToolCallId,
     request: RunRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
     run_id: String,
     state: CheckToolReceiptState,
 }
@@ -189,8 +191,13 @@ impl CheckToolReceipt {
         scope: &InvocationScope,
         call_id: &ToolCallId,
         request: &RunRequest,
+        workspace: Option<&str>,
     ) -> Result<String, CheckOwnerFailure> {
-        if &self.scope != scope || &self.call_id != call_id || &self.request != request {
+        if &self.scope != scope
+            || &self.call_id != call_id
+            || &self.request != request
+            || self.workspace.as_deref() != workspace
+        {
             return Err(CheckOwnerFailure::ConflictingRequest);
         }
         match self.state {
@@ -218,7 +225,7 @@ pub(crate) struct CheckOwnerRuns {
     runner: Arc<CheckSupervisor>,
     queued: VecDeque<QueuedToolCheck>,
     scopes: HashMap<String, (InvocationScope, CheckPurpose)>,
-    admitted: HashMap<(InvocationScope, ToolCallId), (RunRequest, String)>,
+    admitted: HashMap<(InvocationScope, ToolCallId), CheckToolReceipt>,
     workers: tokio::task::JoinSet<CheckOwnerCompletion>,
 }
 
@@ -343,13 +350,10 @@ impl CheckOwnerRuns {
             launch_hold,
         } = request;
         let key = (scope.clone(), call_id.clone());
-        if let Some((previous, run_id)) = self.admitted.get(&key) {
-            let result = if previous == &request {
-                Ok(run_id.clone())
-            } else {
-                Err(CheckOwnerFailure::ConflictingRequest)
-            };
-            let _ = reply.send(result);
+        let target = std::path::Path::new(&run.workspace);
+        let workspace = (target != self.runner.workspace).then_some(run.workspace.as_str());
+        if let Some(receipt) = self.admitted.get(&key) {
+            let _ = reply.send(receipt.replay(&scope, &call_id, &request, workspace));
             return Ok(());
         }
         let receipt_path = self.receipt_path(&scope, &call_id)?;
@@ -370,7 +374,7 @@ impl CheckOwnerRuns {
                 .iter()
                 .find(|receipt| receipt.scope == scope && receipt.call_id == call_id)
         }) {
-            let _ = reply.send(receipt.replay(&scope, &call_id, &request));
+            let _ = reply.send(receipt.replay(&scope, &call_id, &request, workspace));
             return Ok(());
         }
         if receipt_path.exists() {
@@ -382,7 +386,7 @@ impl CheckOwnerRuns {
             let result = if indexed_history {
                 Err(CheckOwnerFailure::Unavailable)
             } else {
-                receipt.replay(&scope, &call_id, &request)
+                receipt.replay(&scope, &call_id, &request, workspace)
             };
             let _ = reply.send(result);
             return Ok(());
@@ -404,6 +408,7 @@ impl CheckOwnerRuns {
             scope: scope.clone(),
             call_id,
             request,
+            workspace: workspace.map(str::to_owned),
             run_id: run.id.clone(),
             state: CheckToolReceiptState::Reserved,
         };
@@ -433,10 +438,10 @@ impl CheckOwnerRuns {
             return Ok(());
         }
         let run_id = run.id.clone();
-        self.admitted.insert(key, (receipt.request, run_id.clone()));
+        self.admitted.insert(key, receipt);
         self.queued.push_back(QueuedToolCheck {
             ticket: super::serial_group::Ticket::register(
-                &self.runner.workspace,
+                target,
                 &run,
                 self.group_ready.clone(),
             ),
@@ -624,6 +629,7 @@ pub(super) fn admitted_receipt(scope: &InvocationScope, run_id: &str) -> crate::
         scope: scope.clone(),
         call_id: ToolCallId::new(run_id)?,
         request: RunRequest::default(),
+        workspace: None,
         run_id: run_id.to_owned(),
         state: CheckToolReceiptState::Admitted,
     })?)

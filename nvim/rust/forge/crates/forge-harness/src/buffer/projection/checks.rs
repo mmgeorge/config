@@ -97,15 +97,17 @@ impl CheckRows for TimelineRenderer<'_> {
         text: &str,
         action: Option<CheckAction>,
     ) -> forge_transcript::error::Result<()> {
-        self.literal(
-            id,
-            text,
-            action.map(|action| match action {
-                CheckAction::File { path, line, column } => {
-                    TranscriptAction::File { path, line, column }
+        let action = action.map(|action| match action {
+            CheckAction::File { mut path, line, column } => {
+                if let Some(root) = &self.check_source_root
+                    && std::path::Path::new(&path).is_relative()
+                {
+                    path = root.join(path).to_string_lossy().into_owned();
                 }
-            }),
-        )?;
+                TranscriptAction::File { path, line, column }
+            }
+        });
+        self.literal(id, text, action)?;
         if id.contains(":run:")
             && (!id.contains(":diagnostics:")
                 || matches!(
@@ -211,7 +213,11 @@ impl TimelineRenderer<'_> {
             self.finish_section(declarations, &format!("{}:declarations", run.id), true);
         }
         let now_ms = self.now_ms;
-        rows::categories(self, run, now_ms)?;
+        let root = std::path::Path::new(&run.workspace);
+        self.check_source_root = root.is_absolute().then(|| root.to_owned());
+        let categories = rows::categories(self, run, now_ms);
+        self.check_source_root = None;
+        categories?;
         self.finish_section(checks, &format!("{}:checks", run.id), true);
         Ok(())
     }

@@ -37,6 +37,7 @@ pub(super) struct Summary {
 pub(super) struct Detail {
     run_id: String,
     state: CheckState,
+    workspace: String,
     #[serde(flatten)]
     page: DetailPage,
 }
@@ -423,6 +424,7 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Detail> 
     Ok(Detail {
         run_id: run.id.clone(),
         state: run.state,
+        workspace: run.workspace.clone(),
         page: detail_page(run, request)?,
     })
 }

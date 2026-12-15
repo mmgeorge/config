@@ -119,7 +119,12 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
     )]
     let mut store = SqliteStore::open(data)?;
     let mut runs = Vec::new();
-    for (id, ordinal) in [("same", 1), ("foreign", 2), ("deleted", 3)] {
+    for (id, ordinal) in [
+        ("same", 1),
+        ("foreign", 2),
+        ("deleted", 3),
+        ("other-target", 4),
+    ] {
         let mut owner = source.clone();
         owner.id = id.into();
         owner.primary_agent_id = forge_thread_identity::primary_agent_id(id);
@@ -127,7 +132,12 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
             owner.workspace = elsewhere.display().to_string();
         }
         store.save_session(&owner)?;
-        let admitted = running_checks(id, ordinal);
+        let mut admitted = running_checks(id, ordinal);
+        admitted.workspace = if id == "other-target" {
+            elsewhere.display().to_string()
+        } else {
+            owner.workspace
+        };
         let mut run = admitted.clone();
         run.commands[1].result = Some(lint_results()?);
         run.commands[1].state = CheckState::Failed;
@@ -193,6 +203,7 @@ async fn verify_access(turn: &PromptRequest, cursor: &DetailCursor) -> Result<()
     for invalid in [
         results("foreign"),
         results("deleted"),
+        results("other-target"),
         DetailRequest {
             results: false,
             cursor: cursor.clone(),

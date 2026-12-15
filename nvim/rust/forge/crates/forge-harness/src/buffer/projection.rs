@@ -529,6 +529,7 @@ pub(crate) fn retained_row_action(entry: &mut ProjectedEntry, action: Transcript
 struct TimelineRenderer<'profile> {
     excerpts: &'profile super::source_excerpt::ExcerptCache,
     workspace_error: Option<String>,
+    check_source_root: Option<std::path::PathBuf>,
     display: super::identity::DisplayProjection<'profile>,
     width: LayoutWidth<'profile>,
     margin: RenderMargin,
@@ -1258,6 +1259,7 @@ pub(super) fn project_with_options(
     let mut projection = TimelineRenderer {
         excerpts: options.excerpts,
         workspace_error: None,
+        check_source_root: None,
         display: display.project(entry.id()),
         width: width.into(),
         margin: RenderMargin::default(),
@@ -2416,6 +2418,23 @@ impl<'profile> TimelineRenderer<'profile> {
                 .cmp(&right.started_at_ms)
                 .then_with(|| left.id.cmp(&right.id))
         });
+        let groups = runs.chunk_by(|left, right| left.workspace == right.workspace);
+        if groups.clone().count() > 1 {
+            for group in groups {
+                self.check_workspace_group(&format!("{identity}:{}", group[0].id), group)?;
+            }
+        } else if !runs.is_empty() {
+            self.check_workspace_group(identity, &runs)?;
+        }
+        Ok(())
+    }
+
+    /// Combine attempts only when their diagnostic and artifact paths share a root.
+    fn check_workspace_group(
+        &mut self,
+        identity: &str,
+        runs: &[&crate::checks::CheckRun],
+    ) -> Result<()> {
         let Some(latest) = runs.last() else {
             return Ok(());
         };
