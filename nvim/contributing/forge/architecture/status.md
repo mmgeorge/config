@@ -134,6 +134,9 @@ pane omits its directory, Forge accepts an exact workspace name if no other
 pane in that workspace reports a conflicting path. It recognizes editor
 titles so it can activate an existing Neovim pane across sessions. It also
 remembers the pane and process IDs of editors it started in this session.
+When available, Nushell owns each new editor pane. Its `--execute` command
+decodes the editor argument list, runs Neovim, then returns to the interactive
+prompt on exit. Forge launches Neovim directly when Nushell is unavailable.
 The new Neovim process confirms startup in a private temporary file, which
 the caller removes on completion or timeout. A pending launch reserves its
 checkout until confirmation. Only new workspaces receive the configured

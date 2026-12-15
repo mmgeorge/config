@@ -21,6 +21,10 @@ local function session()
   MiniTest.finally(function() pcall(vim.uv.fs_unlink, receipt) end)
   stub(vim.fn, "tempname", function() return receipt end)
   stub(vim.fn, "executable", function(program) return program == "wezterm" and 1 or 0 end)
+  stub(vim.fn, "exepath", function(program)
+    if program == "nu" and not state.without_nushell then return "/shell tools/nu" end
+    return ""
+  end)
   stub(vim, "env", { WEZTERM_PANE = "12", PATH = "bin", NVIM_APPNAME = "custom" })
   stub(vim.uv, "now", function() return state.now end)
   stub(vim.uv, "kill", function(pid, signal)
@@ -37,12 +41,19 @@ local function session()
     elseif command[1] == "spawn" then
       state.launches = state.launches + 1
       output = tostring(20 + state.launches)
-      if command[#command - 1] == "-c" and not state.unconfirmed and not state.failure then
+      local editor = command
+      if command[#command - 1] == "--execute" then
+        local payload = assert(command[#command]:match("'([%w+/=]+)' | decode base64"))
+        local launch = vim.json.decode(vim.base64.decode(payload))
+        eq(launch.program, vim.v.progpath)
+        editor = launch.arguments
+      end
+      if editor[#editor - 1] == "-c" and not state.unconfirmed and not state.failure then
         local source = vim.env
         vim.env = { WEZTERM_PANE = output }
-        assert(loadstring(command[#command - 2]:sub(5)))()
+        assert(loadstring(editor[#editor - 2]:sub(5)))()
         state.editor = vim.env
-        assert(loadstring(command[#command]:sub(5)))()
+        assert(loadstring(editor[#editor]:sub(5)))()
         vim.env = source
       end
     end
@@ -70,8 +81,9 @@ T["requests a switch after editor startup and expires an unused request"] = func
   local state = session()
   eq(state.open(), { done = true })
   eq(state.commands[1], { "list", "--format", "json" })
-  eq(vim.list_slice(state.commands[2], 1, 8), {
-    "spawn", "--cwd", state.target.path, "--new-window", "--workspace", "team project:team/topic", "--", vim.v.progpath,
+  eq(vim.list_slice(state.commands[2], 1, 9), {
+    "spawn", "--cwd", state.target.path, "--new-window", "--workspace", "team project:team/topic",
+    "--", "/shell tools/nu", "--execute",
   })
   eq(state.editor, { WEZTERM_PANE = "21", PATH = "bin", NVIM_APPNAME = "custom" })
   eq(vim.fn.filereadable(state.receipt), 0)
@@ -80,6 +92,14 @@ T["requests a switch after editor startup and expires an unused request"] = func
   eq(vim.fn.filereadable(state.request), 1)
   state.poll()
   eq(vim.fn.filereadable(state.request), 0)
+end
+
+T["opens the editor directly when Nushell is unavailable"] = function()
+  local state = session()
+  state.without_nushell = true
+  eq(state.open(), { done = true })
+  eq(state.commands[2][8], vim.v.progpath)
+  eq(state.switches, { 21 })
 end
 
 T["reuses a live editor after its pane title changes"] = function()
@@ -107,8 +127,8 @@ T["adds only an editor tab to a verified shell workspace"] = function()
   state.pane(5, "team project:team/topic", "shell", state.target.path)
   state.layout = { { title = "main" }, { title = "tools" } }
   eq(state.open(), { done = true })
-  eq(vim.list_slice(state.commands[2], 1, 7), {
-    "spawn", "--cwd", state.target.path, "--window-id", "7", "--", vim.v.progpath,
+  eq(vim.list_slice(state.commands[2], 1, 8), {
+    "spawn", "--cwd", state.target.path, "--window-id", "7", "--", "/shell tools/nu", "--execute",
   })
   eq(state.commands[3], { "activate-pane", "--pane-id", "21" })
   eq(state.switches, { 21 })

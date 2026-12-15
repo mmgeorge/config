@@ -153,7 +153,20 @@ local function editor_arguments(receipt)
   local restore = "lua for k,v in pairs({" .. table.concat(paths, ",") .. "}) do vim.env[k]=v end"
   -- A pane ID only confirms that the mux accepted spawn. Acknowledge after editor startup.
   local confirm = ("lua local f=io.open(%q,'r+') if f then f:write(vim.env.WEZTERM_PANE,' ',vim.fn.getpid(),'\\n') f:close() end"):format(receipt)
-  return { "--", vim.v.progpath, "--cmd", restore, "-c", confirm }
+  local arguments = { "--cmd", restore, "-c", confirm }
+  local shell = vim.fn.exepath("nu")
+  if shell == "" then return vim.list_extend({ "--", vim.v.progpath }, arguments) end
+
+  -- Keep the pane's interactive shell alive after Neovim exits. Pass the
+  -- editor arguments as data so paths and startup commands stay literal.
+  local payload = vim.base64.encode(vim.json.encode({ program = vim.v.progpath, arguments = arguments }))
+  local launch = ([[
+do {
+  let editor = ('%s' | decode base64 | decode utf-8 | from json)
+  run-external $editor.program ...$editor.arguments
+}
+]]):format(payload)
+  return { "--", shell, "--execute", launch }
 end
 
 local function wait_for_editor(receipt, pane, target, callback)

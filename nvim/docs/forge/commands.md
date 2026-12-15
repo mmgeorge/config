@@ -325,7 +325,10 @@ and leaves WezTerm panes open. It refuses to remove the invoking checkout.
 On opening, Forge selects the checkout's Neovim pane, opens an editor
 tab if needed, or creates a workspace named `repo:branch`. Detached workspaces
 use the checkout path. Both commands keep the original editor, unsaved buffers
-and working directory intact. Neither command requires Nushell.
+and working directory intact. When Nushell is available, Forge starts Neovim
+inside it. Quitting Neovim returns to a shell in the worktree and keeps the
+workspace open. Without Nushell, Forge launches Neovim directly and WezTerm
+can close the pane when Neovim exits.
 
 To switch directly to the checkout after opening or creating it, paste this
 [handler](../../../wezterm/forge_worktree.lua) into `wezterm.lua` before
@@ -396,7 +399,7 @@ look for `worktree.copy.complete` in `:ForgeStartupLog`.
 
 `layout` describes tabs for a newly opened workspace. The first tab runs
 Neovim. Extra tabs and splits start `cmd.exe` on Windows or `/bin/sh` on
-macOS. With no layout, Forge opens just Neovim. Existing workspaces keep
+macOS. With no layout, Forge opens a single editor pane. Existing workspaces keep
 their tabs and splits.
 
 Only `wn` runs `setup`, once after Git succeeds and before opening the editor.
