@@ -45,11 +45,14 @@ project, or closing the session's tab, keeps the selection.
 The Harness **Status thoughts** setting controls thought visibility in the
 timeline status area. Thoughts there use the `ForgeHarnessFooterThought`
 highlight group, which links to italic `ForgeHarnessCommentary` by default.
-In a Harness timeline or composer, press `oa` in Normal mode to make its session
-active, or press it again to deactivate it. The active session's timeline winbar
-displays `active`. From an ordinary buffer, `oa` runs `:ForgeHarnessNew` when
-no Harness pane is open in any tab. If a Harness pane is open, `oa` focuses or
-reopens the active session, or uses `:ForgeHarness` when no session is active.
+In a Harness timeline or composer, press `Space a` in Normal mode to make its
+session active, or press it again to deactivate it. The active session's timeline
+winbar displays `active`. Press `oa` to run `:ForgeHarnessNew` and create a
+fresh session.
+
+In those same buffers, `Space f` opens the `/fork-at` exchange picker,
+`Space b` focuses the composer and prefixes its draft with `/btw `, and
+`Space m` opens the `/model` picker. Submit the aside question when it is ready.
 
 Run `/deactivate` from any Harness composer to clear it. Deleting the selected
 session, clearing Harness history, or exiting Neovim also clears the selection.
@@ -718,7 +721,7 @@ When a running turn restarts, Harness keeps it in the same exchange and reuses
 its original input with the new thinking level. If the restart fails after the
 change applies, Harness reports that the settings changed but the turn did not resume.
 
-If another editor controls the session you open with `oa` or `:ForgeHarness`,
+If another editor controls the session you open with `:ForgeHarness`,
 Forge opens its saved transcript in a read-only tab. Press `c-r` to try opening
 that session again. If the other editor still controls it, Forge loads a fresh
 saved transcript. If it has released the session, the live transcript and
@@ -1291,6 +1294,9 @@ turn, so its question runs at once even while the origin is running.
 context argument as a separate paragraph. Escape spaces in the file path or
 context with `\`. An unreadable or empty file stops the command before it opens
 a session. With no arguments, the new composer starts empty.
+An interactive Neovim launch into an empty editor opens a fresh Harness session
+in the first tab and removes the unnamed startup buffer. File arguments, stdin,
+restored sessions, and headless launches use their usual startup flow.
 
 From Lua, pass the opening message as text and optionally select the new
 session's provider, model ID, and thinking level:
@@ -1886,7 +1892,7 @@ to close after its last check result and follow-up turn.
 The prompt inherits ordinary text-buffer editing and navigation mappings. Harness
 adds submission, queueing, steering, cancellation, mode, and effort controls there.
 Normal mode also supports session commands, including `oe` to reopen a pending
-question or approval, `op` for artifacts, `og` for agents, `om` to select a model, help,
+question or approval, `op` for artifacts, `og` for agents, `Space m` or `om` to select a model, help,
 and closing Harness. Submit `/artifacts` in the composer to browse the current session's
 artifacts, including plans, even while a plan awaits review.
 

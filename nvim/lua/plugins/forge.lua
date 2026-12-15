@@ -6,18 +6,7 @@ return {
     keys = {
       { "A", function() require("forge.views.harness.editor_prompt").prefill() end,
         mode = "x", desc = "Quote selected editor text in the active Harness prompt" },
-      { "oa", function()
-        for _, window in ipairs(vim.api.nvim_list_wins()) do
-          local filetype = vim.bo[vim.api.nvim_win_get_buf(window)].filetype
-          if (filetype == "ForgeHarness" or filetype == "ForgeHarnessInput")
-            and vim.api.nvim_win_get_config(window).relative == "" then
-            local harness = require("forge.views.harness")
-            if not harness.open_active() then harness.open() end
-            return
-          end
-        end
-        require("forge").new_harness_session()
-      end, desc = "Focus Harness or start a fresh session" },
+      { "oa", "<Cmd>ForgeHarnessNew<CR>", desc = "Create a fresh Harness session" },
     },
     cmd = {
       "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision",
@@ -29,6 +18,38 @@ return {
       "ForgeDebugBackgroundTimeline",
     },
     init = function()
+      local startup = vim.api.nvim_create_augroup("ForgeHarnessStartup", { clear = true })
+      local stdin_read = false
+      vim.api.nvim_create_autocmd("StdinReadPost", {
+        group = startup,
+        once = true,
+        callback = function() stdin_read = true end,
+      })
+      vim.api.nvim_create_autocmd("UIEnter", {
+        group = startup,
+        once = true,
+        nested = true,
+        desc = "Start a fresh Harness session in an empty interactive editor",
+        callback = function()
+          vim.api.nvim_clear_autocmds({ group = startup, event = "StdinReadPost" })
+          if vim.g.vscode or stdin_read or vim.fn.argc(-1) ~= 0 or vim.v.this_session ~= "" then
+            return
+          end
+          local buffer = vim.api.nvim_get_current_buf()
+          if #vim.api.nvim_list_tabpages() ~= 1 or #vim.api.nvim_tabpage_list_wins(0) ~= 1
+            or vim.api.nvim_buf_get_name(buffer) ~= "" or vim.bo[buffer].buftype ~= ""
+            or vim.api.nvim_buf_line_count(buffer) ~= 1
+            or vim.api.nvim_get_current_line() ~= "" then
+            return
+          end
+          require("lazy").load({ plugins = { "forge-local" } })
+          local harness = require("forge.views.harness")
+          -- BufEnter sets Unix line endings, which marks the empty Windows buffer modified.
+          vim.bo[buffer].modified = false
+          vim.bo[buffer].bufhidden = "wipe"
+          harness.new_session(nil, { open_mode = "current" })
+        end,
+      })
       for _, build in ipairs({
         { name = "ForgeBuild", profile = "dev", description = "Build the Forge debug executable with Cargo" },
         { name = "ForgeBuildRelease", profile = "release", description = "Build the Forge release executable with Cargo" },

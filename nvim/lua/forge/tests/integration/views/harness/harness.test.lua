@@ -3447,6 +3447,34 @@ T["new"] = function()
   eq(second.timeline_tab ~= first.timeline_tab, true)
 end
 
+T["interactive_empty_startup_opens_harness_in_the_first_tab"] = function()
+  local broker, session = session_broker()
+  local original_buffer = vim.api.nvim_get_current_buf()
+  stub(package.loaded, "lazy", { load = function() end })
+  require("plugins.forge")[1].init()
+  -- BufEnter can mark an empty Windows buffer modified by changing its line endings.
+  vim.bo.modified = true
+  vim.api.nvim_exec_autocmds("VimEnter", { group = "ForgeHarnessStartup" })
+  eq(broker.session_new_count, 0)
+  vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgeHarnessStartup" })
+  vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgeHarnessStartup" })
+  wait_until(function() return session.harness.session ~= nil end, "Startup did not create a session")
+  eq(broker.session_new_count, 1)
+  eq(vim.api.nvim_list_tabpages(), { broker.original_tab })
+  eq(vim.api.nvim_get_current_win(), session.harness.composer_win)
+  eq(vim.api.nvim_buf_is_valid(original_buffer), false)
+end
+
+T["interactive_startup_after_stdin_keeps_the_buffer"] = function()
+  local broker = session_broker()
+  stub(package.loaded, "lazy", { load = function() end })
+  require("plugins.forge")[1].init()
+  vim.api.nvim_exec_autocmds("StdinReadPost", { group = "ForgeHarnessStartup" })
+  vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgeHarnessStartup" })
+  eq(broker.session_new_count, 0)
+  eq(vim.api.nvim_list_tabpages(), { broker.original_tab })
+end
+
 T["composer_completes_and_activates_current_session"] = function()
   local broker, session = session_broker()
   local first = broker.open()
@@ -3467,7 +3495,7 @@ end
 T["switching_active_session_updates_both_winbars"] = function()
   local broker, session = session_broker()
   local first = broker.open()
-  keymap.invoke("oa", { window = first.transcript_win })
+  keymap.invoke("<leader>a", { window = first.transcript_win })
   local second = broker.open()
   eq(session.active_session_id(), "session-2")
   local function winbar_text(state)
@@ -3475,17 +3503,17 @@ T["switching_active_session_updates_both_winbars"] = function()
       { use_winbar = true, winid = state.transcript_win, maxwidth = 300 }).str
   end
   local function marked_active(state) return winbar_text(state):match("%f[%a]active%f[%A]") ~= nil end
-  keymap.invoke("oa", { window = second.composer_win })
+  keymap.invoke("<leader>a", { window = second.composer_win })
   eq(session.active_session_id(), "session-3")
   eq(vim.api.nvim_get_current_win(), second.composer_win)
   eq({ marked_active(first), marked_active(second) }, { false, true },
     { fail_reason = vim.inspect({ winbar_text(first), winbar_text(second) }) })
-  keymap.invoke("oa", { window = second.transcript_win })
+  keymap.invoke("<leader>a", { window = second.transcript_win })
   eq(session.active_session_id(), nil)
   eq(marked_active(second), false)
-  keymap.invoke("oa", { window = first.transcript_win })
+  keymap.invoke("<leader>a", { window = first.transcript_win })
   eq(marked_active(first), true)
-  keymap.invoke("oa", { window = first.composer_win })
+  keymap.invoke("<leader>a", { window = first.composer_win })
   eq(session.active_session_id(), nil)
   eq(marked_active(first), false)
 end
@@ -3521,7 +3549,7 @@ end
 T["active_session_reopens_after_its_tab_closes"] = function()
   local broker, session = session_broker()
   local first = broker.open()
-  keymap.invoke("oa", { window = first.transcript_win })
+  keymap.invoke("<leader>a", { window = first.transcript_win })
   broker.close_panes()
   eq(session.active_session_id(), "session-2")
   assert(session.active_session_status())
@@ -3532,34 +3560,37 @@ T["active_session_reopens_after_its_tab_closes"] = function()
   eq(first.session.id, "session-2")
   keymap.invoke("<Tab>", { window = first.composer_win })
   eq(vim.api.nvim_get_current_win(), first.transcript_win)
-  keymap.invoke("oa", { window = first.composer_win })
+  keymap.invoke("<leader>a", { window = first.composer_win })
   eq(session.active_session_id(), nil)
 end
 
-T["oa_creates_a_fresh_session_when_no_harness_pane_is_open"] = function()
+T["oa_creates_a_fresh_session_from_the_active_timeline"] = function()
   local broker, session = session_broker()
+  local forge = require("forge")
   local open_harness = assert(vim.iter(require("plugins.forge")[1].keys):find(function(mapping)
     return mapping[1] == "oa"
-  end))[2]
+  end))
+  vim.api.nvim_create_user_command("ForgeHarnessNew", function() forge.new_harness_session() end, {})
+  vim.keymap.set("n", open_harness[1], open_harness[2])
   local first = broker.open()
-  vim.api.nvim_set_current_tabpage(broker.original_tab)
-  open_harness()
-  eq(vim.api.nvim_get_current_win(), first.composer_win)
-  local first_id = first.session.id
-  keymap.invoke("oa", { window = first.transcript_win })
-  local second = broker.open()
-  vim.api.nvim_set_current_tabpage(broker.original_tab)
-  open_harness()
-  eq(vim.api.nvim_get_current_win(), first.composer_win)
-  broker.close_panes()
-  vim.api.nvim_set_current_win(second.composer_win)
-  broker.close_panes()
-  eq(session.active_session_id(), first_id)
-
-  open_harness()
-  wait_until(function() return session.harness.session and session.harness.session.id == "session-4" end,
+  keymap.invoke("<leader>a", { window = first.transcript_win })
+  keymap.feed("oa")
+  wait_until(function() return session.harness.session and session.harness.session.id == "session-3" end,
     "oa did not open the fresh session")
-  eq(broker.session_new_count, 3)
+  eq(broker.session_new_count, 2)
+  eq(session.active_session_id(), first.session.id)
+end
+
+T["aside_shortcut_preserves_the_draft_as_the_question"] = function()
+  local broker = session_broker()
+  local state = broker.open()
+  state.capability.native_fork = true
+  buffer.set(state.composer_buf, { "What changed?", "Include the tests." })
+  keymap.invoke("<leader>b", { window = state.transcript_win })
+  eq(vim.api.nvim_get_current_win(), state.composer_win)
+  eq(buffer.lines(state.composer_buf), { "/btw What changed?", "Include the tests." })
+  keymap.invoke("<leader>b", { window = state.composer_win })
+  eq(buffer.lines(state.composer_buf), { "/btw What changed?", "Include the tests." })
 end
 
 T["broker_creates_new_session_after_last_timeline_closes"] = function()

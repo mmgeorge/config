@@ -181,6 +181,8 @@ M.view_specs = {
     { id = "delete_completed_path", label = "delete path or character", desc = "Delete the completed @ path ending under the cursor or delete a character", modes = "n", pinned = false },
     { id = "toggle_activity", label = "activity", desc = "Toggle complete tool output or reveal diff context upward", modes = "n", pinned = false },
     { id = "open_active", label = "active session", desc = "Activate or deactivate the current Harness session", modes = "n", pinned = false },
+    { id = "fork_at", label = "fork at", desc = "Fork the current session after a finished exchange", modes = "n", pinned = false },
+    { id = "aside", label = "aside", desc = "Compose a /btw question about the current session", modes = "n", pinned = false },
     { id = "open_artifact", label = "artifacts", desc = "Open a session artifact", modes = "n", pinned = false,
       prompt_slash = "/artifacts", prompt_picker = "open_artifact_picker",
       hints = { review_status = function() return "open plan" end } },

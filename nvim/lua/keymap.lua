@@ -222,6 +222,10 @@ end, { expr = true })
 -- Window
 vim.keymap.set('n', '<Left>', '<Cmd>tabprevious<CR>', { desc = 'Previous tab' })
 vim.keymap.set('n', '<Right>', '<Cmd>tabnext<CR>', { desc = 'Next tab' })
+vim.keymap.set('n', 'gn', '<Cmd>tabnew<CR>', { desc = 'New tab' })
+vim.keymap.set('n', 'gj', '<Cmd>tabclose<CR>', { desc = 'Close current tab' })
+vim.keymap.set('n', '<A-r>', '<Cmd>tabmove -1<CR>', { desc = 'Move current tab left' })
+vim.keymap.set('n', '<A-h>', '<Cmd>tabmove +1<CR>', { desc = 'Move current tab right' })
 
 vim.api.nvim_create_autocmd('CmdlineLeave', {
   group = vim.api.nvim_create_augroup('TabCloseAlias', { clear = true }),

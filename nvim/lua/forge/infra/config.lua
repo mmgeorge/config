@@ -124,6 +124,9 @@
 ---@field history_next ForgeKeymap
 ---@field delete_completed_path ForgeKeymap
 ---@field toggle_activity ForgeKeymap
+---@field open_active ForgeKeymap
+---@field fork_at ForgeKeymap
+---@field aside ForgeKeymap
 ---@field open_artifact ForgeKeymap
 ---@field compact ForgeKeymap
 ---@field status_details ForgeKeymap
@@ -393,7 +396,9 @@ M.defaults = {
       history_previous = { "<Up>", "<M-Up>" },
       history_next = { "<Down>", "<M-Down>" },
       delete_completed_path = false,
-      open_active = "oa",
+      open_active = "<leader>a",
+      fork_at = "<leader>f",
+      aside = "<leader>b",
       toggle_activity = "<Tab>",
       open_artifact = "op",
       compact = "oc",
@@ -405,7 +410,7 @@ M.defaults = {
       open_timeline = { "<CR>", "." },
       timeline_back = ",",
       reopen_question = "oe",
-      model = "om",
+      model = { "<leader>m", "om" },
       effort_down = { "<M-,>", "<C-,>" },
       effort_up = { "<M-.>", "<C-.>" },
       close = false,

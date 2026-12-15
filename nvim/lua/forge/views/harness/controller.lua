@@ -3879,18 +3879,39 @@ function M.command_set()
   end)
   command_set.register(set, "open_active", function()
     local state = harness_state()
-    local buffer = vim.api.nvim_get_current_buf()
-    if buffer == state.transcript_buf or buffer == state.composer_buf then
-      if not state.session or state.initial_snapshot_pending then
-        M.report_uninitialized(state, "ForgeHarness")
-      elseif session.active_session_id() == state.session.id then
-        session.deactivate_session(state.session.id)
-      else
-        M.activate_for_editor(state)
-      end
+    if not state.session or state.initial_snapshot_pending then
+      M.report_uninitialized(state, "ForgeHarness")
+    elseif session.active_session_id() == state.session.id then
+      session.deactivate_session(state.session.id)
+    else
+      M.activate_for_editor(state)
+    end
+  end)
+  command_set.register(set, "fork_at", function()
+    if admit_composer_input(harness_state()) then M.open_fork_at_picker() end
+  end)
+  command_set.register(set, "aside", function()
+    local state = harness_state()
+    local buffer, window = state.composer_buf, state.composer_win
+    if not (buffer and window and vim.api.nvim_win_is_valid(window)) then return end
+    if state.queue_edit or state.selected_agent_run_id then
+      notifications.warn("Compose /btw in the main Harness prompt outside queued editing", "ForgeHarness")
       return
     end
-    if not require("forge.views.harness").open_active() then M.toggle_activity() end
+    if not admit_composer_input(state) then return end
+    if not (state.capability and state.capability.native_fork) then
+      notifications.warn("The current provider does not support session fork", "ForgeHarness")
+      return
+    end
+    vim.api.nvim_set_current_win(window)
+    local first_line = vim.api.nvim_buf_get_lines(buffer, 0, 1, false)[1]
+    if first_line == "/btw" then
+      vim.api.nvim_buf_set_text(buffer, 0, #first_line, 0, #first_line, { " " })
+    elseif not first_line:match("^/btw%s") then
+      vim.api.nvim_buf_set_text(buffer, 0, 0, 0, 0, { "/btw " })
+    end
+    vim.api.nvim_win_set_cursor(window, { vim.api.nvim_buf_line_count(buffer), 0 })
+    vim.cmd.startinsert({ bang = true })
   end)
   command_set.register(set, "open_artifact", M.open_artifact_picker)
   command_set.register(set, "compact", function()
