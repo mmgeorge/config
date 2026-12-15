@@ -1003,8 +1003,10 @@ enter the same automatic user input path as the composer, so the owner controls
 steering, queuing, and transcript publication.
 
 The global `A` launcher captures the editor excerpt before navigating to the
-active session. It shares the timeline's draft append path, which adds a quote
-after the existing composer text without submitting or changing attached paths. Buffer-local view mappings take precedence.
+active session. It appends a linked fence for whole lines from workspace files
+and starts Insert mode on a new line below the fence. Other excerpts share the
+timeline's blockquote append path. Neither path submits or changes attached
+paths. Buffer-local view mappings take precedence.
 
 `selection_menu.lua` observes mouse drags and opens a nonfocusable float after
 Neovim finishes the selection. It tracks button clicks by screen position and

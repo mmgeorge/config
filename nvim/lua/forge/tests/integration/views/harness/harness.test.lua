@@ -686,6 +686,32 @@ T["editor_ask_key_appends_to_the_active_draft_without_submitting"] = function()
   eq(vim.api.nvim_get_current_win(), source_window)
 end
 
+T["editor_ask_key_starts_typing_below_the_source_fence"] = function()
+  local session = require("forge.session")
+  local workspace = temp.directory("editor-quote")
+  local source_path = vim.fs.joinpath(workspace, "example.lua")
+  vim.fn.writefile({ "local value = 42", "return value" }, source_path)
+  vim.cmd.edit(vim.fn.fnameescape(source_path))
+  local source_window = vim.api.nvim_get_current_win()
+  local active = session.new_harness_state()
+  active.session = { id = "editor-quote", workspace = workspace }
+  active.transcript_buf, active.transcript_win, active.composer_buf, active.composer_win, active.timeline_tab =
+    require("forge.views.harness.layout").open(active.session.id)
+  session.register_harness(active.session.id, active)
+  session.activate_session(active.session.id, "mock")
+  mock_client.new()
+  local binding = assert(vim.iter(require("plugins.forge")[1].keys):find(function(mapping) return mapping[1] == "A" end))
+  vim.keymap.set(binding.mode, binding[1], binding[2])
+
+  vim.api.nvim_set_current_win(source_window)
+  vim.api.nvim_win_set_cursor(source_window, { 1, 0 })
+  keymap.feed("VjAWhat does this return?<Esc>")
+  eq(vim.api.nvim_get_current_win(), active.composer_win)
+  eq(buffer.lines(active.composer_buf), {
+    "```lua example.lua#L1-L2", "local value = 42", "return value", "```", "What does this return?",
+  })
+end
+
 T["editor_prompt_captures_visual_text_and_active_session_before_input"] = function()
   local session = require("forge.session")
   local rpc = require("forge.rpc")

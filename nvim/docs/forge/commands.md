@@ -184,7 +184,8 @@ matches on disk before editing an unsaved buffer.
 
 Line-wise quotes from `A` and ranged `:ForgeAsk` or `:ForgeInline` write the
 selection as a linked fence, such as ```` ```lua lua/cache.lua#L120-L145 ````,
-followed by the verbatim lines. Characterwise selections keep the quote format,
+followed by the verbatim lines. After `A` inserts a fence, the composer enters
+Insert mode on the line below it. Characterwise selections keep the quote format,
 because a fence holds whole lines. Files outside the session workspace keep
 their previous format.
 

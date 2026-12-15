@@ -56,7 +56,7 @@ function M.append_quote(buffer, window, lines, source)
 end
 
 ---Append rows verbatim after the draft, such as a linked source fence, without
----replacing draft text or attachment marks.
+---replacing draft text or attachment marks. Leave a new line for continued input.
 ---@param buffer integer
 ---@param window integer
 ---@param rows string[]
@@ -71,6 +71,7 @@ function M.append_block(buffer, window, rows)
     start = count - 1
   end
   vim.list_extend(block, rows)
+  block[#block + 1] = ""
   vim.api.nvim_buf_set_lines(buffer, start, count, true, block)
   vim.api.nvim_win_set_cursor(window, { start + #block, 0 })
   require("forge.views.harness.layout").resize_composer(buffer, window)
