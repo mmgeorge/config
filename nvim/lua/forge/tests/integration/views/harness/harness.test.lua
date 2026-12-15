@@ -1630,12 +1630,12 @@ T["session_name_stays_in_tab_and_sandbox_status_in_winbar"] = function()
   assert(not title:find("sandbox", 1, true), "disabled sandbox remains in top bar")
   local tab_title = vim.api.nvim_eval_statusline(vim.o.tabline,
     { use_tabline = true, maxwidth = 200 }).str
-  assert(tab_title:find("Parser 100%", 1, true), "session name missing from tab")
-  state.session.name = "é12345678901extra"
+  assert(tab_title:find("ai:Parser 100%", 1, true), "prefixed session name missing from tab")
+  state.session.name = "é123456789012345extra"
   controller.refresh_winbar()
   tab_title = vim.api.nvim_eval_statusline(vim.o.tabline,
     { use_tabline = true, maxwidth = 200 }).str
-  assert(tab_title:find("é12345678901 ", 1, true), "tab must show only the first 12 session-name characters")
+  assert(tab_title:find("ai:é123456789012345 ", 1, true), "tab must show only the first 16 session-name characters")
 end
 
 T["queue_updates_preserve_composer_and_transcript_view"] = function()
@@ -3466,10 +3466,16 @@ T["new"] = function()
   eq(second.timeline_tab ~= first.timeline_tab, true)
 end
 
-T["interactive_empty_startup_opens_harness_in_the_first_tab"] = function()
+T["interactive_empty_startup_opens_status_before_harness"] = function()
   local broker, session = session_broker()
   local original_buffer = vim.api.nvim_get_current_buf()
   stub(package.loaded, "lazy", { load = function() end })
+  local status_tab
+  stub(require("forge"), "open", function()
+    vim.cmd.tabnew()
+    status_tab = vim.api.nvim_get_current_tabpage()
+    vim.bo.filetype = "ForgeStatus"
+  end)
   require("plugins.forge")[1].init()
   -- BufEnter can mark an empty Windows buffer modified by changing its line endings.
   vim.bo.modified = true
@@ -3479,10 +3485,55 @@ T["interactive_empty_startup_opens_harness_in_the_first_tab"] = function()
   vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgeHarnessStartup" })
   wait_until(function() return session.harness.session ~= nil end, "Startup did not create a session")
   eq(broker.session_new_count, 1)
-  eq(vim.api.nvim_list_tabpages(), { broker.original_tab })
+  eq(vim.api.nvim_list_tabpages(), { assert(status_tab), broker.original_tab })
   eq(vim.api.nvim_buf_get_name(session.harness.transcript_buf), "Harness://" .. session.harness.session.id)
-  eq(vim.api.nvim_get_current_win(), session.harness.composer_win)
+  eq(vim.api.nvim_get_current_tabpage(), status_tab)
   eq(vim.api.nvim_buf_is_valid(original_buffer), false)
+end
+
+T["interactive_startup_outside_git_keeps_the_default_tab"] = function()
+  vim.cmd.cd(temp.directory("outside-git"))
+  local probed = false
+  stub(vim.fn, "executable", function() return 1 end)
+  stub(vim, "system", function(arguments, _, callback)
+    eq(arguments, { "git", "rev-parse", "--git-dir" })
+    probed = true
+    callback({ code = 128 })
+  end)
+  local original_tab = vim.api.nvim_get_current_tabpage()
+  local original_buffer = vim.api.nvim_get_current_buf()
+  local loaded = false
+  stub(package.loaded, "lazy", { load = function() loaded = true end })
+  require("plugins.forge")[1].init()
+  vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgeHarnessStartup" })
+  isolation.drain_scheduled_work()
+  eq(probed, true)
+  eq(loaded, false)
+  eq(vim.api.nvim_list_tabpages(), { original_tab })
+  eq(vim.api.nvim_get_current_buf(), original_buffer)
+end
+
+T["interactive_startup_accepts_a_repository_without_a_dot_git_marker"] = function()
+  local workspace = temp.directory("bare-startup")
+  vim.cmd.cd(workspace)
+  local startup_directory = vim.fn.getcwd()
+  stub(vim.fn, "executable", function() return 1 end)
+  stub(vim, "system", function(arguments, options, callback)
+    eq(arguments, { "git", "rev-parse", "--git-dir" })
+    eq(options.cwd, startup_directory)
+    callback({ code = 0, stdout = ".\n" })
+  end)
+  stub(package.loaded, "lazy", { load = function() end })
+  stub(require("forge"), "open", function() vim.cmd.tabnew() end)
+  local opened = false
+  stub(require("forge.views.harness"), "new_session", function() opened = true end)
+  require("plugins.forge")[1].init()
+  vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgeHarnessStartup" })
+  isolation.drain_scheduled_work()
+  eq(opened, true)
+  local tabs = vim.api.nvim_list_tabpages()
+  eq(#tabs, 2)
+  eq(vim.api.nvim_get_current_tabpage(), tabs[1])
 end
 
 T["interactive_startup_after_stdin_keeps_the_buffer"] = function()

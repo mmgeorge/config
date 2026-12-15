@@ -11,7 +11,7 @@ local M = {}
 
 ---@type string?
 local previous_tabline = nil
-local name_width = 12
+local name_width = 16
 
 ---@param text string
 ---@return string
@@ -66,8 +66,8 @@ end
 ---@param name? string
 ---@return string
 local function session_label(name)
-  if not name or name == "" then return "[unnamed]" end
-  return vim.fn.strcharpart((name:gsub("%s+", " ")), 0, name_width)
+  if not name or name == "" then return "ai:[new]" end
+  return "ai:" .. vim.fn.strcharpart((name:gsub("%s+", " ")), 0, name_width)
 end
 
 ---@param tab integer

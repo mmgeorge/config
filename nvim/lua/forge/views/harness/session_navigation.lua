@@ -789,7 +789,10 @@ end
 ---@param result table
 function M.complete_pending(pending, result)
   if not valid_view(pending.state) then return end
-  M.activate(result, { state = pending.state, focus = session.selected_harness() == pending.state })
+  M.activate(result, {
+    state = pending.state,
+    focus = vim.api.nvim_get_current_tabpage() == pending.state.timeline_tab,
+  })
 end
 
 ---Remove the view of a request the host refused, which created no session, and report the

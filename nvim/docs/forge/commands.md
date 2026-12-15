@@ -1367,8 +1367,9 @@ turn, so its question runs at once even while the origin is running.
 context argument as a separate paragraph. Escape spaces in the file path or
 context with `\`. An unreadable or empty file stops the command before it opens
 a session. With no arguments, the new composer starts empty.
-An interactive Neovim launch into an empty editor opens a fresh Harness session
-in the first tab and removes the unnamed startup buffer. File arguments, stdin,
+An interactive Neovim launch into an empty editor inside a Git repository focuses
+Status in the first tab and opens a fresh Harness session in the second.
+Outside a Git repository, Neovim opens normally. File arguments, stdin,
 restored sessions, and headless launches use their usual startup flow.
 
 From Lua, pass the opening message as text and optionally select the new
@@ -1401,11 +1402,12 @@ composer takes your keys at once, and a submit before the session exists keeps t
 and reports that Harness is still initializing. A creation the host refuses closes the new
 tab and reports the refusal in the tab where you typed the command.
 
-`/rename` or `/r` generates a short name for the current session. Add a name after
+`/rename` or `/r` asks the model for a PascalCase session name of at most 16
+characters so it fits in the tab. Add a name after
 either command to set it directly, as in `/r Release notes`. In the Harness
 timeline or composer, `<leader>g` opens a one-line rename popup. Press Enter or Ctrl-S
 to use the typed name or generate one if the field is blank. The session picker
-shows the full name, and the tab label shows its first 12 characters. Forge also asks supporting providers to update
+shows the full name, and the tab label shows `ai:` followed by its first 16 characters. Forge also asks supporting providers to update
 the native thread title, including the initial name derived from the first prompt.
 Claude Code and Copilot accept the request on the open session. Codex waits
 for the first turn to finish on a new thread. Antigravity receives the request

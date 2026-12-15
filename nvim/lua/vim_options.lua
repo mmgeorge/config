@@ -33,6 +33,7 @@ vim.o.ttimeoutlen = 0
 vim.o.guicursor = ""
 vim.o.number = true
 vim.o.laststatus = 3
+vim.o.showtabline = 2
 vim.opt.statuscolumn = "%l %=%s" -- %= means right align
 -- vim.opt.statuscolumn = "%=%l %s" -- %= means right align
 vim.opt.signcolumn = 'yes'

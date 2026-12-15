@@ -32,25 +32,48 @@ return {
         group = startup,
         once = true,
         nested = true,
-        desc = "Start a fresh Harness session in an empty interactive editor",
+        desc = "Open Status and Harness on interactive startup in a Git repository",
         callback = function()
           vim.api.nvim_clear_autocmds({ group = startup, event = "StdinReadPost" })
           if vim.g.vscode or stdin_read or vim.fn.argc(-1) ~= 0 or vim.v.this_session ~= "" then
             return
           end
           local buffer = vim.api.nvim_get_current_buf()
-          if #vim.api.nvim_list_tabpages() ~= 1 or #vim.api.nvim_tabpage_list_wins(0) ~= 1
-            or vim.api.nvim_buf_get_name(buffer) ~= "" or vim.bo[buffer].buftype ~= ""
-            or vim.api.nvim_buf_line_count(buffer) ~= 1
-            or vim.api.nvim_get_current_line() ~= "" then
-            return
+          local workspace = vim.fn.getcwd()
+          local startup_tab = vim.api.nvim_get_current_tabpage()
+          local function still_empty()
+            return vim.api.nvim_get_current_tabpage() == startup_tab and vim.api.nvim_get_current_buf() == buffer
+              and vim.fn.getcwd() == workspace and #vim.api.nvim_list_tabpages() == 1
+              and #vim.api.nvim_tabpage_list_wins(0) == 1 and vim.api.nvim_buf_get_name(buffer) == ""
+              and vim.bo[buffer].buftype == "" and vim.api.nvim_buf_line_count(buffer) == 1
+              and vim.api.nvim_get_current_line() == ""
           end
-          require("lazy").load({ plugins = { "forge-local" } })
-          local harness = require("forge.views.harness")
-          -- BufEnter sets Unix line endings, which marks the empty Windows buffer modified.
-          vim.bo[buffer].modified = false
-          vim.bo[buffer].bufhidden = "wipe"
-          harness.new_session(nil, { open_mode = "current" })
+          if not still_empty() then return end
+          local function open_tabs()
+            if not still_empty() then return end
+            require("lazy").load({ plugins = { "forge-local" } })
+            local harness = require("forge.views.harness")
+            -- BufEnter sets Unix line endings, which marks the empty Windows buffer modified.
+            vim.bo[buffer].modified = false
+            vim.cmd.ForgeStatus()
+            local status_tab = vim.api.nvim_get_current_tabpage()
+            if status_tab ~= startup_tab then
+              vim.cmd("tabmove 0")
+              vim.api.nvim_set_current_tabpage(startup_tab)
+            end
+            vim.bo[buffer].bufhidden = "wipe"
+            harness.new_session(nil, { open_mode = "current" })
+            if status_tab ~= startup_tab and vim.api.nvim_tabpage_is_valid(status_tab) then
+              vim.api.nvim_set_current_tabpage(status_tab)
+            end
+          end
+          if vim.fs.root(workspace, ".git") then
+            open_tabs()
+          elseif vim.fn.executable("git") == 1 then
+            vim.system({ "git", "rev-parse", "--git-dir" }, { cwd = workspace }, vim.schedule_wrap(function(result)
+              if result.code == 0 then open_tabs() end
+            end))
+          end
         end,
       })
       for _, build in ipairs({
