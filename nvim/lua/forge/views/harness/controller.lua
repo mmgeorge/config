@@ -1663,14 +1663,15 @@ end
 ---@field restore_draft? fun(): boolean Returns the submitted `/fork` or `/btw` command to the
 ---  composer when the fork is refused, from `composer_draft.take`.
 
----Clear a submitted fork command from the composer and return its restoration for a refusal.
+---Clear a session command and retain its draft for a refused opening.
 ---@param state ForgeHarnessPresentationState
 ---@return fun(): boolean
-local function take_fork_command(state)
+local function take_session_command(state)
   local composer = assert(state.composer_buf)
+  local session_id = state.session and state.session.id
   return require("forge.views.harness.composer_draft").take(composer,
     vim.api.nvim_buf_get_lines(composer, 0, -1, false), attachment.capture(composer).attachments,
-    function() return harness_state() == state and state.composer_buf == composer end)
+    function() return state.session ~= nil and state.session.id == session_id and state.composer_buf == composer end)
 end
 
 ---Ask the host to fork the current session, and open the fork's tab once the host has created it.
@@ -2589,8 +2590,9 @@ end
 
 ---Keep unowned startup drafts out of session history and the input pipeline.
 ---@param state ForgeHarnessPresentationState
+---@param command? string
 ---@return boolean
-local function admit_composer_input(state)
+local function admit_composer_input(state, command)
   if state.switching_provider then
     -- The destination session is still opening.
     notifications.warn((state.switch_notice or "Switching the Harness provider")
@@ -2598,7 +2600,8 @@ local function admit_composer_input(state)
     return false
   end
   local host_error = state.host_error
-  if host_error then
+  -- /debug needs the saved session ID and the original error, even after a host exit.
+  if host_error and command ~= "/debug" then
     -- Reopen the saved session on submit. The draft stays in the composer for the next submit.
     if not require("forge.views.harness").reconnect(state, true) then
       notifications.error(state.execution_notice or host_error, "ForgeHarness")
@@ -2792,11 +2795,11 @@ local function dispatch_slash_command(state, parsed)
     return
   end
   if text == "/fork" then
-    M.fork_session(nil, { restore_draft = take_fork_command(state) })
+    M.fork_session(nil, { restore_draft = take_session_command(state) })
     return
   end
   if text == "/fork-at" then
-    M.open_fork_at_picker(take_fork_command(state))
+    M.open_fork_at_picker(take_session_command(state))
     return
   end
   if text == "/clear" then
@@ -2890,13 +2893,13 @@ local function dispatch_slash_command(state, parsed)
     return
   end
   if parsed.name == "/fork" then
-    M.fork_session(parsed.argument, { restore_draft = take_fork_command(state) })
+    M.fork_session(parsed.argument, { restore_draft = take_session_command(state) })
     return
   end
   if parsed.name == "/btw" then
     local draft = attachment.capture(state.composer_buf)
     draft.text = parsed.argument
-    M.fork_session(nil, { aside_prompt = draft, restore_draft = take_fork_command(state) })
+    M.fork_session(nil, { aside_prompt = draft, restore_draft = take_session_command(state) })
     return
   end
   if parsed.name == "/new" then
@@ -3009,7 +3012,7 @@ local function submit_composer(intent)
   local parsed = slash_command.parse(draft.text)
   local command = parsed.name
   local activation = command == "/activate" or command == "/deactivate"
-  if not activation and not admit_composer_input(state) then return end
+  if not activation and not admit_composer_input(state, command) then return end
   if parsed.kind == "invalid" then notifications.warn(assert(parsed.failure), "ForgeHarness") return end
   if intent == "queue" and command and not parsed.queues then intent = "submit" end
   if intent == "steer" and command and not parsed.steers then
@@ -3022,6 +3025,15 @@ local function submit_composer(intent)
     return
   end
   if intent ~= "steer" then require("forge.text").invalidate(composer) end
+  if command == "/debug" then
+    local prompt = require("forge.views.harness.debug_prompt").build(state, parsed.argument or "")
+    leave_composer_insert(state)
+    require("forge.views.harness").new_session(nil, {
+      open_mode = "tab", initial_prompt = { text = prompt, attachments = draft.attachments },
+      restore_draft = take_session_command(state),
+    })
+    return
+  end
   state.execution_notice = nil
 
   local shared_prompt = require("forge.shared.prompt")
@@ -3116,22 +3128,25 @@ function M.submit() submit_composer("submit") end
 
 ---Send an opening message to the new session without interpreting composer commands.
 ---@param state ForgeHarnessPresentationState
----@param text string
-function M.submit_initial_prompt(state, text)
+---@param prompt string|ForgePromptDraft
+---@return boolean transferred Whether the new composer took ownership of the prompt.
+function M.submit_initial_prompt(state, prompt)
   local composer = state.composer_buf
-  if not (composer and vim.api.nvim_buf_is_valid(composer)) then return end
+  if not (composer and vim.api.nvim_buf_is_valid(composer)) then return false end
   local draft = attachment.capture(composer)
-  if vim.trim(draft.text) ~= "" or #draft.attachments > 0 then
+  if vim.trim(draft.text) ~= "" or #draft.attachments > 0 or attachment.pending(composer) then
     notifications.warn("The initial prompt was not sent because the new composer already has a draft.", "ForgeHarness")
-    return
+    return false
   end
-  set_composer_text(composer, text, {})
+  if type(prompt) == "string" then prompt = { text = prompt, attachments = {} } end
+  set_composer_text(composer, prompt.text, prompt.attachments, prompt.placement)
   M.with_state(state, function()
     if not admit_composer_input(state) or not admit_execution(state) then return end
     leave_composer_insert(state)
-    prompt_history.record(text)
-    begin_request(text, true)
+    prompt_history.record(prompt.text)
+    begin_request(prompt.text, true)
   end)
+  return true
 end
 
 ---Send the composer into the active provider turn without creating a new interaction.

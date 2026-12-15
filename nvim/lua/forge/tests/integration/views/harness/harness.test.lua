@@ -9,6 +9,7 @@ local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local deferred = dofile("nvim/lua/forge/tests/support/deferred.lua")
+local activity = dofile("nvim/lua/forge/tests/support/activity.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
@@ -4433,6 +4434,97 @@ T["retained_session_replaces_current_tab_with_draft_intact"] = function()
     and buffer.line(delta.composer_buf, 1) == "delta draft",
     "the retained session lost its draft")
   assert(tabs.session.harness == delta, "the current tab did not select the chosen session")
+  tabs.failures:assert_none()
+end
+
+local function debug_sessions()
+  local tabs = session_tabs({
+    { id = "342:prompt", text = { "Original work" }, metadata = {
+      target = {}, decoration = {}, editable_region = {}, transcript_exchange = "342",
+    } },
+  })
+  local rpc = require("forge.rpc")
+  local source = tabs.create("broken")
+  tabs.host:respond(rpc.active.prompt_history_record, {})
+  tabs.host:defer(rpc.session.new)
+  tabs.host:defer(rpc.active.input_apply)
+  return tabs, source, rpc
+end
+
+T["debug sends the failed transcript notice to a fresh tab while the source keeps working"] = function()
+  local tabs, source, rpc = debug_sessions()
+  activity.set_busy(source, true)
+  source.status = { kind = "working" }
+  source.presentation.failure = "Transcript synchronization failed: range row is outside block. Reopen Harness to retry."
+  buffer.set(source.composer_buf, { "/debug" })
+  tabs.controller.submit()
+  local opening = tabs.host:take(rpc.session.new)
+  eq(opening.spec.params.source_session_id, "broken")
+  tabs.host:expect_no_request(rpc.active.input_apply)
+  opening:reply(tabs.snapshot("debugging"))
+  local sent = tabs.host:take(rpc.active.input_apply).spec
+  eq(sent.session_id, "debugging")
+  local prompt = sent.params.action.message.text
+  assert(prompt:find("broken", 1, true) and prompt:find(source.presentation.failure, 1, true))
+  assert(prompt:find("342", 1, true) and not prompt:find("Original work", 1, true))
+  assert(prompt:find("harness_session_log", 1, true) and prompt:find("fix", 1, true))
+  eq(vim.api.nvim_get_current_tabpage(), tabs.registry.debugging.timeline_tab)
+  eq(vim.api.nvim_tabpage_is_valid(source.timeline_tab), true)
+  eq(buffer.text(source.composer_buf), "")
+  tabs.failures:assert_none()
+end
+
+T["debug captures the execution notice, user notes and screenshot before changing tabs"] = function()
+  local tabs, source, rpc = debug_sessions()
+  source.execution_notice = "Cannot publish the next update"
+  buffer.set(source.composer_buf, { "/debug After Stop", "the status flickers" })
+  require("forge.views.harness.attachment").restore(source.composer_buf, { "screenshot.png" })
+  tabs.controller.submit()
+  local opening = tabs.host:take(rpc.session.new)
+  source.execution_notice = nil
+  opening:reply(tabs.snapshot("debugging"))
+  local message = tabs.host:take(rpc.active.input_apply).spec.params.action.message
+  assert(message.text:find("Cannot publish the next update", 1, true))
+  assert(message.text:find("After Stop\nthe status flickers", 1, true))
+  eq(message.attachments, { "screenshot.png" })
+  tabs.failures:assert_none()
+end
+
+T["debug restores the command when the host refuses the new session"] = function()
+  local tabs, source, rpc = debug_sessions()
+  buffer.set(source.composer_buf, { "/debug The view froze" })
+  tabs.controller.submit()
+  tabs.host:take(rpc.session.new):fail("Cannot create a new session")
+  eq(vim.api.nvim_get_current_tabpage(), source.timeline_tab)
+  eq(buffer.text(source.composer_buf), "/debug The view froze")
+  tabs.host:expect_no_request(rpc.active.input_apply)
+end
+
+T["debug sends the host failure without first resuming the source"] = function()
+  local tabs, source, rpc = debug_sessions()
+  tabs.host:disconnect("Host exited unexpectedly")
+  tabs.host:reconnect()
+  buffer.set(source.composer_buf, { "/debug" })
+  tabs.controller.submit()
+  tabs.host:take(rpc.session.new):reply(tabs.snapshot("debugging"))
+  local sent = tabs.host:take(rpc.active.input_apply).spec
+  eq(sent.session_id, "debugging")
+  assert(sent.params.action.message.text:find("Host exited unexpectedly", 1, true))
+  tabs.host:expect_no_request(rpc.session.resume)
+end
+
+T["debug keeps a newer draft in the destination and returns the unsent command"] = function()
+  local tabs, source, rpc = debug_sessions()
+  buffer.set(source.composer_buf, { "/debug The view froze" })
+  tabs.controller.submit()
+  local opening = tabs.host:take(rpc.session.new)
+  local composer = vim.api.nvim_get_current_buf()
+  buffer.set(composer, { "A newer draft" })
+  opening:reply(tabs.snapshot("debugging"))
+  wait_until(function() return buffer.text(source.composer_buf) ~= "" end, "debug command was lost")
+  eq(buffer.text(composer), "A newer draft")
+  eq(buffer.text(source.composer_buf), "/debug The view froze")
+  tabs.host:expect_no_request(rpc.active.input_apply)
   tabs.failures:assert_none()
 end
 

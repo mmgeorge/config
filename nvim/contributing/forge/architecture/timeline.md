@@ -1033,8 +1033,13 @@ refresh this document while the driver is busy applying earlier commands.
 
 A receipt can reach the input queue before the broker projects the exchange.
 The queue continues to supply accepted user steers during that interval.
-Staging remembers the display order of visible input IDs across ownership
-changes, so out-of-order acknowledgements leave the rows in place. Interrupt
+Staging starts a 64 ms display delay when it first sees each user steer.
+It retains the deadline and submission order by input ID across ownership
+changes. The document reports the earlier of the next deadline and the next
+elapsed label change through `activity_due_in_ms`. A flush reveals due rows
+even when the queue has not changed. Consumption before the deadline skips
+status entirely. Failures, question replies and queued follow-ups appear
+immediately. Interrupt
 selection includes the receipt, but an accepted receipt alone cannot authorize
 a restart. The executing owner rechecks the exchange for unread steering.
 

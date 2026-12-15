@@ -27,7 +27,7 @@ use forge_test::provider::step::{
 use serde::Serialize;
 
 /// Keep pending steering in status while the provider continues producing output.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_steers_stay_in_status() -> Result<()> {
     let mut test = Test::new().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
@@ -49,6 +49,17 @@ async fn pending_steers_stay_in_status() -> Result<()> {
         test.client.submit(&test.session, id, prompt).await?;
         let frame = transcript.snapshot().await?;
         let sync = transcript.sync(frame.revision).await?;
+        assert!(!text(&sync.status).contains(prompt));
+        assert!(sync.can_interrupt_steering);
+        assert!(sync.activity_due_in_ms.is_some_and(|delay| delay <= 64));
+        tokio::time::advance(std::time::Duration::from_millis(63)).await;
+        let status = text(&transcript.sync(frame.revision).await?.status);
+        assert!(!status.contains(prompt), "{status}");
+        if id == "second" {
+            assert!(status.contains("Which files?"));
+        }
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        let sync = transcript.sync(frame.revision).await?;
         assert!(
             text(&sync.status).contains(prompt),
             "{}",
@@ -57,6 +68,8 @@ async fn pending_steers_stay_in_status() -> Result<()> {
         let visible = text(&transcript.snapshot().await?);
         assert!(!visible.contains(prompt), "{visible}");
     }
+    // Stop and shutdown own independent deadlines that must not auto-advance.
+    tokio::time::resume();
     test.client.release(&test.session, "reading").await?;
     test.client.wait(&test.session, "writing").await?;
     while !text(&transcript.snapshot().await?).contains("Writing notes") {

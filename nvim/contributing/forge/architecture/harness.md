@@ -266,6 +266,16 @@ execution against current session state. A Plan or Goal start carries its
 request and attachment selections in the same operation that installs the
 task and schedules its entry turn. Prompt RPCs carry user content.
 
+`/debug` captures the source session ID, status and editor notices before the
+composer clears them. A working status can omit the exchange ID, so
+`debug_prompt` labels the last applied transcript block's exchange as a
+display hint when available. The command needs no successful sync, prompt
+capture or reconnect on the source. It uses the `/new` path with a first
+prompt and the selected attachments. Only the new presentation can send that
+prompt, after its first render. If opening fails or the new composer already
+holds a draft, the original composer recovers the command while still free.
+The new session's usual access and session history settings govern the agent.
+
 `/report bug` and `/report feat` expand to report-specific instructions and
 travel through the ordinary prompt flow. The provider-neutral `report_create`
 tool is available to interactive root turns without a toolset toggle. Its invocation

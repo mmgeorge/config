@@ -383,10 +383,18 @@ function M.switch_provider(provider, destination)
   return true
 end
 
+---@class ForgeHarnessNewSessionOptions
+---@field open_mode? "current"|"tab"
+---@field initial_prompt? string|ForgePromptDraft
+---@field selection? ForgeNewSessionSelection
+---@field reuse_empty_tab? boolean
+---@field restore_draft? fun(): boolean Restore the source command if the destination cannot take its prompt.
+
 ---@param name? string
----@param options? {open_mode?: "current"|"tab", initial_prompt?: string, selection?: ForgeNewSessionSelection, reuse_empty_tab?: boolean}
+---@param options? ForgeHarnessNewSessionOptions
 function M.new_session(name, options)
   local source_state = session.harness
+  local restore_draft = options and options.restore_draft
   local startup = require("forge.harness_startup_log").begin({ workspace = vim.fn.getcwd(), operation = "new" })
   local source_session_id = source_state.session and source_state.session.id or nil
   local replace_current = options and options.open_mode == "current"
@@ -412,6 +420,7 @@ function M.new_session(name, options)
       -- The host created no session, so remove the pending view and report the refusal.
       if pending then session_navigation.fail_pending(pending, request_error, "ForgeHarness")
       else notifications.error(request_error, "ForgeHarness") end
+      if restore_draft then restore_draft() end
       return
     end
     local target_state = pending and pending.state or source_state
@@ -419,6 +428,7 @@ function M.new_session(name, options)
     if not target_buffer or not vim.api.nvim_buf_is_valid(target_buffer)
       or not target_state.timeline_tab or not vim.api.nvim_tabpage_is_valid(target_state.timeline_tab) then
       startup.finish("closed_before_ready")
+      if restore_draft then restore_draft() end
       return
     end
     startup.mark("snapshot.apply.begin")
@@ -437,12 +447,14 @@ function M.new_session(name, options)
     if initial_prompt and opened_id and presentation
       and target_state.session and target_state.session.id == opened_id then
       presentation.when_rendered(function(rendered)
-        if rendered and target_state.presentation == presentation
+        local current = rendered and target_state.presentation == presentation
           and target_state.session and target_state.session.id == opened_id
-          and target_state.timeline_tab and vim.api.nvim_tabpage_is_valid(target_state.timeline_tab) then
-          controller.submit_initial_prompt(target_state, initial_prompt)
-        end
+          and target_state.timeline_tab and vim.api.nvim_tabpage_is_valid(target_state.timeline_tab)
+        if current and controller.submit_initial_prompt(target_state, initial_prompt) then return end
+        if restore_draft then restore_draft() end
       end)
+    elseif restore_draft then
+      restore_draft()
     end
   end)
 end

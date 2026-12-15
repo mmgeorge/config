@@ -168,7 +168,7 @@ pub struct PresentationOpen {
     pub syntax_pending: bool,
     pub transcript: BufferSnapshot,
     pub startup_timing: PresentationStartupTiming,
-    /// Milliseconds until a running elapsed label changes, as in `PresentationSync`.
+    /// Milliseconds until the next label or steering refresh, as in `PresentationSync`.
     pub activity_due_in_ms: Option<u64>,
 }
 
@@ -184,8 +184,7 @@ pub struct PresentationSync<Patch> {
     pub syntax_pending: bool,
     pub patch: Vec<Patch>,
     pub snapshot: Option<BufferSnapshot>,
-    /// Milliseconds until a running elapsed label changes, absent while no clock runs. The
-    /// editor synchronizes again after this delay, so a silent turn still counts every second.
+    /// Milliseconds until the next elapsed label changes or a pending steer becomes visible.
     pub activity_due_in_ms: Option<u64>,
 }
 
@@ -906,6 +905,14 @@ impl OpenSession {
                     .map(|response| (id, response))
             }),
         )
+    }
+
+    fn refresh_due_in_ms(&self, label_due_ms: Option<i64>, now_ms: i64) -> Option<u64> {
+        label_due_ms
+            .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64)
+            .into_iter()
+            .chain(self.staging.due_in_ms())
+            .min()
     }
 
     fn refresh_staging(&mut self, timeline: &TimelineStream) -> Result<()> {
@@ -2640,9 +2647,7 @@ impl SessionPresentation {
                 startup_timing: PresentationStartupTiming::Reused {
                     reuse_ms: started.elapsed().as_secs_f64() * 1000.0,
                 },
-                activity_due_in_ms: self
-                    .activity_due_ms
-                    .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64),
+                activity_due_in_ms: open.refresh_due_in_ms(self.activity_due_ms, now_ms),
             });
         }
         let (mut history, mut projected) = match indexed {
@@ -2828,9 +2833,7 @@ impl SessionPresentation {
                 sections_created_ms,
                 snapshot_created_ms,
             },
-            activity_due_in_ms: self
-                .activity_due_ms
-                .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64),
+            activity_due_in_ms: open.refresh_due_in_ms(self.activity_due_ms, now_ms),
         };
         self.open = Some(open);
         Ok(opened)
@@ -2900,9 +2903,6 @@ impl SessionPresentation {
             )?;
         }
         self.activity_due_ms = activity_label_due(open, self.timeline.ticking_entries(), now_ms);
-        let activity_due_in_ms = self
-            .activity_due_ms
-            .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64);
         self.flush_document()?;
         let open = self.document(document)?;
         let exchange_speed = timeline_speed(&self.timeline, open.agent_scope.as_deref());
@@ -2919,7 +2919,7 @@ impl SessionPresentation {
             syntax_pending: syntax_pending(open),
             patch,
             snapshot,
-            activity_due_in_ms,
+            activity_due_in_ms: open.refresh_due_in_ms(self.activity_due_ms, now_ms),
         })
     }
 
@@ -6665,6 +6665,9 @@ fn flush_open_document(
     session_id: &str,
     now_ms: i64,
 ) -> Result<()> {
+    if open.staging.due_in_ms() == Some(0) {
+        open.refresh_staging(timeline)?;
+    }
     open.view.flush()?;
     if open.status_refresh_pending {
         let status = open

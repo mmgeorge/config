@@ -59,8 +59,45 @@ async fn steering_reports_keep_one_consumed_input_in_the_original_exchange() -> 
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn fast_steering_echo_skips_status() -> Result<()> {
+    use crate::projection::{Transcript, text};
+
+    let providers = crate::MockProvider::default();
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let advance = Arc::new(tokio::sync::Semaphore::new(0));
+    let native = steering_provider(
+        ConsumptionReport::AfterAcknowledgement,
+        started.clone(),
+        Some(advance.clone()),
+    );
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let opening = test.submit("Explain").await?;
+    started.acquire().await?.forget();
+    let prompt = "prefer the short form";
+    test.client.submit(&test.session, "steer", prompt).await?;
+    let revision = transcript.snapshot().await?.revision;
+    assert!(!text(&transcript.sync(revision).await?.status).contains(prompt));
+    advance.add_permits(1);
+    while !text(&transcript.snapshot().await?).contains(prompt) {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(std::time::Duration::from_millis(64)).await;
+    assert!(!text(&transcript.sync(revision).await?.status).contains(prompt));
+    assert_eq!(
+        text(&transcript.snapshot().await?).matches(prompt).count(),
+        1
+    );
+    tokio::time::resume();
+    advance.add_permits(1);
+    test.settled(&opening).await?;
+    test.shutdown().await
+}
+
 /// Acknowledge the steer while it remains in status, then place it at the native echo.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn acknowledged_steering_moves_to_the_timeline_on_echo() -> Result<()> {
     use crate::projection::{Transcript, text};
     use forge_buffer::node::NodeKind;
@@ -90,7 +127,10 @@ async fn acknowledged_steering_moves_to_the_timeline_on_echo() -> Result<()> {
         tokio::task::yield_now().await;
     }
     let revision = transcript.snapshot().await?.revision;
+    assert!(!text(&transcript.sync(revision).await?.status).contains(prompt));
+    tokio::time::advance(std::time::Duration::from_millis(64)).await;
     assert!(text(&transcript.sync(revision).await?.status).contains(prompt));
+    tokio::time::resume();
     assert!(!text(&transcript.snapshot().await?).contains(prompt));
     advance.add_permits(1);
     while text(&transcript.sync(revision).await?.status).contains(prompt) {

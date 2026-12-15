@@ -1,8 +1,8 @@
 use super::super::SessionController;
 use super::bootstrap::initialize;
 use super::owner_fixture::owner_transition_fixture;
-use crate::protocol::input::{ApplyInput, CancelTurn, InputIntent};
 use crate::error::{Context, Result};
+use crate::protocol::input::{ApplyInput, CancelTurn, InputIntent};
 use forge_protocol::RpcRequest;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -246,7 +246,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() -> Result<()> {
     use crate::buffer::session::PresentationRequest;
     use forge_buffer::{
@@ -302,6 +302,28 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
             .iter()
             .any(|message| message.id == "pending follow-up")
     );
+    let initial = fixture
+        .service
+        .document(
+            Some(fixture.session.clone()),
+            PresentationRequest::Sync {
+                document: document.clone(),
+                revision,
+            },
+            &sink,
+        )
+        .await?
+        .into_sync()?;
+    assert!(initial.can_interrupt_steering);
+    let rows = initial
+        .status
+        .block
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>();
+    assert!(rows.iter().any(|row| row.contains("pending follow-up")));
+    assert!(!rows.iter().any(|row| row.contains("pending steer")));
+    tokio::time::advance(std::time::Duration::from_millis(64)).await;
     let synced = fixture
         .service
         .document(
@@ -366,6 +388,7 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
             .collect::<Vec<_>>(),
         ["pending steer"]
     );
+    tokio::time::resume();
     drop(owner_busy);
     let (first, steer, follow_up) = tokio::join!(first, steer, follow_up);
     first?;
@@ -503,11 +526,8 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
             Ok(())
         }
     });
-    let provider = host_fixture_provider(
-        &controller.data_root,
-        controller.permission.clone(),
-        native,
-    );
+    let provider =
+        host_fixture_provider(&controller.data_root, controller.permission.clone(), native);
     *controller.provider.write().unwrap() = provider.clone();
     controller
         .broker
@@ -543,7 +563,9 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     while !controller
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
+        .map_err(|_| {
+            crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned())
+        })?
         .live_exchange(opening.scope.exchange_id.as_str())
         .is_some_and(|exchange| {
             exchange
@@ -604,7 +626,11 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
         while !controller
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
+            .map_err(|_| {
+                crate::error::HarnessError::Rejected(
+                    "session presentation lock poisoned".to_owned(),
+                )
+            })?
             .live_exchange(opening.scope.exchange_id.as_str())
             .is_some_and(|exchange| {
                 exchange

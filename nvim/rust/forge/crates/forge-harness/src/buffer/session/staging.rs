@@ -5,6 +5,7 @@ use crate::error::Result;
 use forge_buffer::block::BufferBlock;
 use forge_buffer::width::WidthProfile;
 use forge_session_view::staging::{StagingRow, render};
+use tokio::time::{Duration, Instant};
 
 use crate::buffer::status::{STAGING_BLOCK, StatusDocument};
 use crate::exchange::command::AdmittedPrompt;
@@ -18,6 +19,8 @@ use crate::timeline::{
     stream::{EntryDetail, EntryPublication, TimelineOperation, TimelineStream},
 };
 
+const STEERING_DELAY: Duration = Duration::from_millis(64);
+
 /// Project pending host input alongside accepted steers waiting for consumption.
 #[derive(Default)]
 pub(super) struct Staging {
@@ -25,9 +28,20 @@ pub(super) struct Staging {
     inputs_by_exchange: HashMap<String, HashSet<String>>,
     input_owner_count: HashMap<String, usize>,
     waiting_by_exchange: HashMap<String, Vec<WaitingInput>>,
-    steering_order: HashMap<String, usize>,
+    steering: SteeringSchedule,
     retired: HashSet<String>,
     indexed_visibility_changed: bool,
+}
+
+#[derive(Default)]
+struct SteeringSchedule {
+    rows: HashMap<String, SteeringRow>,
+    next: Option<Instant>,
+}
+
+struct SteeringRow {
+    order: usize,
+    show_at: Instant,
 }
 
 #[derive(PartialEq, Eq)]
@@ -270,8 +284,7 @@ impl Staging {
         if self.pending == pending {
             return Ok(());
         }
-        let order = self.publish(pending.as_ref(), timeline, width, status)?;
-        self.steering_order = order;
+        self.steering = self.publish(pending.as_ref(), timeline, width, status)?;
         if let Some(pending) = &pending {
             let ids: HashSet<&str> = pending.input_ids().collect();
             self.retired.retain(|id| ids.contains(id.as_str()));
@@ -288,8 +301,16 @@ impl Staging {
         width: &WidthProfile,
         status: &mut StatusDocument,
     ) -> Result<()> {
-        self.steering_order = self.publish(self.pending.as_ref(), timeline, width, status)?;
+        self.steering = self.publish(self.pending.as_ref(), timeline, width, status)?;
         Ok(())
+    }
+
+    /// Round up so the editor never spins on a fractional millisecond.
+    pub(super) fn due_in_ms(&self) -> Option<u64> {
+        self.steering.next.map(|due| {
+            let remaining = due.saturating_duration_since(Instant::now());
+            remaining.as_nanos().div_ceil(1_000_000) as u64
+        })
     }
 
     fn replace_inputs(
@@ -356,14 +377,14 @@ impl Staging {
         true
     }
 
-    /// Return the order of the visible IDs only after the status document accepts the rows.
+    /// Commit deadlines and order only after the status document accepts the rows.
     fn publish(
         &self,
         pending: Option<&PendingInputRows>,
         timeline: &TimelineStream,
         width: &WidthProfile,
         status: &mut StatusDocument,
-    ) -> Result<HashMap<String, usize>> {
+    ) -> Result<SteeringSchedule> {
         let mut waiting = self
             .waiting_by_exchange
             .iter()
@@ -393,18 +414,32 @@ impl Staging {
             .iter()
             .filter(|input| !input.question_reply)
             .filter_map(|input| Some((input.id.as_deref(), self.pending_row(input)?)));
-        // A later steer can reach the exchange first. Keep already visible IDs in place
-        // across that ownership change and forget them as soon as they leave status.
+        // A later steer can reach the exchange first. Preserve each deadline and position
+        // across acceptance, dropping both when the input leaves steering.
         let mut visible = waiting_rows.chain(steering_rows).collect::<Vec<_>>();
         visible.sort_by_key(|(id, _)| {
-            id.and_then(|id| self.steering_order.get(id).copied())
+            id.and_then(|id| self.steering.rows.get(id).map(|row| row.order))
                 .unwrap_or(usize::MAX)
         });
-        let order = visible
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (id, _))| id.map(|id| (id.to_owned(), index)))
-            .collect();
+        let now = Instant::now();
+        let mut schedule = SteeringSchedule::default();
+        visible.retain(|(id, row)| {
+            let Some(id) = *id else { return true };
+            let show_at = self
+                .steering
+                .rows
+                .get(id)
+                .map_or(now + STEERING_DELAY, |row| row.show_at);
+            let order = schedule.rows.len();
+            schedule
+                .rows
+                .insert(id.to_owned(), SteeringRow { order, show_at });
+            if row.failed || show_at <= now {
+                return true;
+            }
+            schedule.next = Some(schedule.next.map_or(show_at, |next| next.min(show_at)));
+            false
+        });
         let block = render(
             STAGING_BLOCK,
             width,
@@ -421,7 +456,7 @@ impl Staging {
                 .filter_map(|input| self.pending_row(input)),
         )?;
         status.set_staging(block)?;
-        Ok(order)
+        Ok(schedule)
     }
 
     fn pending_row<'source>(&self, input: &'source PresentedInput) -> Option<StagingRow<'source>> {

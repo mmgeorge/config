@@ -849,6 +849,18 @@ Disable the workspace skill in `/skills` to use the global one. Forge leaves
 both files and the global preference unchanged. Two enabled definitions in
 the same scope still block startup for providers that match both definitions.
 
+Run `/debug` in the affected chat to open a fresh tab and immediately ask
+an agent to reproduce, fix and test a Forge issue. The original chat can keep
+working. Add details after the command, for example
+`/debug The status split flickers when I steer`, or attach a screenshot.
+
+Forge sends the source session ID, provider, status, time, available exchange
+ID and current diagnostic notices along with your description and attachments.
+The agent can inspect the original session and its logs when **Session history**
+is enabled. The new session uses the same workspace and provider as `/new`.
+Normal access rules apply, so a session in another project may lack permission
+to edit Forge.
+
 Use `/report bug [description]` or `/report feat [description]` in the main
 Harness composer to ask the agent to draft a report about Forge. The agent uses
 the current conversation and any description you supply. Its `report_create` call
@@ -1663,8 +1675,8 @@ Expand a failed Copilot tool to see the error it reported, even when it returned
 streams below **Checks** as soon as it has visible text. A pulsing dot marks
 commentary. Expand **Tools** or **Edits** underneath it to inspect that update.
 Instruction loads, skill reads and confirmed steers appear under their
-commentary. Pending steers appear in the status area until the provider
-reports reading them. The next assistant
+commentary. Steers that remain pending for 64 ms appear in the status
+area until the provider reports reading them. The next assistant
 message replaces this whole group when its first visible text arrives. Expand
 **Thinking** to see earlier activity and confirmed steers.
 Reopening a canceled exchange with no completed answer leaves
@@ -1943,8 +1955,9 @@ A prompt Harness refuses before it reaches the provider, such as a bare `/read` 
 typed answer while a question needs its own reply, stays in the queue marked failed with
 the reason. No turn runs or fails and the provider is not restarted; edit, retry, or
 remove the entry there.
-Pending steering appears above queued follow-ups in the status split, under
-**Steering active turn**, from the moment you send it. Pending steers keep their
+Forge sends a steer immediately. If the provider reads it within 64 ms,
+it goes straight to the transcript. Otherwise it appears above queued follow-ups
+in the status split under **Steering active turn**. Pending steers keep their
 order even if the provider acknowledges them out of order. Each message stays
 there until the provider reports that it joined the running turn. At that
 point, the message moves to the transcript at the provider's reported position.

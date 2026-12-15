@@ -18,6 +18,7 @@ M.completions = {
   { label = "/log trace", detail = "Record verbose diagnostic events" },
   { label = "/log clear", detail = "Clear the current session debug log" },
   { label = "/recap", detail = "Summarize the conversation without changing agent history" },
+  { label = "/debug", detail = "Debug and fix a Forge issue in a new session" },
   { label = "/report bug", detail = "Draft a Forge bug report for review" },
   { label = "/report feat", detail = "Draft a Forge feature request for review" },
   { label = "/bg", detail = "List and terminate background terminals" },
@@ -215,7 +216,7 @@ function M.parse(text)
     end
   elseif name == "/btw" and argument == "" then
     return invalid("Ask a question after /btw")
-  elseif name == "/btw" or name == "/fork" or name == "/new" or name == "/rename" or name == "/r"
+  elseif name == "/btw" or name == "/debug" or name == "/fork" or name == "/new" or name == "/rename" or name == "/r"
     or name == "/model" or name == "/effort" and not argument:find("%s") then
     -- The dispatcher resolves provider-dependent values after parsing.
   elseif not fixed[words] then
