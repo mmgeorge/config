@@ -278,8 +278,10 @@ name and press Enter. The bottom border previews the checkout path as you type.
 Slashes in the branch name create subdirectories under the repository root.
 Cancel the picker or dismiss the name prompt in Normal mode to leave Git unchanged.
 
-Press `wo` to choose an existing checkout by branch and path. Detached checkouts
-show `[detached]`. Forge selects the checkout's Neovim pane, opens an editor
+Press `wo` in `:ForgeStatus` to choose an existing checkout by branch and path.
+Run `:ForgeWorktreeOpen` or press `og` to open the same picker for the current
+window's working directory. Detached checkouts show `[detached]`.
+Forge selects the checkout's Neovim pane, opens an editor
 tab if needed, or creates a workspace named `repo:branch`. Detached workspaces
 use the checkout path. Both commands keep the original editor, unsaved buffers
 and working directory intact. Neither command requires Nushell.
@@ -1139,7 +1141,7 @@ errors from shutting down the child. If shutdown fails twice, the report
 labels the initial attempt and the retry. An interruption can appear alongside
 the failure that preceded it.
 
-The agents picker (`<leader>g` or `/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its assignment ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
+The agents picker (`/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its assignment ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
 
 Use `Ctrl-G` to send information without starting a new assignment. The picker shows whether the provider accepted the message, Forge queued it, or delivery remains unconfirmed. Acceptance alone does not tell you whether the child acted on the message. An idle child stays idle. Use `Ctrl-F` to give it another assignment. Forge delivers queued messages and assignments in send order, with timestamps.
 
@@ -1330,8 +1332,10 @@ and reports that Harness is still initializing. A creation the host refuses clos
 tab and reports the refusal in the tab where you typed the command.
 
 `/rename` or `/r` generates a short name for the current session. Add a name after
-either command to set it directly, as in `/r Release notes`. The new name appears
-in the session title and picker. Forge also asks supporting providers to update
+either command to set it directly, as in `/r Release notes`. In the Harness
+timeline or composer, `<leader>g` opens a one-line rename popup. Press Enter or Ctrl-S
+to use the typed name or generate one if the field is blank. The session picker
+shows the full name, and the tab label shows its first 12 characters. Forge also asks supporting providers to update
 the native thread title, including the initial name derived from the first prompt.
 Claude Code and Copilot accept the request on the open session. Codex waits
 for the first turn to finish on a new thread. Antigravity receives the request
@@ -1904,7 +1908,7 @@ adds submission, queueing, steering, cancellation, mode, and effort controls the
 Use the composer to submit, edit, or retry queued prompts. Use the timeline for
 diff visibility, diff presentation, and context compaction.
 Normal mode also supports session commands, including `<leader>e` to reopen a pending
-question or approval, `<leader>p` for artifacts, `<leader>g` for agents, `Space m` or `om` to select a model, help,
+question or approval, `<leader>p` for artifacts, `<leader>g` to rename the session, `Space m` or `om` to select a model, help,
 and closing Harness. Submit `/artifacts` in the composer to browse the current session's
 artifacts, including plans, even while a plan awaits review.
 

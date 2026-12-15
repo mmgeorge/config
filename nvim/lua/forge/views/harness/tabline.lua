@@ -11,7 +11,7 @@ local M = {}
 
 ---@type string?
 local previous_tabline = nil
-local name_width = 30
+local name_width = 12
 
 ---@param text string
 ---@return string

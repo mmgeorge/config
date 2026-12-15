@@ -190,6 +190,7 @@ M.view_specs = {
     { id = "status_details", label = "status", desc = "Read the complete current Harness status", modes = "n", pinned = false },
     { id = "agent", label = "agents", desc = "Switch or start a child-agent timeline", modes = "n", pinned = false,
       prompt_slash = "/agents", prompt_picker = "open_agent_picker" },
+    { id = "rename_session", label = "rename", desc = "Rename the current Harness session", modes = "n", pinned = false },
     { id = "sessions", label = "sessions", desc = "Search and preview durable Harness sessions", modes = "n", pinned = false,
       prompt_slash = "/sessions", prompt_picker = "open_session_picker" },
     { id = "last_session", label = "last session", desc = "Return to the previous Harness session in this workspace", modes = "n", pinned = false },

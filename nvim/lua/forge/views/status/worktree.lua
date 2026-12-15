@@ -48,7 +48,8 @@ end
 
 local function open_failure(path, failure)
   local key = require("forge.shared.keymaps").view_keys_for("status", "worktree_open")[1]
-  local action = key and ("Press " .. key .. " in ForgeStatus to retry.") or "Use Open worktree to retry."
+  local action = key and ("Run :ForgeWorktreeOpen or press " .. key .. " in ForgeStatus to retry.")
+    or "Run :ForgeWorktreeOpen to retry."
   notifications.error(("Could not open %s\n%s\n%s"):format(path, failure, action), "ForgeStatus")
 end
 
@@ -230,12 +231,15 @@ local function choose_checkout(repository, window, alive)
 end
 
 ---@param action "new"|"open"
----@param info ForgeRepoContext
+---@param info {workspace: string, branch_prefix?: string}
 ---@param window integer
----@param alive fun():boolean
+---@param alive? fun():boolean
 function M.pick(action, info, window, alive)
   if not available() then return end
   local buffer = vim.api.nvim_win_get_buf(window)
+  alive = alive or function()
+    return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == buffer
+  end
   local prefix = info.branch_prefix or ""
   rpc.repository_status_context({ operation = "worktree_list", workspace = info.workspace }, function(repository, failure)
     if not alive() or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_win_get_buf(window) ~= buffer then return end
@@ -244,6 +248,11 @@ function M.pick(action, info, window, alive)
     if action == "new" then choose_base(repository, prefix, window, alive)
     else choose_checkout(repository, window, alive) end
   end)
+end
+
+---Choose an existing worktree from the current window's working directory.
+function M.open_current()
+  M.pick("open", { workspace = vim.fn.getcwd() }, vim.api.nvim_get_current_win())
 end
 
 return M

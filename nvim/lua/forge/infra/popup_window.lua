@@ -228,7 +228,8 @@ end
 ---@class ForgeIncrementalInputOptions
 ---@field title string
 ---@field default string
----@field on_change fun(value: string)
+---@field on_change? fun(value: string)
+---@field confirm_keys? string[] Additional keys that confirm the input.
 
 --- Preview single-line input without modifying its originating document.
 ---@param options ForgeIncrementalInputOptions
@@ -245,13 +246,20 @@ function M.incremental_input(options, callback)
     M.close(win)
     callback(value)
   end
-  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = function()
-    if not finished then options.on_change(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or "") end
-  end })
+  local on_change = options.on_change
+  if on_change then
+    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = function()
+      if not finished then on_change(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or "") end
+    end })
+  end
   vim.api.nvim_create_autocmd("BufWipeout", { buffer = buf, once = true, callback = function()
     if not finished then finished = true callback(nil) end
   end })
-  vim.keymap.set({ "n", "i" }, "<CR>", function() finish(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or "") end, { buffer = buf })
+  local function confirm() finish(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or "") end
+  vim.keymap.set({ "n", "i" }, "<CR>", confirm, { buffer = buf })
+  for _, key in ipairs(options.confirm_keys or {}) do
+    vim.keymap.set({ "n", "i" }, key, confirm, { buffer = buf })
+  end
   vim.keymap.set({ "n", "i" }, "<Esc>", function() finish(nil) end, { buffer = buf })
   vim.keymap.set({ "n", "i" }, "<C-c>", function() finish(nil) end, { buffer = buf })
   vim.cmd("startinsert!")

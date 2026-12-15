@@ -1619,7 +1619,22 @@ function M.rename_session(name)
   local state = harness_state()
   local model = selected_setting(state, "model")
   require("forge.views.harness.session_name").rename(state, name, model, function()
-    M.refresh_winbar()
+    M.with_state(state, M.refresh_winbar)
+  end)
+end
+
+function M.open_rename_session()
+  local state = harness_state()
+  if not state.session or not state.session.id then
+    M.report_uninitialized(state, "ForgeHarness")
+    return
+  end
+  local session_id, epoch = state.session.id, state.runtime_epoch
+  require("forge.infra.popup_window").incremental_input({
+    title = "Rename session", default = "", confirm_keys = keymaps.view_keys_for("harness", "submit"),
+  }, function(name)
+    if name == nil or not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch then return end
+    M.with_state(state, function() M.rename_session(name) end)
   end)
 end
 
@@ -3931,6 +3946,7 @@ function M.command_set(pane)
     if presentation then presentation.status_view:open_details() end
   end)
   command_set.register(set, "agent", M.open_agent_picker)
+  command_set.register(set, "rename_session", M.open_rename_session)
   command_set.register(set, "sessions", M.open_session_picker)
   command_set.register(set, "last_session", M.open_last_session)
   command_set.register(set, "info", M.open_info_picker)

@@ -1615,13 +1615,13 @@ T["session_name_stays_in_tab_and_sandbox_status_in_winbar"] = function()
   state.session.access = { sandbox = true }
   state.check_editing = false
   state.access_abbreviation, state.session.approval_mode = "rxw", "ask"
-  state.session.name = "Parser 100% coverage"
+  state.session.name = "Parser 100%"
   controller.refresh_winbar()
   local title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
     { use_winbar = true, maxwidth = 200 }).str
   assert(title:find("rxw · sandbox · mock", 1, true), "winbar lost access, sandbox order, or model")
   assert(not title:find("Mock CLI", 1, true), "winbar still shows the CLI provider")
-  assert(not title:find("Parser 100% coverage", 1, true), "session name remains in top bar")
+  assert(not title:find("Parser 100%", 1, true), "session name remains in top bar")
   assert(title:find(" · sandbox · ", 1, true), "sandbox indicator missing from top bar")
   state.session.access = { sandbox = false }
   controller.refresh_winbar()
@@ -1630,13 +1630,12 @@ T["session_name_stays_in_tab_and_sandbox_status_in_winbar"] = function()
   assert(not title:find("sandbox", 1, true), "disabled sandbox remains in top bar")
   local tab_title = vim.api.nvim_eval_statusline(vim.o.tabline,
     { use_tabline = true, maxwidth = 200 }).str
-  assert(tab_title:find("Parser 100% coverage", 1, true), "session name missing from tab")
-  state.session.name = "123456789012345678901234567890 extra"
+  assert(tab_title:find("Parser 100%", 1, true), "session name missing from tab")
+  state.session.name = "é12345678901extra"
   controller.refresh_winbar()
   tab_title = vim.api.nvim_eval_statusline(vim.o.tabline,
     { use_tabline = true, maxwidth = 200 }).str
-  assert(tab_title:find("123456789012345678901234567890", 1, true) and not tab_title:find("extra", 1, true),
-    "tab must show only the first 30 session-name characters")
+  assert(tab_title:find("é12345678901 ", 1, true), "tab must show only the first 12 session-name characters")
 end
 
 T["queue_updates_preserve_composer_and_transcript_view"] = function()
@@ -3617,6 +3616,28 @@ T["oa_reuses_an_empty_unnamed_tab"] = function()
   eq(#vim.api.nvim_list_tabpages(), tab_count)
   eq(session.harness.timeline_tab, tab)
   eq(session.harness.transcript_win, window)
+end
+
+T["rename_shortcut_confirms_explicit_and_blank_names"] = function()
+  local broker = session_broker()
+  local state = broker.open()
+  local names = {}
+  stub(require("forge.views.harness.session_name"), "rename", function(target, name)
+    eq(target.session.id, state.session.id)
+    names[#names + 1] = name
+  end)
+  buffer.set(state.composer_buf, { "Unsent draft" })
+  keymap.invoke("<leader>g", { window = state.transcript_win })
+  eq(vim.api.nvim_win_get_config(0).height, 1)
+  buffer.set(vim.api.nvim_get_current_buf(), { "Release notes" })
+  keymap.invoke("<CR>", { mode = "i" })
+  eq(vim.api.nvim_get_current_win(), state.transcript_win)
+
+  keymap.invoke("<leader>g", { window = state.composer_win })
+  keymap.invoke("<C-s>", { mode = "i" })
+  eq(vim.api.nvim_get_current_win(), state.composer_win)
+  eq(names, { "Release notes", "" })
+  eq(buffer.lines(state.composer_buf), { "Unsent draft" })
 end
 
 T["aside_shortcut_preserves_the_draft_as_the_question"] = function()

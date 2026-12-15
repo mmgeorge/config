@@ -89,8 +89,9 @@ Display grouping merges adjacent hunks whose scopes are equal or nested and whos
 ## Linked worktrees
 
 The Status command handlers capture the context workspace and branch prefix
-before requesting choices. `views/status/worktree.lua` checks for a local
-WezTerm UI, opens the shared picker and passes the selected ref and object
+before requesting choices. `:ForgeWorktreeOpen` supplies the current window's
+working directory to the same picker. `views/status/worktree.lua` checks for a
+local WezTerm UI, opens the shared picker and passes the selected ref and object
 ID through the branch prompt unchanged. The prompt previews the destination.
 Only the branch name determines the relative path. Closing either prompt
 before submission has no Git or terminal effect.

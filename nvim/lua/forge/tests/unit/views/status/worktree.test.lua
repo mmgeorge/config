@@ -1,4 +1,5 @@
 local MiniTest = require("mini.test")
+local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
@@ -213,6 +214,17 @@ T["opening a detached checkout verifies the path and skips copying and setup"] =
   verify:reply(detached)
   eq(flow.launches, { { flow.repository.root, detached } })
   eq(#flow.processes, 0)
+end
+
+T["standalone open lists the current directory and drops a reply after a buffer switch"] = function()
+  local flow = fixture()
+  require("forge.views.status.worktree").open_current()
+  local request = flow.host:take(method)
+  eq(request.spec.params, { operation = "worktree_list", workspace = vim.fn.getcwd() })
+
+  vim.api.nvim_set_current_buf(buffer.scratch())
+  request:reply(flow.repository)
+  eq(flow.picker, nil)
 end
 
 T["a stale selection never reaches the terminal"] = function()

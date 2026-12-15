@@ -7,9 +7,11 @@ return {
       { "A", function() require("forge.views.harness.editor_prompt").prefill() end,
         mode = "x", desc = "Quote selected editor text in the active Harness prompt" },
       { "oa", "<Cmd>ForgeHarnessNew<CR>", desc = "Create a fresh Harness session" },
+      { "og", "<Cmd>ForgeWorktreeOpen<CR>", desc = "Open an existing worktree in WezTerm" },
     },
     cmd = {
       "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision",
+      "ForgeWorktreeOpen",
       "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgeHistoryClear", "ForgePermissions", "ForgeStartupLog",
       "ForgeInline", "ForgeAsk",
       "ForgeGitConfigCacheReset",
@@ -93,6 +95,9 @@ return {
     config = function(_, opts)
       local forge = require("forge")
       forge.setup(opts)
+      vim.api.nvim_create_user_command("ForgeWorktreeOpen", function()
+        require("forge.views.status.worktree").open_current()
+      end, { desc = "Open an existing worktree in WezTerm" })
       vim.api.nvim_create_user_command("ForgeCache", function()
         require("forge.views.cache").open()
       end, { desc = "Inspect Forge analysis cache counts" })

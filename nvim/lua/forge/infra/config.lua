@@ -130,7 +130,8 @@
 ---@field open_artifact ForgeKeymap
 ---@field compact ForgeKeymap
 ---@field status_details ForgeKeymap
----@field agent ForgeKeymap
+---@field agent? ForgeKeymap
+---@field rename_session ForgeKeymap
 ---@field sessions ForgeKeymap
 ---@field last_session ForgeKeymap
 ---@field open_timeline ForgeKeymap
@@ -404,7 +405,7 @@ M.defaults = {
       open_artifact = "<leader>p",
       compact = "<leader>c",
       status_details = false,
-      agent = "<leader>g",
+      rename_session = "<leader>g",
       sessions = "<leader>s",
       last_session = "<leader>l",
       background = false,

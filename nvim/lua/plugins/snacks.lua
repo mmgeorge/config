@@ -193,13 +193,6 @@ return {
         desc = "Grep"
       },
       {
-        "og",
-        function()
-          Snacks.picker.git_diff()
-        end,
-        desc = "Git diff"
-      },
-      {
         "Sr",
         function()
           Snacks.picker.spelling({
