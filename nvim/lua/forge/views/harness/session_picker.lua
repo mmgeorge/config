@@ -13,7 +13,6 @@ local session_preview = require("forge.views.harness.session_preview")
 local perf = require("forge.infra.perf")
 local session_navigation = require("forge.views.harness.session_navigation")
 local session_visits = require("forge.views.harness.session_visits")
-local spinner = require("forge.render.spinner")
 
 local active = nil
 ---@type table<string, boolean>
@@ -50,15 +49,28 @@ local function working_seconds(state)
   return math.floor(elapsed / 1000)
 end
 
+-- Match WorkflowActivity::active_label for working turns.
+local phase_label = { planning = "planning", revising = "revising plan", implementing = "implementing" }
+local progress_icon = "◉"
+
 ---@param row table
----@param seconds? integer
-local function set_activity(row, seconds)
+---@param state? ForgeHarnessPresentationState
+---@return boolean changed
+local function set_activity(row, state)
+  local seconds = working_seconds(state)
+  local phase = seconds and state and (phase_label[state.status.activity] or "working")
+  if row.label and seconds == row.working_seconds and phase == row.working_phase then return false end
   row.working_seconds = seconds
+  row.working_phase = phase
   if seconds then row.awaiting_close = true end
-  local text = seconds and ("  Working %ds"):format(seconds) or datetime.relative_ms(last_activity_at_ms(row.value))
+  local text = seconds and ("%ds %s"):format(seconds, phase) or datetime.relative_ms(last_activity_at_ms(row.value))
   row.columns[1] = text
-  row.label = ("%-24s  %s"):format(text, row.columns[2])
-  row.column_spans = seconds and { [1] = { { first = 0, last = 1, group = "ForgeTimelineStatusSpinner" } } } or nil
+  row.columns[2] = seconds and progress_icon or ""
+  row.label = ("%-24s  %s"):format(text, row.columns[3])
+  row.column_spans = seconds and {
+    [2] = { { first = 0, last = #progress_icon, group = "ForgeHarnessProgress" } },
+  } or nil
+  return true
 end
 
 ---@param entry table
@@ -76,7 +88,7 @@ local function option(entry, scope, owner_session_id)
     label = label .. " (open, disconnected)"
   end
   local artifact_count = entry.artifact_count or 0
-  local columns = { "", label, entry.provider or "",
+  local columns = { "", "", label, entry.provider or "",
     artifact_count > 0 and tostring(artifact_count) or "" }
   if scope == "all" then columns[#columns + 1] = entry.workspace or "" end
   local row = {
@@ -87,7 +99,7 @@ local function option(entry, scope, owner_session_id)
     search_text = name,
     value = entry,
   }
-  set_activity(row, entry.active and working_seconds(shown_state) or nil)
+  set_activity(row, entry.active and shown_state or nil)
   return row
 end
 
@@ -215,7 +227,7 @@ local load_session_list
 ---@param running boolean
 local function watch_activity(instance, running)
   if running and not instance.stop_activity then
-    instance.stop_activity = render_loop.every(spinner.frame_interval_ms, SessionPicker.refresh_activity)
+    instance.stop_activity = render_loop.every(100, SessionPicker.refresh_activity)
   elseif not running and instance.stop_activity then
     instance.stop_activity()
     instance.stop_activity = nil
@@ -229,12 +241,8 @@ function SessionPicker.refresh_activity()
   local running, changed, settled = false, false, false
   for _, row in ipairs(instance.active_rows) do
     local state = session.harness_by_id[row.id]
-    local seconds = working_seconds(state)
-    if seconds then running = true end
-    if seconds ~= row.working_seconds then
-      set_activity(row, seconds)
-      changed = true
-    end
+    if set_activity(row, state) then changed = true end
+    if row.working_seconds then running = true end
     if row.awaiting_close and state and not state.host_error and state.status.kind == "idle" then
       row.awaiting_close = nil
       settled = true
@@ -438,14 +446,14 @@ build_spec = function(instance)
     for index, candidate in ipairs(option_list) do
       if candidate.id == instance.owner_session_id then current_index = index break end
     end
-    local column_headers = { "Activity", "Session", "Harness", "Artifacts" }
+    local column_headers = { "Activity", " ", "Session", "Harness", "Artifacts" }
     if scope == "all" then column_headers[#column_headers + 1] = "Workspace" end
     page_list[#page_list + 1] = {
       id = scope,
       title = scope == "repo" and "Workspace" or "All",
       column_headers = column_headers,
       section_dividers = true,
-      fixed_column = { index = 2, width_ratio = 0.4 },
+      fixed_column = { index = 3, width_ratio = 0.4 },
       option_list = option_list,
       action_list = row_action_list,
       selected_index = current_index,

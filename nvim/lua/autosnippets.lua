@@ -68,19 +68,6 @@ local autosnippets = {
     body = "self.useDefaults?.(arguments)"
   },
   {
-    trigger = "sf",
-    body = [[<script>
-var esriConfig = {
-  has: {
-    "esri-2d-update-debug": 1,
-    "esri-2d-debug": 1,
-    "esri-tiles-debug": 1,
-    "featurelayer-pbf": 1,
-  },
-},
-</script>]]
-  },
-  {
     trigger = "doch ",
     body = [[//--------------------------------------------------------------------------
 //

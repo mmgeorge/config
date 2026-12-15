@@ -1447,8 +1447,10 @@ below the column headers, including sessions whose editor views are closed.
 When both groups are visible, a blank row and an **Inactive** heading precede
 the saved sessions that are not loaded. Searching keeps this order. Both scopes hide
 sessions with no exchanges, inherited history, or pending prompts.
-While a session is working, **Activity** shows a spinner and elapsed time
-in seconds, such as `⠋ Working 12s`. Idle sessions show how long ago the
+While a session is working, **Activity** shows elapsed seconds and the current
+phase, such as `12s working` or `8s planning`. A `◉` pulses in the unlabeled
+column to the right, just as it does beside the latest commentary in the timeline.
+Idle sessions leave that column blank and show how long ago the
 latest exchange closed, or when the session was created if none has closed.
 Both scopes sort each group by that timestamp, most recent first.
 Press `p` to pin or unpin the selected session. The cursor moves to the next

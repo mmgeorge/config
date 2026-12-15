@@ -1,7 +1,8 @@
 local PickerRender = {}
 
 local namespace = vim.api.nvim_create_namespace("ForgePicker")
-local spinner = require("forge.render.spinner")
+local highlights = require("forge.infra.highlights")
+local render_loop = require("forge.infra.render_loop")
 
 local function highlight_row(buf, line, group, priority)
   vim.api.nvim_buf_set_extmark(buf, namespace, line - 1, 0, {
@@ -49,8 +50,8 @@ function PickerRender.apply(buf, frame)
         { range.first - 1, range.key_start }, { range.first - 1, range.key_end })
     end
     for _, span in ipairs(range.spans or {}) do
-      if span.group == "ForgeTimelineStatusSpinner" then
-        markers[#markers + 1] = { row = range.first - 1, column = span.first }
+      if span.group == "ForgeHarnessProgress" then
+        markers[#markers + 1] = { row = range.first - 1, first = span.first, last = span.last }
       else
         vim.api.nvim_buf_set_extmark(buf, namespace, range.first - 1, span.first, {
           end_col = span.last, hl_group = span.group, priority = math.min(65535, 200 + (span.priority or 0)),
@@ -72,14 +73,23 @@ function PickerRender.apply(buf, frame)
     end
   end
   if #markers == 0 then return nil end
-  return spinner.watch(function() return vim.api.nvim_buf_is_valid(buf) end, function(glyph)
+  local stop, previous
+  local function draw(now)
+    if not vim.api.nvim_buf_is_valid(buf) then return stop() end
+    -- Keep the pulse continuous across whole-second picker redraws.
+    local group = highlights.progress_marker(now)
+    if group == previous then return end
+    previous = group
     for _, marker in ipairs(markers) do
-      marker.id = vim.api.nvim_buf_set_extmark(buf, namespace, marker.row, marker.column, {
-        id = marker.id, virt_text = { { glyph, "ForgeTimelineStatusSpinner" } }, virt_text_pos = "overlay",
+      marker.id = vim.api.nvim_buf_set_extmark(buf, namespace, marker.row, marker.first, {
+        id = marker.id, end_col = marker.last, hl_group = group, priority = 200,
       })
     end
     require("forge.infra.command_line_redraw").request()
-  end)
+  end
+  stop = render_loop.every(50, draw)
+  draw(vim.uv.now())
+  return stop
 end
 
 return PickerRender

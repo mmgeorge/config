@@ -1129,8 +1129,9 @@ white-to-gray pulse as the timeline's live commentary marker.
 
 The `/sessions` Activity column reads each loaded session's working phase from
 `session.harness_by_id`. It adds the current execution interval to the accumulated
-duration and excludes predicted hand-offs. The shared render loop advances visible
-spinner marks in place. Whole-second changes redraw the options without requesting
+duration and excludes predicted hand-offs. The shared render loop updates the
+highlight of each visible `◉` in the next column using the timeline commentary
+pulse. Phase and whole-second changes redraw the options without requesting
 another preview. When work returns to idle, the picker reads `session.list` again
 for the latest exchange closure. That timestamp or the session creation time
 determines the order even while the clock runs.
