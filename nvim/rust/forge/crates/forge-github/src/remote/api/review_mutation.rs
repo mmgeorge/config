@@ -2,6 +2,7 @@ use std::{future::Future, pin::Pin};
 
 use super::{GraphQuery, MutationVariables, NodeVariables};
 use crate::error::{GithubError, Result};
+use crate::recovery::RecoveryResourceKind;
 use crate::review_api::RequestedReviewers;
 use crate::review_mutation::{DiffSide, ReviewEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -200,6 +201,8 @@ struct ReviewParent {
     number: Option<u64>,
     node_id: Option<String>,
     head: Option<PullHead>,
+    // The issues endpoint also returns pull requests with this marker.
+    pull_request: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -262,12 +265,18 @@ impl RestReview {
         self.user.as_ref()?.node_id.as_deref()
     }
 
-    fn parent_url(&self, conversation: bool) -> Option<&str> {
-        if conversation {
-            self.issue_url.as_deref()
+    fn belongs_to(&self, request: &ReviewMutationRequest, conversation: bool) -> bool {
+        let (url, kind) = if conversation {
+            (self.issue_url.as_deref(), "issues")
         } else {
-            self.pull_request_url.as_deref()
-        }
+            (self.pull_request_url.as_deref(), "pulls")
+        };
+        let suffix = format!(
+            "/repos/{}/{kind}/{}",
+            request.resource.repository.repository_name(),
+            request.resource.number
+        );
+        url.is_some_and(|url| url.to_ascii_lowercase().ends_with(&suffix))
     }
 }
 
@@ -565,25 +574,21 @@ impl GithubClient {
             validate_confirmation(&value, &request)?;
             return Ok(value);
         }
-        let (endpoint, conversation, parent_kind) = match request.mutation {
+        let (endpoint, conversation) = match request.mutation {
             ReviewMutation::ConversationCreate { .. } | ReviewMutation::ConversationEdit { .. } => {
-                (
-                    format!("{prefix}/issues/comments/{remote_id}"),
-                    true,
-                    "issues",
-                )
+                if request.resource.kind == RecoveryResourceKind::Issue {
+                    self.validate_review_write_at(request.clone()).await?;
+                }
+                (format!("{prefix}/issues/comments/{remote_id}"), true)
             }
             ReviewMutation::InlineCreate { .. }
             | ReviewMutation::InlineEdit { .. }
-            | ReviewMutation::ReplyCreate { .. } => (
-                format!("{prefix}/pulls/comments/{remote_id}"),
-                false,
-                "pulls",
-            ),
+            | ReviewMutation::ReplyCreate { .. } => {
+                (format!("{prefix}/pulls/comments/{remote_id}"), false)
+            }
             ReviewMutation::ReviewSubmit { .. } | ReviewMutation::PendingReviewCreate { .. } => (
                 format!("{prefix}/pulls/{number}/reviews/{remote_id}"),
                 false,
-                "pulls",
             ),
             _ => {
                 return Err(invalid(
@@ -599,9 +604,7 @@ impl GithubClient {
             ));
         };
         if record.id != Some(remote_id)
-            || record
-                .parent_url(conversation)
-                .is_none_or(|url| !url.ends_with(&format!("/{prefix}/{parent_kind}/{number}")))
+            || !record.belongs_to(&request, conversation)
             || record.actor() != Some(request.actor_node_id.as_str())
         {
             return Err(invalid(
@@ -1025,12 +1028,7 @@ impl GithubClient {
             }
             return Ok(());
         }
-        let issue = matches!(
-            request.mutation,
-            ReviewMutation::IssueEdit { .. }
-                | ReviewMutation::IssueAssigneeAdd { .. }
-                | ReviewMutation::IssueAssigneeRemove { .. }
-        );
+        let issue = request.resource.kind == RecoveryResourceKind::Issue;
         let parent: ReviewParent = remote_result(
             self.review_json_at(
                 &request,
@@ -1043,7 +1041,7 @@ impl GithubClient {
             )
             .await,
         )?;
-        if parent.number != Some(number) {
+        if parent.number != Some(number) || (issue && parent.pull_request.is_some()) {
             return Err(invalid("remote parent identity changed"));
         }
         let expected_node = match &request.mutation {
@@ -1054,7 +1052,7 @@ impl GithubClient {
             _ => request.parent_node_id.as_ref(),
         };
         if expected_node.is_some_and(|node_id| parent.node_id.as_ref() != Some(node_id)) {
-            return Err(invalid("pull request node identity changed"));
+            return Err(invalid("remote parent node identity changed"));
         }
         let commit = match &request.mutation {
             ReviewMutation::InlineCreate { commit_id, .. }
@@ -1094,13 +1092,7 @@ impl GithubClient {
                 )
                 .await,
             )?;
-            let parent_kind = if conversation { "issues" } else { "pulls" };
-            let expected_suffix = format!("/{prefix}/{parent_kind}/{number}");
-            if observed.id != Some(id)
-                || observed
-                    .parent_url(conversation)
-                    .is_none_or(|url| !url.ends_with(&expected_suffix))
-            {
+            if observed.id != Some(id) || !observed.belongs_to(&request, conversation) {
                 return Err(invalid("comment identity or parent changed"));
             }
             if owned && observed.actor() != Some(request.actor_node_id.as_str()) {
@@ -1756,6 +1748,13 @@ fn validate_confirmation(
                 return Err(changed());
             }
             match &request.mutation {
+                ReviewMutation::ConversationCreate { .. }
+                    if request.resource.kind == RecoveryResourceKind::Issue =>
+                {
+                    record.belongs_to(request, true)
+                        && record.node_id.as_ref().is_some_and(|id| !id.is_empty())
+                        && record.html_url.as_ref().is_some_and(|url| !url.is_empty())
+                }
                 ReviewMutation::InlineCreate {
                     path,
                     line,

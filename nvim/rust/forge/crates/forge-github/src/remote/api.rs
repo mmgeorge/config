@@ -27,6 +27,8 @@ pub use creation::CreationContext;
 mod detail;
 mod header;
 mod notification;
+pub mod project_change;
+pub mod projects;
 mod pull_request;
 mod review;
 mod review_mutation;

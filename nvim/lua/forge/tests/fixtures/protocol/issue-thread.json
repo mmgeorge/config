@@ -1,0 +1,499 @@
+{
+  "document": "issue-thread",
+  "revision": 0,
+  "block": [
+    {
+      "id": "region:title",
+      "text": [
+        "Title:       Original title"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 27
+              }
+            },
+            "capture": "ForgeStatusPath",
+            "priority": 100
+          }
+        ],
+        "editable_region": [
+          {
+            "id": "title",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 27
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:metadata",
+      "text": [
+        "owner/repo #7"
+      ],
+      "metadata": {
+        "target": [
+          {
+            "id": "issue:browse",
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            }
+          }
+        ],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeStatusRemote",
+            "priority": 90
+          }
+        ],
+        "editable_region": [],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Repo:        ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:author",
+      "text": [
+        "@author"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "Normal",
+            "priority": 90
+          }
+        ],
+        "editable_region": [],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Author:      ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "region:status",
+      "text": [
+        "Status:      Open"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 17
+              }
+            },
+            "capture": "ForgeStatusOpen",
+            "priority": 100
+          }
+        ],
+        "editable_region": [
+          {
+            "id": "status",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 17
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "region:assignees",
+      "text": [
+        "Assignees:   @keep, @remove"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 27
+              }
+            },
+            "capture": "Normal",
+            "priority": 100
+          }
+        ],
+        "editable_region": [
+          {
+            "id": "assignees",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 27
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "region:labels",
+      "text": [
+        "Labels:      bug"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 16
+              }
+            },
+            "capture": "Normal",
+            "priority": 100
+          }
+        ],
+        "editable_region": [
+          {
+            "id": "labels",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 16
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "region:milestone",
+      "text": [
+        "Milestone:   "
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          }
+        ],
+        "editable_region": [
+          {
+            "id": "milestone",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 13
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:activity",
+      "text": [
+        "September 9, 2026"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeStatusDate",
+            "priority": 90
+          }
+        ],
+        "editable_region": [],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Activity:    ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:body-gap",
+      "text": [
+        ""
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": []
+      }
+    },
+    {
+      "id": "issue:body-heading",
+      "text": [
+        "author · September 7, 2026"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": []
+      }
+    },
+    {
+      "id": "region:body",
+      "text": [
+        "exact\r",
+        "body",
+        ""
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": [
+          {
+            "id": "body",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 2,
+                "column": 0
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:comment:0:label",
+      "text": [
+        "reviewer · September 8, 2026 · edited"
+      ],
+      "metadata": {
+        "target": [
+          {
+            "id": "issue:comment:0:browse:42",
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            }
+          }
+        ],
+        "decoration": [],
+        "editable_region": []
+      }
+    },
+    {
+      "id": "issue:comment:0:body",
+      "text": [
+        "> See **the follow-up** for details about this change."
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [],
+        "editable_region": []
+      }
+    }
+  ]
+}

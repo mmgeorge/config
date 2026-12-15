@@ -5,7 +5,7 @@ use super::{ApiRequest, GithubClient, diagnostic, remote_result};
 use crate::model::{ConversationComment, IssueDetail};
 use crate::remote::{IssueDetailRequest, RemoteFailure, RemoteFailureKind};
 
-const DETAIL_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){id number title body url state createdAt updatedAt author{login} milestone{title} labels(first:100){pageInfo{hasNextPage endCursor} nodes{name}} assignees(first:100){pageInfo{hasNextPage endCursor} nodes{login}} projectItems(first:100){pageInfo{hasNextPage endCursor} nodes{project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}} comments(first:100){pageInfo{hasNextPage endCursor} nodes{body createdAt url author{login}}}}}}";
+const DETAIL_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){id number title body url state createdAt updatedAt lastEditedAt author{login} milestone{title} labels(first:100){pageInfo{hasNextPage endCursor} nodes{name}} assignees(first:100){pageInfo{hasNextPage endCursor} nodes{login}} projectItems(first:100){pageInfo{hasNextPage endCursor} nodes{project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}} comments(first:100){pageInfo{hasNextPage endCursor} nodes{databaseId viewerDidAuthor body createdAt lastEditedAt url author{login}}}}}}";
 
 #[derive(Deserialize)]
 struct IssueData {
@@ -47,6 +47,7 @@ struct DetailResponse {
     author: Option<Login>,
     created_at: String,
     updated_at: String,
+    last_edited_at: Option<String>,
     #[serde(deserialize_with = "nullable_connection")]
     labels: Connection<NamedValue>,
     #[serde(deserialize_with = "nullable_connection")]
@@ -87,9 +88,13 @@ struct ProjectStatus {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CommentResponse {
+    database_id: Option<u64>,
+    #[serde(default)]
+    viewer_did_author: bool,
     body: String,
     author: Option<Login>,
     created_at: String,
+    last_edited_at: Option<String>,
     url: String,
 }
 
@@ -184,7 +189,7 @@ impl GithubClient {
             &issue.id,
             "Issue",
             "comments",
-            "body createdAt url author{login}",
+            "databaseId viewerDidAuthor body createdAt lastEditedAt url author{login}",
             &mut issue.comments,
         )
         .await
@@ -276,12 +281,15 @@ fn decode_detail(
             ));
         }
         comments.push(ConversationComment {
+            editable_id: comment
+                .database_id
+                .filter(|id| *id > 0 && comment.viewer_did_author),
             body: comment.body,
             author: comment
                 .author
                 .map_or_else(String::new, |author| author.login),
             created_at: comment.created_at,
-            updated_at: String::new(),
+            updated_at: comment.last_edited_at.unwrap_or_default(),
             url: comment.url,
         });
     }
@@ -318,6 +326,7 @@ fn decode_detail(
             .map_or_else(String::new, |author| author.login),
         created_at: response.created_at,
         updated_at: response.updated_at,
+        body_edited: response.last_edited_at.is_some(),
         labels: response
             .labels
             .nodes

@@ -11,7 +11,7 @@ use forge_buffer::{
 use forge_github::{
     issue_store::IssueStore,
     model::GithubRepositoryId,
-    remote::{ChoiceField, IssueDetailRequest},
+    remote::{ChoiceField, IssueDetailRequest, ProjectChange},
 };
 use forge_protocol::message::{Request, Response};
 use serde::Deserialize;
@@ -21,6 +21,14 @@ use crate::runtime::ForgeRuntime;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum IssueRequest {
+    Projects {
+        repository: GithubRepositoryId,
+        number: u64,
+    },
+    ProjectChange {
+        repository: GithubRepositoryId,
+        change: ProjectChange,
+    },
     Choices {
         repository: GithubRepositoryId,
         field: ChoiceField,
@@ -46,6 +54,12 @@ enum IssueRequest {
         document: DocumentId,
         #[serde(default)]
         capture: Vec<RegionEdit>,
+    },
+    Reply {
+        document: DocumentId,
+        comment_id: Option<u64>,
+        body: String,
+        operation_id: String,
     },
     Refresh {
         document: DocumentId,
@@ -74,6 +88,16 @@ enum IssueRequest {
 
 pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Response> {
     Ok(match request.decode_params()? {
+        IssueRequest::Projects { repository, number } => Response::success(
+            request.id,
+            host.github_remote.projects(&repository, number).await?,
+        )?,
+        IssueRequest::ProjectChange { repository, change } => Response::success(
+            request.id,
+            host.github_remote
+                .project_change(&repository, change)
+                .await?,
+        )?,
         IssueRequest::Choices { repository, field } => Response::success(
             request.id,
             host.github_remote
@@ -118,6 +142,17 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
         IssueRequest::Save { document, capture } => {
             Response::success(request.id, host.issues.save(&document, capture).await?)?
         }
+        IssueRequest::Reply {
+            document,
+            comment_id,
+            body,
+            operation_id,
+        } => Response::success(
+            request.id,
+            host.issues
+                .comment(&document, comment_id, body, operation_id)
+                .await?,
+        )?,
         IssueRequest::Refresh { document } => {
             Response::success(request.id, host.issues.refresh(&document).await?)?
         }

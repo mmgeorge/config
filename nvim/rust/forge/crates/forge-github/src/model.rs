@@ -304,6 +304,9 @@ pub struct SnapshotRecovery {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IssueDetail {
     pub kind: String,
+    /// Only body edits count. GitHub also changes updatedAt for metadata and replies.
+    #[serde(default)]
+    pub body_edited: bool,
     pub node_id: String,
     pub repo: String,
     pub number: u64,
@@ -327,6 +330,9 @@ pub struct IssueDetail {
 /// Remote issue conversation content with a source URL for navigation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConversationComment {
+    /// REST comment ID when GitHub confirms the viewer wrote this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editable_id: Option<u64>,
     pub body: String,
     pub author: String,
     pub created_at: String,

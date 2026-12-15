@@ -112,6 +112,12 @@ function M.project_row(decoration, relative, row, length, prefix, fragment)
     return { column = (before and column or finish) + prefix, options = icon }
   end
   local padding = not continues and last.column == length and M.heading_padding(decoration.capture, decoration.priority)
+  if padding and fragment and fragment.fill_column then
+    -- An EOL overlay can spill onto the next line beside an inline frame.
+    -- Anchor the trailing heading cell like the frame's right border.
+    padding.virt_text_pos = nil
+    padding.virt_text_win_col = fragment.fill_column
+  end
   return {
     column = column + prefix,
     options = {

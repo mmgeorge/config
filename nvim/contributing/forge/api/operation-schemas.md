@@ -417,15 +417,34 @@ Select `operation = "open_diff"`. The native declaration is in [SessionSourceReq
 
 Producer: [nvim/lua/forge/source_document.lua:185](../../../../nvim/lua/forge/source_document.lua).
 
+## github.issue.document / IssueRequest / projects
+
+Send `operation = "projects"`, `repository` and the issue or PR `number`.
+The result has a `content_id` and a `projects` array. Each project has an `id`,
+`title`, optional membership `item_id` and `fields`. Each field has an `id`,
+`name`, `kind`, optional `value` and optional `options` with IDs and names.
+Kinds are `text`, `date`, `number`, `single_select`, `multi_select` and `iteration`.
+Values are strings, with choice IDs for selections and an array of IDs for multi-select.
+
+## github.issue.document / IssueRequest / project_change
+
+Send `operation = "project_change"`, `repository` and a `change` containing
+`action`, `content_id` and `project_id`. Actions other than `add` require
+`item_id`. Both `set` and `clear` require `field_id`. Only `set` supplies a
+`value` and requires the field `kind`. The result identifies the added,
+updated or removed item by `item_id`. Apply one change at a time.
+
 ## github.issue.document / IssueRequest / choices
 
-Issue and PR editors request field suggestions through [IssueRequest](../../../rust/forge/src/router/issue_routes.rs). The result contains the raw names or titles as a JSON array of strings.
+Issue and PR editors request repository suggestions through [IssueRequest](../../../rust/forge/src/router/issue_routes.rs). The result is a JSON array of strings. Labels, open milestones and base branches use their raw names or titles.
+
+`assignees` returns assignable user logins. `reviewers` returns collaborator logins followed by visible repository teams as `owner/slug`. Neither field includes a leading `@`. If GitHub denies team discovery, collaborator suggestions remain available. The request has no PR identity, so callers must exclude the PR author.
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"choices"` | Required discriminator |
 | `repository` | `GithubRepositoryId` | Required |
-| `field` | `ChoiceField` accepts `"labels"`, `"milestone"`, or `"base"` | Required |
+| `field` | `ChoiceField` accepts `"assignees"`, `"reviewers"`, `"labels"`, `"milestone"`, or `"base"` | Required |
 
 ## github.issue.document / IssueRequest / open
 
@@ -477,6 +496,20 @@ Select `operation = "save"`. The native declaration is in [IssueRequest](../../.
 | `capture` | `Vec<RegionEdit>` | Optional, declared default |
 
 Producer: [nvim/lua/github/issue_document.lua:247](../../../../nvim/lua/github/issue_document.lua).
+
+## github.issue.document / IssueRequest / reply
+
+The [issue editor](../../../../nvim/lua/github/issue_document.lua) sends [Reply](../../../rust/forge/src/router/issue_routes.rs) once per staged comment on explicit save, after field changes succeed. Send one comment at a time and stop on the first unconfirmed response.
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"reply"` | Required discriminator |
+| `comment_id` | Positive REST comment ID | Only for edits to a viewer-owned comment |
+| `document` | `DocumentId` | Required |
+| `body` | Nonblank string | Required |
+| `operation_id` | Unique GitHub recovery operation ID | Required |
+
+The result contains `outcome` (`confirmed`, `rejected`, or `uncertain`), optional `diagnostic` text and an optional `recovery` record. Refresh to read the conversation. Resolve uncertain dispatch through `resolve` with the captured operation ID. Never replay a comment on a missing response or an uncertain outcome.
 
 ## github.issue.document / IssueRequest / refresh
 

@@ -25,8 +25,12 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
+#[derive(Default)]
 struct Remote {
+    with_comment: bool,
     writes: AtomicUsize,
+    reads: AtomicUsize,
+    reply: Option<SaveOutcome>,
 }
 impl GithubRemote for Remote {
     fn read_actor(
@@ -70,11 +74,19 @@ impl GithubRemote for Remote {
         &self,
         _: IssueDetailRequest,
     ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteFailure>> + Send + '_>> {
-        Box::pin(async { Ok(detail()) })
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(if self.with_comment {
+                conversation()
+            } else {
+                detail()
+            })
+        })
     }
 }
 fn detail() -> IssueDetail {
     IssueDetail {
+        body_edited: false,
         kind: "issue".into(),
         node_id: "ISSUE_7".into(),
         repo: "owner/repo".into(),
@@ -126,6 +138,39 @@ impl GithubReviewWriteRemote for Remote {
         Box::pin(async move {
             assert_eq!(request.parent_node_id.as_deref(), Some("ISSUE_7"));
             self.writes.fetch_add(1, Ordering::SeqCst);
+            if let Some(outcome) = self.reply {
+                let body = match request.mutation {
+                    ReviewMutation::ConversationCreate { body } if !self.with_comment => body,
+                    ReviewMutation::ConversationEdit {
+                        comment_id: 42,
+                        body,
+                    } if self.with_comment => body,
+                    _ => panic!("unexpected comment operation"),
+                };
+                assert_eq!(body, "first\n\nsecond\n");
+                match outcome {
+                    SaveOutcome::Confirmed => {
+                        return ReviewMutationOutcome::Confirmed(ReviewReceipt::comment(
+                            forge_github::recovery::ConfirmedComment {
+                                id: 42,
+                                node_id: "COMMENT_42".into(),
+                                body,
+                                html_url: "https://github.com/owner/repo/issues/7#issuecomment-42"
+                                    .into(),
+                            },
+                            "ACTOR".into(),
+                        ));
+                    }
+                    SaveOutcome::Rejected => {
+                        return ReviewMutationOutcome::Rejected(RemoteFailure {
+                            source: None,
+                            kind: RemoteFailureKind::Unauthorized,
+                            message: "comments locked".into(),
+                        });
+                    }
+                    SaveOutcome::Uncertain => {}
+                }
+            }
             ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
                 source: None,
                 kind: RemoteFailureKind::Transport,
@@ -151,9 +196,7 @@ async fn issue_preview_uses_cached_conversation_without_replacing_open_editor() 
     let database = directory.path().join("issues.redb");
     let store = IssueStore::new(database, "owner/repo", Duration::from_secs(1)).unwrap();
     let repository = GithubRepositoryId::new("github.com", "owner", "repo").unwrap();
-    let remote = Arc::new(Remote {
-        writes: AtomicUsize::new(0),
-    });
+    let remote = Arc::new(Remote::default());
     let service =
         IssueDocumentService::new(GithubService::default(), EditBudget::default(), analysis());
     let editor = DocumentId("issue-editor".into());
@@ -193,18 +236,43 @@ async fn issue_preview_uses_cached_conversation_without_replacing_open_editor() 
     forge_test_support::protocol::assert_matches_recording("issue-preview.json", &preview);
 }
 
-/// Add a newer cache entry while the editor still owns its original snapshot.
-fn cache_conversation(store: &IssueStore) -> String {
+#[test]
+fn issue_thread_preserves_markdown_for_the_shared_card_renderer() {
+    let mut item = conversation();
+    item.comments[0].updated_at = "2026-09-09T00:00:00Z".into();
+    item.comments[0].body = "> See **the follow-up** for details about this change.".into();
+    let document = IssueDocument::new(
+        DocumentId("issue-thread".into()),
+        GithubRepositoryId::new("github.com", "owner", "repo").unwrap(),
+        item.node_id.clone(),
+        item,
+        EditBudget::default(),
+    )
+    .unwrap();
+    forge_test_support::protocol::assert_matches_recording(
+        "issue-thread.json",
+        &document.snapshot(),
+    );
+}
+
+fn conversation() -> IssueDetail {
     let mut item = detail();
     item.updated_at = "2026-09-08T00:00:00Z".into();
     item.comments_count = 1;
     item.comments.push(ConversationComment {
+        editable_id: Some(42),
         body: "See **the follow-up** for details about this change.".into(),
         author: "reviewer".into(),
         created_at: item.updated_at.clone(),
         updated_at: item.updated_at.clone(),
         url: "https://github.com/owner/repo/issues/7#issuecomment-1".into(),
     });
+    item
+}
+
+/// Add a newer cache entry while the editor still owns its original snapshot.
+fn cache_conversation(store: &IssueStore) -> String {
+    let item = conversation();
     let updated_at = item.updated_at.clone();
     let record = DetailRecord {
         repo: item.repo.clone(),
@@ -222,9 +290,7 @@ async fn unknown_issue_save_survives_restart_and_requires_explicit_nonreplay_rec
     let recovery_directory = directory.path().join("forge/recovery/github/v1");
     let database = directory.path().join("issues.redb");
     let repository = GithubRepositoryId::new("github.com", "owner", "repo").unwrap();
-    let remote = Arc::new(Remote {
-        writes: AtomicUsize::new(0),
-    });
+    let remote = Arc::new(Remote::default());
     let github = GithubService::default();
     github
         .configure_recovery(recovery_directory.clone())
@@ -299,6 +365,175 @@ async fn unknown_issue_save_survives_restart_and_requires_explicit_nonreplay_rec
     assert_eq!(remote.writes.load(Ordering::SeqCst), 1);
     assert!(restarted.save(&id, vec![]).await.is_err());
     assert!(restarted.close_collected(&id).await);
+}
+
+struct Conversation {
+    directory: tempfile::TempDir,
+    store: IssueStore,
+    repository: GithubRepositoryId,
+    remote: Arc<Remote>,
+    id: DocumentId,
+}
+
+impl Conversation {
+    fn new(outcome: SaveOutcome) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("issues.redb");
+        Self {
+            directory,
+            store: IssueStore::new(database, "owner/repo", Duration::from_secs(1)).unwrap(),
+            repository: GithubRepositoryId::new("github.com", "owner", "repo").unwrap(),
+            remote: Arc::new(Remote {
+                reply: Some(outcome),
+                ..Remote::default()
+            }),
+            id: DocumentId("issue-conversation".into()),
+        }
+    }
+
+    async fn open(&self) -> IssueDocumentService {
+        let github = GithubService::default();
+        github
+            .configure_recovery(self.directory.path().join("forge/recovery/github/v1"))
+            .unwrap();
+        let service = IssueDocumentService::new(github, EditBudget::default(), analysis());
+        service
+            .open(
+                self.id.clone(),
+                self.store.clone(),
+                self.repository.clone(),
+                7,
+                self.remote.clone(),
+            )
+            .await
+            .unwrap();
+        service
+    }
+}
+
+#[tokio::test]
+async fn editing_an_issue_comment_requires_a_viewer_owned_target() {
+    let mut conversation = Conversation::new(SaveOutcome::Confirmed);
+    Arc::get_mut(&mut conversation.remote).unwrap().with_comment = true;
+    let service = conversation.open().await;
+    for (id, expected) in [(43, SaveOutcome::Rejected), (42, SaveOutcome::Confirmed)] {
+        let result = service
+            .comment(
+                &conversation.id,
+                Some(id),
+                "first\n\nsecond\n".into(),
+                format!("edit-{id}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, expected);
+    }
+    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 1);
+    assert!(service.close_collected(&conversation.id).await);
+}
+
+#[tokio::test]
+async fn confirmed_issue_replies_retire_each_journal_and_invalidate_the_cached_conversation() {
+    let conversation = Conversation::new(SaveOutcome::Confirmed);
+    let service = conversation.open().await;
+    for operation in ["first", "second"] {
+        let reply = service
+            .reply(
+                &conversation.id,
+                "first\n\nsecond\n".into(),
+                operation.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.outcome, SaveOutcome::Confirmed);
+    }
+    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 2);
+    let reads = conversation.remote.reads.load(Ordering::SeqCst);
+    service
+        .preview(
+            DocumentId("picker".into()),
+            conversation.store.clone(),
+            IssueDetailRequest {
+                repository: conversation.repository.clone(),
+                number: 7,
+            },
+            Some(detail().updated_at),
+            WidthProfile::default(),
+            conversation.remote.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conversation.remote.reads.load(Ordering::SeqCst), reads + 1);
+    service.refresh(&conversation.id).await.unwrap();
+    assert!(service.close_collected(&conversation.id).await);
+}
+
+#[tokio::test]
+async fn rejected_issue_reply_keeps_field_edits_independent() {
+    let conversation = Conversation::new(SaveOutcome::Rejected);
+    let service = conversation.open().await;
+    let id = &conversation.id;
+    let empty = service
+        .reply(id, " \n".into(), "empty".into())
+        .await
+        .unwrap();
+    assert_eq!(empty.outcome, SaveOutcome::Rejected);
+    let reply = service
+        .reply(id, "first\n\nsecond\n".into(), "reply".into())
+        .await
+        .unwrap();
+    assert_eq!(reply.outcome, SaveOutcome::Rejected);
+    assert!(reply.diagnostic.unwrap().contains("comments locked"));
+    service.edit(edit(id, 0, 1, "new draft")).await.unwrap();
+    let blocked = service
+        .reply(id, "first\n\nsecond\n".into(), "other".into())
+        .await
+        .unwrap();
+    assert_eq!(blocked.outcome, SaveOutcome::Rejected);
+    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 1);
+    assert!(service.close_collected(id).await);
+}
+
+#[tokio::test]
+async fn uncertain_issue_reply_requires_resolution_after_restart_without_reposting() {
+    let conversation = Conversation::new(SaveOutcome::Uncertain);
+    let service = conversation.open().await;
+    let id = &conversation.id;
+    let body = "first\n\nsecond\n";
+    let reply = service
+        .reply(id, body.into(), "reply".into())
+        .await
+        .unwrap();
+    assert_eq!(reply.outcome, SaveOutcome::Uncertain);
+    assert!(service.close_collected(id).await);
+    let restarted = conversation.open().await;
+    let snapshot = restarted.snapshot(id).await.unwrap();
+    assert_eq!(snapshot.recovery.unwrap().capture.operation_id, "reply");
+    let blocked = restarted
+        .reply(id, body.into(), "other".into())
+        .await
+        .unwrap();
+    assert_eq!(blocked.outcome, SaveOutcome::Uncertain);
+    assert!(restarted.save(id, vec![]).await.is_err());
+    let result = restarted
+        .resolve(
+            id,
+            "reply".into(),
+            forge_github::review_mutation::RecoveryResolution::CloseUnknown,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.recovery.unwrap().state,
+        RecoveryPhase::UserClosedUnknown { .. }
+    ));
+    let closed = restarted
+        .reply(id, body.into(), "reply".into())
+        .await
+        .unwrap();
+    assert_eq!(closed.outcome, SaveOutcome::Rejected);
+    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 1);
+    assert!(restarted.close_collected(id).await);
 }
 
 fn analysis() -> Arc<forge_syntax::workers::AnalysisPool> {
@@ -452,6 +687,25 @@ fn invalid_issue_status_rejects_the_entire_capture() {
 
 /// A new field missing in a draft takes its remote value, preserving older unsaved work.
 #[test]
+fn restored_issue_body_leaves_heading_marks_to_the_thread_renderer() {
+    let mut editor = issue_document();
+    edit_document(&mut editor, "body", 0, 1, "# Heading\n\nParagraph");
+    let mut reopened = issue_document();
+    reopened
+        .restore_draft(&editor.draft_payload().unwrap())
+        .unwrap();
+    let snapshot = reopened.snapshot();
+    let body = snapshot
+        .block
+        .iter()
+        .find(|block| block.id.0 == "region:body")
+        .unwrap();
+    assert_eq!(body.text.wire_rows(), ["# Heading", "", "Paragraph"]);
+    assert!(body.metadata.decoration.is_empty());
+    assert!(body.metadata.conceal.is_empty());
+}
+
+#[test]
 fn three_field_issue_draft_restores_over_current_metadata() {
     let mut earlier = issue_document();
     edit_document(&mut earlier, "title", 0, 1, "Unsaved title");
@@ -466,20 +720,45 @@ fn three_field_issue_draft_restores_over_current_metadata() {
     let mut current = issue_document();
     current.restore_draft(&payload).unwrap();
     let snapshot = current.snapshot();
-    for (id, text) in [
-        ("region:title", "Unsaved title"),
-        ("region:status", "Open"),
-        ("region:labels", "bug"),
-        ("region:milestone", ""),
+    for (id, label, text) in [
+        ("region:title", "Title:", "Unsaved title"),
+        ("region:status", "Status:", "Open"),
+        ("region:labels", "Labels:", "bug"),
+        ("region:milestone", "Milestone:", ""),
     ] {
         let row = snapshot
             .block
             .iter()
             .find(|block| block.id.0 == id)
             .unwrap();
-        assert_eq!(row.text.wire_rows(), vec![text]);
-        assert_eq!(row.metadata.gutter.len(), 1);
+        assert_eq!(row.text.wire_rows(), [format!("{label:<13}{text}")]);
+        assert!(row.metadata.gutter.is_empty());
         assert_eq!(row.metadata.editable_region.len(), 1);
+        let range = &row.metadata.editable_region[0].range;
+        assert_eq!(range.start.column, 13);
+        assert_eq!(range.end.column, 13 + text.len());
+        assert_eq!(row.metadata.decoration[0].capture, "ForgeStatusLabel");
+        assert_eq!(row.metadata.decoration[0].range.end, range.start);
+    }
+}
+
+/// Inserting and clearing the first value must never move or replace the picker label.
+#[test]
+fn empty_issue_picker_accepts_multibyte_values_and_clears() {
+    let mut document = issue_document();
+    for (revision, value) in [(0, "été"), (1, "")] {
+        edit_document(&mut document, "milestone", revision, revision + 1, value);
+        let snapshot = document.snapshot();
+        let block = snapshot
+            .block
+            .iter()
+            .find(|block| block.id.0 == "region:milestone")
+            .unwrap();
+        assert_eq!(block.text.wire_rows(), [format!("Milestone:   {value}")]);
+        let range = &block.metadata.editable_region[0].range;
+        assert_eq!(range.start.column, 13);
+        assert_eq!(range.end.column, 13 + value.len());
+        assert_eq!(block.metadata.decoration[0].range.end, range.start);
     }
 }
 

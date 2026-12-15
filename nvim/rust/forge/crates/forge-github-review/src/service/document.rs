@@ -563,6 +563,17 @@ impl ReviewService {
                             continue;
                         }
                         if kind == super::ReviewSectionKind::Conversation {
+                            if let Some((_, node_id)) = item.detail.iter().find(|(key, _)| key == "node_id")
+                                && let Ok(database_id) = item.identity.parse::<u64>()
+                            {
+                                target.insert(
+                                    TargetId(format!("{identity}:edit")),
+                                    super::thread_projection::ReviewTarget::ConversationComment {
+                                        node_id: node_id.clone(),
+                                        database_id,
+                                    },
+                                );
+                            }
                             let mut summary = conversation_summary_block(
                                 format!("{identity}:summary"),
                                 &item,
@@ -1007,33 +1018,24 @@ fn region_block(
     width: &WidthProfile,
     link: &mut std::collections::BTreeMap<BlockId, Vec<forge_markdown::markdown::MarkdownLink>>,
 ) -> Result<BufferBlock> {
+    if let Some(block) = crate::header::scalar(
+        &region.region,
+        &region.text,
+        region.revision,
+        region.sequence,
+        region.editable,
+    )? {
+        link.insert(block.id.clone(), Vec::new());
+        return Ok(block);
+    }
     let identity = BlockId(format!("region:{}", region.region.0));
-    let scalar = match region.region.0.as_str() {
-        "title" => Some(("Title", "ForgeStatusPath")),
-        "reviewers" => Some(("Reviewers", "ForgeReviewPending")),
-        "status" => Some(("Status", status_capture(&region.text))),
-        "assignees" => Some(("Assignees", "Normal")),
-        "labels" => Some(("Labels", "Normal")),
-        "milestone" => Some(("Milestone", "ForgeStatusBranch")),
-        "base" => Some(("Base", "ForgeStatusBranch")),
-        _ => None,
-    };
-    let mut block = if let Some((name, capture)) = scalar {
-        link.insert(identity.clone(), Vec::new());
-        let mut block = header_row(name, &region.text, capture)?;
-        block.id = identity;
-        block
-    } else if !region.editable && region.region.0 != "body" {
+    if !region.editable && region.region.0 != "body" {
         return render_markdown(identity, &region.text, width, link);
-    } else {
-        let rendered = forge_markdown::markdown::MarkdownRenderer::source(
-            identity.clone(),
-            &region.text,
-            width,
-        )?;
-        link.insert(identity, rendered.link);
-        rendered.block
-    };
+    }
+    let rendered =
+        forge_markdown::markdown::MarkdownRenderer::source(identity.clone(), &region.text, width)?;
+    link.insert(identity, rendered.link);
+    let mut block = rendered.block;
     if region.editable {
         let end_row = block.text.row_count() - 1;
         block.metadata.editable_region.push(EditableRegion {
@@ -1710,16 +1712,7 @@ const HEADER_ROWS: [(&str, &str); 10] = [
     ("Activity", "activity"),
 ];
 
-/// Apply the lifecycle color without inserting icons into editable text.
-fn status_capture(value: &str) -> &'static str {
-    match value {
-        "Open" => "ForgeStatusOpen",
-        "Closed" | "Merged" => "ForgeStatusClosed",
-        _ => "ForgeStatusFetching",
-    }
-}
-
-/// Keep every scalar on one real row with its label in a presentation gutter.
+/// Render generated information and placeholders before the full metadata arrives.
 fn header_row(name: &str, value: &str, capture: &str) -> Result<BufferBlock> {
     let mut row = BufferBlock {
         id: BlockId(format!("overview:{name}")),
@@ -1797,7 +1790,7 @@ fn overview_blocks(
                 header_row(name, &author, "Normal")?
             }
             "Status" => {
-                let mut row = header_row(name, state, status_capture(state))?;
+                let mut row = header_row(name, state, crate::header::status_capture(state))?;
                 if mode == crate::review::ReviewMode::Overview
                     && state != "Merged"
                     && state != "Unavailable"

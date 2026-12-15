@@ -207,6 +207,7 @@
 
 ---@class ForgeKeymapConfig
 ---@field github table<string, string|string[]|false>
+---@field input_picker table<string, string|string[]|false>
 ---@field diff ForgeDiffKeymapConfig
 ---@field form ForgeFormKeymapConfig
 ---@field status ForgeStatusKeymapConfig
@@ -334,17 +335,31 @@ M.defaults = {
   },
   keymaps = {
     github = {
+      edit_message = "E",
+      choose = "<CR>",
       close = "q",
       browse = "b",
       preview = "<leader>gp",
       refresh = "R",
       recover = "<leader>r",
       review = "<leader>gv",
-      help = "<leader>g?",
+      help = "?",
       next_field = "]e",
       previous_field = "[e",
       toggle = "<Tab>",
       sync = "<C-s>",
+    },
+    input_picker = {
+      help = "?",
+      previous = { "k", "s" },
+      next = { "j", "t" },
+      up = { "<Up>", "<C-p>" },
+      down = { "<Down>", "<C-n>" },
+      search = { "/", "i", "u" },
+      choose = "<CR>",
+      apply = "<C-s>",
+      close = { "q", "<Esc>" },
+      cancel = "<C-c>",
     },
     diff = {
       toggle_visibility = "<leader>v",

@@ -571,9 +571,9 @@ return to the original buffer.
 | --- | --- | --- |
 | `oni` | `:GithubIssue` | Synced open issues in this repository |
 | `onr` | `:GithubReview` | Open PRs requesting your review across repositories |
-| `onp` | `:GithubPR` | Your open PRs across repositories |
+| `onp` | `:GithubPR` | Your open PRs in the current repository |
 
-Press `Tab` to switch between the current repository and **All**. For issues,
+In issues and review requests, `Tab` switches between the repository and **All**. For issues,
 **All** searches across repositories for open issues involving you. Press
 `/` to search the loaded rows. The lists show the most recent activity first
 within pinned and unpinned entries. Review decisions and CI results arrive
@@ -622,27 +622,42 @@ PRs and issues appear as `PR://<document>` and `Issue:///<document>` in the buff
 list. The issue winbar shows `Issue #<number>` when there is room beside the
 command hints.
 
-Move to a value and edit it directly. Empty fields place the cursor after
-the label. Labels sit outside the text, so `0` goes to the start of the value
-and yanking the line copies only the value. With the APT3 layout, use
-`s` and `t` to move up and down, `n` and `i` to move left and right, `u`
-to insert and `d` to append. Press Escape to
-leave Insert without saving. Type `:w` or press `<C-s>` to save the edited
-fields together. GitHub checks permissions on write.
+Press Enter anywhere on a header row, including its name, to open the input
+picker at the value column. Title opens with the current text ready to edit.
+For the other fields, type to filter. Move with the arrows or `<C-n>` and
+`<C-p>`. Escape enters Normal mode, where `j` and `k` or `t` and `s` move
+through results. Press `/` to resume filtering. Cancel with `<C-c>` or
+with `q` or Escape in Normal mode. In a choice list, press `p` in Normal mode
+to pin or unpin the highlighted option. Pinned matches appear first. Forge
+remembers pins locally per repository and field, even if you cancel the picker.
 
-Issues and Overview accept Title, Status, Assignees, Labels, Milestone and
-Description. Overview also accepts Base and Reviewers. Author, Repo, Head and
-Activity are read-only. Use Open or Closed for Status, or Draft on an open PR.
-Enter logins such as `@sam, @alex` and use `@owner/team` for team reviewers.
-Separate labels with commas and quote labels containing a comma. Clear an
-optional field by deleting its value. The active Review keeps PR metadata
-protected so saving a draft cannot publish metadata.
+Enter applies a title, status, milestone or PR base branch to the document.
+Choose No milestone to clear it. For labels, assignees and PR reviewers,
+Enter toggles the highlighted item. Selections survive filtering. Press
+`<C-s>` in the picker to apply the checked items to the document.
 
-Use `<C-l>` for suggestions, `<C-n>` and `<C-p>` to move, Enter to accept
-and `<C-e>` to dismiss. Type team reviewers in full. Changing assignees
-or review requests opens one confirmation on `<C-s>` or `:w`. Check the
-names, then press `y` to save everything or `q`, `n` or Escape to keep
-editing without sending any changes.
+The Projects row shows assigned project names. Press Enter to toggle projects
+and `<C-s>` to apply the list. Each selected project's inputs appear below.
+Press Enter on a field to choose options or an iteration, or enter text,
+a number or a date (`YYYY-MM-DD`). Clear a value by leaving it blank or
+clearing its selection. Save the document to publish the changes. With
+GitHub CLI, `read:project` permits viewing. Writes require `project` access.
+
+Press `E` on your GitHub message to edit it in the composer. Press `<C-s>`
+to finish the local edit. In issues, the description starts a single Markdown
+thread. Press `A` to compose a reply and `J` to discard a local reply or edit.
+Use `y` and `z` for the next and previous message and
+`Tab` to fold the thread. In the composer, `<C-s>` stages the text locally.
+Saving the issue publishes replies in order, after any field changes succeed.
+If delivery is uncertain, check GitHub before resolving it with `<leader>r`.
+
+In PR Overview, edit Description directly as Markdown. Author, Repo, Head and
+Activity are read-only. Active Review keeps PR metadata protected.
+
+Save all staged changes to GitHub with `<C-s>` in the document or `:w`.
+For assignment and review request changes, check the names in the confirmation
+and press `y` to save everything or `q`, `n` or Escape to keep editing.
+GitHub checks permissions on write.
 
 The default leader here is Space. These commands work from a field.
 
@@ -654,7 +669,7 @@ The default leader here is Space. These commands work from a field.
 | `R` | Refresh the document |
 | `<leader>r` | Resolve an uncertain write |
 | `<leader>gv` | Change PR view |
-| `<leader>g?` | Show commands |
+| `?` | Show commands |
 | `q` | Close the document |
 
 The editable PR and issue descriptions render as Markdown: heading markers,

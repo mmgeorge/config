@@ -86,6 +86,15 @@ Submission sends the verdict, the latest summary text, and the observed revision
 
 A submission with replies creates a private pending GitHub review, attaches its replies, and verifies the exact comment and reply membership before publishing. The host verifies the pull request, head, and actor before submission. The initial response and `gB` settle through the same path: a confirmed review clears the summary and draft comments, a proven rejection unlocks the intact draft, and an unknown outcome keeps it frozen. The stored draft commits before the journal is acknowledged. If GitHub confirmed but the local write failed, the delivery reports `settlement_failed`, and the next `batch.begin` retries settlement from the journal; a committed settlement whose acknowledgement failed is acknowledged only after the stored draft no longer names the operation. If the outcome is unknown, `gB` can link the published review after checking its membership. After an explicit close of the unknown outcome, submitting the same capture can resume its private pending review once GitHub proves which replies already belong to it.
 
+Overview adds Projects and each assigned project's inputs to the local comment
+projection after Activity. The host owns the underlying source positions.
+These inputs share the issue editor's pickers and save by project item ID.
+
+`E` opens a prefilled composer for an authored GitHub comment in Overview or
+a saved draft in Review. Overview keeps the edited body in the local capture
+until the document is saved. Review updates the draft for later submission.
+AI discussions keep their separate input and storage.
+
 ## Walkthrough
 
 A PR overview and its batched review share the same local AI discussions. Their

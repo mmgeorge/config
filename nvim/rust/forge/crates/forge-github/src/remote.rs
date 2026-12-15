@@ -11,6 +11,8 @@ use crate::pull_request::{
 
 mod api;
 pub use api::ReviewReceipt;
+pub use api::project_change::ProjectChange;
+pub use api::projects;
 pub(crate) use api::rest_prefix;
 pub use api::{CreationContext, GithubClient, PendingReviewExpected, ReviewSubmissionContext};
 
@@ -18,6 +20,10 @@ pub use api::{CreationContext, GithubClient, PendingReviewExpected, ReviewSubmis
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChoiceField {
+    /// Users GitHub lists as assignable in the repository.
+    Assignees,
+    /// Repository collaborators and visible teams with repository access.
+    Reviewers,
     /// Existing issue and pull request labels.
     Labels,
     /// Open milestones available for assignment.

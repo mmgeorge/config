@@ -1250,7 +1250,7 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
         rows.iter().filter(|row| row.starts_with("new ")).count(),
         180
     );
-    assert!(rows.contains(&"Newer local title"));
+    assert!(rows.contains(&"Title:       Newer local title"));
     assert!(rows.contains(&"Additional body row"));
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
 }
@@ -2450,13 +2450,13 @@ async fn editable_header() -> (Arc<TestRemote>, ReviewService, DocumentId) {
 async fn pr_metadata_projection_keeps_labels_outside_values_and_protects_batched_review() {
     let (_remote, service, document) = editable_header().await;
     let frame = review_frame(&service, &document).await;
-    for (region, text) in [
-        ("title", "Initial title"),
-        ("base", "main"),
-        ("labels", "bug"),
-        ("status", "Open"),
-        ("milestone", "v1"),
-        ("assignees", "@alice"),
+    for (region, label, text) in [
+        ("title", "Title:", "Initial title"),
+        ("base", "Base:", "main"),
+        ("labels", "Labels:", "bug"),
+        ("status", "Status:", "Open"),
+        ("milestone", "Milestone:", "v1"),
+        ("assignees", "Assignees:", "@alice"),
     ] {
         let row = frame
             .snapshot
@@ -2464,9 +2464,15 @@ async fn pr_metadata_projection_keeps_labels_outside_values_and_protects_batched
             .iter()
             .find(|block| block.id.0 == format!("region:{region}"))
             .unwrap();
-        assert_eq!(row.text.wire_rows(), [text]);
+        assert_eq!(row.text.wire_rows(), [format!("{label:<13}{text}")]);
         assert_eq!(row.metadata.editable_region[0].id.0, region);
-        assert!(!row.metadata.gutter.is_empty());
+        assert!(row.metadata.gutter.is_empty());
+        let range = &row.metadata.editable_region[0].range;
+        assert_eq!(range.start.column, 13);
+        assert_eq!(range.end.column, 13 + text.len());
+        assert_eq!(row.metadata.decoration[0].capture, "ForgeStatusLabel");
+        assert_eq!(row.metadata.decoration[0].range.end, range.start);
+        assert_eq!(&row.metadata.decoration[1].range, range);
     }
     service.begin_batched(&document).await.unwrap();
     let review = review_frame(&service, &document).await;
@@ -3323,6 +3329,22 @@ async fn reviewer_document(remote: &Arc<TestRemote>) -> (ReviewService, Document
         .await
         .unwrap();
     (service, opened.document)
+}
+
+#[tokio::test]
+async fn reviewer_picker_projects_only_users_and_teams_in_the_value_range() {
+    let remote = remote();
+    let (service, document) = reviewer_document(&remote).await;
+    change(&service, &document, "reviewers", "@bob @owner/core").await;
+    let frame = review_frame(&service, &document).await;
+    let reviewers = frame
+        .snapshot
+        .block
+        .iter()
+        .find(|block| block.id.0 == "region:reviewers")
+        .unwrap();
+    assert_eq!(reviewers.text.row(0), Some("Reviewers:   @bob @owner/core"));
+    assert_eq!(reviewers.metadata.editable_region[0].range.start.column, 13);
 }
 
 #[tokio::test]

@@ -72,9 +72,18 @@ M.specs = {
   { id = "submit", label = "submit", desc = "Submit review to GitHub", modes = "n", keymap = "review", views = { review = true } },
 }
 
+local toggle_pin = { id = "toggle_pin", label = "pin", desc = "Pin or unpin selected entry", modes = "n" }
+
 ---@type table<string, ForgeStatusCommandSpec[]>
 M.view_specs = {
   github = {
+    { id = "edit_message", label = "edit", desc = "Edit the selected GitHub message", modes = "n" },
+    { id = "ask", label = "reply", desc = "Compose an issue reply", keymap = "status", modes = { "n", "x" } },
+    { id = "comment", label = "edit", desc = "Edit the issue description or a local reply", keymap = "review" },
+    { id = "delete", label = "delete", desc = "Delete a local reply", keymap = "review" },
+    { id = "next_comment", label = "next", desc = "Next message", keymap = "review" },
+    { id = "prev_comment", label = "previous", desc = "Previous message", keymap = "review" },
+    { id = "choose", label = "choose", desc = "Edit the selected field" },
     { id = "next_field", label = "next", desc = "Next editable field" },
     { id = "previous_field", label = "previous", desc = "Previous editable field" },
     { id = "browse", label = "browse", desc = "Browse on GitHub" },
@@ -86,6 +95,19 @@ M.view_specs = {
     { id = "sync", label = "sync", desc = "Save issue", modes = { "n", "i" } },
     { id = "close", label = "close", desc = "Close document" },
     { id = "help", label = "help", desc = "Show document commands" },
+  },
+  input_picker = {
+    vim.tbl_extend("force", toggle_pin, { keymap = "picker" }),
+    { id = "help", label = "help", desc = "Show picker commands" },
+    { id = "previous", label = "previous", desc = "Previous choice" },
+    { id = "next", label = "next", desc = "Next choice" },
+    { id = "up", label = "up", desc = "Previous choice", modes = { "n", "i" } },
+    { id = "down", label = "down", desc = "Next choice", modes = { "n", "i" } },
+    { id = "search", label = "edit", desc = "Edit the input" },
+    { id = "choose", label = "select", desc = "Select or toggle this choice", modes = { "n", "i" } },
+    { id = "apply", label = "apply", desc = "Apply the selection", modes = { "n", "i" } },
+    { id = "close", label = "cancel", desc = "Cancel selection" },
+    { id = "cancel", label = "cancel", desc = "Cancel selection", modes = { "n", "i" } },
   },
   form = {
     { id = "save", label = "save", desc = "Save all form fields", modes = { "n", "i" } },
@@ -217,7 +239,7 @@ M.view_specs = {
     { id = "add_before", label = "add before", desc = "Add before selected entry", modes = "n" },
     { id = "add_after", label = "add after", desc = "Add after selected entry", modes = "n" },
     { id = "delete_entry", label = "delete", desc = "Delete selected entry", modes = "n" },
-    { id = "toggle_pin", label = "pin", desc = "Pin or unpin selected entry", modes = "n" },
+    toggle_pin,
     { id = "toggle_read", label = "read/unread", desc = "Mark read on GitHub or unread locally", modes = "n" },
     { id = "mark_done", label = "archive", desc = "Mark done on GitHub", modes = "n" },
     { id = "show_done", label = "archived", desc = "Switch between inbox and archived notifications", modes = "n" },

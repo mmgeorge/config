@@ -15,7 +15,9 @@ use forge_github::remote::{
 };
 use forge_github::review_mutation::ReviewerSelection;
 use forge_github::{
-    recovery::{RecoveryPhase, RecoveryResource, RecoveryResourceKind},
+    recovery::{
+        ConfirmedComment, RecoveryOperation, RecoveryPhase, RecoveryResource, RecoveryResourceKind,
+    },
     remote::{GithubRemote, RemoteFailure},
     review_mutation::{
         GithubReviewWriteRemote, RecoveryResolution, ReviewMutation, ReviewMutationOutcome,
@@ -229,6 +231,16 @@ impl GithubReviewWriteRemote for Remote {
                 })
             } else if milestone && call == 0 {
                 ReviewMutationOutcome::Confirmed(ReviewReceipt::milestone(55, "Release".into()))
+            } else if request.resource.kind == RecoveryResourceKind::Issue {
+                ReviewMutationOutcome::Confirmed(ReviewReceipt::comment(
+                    ConfirmedComment {
+                        id: 7,
+                        node_id: "COMMENT".into(),
+                        body: "exact\r\nbody".into(),
+                        html_url: "https://github.com/owner/repo/issues/1#issuecomment-7".into(),
+                    },
+                    request.actor_node_id,
+                ))
             } else {
                 ReviewMutationOutcome::Confirmed(ReviewReceipt::review(7, None, None))
             }
@@ -447,6 +459,84 @@ fn setup(wrong_actor: bool, uncertain: bool) -> (tempfile::TempDir, GithubServic
         uncertain,
     });
     (directory, service, remote)
+}
+
+#[tokio::test]
+async fn issue_conversation_requires_an_issue_identity_and_retains_the_confirmed_reply()
+-> Result<()> {
+    let (_directory, service, remote) = setup(false, false);
+    let mut capture = request();
+    capture.resource.kind = RecoveryResourceKind::Issue;
+    assert!(
+        service
+            .review_mutation(remote.clone(), capture.clone())
+            .await
+            .is_err()
+    );
+    capture.parent_node_id = Some("ISSUE".into());
+    for mutation in [
+        ReviewMutation::ConversationCreate { body: " \n".into() },
+        ReviewMutation::ReplyCreate {
+            body: "inline".into(),
+            parent_comment_id: 1,
+        },
+        ReviewMutation::ConversationDelete { comment_id: 7 },
+    ] {
+        let invalid = ReviewMutationRequest {
+            mutation,
+            ..capture.clone()
+        };
+        assert!(
+            service
+                .review_mutation(remote.clone(), invalid)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
+    service
+        .review_mutation(remote.clone(), capture.clone())
+        .await?;
+    let record = remote
+        .store
+        .inspect(&capture.resource)?
+        .context("missing issue reply")?;
+    assert_eq!(
+        record.capture.operation,
+        RecoveryOperation::ConversationCreate
+    );
+    assert_eq!(record.capture.submitted, capture);
+    let comment = record.state.confirmed_comment()?;
+    assert_eq!(comment.id, 7);
+    assert_eq!(comment.body, "exact\r\nbody");
+    assert!(remote.store.inspect(&request().resource)?.is_none());
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_issue_reply_survives_restart_without_reposting_on_save() -> Result<()> {
+    let (_directory, service, remote) = setup(false, true);
+    let mut capture = request();
+    capture.resource.kind = RecoveryResourceKind::Issue;
+    capture.parent_node_id = Some("ISSUE".into());
+    let record = service
+        .review_mutation(remote.clone(), capture.clone())
+        .await?;
+    assert!(matches!(record.state, RecoveryPhase::OutcomeUnknown { .. }));
+    drop(service);
+    let restarted = GithubService::default();
+    restarted.configure_recovery(remote.store.directory().into())?;
+    capture.operation_id = "operation-2".into();
+    assert!(
+        restarted
+            .review_mutation(remote.clone(), capture.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(remote.store.inspect(&capture.resource)?, Some(record));
+    Ok(())
 }
 
 #[tokio::test]

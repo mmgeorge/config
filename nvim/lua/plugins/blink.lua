@@ -273,7 +273,7 @@ return {
       -- Default list of enabled providers defined so that you can extend it
       -- elsewhere in your config, without redefining it, due to `opts_extend`
       sources = {
-        default = { 'lsp', 'path', 'custom_snippets', 'forge_reviewers', 'github_fields', 'github_issues', 'spell', 'harness_commands', 'harness_files' },
+        default = { 'lsp', 'path', 'custom_snippets', 'forge_reviewers', 'github_issues', 'spell', 'harness_commands', 'harness_files' },
         per_filetype = {
           ForgeHarnessInput = { 'harness_commands', 'harness_files' },
         },
@@ -335,12 +335,6 @@ return {
             name = "custom_snippets",
             min_keyword_length = 2,
             module = "snippet_source",
-          },
-          github_fields = {
-            name = "GitHub fields",
-            async = true,
-            min_keyword_length = 0,
-            module = "github.field_completion",
           },
           forge_reviewers = {
             name = "Reviewers",

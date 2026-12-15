@@ -96,6 +96,14 @@ impl PreparedIssueEdit<'_> {
 }
 
 impl IssueDocument {
+    /// Check that the current conversation includes this viewer-owned comment.
+    pub(crate) fn owns_comment(&self, id: u64) -> bool {
+        self.detail
+            .comments
+            .iter()
+            .any(|comment| comment.editable_id == Some(id))
+    }
+
     pub fn new(
         id: DocumentId,
         repository: GithubRepositoryId,
@@ -110,6 +118,7 @@ impl IssueDocument {
             detail,
             budget,
             WidthProfile::default(),
+            false,
         )
     }
 
@@ -121,6 +130,7 @@ impl IssueDocument {
         detail: IssueDetail,
         budget: EditBudget,
         width: WidthProfile,
+        preview: bool,
     ) -> Result<Self> {
         validate_detail(&repository, &node_id, &detail)?;
         let mut edits = EditStore::new(
@@ -137,7 +147,8 @@ impl IssueDocument {
             .into_iter()
             .map(|name| field_block(&edits, name))
             .collect::<Result<Vec<_>>>()?;
-        let projection = crate::issue_presentation::project(&detail, fields, &width)?;
+        let projection =
+            crate::issue_presentation::project_at_width(&detail, fields, &width, preview)?;
         Ok(Self {
             repository,
             number: detail.number,
@@ -362,11 +373,7 @@ impl IssueDocument {
                 .context("issue field block missing")?;
             replacement.push(forge_buffer::sequence::SequenceEdit {
                 range: index..index + 1,
-                block: vec![captured_block(
-                    RegionId(name.into()),
-                    edits.snapshot(&RegionId(name.into()))?,
-                    &self.width,
-                )?],
+                block: vec![field_block(&edits, name)?],
             });
         }
         self.buffer.edit_many(replacement)?;
@@ -451,8 +458,7 @@ impl IssueDocument {
         let changes = changed
             .iter()
             .map(|region| {
-                let block =
-                    captured_block(region.clone(), captured.snapshot(region)?, &self.width)?;
+                let block = field_snapshot_block(region.clone(), captured.snapshot(region)?)?;
                 let index = self
                     .buffer
                     .block_index(&block.id)
@@ -608,24 +614,21 @@ fn field_block(edits: &EditStore, name: &str) -> Result<BufferBlock> {
     let field = edits.snapshot(&region)?;
     field_snapshot_block(region, field)
 }
-/// Rebuild only the authored block in response to an explicit capture or draft restore.
-fn captured_block(
-    region: RegionId,
-    field: forge_buffer::edit::FieldSnapshot<'_>,
-    width: &WidthProfile,
-) -> Result<BufferBlock> {
-    let description = region.0 == "body";
-    let mut block = field_snapshot_block(region, field)?;
-    if description {
-        crate::issue_presentation::description(&mut block, width)?;
-    }
-    Ok(block)
-}
 
 fn field_snapshot_block(
     region: RegionId,
     field: forge_buffer::edit::FieldSnapshot<'_>,
 ) -> Result<BufferBlock> {
+    if region.0 != "body" {
+        return forge_github_review::header::scalar(
+            &region,
+            field.text,
+            field.revision,
+            field.sequence,
+            true,
+        )?
+        .context("unknown issue scalar");
+    }
     let text = BufferText::from_rows(field.text.split('\n'))?;
     let row = text
         .row_count()
@@ -638,23 +641,19 @@ fn field_snapshot_block(
             column: text.row(row).context("issue field row unavailable")?.len(),
         },
     };
-    let mut block = BufferBlock {
+    Ok(BufferBlock {
         id: BlockId(format!("region:{}", region.0)),
         text,
         metadata: BlockMetadata {
             editable_region: vec![EditableRegion {
-                id: region.clone(),
+                id: region,
                 revision: field.revision,
                 sequence: field.sequence,
                 range,
             }],
             ..BlockMetadata::default()
         },
-    };
-    if region.0 != "body" {
-        crate::issue_presentation::scalar(&mut block, &region.0)?;
-    }
-    Ok(block)
+    })
 }
 
 /// Present the same wire values on initial open, metadata refresh and draft restoration.

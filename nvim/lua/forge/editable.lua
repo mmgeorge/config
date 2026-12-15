@@ -402,9 +402,8 @@ function M.attach(state, buffer, region_ranges, options)
       if owner and policy then
         if policy.lock and owner ~= policy.lock.region then
           owner, message = nil, "Edit left the active field"
-        elseif policy.single_line(owner) and (new_rows ~= old_rows or
-          vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1]:find("\r", 1, true)) then
-          owner, message = nil, "This field takes one line"
+        elseif policy.controlled(owner) and policy.replacing ~= owner then
+          owner, message = nil, "Use the picker to change this field"
         end
       end
       if not owner then

@@ -24,6 +24,15 @@ pub fn project(
     fields: Vec<BufferBlock>,
     width: &WidthProfile,
 ) -> Result<IssueProjection> {
+    project_at_width(detail, fields, width, false)
+}
+
+pub(crate) fn project_at_width(
+    detail: &IssueDetail,
+    fields: Vec<BufferBlock>,
+    width: &WidthProfile,
+    preview: bool,
+) -> Result<IssueProjection> {
     width.validate()?;
     ensure!(
         fields.len() == crate::issue::ISSUE_FIELD.len(),
@@ -74,6 +83,32 @@ pub fn project(
         "ForgeStatusDate",
     )?);
     block.push(readonly("issue:body-gap", "")?);
+    // The thread renderer needs the original Markdown at the card's inner width.
+    if !preview {
+        block.push(readonly(
+            "issue:body-heading",
+            &message_heading(&detail.author, &detail.created_at, detail.body_edited),
+        )?);
+        block.push(take("body")?);
+        for (index, comment) in detail.comments.iter().enumerate() {
+            let edited = !comment.updated_at.is_empty() && comment.updated_at != comment.created_at;
+            let mut heading = readonly(
+                &format!("issue:comment:{index}:label"),
+                &message_heading(&comment.author, &comment.created_at, edited),
+            )?;
+            let destination = match comment.editable_id {
+                Some(id) => format!("issue:comment:{index}:browse:{id}"),
+                None => format!("issue:comment:{index}:browse"),
+            };
+            source_target(&mut heading, &destination, &comment.url, &mut target);
+            block.push(heading);
+            block.push(readonly(
+                &format!("issue:comment:{index}:body"),
+                &comment.body,
+            )?);
+        }
+        return Ok(IssueProjection { block, target });
+    }
     block.push(label("issue:body-label", "Description:")?);
     let mut body = take("body")?;
     description(&mut body, width)?;
@@ -201,30 +236,18 @@ pub fn project(
     Ok(IssueProjection { block, target })
 }
 
-/// Format a scalar's label on initial load, capture and draft restoration.
-pub(crate) fn scalar(block: &mut BufferBlock, name: &str) -> Result<()> {
-    let (label, capture) = match name {
-        "title" => ("Title", "ForgeStatusPath"),
-        "status" => (
-            "Status",
-            if block
-                .text
-                .row(0)
-                .is_some_and(|value| value.eq_ignore_ascii_case("open"))
-            {
-                "ForgeStatusOpen"
-            } else {
-                "ForgeStatusClosed"
-            },
-        ),
-        "labels" => ("Labels", "Normal"),
-        "assignees" => ("Assignees", "Normal"),
-        "milestone" => ("Milestone", "ForgeStatusBranch"),
-        _ => crate::error::bail!("unknown issue scalar {name}"),
-    };
-    header::label(block, label);
-    decorate_rows(block, capture);
-    Ok(())
+/// Format the original posting time independently of subsequent edits.
+fn message_heading(author: &str, created_at: &str, edited: bool) -> String {
+    let author = author.trim_start_matches('@');
+    let mut heading = if author.is_empty() { "ghost" } else { author }.to_owned();
+    if !created_at.is_empty() {
+        heading.push_str(" · ");
+        heading.push_str(&forge_buffer::presentation_time::relative(created_at));
+    }
+    if edited {
+        heading.push_str(" · edited");
+    }
+    heading
 }
 
 /// Reapply source decorations to a description whose authored text changed.

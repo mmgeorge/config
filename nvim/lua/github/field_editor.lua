@@ -1,5 +1,6 @@
 local editable = require("forge.editable")
-local gutter = require("forge.gutter")
+local picker = require("github.field_picker")
+local projects = require("github.projects")
 local keymaps = require("forge.shared.keymaps")
 local specs = require("forge.shared.command_specs")
 local M = {}
@@ -7,7 +8,9 @@ local namespace = vim.api.nvim_create_namespace("ForgeGithubFields")
 local editors = {}
 
 ---@class GithubFieldDocument
----@field replica { buffer: integer, namespace: integer, editable: table }
+---@field replica table
+---@field notice fun(message: string)
+---@field actor? string
 ---@field group integer
 ---@field saving? boolean|table
 ---@field save_pending? table
@@ -20,16 +23,76 @@ local editors = {}
 ---@field review_after_save? table
 ---@field submitted? table[]
 ---@field mode? string
+---@field replies? table[]
+---@field show_help? fun()
+---@field project_rows? table<integer, table>
+---@field project_saving? boolean
 
-local function current(state)
+---Keep project inputs in the same physical source as the conversation.
+---They have local identities and never become native editable regions.
+function M.project_rows(document, rows, parent)
+  document.project_rows = {}
+  for _, field in ipairs(projects.rows(document)) do
+    local row = #rows
+    if field.column then document.project_rows[row] = field end
+    local column = field.column or #field.text
+    rows[row + 1] = {
+      id = "project:" .. field.id, project_field = true, text = field.text,
+      block = parent.block, position = parent.position, canonical_row = parent.canonical_row,
+      source_line = parent.source_line, annotation_anchor = false,
+      segments = { { field.text:sub(1, column), field.dirty and "DiagnosticWarn" or "Title" } },
+    }
+  end
+end
+
+function M.load_projects(document)
+  if not document.repository or not document.number or not (document.thread or document.local_comment_view) then return end
+  projects.load(document, function()
+    if not document.active or not vim.api.nvim_buf_is_valid(document.replica.buffer) then return end
+    local view = document.thread and document.thread.view or document.local_comment_view
+    if view then require("forge.draft_comments").redraw(view) end
+  end)
+end
+
+function M.save_projects(document, done)
+  if not projects.dirty(document) then return false end
+  if document.saving or document.pending_operation or document.project_saving then
+    document.notice("Wait for the current save to finish")
+    return true
+  end
+  document.project_saving = true
+  projects.save(document, function(success)
+    document.project_saving = nil
+    if document.active then done(success) end
+  end)
+  return true
+end
+
+function M.current(state)
   if state.fault or not state.native then return end
   local cursor = vim.api.nvim_win_get_cursor(0)
   local position = { row = cursor[1] - 1, column = math.min(cursor[2], #vim.api.nvim_get_current_line()) }
-  return editable.guard_region(state, position, position)
+  local region = editable.guard_region(state, position, position)
+  if not picker.supports(region) then return region end
 end
 
-local function scalar(region)
-  return region and region ~= "body" and region ~= "review_summary" and not region:match("/body$")
+local function value(buffer, anchor)
+  return vim.api.nvim_buf_get_text(buffer, anchor.start.row, anchor.start.column,
+    anchor.finish.row, anchor.finish.column, {})[1]
+end
+
+---Stage a picker result or restore a captured draft through the native change observer.
+function M.replace(state, region, rows)
+  local native = state.native
+  local anchor = native.anchor[region]
+  local previous = vim.bo[native.buffer].modifiable
+  vim.bo[native.buffer].modifiable = true
+  state.policy.replacing = region
+  local ok, failure = pcall(vim.api.nvim_buf_set_text, native.buffer, anchor.start.row, anchor.start.column,
+    anchor.finish.row, anchor.finish.column, rows)
+  state.policy.replacing = nil
+  vim.bo[native.buffer].modifiable = previous
+  if not ok then error(failure) end
 end
 
 local function warn(message)
@@ -46,7 +109,7 @@ end, function(lines, phase, previous)
   local buffer = vim.api.nvim_get_current_buf()
   if phase == 1 or phase == -1 then
     local state = editors[buffer].replica.editable
-    local region = current(state)
+    local region = M.current(state)
     if not region then return false end
     state.policy.pasting = true
     pending = { buffer = buffer, window = vim.api.nvim_get_current_win(), tick = vim.b.changedtick,
@@ -61,19 +124,19 @@ end, function(lines, phase, previous)
   if paste.buffer ~= buffer or paste.window ~= vim.api.nvim_get_current_win()
     or paste.tick ~= vim.b.changedtick or not vim.deep_equal(paste.cursor, vim.api.nvim_win_get_cursor(0))
     or not editors[buffer] or paste.state ~= editors[buffer].replica.editable
-    or paste.region ~= current(paste.state) then return false end
+    or paste.region ~= M.current(paste.state) then return false end
   local text = table.concat(paste.parts)
-  if scalar(paste.region) and text:find("[\r\n]") then
-    warn("This field takes one line. Paste multiline text in Description.")
-    return false
-  end
   return previous(vim.split(text, "\n", { plain = true }), -1)
 end)
 
-local function jump(state, direction)
+local function jump(document, direction)
+  local state = document.replica.editable
   if not state.native then return end
   local positions = {}
   for _, anchor in pairs(state.native.anchor) do positions[#positions + 1] = anchor.start end
+  for row, field in pairs(document.project_rows or {}) do
+    positions[#positions + 1] = { row = row, column = field.column }
+  end
   if #positions == 0 then return end
   table.sort(positions, function(a, b) return direction * a.row < direction * b.row end)
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
@@ -86,7 +149,7 @@ local function jump(state, direction)
 end
 
 local function edges(state)
-  local region = current(state)
+  local region = M.current(state)
   if not region then return end
   local anchor = state.native.anchor[region]
   local cursor = vim.api.nvim_win_get_cursor(0)
@@ -98,7 +161,7 @@ end
 local function insert_keys(buffer, state, map)
   map("i", "<CR>", function()
     if vim.fn.pumvisible() == 1 and vim.fn.complete_info({ "selected" }).selected >= 0 then return "<C-y>" end
-    return scalar(current(state)) and "<Esc>" or "<CR>"
+    return "<CR>"
   end)
   for _, key in ipairs({ "<Left>", "<Right>", "<Up>", "<Down>", "<Del>", "<C-w>", "<C-u>" }) do
     map("i", key, function()
@@ -119,7 +182,6 @@ local function insert_keys(buffer, state, map)
   end)
   for _, key in ipairs({ "o", "O" }) do
     map("n", key, function()
-      if scalar(current(state)) then return warn("This field takes one line") end
       local _, first, last = edges(state)
       if key == "o" and last then return "A<CR>" end
       if key == "O" and first then return "0i<CR><Up>" end
@@ -177,13 +239,6 @@ local function normal_keys(buffer, state, map)
     vim.api.nvim_buf_set_text(buffer, first, column, last, anchor.finish.column, { "" })
     vim.api.nvim_win_set_cursor(0, { first + 1, 0 })
   end, { buffer = buffer })
-  vim.keymap.set("n", "<Plug>(ForgeGithubPutValue)", function()
-    local anchor = edges(state)
-    if not anchor then return end
-    local value = vim.fn.getreg(vim.v.register, 1, true)
-    if #value ~= 1 then return end
-    vim.api.nvim_buf_set_text(buffer, anchor.start.row, 0, anchor.finish.row, anchor.finish.column, value)
-  end, { buffer = buffer })
   for _, key in ipairs({ "dd", "cc" }) do
     map("n", key, function()
       local anchor = edges(state)
@@ -194,22 +249,6 @@ local function normal_keys(buffer, state, map)
       if last ~= anchor.finish.row then return key end
       if key == "cc" then return key end
       return "<Plug>(ForgeGithubDeleteLines)"
-    end)
-  end
-  for _, key in ipairs({ "p", "P", "gp", "gP" }) do
-    map("n", key, function()
-      local region = current(state)
-      if not region then return key end
-      local register = vim.v.register
-      local value = vim.fn.getreg(register, 1, true)
-      local linewise = vim.fn.getregtype(register) == "V"
-      if scalar(region) then
-        if #value > 1 then return warn("This field takes one line") end
-        if linewise then
-          return "<Plug>(ForgeGithubPutValue)"
-        end
-      end
-      return key
     end)
   end
   for _, key in ipairs({ "d", "c", "x", "s", "p", "P", "I", "A", "J", ">", "<lt>" }) do
@@ -226,10 +265,54 @@ local function normal_keys(buffer, state, map)
   end
 end
 
+---Resolve the entire row, including the label and padding before an empty value.
+---@param document GithubFieldDocument
+---@return boolean
+function M.pick(document)
+  if document.project_saving then return true end
+  local replica = document.replica
+  local state = replica.editable
+  if not state.native or state.fault or state.native.rejecting then return false end
+  local window = vim.api.nvim_get_current_win()
+  local row = vim.api.nvim_win_get_cursor(window)[1] - 1
+  local project = document.project_rows and document.project_rows[row]
+  if project then
+    projects.pick(document, project.id, { row = row, column = project.column })
+    return true
+  end
+  for region, anchor in pairs(state.native.anchor) do
+    if picker.supports(region) and anchor.start.row == row then
+      local original = value(replica.buffer, anchor)
+      local entry = state.region[region]
+      picker.open(document, region, anchor.start, original, function(text)
+        if text == original then return end
+        if not document.active or document.replica ~= replica or not state.native or state.fault
+          or state.native.rejecting or state.region[region] ~= entry or state.native.anchor[region] ~= anchor
+          or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_get_current_buf() ~= replica.buffer
+          or value(replica.buffer, anchor) ~= original then
+          warn("Field changed. Open the picker again.")
+          return
+        end
+        if text:find("[\r\n]") or region == "title" and vim.trim(text) == "" then
+          warn("Enter a valid single-line value")
+          return
+        end
+        local view = vim.fn.winsaveview()
+        M.replace(state, region, { text })
+        vim.fn.winrestview(view)
+        vim.bo[replica.buffer].modified = M.dirty(document) or document.replies ~= nil and #document.replies > 0
+      end)
+      return true
+    end
+  end
+  return false
+end
+
 ---Check a write against the current attachment, including queued paste and repair.
 ---@param document GithubFieldDocument
 ---@return boolean
 function M.can_save(document)
+  if document.project_saving then return false end
   local state = document.replica.editable
   if state.fault or not state.native or state.native.rejecting or state.policy and state.policy.pasting then
     warn(state.fault or "Finish the current edit before saving")
@@ -284,7 +367,7 @@ function M.confirm(document, proceed)
     if entry and anchor and (entry.pending or field and field.dirty) then
       local baseline = field and field.baseline or entry.baseline or ""
       local before = members(baseline)
-      local after = members(vim.api.nvim_buf_get_lines(replica.buffer, anchor.start.row, anchor.start.row + 1, true)[1])
+      local after = members(value(replica.buffer, anchor))
       differences(changes, region == "assignees" and "Assign " or "Request review from ", after, before)
       differences(changes, region == "assignees" and "Unassign " or "Remove review request for ", before, after)
     end
@@ -342,18 +425,16 @@ function M.discard(document)
         warn("Finish the active comment before switching views")
         return false
       end
-      restore[#restore + 1] = { start = anchor.start, finish = anchor.finish, text = entry.baseline }
+      restore[#restore + 1] = { region = region, start = anchor.start, text = entry.baseline }
     end
   end
   table.sort(restore, function(a, b) return a.start.row > b.start.row end)
-  local previous = vim.bo[replica.buffer].modifiable
-  vim.bo[replica.buffer].modifiable = true
   for _, field in ipairs(restore) do
-    vim.api.nvim_buf_set_text(replica.buffer, field.start.row, field.start.column,
-      field.finish.row, field.finish.column, vim.split(field.text, "\n", { plain = true }))
+    M.replace(state, field.region, vim.split(field.text, "\n", { plain = true }))
   end
-  vim.bo[replica.buffer].modifiable = previous
-  return not editable.suspend_generated_text(state)
+  if editable.suspend_generated_text(state) then return false end
+  if projects.dirty(document) then projects.discard(document) end
+  return true
 end
 
 ---Install cursor ownership and native text editing for a document lifetime.
@@ -361,8 +442,8 @@ end
 function M.attach(document)
   local replica = document.replica
   local buffer, state = replica.buffer, replica.editable
-  local policy = { namespace = replica.namespace, single_line = scalar,
-    saving = function() return document.saving or document.save_pending or document.pending_operation end }
+  local policy = { namespace = replica.namespace, controlled = picker.supports,
+    saving = function() return document.saving or document.project_saving or document.save_pending or document.pending_operation end }
   state.policy = policy
   editors[buffer] = document
   local group = vim.api.nvim_create_augroup("ForgeGithubFields" .. buffer, { clear = true })
@@ -373,12 +454,8 @@ function M.attach(document)
     editors[buffer] = nil
     if pending and pending.buffer == buffer then pending = nil end
   end)
-  listen({ "CursorMoved", "BufWinEnter", "WinEnter", "ModeChanged", "TextChanged" }, function()
-    gutter.focus_empty_value(replica)
-  end)
-  listen({ "WinLeave", "BufLeave" }, function() gutter.release_blank(replica) end)
   listen("InsertEnter", function()
-    local region = current(state)
+    local region = M.current(state)
     if region then policy.lock = { region = region, window = vim.api.nvim_get_current_win() } end
   end)
   listen({ "InsertLeave", "WinLeave", "BufLeave" }, function() policy.lock = nil end)
@@ -387,7 +464,7 @@ function M.attach(document)
   end)
   listen("CursorMovedI", function()
     local lock = policy.lock
-    if lock and (lock.window ~= vim.api.nvim_get_current_win() or lock.region ~= current(state)) then
+    if lock and (lock.window ~= vim.api.nvim_get_current_win() or lock.region ~= M.current(state)) then
       policy.lock = nil
       vim.cmd.stopinsert()
     end
@@ -403,42 +480,41 @@ function M.attach(document)
   normal_keys(buffer, state, map)
 end
 
----Get the current editor and its writable field for repository completions.
----@return GithubFieldDocument?, string?
-function M.focus()
-  local document = editors[vim.api.nvim_get_current_buf()]
-  if document then return document, current(document.replica.editable) end
-end
-
 ---Bind document commands using the common command spec and configured keys.
 ---@param document GithubFieldDocument
 ---@param actions table<string, function>
 ---@return ForgeCommandBindings
 function M.bind(document, actions)
   local function move(direction)
-    jump(document.replica.editable, direction)
-    gutter.focus_empty_value(document.replica)
+    jump(document, direction)
   end
   actions.next_field = function() move(1) end
   actions.previous_field = function() move(-1) end
   local bindings
   actions.help = function()
     local rows = vim.list_extend({}, bindings.binding)
-    if document.commands then vim.list_extend(rows, document.commands.binding) end
+    if document.commands then
+      local present = {}
+      for _, binding in ipairs(rows) do present[binding.spec.id] = true end
+      for _, binding in ipairs(document.commands.binding) do
+        if not present[binding.spec.id] then rows[#rows + 1] = binding end
+      end
+    end
     keymaps.show_bindings_help(rows, "GitHub document")
   end
+  document.show_help = actions.help
   bindings = keymaps.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
   return bindings
 end
 
----Style only the changed field. Labels are outside the buffer text.
+---Style only the changed field.
 ---@param document GithubFieldDocument
 ---@return boolean
 function M.dirty(document)
   local replica = document.replica
   local state = replica.editable
   if not state.native or state.native.rejecting then return vim.bo[replica.buffer].modified end
-  local modified = false
+  local modified = projects.dirty(document) or document.project_saving == true
   vim.api.nvim_buf_clear_namespace(replica.buffer, namespace, 0, -1)
   local dirty = {}
   for _, field in ipairs(document.fields or {}) do

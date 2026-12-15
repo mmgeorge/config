@@ -326,9 +326,7 @@ function M.editable_region(state)
   local replica = state.replica
   if not replica or not replica.editable.native or replica.editable.fault
     or vim.api.nvim_get_current_buf() ~= replica.buffer then return nil end
-  local cursor = vim.api.nvim_win_get_cursor(0)
-  local position = { row = cursor[1] - 1, column = math.min(cursor[2], #vim.api.nvim_get_current_line()) }
-  return editable.guard_region(replica.editable, position, position)
+  return field_editor.current(replica.editable)
 end
 
 ---@param state table
@@ -336,7 +334,6 @@ function M.sync_editing(state)
   if not state.active or not state.replica or vim.api.nvim_get_current_buf() ~= state.replica.buffer then return end
   local region = M.editable_region(state)
   vim.bo[state.replica.buffer].modifiable = region ~= nil
-  vim.b[state.replica.buffer].forge_reviewer_input = region == "reviewers"
   if state.commands then state.commands.sync_editing() end
 end
 
@@ -371,7 +368,11 @@ end
 function M.sync_dirty(state)
   local replica = state.replica
   if not replica or not replica.editable.native or not state.fields then return end
-  vim.bo[replica.buffer].modified = field_editor.dirty(state) or state.parked_review_summary ~= nil
+  local dirty = field_editor.dirty(state) or state.parked_review_summary ~= nil
+  for _, comment in pairs(state.comment_by_region or {}) do
+    if comment.dirty or comment.uncertain then dirty = true break end
+  end
+  vim.bo[replica.buffer].modified = dirty
 end
 
 function M.refresh(state, callback)
@@ -636,7 +637,8 @@ function M.activate(state, action, intent, location, gap_done)
   if not vim.deep_equal(pending.cursor, vim.api.nvim_win_get_cursor(state.window)) then return false end
   local captured, failure = input.capture(state.replica, state.view, pending.action or "activate", location)
   if not captured then if failure then failed(state, failure) end return false end
-  if not captured.target and captured.action ~= "browse" and not captured.action:match("^toggle_") and not captured.action:match("^source_") then return false end
+  if not captured.target and captured.action ~= "browse" and captured.action ~= "edit_message"
+    and not captured.action:match("^toggle_") and not captured.action:match("^source_") then return false end
   state.action_running = true
   local action_started = vim.uv.hrtime()
   request(state, rpc.github.review_document_input_apply, { input = captured, directory = state.directory }, function(delivery, action_failure)
@@ -670,7 +672,24 @@ function M.activate(state, action, intent, location, gap_done)
     if delivery.effect and delivery.effect ~= vim.NIL and not is_compose_effect(delivery.effect) then
       state.effect_pending = delivery.effect
     end
-    if delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment, true) end
+    if captured.action == "edit_message" and type(delivery.comment) == "table" then
+      local comment = delivery.comment
+      local prefix = captured.block:match("^(.+):[^:]+$")
+      state.comment_by_region[comment.region] = comment
+      state.message_regions[prefix] = comment.region
+      local function compose(ok)
+        if not ok or not state.active or state.mode ~= "overview" or vim.api.nvim_get_current_win() ~= state.window
+          or vim.api.nvim_get_current_buf() ~= state.replica.buffer then return end
+        local selected = require("forge.review_comments").selected(state)
+        if selected and selected.comment == comment.comment then
+          require("forge.review_comments").edit_published(state, selected)
+        end
+      end
+      if state.refresh_pending then
+        state.refresh_waiter = state.refresh_waiter or {}
+        table.insert(state.refresh_waiter, compose)
+      else compose(true) end
+    elseif delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment, true) end
     if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then failed(state, delivery.diagnostic) end
     if delivery.refresh == true then M.read_section(state, "overview") end
     local regroup = false
@@ -973,7 +992,6 @@ load_actor = function(state)
       return
     end
     state.actor = actor.login
-    vim.b[state.replica.buffer].forge_reviewer_actor = actor.login
     settled(state)
   end)
 end
@@ -1001,6 +1019,31 @@ function M.reconcile_save(state)
   end)
 end
 
+-- Each comment owns a separate remote mutation. Capture the whole batch before
+-- starting the first request so later typing stays local.
+local function save_comments(state, finish)
+  local commands = {}
+  local edit = state.replica.editable
+  for _, region in ipairs(vim.fn.sort(vim.tbl_keys(state.comment_by_region or {}))) do
+    local comment = state.comment_by_region[region]
+    local field = edit.region[region]
+    if comment.viewer_did_author and not comment.deleted and (comment.dirty or field and field.pending) then
+      commands[#commands + 1] = { id = comment.comment, capture = editable.capture_draft(edit, { [region] = true }) }
+    end
+  end
+  if #commands == 0 then return false end
+  if state.comment_running or state.pending_operation then return true end
+  local function submit(index)
+    local item = commands[index]
+    if not item then return finish() end
+    M.comment(state, { operation = "save", comment = item.id, action = "save" }, function(_, failure)
+      if not failure then submit(index + 1) end
+    end, item.capture)
+  end
+  submit(1)
+  return true
+end
+
 --- Save PR fields in Overview, or the review summary locally in Review.
 ---@param state table
 ---@param confirmed? boolean
@@ -1014,6 +1057,10 @@ function M.save(state, confirmed)
   local submitted = { kind = "save", text = {} }
   if not field_editor.can_save(state) then return end
   if not confirmed and field_editor.confirm(state, function() M.save(state, true) end) then return end
+  if field_editor.save_projects(state, function(success)
+    M.sync_dirty(state)
+    if success and (vim.bo[state.replica.buffer].modified or state.review_after_save) then M.save(state, true) end
+  end) then return end
   local selected = {}
   for _, field in ipairs(state.fields or {}) do
     local anchor = state.replica.editable.native.anchor[field.region]
@@ -1025,6 +1072,12 @@ function M.save(state, confirmed)
   end
   state.editing_region = nil
   submitted.capture = editable.capture_draft(state.replica.editable, selected)
+  if save_comments(state, function()
+    if #submitted.capture > 0 or state.review_after_save
+      or vim.iter(state.fields or {}):any(function(field) return field.dirty end) then
+      queue_operation(state, submitted)
+    end
+  end) then return end
   if not state.saving or not vim.deep_equal(submitted, state.saving) or state.pending_operation then
     queue_operation(state, submitted)
   end
@@ -1089,7 +1142,7 @@ end
 function M.begin_batched(state, callback)
   if not state.active or not state.document or state.batched_running or state.overview_requested then return false end
   if state.mode == "overview" and state.replica and field_editor.dirty(state) then
-    if state.saving or state.pending_operation then
+    if state.saving or state.project_saving or state.pending_operation then
       failed(state, "Wait for the current write before starting Review")
       return false
     end
@@ -1466,7 +1519,7 @@ function M.add_comment(state, callback)
   return require("forge.review_comments").compose(state, save_draft_from_composer(state))
 end
 
-function M.comment(state, command, callback)
+function M.comment(state, command, callback, submitted)
   if not state.active or not state.document or not state.replica then return false end
   local recovering = command and command.operation == "recover"
   local pending
@@ -1481,7 +1534,7 @@ function M.comment(state, command, callback)
       end
     end
     local saving = command.operation == "save"
-    local capture = saving and editable.capture_draft(state.replica.editable, selected) or {}
+    local capture = submitted or saving and editable.capture_draft(state.replica.editable, selected) or {}
     queue_operation(state, { kind = "comment", command = vim.deepcopy(command), callback = callback, capture = capture })
   end
   pending = pending or state.pending_operation
@@ -1496,22 +1549,26 @@ function M.comment(state, command, callback)
   end
   request(state, rpc.github.review_document_comment, { document = state.document, command = pending.command, capture = capture },
     function(delivery, failure)
-    if delivery then editable.saved_capture(state.replica.editable, capture) end
     state.comment_running = false
     if not failure and type(delivery) ~= "table" then failure = "Missing native comment delivery" end
     if not failure and recovering and (type(delivery.snapshot) ~= "table"
       or type(delivery.snapshot.region) ~= "string") then failure = "Missing native comment recovery snapshot" end
-    if not failure and delivery.patch and delivery.patch ~= vim.NIL then
-      local applied = buffer.apply_patch(state.replica, delivery.patch)
-      if applied.kind == "Deferred" then state.refresh_pending = true
-      elseif applied.kind ~= "Applied" then failure = applied.reason or applied.kind end
-    end
-    if failure then failed(state, failure) end
     if not failure and delivery.snapshot and delivery.snapshot ~= vim.NIL
       and type(delivery.snapshot.region) == "string" then
+      editable.saved_capture(state.replica.editable, capture, { delivery.snapshot })
       state.comment_by_region = state.comment_by_region or {}
       state.comment_by_region[delivery.snapshot.region] = vim.deepcopy(delivery.snapshot)
+      local remote = delivery.remote
+      if type(remote) == "table" and (remote.outcome == "rejected" or remote.outcome == "outcome_unknown") then
+        failure = remote.message or "GitHub did not confirm the comment change"
+      end
+    elseif not failure then
+      failure = "Missing native comment snapshot"
     end
+    if not failure and delivery.patch and delivery.patch ~= vim.NIL then
+      if not apply_patches(state, { delivery.patch }) then failure = "Could not apply the comment update" end
+    end
+    if failure then failed(state, failure) end
     notify_operation(state, pending.callback, delivery, failure)
     M.sync_editing(state)
     M.sync_dirty(state)
@@ -1703,9 +1760,7 @@ function M.rebind(state, callback)
           for _, captured in ipairs(capture) do
             local anchor = state.replica.editable.native.anchor[captured.region]
             if anchor then
-              vim.bo[retained_buffer].modifiable = true
-              vim.api.nvim_buf_set_text(retained_buffer, anchor.start.row, anchor.start.column,
-                anchor.finish.row, anchor.finish.column, vim.split(captured.text, "\n", { plain = true }))
+              field_editor.replace(state.replica.editable, captured.region, vim.split(captured.text, "\n", { plain = true }))
             end
           end
           state.fields, state.save_uncertain = delivery.field or opened.field, opened.uncertain == true
@@ -2017,10 +2072,15 @@ function M.open(options)
         elseif location and location.target and closed ~= true then M.activate(state, "expand") end
       end,
       handler = {
+        help = function()
+          if state.show_help then state.show_help() end
+        end,
         toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
         toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
         refresh = function() M.refresh(state) end,
-        open = function() M.activate(state, "open") end,
+        open = function()
+          if not field_editor.pick(state) then M.activate(state, "open") end
+        end,
         browse = function(visual)
           if visual or not browse_reference(state) then M.activate(state, "browse") end
         end,
@@ -2028,9 +2088,7 @@ function M.open(options)
         ask = function(visual) require("forge.review_comments").ask(state, visual) end,
         reply = function() if not M.reply_comment(state) then M.refresh(state) end end,
         comment = function() M.add_comment(state) end,
-        sync = function()
-          if not M.save_comment(state, "save") then M.save(state) end
-        end,
+        sync = function() M.save(state) end,
         delete = function()
           if state.discussion_cards and state.discussion_cards.archive_at_cursor(vim.api.nvim_get_current_win()) then return end
           if state.mode == "batched" then M.delete_draft(state) else M.save_comment(state, "delete") end
@@ -2055,9 +2113,24 @@ function M.open(options)
       else M.reconcile_lifecycle(state) end
     end
     state.field_bindings = field_editor.bind(state, {
+      edit_message = function()
+        local comments = require("forge.review_comments")
+        if comments.selected_draft(state) then M.add_comment(state) return end
+        local comment = comments.selected(state)
+        if state.mode ~= "overview" then return end
+        if comment then return comments.edit_published(state, comment) end
+        local cursor = vim.api.nvim_win_get_cursor(state.window)
+        local location = state.replica.decoration_location(cursor[1] - 1)
+        if location and (location.block:match("^section:Conversation:%x+:") or location.block:match("^thread:%x+:%x+:")) then
+          M.activate(state, "edit_message")
+        end
+      end,
       browse = function() if not browse_reference(state) then M.activate(state, "browse") end end,
       close = function() M.close(state) end,
-      refresh = function() M.refresh(state) end,
+      refresh = function()
+        field_editor.load_projects(state)
+        M.refresh(state)
+      end,
       recover = recover,
       review = function()
         if state.mode == "batched" then
@@ -2070,6 +2143,7 @@ function M.open(options)
       { buffer = state.replica.buffer, desc = "Resolve review submission" })
     M.refresh(state, function(rendered)
       if rendered then
+        field_editor.load_projects(state)
         load_initial_sections(state)
         if state.save_uncertain then M.reconcile_save(state) end
       end

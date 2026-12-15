@@ -5,7 +5,7 @@
     {
       "id": "region:title",
       "text": [
-        "Original title"
+        "Title:       Original title"
       ],
       "metadata": {
         "target": [],
@@ -17,12 +17,26 @@
                 "column": 0
               },
               "end": {
-                "row": 1,
-                "column": 0
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 27
               }
             },
             "capture": "ForgeStatusPath",
-            "priority": 90
+            "priority": 100
           }
         ],
         "editable_region": [
@@ -33,29 +47,13 @@
             "range": {
               "start": {
                 "row": 0,
-                "column": 0
+                "column": 13
               },
               "end": {
                 "row": 0,
-                "column": 14
+                "column": 27
               }
             }
-          }
-        ],
-        "gutter": [
-          {
-            "placement": "inline",
-            "position": {
-              "row": 0,
-              "column": 0
-            },
-            "chunk": [
-              {
-                "text": "Title:       ",
-                "capture": "ForgeStatusLabel"
-              }
-            ],
-            "priority": 110
           }
         ]
       }
@@ -161,7 +159,7 @@
     {
       "id": "region:status",
       "text": [
-        "Open"
+        "Status:      Open"
       ],
       "metadata": {
         "target": [],
@@ -173,12 +171,26 @@
                 "column": 0
               },
               "end": {
-                "row": 1,
-                "column": 0
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 17
               }
             },
             "capture": "ForgeStatusOpen",
-            "priority": 90
+            "priority": 100
           }
         ],
         "editable_region": [
@@ -189,29 +201,13 @@
             "range": {
               "start": {
                 "row": 0,
-                "column": 0
+                "column": 13
               },
               "end": {
                 "row": 0,
-                "column": 4
+                "column": 17
               }
             }
-          }
-        ],
-        "gutter": [
-          {
-            "placement": "inline",
-            "position": {
-              "row": 0,
-              "column": 0
-            },
-            "chunk": [
-              {
-                "text": "Status:      ",
-                "capture": "ForgeStatusLabel"
-              }
-            ],
-            "priority": 110
           }
         ]
       }
@@ -219,7 +215,7 @@
     {
       "id": "region:assignees",
       "text": [
-        "@keep, @remove"
+        "Assignees:   @keep, @remove"
       ],
       "metadata": {
         "target": [],
@@ -231,12 +227,26 @@
                 "column": 0
               },
               "end": {
-                "row": 1,
-                "column": 0
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 27
               }
             },
             "capture": "Normal",
-            "priority": 90
+            "priority": 100
           }
         ],
         "editable_region": [
@@ -247,29 +257,13 @@
             "range": {
               "start": {
                 "row": 0,
-                "column": 0
+                "column": 13
               },
               "end": {
                 "row": 0,
-                "column": 14
+                "column": 27
               }
             }
-          }
-        ],
-        "gutter": [
-          {
-            "placement": "inline",
-            "position": {
-              "row": 0,
-              "column": 0
-            },
-            "chunk": [
-              {
-                "text": "Assignees:   ",
-                "capture": "ForgeStatusLabel"
-              }
-            ],
-            "priority": 110
           }
         ]
       }
@@ -277,7 +271,7 @@
     {
       "id": "region:labels",
       "text": [
-        "bug"
+        "Labels:      bug"
       ],
       "metadata": {
         "target": [],
@@ -289,12 +283,26 @@
                 "column": 0
               },
               "end": {
-                "row": 1,
-                "column": 0
+                "row": 0,
+                "column": 13
+              }
+            },
+            "capture": "ForgeStatusLabel",
+            "priority": 110
+          },
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 13
+              },
+              "end": {
+                "row": 0,
+                "column": 16
               }
             },
             "capture": "Normal",
-            "priority": 90
+            "priority": 100
           }
         ],
         "editable_region": [
@@ -305,29 +313,13 @@
             "range": {
               "start": {
                 "row": 0,
-                "column": 0
+                "column": 13
               },
               "end": {
                 "row": 0,
-                "column": 3
+                "column": 16
               }
             }
-          }
-        ],
-        "gutter": [
-          {
-            "placement": "inline",
-            "position": {
-              "row": 0,
-              "column": 0
-            },
-            "chunk": [
-              {
-                "text": "Labels:      ",
-                "capture": "ForgeStatusLabel"
-              }
-            ],
-            "priority": 110
           }
         ]
       }
@@ -335,7 +327,7 @@
     {
       "id": "region:milestone",
       "text": [
-        ""
+        "Milestone:   "
       ],
       "metadata": {
         "target": [],
@@ -347,12 +339,12 @@
                 "column": 0
               },
               "end": {
-                "row": 1,
-                "column": 0
+                "row": 0,
+                "column": 13
               }
             },
-            "capture": "ForgeStatusBranch",
-            "priority": 90
+            "capture": "ForgeStatusLabel",
+            "priority": 110
           }
         ],
         "editable_region": [
@@ -363,29 +355,13 @@
             "range": {
               "start": {
                 "row": 0,
-                "column": 0
+                "column": 13
               },
               "end": {
                 "row": 0,
-                "column": 0
+                "column": 13
               }
             }
-          }
-        ],
-        "gutter": [
-          {
-            "placement": "inline",
-            "position": {
-              "row": 0,
-              "column": 0
-            },
-            "chunk": [
-              {
-                "text": "Milestone:   ",
-                "capture": "ForgeStatusLabel"
-              }
-            ],
-            "priority": 110
           }
         ]
       }

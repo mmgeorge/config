@@ -82,6 +82,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field folded_thread table<string, boolean>
 ---@field blank_cursor? {window: integer, virtualedit: string}
 ---@field popup_input boolean
+---@field standalone boolean
 ---@field markdown boolean
 ---@field preview table<string, {source: string, profile: table, result?: ForgeMarkdownPreview, controller?: ForgeDiffController, loading?: boolean, failed?: boolean}>
 ---@field preview_redraw boolean?
@@ -119,6 +120,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field guard_source? boolean
 ---@field folded_thread? table<string, boolean> Local fold choices keyed by root message ID.
 ---@field popup_input? boolean Keep annotations boxed during navigation and composition.
+---@field standalone? boolean Draw a conversation at the left edge with only its own message headings.
 ---@field markdown? boolean Render Markdown in compact bodies and read-only replies.
 ---@field sync_editability? fun()
 
@@ -437,7 +439,7 @@ local function append_card(projection, box, ancestors, continuation)
       marks[#marks + 1] = { row = row, col = 0, options = { virt_text = frame,
         virt_text_pos = "inline", right_gravity = false } }
       marks[#marks + 1] = { row = row, col = body_length, options = { virt_text = { { "│", segments[#segments][2] } },
-        virt_text_win_col = 3 + box.inner_width } }
+        virt_text_win_col = box.margin + 1 + box.inner_width } }
     elseif index < #box then
       headings[#headings + 1] = segments
     else
@@ -710,7 +712,9 @@ local function build_projection(state, width, window)
         local descriptor = {
           id = annotation.id,
           anchor = { line = source_line },
-          heading = " " .. (source_message and heading or heading .. " • " .. (annotation.source_label or state.source_label(annotation))) .. " ",
+          heading = " " .. ((source_message or state.standalone) and heading
+            or heading .. " • " .. (annotation.source_label or state.source_label(annotation))) .. " ",
+          standalone = state.standalone,
           body_lines = vim.split(annotation.body, "\n", { plain = true }),
           readonly = annotation.readonly == true,
           replies = replies,
@@ -1207,6 +1211,7 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
     markdown = opts.markdown == true,
     preview = {},
     popup_input = opts.popup_input == true,
+    standalone = opts.standalone == true,
     folded_thread = opts.folded_thread or {},
     thread_fold_changed = opts.thread_fold_changed,
     guard_source = opts.guard_source == true,
@@ -1584,6 +1589,7 @@ function M.input_target(buf, prepare, allow_readonly)
   local function placement()
     if state_by_buf[buf] ~= state or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then return end
     local usable = thread_width(buf, win)
+    local margin = comment_box.margin(state.standalone)
     if root then
       for index = #state.range_list, 1, -1 do
         local range = state.range_list[index]
@@ -1592,7 +1598,7 @@ function M.input_target(buf, prepare, allow_readonly)
           if not footer then return end
           if range.inner_width then
             local body_height = vim.api.nvim_win_text_height(win, { start_row = footer, start_vcol = 0, end_row = footer }).all
-            return footer, 2, math.max(1, math.min(range.inner_width, usable - 4)), body_height + 1
+            return footer, margin, math.max(1, math.min(range.inner_width, usable - margin - 2)), body_height + 1
           end
           local line = vim.api.nvim_buf_get_lines(buf, footer, footer + 1, false)[1]
           local indent = #line:match("^ *")
@@ -1602,7 +1608,7 @@ function M.input_target(buf, prepare, allow_readonly)
       end
       return
     end
-    return row, 2, comment_box.inner_width(usable)
+    return row, margin, comment_box.inner_width(usable)
   end
   local draft_id
   local function prepare_annotation(body, kind, heading, attachments)

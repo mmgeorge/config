@@ -10,9 +10,11 @@ use forge_buffer::{
 use forge_github::{
     issue_store::IssueStore,
     model::GithubRepositoryId,
-    recovery::{RecoveryPhase, RecoveryRecord, RecoveryResource, RecoveryResourceKind},
+    recovery::{
+        RecoveryOperation, RecoveryPhase, RecoveryRecord, RecoveryResource, RecoveryResourceKind,
+    },
     remote::{GithubRemote, IssueDetailRequest},
-    review_mutation::{GithubReviewWriteRemote, ReviewMutationRequest},
+    review_mutation::{GithubReviewWriteRemote, ReviewMutation, ReviewMutationRequest},
     service::{GithubService, IssueOperation, IssueResult},
 };
 use serde::Serialize;
@@ -52,6 +54,7 @@ struct IssueServiceState {
     closed: bool,
     document: HashMap<DocumentId, Arc<IssueOwner>>,
     resource: HashSet<(GithubRepositoryId, u64)>,
+    stale_preview: HashMap<(GithubRepositoryId, u64), String>,
     task: JoinSet<()>,
     failure: Vec<Arc<tokio::task::JoinError>>,
 }
@@ -64,7 +67,7 @@ struct IssueOwner {
     recovery: Mutex<Option<RecoveryRecord>>,
     saving: AtomicBool,
     layout: tokio::sync::Mutex<()>,
-    _lease: IssueResourceLease,
+    lease: IssueResourceLease,
 }
 struct IssueResourceLease {
     state: Weak<Mutex<IssueServiceState>>,
@@ -82,6 +85,19 @@ impl Drop for IssueResourceLease {
     }
 }
 struct IssueSaveGuard(Arc<IssueOwner>);
+impl IssueSaveGuard {
+    fn acquire(owner: &Arc<IssueOwner>) -> Result<Self> {
+        owner.admission.check()?;
+        ensure!(
+            owner
+                .saving
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            "issue remote operation is already active"
+        );
+        Ok(Self(owner.clone()))
+    }
+}
 impl Drop for IssueSaveGuard {
     fn drop(&mut self) {
         self.0.saving.store(false, Ordering::Release);
@@ -100,6 +116,36 @@ pub struct IssueSave {
     pub fields: Vec<IssueFieldState>,
     pub recovery: Option<RecoveryRecord>,
     pub diagnostic: Option<String>,
+}
+
+/// A reply settles independently of the editable issue fields.
+#[derive(Serialize)]
+pub struct IssueReply {
+    #[serde(serialize_with = "serialize_outcome")]
+    pub outcome: SaveOutcome,
+    pub recovery: Option<RecoveryRecord>,
+    pub diagnostic: Option<String>,
+}
+
+impl IssueReply {
+    fn rejected(reason: &str) -> Self {
+        Self {
+            outcome: SaveOutcome::Rejected,
+            diagnostic: Some(reason.to_owned()),
+            recovery: None,
+        }
+    }
+}
+
+fn serialize_outcome<S: serde::Serializer>(
+    outcome: &SaveOutcome,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(match outcome {
+        SaveOutcome::Confirmed => "confirmed",
+        SaveOutcome::Rejected => "rejected",
+        SaveOutcome::Uncertain => "uncertain",
+    })
 }
 
 #[derive(Serialize)]
@@ -212,6 +258,20 @@ impl IssueDocumentService {
                                 .await?;
                             document.resolve_pending(outcome, fresh_required)?;
                         }
+                    } else if let Some(record) = recovery.as_ref()
+                        && matches!(
+                            record.capture.operation,
+                            RecoveryOperation::ConversationCreate | RecoveryOperation::CommentEdit
+                        )
+                        && terminal_outcome(&record.state).is_some()
+                    {
+                        service
+                            .github
+                            .recovery_acknowledge(
+                                resource.clone(),
+                                record.capture.operation_id.clone(),
+                            )
+                            .await?;
                     }
                 }
                 admission.check()?;
@@ -231,12 +291,13 @@ impl IssueDocumentService {
                     recovery: Mutex::new(recovery),
                     saving: AtomicBool::new(false),
                     layout: tokio::sync::Mutex::new(()),
-                    _lease: lease,
+                    lease,
                 });
                 {
                     let mut state = service.state.lock().expect("issue registry");
                     ensure!(!state.closed, "issue service closed during open");
                     owner.admission.check()?;
+                    state.stale_preview.remove(&owner.lease.key);
                     state.document.insert(id.clone(), owner);
                 }
                 Ok::<_, IssueDocumentError>(result)
@@ -280,7 +341,17 @@ impl IssueDocumentService {
         );
         let job = self.admit_job(4096)?;
         let repository = request.repository.clone();
-        let cached = if let Some(timestamp) = updated_at.filter(|value| !value.is_empty()) {
+        let key = (repository.clone(), number);
+        let stale = self
+            .state
+            .lock()
+            .expect("issue registry")
+            .stale_preview
+            .get(&key)
+            .cloned();
+        let cached = if let Some(timestamp) =
+            updated_at.filter(|value| stale.is_none() && !value.is_empty())
+        {
             let result = self
                 .github
                 .execute(store.clone(), IssueOperation::Detail { number })
@@ -297,9 +368,18 @@ impl IssueDocumentService {
         let detail = match cached {
             Some(detail) => detail,
             None => {
-                self.github
+                let detail = self
+                    .github
                     .fetch_issue_document(remote, store, request)
-                    .await?
+                    .await?;
+                // A later post may have invalidated the preview while this read was in flight.
+                if let Some(operation) = stale {
+                    let mut state = self.state.lock().expect("issue registry");
+                    if state.stale_preview.get(&key) == Some(&operation) {
+                        state.stale_preview.remove(&key);
+                    }
+                }
+                detail
             }
         };
         let budget = self.budget.clone();
@@ -312,6 +392,7 @@ impl IssueDocumentService {
                 detail,
                 budget,
                 width,
+                true,
             )?;
             Ok(document.snapshot())
         })
@@ -366,27 +447,140 @@ impl IssueDocumentService {
             })
             .context("issue capture byte count overflow")?;
         let owner = self.get(id)?;
-        owner.admission.check()?;
-        ensure!(
-            owner
-                .saving
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok(),
-            "issue save is already active"
-        );
-        let guard = IssueSaveGuard(owner.clone());
+        let guard = IssueSaveGuard::acquire(&owner)?;
         let job = self.admit_job(bytes)?;
         let service = self.clone();
         let (sender, receiver) = oneshot::channel();
         self.spawn(async move {
             let _job = job;
-            let _guard = guard;
             let result = service.execute_save(owner, capture).await;
+            drop(guard);
             let _ = sender.send(result);
         })?;
         receiver
             .await
             .context("issue save ended without collection")?
+    }
+
+    /// Post one explicitly submitted conversation comment through the issue's durable queue.
+    pub async fn reply(
+        &self,
+        id: &DocumentId,
+        body: String,
+        operation_id: String,
+    ) -> Result<IssueReply> {
+        self.comment(id, None, body, operation_id).await
+    }
+
+    /// Publish a reply or edit a viewer-owned comment through the same recovery queue.
+    pub async fn comment(
+        &self,
+        id: &DocumentId,
+        comment_id: Option<u64>,
+        body: String,
+        operation_id: String,
+    ) -> Result<IssueReply> {
+        let owner = self.get(id)?;
+        let guard = IssueSaveGuard::acquire(&owner)?;
+        let job = self.admit_job(body.len())?;
+        let service = self.clone();
+        let (sender, receiver) = oneshot::channel();
+        self.spawn(async move {
+            let _job = job;
+            let result = service
+                .execute_reply(&owner, comment_id, body, operation_id)
+                .await;
+            drop(guard);
+            let _ = sender.send(result);
+        })?;
+        receiver
+            .await
+            .context("issue reply ended without collection")?
+    }
+
+    async fn execute_reply(
+        &self,
+        owner: &IssueOwner,
+        comment_id: Option<u64>,
+        body: String,
+        operation_id: String,
+    ) -> Result<IssueReply> {
+        let node_id = {
+            let document = owner.document.lock().await;
+            owner.admission.check()?;
+            if document.pending_operation().is_some()
+                || document.fresh_required()
+                || document
+                    .fields()?
+                    .iter()
+                    .any(|field| field.dirty || field.uncertain || field.conflict)
+            {
+                return Ok(IssueReply::rejected(
+                    "save or recover issue fields before posting comments",
+                ));
+            }
+            if comment_id.is_some_and(|id| !document.owns_comment(id)) {
+                return Ok(IssueReply::rejected(
+                    "This comment is unavailable for editing",
+                ));
+            }
+            document.node_id.clone()
+        };
+        if let Some(record) = owner.recovery.lock().expect("issue recovery").as_ref() {
+            if terminal_outcome(&record.state).is_none() {
+                return Ok(IssueReply {
+                    outcome: SaveOutcome::Uncertain,
+                    diagnostic: Some("issue requires recovery before posting comments".into()),
+                    recovery: Some(record.clone()),
+                });
+            }
+            if record.capture.operation_id == operation_id
+                && !matches!(record.state, RecoveryPhase::Rejected { .. })
+            {
+                return Ok(IssueReply::rejected("issue operation has already settled"));
+            }
+        }
+        if body.trim().is_empty() || body.contains('\0') {
+            return Ok(IssueReply::rejected("invalid issue comment body"));
+        }
+        let mut result = self
+            .dispatch(
+                owner,
+                node_id,
+                &operation_id,
+                None,
+                match comment_id {
+                    Some(comment_id) => ReviewMutation::ConversationEdit { comment_id, body },
+                    None => ReviewMutation::ConversationCreate { body },
+                },
+            )
+            .await?;
+        *owner.recovery.lock().expect("issue recovery") = result.recovery.clone();
+        if result.outcome != SaveOutcome::Rejected {
+            self.invalidate_preview(owner, &operation_id);
+        }
+        if result.outcome != SaveOutcome::Uncertain
+            && result
+                .recovery
+                .as_ref()
+                .is_some_and(|record| record.capture.operation_id == operation_id)
+            && let Err(error) = self
+                .github
+                .recovery_acknowledge(owner.resource.clone(), operation_id)
+                .await
+        {
+            // Keep the remote outcome even if the local terminal journal could not be retired.
+            result.diagnostic = Some(format!("Issue reply journal requires recovery: {error}"));
+        }
+        Ok(result)
+    }
+
+    fn invalidate_preview(&self, owner: &IssueOwner, operation: &str) {
+        self.state
+            .lock()
+            .expect("issue registry")
+            .stale_preview
+            .insert(owner.lease.key.clone(), operation.to_owned());
     }
 
     async fn execute_save(
@@ -398,7 +592,14 @@ impl IssueDocumentService {
             let mut document = owner.document.lock().await;
             owner.admission.check()?;
             ensure!(
-                !document.fresh_required() && document.pending_operation().is_none(),
+                !document.fresh_required()
+                    && document.pending_operation().is_none()
+                    && owner
+                        .recovery
+                        .lock()
+                        .expect("issue recovery")
+                        .as_ref()
+                        .is_none_or(|record| terminal_outcome(&record.state).is_some()),
                 "issue requires recovery or a fresh observation before saving"
             );
             document.capture_draft(capture)?;
@@ -428,6 +629,46 @@ impl IssueDocumentService {
             }
             (mutation, operation, sequence, document.node_id.clone())
         };
+        let IssueReply {
+            outcome,
+            recovery,
+            diagnostic,
+        } = self
+            .dispatch(&owner, node_id, &operation, Some(sequence), mutation)
+            .await?;
+        let mut document = owner.document.lock().await;
+        let draft = document.settlement_payload(outcome)?;
+        if recovery
+            .as_ref()
+            .is_some_and(|record| record.capture.operation_id == operation)
+            && outcome != SaveOutcome::Uncertain
+        {
+            self.github
+                .recovery_settle_draft(owner.resource.clone(), operation, draft)
+                .await?;
+        } else {
+            self.github
+                .review_draft_write(owner.resource.clone(), draft)
+                .await?;
+        }
+        document.complete_save(outcome)?;
+        *owner.recovery.lock().expect("issue recovery") = recovery.clone();
+        Ok(IssueSave {
+            fresh_required: document.fresh_required(),
+            fields: document.fields()?,
+            recovery,
+            diagnostic,
+        })
+    }
+
+    async fn dispatch(
+        &self,
+        owner: &IssueOwner,
+        node_id: String,
+        operation: &str,
+        sequence: Option<u64>,
+        mutation: ReviewMutation,
+    ) -> Result<IssueReply> {
         let request = async {
             let actor = owner
                 .remote
@@ -439,10 +680,10 @@ impl IssueDocumentService {
                     ReviewMutationRequest {
                         parent_node_id: Some(node_id),
                         resource: owner.resource.clone(),
-                        operation_id: operation.clone(),
+                        operation_id: operation.to_owned(),
                         actor_node_id: actor.node_id,
-                        edit_sequence: Some(sequence),
-                        draft_target: Some("issue_document".into()),
+                        edit_sequence: sequence,
+                        draft_target: sequence.map(|_| "issue_document".into()),
                         mutation,
                     },
                 )
@@ -473,37 +714,15 @@ impl IssueDocumentService {
                     SaveOutcome::Rejected
                 }
             });
-        let mut document = owner.document.lock().await;
-        let draft = document.settlement_payload(outcome)?;
-        if matching.is_some() && outcome != SaveOutcome::Uncertain {
-            self.github
-                .recovery_settle_draft(owner.resource.clone(), operation, draft)
-                .await?;
-        } else {
-            self.github
-                .review_draft_write(owner.resource.clone(), draft)
-                .await?;
-        }
-        document.complete_save(outcome)?;
-        *owner.recovery.lock().expect("issue recovery") = recovery.clone();
-        Ok(IssueSave {
-            fresh_required: document.fresh_required(),
-            fields: document.fields()?,
+        Ok(IssueReply {
+            outcome,
             recovery,
             diagnostic,
         })
     }
     pub async fn refresh(&self, id: &DocumentId) -> Result<IssueUpdate> {
         let owner = self.get(id)?;
-        owner.admission.check()?;
-        ensure!(
-            owner
-                .saving
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok(),
-            "issue remote operation is already active"
-        );
-        let guard = IssueSaveGuard(owner.clone());
+        let guard = IssueSaveGuard::acquire(&owner)?;
         let job = self.admit_job(4096)?;
         let service = self.clone();
         let (sender, receiver) = oneshot::channel();
@@ -546,6 +765,12 @@ impl IssueDocumentService {
                     .review_draft_write(owner.resource.clone(), prepared.take_draft())
                     .await?;
                 let patch = prepared.commit();
+                service
+                    .state
+                    .lock()
+                    .expect("issue registry")
+                    .stale_preview
+                    .remove(&owner.lease.key);
                 Ok(IssueUpdate {
                     patch,
                     fields: document.fields()?,
@@ -568,23 +793,30 @@ impl IssueDocumentService {
     ) -> Result<IssueSave> {
         use forge_github::review_mutation::RecoveryResolution;
         let owner = self.get(id)?;
-        owner.admission.check()?;
-        ensure!(
-            owner
-                .saving
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok(),
-            "issue remote operation is already active"
-        );
-        let guard = IssueSaveGuard(owner.clone());
+        let guard = IssueSaveGuard::acquire(&owner)?;
         let job = self.admit_job(4096)?;
-        {
+        let reply = {
             let document = owner.document.lock().await;
+            let reply = document.pending_operation().is_none()
+                && owner
+                    .recovery
+                    .lock()
+                    .expect("issue recovery")
+                    .as_ref()
+                    .is_some_and(|record| {
+                        record.capture.operation_id == operation_id
+                            && matches!(
+                                record.capture.operation,
+                                RecoveryOperation::ConversationCreate
+                                    | RecoveryOperation::CommentEdit
+                            )
+                    });
             ensure!(
-                document.pending_operation() == Some(operation_id.as_str()),
+                reply || document.pending_operation() == Some(operation_id.as_str()),
                 "issue recovery operation is stale"
             );
-        }
+            reply
+        };
         let service = self.clone();
         let (sender, receiver) = oneshot::channel();
         self.spawn(async move {
@@ -598,6 +830,15 @@ impl IssueDocumentService {
                 let matching = record
                     .as_ref()
                     .filter(|record| record.capture.operation_id == operation_id);
+                if reply {
+                    ensure!(
+                        matching.is_some_and(|record| matches!(
+                            record.capture.operation,
+                            RecoveryOperation::ConversationCreate | RecoveryOperation::CommentEdit
+                        )),
+                        "issue reply recovery record changed"
+                    );
+                }
                 let recovery = if let Some(record) = matching {
                     if terminal_outcome(&record.state).is_some() {
                         Some(record.clone())
@@ -621,6 +862,21 @@ impl IssueDocumentService {
                     );
                     None
                 };
+                if reply {
+                    service.invalidate_preview(&owner, &operation_id);
+                    service
+                        .github
+                        .recovery_acknowledge(owner.resource.clone(), operation_id)
+                        .await?;
+                    *owner.recovery.lock().expect("issue recovery") = recovery.clone();
+                    let document = owner.document.lock().await;
+                    return Ok(IssueSave {
+                        fields: document.fields()?,
+                        recovery,
+                        diagnostic: None,
+                        fresh_required: document.fresh_required(),
+                    });
+                }
                 let outcome = recovery
                     .as_ref()
                     .and_then(|record| terminal_outcome(&record.state))

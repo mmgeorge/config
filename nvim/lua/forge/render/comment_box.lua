@@ -2,7 +2,6 @@
 --- Status-buffer ownership lives in views.status.comment_box_rows.
 
 local display_text = require("forge.render.display_text")
-local pad = "  "
 
 ---@class ForgeCommentBoxReply
 ---@field heading string
@@ -23,6 +22,7 @@ local pad = "  "
 ---@field preview? ForgeMarkdownPreview
 ---@field reply_preview? table<integer, ForgeMarkdownPreview>
 ---@field thread? {folded: boolean, message_count: integer} Fold marker and total shown in the root header.
+---@field standalone? boolean A conversation without an indented source anchor or fold badge.
 
 ---@class ForgeCommentDescriptor : ForgeCommentBoxContent
 ---@field id string? stable identity; drives focus dispatch (required for editable surfaces)
@@ -43,6 +43,7 @@ local M = {}
 
 ---@class ForgeCommentBoxLines : table[]
 ---@field inner_width integer
+---@field margin integer
 ---@field reply_start_row? integer
 ---@field reply_start_list? integer[]
 ---@field body_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean, preview?: ForgeMarkdownPreview, source_row: integer, fragment: ForgeRowFragment }>
@@ -109,7 +110,13 @@ function M.inner_width(window_width)
   return math.max(3, math.floor(window_width * 9 / 10) - 2)
 end
 
-local function top_border(text, inner_width, style, continuation, thread)
+---@param standalone? boolean
+---@return integer
+function M.margin(standalone)
+  return standalone and 0 or 2
+end
+
+local function top_border(text, inner_width, style, continuation, thread, pad)
   local marker = thread and (thread.folded and " ▸ " or " ▾ ") or ""
   local count = thread and thread.message_count > 0 and (" " .. thread.message_count .. " ") or ""
   if #count > inner_width - 5 then count = "" end
@@ -128,7 +135,7 @@ local function top_border(text, inner_width, style, continuation, thread)
   return row
 end
 
-local function bottom_border(inner_width, style)
+local function bottom_border(inner_width, style, pad)
   return { { pad .. "╰" .. ("─"):rep(inner_width) .. "╯", style.border } }
 end
 
@@ -140,6 +147,7 @@ end
 ---@return ForgeCommentBoxLines box_lines Rendered rows and reply boundaries.
 function M.build_box_lines(desc, win_width, style)
   style = style or M.default_style
+  local pad = string.rep(" ", M.margin(desc.standalone))
   local body_prefix = pad .. "│ "
   local body_column = vim.fn.strdisplaywidth(body_prefix)
   local inner_width = M.inner_width(tonumber(win_width) or 80)
@@ -220,9 +228,11 @@ function M.build_box_lines(desc, win_width, style)
   box_lines.body_rows = {}
   box_lines.status_rows = {}
   box_lines.inner_width = inner_width
-  box_lines[#box_lines + 1] = top_border(desc.heading, inner_width, style, desc.continuation, desc.thread)
+  box_lines.margin = #pad
+  box_lines[#box_lines + 1] = top_border(desc.heading, inner_width, style, desc.continuation,
+    not desc.standalone and desc.thread or nil, pad)
   if desc.thread and desc.thread.folded then
-    box_lines[#box_lines + 1] = bottom_border(inner_width, style)
+    box_lines[#box_lines + 1] = bottom_border(inner_width, style, pad)
     return box_lines
   end
   for _, row in ipairs(content) do
@@ -257,7 +267,7 @@ function M.build_box_lines(desc, win_width, style)
       }
     end
   end
-  box_lines[#box_lines + 1] = bottom_border(inner_width, style)
+  box_lines[#box_lines + 1] = bottom_border(inner_width, style, pad)
   box_lines.reply_start_row = reply_content_start
   box_lines.reply_start_list = reply_start_list
   return box_lines

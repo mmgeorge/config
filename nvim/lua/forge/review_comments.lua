@@ -2,6 +2,7 @@ local M = {}
 local comments = require("forge.draft_comments")
 local editable = require("forge.editable")
 local source_mapping = require("forge.draft_source")
+local field_editor = require("github.field_editor")
 local walkthrough = require("forge.review_walkthrough")
 local discussions = require("forge.shared.inline_thread")
 local discussion_cards = require("forge.shared.discussion_cards")
@@ -29,6 +30,10 @@ end
 ---@field reply_to? integer
 ---@field text? string
 ---@field viewer_did_author boolean
+---@field revision integer
+---@field sequence integer
+---@field uncertain? boolean
+---@field dirty? boolean
 ---@field deleted? boolean
 
 ---@class ForgeReviewCommentOwner
@@ -36,6 +41,7 @@ end
 ---@field window integer
 ---@field notice fun(message: string)
 ---@field comment_by_region table<string, ForgeReviewLocalComment>
+---@field message_regions? table<string,string> Imported GitHub section or thread by presentation identity.
 ---@field inline_anchor table<string, ForgeReviewCommentAnchor>
 ---@field local_comment_view? ForgeDraftCommentState
 ---@field local_comment_sequence? integer
@@ -154,6 +160,7 @@ function M.attach(state, delivery, recovery)
     end
   end
   state.comment_by_region = snapshot_by_region
+  state.message_regions = {}
   state.inline_anchor = delivery.inline_anchor or {}
   state.draft = delivery.draft
   local function source_rows(fragment, excluded, anchors)
@@ -262,6 +269,19 @@ function M.attach(state, delivery, recovery)
     end
   end
   local field_mark = {}
+  local function insert_projects()
+    state.project_rows = {}
+    if state.mode ~= "overview" then return end
+    for index, row in ipairs(source) do
+      if row.block == "overview:Activity" and not row.hidden then
+        local tail = vim.list_slice(source, index + 1)
+        for offset = #source, index + 1, -1 do source[offset] = nil end
+        field_editor.project_rows(state, source, row)
+        vim.list_extend(source, tail)
+        return
+      end
+    end
+  end
   local local_state
   local source_update, snapshot_update
   local function before_render()
@@ -309,7 +329,9 @@ function M.attach(state, delivery, recovery)
         by_id[row.id][#by_id[row.id] + 1] = row
       end
       for _, row in ipairs(source) do
-        if by_id[row.id] then
+        if row.project_field then
+          -- Rebuild local inputs after merging the native source.
+        elseif by_id[row.id] then
           vim.list_extend(retained, by_id[row.id])
           by_id[row.id] = nil
         elseif row.hidden or previous_hidden and previous_hidden[row.id] then
@@ -329,6 +351,22 @@ function M.attach(state, delivery, recovery)
       walkthrough.sync(local_state.annotation_list, state.walkthrough, source, retained_source)
       if replacing then placements = nil end
       ai_cards.reposition()
+    end
+    insert_projects()
+    for _, row in ipairs(source) do
+      local prefix = row.block:match("^(.+):summary$") or row.block:match("^(.+):body$")
+      local region = prefix and state.message_regions[prefix]
+      if region then
+        local field = replica.editable.region[region]
+        local current = state.comment_by_region[region]
+        local body = field and field.pending and field.pending.text
+          or current and vim.split(current.text, "\n", { plain = true })
+        if body and row.block:match(":summary$") then
+          row.display_text = (row.text:match("^(.-  )") or "") .. body[1]
+        elseif body then
+          row.display_text = body[row.position.row + 1] or ""
+        end
+      end
     end
   end
   local function after_render(_, _, projection)
@@ -693,7 +731,64 @@ end
 ---@return ForgeReviewLocalComment?
 function M.selected(state)
   local item = annotation_at_cursor(state)
-  return item and state.comment_by_region[item.id] or nil
+  if item then return state.comment_by_region[item.id] end
+  if not state.local_comment_view or not vim.api.nvim_win_is_valid(state.window) then return end
+  local cursor = vim.api.nvim_win_get_cursor(state.window)
+  local location = state.replica.locate(cursor[1] - 1, cursor[2])
+  local region = location and (location.block:match("^region:(.+)$") or location.block:match("^label:(.+)$"))
+  if not region and location and state.message_regions then
+    region = state.message_regions[location.block:match("^(.+):[^:]+$")]
+  end
+  return region and state.comment_by_region[region] or nil
+end
+
+---Edit a published comment without sending its text until the document is saved.
+---@param state ForgeReviewCommentOwner
+---@param comment ForgeReviewLocalComment
+function M.edit_published(state, comment)
+  local view, replica = state.local_comment_view, state.replica
+  if not view or not comment.viewer_did_author or comment.deleted or comment.uncertain then return end
+  local target = comments.input_target(replica.buffer, nil, true)
+  if not target then return end
+  local edit, region = replica.editable, comment.region
+  local entry = edit.region[region]
+  local pending = entry and entry.pending
+  local initial = pending and table.concat(pending.text, "\n") or comment.text
+  require("forge.shared.comment_input").open(target, false, function() end, nil, {
+    plain = true, filetype = "ForgeReviewCommentInput", heading = "GitHub comment", source_caption = "Edit comment",
+    save_view = "review", save_action = "sync", initial_text = initial,
+    is_current = function() return state.active and state.local_comment_view == view end,
+    confirm = function(draft, done)
+      local current = state.comment_by_region[region]
+      local field = edit.region[region]
+      if not current or not current.viewer_did_author or current.deleted or current.uncertain
+        or current.comment ~= comment.comment or current.revision ~= comment.revision
+        or (field and field.pending) ~= pending or state.comment_running then
+        return done("The comment changed. Copy your edits and reopen the comment.")
+      end
+      if draft.text == initial then return done() end
+      local rows = vim.split(draft.text, "\n", { plain = true })
+      if not field then editable.register(edit, region, comment.revision) end
+      edit.sequence = math.max(edit.sequence, current.sequence or 0)
+      local card
+      for _, annotation in ipairs(view.annotation_list) do
+        if annotation.id == region then card = annotation break end
+      end
+      if card then
+        card.body, card.focused = draft.text, false
+        editable.record(edit, region, rows)
+        comments.redraw(view)
+      elseif edit.native.anchor[region] then
+        field_editor.replace(edit, region, rows)
+      else
+        -- A folded or unloaded native body has no visible editing range.
+        editable.record(edit, region, rows)
+        comments.redraw(view)
+      end
+      require("forge.review_document").sync_dirty(state)
+      done()
+    end,
+  })
 end
 
 --- Redraw the saved draft cards from a committed host draft without a full render. A card whose

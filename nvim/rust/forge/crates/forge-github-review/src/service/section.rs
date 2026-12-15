@@ -787,6 +787,11 @@ fn normalize(
                 .context("comment author is missing")?;
             item.body = Some(record.body.unwrap_or_default());
             item.url = record.html_url;
+            if kind == ReviewSectionKind::Conversation
+                && let Some(node) = record.node_id
+            {
+                item.detail.push(("node_id".into(), node));
+            }
             if kind == ReviewSectionKind::Reviews {
                 item.review = Some(ReviewSummaryPresentation {
                     author: item.title.clone(),

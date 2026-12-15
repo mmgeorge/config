@@ -66,6 +66,7 @@ impl ReviewService {
             matches!(
                 input.action.as_str(),
                 "activate"
+                    | "edit_message"
                     | "open"
                     | "browse"
                     | "expand"
@@ -289,6 +290,34 @@ impl ReviewService {
                     message: None,
                     level: None,
                 });
+            }
+            ReviewTarget::ConversationComment {
+                node_id,
+                database_id,
+            } => {
+                let pull_request = owner
+                    .document
+                    .lock()
+                    .expect("review document poisoned")
+                    .target
+                    .clone();
+                let imported = self
+                    .comment(
+                        &input.document,
+                        vec![],
+                        crate::review::ReviewCommentCommand::Load {
+                            target: Box::new(forge_github::comment::CommentTarget {
+                                pull_request,
+                                kind: forge_github::comment::CommentKind::IssueComment,
+                                node_id,
+                                database_id,
+                            }),
+                            anchor: None,
+                        },
+                    )
+                    .await?;
+                delivery.patch.extend(imported.patch);
+                delivery.comment = Some(imported.snapshot);
             }
             ReviewTarget::ThreadComment {
                 thread,
@@ -514,6 +543,28 @@ impl ReviewDocument {
             self.input.insert(input.view.clone(), input.sequence);
             return Ok(target);
         }
+        if input.action == "edit_message" {
+            let (prefix, _) = input
+                .block
+                .0
+                .rsplit_once(':')
+                .context("missing comment block")?;
+            let identity = forge_buffer::identity::TargetId(format!("{prefix}:edit"));
+            let target = self
+                .projection_target
+                .get(&identity)
+                .filter(|target| {
+                    matches!(
+                        target,
+                        ReviewTarget::ConversationComment { .. }
+                            | ReviewTarget::ThreadComment { reply: false, .. }
+                    )
+                })
+                .cloned()
+                .context("No editable GitHub comment on this row")?;
+            self.input.insert(input.view.clone(), input.sequence);
+            return Ok(target);
+        }
         if input.action == "browse" {
             let selected = if let Some(target) = &input.target {
                 ensure!(
@@ -597,7 +648,8 @@ impl ReviewDocument {
                     "review input continuation is stale"
                 );
             }
-            ReviewTarget::FileDiff { .. }
+            ReviewTarget::ConversationComment { .. }
+            | ReviewTarget::FileDiff { .. }
             | ReviewTarget::FileMore { .. }
             | ReviewTarget::WorkspaceFile { .. }
             | ReviewTarget::CommitMessage { .. }

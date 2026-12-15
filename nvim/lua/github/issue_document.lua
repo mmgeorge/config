@@ -13,6 +13,7 @@ local apply_patch
 local retained = {}
 
 local field_editor = require("github.field_editor")
+local thread = require("github.issue_thread")
 
 local function report(state, failure)
   state.failure = tostring(failure)
@@ -24,6 +25,7 @@ local function current(state)
 end
 
 local function description(state)
+  if state.thread then return state.thread.root.body end
   local replica = state.replica
   local native = replica and replica.editable.native
   local bounds = native and native.anchor.body
@@ -163,18 +165,16 @@ local function sync_editing(state)
   local replica = state.replica
   if not state.active or not replica or not replica.editable.native
     or vim.api.nvim_get_current_buf() ~= replica.buffer then return end
-  local cursor = vim.api.nvim_win_get_cursor(0)
-  local position = { row = cursor[1] - 1, column = math.min(cursor[2], #vim.api.nvim_get_current_line()) }
-  vim.bo[replica.buffer].modifiable = not replica.editable.fault
-    and editable.guard_region(replica.editable, position, position) ~= nil
-  if replica.editable.policy then vim.bo[replica.buffer].modified = field_editor.dirty(state) end
+  vim.bo[replica.buffer].modifiable = field_editor.current(replica.editable) ~= nil
+  if replica.editable.policy then vim.bo[replica.buffer].modified = thread.dirty(state) or field_editor.dirty(state) end
   sync_code(state)
   update_preview(state)
 end
 
 local function refresh_presentation(state)
   if not state.replica then return end
-  issue_gutter.refresh(state.replica)
+  thread.attach(state, sync_editing)
+  if not state.thread then issue_gutter.refresh(state.replica) end
   sync_editing(state)
   description_markdown.refresh(state.markdown)
   update_preview(state)
@@ -254,7 +254,8 @@ local function attach_view(state, window)
     state.view[window] = view
   end
   apply_window_options(state, window)
-  issue_gutter.refresh(state.replica)
+  thread.attach(state, sync_editing)
+  if not state.thread then issue_gutter.refresh(state.replica) end
   local hint = {}
   for _, binding in ipairs(state.bindings.binding) do
     if vim.tbl_contains({ "sync", "close", "help", "refresh" }, binding.spec.id) then
@@ -281,6 +282,10 @@ end
 
 local function toggle_fold(state)
   local window = vim.api.nvim_get_current_win()
+  if state.thread then
+    require("forge.draft_comments").toggle_thread_fold(state.replica.buffer, window)
+    return
+  end
   local cursor = vim.api.nvim_win_get_cursor(window)
   local location = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
   local block = location and state.replica.block[location.block]
@@ -329,6 +334,7 @@ local function finish_close(state)
       if retained[state.cache_key] == state then retained[state.cache_key] = nil end
       if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
       if state.replica then
+        if state.thread then require("forge.draft_comments").detach(state.replica.buffer, false) end
         issue_gutter.clear(state.replica)
         document_window.unmount(state)
         buffer.close(state.replica)
@@ -358,6 +364,40 @@ local function settled(state)
   if state.refresh_pending then M.refresh(state) end
 end
 
+-- A reply is a separate GitHub write. Retire each confirmed draft before sending
+-- the next one, so a later rejection cannot replay earlier comments.
+local function publish_replies(state, replies, index)
+  local reply = replies[index]
+  if not reply then
+    state.saving = false
+    vim.bo[state.replica.buffer].modified = thread.dirty(state) or field_editor.dirty(state)
+    require("github.issue_index").after_save(state.directory, state.repository, state.number)
+    M.refresh(state)
+    return
+  end
+  state.saving = true
+  local operation = vim.text.hexencode(assert(vim.uv.random(16)))
+  request(state, "reply", { document = state.document, comment_id = reply.comment_id, body = reply.body, operation_id = operation },
+    function(result, failure)
+      if not state.active then return end
+      if not failure and type(result) == "table" and result.outcome == "confirmed" then
+        thread.remove(state, reply, true)
+        publish_replies(state, replies, index + 1)
+        return
+      end
+      state.saving = false
+      for _, draft in ipairs(replies) do draft.posting = nil end
+      if type(result) == "table" and type(result.recovery) == "table" then state.recovery = result.recovery end
+      if failure or type(result) ~= "table" or result.outcome ~= "rejected" then
+        reply.uncertain = true
+        reply.heading = "You • Check delivery before retrying"
+        if state.thread then require("forge.draft_comments").redraw(state.thread.view) end
+      end
+      report(state, failure or type(result) == "table" and result.diagnostic or "Issue reply was not confirmed")
+      if index > 1 and not reply.uncertain then M.refresh(state) end
+    end)
+end
+
 function M.save(state, capture, confirmed)
   if not current(state) or not state.replica then return false end
   if state.fresh_required then
@@ -367,9 +407,28 @@ function M.save(state, capture, confirmed)
   if not field_editor.can_save(state) then return false end
   if not confirmed and field_editor.confirm(state, function() M.save(state, capture, true) end) then return true end
   if not capture then capture = editable.capture_draft(state.replica.editable) end
+  if state.saving and thread.dirty(state) then return false end
   if state.saving and vim.deep_equal(capture, state.submitted) and not state.save_pending then return true end
   if state.saving or state.host_lost then state.save_pending = capture return true end
+  local replies = vim.list_extend({}, state.replies or {})
+  for _, reply in ipairs(replies) do
+    if reply.uncertain then
+      report(state, "Check GitHub and resolve the unconfirmed reply before saving. Remove the local copy with J.")
+      return false
+    end
+  end
+  if field_editor.save_projects(state, function(success)
+    sync_editing(state)
+    if success and (#capture > 0 or has_dirty_fields(state) or #replies > 0) then
+      M.save(state, capture, true)
+    end
+  end) then return true end
+  for _, reply in ipairs(replies) do reply.posting = true end
   state.save_pending, state.saving = nil, true
+  if #replies > 0 and #capture == 0 and not has_dirty_fields(state) then
+    publish_replies(state, replies, 1)
+    return true
+  end
   state.submitted = capture
   for _, field in ipairs(capture) do field.base = state.replica.editable.region[field.region].revision end
   request(state, "save", { document = state.document, capture = capture }, function(result, failure)
@@ -381,9 +440,13 @@ function M.save(state, capture, confirmed)
       report(state, failure or "Missing native issue save result")
     else
       adopt_save_state(state, result)
+      if #replies > 0 and not result.fresh_required and not has_dirty_fields(state)
+        and (not result.diagnostic or result.diagnostic == vim.NIL) then
+        publish_replies(state, replies, 1)
+        return
+      end
       if #capture > 0 and not result.fresh_required and not has_dirty_fields(state)
         and (not result.diagnostic or result.diagnostic == vim.NIL) then
-        state.field_choices = nil
         require("github.issue_index").after_save(state.directory, state.repository, state.number)
       end
       if result.diagnostic and result.diagnostic ~= vim.NIL then report(state, result.diagnostic) end
@@ -391,21 +454,24 @@ function M.save(state, capture, confirmed)
         if field.uncertain then report(state, "Issue save outcome requires reconciliation") break end
       end
     end
+    for _, reply in ipairs(replies) do reply.posting = nil end
     if not state.host_lost and not state.save_pending and not editable.suspend_generated_text(state.replica.editable) then
       local replica = state.replica
       request(state, "snapshot", { document = state.document }, function(opened, snapshot_failure)
-        if not state.active or state.replica ~= replica or state.saving then return end
+        if not state.active or state.replica ~= replica or state.saving
+          or editable.suspend_generated_text(replica.editable) then return end
         if snapshot_failure then report(state, snapshot_failure) return end
         local snapshot = type(opened) == "table" and opened.snapshot
         if type(snapshot) ~= "table" or snapshot.document ~= state.document or type(snapshot.block) ~= "table" then
           report(state, "Missing issue snapshot after save")
           return
         end
+        thread.detach(state)
         local adopted = buffer.apply_snapshot(replica, snapshot)
         if adopted.kind ~= "Applied" and adopted.kind ~= "Deferred" then report(state, adopted.reason or adopted.kind) end
         if adopted.kind == "Applied" then
           adopt_save_state(state, opened)
-          vim.bo[replica.buffer].modified = has_dirty_fields(state)
+          vim.bo[replica.buffer].modified = thread.dirty(state) or has_dirty_fields(state)
         end
         refresh_presentation(state)
       end)
@@ -417,12 +483,12 @@ end
 
 function M.refresh(state)
   if not current(state) or not state.replica or state.refreshing then return false end
-  state.field_choices = nil
-  if editable.suspend_generated_text(state.replica.editable) then
+  if state.saving or editable.suspend_generated_text(state.replica.editable) then
     state.refresh_pending = true
     return true
   end
   state.refresh_pending, state.refreshing = false, true
+  field_editor.load_projects(state)
   request(state, "refresh", { document = state.document }, function(result, failure)
     state.refreshing = false
     if failure or type(result) ~= "table" then
@@ -528,8 +594,14 @@ end
 
 apply_patch = function(state, patch)
   if not patch or patch == vim.NIL then return true end
+  if state.thread and editable.suspend_generated_text(state.replica.editable) then
+    state.refresh_pending = true
+    return true
+  end
   local modified = vim.bo[state.replica.buffer].modified
+  thread.detach(state)
   local applied = buffer.apply_patch(state.replica, patch)
+  thread.attach(state, sync_editing)
   if applied.kind == "Applied" then
     vim.bo[state.replica.buffer].modified = modified or has_dirty_fields(state)
   end
@@ -549,7 +621,7 @@ function M.activate(state)
     report(state, "Issue view is not ready for input")
     return false
   end
-  local captured, failure = input.capture(state.replica, view, "browse")
+  local captured, failure = input.capture(state.replica, view, "browse", thread.location(state))
   if not captured then report(state, failure) return false end
   request(state, "act", { input = captured }, function(delivery, request_failure)
     if request_failure or type(delivery) ~= "table" then
@@ -594,10 +666,10 @@ local function attach(state, result)
   state.restore_capture = nil
   -- A rebind replaces the replica, so the previous attachment is released first.
   description_markdown.detach(state.markdown)
-  state.markdown = description_markdown.attach({
+  state.markdown = not state.replica.block["issue:author"] and description_markdown.attach({
     buffer = native_buffer, editable = state.replica.editable, region = "body",
     id = state.document .. ":description", reveal_cursor = true,
-  })
+  }) or nil
   vim.bo[native_buffer].buflisted = true
   if vim.api.nvim_buf_get_name(native_buffer) == "" then
     vim.api.nvim_buf_set_name(native_buffer, require("forge.infra.buffer_uri")("Issue", state.document))
@@ -639,6 +711,13 @@ local function attach(state, result)
   })
   field_editor.attach(state)
   state.bindings = field_editor.bind(state, {
+    ask = function() thread.compose(state, false) end,
+    edit_message = function() thread.compose(state, true) end,
+    comment = function() thread.compose(state, true) end,
+    delete = function() thread.delete(state) end,
+    next_comment = function() thread.jump(state, 1) end,
+    prev_comment = function() thread.jump(state, -1) end,
+    choose = function() field_editor.pick(state) end,
     close = function() M.close(state) end,
     sync = function() M.save(state) end,
     browse = function() M.activate(state) end,
@@ -655,6 +734,7 @@ local function attach(state, result)
     state.background = nil
     state.shown = true
     attach_view(state, state.window)
+    field_editor.load_projects(state)
     if state.on_open then state.on_open(state) end
   else M.close(state) end
 end
@@ -704,6 +784,7 @@ function M.rebind(state, callback)
       return
     end
     local retained_buffer = state.replica.buffer
+    thread.detach(state)
     release_code(state)
     for _, view in pairs(state.view) do input.close(view) end
     if state.group then vim.api.nvim_del_augroup_by_id(state.group) end

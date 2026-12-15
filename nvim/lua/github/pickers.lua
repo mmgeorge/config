@@ -223,11 +223,11 @@ local function open_picker(kind)
 
   function spec()
     local page_list = {}
-    for _, scope in ipairs({ "repo", "all" }) do
+    for _, scope in ipairs(kind == "prs" and { "repo" } or { "repo", "all" }) do
       local page = pages[scope]
       local headers, options = page_rows(kind, scope, page, archived)
       page_list[#page_list + 1] = {
-        id = scope, title = scope == "repo" and (repository or "Repository") or "All",
+        id = scope, title = kind == "prs" and "" or scope == "repo" and (repository or "Repository") or "All",
         column_headers = headers, fixed_column = { index = scope == "all" and 4 or 3, width_ratio = 0.4 },
         option_list = options, empty_text = page.message or "", wrap_selection = false,
         search = { start_in_normal = true, preserve_sections = true, show_hint = true },
@@ -238,7 +238,7 @@ local function open_picker(kind)
       owner = "github-" .. kind, title = titles[kind] .. (archived and " · Archived" or ""),
       host = view.host, width_ratio = 1, size_ratio = 0.35,
       placement = "bottom", page_navigation = "tabs", wrap_pages = true, page_list = page_list,
-      keymaps = { feedback = false },
+      keymaps = kind == "prs" and { feedback = false, switch_scope = false } or { feedback = false },
       action_list = {
         { command = "switch_scope", desc = "Switch between this repository and all repositories",
           show_hint = "after_help", callback = function(context)
@@ -277,7 +277,7 @@ local function open_picker(kind)
     }
   end
   local initial = spec()
-  initial.initial_page = kind == "issues" and 1 or 2
+  initial.initial_page = kind == "reviews" and 2 or 1
   picker.open(initial)
 end
 

@@ -559,6 +559,14 @@ impl ReviewMutationRequest {
             _ => {}
         }
         let kind = match self.mutation {
+            ReviewMutation::ConversationCreate { ref body }
+            | ReviewMutation::ConversationEdit { ref body, .. }
+                if self.resource.kind == RecoveryResourceKind::Issue =>
+            {
+                ensure!(self.parent_node_id.is_some(), "missing issue node identity");
+                ensure!(!body.trim().is_empty(), "empty issue reply");
+                RecoveryResourceKind::Issue
+            }
             ReviewMutation::HeaderEdit { ref edit } if edit.node_id.is_none() => {
                 RecoveryResourceKind::Issue
             }

@@ -148,3 +148,5 @@ xdg
 unjoin
 
 hl
+
+keyhelp

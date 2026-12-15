@@ -446,12 +446,20 @@ local M = {}
 
 -- Issue documents
 
+---@alias ForgeGithubProjectKind 'text'|'date'|'number'|'single_select'|'multi_select'|'iteration'
+---@alias ForgeGithubProjectField { id: string, name: string, kind: ForgeGithubProjectKind, value?: string|string[], options?: {id:string,name:string}[] }
+---@alias ForgeGithubProject { id: string, title: string, item_id?: string, fields: ForgeGithubProjectField[] }
+---@alias ForgeGithubProjectChange { action: 'add'|'remove'|'set'|'clear', content_id:string, project_id:string, item_id?:string, field_id?:string, kind?:ForgeGithubProjectKind, value?:string|string[] }
+
 ---@alias ForgeGithubIssueDocumentRequest
----| { operation: 'choices', repository: ForgeGithubRepositoryId, field: 'labels'|'milestone'|'base' }
+---| { operation: 'projects', repository: ForgeGithubRepositoryId, number: integer }
+---| { operation: 'project_change', repository: ForgeGithubRepositoryId, change: ForgeGithubProjectChange }
+---| { operation: 'choices', repository: ForgeGithubRepositoryId, field: 'assignees'|'reviewers'|'labels'|'milestone'|'base' }
 ---| { operation: 'open', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer }
 ---| { operation: 'preview', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer, updated_at?: string, width: ForgeGithubWidthProfile }
 ---| { operation: 'snapshot', document: string }
 ---| { operation: 'save', document: string, capture?: ForgeGithubRegionEdit[] }
+---| { operation: 'reply', document: string, comment_id?: integer, body: string, operation_id: string }
 ---| { operation: 'refresh', document: string }
 ---| { operation: 'view', document: string, view: string, width: ForgeGithubWidthProfile }
 ---| { operation: 'close_view', document: string, view: string }
@@ -480,6 +488,11 @@ local M = {}
 ---@field recovery? ForgeGithubRecoveryRecord
 ---@field diagnostic? string
 
+---@class ForgeGithubIssueReply
+---@field outcome 'confirmed'|'rejected'|'uncertain'
+---@field diagnostic? string
+---@field recovery? ForgeGithubRecoveryRecord
+
 ---@class ForgeGithubIssueUpdate
 ---@field patch? ForgeGithubBufferPatch
 ---@field fields ForgeGithubIssueFieldState[]
@@ -492,10 +505,13 @@ local M = {}
 ---@field url string
 
 ---@alias ForgeGithubIssueDocumentResult
+---| { content_id: string, projects: ForgeGithubProject[] }
+---| { item_id: string }
 ---| string[]
 ---| ForgeGithubIssueOpen
 ---| ForgeGithubBufferSnapshot
 ---| ForgeGithubIssueSave
+---| ForgeGithubIssueReply
 ---| ForgeGithubIssueUpdate
 ---| ForgeGithubBufferPatch
 ---| ForgeGithubIssueEffect

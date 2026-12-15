@@ -53,6 +53,10 @@ pub(crate) enum ReviewTarget {
     InlineComment {
         anchor: crate::comments::CommentAnchor,
     },
+    ConversationComment {
+        node_id: String,
+        database_id: u64,
+    },
     ThreadComment {
         thread: String,
         comment: String,

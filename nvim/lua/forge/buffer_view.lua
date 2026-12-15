@@ -127,10 +127,11 @@ local function capture_position(session, cursor, retained, viewport)
         end
       end
     end
-    -- The projected source still has the pre-edit value. An editable inline
-    -- prefix occupies no bytes, so retain the live column until restoration.
-    local layout = node.entry.row_layout and node.entry.row_layout[offset]
-    local source_column = source ~= nil and projection_offset == 0 and not (layout and layout.editable_prefix)
+    -- Native values may have grown beyond the last projected source column.
+    local native_value = vim.iter(node.entry.metadata.editable_region or {}):any(function(region)
+      return region.range.start.row == offset
+    end)
+    local source_column = source ~= nil and projection_offset == 0 and not native_value
     return {
       block = block, row = offset, original_row = original_row,
       gap = gap,
