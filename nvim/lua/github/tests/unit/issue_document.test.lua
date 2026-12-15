@@ -176,8 +176,9 @@ T["issue_document"] = function()
       saves = saves + 1
       pending[#pending + 1] = { capture = vim.deepcopy(params.capture), document = params.document, callback = callback }
     elseif params.operation == "snapshot" then
-      callback({ document = params.document, revision = revision,
-        block = { { id = "body", text = { text }, metadata = metadata(text, revision) } } })
+      callback({ snapshot = { document = params.document, revision = revision,
+        block = { { id = "body", text = { text }, metadata = metadata(text, revision) } } },
+        fields = { { region = "body", revision = revision, sequence = 100 } } })
     elseif params.operation == "resolve" then
       resolves[#resolves + 1] = vim.deepcopy(params)
       callback({ fields = {}, recovery = { capture = { operation_id = params.operation_id },
@@ -191,7 +192,7 @@ T["issue_document"] = function()
   local options = { repository = { hostname = "enterprise.example", owner = "owner", name = "other" },
     number = 7, on_error = function(message) errors[#errors + 1] = message end }
   vim.wo[0].number = true
-  vim.o.columns = 62
+  vim.o.columns = 48
   vim.wo[0].statuscolumn = "%l %=%s"
   vim.wo[0].winbar = "origin"
   local state = adapter.open(options)
@@ -213,9 +214,11 @@ T["issue_document"] = function()
     "native issue command bar omitted its save and close actions")
   eq(keymap.get("<C-s>", { mode = "i" }).desc, "Save issue", { fail_reason = "native issue lost insert save" })
   eq(keymap.get("<CR>", { mode = "i" }).expr, 1, { fail_reason = "native issue lost scalar newline guard" })
-  eq(keymap.get("<localleader>g?").desc, "Show document commands", { fail_reason = "native issue lost command help" })
+  eq(keymap.get("<leader>g?").desc, "Show document commands", { fail_reason = "native issue lost command help" })
   wait_until(function() return #views >= 1 end, "native issue did not register its input view")
-  keymap.invoke("<localleader>gb")
+  eq(keymap.get("R").desc, "Refresh GitHub document")
+  eq(keymap.get("<leader>r").desc, "Resolve save recovery")
+  keymap.invoke("b")
   wait_until(function() return browsed_url ~= nil end, "issue browse did not open a URL")
   assert(browse_input.action == "browse" and not browse_input.target, "issue browse required a row target")
   eq(browsed_url, "https://enterprise.example/owner/other/issues/7")
@@ -329,8 +332,9 @@ T["issue_rebind"] = function()
       saves = saves + 1
       pending[#pending + 1] = { capture = vim.deepcopy(params.capture), document = params.document, callback = callback }
     elseif params.operation == "snapshot" then
-      callback({ document = params.document, revision = revision,
-        block = { { id = "body", text = { text }, metadata = metadata(text, revision) } } })
+      callback({ snapshot = { document = params.document, revision = revision,
+        block = { { id = "body", text = { text }, metadata = metadata(text, revision) } } },
+        fields = { { region = "body", revision = revision, sequence = 100 } } })
     elseif params.operation == "resolve" then
       resolves[#resolves + 1] = vim.deepcopy(params)
       callback({ fields = {}, recovery = { capture = { operation_id = params.operation_id },

@@ -127,14 +127,18 @@ local function capture_position(session, cursor, retained, viewport)
         end
       end
     end
+    -- The projected source still has the pre-edit value. An editable inline
+    -- prefix occupies no bytes, so retain the live column until restoration.
+    local layout = node.entry.row_layout and node.entry.row_layout[offset]
+    local source_column = source ~= nil and projection_offset == 0 and not (layout and layout.editable_prefix)
     return {
       block = block, row = offset, original_row = original_row,
       gap = gap,
       source_anchor = source_anchor,
       markdown_anchor = survives and markdown.capture(node.entry.metadata.markdown_segment, offset,
         source and source.position.column or cursor[2], viewport) or nil,
-      column = source and projection_offset == 0 and source.position.column or cursor[2],
-      source_column = source ~= nil and projection_offset == 0,
+      column = source_column and source.position.column or cursor[2],
+      source_column = source_column,
       projection_offset = projection_offset,
       source_row = block and session.projection and not session.project_source
         and require("forge.node_projection").source_position(session, block, {row=offset,column=0}).row or nil,

@@ -613,18 +613,20 @@ watch settings may still generate notifications.
 
 ## Editing GitHub issues and pull requests
 
-Press `ogp` in ForgeStatus to open PR Overview. Use `<localleader>gv` to
+Press `ogp` in ForgeStatus to open PR Overview. Use `<leader>gv` to
 switch between Overview and Review. On a protected Overview row, `or` also starts Review.
 Use `:GithubReview` to pick a PR that requests your review. From a pinned window,
 such as the Harness composer, Forge opens PRs and issues
-in a separate tab. Pressing `q` in an issue keeps unsaved edits for reopening.
+in a separate tab. Closing an issue with `q` keeps unsaved edits for reopening.
 PRs and issues appear as `PR://<document>` and `Issue:///<document>` in the buffer
 list. The issue winbar shows `Issue #<number>` when there is room beside the
 command hints.
 
-Move to a value and edit it directly. Labels sit outside the text, so `0`
-goes to the start of the value and `yy` copies only the value. Use `A` to
-append and `o` to open a line below in the description. Press Escape to
+Move to a value and edit it directly. Empty fields place the cursor after
+the label. Labels sit outside the text, so `0` goes to the start of the value
+and yanking the line copies only the value. With the APT3 layout, use
+`s` and `t` to move up and down, `n` and `i` to move left and right, `u`
+to insert and `d` to append. Press Escape to
 leave Insert without saving. Type `:w` or press `<C-s>` to save the edited
 fields together. GitHub checks permissions on write.
 
@@ -642,18 +644,18 @@ or review requests opens one confirmation on `<C-s>` or `:w`. Check the
 names, then press `y` to save everything or `q`, `n` or Escape to keep
 editing without sending any changes.
 
-The default local leader here is Space. These commands work from a field.
+The default leader here is Space. These commands work from a field.
 
 | Keys | Action |
 | --- | --- |
 | `]e`, `[e` | Move to the next or previous editable field |
-| `<localleader>gb` | Browse on GitHub |
-| `<localleader>gp` | Preview the issue description |
-| `<localleader>gr` | Refresh the document |
-| `<localleader>gR` | Resolve an uncertain write |
-| `<localleader>gv` | Change PR view |
-| `<localleader>g?` | Show commands |
-| `<localleader>gq` | Close the document |
+| `b` | Browse on GitHub |
+| `<leader>gp` | Preview the issue description |
+| `R` | Refresh the document |
+| `<leader>r` | Resolve an uncertain write |
+| `<leader>gv` | Change PR view |
+| `<leader>g?` | Show commands |
+| `q` | Close the document |
 
 The editable PR and issue descriptions render as Markdown: heading markers,
 emphasis delimiters, and fence lines are hidden. The row under the cursor shows
@@ -667,7 +669,7 @@ editable GitHub comment to open its inline editor. In a started review, press
 
 In GitHub documents, press Backspace in Insert mode
 immediately after a completed `#` issue number or `@` mention to delete it in
-one edit. In an editable value, `q` records a macro. On protected rows, `q` closes the view.
+one edit.
 
 ## Pull request review
 
@@ -679,7 +681,7 @@ Review drafts stay local until you submit. Nothing reaches GitHub while you writ
 | `J` | Review | Archive an agent-only thread or delete the selected review draft. Walkthroughs and published comments stay in place. |
 | `<C-s>`, `:w` | Review | Save the review summary locally. |
 | `<C-s>`, `J` | Overview | Save or delete your published GitHub comment. PR title, description, and reviewers stay editable. |
-| Reply action | Overview | Switch to Review and open the composer at the published thread. |
+| `<leader>gc` | Overview | Switch to Review and open the composer at the published thread. |
 | `cc` | Review | Choose a verdict and submit the summary and every saved draft comment and reply as one GitHub review. |
 | `gB` | Any | Resolve a submission whose outcome is unknown. |
 

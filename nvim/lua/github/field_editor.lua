@@ -1,4 +1,5 @@
 local editable = require("forge.editable")
+local gutter = require("forge.gutter")
 local keymaps = require("forge.shared.keymaps")
 local specs = require("forge.shared.command_specs")
 local M = {}
@@ -133,6 +134,30 @@ local function insert_keys(buffer, state, map)
       local row = key == "i" and anchor.start.row or anchor.finish.row
       return (row + 1) .. "G0" .. key
     end)
+  end
+end
+
+-- Follow direct nonrecursive remaps of native editing commands. A key bound
+-- to a motion, a plugin or a different operator must keep that meaning.
+local function editing_keys(mode)
+  local mappings, aliases = {}, {}
+  for _, mapping in ipairs(vim.api.nvim_get_keymap(mode)) do
+    mappings[mapping.lhs] = mapping
+    if mapping.noremap == 1 and mapping.expr == 0 and #mapping.lhs == 1 and mapping.rhs then
+      local keys = aliases[mapping.rhs] or {}
+      keys[#keys + 1] = mapping.lhs
+      aliases[mapping.rhs] = keys
+    end
+  end
+  return function(command)
+    local double = command == "dd" or command == "cc"
+    local key = double and command:sub(1, 1) or command
+    local keys = {}
+    if not mappings[key] and (#key == 1 or not mappings[key:sub(1, 1)]) then keys[1] = command end
+    for _, alias in ipairs(aliases[key] or {}) do
+      if not double or not mappings[alias .. alias] then keys[#keys + 1] = double and alias .. alias or alias end
+    end
+    return keys
   end
 end
 
@@ -348,6 +373,10 @@ function M.attach(document)
     editors[buffer] = nil
     if pending and pending.buffer == buffer then pending = nil end
   end)
+  listen({ "CursorMoved", "BufWinEnter", "WinEnter", "ModeChanged", "TextChanged" }, function()
+    gutter.focus_empty_value(replica)
+  end)
+  listen({ "WinLeave", "BufLeave" }, function() gutter.release_blank(replica) end)
   listen("InsertEnter", function()
     local region = current(state)
     if region then policy.lock = { region = region, window = vim.api.nvim_get_current_win() } end
@@ -363,20 +392,15 @@ function M.attach(document)
       vim.cmd.stopinsert()
     end
   end)
+  local keys = { n = editing_keys("n"), x = editing_keys("x") }
   local function map(mode, key, action)
-    vim.keymap.set(mode, key, action, { buffer = buffer, expr = true, silent = true })
+    local bindings = keys[mode] and keys[mode](key) or { key }
+    for _, binding in ipairs(bindings) do
+      vim.keymap.set(mode, binding, action, { buffer = buffer, expr = true, silent = true })
+    end
   end
   insert_keys(buffer, state, map)
   normal_keys(buffer, state, map)
-  if not document.mode then
-    map("n", "q", function()
-      if current(state) or vim.fn.reg_recording() ~= "" then return "q" end
-      return "<Plug>(ForgeGithubClose)"
-    end)
-    vim.keymap.set("n", "<Plug>(ForgeGithubClose)", function()
-      require("github.issue_document").close(document)
-    end, { buffer = buffer })
-  end
 end
 
 ---Get the current editor and its writable field for repository completions.
@@ -391,7 +415,10 @@ end
 ---@param actions table<string, function>
 ---@return ForgeCommandBindings
 function M.bind(document, actions)
-  local function move(direction) jump(document.replica.editable, direction) end
+  local function move(direction)
+    jump(document.replica.editable, direction)
+    gutter.focus_empty_value(document.replica)
+  end
   actions.next_field = function() move(1) end
   actions.previous_field = function() move(-1) end
   local bindings

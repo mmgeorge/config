@@ -57,7 +57,6 @@ M.specs = {
   { id = "open", label = "open", desc = "Open an item, follow a file link, or reveal diff context downward", modes = "n" },
   { id = "refresh", label = "refresh", desc = "Refresh Forge", modes = "n", views = { status = true, diff = true, review = true } },
   { id = "close", label = "close", desc = "Close Forge", modes = "n", views = { status = true, diff = true } },
-  { id = "close", label = "close", desc = "Close pull request outside editable fields", modes = "n", views = { pr = true, review = true } },
   { id = "help", label = "help", desc = "Show help", modes = "n" },
   { id = "viewed", label = "viewed", desc = "Mark file, hunk, or selected changes as viewed", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true } },
   { id = "unviewed", label = "unviewed", desc = "Mark file, hunk, or selected changes as unviewed", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true } },

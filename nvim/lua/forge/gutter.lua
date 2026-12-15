@@ -56,7 +56,7 @@ function M.release_blank(session)
   end
 end
 
----Keep the content cell of a blank inline diff row reachable until the next key.
+---Keep the content cell of a blank inline row reachable until the next key.
 ---@param session table
 function M.hold_blank(session)
   local window = vim.api.nvim_get_current_win()
@@ -67,12 +67,29 @@ function M.hold_blank(session)
   vim.wo[window].virtualedit = "all"
 end
 
+---An empty line has no byte after its inline label for the Normal cursor.
+---Hold the displayed offset only until the next motion, operator or insertion.
+---@param session table
+---@return boolean
+function M.focus_empty_value(session)
+  if session.status ~= "Applied" or session.applying or not session.editable.policy
+    or vim.api.nvim_get_current_buf() ~= session.buffer or vim.fn.mode() ~= "n"
+    or vim.api.nvim_get_current_line() ~= "" then return false end
+  local row = vim.fn.line(".")
+  local bounds = M.bounds(session, row)
+  if not bounds or not bounds.editable_prefix then return false end
+  M.hold_blank(session)
+  if vim.fn.getcurpos()[4] ~= bounds.width then vim.fn.setpos(".", { 0, row, 1, bounds.width }) end
+  return true
+end
+
 ---@param session table
 ---@param selection boolean Whether the explicit gutter selection is active.
 ---@param previous? integer Previous one-based cursor row in the current window.
 ---@param diff_only? boolean Leave non-diff prefixes alone in mixed documents.
 ---@return integer? gap_row Zero-based focused control row.
 function M.normalize(session, selection, previous, diff_only)
+  if M.focus_empty_value(session) then return end
   if session.status ~= "Applied" or session.applying or session.editable.suspended
     or vim.api.nvim_get_current_buf() ~= session.buffer then return end
   local mode = vim.api.nvim_get_mode().mode

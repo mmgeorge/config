@@ -2019,7 +2019,6 @@ function M.open(options)
       handler = {
         toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
         toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
-        close = function() M.close(state) end,
         refresh = function() M.refresh(state) end,
         open = function() M.activate(state, "open") end,
         browse = function(visual)

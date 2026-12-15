@@ -7,6 +7,7 @@ local view_group = vim.api.nvim_create_augroup("ForgePopupView", { clear = false
 ---@class ForgePopupOrigin
 ---@field win integer
 ---@field mode string
+---@field append? {buffer: integer, row: integer, tick: integer}
 
 ---@class ForgePopupWindowOptions
 ---@field parent_win? integer
@@ -39,6 +40,12 @@ function M.capture_origin()
     win = vim.api.nvim_get_current_win(),
     mode = vim.fn.mode(1),
   }
+  if origin.mode:sub(1, 1) == "i" then
+    local cursor = vim.api.nvim_win_get_cursor(origin.win)
+    if cursor[2] == #vim.api.nvim_get_current_line() then
+      origin.append = { buffer = vim.api.nvim_get_current_buf(), row = cursor[1], tick = vim.b.changedtick }
+    end
+  end
   vim.cmd("stopinsert")
   return origin
 end
@@ -83,7 +90,11 @@ function M.restore_origin(origin)
   if not vim.api.nvim_win_is_valid(origin.win) then return end
   vim.api.nvim_set_current_win(origin.win)
   if origin.mode:sub(1, 1) == "i" then
-    vim.cmd("startinsert")
+    -- Normal mode clamps an insertion point at EOL onto the last character.
+    local append = origin.append
+    local at_end = append and append.buffer == vim.api.nvim_get_current_buf()
+      and append.row == vim.fn.line(".") and append.tick == vim.b.changedtick
+    vim.cmd(at_end and "startinsert!" or "startinsert")
   elseif origin.mode:sub(1, 1) == "R" then
     vim.cmd("startreplace")
   elseif origin.mode == "v" or origin.mode == "V" or origin.mode == "\22" then

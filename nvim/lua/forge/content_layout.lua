@@ -16,6 +16,7 @@ local M = {}
 ---@field column integer
 ---@field width integer
 ---@field diff? boolean
+---@field editable_prefix? boolean Leading inline text precedes an editable range.
 ---@field gap? ForgeDiffGap
 ---@field insertion ForgePrefixInsertion[]
 ---@field continuation {column: integer, text: string, capture: string}[]
@@ -33,6 +34,7 @@ local M = {}
 ---@field transcript_exchange? string
 ---@field prompt_preview? string
 ---@field gutter? table[]
+---@field editable_region? table[]
 ---@field gaps? ForgeDiffGap[]
 ---@field source_overlay? table[]
 ---@field decoration? table[]
@@ -139,6 +141,13 @@ function M.prepare(entry, read_row)
     local first = row_layout.insertion[1]
     row_layout.column, row_layout.width = first.position.column, first.width
   end
+  for _, region in ipairs(entry.metadata.editable_region or {}) do
+    local start = region.range.start
+    local prefix = entry.row_layout[start.row]
+    if prefix and start.column == 0 and prefix.column == 0 and not prefix.insertion[1].overlay then
+      prefix.editable_prefix = true
+    end
+  end
 end
 
 ---Measure one row's leading presentation columns.
@@ -195,7 +204,7 @@ function M.install(buffer, namespace, start_row, entry, physical_row, materializ
           target_row, column, {
           virt_text = chunks, virt_text_pos = overlay and "overlay" or "inline",
           hl_mode = row_layout.diff and "replace" or "combine", priority = insertion.priority,
-          right_gravity = true, strict = true,
+          right_gravity = not (row_layout.editable_prefix and column == 0 and not overlay), strict = true,
         })
       end
     end

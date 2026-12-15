@@ -392,12 +392,20 @@ function M.save(state, capture, confirmed)
       end
     end
     if not state.host_lost and not state.save_pending and not editable.suspend_generated_text(state.replica.editable) then
-      request(state, "snapshot", { document = state.document }, function(snapshot, snapshot_failure)
+      local replica = state.replica
+      request(state, "snapshot", { document = state.document }, function(opened, snapshot_failure)
+        if not state.active or state.replica ~= replica or state.saving then return end
         if snapshot_failure then report(state, snapshot_failure) return end
-        local adopted = buffer.apply_snapshot(state.replica, snapshot)
+        local snapshot = type(opened) == "table" and opened.snapshot
+        if type(snapshot) ~= "table" or snapshot.document ~= state.document or type(snapshot.block) ~= "table" then
+          report(state, "Missing issue snapshot after save")
+          return
+        end
+        local adopted = buffer.apply_snapshot(replica, snapshot)
         if adopted.kind ~= "Applied" and adopted.kind ~= "Deferred" then report(state, adopted.reason or adopted.kind) end
         if adopted.kind == "Applied" then
-          vim.bo[state.replica.buffer].modified = has_dirty_fields(state)
+          adopt_save_state(state, opened)
+          vim.bo[replica.buffer].modified = has_dirty_fields(state)
         end
         refresh_presentation(state)
       end)

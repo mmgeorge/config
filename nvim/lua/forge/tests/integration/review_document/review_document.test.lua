@@ -117,6 +117,69 @@ local function open_review(presentation, configure, repository)
   return state, errors, host
 end
 
+T["PR value insertion keeps the label before the first byte"] = function()
+  local initial = mock_client.recording("review-semantic.json").initial
+  open_review(function() return initial end, function() end)
+  keymap.feed("gg0iNew <Esc>")
+  vim.cmd("redraw!")
+  local row = vim.fn.screenpos(0, 1, 1).row
+  local cells = {}
+  for col = 1, vim.o.columns do cells[col] = vim.fn.screenstring(row, col) end
+  eq(vim.trim(table.concat(cells)), "Title:       New Initial title")
+  eq(vim.api.nvim_get_current_line(), "New Initial title")
+end
+
+T["PR field guards preserve remapped motion and insert keys"] = function()
+  vim.keymap.set("n", "i", "l")
+  vim.keymap.set("n", "u", "i")
+  vim.keymap.set("n", "d", "a")
+  vim.keymap.set("n", "j", "d")
+  local initial = mock_client.recording("review-semantic.json").initial
+  open_review(function() return initial end, function() end)
+  keymap.feed("gg0iu!<Esc>")
+  eq(vim.api.nvim_get_current_line(), "I!nitial title")
+  keymap.feed("jj")
+  eq(vim.api.nvim_get_current_line(), "")
+  eq(vim.fn.line("."), 1)
+  eq(vim.bo.modified, true)
+  keymap.feed("dnew<Esc>")
+  eq(vim.api.nvim_get_current_line(), "new")
+end
+
+T["saving a longer PR title preserves the cursor beyond the old title"] = function()
+  local delivery = mock_client.recording("review-semantic.json").initial
+  local save = require("forge.rpc").github.review_document_save
+  local state, errors, host = open_review(function() return delivery end, function(client) client:defer(save) end)
+  keymap.feed("ggA updated<Esc>")
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  keymap.invoke("<C-s>")
+  local request = host:take(save)
+  local capture = request.spec.params.capture[1]
+  delivery = vim.deepcopy(delivery)
+  local title = delivery.snapshot.block[1]
+  title.text[1] = capture.text
+  local region = title.metadata.editable_region[1]
+  region.sequence, region.revision, region.range["end"].column = capture.sequence, 1, #capture.text
+  delivery.snapshot.revision = delivery.snapshot.revision + 1
+  local field = delivery.field[1]
+  field.text, field.baseline, field.revision, field.sequence = capture.text, capture.text, 1, capture.sequence
+  request:reply({ snapshot = { field = delivery.field }, remote = { outcome = "confirmed" } })
+  wait_until(function() return not state.saving and not state.rendering and not vim.bo.modified end,
+    "title save did not settle", { errors = errors })
+  eq(vim.api.nvim_get_current_line(), "Initial title updated")
+  eq(vim.api.nvim_win_get_cursor(0), cursor)
+end
+
+T["clearing a PR assignee without entering Insert keeps an unsaved edit"] = function()
+  local initial = mock_client.recording("review-semantic.json").initial
+  local state = open_review(function() return initial end, function() end)
+  local row = state.replica.editable.native.anchor.assignees.start.row + 1
+  keymap.feed(row .. "G0dd")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = state.replica.buffer })
+  eq(vim.api.nvim_get_current_line(), "")
+  eq(vim.bo.modified, true)
+end
+
 T["PR description appends on the current line"] = function()
   local fixture = mock_client.recording("review-semantic.json")
   local state = open_review(function() return fixture.initial end, function() end)
@@ -177,7 +240,7 @@ T["starting Review leaves unsaved PR changes alone on cancel"] = function()
   local state = open_review(function() return fixture.initial end, function() end)
   local title = buffer.line(0, 1)
   keymap.feed("ggA draft<Esc>")
-  keymap.invoke("<localleader>gv")
+  keymap.invoke("<leader>gv")
   keymap.invoke("c")
   isolation.drain_scheduled_work()
   eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
@@ -204,7 +267,7 @@ T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
     eq(#vim.api.nvim_list_tabpages(), 2)
   end
   expect_open()
-  keymap.invoke("<localleader>gq", { buffer = state.replica.buffer })
+  keymap.invoke("q", { buffer = state.replica.buffer })
   eq(vim.api.nvim_get_current_win(), window)
   eq(#vim.api.nvim_list_tabpages(), 1)
   local options = { directory = vim.fn.getcwd(), repository = repository, number = 7 }

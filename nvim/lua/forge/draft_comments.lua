@@ -73,7 +73,6 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field readonly boolean
 ---@field heading string
 ---@field source_label fun(annotation: ForgeDraftComment): string
----@field editable_source? fun(row: integer): boolean
 ---@field baseline ForgeDraftCommentCapture[]
 ---@field before_render? fun(buf: integer, win: integer?): boolean? True when the owner restores each window after painting.
 ---@field after_render? fun(buf: integer, win: integer?, projection: ForgeDraftCommentProjection)
@@ -113,7 +112,6 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field thread_fold_changed? fun(root: ForgeDraftComment, collapsed: boolean)
 ---@field heading? string
 ---@field source_label? fun(annotation: ForgeDraftComment): string
----@field editable_source? fun(row: integer): boolean
 ---@field source_provider? fun(width: integer): ForgeDraftSourceRow[]
 ---@field source_message? table<integer, ForgeDraftComment> Read-only thread roots keyed by source line.
 ---@field before_render? fun(buf: integer, win: integer?): boolean? True when the owner restores each window after painting.
@@ -991,7 +989,6 @@ local function sync_cursor_modifiable(state, win)
   end
   local allowed = not state.readonly and cursor_range and not reply and not cursor_range.annotation.readonly
     and header_row ~= nil and cursor_row > header_row and cursor_row < footer_row
-  if state.editable_source then allowed = allowed or state.editable_source(cursor_row) end
   set_modifiable(state, allowed == true)
 end
 
@@ -1202,7 +1199,6 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
     readonly = opts.readonly == true,
     heading = opts.heading or "Plan comment",
     source_label = opts.source_label or annotation_line_label,
-    editable_source = opts.editable_source,
     sync_editability = opts.sync_editability,
     baseline = vim.deepcopy(opts.baseline or {}),
     source_provider = opts.source_provider,

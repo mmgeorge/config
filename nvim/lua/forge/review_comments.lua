@@ -409,11 +409,10 @@ function M.attach(state, delivery, recovery)
       return diff_selection.label(anchor.path, { anchor.first_line, anchor.last_line })
     end,
     before_render = before_render, after_render = after_render,
-    editable_source = function(row)
-      for _, bounds in pairs(replica.editable.native.anchor) do
-        if row >= bounds.start.row and row <= bounds.finish.row then return true end
-      end
-      return false
+    sync_editability = function()
+      local document = require("forge.review_document")
+      document.sync_editing(state)
+      document.sync_dirty(state)
     end,
   })
   state.local_comment_view = local_state

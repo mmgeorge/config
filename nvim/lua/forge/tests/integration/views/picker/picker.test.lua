@@ -1933,7 +1933,7 @@ local function issue_picker_editor(handle)
       local snapshot = mock_client.recording("issue-preview.json")
       snapshot.document = params.document
       request:reply(params.operation == "open" and { snapshot = snapshot } or snapshot)
-    elseif handle and (params.operation == "save" or params.operation == "choices") then
+    elseif handle and (params.operation == "save" or params.operation == "choices" or params.operation == "snapshot") then
       handle(request)
     elseif params.operation == "close" then
       request:reply({ collected = true })
@@ -1948,10 +1948,30 @@ local function issue_picker_editor(handle)
   return vim.api.nvim_get_current_buf()
 end
 
+T["empty issue field keeps the cursor in the value column"] = function()
+  local issue = issue_picker_editor()
+  local row = assert(buffer.find_row(issue, "^bug$", { pattern = true }))
+  keymap.feed(row .. "G0")
+  vim.cmd("redraw!")
+  local column = vim.fn.virtcol(".")
+  eq(column, 14)
+  keymap.feed("]e")
+  vim.cmd("redraw!")
+  eq(vim.fn.line("."), row + 1)
+  eq(vim.api.nvim_get_current_line(), "")
+  eq(vim.fn.virtcol("."), column)
+  eq(vim.fn.getcurpos()[4], column - 1)
+  keymap.feed("iV1<Esc>")
+  vim.cmd("redraw!")
+  eq(vim.fn.virtcol("."), column + 1)
+  eq(vim.api.nvim_get_current_line(), "V1")
+end
+
 T["issue title accepts native paste and word motion"] = function()
   local issue = issue_picker_editor()
   vim.fn.setreg("t", " fixed", "v")
-  keymap.feed('gg$"tpb')
+  keymap.feed('gg$"tp')
+  vim.cmd("normal! b")
   eq(buffer.line(issue, 1), "Original title fixed")
   eq(vim.api.nvim_win_get_cursor(0), { 1, 15 })
 end
@@ -2004,6 +2024,21 @@ T["cross-field visual deletion preserves the prior title and undo"] = function()
   eq(buffer.line(issue, 1), "Original title")
 end
 
+T["cancelling a choice popup resumes typing after the last character"] = function()
+  local popup = require("forge.infra.choice_popup")
+  local source = vim.api.nvim_get_current_buf()
+  MiniTest.finally(function() pcall(vim.keymap.del, "i", "<F9>", { buffer = source }) end)
+  vim.keymap.set("i", "<F9>", function()
+    popup.open({ title = "Save changes?", options = { { key = "y", label = "Save", value = true } },
+      on_choice = function() end })
+  end, { buffer = source })
+  keymap.feed("i@sam<F9>")
+  eq(vim.bo.filetype, "ForgeChoicePopup")
+  keymap.feed("q!<Esc>")
+  eq(vim.api.nvim_get_current_buf(), source)
+  eq(vim.api.nvim_get_current_line(), "@sam!")
+end
+
 T["issue assignee confirmation holds the whole write until accepted"] = function()
   local saves = {}
   local issue = issue_picker_editor(function(request) saves[#saves + 1] = request end)
@@ -2023,6 +2058,28 @@ T["issue assignee confirmation holds the whole write until accepted"] = function
   keymap.invoke("y")
   wait_until(function() return #saves == 1 end, "confirmed issue was not saved")
   eq(#saves[1].spec.params.capture, 2)
+end
+
+T["issue write shows the confirmed snapshot and clears modified"] = function()
+  local confirmed = "Original title"
+  local issue = issue_picker_editor(function(request)
+    local params = request.spec.params
+    local fields = { { region = "title", revision = 1, sequence = 1, baseline = confirmed, dirty = false } }
+    if params.operation == "snapshot" then
+      local snapshot = mock_client.recording("issue-preview.json")
+      snapshot.document, snapshot.revision = params.document, 1
+      local title = snapshot.block[1].metadata.editable_region[1]
+      title.sequence, title.revision = 1, 1
+      request:reply({ snapshot = snapshot, fields = fields, fresh_required = false })
+    else
+      request:reply({ fields = fields, fresh_required = false })
+    end
+  end)
+  keymap.feed("ggA  <Esc>")
+  eq(buffer.line(issue, 1), confirmed .. "  ")
+  vim.cmd.write()
+  wait_until(function() return buffer.line(issue, 1) == confirmed end, "issue did not adopt the confirmed title")
+  eq(vim.bo[issue].modified, false)
 end
 
 T["issue write captures several fields and retains newer typing"] = function()
@@ -2077,7 +2134,7 @@ T["issue picker opens and closes a dedicated tab from a pinned window"] = functi
   eq(vim.wo[window].winfixbuf, true)
   eq(#vim.api.nvim_list_tabpages(), 2)
   keymap.feed("gg0CLocal draft<Esc>")
-  keymap.invoke("<localleader>gq")
+  keymap.invoke("q")
   eq(vim.api.nvim_get_current_win(), window)
   eq(#vim.api.nvim_list_tabpages(), 1)
   require("github.pickers").issues("sample/project 7")
@@ -2090,7 +2147,7 @@ T["issue picker buffer round trips through the URI used by Harper"] = function()
   local issue = issue_picker_editor()
   eq(vim.uri_to_bufnr(vim.uri_from_bufnr(issue)), issue)
   eq(vim.bo[issue].modified, false)
-  keymap.invoke("<localleader>gq")
+  keymap.invoke("q")
   wait_until(function() return not vim.api.nvim_buf_is_valid(issue) end, "issue did not close")
 end
 
@@ -2104,7 +2161,11 @@ T["GitHub issue picker rejects a stale document after changing selection"] = fun
   host:defer(github.issue_document)
   host:defer(require("forge.rpc").markdown_source_style)
   local timers = {}
-  stub(vim, "defer_fn", function(callback) table.insert(timers, callback) end)
+  local defer = vim.defer_fn
+  stub(vim, "defer_fn", function(callback, delay)
+    if delay ~= 100 then return defer(callback, delay) end
+    table.insert(timers, callback)
+  end)
   require("github.pickers").issues()
   local earlier = host:take(github.issue_document)
   eq(buffer.find_row(0, "defect") ~= nil, true)

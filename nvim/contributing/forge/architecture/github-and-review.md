@@ -60,13 +60,17 @@ an editor lease or running draft recovery. PRs use the [Overview renderer](pull-
 
 The issue buffer `Issue:///<document>` uses `acwrite`, so `:write` produces an explicit field capture. Initial rendering marks the buffer modified only for dirty fields or restored edits. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
 
+After an issue save, the snapshot request returns the same envelope as opening an issue. The editor applies its nested snapshot and adopts the accompanying fields and recovery state only when the snapshot applies. In PR buffers, comment cards delegate editability and the modified flag to the document so a clean comment cannot clear a pending header edit.
+
 The issue document applies the host's Markdown spans to the authored description and displays rendered comment blocks. `forge.description_markdown` also draws the description as rendered Markdown: it hides heading markers, emphasis delimiters, and fence lines, and draws heading bands, bullets, and fence labels. The row under the cursor shows its source in every mode. The renderer restyles the description through `markdown.source_style` whenever its text changes, and an edited row shows source until its new style arrives.
 
 The native issue editor uses the host's fence language and source byte ranges to update language buffers for the editable description. Completion edits and diagnostics map back to the description using those ranges. A change to the source invalidates the previous mapping before the new ranges arrive. Saving still captures the authored description and its edit sequence.
 
 The issue preview command opens a selectable description beside the editable issue. The preview uses the latest local description and its own window width. It refreshes when the local source or layout changes, including when text has yet to be saved.
 
-`github.field_editor` binds the same value rows in issues and PR Overview. The header renderer puts labels in the gutter. A field's region ID selects its input shape. The editor checks destructive selections, keeps streamed paste outside the document until the last chunk, and constrains insertion to the original region. `github.field_completion` caches repository choices for an editor and checks the document, window, changedtick and cursor before returning matches.
+`github.field_editor` binds the same value rows in issues and PR Overview. The header renderer puts labels in the gutter. `forge.content_layout` anchors an inline label at the start of an editable value with left gravity so inserting at byte zero leaves the label in place. On empty values, `forge.gutter` positions the Normal cursor after the label and restores the real byte position before the next key. The editor follows direct nonrecursive key remaps when guarding native edits.
+
+A field's region ID selects its input shape. The editor checks destructive selections, keeps streamed paste outside the document until the last chunk, and constrains insertion to the original region. `github.field_completion` caches repository choices for an editor and checks the document, window, changedtick and cursor before returning matches.
 
 The host checks submitted fields against a fresh GitHub observation. It merges label and assignee changes by identity, rejects conflicting scalar changes and resolves milestone and branch names before dispatch. The remote queue retains the captured baseline and desired value for reconciliation. A confirmed issue write invalidates its in-memory detail and requests a fresh repository list.
 
