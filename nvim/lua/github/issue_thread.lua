@@ -78,7 +78,7 @@ function M.attach(state, sync)
   end
   thread.view = comments.attach(buffer, state.window, {}, messages, {
     source_provider = rows, popup_input = true, markdown = true, folded_thread = state.thread_folds,
-    standalone = true,
+    standalone = true, full_width = true,
     before_render = function() editable.applying(replica.editable, true) end,
     after_render = function()
       editable.applying(replica.editable, false)

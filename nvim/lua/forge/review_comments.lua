@@ -271,6 +271,8 @@ function M.attach(state, delivery, recovery)
   local field_mark = {}
   local function insert_projects()
     state.project_rows = {}
+    state.header = nil
+    require("github.sidebar").schedule(state)
     if state.mode ~= "overview" then return end
     for index, row in ipairs(source) do
       if row.block == "overview:Activity" and not row.hidden then
@@ -439,6 +441,7 @@ function M.attach(state, delivery, recovery)
   local_state = comments.attach(replica.buffer, state.window, lines, annotation, {
     baseline = baseline,
     heading = "GitHub comment", source_provider = function() return source end, popup_input = true, markdown = true,
+    full_width = true,
     thread_fold_changed = ai_cards.fold_changed,
     source_label = function(annotation)
       if annotation.walkthrough_label then return annotation.walkthrough_label end

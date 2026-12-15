@@ -41,6 +41,7 @@ end
 ---@param state table
 ---@param window? integer
 function M.unmount(state, window)
+  require("github.sidebar").close(state)
   window = window or state.window
   local tab = state.created_tab
   if window == state.window then state.created_tab = nil end

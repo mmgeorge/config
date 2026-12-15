@@ -1,6 +1,7 @@
 local editable = require("forge.editable")
 local picker = require("github.field_picker")
 local projects = require("github.projects")
+local sidebar = require("github.sidebar")
 local keymaps = require("forge.shared.keymaps")
 local specs = require("forge.shared.command_specs")
 local M = {}
@@ -27,15 +28,26 @@ local editors = {}
 ---@field show_help? fun()
 ---@field project_rows? table<integer, table>
 ---@field project_saving? boolean
+---@field sidebar? table
+---@field header? table[]
+---@field field_actions? table
+---@field preview? table
 
 ---Keep project inputs in the same physical source as the conversation.
 ---They have local identities and never become native editable regions.
 function M.project_rows(document, rows, parent)
   document.project_rows = {}
+  local header = {}
+  for index, row in ipairs(rows) do
+    local id = row.block or document.replica.sequence:at(index - 1).id
+    header[index] = sidebar.field(id)
+  end
   for _, field in ipairs(projects.rows(document)) do
     local row = #rows
     if field.column then document.project_rows[row] = field end
     local column = field.column or #field.text
+    header[row + 1] = { label = vim.trim(field.text:sub(1, column)):gsub(":$", ""),
+      project = field.id, column = column, dirty = field.dirty }
     rows[row + 1] = {
       id = "project:" .. field.id, project_field = true, text = field.text,
       block = parent.block, position = parent.position, canonical_row = parent.canonical_row,
@@ -43,6 +55,8 @@ function M.project_rows(document, rows, parent)
       segments = { { field.text:sub(1, column), field.dirty and "DiagnosticWarn" or "Title" } },
     }
   end
+  document.header = header
+  sidebar.schedule(document)
 end
 
 function M.load_projects(document)
@@ -51,6 +65,12 @@ function M.load_projects(document)
     if not document.active or not vim.api.nvim_buf_is_valid(document.replica.buffer) then return end
     local view = document.thread and document.thread.view or document.local_comment_view
     if view then require("forge.draft_comments").redraw(view) end
+    if document.sidebar then
+      sidebar.schedule(document)
+      if document.thread then
+        vim.bo[document.replica.buffer].modified = M.dirty(document) or #document.replies > 0
+      end
+    end
   end)
 end
 
@@ -144,12 +164,28 @@ local function jump(document, direction)
   end
   if #positions == 0 then return end
   table.sort(positions, function(a, b) return direction * a.row < direction * b.row end)
-  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local side = document.sidebar
+  local line = vim.api.nvim_win_get_cursor(0)[1]
+  local row = line - 1
+  if side and vim.api.nvim_get_current_buf() == side.buffer then
+    local field = side.fields[line]
+    row = field and field.source or (side.fields[line - 1] and side.fields[line - 1].source or 0) + 0.5
+  end
   local target = positions[1]
   for _, position in ipairs(positions) do
     if direction * (position.row - row) > 0 then target = position break end
   end
   vim.cmd("normal! m'")
+  if side then
+    for index, field in pairs(side.fields) do
+      if field.source == target.row and index == field.row then
+        vim.api.nvim_set_current_win(side.window)
+        vim.api.nvim_win_set_cursor(side.window, { index, 0 })
+        return
+      end
+    end
+    vim.api.nvim_set_current_win(side.main)
+  end
   vim.api.nvim_win_set_cursor(0, { target.row + 1, target.column })
 end
 
@@ -280,20 +316,29 @@ function M.pick(document)
   if not state.native or state.fault or state.native.rejecting then return false end
   local window = vim.api.nvim_get_current_win()
   local row = vim.api.nvim_win_get_cursor(window)[1] - 1
+  local side = document.sidebar
+  local buffer = vim.api.nvim_get_current_buf()
+  local position
+  if side and buffer == side.buffer then
+    local field = side.fields[row + 1]
+    if not field then return false end
+    row = field.source
+    position = { row = field.row, column = 0, width = vim.api.nvim_win_get_width(window) - 2 }
+  end
   local project = document.project_rows and document.project_rows[row]
   if project then
-    projects.pick(document, project.id, { row = row, column = project.column })
+    projects.pick(document, project.id, position or { row = row, column = project.column })
     return true
   end
   for region, anchor in pairs(state.native.anchor) do
     if picker.supports(region) and anchor.start.row == row then
       local original = value(replica.buffer, anchor)
       local entry = state.region[region]
-      picker.open(document, region, anchor.start, original, function(text)
+      picker.open(document, region, position or anchor.start, original, function(text)
         if text == original then return end
         if not document.active or document.replica ~= replica or not state.native or state.fault
           or state.native.rejecting or state.region[region] ~= entry or state.native.anchor[region] ~= anchor
-          or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_get_current_buf() ~= replica.buffer
+          or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_get_current_buf() ~= buffer
           or value(replica.buffer, anchor) ~= original then
           warn("Field changed. Open the picker again.")
           return
@@ -306,6 +351,7 @@ function M.pick(document)
         M.replace(state, region, { text })
         vim.fn.winrestview(view)
         vim.bo[replica.buffer].modified = M.dirty(document) or document.replies ~= nil and #document.replies > 0
+        sidebar.schedule(document)
       end)
       return true
     end
@@ -394,7 +440,9 @@ function M.confirm(document, proceed)
   document.confirming = true
   -- BufWriteCmd restores the writing window when it returns.
   vim.schedule(function()
-    if not valid() or vim.api.nvim_get_current_buf() ~= replica.buffer then return finish(false) end
+    local side = document.sidebar
+    if not valid() or vim.api.nvim_get_current_buf() ~= replica.buffer
+      and not (side and vim.api.nvim_get_current_buf() == side.buffer) then return finish(false) end
     require("forge.infra.choice_popup").open({
       relative = "editor",
       title = ("Save %s #%d?"):format(name, document.number),
@@ -453,6 +501,7 @@ function M.attach(document)
   editors[buffer] = document
   if document.staged_images then require("github.images").preview(document, buffer) end
   local group = vim.api.nvim_create_augroup("ForgeGithubFields" .. buffer, { clear = true })
+  sidebar.attach(document, group)
   local function listen(events, callback)
     vim.api.nvim_create_autocmd(events, { group = group, buffer = buffer, callback = callback })
   end
@@ -509,6 +558,9 @@ function M.bind(document, actions)
     keymaps.show_bindings_help(rows, "GitHub document")
   end
   document.show_help = actions.help
+  document.field_actions = vim.tbl_extend("keep", actions, {
+    sync = function() require("forge.review_document").save(document) end,
+  })
   bindings = keymaps.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
   return bindings
 end

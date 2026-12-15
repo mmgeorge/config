@@ -83,6 +83,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field blank_cursor? {window: integer, virtualedit: string}
 ---@field popup_input boolean
 ---@field standalone boolean
+---@field full_width boolean
 ---@field markdown boolean
 ---@field preview table<string, {source: string, profile: table, result?: ForgeMarkdownPreview, controller?: ForgeDiffController, loading?: boolean, failed?: boolean}>
 ---@field preview_redraw boolean?
@@ -121,6 +122,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field folded_thread? table<string, boolean> Local fold choices keyed by root message ID.
 ---@field popup_input? boolean Keep annotations boxed during navigation and composition.
 ---@field standalone? boolean Draw a conversation at the left edge with only its own message headings.
+---@field full_width? boolean Use the entire text area for the thread frame.
 ---@field markdown? boolean Render Markdown in compact bodies and read-only replies.
 ---@field sync_editability? fun()
 
@@ -162,7 +164,7 @@ function M.thread_profile(state)
   local win = displayed_window(state)
   if not win then return end
   local profile = require("forge.width").capture(win)
-  profile.columns = math.max(1, comment_box.inner_width(thread_width(state.buf, win)) - 2)
+  profile.columns = math.max(1, comment_box.inner_width(thread_width(state.buf, win), state) - 2)
   return profile
 end
 
@@ -668,7 +670,7 @@ local function build_projection(state, width, window)
         or not vim.deep_equal(annotation.replies_attachments or {}, annotation.attachments or {})) then replies = nil end
       local body_preview, reply_preview = nil, {}
       if state.markdown and not folded then
-        local content_width = annotation.focused and width or comment_box.inner_width(width + 1) - 2
+        local content_width = annotation.focused and width or comment_box.inner_width(width + 1, state) - 2
         if not annotation.focused then
           body_preview = preview_body(state, annotation, "body", annotation.body, profile, content_width, used_preview)
         end
@@ -715,6 +717,7 @@ local function build_projection(state, width, window)
           heading = " " .. ((source_message or state.standalone) and heading
             or heading .. " • " .. (annotation.source_label or state.source_label(annotation))) .. " ",
           standalone = state.standalone,
+          full_width = state.full_width,
           body_lines = vim.split(annotation.body, "\n", { plain = true }),
           readonly = annotation.readonly == true,
           replies = replies,
@@ -1212,6 +1215,7 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
     preview = {},
     popup_input = opts.popup_input == true,
     standalone = opts.standalone == true,
+    full_width = opts.full_width == true,
     folded_thread = opts.folded_thread or {},
     thread_fold_changed = opts.thread_fold_changed,
     guard_source = opts.guard_source == true,
@@ -1608,7 +1612,7 @@ function M.input_target(buf, prepare, allow_readonly)
       end
       return
     end
-    return row, margin, comment_box.inner_width(usable)
+    return row, margin, comment_box.inner_width(usable, state)
   end
   local draft_id
   local function prepare_annotation(body, kind, heading, attachments)

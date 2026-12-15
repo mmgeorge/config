@@ -64,6 +64,8 @@ an editor lease or running draft recovery. PRs use the [Overview renderer](pull-
 
 `github.document_window` mounts issues and PRs in a separate tab when the originating window has `winfixbuf` set. On close it releases that tab if the document still occupies its only window.
 
+The [metadata sidebar](../../../lua/github/sidebar.lua) projects the header beside the title and conversation. The document retains the canonical rows and edit anchors. Line conceal hides those rows while the split is visible. Sidebar actions use the same field pickers, staged values and save commands as the main document. Picker previews project snapshot fields into a non-focusable window and measure Markdown at the remaining width. GitHub thread cards use the full text width after gutters and indentation.
+
 The issue buffer `Issue:///<document>` uses `acwrite`, so `:write` produces an explicit field capture. Initial rendering marks the buffer modified only for dirty fields or restored edits. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
 
 After an issue save, the snapshot request returns the same envelope as opening an issue. The editor applies its nested snapshot and adopts the accompanying fields and recovery state only when the snapshot applies. In PR buffers, comment cards delegate editability and the modified flag to the document so a clean comment cannot clear a pending header edit.

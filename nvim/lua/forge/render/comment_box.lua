@@ -23,6 +23,7 @@ local display_text = require("forge.render.display_text")
 ---@field reply_preview? table<integer, ForgeMarkdownPreview>
 ---@field thread? {folded: boolean, message_count: integer} Fold marker and total shown in the root header.
 ---@field standalone? boolean A conversation without an indented source anchor or fold badge.
+---@field full_width? boolean Extend the frame to the last text column.
 
 ---@class ForgeCommentDescriptor : ForgeCommentBoxContent
 ---@field id string? stable identity; drives focus dispatch (required for editable surfaces)
@@ -105,8 +106,10 @@ function M.wrap_body(lines, width, preview)
 end
 
 ---@param window_width integer
+---@param layout? { standalone?: boolean, full_width?: boolean }
 ---@return integer
-function M.inner_width(window_width)
+function M.inner_width(window_width, layout)
+  if layout and layout.full_width then return math.max(3, window_width - M.margin(layout.standalone) - 2) end
   return math.max(3, math.floor(window_width * 9 / 10) - 2)
 end
 
@@ -150,7 +153,7 @@ function M.build_box_lines(desc, win_width, style)
   local pad = string.rep(" ", M.margin(desc.standalone))
   local body_prefix = pad .. "│ "
   local body_column = vim.fn.strdisplaywidth(body_prefix)
-  local inner_width = M.inner_width(tonumber(win_width) or 80)
+  local inner_width = M.inner_width(tonumber(win_width) or 80, desc)
   local content_width = math.max(1, inner_width - 2)
 
   ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, offset?: integer, gutter_width?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]

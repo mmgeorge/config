@@ -2,6 +2,7 @@ local buffer = require("forge.buffer")
 local input = require("forge.input")
 local markdown = require("forge.description_markdown")
 local layout = require("forge.views.picker.layout")
+local sidebar = require("github.sidebar")
 
 local M = {}
 
@@ -26,7 +27,12 @@ end
 ---@return GithubPickerPreview
 function M.new(origin, windows, cwd)
   local preview = {}
-  local window, geometry, selected, displayed
+  local window, geometry, selected, displayed, metadata
+
+  local function close_metadata()
+    if metadata and vim.api.nvim_win_is_valid(metadata) then vim.api.nvim_win_close(metadata, true) end
+    metadata = nil
+  end
 
   local function release(request)
     if not request then return end
@@ -37,6 +43,7 @@ function M.new(origin, windows, cwd)
   end
 
   function preview.close()
+    close_metadata()
     local pending = selected
     selected = nil
     if window and vim.api.nvim_win_is_valid(window) then vim.api.nvim_win_close(window, true) end
@@ -48,11 +55,27 @@ function M.new(origin, windows, cwd)
   function preview.select(item, height)
     if not item or height <= 1 then preview.close() return end
     local bounds = layout.host_bounds(windows)
-    local resized = not geometry or geometry.width ~= bounds.width
+    local columns = sidebar.width(bounds.width)
     local next_geometry = {
-      relative = "editor", row = bounds.top, col = bounds.left, width = bounds.width,
+      relative = "editor", row = bounds.top, col = bounds.left, width = bounds.width - columns,
       height = height, style = "minimal", border = "none", focusable = false, mouse = false, zindex = 60,
     }
+    local resized = not geometry or geometry.width ~= next_geometry.width
+    if columns == 0 then
+      close_metadata()
+    else
+      local config = vim.tbl_extend("force", next_geometry, { width = columns, col = bounds.left + bounds.width - columns })
+      if metadata and vim.api.nvim_win_is_valid(metadata) then
+        vim.api.nvim_win_set_config(metadata, config)
+      else
+        metadata = vim.api.nvim_win_call(origin, function()
+          return vim.api.nvim_open_win(message_buffer(""), false, config)
+        end)
+        vim.bo[vim.api.nvim_win_get_buf(metadata)].filetype = "ForgeGithubSidebarPreview"
+        vim.wo[metadata].winhighlight = "NormalFloat:Normal"
+        vim.wo[metadata].wrap, vim.wo[metadata].linebreak = true, true
+      end
+    end
     if window and vim.api.nvim_win_is_valid(window) then
       if not vim.deep_equal(geometry, next_geometry) then
         geometry = next_geometry
@@ -87,11 +110,13 @@ function M.new(origin, windows, cwd)
         return
       end
       vim.api.nvim_win_set_buf(window, message_buffer(message))
+      if metadata then vim.api.nvim_win_set_buf(metadata, message_buffer("")) end
       release(displayed)
       displayed = request
     end
 
     local function mount(replica)
+      if metadata then sidebar.preview(metadata, replica) end
       vim.bo[replica.buffer].modifiable = false
       vim.bo[replica.buffer].readonly = true
       if request.view then

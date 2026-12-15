@@ -275,6 +275,14 @@ end
 
 local function open_comment_review(kind, authored)
   stub(require("forge.render.markdown_preview"), "request", function(id, source, _, receive)
+    local uri = source:match("^!%[capture%.png%]%((forge%-image://%x+)%)$")
+    if uri then
+      receive({ generation = 2, link = { { target = "image", destination = uri } },
+        block = { id = id, text = { "capture.png" }, metadata = { target = { {
+          id = "image", range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 11 } },
+        } } } } })
+      return
+    end
     receive({ generation = 1, block = { id = id, text = vim.split(source, "\n", { plain = true }), metadata = {} } })
   end)
   local initial = mock_client.recording("review-semantic.json").initial
@@ -459,6 +467,31 @@ T["PR title is read-only and cancelling the prefilled editor leaves it unchanged
   eq(vim.api.nvim_win_get_cursor(0), { 1, 2 })
   eq(vim.api.nvim_get_current_line(), "Title:       Initial title")
   eq(vim.bo.modified, false)
+end
+
+T["wide PRs edit base from the metadata split and preserve the title cursor"] = function()
+  vim.o.columns = 107
+  local initial = mock_client.recording("review-semantic.json").initial
+  local state = open_review_choices(initial, "base", { "main", "release" })
+  wait_until(function() return state.sidebar and state.sidebar.rows end, "missing PR metadata split")
+  eq(vim.api.nvim_win_get_width(state.sidebar.window), 21)
+  vim.api.nvim_win_set_cursor(state.window, { 1, 14 })
+  keymap.invoke("]e")
+  eq(vim.bo.filetype, "ForgeGithubSidebar")
+  eq(vim.api.nvim_get_current_line(), "Base")
+  local row = vim.fn.line(".")
+  vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+  keymap.invoke("<CR>")
+  vim.cmd.stopinsert()
+  keymap.feed("Arel<Esc><CR>")
+  wait_until(function() return vim.api.nvim_get_current_line() == "release" end, "missing new base")
+  eq(vim.bo[state.replica.buffer].modified, true)
+  eq(vim.api.nvim_win_get_cursor(state.window), { 1, 14 })
+  keymap.invoke("[e")
+  eq(vim.api.nvim_get_current_win(), state.window)
+  eq(vim.api.nvim_get_current_line(), "Title:       Initial title")
+  keymap.invoke("q")
+  wait_until(function() return not state.sidebar end, "sidebar stayed open after closing the PR")
 end
 
 T["PR base can be selected by filtering from the value column"] = function()

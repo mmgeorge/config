@@ -17,7 +17,7 @@ local namespace = vim.api.nvim_create_namespace("ForgeInputPicker")
 ---@field multiline? boolean Allow a text value to span multiple lines.
 ---@field title string
 ---@field pin_scope string Local pin collection shared by related pickers.
----@field position {row: integer, column: integer} Zero-based value position in the current buffer.
+---@field position {row: integer, column: integer, width?: integer} Zero-based value position in the current buffer.
 ---@field selected string[]
 ---@field apply fun(values: string[])
 ---@field items? ForgeInputChoice[]
@@ -53,7 +53,7 @@ function InputPicker.open(options)
   assert(multi or text or options.subtype == "single_select", "InputPicker requires a subtype")
   local position = options.position
   local screen = vim.fn.screenpos(0, position.row + 1, position.column + 1)
-  local width = math.max(1, math.min(text and 72 or 44, vim.o.columns - 2))
+  local width = math.max(1, math.min(position.width or (text and 72 or 44), vim.o.columns - 2))
   local bottom = vim.o.lines - vim.o.cmdheight
   local below = bottom - screen.row
   local above = screen.row - 1
@@ -78,8 +78,14 @@ function InputPicker.open(options)
   vim.b[buffer].completion = false
   vim.b[buffer].miniclue_disable = true
   for _, value in ipairs(options.selected) do self.selection[value] = true end
-  local footer = hint("choose") .. (multi and " Toggle   " .. hint("apply") .. " Apply" or " Select")
-  vim.api.nvim_win_set_config(window, { footer = " " .. footer .. "   " .. hint("cancel") .. " Cancel " })
+  local primary = multi and (hint("apply") .. " Apply") or (hint("choose") .. " Select")
+  local footer = (multi and hint("choose") .. " Toggle   " or "") .. primary .. "   " .. hint("cancel") .. " Cancel"
+  for _, label in ipairs({ footer, primary .. "  " .. hint("help") .. " Help", primary, hint("help") .. " Help" }) do
+    if vim.fn.strdisplaywidth(label) + 2 <= width then
+      vim.api.nvim_win_set_config(window, { footer = " " .. label .. " " })
+      break
+    end
+  end
   local function cancel() popup.close(window) end
   local function search() vim.cmd("startinsert!") end
   local function choose() self:choose() end

@@ -1807,10 +1807,11 @@ local function github_picker()
   return mock_client.new(), require("forge.rpc").github, first
 end
 
-local function preview_buffer(text)
+local function preview_buffer(text, filetype)
   for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     local candidate = vim.api.nvim_win_get_buf(window)
-    if not vim.api.nvim_win_get_config(window).focusable and buffer.find_row(candidate, text) then
+    if not vim.api.nvim_win_get_config(window).focusable and (not filetype or vim.bo[candidate].filetype == filetype)
+      and buffer.find_row(candidate, text) then
       return candidate
     end
   end
@@ -1836,6 +1837,10 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   host:take(github.review_document_render):reply(delivery)
   host:take(github.review_document_close):reply({})
   wait_until(function() return buffer.find_row(preview, "Initial body") end, "PR Overview did not appear")
+  local metadata = assert(preview_buffer("Assignees", "ForgeGithubSidebarPreview"))
+  assert(metadata ~= preview)
+  eq(buffer.line(metadata, 1), "Repo")
+  eq(vim.bo[metadata].modifiable, false)
   eq(host:take(require("forge.rpc").markdown_source_style).spec.params.source, "Initial body")
   eq(vim.bo[preview].modifiable, false)
   eq(vim.api.nvim_get_current_buf(), list)
@@ -1843,6 +1848,7 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   keymap.invoke("q")
   eq(vim.api.nvim_get_current_buf(), origin)
   eq(vim.api.nvim_buf_is_valid(preview), false)
+  eq(vim.api.nvim_buf_is_valid(metadata), false)
 end
 
 local function subject_picker(item, preview)
@@ -1892,6 +1898,9 @@ T["GitHub Shift Enter preserves the picker and issue preview while opening a tab
   preview_request:reply(vim.deepcopy(snapshot))
   wait_until(function() return preview_buffer("Original title") end, "issue preview did not render")
   local window, preview = vim.api.nvim_get_current_win(), preview_buffer("Original title")
+  local metadata = assert(preview_buffer("Assignees", "ForgeGithubSidebarPreview"))
+  assert(metadata ~= preview)
+  eq(buffer.line(metadata, assert(buffer.find_row(metadata, "Labels")) + 1), "bug")
   local navigation = picker.capture_state()
   keymap.invoke("<S-CR>")
   local opening = host:take(github.issue_document)
@@ -2006,17 +2015,26 @@ end
 
 T["an empty issue milestone opens a one-line search over virtual results"] = function()
   local issue = issue_picker_editor(nil, { milestone = { "v1", "v2" } })
-  local labels = assert(buffer.find_row(issue, "Labels:      bug"))
+  isolation.drain_scheduled_work()
+  vim.cmd("wincmd l")
+  eq(vim.bo.filetype, "ForgeGithubSidebar")
+  local side = vim.api.nvim_get_current_buf()
+  local labels = assert(buffer.find_row(side, "Labels"))
+  local first = vim.fn.screenpos(0, 1, 1)
+  eq(first.row, vim.fn.screenpos(vim.fn.bufwinid(issue), 1, 1).row)
   keymap.feed(labels .. "G0")
   keymap.invoke("]e")
   local cursor = vim.api.nvim_win_get_cursor(0)
-  eq(cursor[1], labels + 1)
-  eq(vim.api.nvim_get_current_line(), "Milestone:   ")
+  eq(cursor[1], labels + 3)
+  eq(vim.api.nvim_get_current_line(), "Milestone")
+  eq(buffer.line(side, cursor[1] + 1), "None")
   vim.cmd.redraw()
-  local column = vim.fn.screenpos(0, cursor[1], 14).col - 1
+  local column = vim.fn.screenpos(0, cursor[1] + 1, 1).col - 1
   keymap.invoke("<CR>")
   wait_until(function() return vim.bo.filetype == "ForgeInputPicker" end, "missing milestone picker")
   eq(vim.api.nvim_win_get_config(0).col, column)
+  local config = vim.api.nvim_win_get_config(0)
+  assert(vim.fn.strdisplaywidth(config.footer[1][1]) <= config.width, "picker hints clipped")
   vim.cmd("stopinsert")
   eq(buffer.lines(0), { "" })
   assert(choice_text():find("v1", 1, true))
@@ -2026,10 +2044,11 @@ T["an empty issue milestone opens a one-line search over virtual results"] = fun
   eq(choice_text():find("v1", 1, true), nil)
   assert(choice_text():find("v2", 1, true))
   keymap.invoke("<CR>")
-  eq(vim.api.nvim_get_current_buf(), issue)
+  isolation.drain_scheduled_work()
+  eq(vim.api.nvim_get_current_buf(), side)
   eq(vim.api.nvim_win_get_cursor(0), cursor)
-  eq(vim.api.nvim_get_current_line(), "Milestone:   v2")
-  eq(vim.bo.modified, true)
+  eq(buffer.line(side, cursor[1] + 1), "v2")
+  eq(vim.bo[issue].modified, true)
 end
 
 local function issue_projects()
@@ -2042,6 +2061,36 @@ local function issue_projects()
       { id = "points", name = "Points", kind = "number" },
     } },
   }
+end
+
+T["wide issues put project inputs below their names in a right split and save through the issue"] = function()
+  vim.o.columns = 132
+  local pending
+  local issue = issue_picker_editor(function(request) pending = request end, nil, issue_projects())
+  local main = vim.api.nvim_get_current_win()
+  local side
+  wait_until(function()
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local buf = vim.api.nvim_win_get_buf(win)
+      if vim.bo[buf].filetype == "ForgeGithubSidebar" and buffer.find_row(buf, "Priority") then side = win return true end
+    end
+  end, "issue metadata split did not open")
+  eq(vim.api.nvim_get_current_win(), main)
+  eq(vim.api.nvim_win_get_width(side), 24)
+  assert(vim.api.nvim_win_get_position(side)[2] > vim.api.nvim_win_get_position(main)[2])
+  keymap.feed("gg")
+  keymap.invoke("]e")
+  eq(vim.api.nvim_get_current_win(), side)
+  eq(vim.api.nvim_get_current_line(), "Status")
+  local row = assert(buffer.find_row(0, "Priority"))
+  eq(buffer.line(0, row + 1), "Normal")
+  open_issue_field("Priority")
+  keymap.feed("AUrgent<Esc><CR>")
+  wait_until(function() return buffer.line(0, row + 1) == "Urgent" end, "new priority did not appear")
+  eq(vim.bo[issue].modified, true)
+  vim.cmd.write()
+  wait_until(function() return pending end, "missing project save from sidebar")
+  eq(pending.spec.params.change.value, "urgent")
 end
 
 T["project text fields retain multiple lines when edited"] = function()

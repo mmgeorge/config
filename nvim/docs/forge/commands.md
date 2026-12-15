@@ -622,6 +622,14 @@ PRs and issues appear as `PR://<document>` and `Issue:///<document>` in the buff
 list. The issue winbar shows `Issue #<number>` when there is room beside the
 command hints.
 
+Issues and PR Overview keep the title and conversation on the left. The
+borderless right pane shows each field name above its value. Use `]e` and
+`[e` to move between editable fields across panes. Press Enter on a name or
+value to open its picker. Saving from either pane saves the document.
+Picker previews show the same header layout without loading project fields.
+The sidebar takes 20% of the available width up to 24 columns. Fields move
+back above the conversation when the left pane would have fewer than 60 columns.
+
 Press Enter anywhere on a header row, including its name, to open the input
 picker at the value column. Title opens with the current text ready to edit.
 For the other fields, type to filter. Move with the arrows or `<C-n>` and
