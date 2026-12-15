@@ -383,6 +383,28 @@ T["punctuation_preserves_typed_spacing"] = function()
   end)
 end
 
+T["typed_slash_requires_an_adjacent_letter"] = function()
+  local fixture = text_fixture.open()
+  fixture.hold = true
+  text_fixture.run(function()
+    for _, case in ipairs({
+      { "foobar", "foobar?" },
+      { "OK", "OK?" },
+      { "1 ", "1 /" },
+      { "foobar ", "foobar /" },
+      { "foo1", "foo1/" },
+      { "foo_", "foo_/" },
+      { "", "/" },
+      { "`foo", "`foo/" },
+      { "src/foo", "src/foo/" },
+    }) do
+      buffer.set(0, { case[1] })
+      fixture.type("A/<Esc>")
+      eq(buffer.text(0), case[2], { fail_reason = "slash typed after " .. vim.inspect(case[1]) })
+    end
+  end)
+end
+
 T["space_and_newline_preserve_slashes"] = function()
   local fixture = text_fixture.open()
   local changed_text

@@ -55,13 +55,13 @@ A continuation stays lowercase unless the preceding text ends a sentence.
 Blank lines, empty comment lines, and intervening code still separate comment
 paragraphs. Markdown and prompt line-break behavior is unchanged.
 
-Automatic spelling correction preserves typed punctuation and spacing, including a slash followed by a space or newline.
+Typing `/` immediately after an ASCII letter in eligible prose inserts `?` instead, so `foobar/` becomes `foobar?`. After whitespace, a digit, a symbol, or at the start of a line, `/` stays as typed. Forge leaves all other punctuation and spacing alone and does not change an existing slash when you type a space or newline.
 
 ## Eligible text
 
 Source comments require syntax evidence, with `@nospell` taking precedence. Markdown prose excludes fenced and indented code, inline code, link destinations, frontmatter, paths, URLs, and technical tokens. Git commit messages exclude Git commentary and scissors trailers. Harness composers provide explicit prose ownership. Native PR title, body, and comment drafts must remain wholly inside their authoritative editable region.
 
-If syntax, the host, the selected profile, or an asset is unavailable, Forge preserves your text. Missing or invalid assets report an error. Disabling correction removes its Backspace interception without replacing a newer mapping installed by another plugin.
+If syntax, the host, the selected profile, or an asset is unavailable, Forge skips the spelling replacement. The typed-slash rule runs in the editor without waiting for the host. Missing or invalid assets report an error. Disabling correction also turns off the typed-slash rule and removes its Backspace interception without replacing a newer mapping installed by another plugin.
 
 The [verification report](../../contributing/forge/text-verification.md) records the Windows environment, exact fixtures, quality results, and measured input-to-redraw latency. Large contexts remain eligible, although their processing can take longer than ordinary short prose.
 

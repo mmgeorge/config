@@ -37,11 +37,16 @@ local function fallback(mapping)
   return value
 end
 
-local function boundary(state)
+local function boundary(state, character)
   if not state.active or vim.fn.reg_executing()~="" or vim.fn.reg_recording()~="" or vim.o.paste or vim.fn.pumvisible()==1 then return end
   local cursor=vim.api.nvim_win_get_cursor(0)
+  local row, column = cursor[1] - 1, cursor[2]
+  if character == "/" and column > 0 and vim.api.nvim_get_current_line():sub(column, column):match("[A-Za-z]")
+    and context.allowed(state.index, state.owner, { row = row, column = column - 1 }, { row = row, column = column }) then
+    vim.v.char = "?"
+  end
   invalidate(state)
-  state.boundary={row=cursor[1]-1,column=cursor[2],started=vim.uv.hrtime()}
+  state.boundary={row=row,column=column,started=vim.uv.hrtime()}
 end
 
 local function changed(state)
@@ -126,7 +131,7 @@ function M.attach(buffer,owner)
   end
   vim.keymap.set("i","<BS>",state.backspace,{buffer=buffer,expr=true,replace_keycodes=false,remap=state.previous.noremap==0,desc="Reject last text correction or Backspace"})
   vim.api.nvim_create_autocmd("InsertCharPre",{group=group,buffer=buffer,callback=function()
-    if not require("forge.text.prose").word_character(vim.v.char) and vim.v.char~="'" and vim.v.char~="’" then boundary(state)
+    if not require("forge.text.prose").word_character(vim.v.char) and vim.v.char~="'" and vim.v.char~="’" then boundary(state,vim.v.char)
     else invalidate(state) state.boundary=nil state.last_occurrence=nil end
   end})
   vim.api.nvim_create_autocmd({"TextChangedI","TextChangedP"},{group=group,buffer=buffer,callback=function() changed(state) end})
