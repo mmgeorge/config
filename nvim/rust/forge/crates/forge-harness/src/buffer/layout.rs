@@ -37,6 +37,11 @@ pub(super) fn output_role(
         MessageDelivery::Unknown => MarkdownRole::Message,
         MessageDelivery::Commentary => MarkdownRole::Commentary,
         MessageDelivery::Final
+            if section.is_finished() && section.awaits_check_result(node, message) =>
+        {
+            MarkdownRole::Response
+        }
+        MessageDelivery::Final
             if section.awaits_check_result(node, message)
                 || section.response_continues_with_checks(node) =>
         {

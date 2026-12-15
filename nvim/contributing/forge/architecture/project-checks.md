@@ -2,7 +2,7 @@
 
 ## Exchange completion
 
-A provider turn can end while its checks run. The exchange stays open until Forge collects all its check results, delivers them, and settles any follow-up turns they trigger. Replies produced while check results are outstanding are interim. The final response can appear once the last result reaches the provider.
+A provider turn can end while its checks run. The exchange stays open until Forge collects all its check results, delivers them, and settles any follow-up turns they trigger, or a terminal failure closes it. Replies produced while check results are outstanding are interim. If a completed or failed exchange has no eligible response, Forge displays the latest completed interim answer and saves that selection with the exchange summary. Ordinary progress commentary stays in Thought, and check outcomes and provider errors remain separate.
 
 Between turns, Ctrl-S can start a native turn in the exchange that still owns the check results. The owner revalidates that exact exchange before dispatch. The new turn's confirmed start consumes the steer, and results still go to the exchange that requested them. Ctrl-Q waits for an exchange boundary.
 

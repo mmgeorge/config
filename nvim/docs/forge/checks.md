@@ -1,10 +1,11 @@
 # Project checks
 
 An exchange stays open while its checks run and while the agent handles their
-results. You may see an interim reply while checks are pending. The final
-response follows the last check result. A queued prompt can start the next
-exchange once the current one finishes handling those results and closes, so
-`/undo` has one boundary between exchanges.
+results. You may see an interim reply while checks are pending. If the exchange
+completes or fails without a newer final answer, Forge shows the last complete
+interim reply alongside the check results and any provider error. A queued prompt
+can start the next exchange once the current one closes, so `/undo` has one
+boundary between exchanges.
 
 ## Explicit checks
 

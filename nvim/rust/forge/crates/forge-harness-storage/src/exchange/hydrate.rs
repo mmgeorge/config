@@ -181,14 +181,23 @@ pub fn load(
     }
     exchange.metrics = usage::ledger(connection, &exchange.session_id, id)?;
     if closed_at.is_some() {
-        exchange.metrics.saved_model_active_ms = connection
+        if let Some((model_active_ms, response_stream)) = connection
             .query_row(
-                "SELECT estimated_model_active_ms FROM exchange_summary WHERE exchange_id = ?1",
+                "SELECT estimated_model_active_ms, response_stream_id
+                 FROM exchange_summary WHERE exchange_id = ?1",
                 [exchange_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .optional()?
-            .unwrap_or_default();
+        {
+            exchange.metrics.saved_model_active_ms = model_active_ms;
+            if read_messages
+                && let Some((turn_id, message_id)) =
+                    response_stream.as_deref().and_then(message::display_address)
+            {
+                exchange.restore_selected_response(turn_id, message_id)?;
+            }
+        }
     }
     exchange.metrics.observed_elapsed_ms = elapsed;
     exchange.restore_turn_usage();

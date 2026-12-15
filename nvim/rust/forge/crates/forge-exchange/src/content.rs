@@ -1,8 +1,8 @@
 use super::source_sequence::{SourceHandle, SourceOrder, SourcePosition};
 use super::tool_duration::{ToolDurationIndex, ToolInterval};
 use super::{Exchange, ExchangeInput, ExchangeNode, InputIntent};
-use crate::turn::{ToolCall, ToolStore, TurnItem};
 use crate::error::{Context, Result, ensure};
+use crate::turn::{MessageState, ToolCall, ToolStore, TurnItem};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
@@ -1129,11 +1129,28 @@ impl Exchange {
             })
     }
 
-    /// Borrow the selected response from its existing transcript node.
+    /// Get the selected response, falling back to a completed interim answer at close.
     pub fn response(&self) -> Option<(&ExchangeNode, &crate::turn::Message)> {
-        let position = self.content_index.selected_response.as_ref()?;
-        let node = &self.node_list[position.handle];
-        Some((node, self.message_for_node(node)?))
+        if let Some(position) = &self.content_index.selected_response {
+            let node = &self.node_list[position.handle];
+            return Some((node, self.message_for_node(node)?));
+        }
+        self.interim_response_where(|_| true)
+    }
+
+    /// Restore the answer selected at close without replaying hidden check deliveries.
+    pub fn restore_selected_response(&mut self, turn_id: &str, message_id: &str) -> Result<()> {
+        let id = format!("{turn_id}:content:{message_id}");
+        let handle = self.content_node_handle(&id).context("saved answer is missing")?;
+        let position = self.node_list.position(handle);
+        ensure!(
+            self.content_index.responses.contains(&position)
+                && self.message_for_node(&self.node_list[handle])
+                    .is_some_and(|message| message.state() == MessageState::Completed),
+            "saved answer is not a completed response"
+        );
+        self.content_index.selected_response = Some(position);
+        Ok(())
     }
 
     /// Choose an eligible response within a transcript subset when it excludes the selected node.
@@ -1157,6 +1174,7 @@ impl Exchange {
                 self.eligible_response(position)
                     .map(|message| (node, message))
             })
+            .or_else(|| self.interim_response_where(includes))
     }
 
     /// Retire responses owned by turns through the replaced invocation.
@@ -1181,6 +1199,39 @@ impl Exchange {
         }
         let message = self.message_for_node(node)?;
         (!self.awaits_check_result(node, message)).then_some(message)
+    }
+
+    fn interim_response_where(
+        &self,
+        mut includes: impl FnMut(&ExchangeNode) -> bool,
+    ) -> Option<(&ExchangeNode, &crate::turn::Message)> {
+        if !self.is_finished()
+            || !matches!(
+                self.state(),
+                super::ExchangeState::Complete | super::ExchangeState::Failed
+            )
+        {
+            return None;
+        }
+        self.content_index
+            .responses
+            .iter()
+            .rev()
+            .find_map(|position| {
+                let node = &self.node_list[position.handle];
+                let ExchangeNode::TurnContent { turn_id, .. } = node else {
+                    return None;
+                };
+                if *self.content_index.turn.get(turn_id)? < self.content_index.response_start_turn
+                    || !includes(node)
+                {
+                    return None;
+                }
+                let message = self.message_for_node(node)?;
+                (message.state() == MessageState::Completed
+                    && self.awaits_check_result(node, message))
+                .then_some((node, message))
+            })
     }
 
     fn refresh_selected_response(&mut self) {

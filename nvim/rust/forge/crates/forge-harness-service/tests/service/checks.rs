@@ -1,4 +1,5 @@
 use super::{Client, initialize, service, settled};
+use super::projection::{Transcript, text};
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::CommandCompletionState;
 use forge_harness::protocol::SessionCommand;
@@ -8,6 +9,10 @@ use forge_harness::protocol::configuration::{
 use forge_harness::{
     exchange::{Exchange, ExchangeState},
     storage::SqliteStore,
+};
+use forge_provider_api::{
+    AdapterActivity, ProviderFailure, ProviderFailureKind, ProviderOperation, TestMessageContent,
+    TurnMetadataEvent,
 };
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::{
@@ -253,6 +258,81 @@ async fn separate_check_results_keep_one_exchange_open_across_three_turns() -> R
         test.store
             .has_exchange_summary(&test.session, &exchange.id)?
     );
+    test.shutdown().await
+}
+
+/// Keep the last completed answer when the check continuation fails without answering.
+#[tokio::test]
+async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let (provider, mut turns) = held_provider(super::descriptor());
+    providers.session(crate::with_models(provider)?);
+    let mut test = Test::new().provider(providers).checks(["verify"]).await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            SetPermission::new("allow", PermissionChange::ToggleYolo),
+        )
+        .await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let prompt = test.submit("Make the edit").await?;
+    let turn = turns.recv().await.context("missing provider turn")?;
+    let started: StartedReply = forge_test::provider::query_tool(
+        &turn.request,
+        "check_run",
+        step::check_request("verify"),
+    )
+    .await?;
+    let check = test.checks.started("verify").await?;
+    for event in message(
+        &address(&turn.request.scope),
+        "interim",
+        Some(TestMessageContent::Response),
+        "The edit is ready.",
+    ) {
+        turn.sink.send_wait(activity(event)?).await?;
+    }
+    turn.finish(COMPLETED)?;
+    let waiting = parked(&test.store, &test.session, 1).await?;
+    assert!(waiting.response().is_none());
+    check.exit(0)?;
+    let follow_up = turns.recv().await.context("missing check follow-up")?;
+    let forge_provider_api::forge::TurnKind::CheckResult { result } = follow_up.request.input.kind()
+    else {
+        forge_harness::bail!("expected a check result continuation");
+    };
+    assert_eq!(result.run_id, started.run_id);
+    for event in message(
+        &address(&follow_up.request.scope),
+        "progress",
+        Some(TestMessageContent::Commentary),
+        "Reading the check result.",
+    ) {
+        follow_up.sink.send_wait(activity(event)?).await?;
+    }
+    follow_up
+        .sink
+        .send_wait(AdapterActivity::Turn {
+            thread_id: follow_up.request.thread_id.clone(),
+            turn_id: follow_up.request.turn_id.clone(),
+            event: TurnMetadataEvent::Error {
+                error: ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime),
+                message: None,
+            },
+        })
+        .await?;
+    follow_up.finish(COMPLETED)?;
+    let exchange = test.settled(&prompt).await?;
+    transcript.reopen().await?;
+    let saved = text(&transcript.snapshot().await?);
+    assert_eq!(saved.matches("The edit is ready.").count(), 1, "{saved}");
+    assert!(saved.contains("Provider turn error: provider TurnStart failed: Runtime"), "{saved}");
+    assert!(!saved.contains("Reading the check result."), "{saved}");
+    assert_eq!(
+        exchange.response().context("missing fallback answer")?.1.text(),
+        "The edit is ready."
+    );
+    test.wait_idle().await?;
     test.shutdown().await
 }
 
