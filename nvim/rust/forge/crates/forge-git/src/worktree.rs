@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -11,27 +12,79 @@ use crate::{
     GitError, RepositoryIdentity, RepositoryPath,
     error::{Context, Result, ensure},
     identity::discover_repository,
-    snapshot::{HeadState, read_head},
     store::RepositoryStore,
     validate_path,
     writer::{GitWriteAction, GitWriteService, TargetCompletion},
 };
 
 mod copy;
+mod remove;
 
 pub use copy::CopyPaths;
+pub use remove::{Removal, Remove};
 
 /// Choices captured for a Status worktree picker.
 #[derive(Debug, Serialize)]
 pub struct WorktreeList {
     /// Canonical parent of the shared .bare directory.
     pub root: PathBuf,
-    /// Canonical checkout that owns the Status view.
+    /// Canonical linked checkout or the shared root for a picker opened there.
     pub source: PathBuf,
     /// Local and remote branches, excluding symbolic aliases.
     pub bases: Vec<Base>,
     /// Registered checkouts with a live working directory and a born HEAD.
     pub checkouts: Vec<Checkout>,
+    /// Picker details by canonical checkout path, separate from verification inputs.
+    pub revisions: BTreeMap<PathBuf, CheckoutRevision>,
+}
+
+/// Local commit details captured when listing a registered checkout.
+#[derive(Debug, Serialize)]
+pub struct CheckoutRevision {
+    /// HEAD committer time in Unix seconds.
+    pub committed_at: i64,
+    /// First line of the HEAD commit message.
+    pub subject: String,
+    /// Configured fetch tracking ref when available locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<Base>,
+}
+
+impl CheckoutRevision {
+    fn read(
+        repository: &gix::Repository,
+        target: gix::ObjectId,
+        branch: Option<&gix::refs::FullNameRef>,
+    ) -> Result<Self> {
+        let commit = repository.find_commit(target)?;
+        let subject = String::from_utf8_lossy(commit.message_raw()?.as_ref())
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let upstream = branch
+            .and_then(|name| {
+                repository.branch_remote_tracking_ref_name(name, gix::remote::Direction::Fetch)
+            })
+            .transpose()
+            .map_err(|error| GitError::external("resolve worktree upstream", error))?;
+        let upstream = match upstream {
+            Some(name) => repository
+                .try_find_reference(name.as_ref())?
+                .and_then(|reference| {
+                    reference.try_id().map(|id| Base {
+                        reference: name.as_bstr().to_string(),
+                        commit: id.to_string(),
+                    })
+                }),
+            None => None,
+        };
+        Ok(Self {
+            committed_at: commit.time()?.seconds,
+            subject,
+            upstream,
+        })
+    }
 }
 
 /// Exact branch selection, including the object observed before prompting.
@@ -117,7 +170,7 @@ impl Create {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         check()?;
-        let layout = Layout::open(&self.workspace)?;
+        let layout = Layout::open_checkout(&self.workspace)?;
         layout.validate_source(&self.root, &self.source)?;
         ensure!(
             layout.identity == *admitted,
@@ -211,23 +264,15 @@ struct Layout {
 impl Layout {
     fn open(workspace: &Path) -> Result<Self> {
         let (identity, repository) = discover_repository(workspace)?
-            .context("worktree actions require a linked Git checkout")?;
+            .context("select a linked Git checkout or its shared root")?;
         let repository = repository.to_thread_local();
-        let source = identity
-            .worktree_root
-            .clone()
-            .context("select a linked checkout")?;
         let common = &identity.common_directory;
         let root = common
             .parent()
             .context("missing worktree parent")?
             .to_owned();
         ensure!(
-            path_key(common) == path_key(&root.join(".bare"))
-                && source.starts_with(&root)
-                && !source.starts_with(common)
-                && identity.git_directory.parent() == Some(common.join("worktrees").as_path())
-                && repository.main_repo()?.is_bare(),
+            path_key(common) == path_key(&root.join(".bare")) && repository.main_repo()?.is_bare(),
             "worktree actions require linked checkouts beside a .bare store"
         );
         let target = gix::discover::path::from_gitdir_file(&root.join(".git"))
@@ -236,23 +281,47 @@ impl Layout {
             dunce::canonicalize(target)? == *common,
             "root .git file does not point to the shared .bare store"
         );
-        let worktree = repository
-            .worktree()
-            .context("source checkout is missing")?;
-        let registration = worktree
-            .id()
-            .and_then(|id| repository.worktree_proxy_by_id(id))
-            .context("source checkout registration is missing")?;
-        ensure!(
-            dunce::canonicalize(registration.base()?)? == source,
-            "source checkout registration changed"
-        );
+        let source = if let Some(source) = &identity.worktree_root {
+            ensure!(
+                source.starts_with(&root)
+                    && !source.starts_with(common)
+                    && identity.git_directory.parent() == Some(common.join("worktrees").as_path()),
+                "select a linked checkout beneath the shared root"
+            );
+            let worktree = repository
+                .worktree()
+                .context("source checkout is missing")?;
+            let registration = worktree
+                .id()
+                .and_then(|id| repository.worktree_proxy_by_id(id))
+                .context("source checkout registration is missing")?;
+            ensure!(
+                dunce::canonicalize(registration.base()?)? == *source,
+                "source checkout registration changed"
+            );
+            source.clone()
+        } else {
+            ensure!(
+                identity.git_directory == *common && dunce::canonicalize(workspace)? == root,
+                "select a linked Git checkout or its shared root"
+            );
+            root.clone()
+        };
         Ok(Self {
             root,
             source,
             identity,
             repository,
         })
+    }
+
+    fn open_checkout(workspace: &Path) -> Result<Self> {
+        let layout = Self::open(workspace)?;
+        ensure!(
+            layout.identity.worktree.is_some(),
+            "select a linked checkout"
+        );
+        Ok(layout)
     }
 
     fn validate_source(&self, root: &Path, source: &Path) -> Result<()> {
@@ -290,6 +359,20 @@ impl Layout {
         selected: Option<&Path>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Vec<Checkout>> {
+        self.collect_checkouts(selected, check, |_, _, _, _| Ok(()))
+    }
+
+    fn collect_checkouts(
+        &self,
+        selected: Option<&Path>,
+        check: &mut dyn FnMut() -> Result<()>,
+        mut inspect: impl FnMut(
+            &Path,
+            &gix::Repository,
+            gix::ObjectId,
+            Option<&gix::refs::FullNameRef>,
+        ) -> Result<()>,
+    ) -> Result<Vec<Checkout>> {
         let mut checkouts = Vec::new();
         for registration in self.repository.worktrees()? {
             check()?;
@@ -321,16 +404,22 @@ impl Layout {
             {
                 continue;
             }
-            let (branch, target) = match read_head(&repository.to_thread_local())? {
-                HeadState::Unborn { .. } => continue,
-                HeadState::Attached { reference, target } => {
+            let repository = repository.to_thread_local();
+            let head = repository.head().context("read worktree HEAD")?;
+            let Some(target) = head.id().map(|id| id.detach()) else {
+                continue;
+            };
+            let branch = match head.referent_name() {
+                Some(reference) => {
                     let name = reference
+                        .as_bstr()
                         .strip_prefix(b"refs/heads/")
                         .context("invalid local branch")?;
-                    (Some(std::str::from_utf8(name)?.to_owned()), target)
+                    Some(std::str::from_utf8(name)?.to_owned())
                 }
-                HeadState::Detached { target } => (None, target),
+                None => None,
             };
+            inspect(&path, &repository, target, head.referent_name())?;
             checkouts.push(Checkout {
                 path,
                 branch,
@@ -350,9 +439,22 @@ pub async fn list(store: &RepositoryStore, workspace: PathBuf) -> Result<Worktre
             cancellation.check()?;
             let layout = Layout::open(&workspace)?;
             let mut check = || cancellation.check();
+            let mut revisions = BTreeMap::new();
+            let checkouts = layout.collect_checkouts(
+                None,
+                &mut check,
+                |path, repository, target, branch| {
+                    revisions.insert(
+                        path.to_owned(),
+                        CheckoutRevision::read(repository, target, branch)?,
+                    );
+                    Ok(())
+                },
+            )?;
             Ok(WorktreeList {
                 bases: layout.bases(&mut check)?,
-                checkouts: layout.checkouts(None, &mut check)?,
+                checkouts,
+                revisions,
                 root: layout.root,
                 source: layout.source,
             })

@@ -277,9 +277,35 @@ Slashes in the branch name create subdirectories under the repository root.
 Cancel the picker or dismiss the name prompt in Normal mode to leave Git unchanged.
 
 Press `wo` in `:ForgeStatus` to choose an existing checkout by branch and path.
-Run `:ForgeWorktreeOpen` or press `og` to open the same picker for the current
-window's working directory. Detached checkouts show `[detached]`.
-Forge selects the checkout's Neovim pane, opens an editor
+Run `:ForgeWorktreeOpen` or press `og` with the current window's working
+directory at the shared root (`D:/code/ferrous`) or inside a linked checkout
+(`D:/code/ferrous/main`). Both locations show the same linked checkouts.
+The picker shows the branch name or a detached path, the short HEAD revision
+and subject, and the locally known upstream revision and ref. **Activity**
+uses the HEAD commit time so opening the list skips file scans and fetches.
+Forge fills the PR column in the background using the same lookup and labels
+as Status. It groups checkouts with a matching WezTerm workspace under **Active**
+and the rest under **Inactive**. Each group shows pins first, then recent commits.
+
+Use these keys in the worktree picker.
+
+| Key | Action |
+| --- | --- |
+| `/` | Search by branch, path, revision, upstream or commit subject. |
+| `p` | Pin or unpin the selection. |
+| `A` | Archive the checkout or restore it from the archived list. |
+| `Ctrl-a` | Switch between the regular and archived lists. |
+| `J` | Remove the selected checkout directory and keep its Git branch. |
+| `Enter` | Open the selected checkout. |
+
+Forge remembers pins and archives locally by checkout path. Archiving leaves
+files and workspaces untouched. **`J` immediately removes a clean checkout.**
+For uncommitted changes, review the listed paths and press `y` to discard
+them or `n` to cancel. Git also removes ignored files in the directory.
+Save any editor buffers first. Forge cannot see unsaved edits in other editors
+and leaves WezTerm panes open. It refuses to remove the invoking checkout.
+
+On opening, Forge selects the checkout's Neovim pane, opens an editor
 tab if needed, or creates a workspace named `repo:branch`. Detached workspaces
 use the checkout path. Both commands keep the original editor, unsaved buffers
 and working directory intact. Neither command requires Nushell.

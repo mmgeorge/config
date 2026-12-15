@@ -5,10 +5,10 @@ use forge_git::{
     store::RepositoryStore,
     test_support::{
         add_detached_worktree, commit_index, head_commit, init_bare_repository, init_repository,
-        set_head_branch, set_identity, set_reference, set_symbolic_reference, write_commit,
-        write_index_tree,
+        set_config, set_head_branch, set_identity, set_reference, set_symbolic_reference, stage,
+        write_commit, write_index_tree,
     },
-    worktree::{self, Base, Checkout, CopyPaths, Create},
+    worktree::{self, Base, Checkout, CopyPaths, Create, Removal, Remove},
     writer::GitWriteService,
 };
 
@@ -87,6 +87,19 @@ impl Fixture {
                 commit: self.remote.to_string(),
             },
             copy_paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        }
+    }
+
+    fn removal(&self) -> Remove {
+        Remove {
+            source: self.root.clone(),
+            root: self.root.clone(),
+            checkout: Checkout {
+                path: self.source.clone(),
+                branch: Some("main".into()),
+                commit: self.main.to_string(),
+            },
+            confirmation: None,
         }
     }
 
@@ -225,9 +238,51 @@ async fn failed_copy_discards_staging_and_retry_keeps_completed_paths() -> Resul
 }
 
 #[tokio::test]
+async fn root_picker_lists_and_verifies_linked_checkouts_without_a_source_checkout() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut list = worktree::list(&fixture.store, fixture.root.clone()).await?;
+    assert_eq!(list.source, fixture.root);
+    assert_eq!(list.checkouts.len(), 1);
+    let checkout = list.checkouts.pop().unwrap();
+    assert_eq!(checkout.path, fixture.source);
+    let verify = || {
+        worktree::verify(
+            &fixture.store,
+            list.source.clone(),
+            list.root.clone(),
+            list.source.clone(),
+            checkout.clone(),
+        )
+    };
+    assert_eq!(verify().await?, checkout);
+    fs::remove_file(fixture.root.join(".git"))?;
+    assert!(verify().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn linked_picker_omits_bare_storage_tags_symbolic_aliases_and_prunable_entries() -> Result<()>
 {
     let fixture = Fixture::new()?;
+    set_config(
+        &fixture.bare,
+        r#"remote "origin""#,
+        "url",
+        "https://example.invalid/repo",
+    );
+    set_config(
+        &fixture.bare,
+        r#"remote "origin""#,
+        "fetch",
+        "+refs/heads/*:refs/remotes/origin/*",
+    );
+    set_config(&fixture.bare, r#"branch "main""#, "remote", "origin");
+    set_config(
+        &fixture.bare,
+        r#"branch "main""#,
+        "merge",
+        "refs/heads/main",
+    );
     let nested = fixture.root.join("team/previous");
     add_detached_worktree(&fixture.bare, &nested, fixture.remote);
     let missing = fixture.root.join("missing");
@@ -238,11 +293,20 @@ async fn linked_picker_omits_bare_storage_tags_symbolic_aliases_and_prunable_ent
     assert_eq!(list.root, fixture.root);
     assert_eq!(list.checkouts[0].path, fixture.source);
     assert_eq!(list.checkouts[1].path, list.source);
+    let main = list.revisions.remove(&fixture.source).unwrap();
+    assert_eq!(
+        main.upstream.as_ref().unwrap().commit,
+        fixture.remote.to_string()
+    );
+    let detached = list.revisions.remove(&nested).unwrap();
+    assert!(detached.upstream.is_none());
 
     list.root = "/ferrous".into();
     list.source = "/ferrous/team/previous".into();
     list.checkouts[0].path = "/ferrous/main".into();
     list.checkouts[1].path = list.source.clone();
+    list.revisions.insert(list.checkouts[0].path.clone(), main);
+    list.revisions.insert(list.source.clone(), detached);
     forge_test_support::protocol::assert_matches_recording_with_commits(
         "status-worktrees.json",
         &list,
@@ -383,6 +447,107 @@ async fn detached_selection_expires_when_a_branch_is_attached_at_the_same_commit
     assert_eq!(fixture.verify(checkout.clone()).await?, checkout);
     set_head_branch(&path, "main");
     assert!(fixture.verify(checkout).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_protects_nested_registered_checkouts() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let nested = fixture.source.join("nested");
+    add_detached_worktree(&fixture.bare, &nested, fixture.remote);
+    let error = fixture
+        .removal()
+        .run(&fixture.store, &fixture.writer)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("containing another checkout"),
+        "{error}"
+    );
+    assert!(nested.join(".git").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_keeps_the_branch_and_refuses_the_invoking_checkout() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut current = fixture.removal();
+    current.source = fixture.source.clone();
+    assert!(current.run(&fixture.store, &fixture.writer).await.is_err());
+    let removed = fixture
+        .removal()
+        .run(&fixture.store, &fixture.writer)
+        .await?;
+    assert!(matches!(removed, Removal::Removed));
+    forge_test_support::protocol::assert_matches_recording("worktree-removed.json", &removed);
+    assert!(!fixture.source.exists());
+    let list = worktree::list(&fixture.store, fixture.root.clone()).await?;
+    assert!(list.checkouts.is_empty());
+    assert!(
+        list.bases
+            .iter()
+            .any(|base| base.reference == "refs/heads/main" && base.commit == fixture.main)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_requires_consent_for_exact_staged_unstaged_and_untracked_changes() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.source.join("tracked"), "staged")?;
+    stage(&fixture.source, &["tracked"]);
+    fs::write(fixture.source.join("tracked"), "additional edits")?;
+    let local = fixture.source.join("local");
+    fs::write(&local, "one")?;
+    let mut request = fixture.removal();
+    let preview = request.clone().run(&fixture.store, &fixture.writer).await?;
+    let Removal::Confirm {
+        changes,
+        confirmation,
+    } = &preview
+    else {
+        panic!("deleted before consent")
+    };
+    assert_eq!(
+        changes.as_slice(),
+        [
+            "Untracked  local",
+            "Staged Added  tracked",
+            "Unstaged Modified  tracked"
+        ]
+    );
+    forge_test_support::protocol::assert_matches_recording_with_commits(
+        "worktree-confirm.json",
+        &preview,
+        &[(confirmation, 'c')],
+    );
+    request.confirmation = Some(confirmation.clone());
+    fs::write(&local, "two")?;
+    assert!(
+        request
+            .clone()
+            .run(&fixture.store, &fixture.writer)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&local)?, b"two");
+    fs::write(&local, "one")?;
+    assert!(matches!(
+        request.run(&fixture.store, &fixture.writer).await?,
+        Removal::Removed
+    ));
+    assert!(!fixture.source.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_root_cannot_authorize_worktree_creation() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut request = fixture.create("topic");
+    request.workspace = fixture.root.clone();
+    request.source = fixture.root.clone();
+    assert!(request.run(&fixture.store, &fixture.writer).await.is_err());
+    assert!(!fixture.root.join("topic").exists());
     Ok(())
 }
 

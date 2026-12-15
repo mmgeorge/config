@@ -28,6 +28,16 @@ end
 ---@field workspace string
 ---@field title string
 ---@field cwd string
+---@field directory? string Normalized once for the full pane list.
+
+local function pane_directory(pane)
+  if type(pane.cwd) ~= "string" then return end
+  local path = pane.cwd:match("^file://[^/]*(/.*)$")
+  if not path then return end
+  path = vim.uri_decode(path)
+  if windows then path = path:gsub("^/(%a:)", "%1") end
+  return identity(path)
+end
 
 ---@param callback fun(panes?: ForgeWorktreePane[], failure?: string)
 local function list(callback)
@@ -45,6 +55,7 @@ local function list(callback)
         callback(nil, "Incomplete WezTerm pane record")
         return
       end
+      pane.directory = pane_directory(pane)
       live[pane.pane_id] = true
     end
     if not live[tonumber(vim.env.WEZTERM_PANE)] then
@@ -74,27 +85,27 @@ function M.preflight(callback)
   list(function(_, diagnostic) callback(diagnostic) end)
 end
 
-local function pane_directory(pane)
-  if type(pane.cwd) ~= "string" then return end
-  local path = pane.cwd:match("^file://[^/]*(/.*)$")
-  if not path then return end
-  path = vim.uri_decode(path)
-  if windows then path = path:gsub("^/(%a:)", "%1") end
-  return identity(path)
+local function workspace_name(root, checkout)
+  local prefix = vim.fs.basename(root) .. ":"
+  local branch = checkout.branch or ("detached:" .. vim.fs.joinpath(checkout.path:sub(#root + 2)))
+  return prefix .. branch, prefix
 end
 
-local function existing(panes, workspace, prefix, target)
+local function existing(panes, root, checkout)
+  local workspace, prefix = workspace_name(root, checkout)
+  local target = identity(checkout.path)
   local window, collision
   for _, pane in ipairs(panes) do
     local exact = pane.workspace == workspace
     if exact then collision = true end
-    if exact or vim.startswith(pane.workspace, prefix) then
-      local directory = pane_directory(pane)
+    if vim.startswith(pane.workspace, prefix) then
+      local directory = pane.directory
+      local matches = directory == target or (exact and directory and vim.startswith(directory, target .. "/"))
       local known = launched[pane.pane_id]
-      if known and known.path == target and (not directory or directory == target) and vim.uv.kill(known.pid, 0) == 0 then
+      if known and known.path == target and (not directory or matches) and vim.uv.kill(known.pid, 0) == 0 then
         return pane.pane_id
       end
-      if directory == target then
+      if matches then
         local title = type(pane.title) == "string" and pane.title:lower() or ""
         if title:find("%f[%w]nvim%f[%W]") or title:find("%f[%w]neovim%f[%W]") then return pane.pane_id end
         if exact or not window then window = pane.window_id end
@@ -103,6 +114,20 @@ local function existing(panes, workspace, prefix, target)
   end
   if collision and not window then return nil, nil, "Cannot verify " .. workspace .. " belongs to " .. target end
   return nil, window
+end
+
+---@alias ForgeWorktreeActive fun(root:string, checkout:ForgeCheckout):boolean
+
+---Use the same workspace and path checks as opening, with one CLI snapshot for the whole picker.
+---@param callback fun(active?:ForgeWorktreeActive, failure?:string)
+function M.workspaces(callback)
+  list(function(panes, failure)
+    if not panes then callback(nil, failure) return end
+    callback(function(root, checkout)
+      local editor, window = existing(panes, root, checkout)
+      return editor ~= nil or window ~= nil
+    end)
+  end)
 end
 
 -- The CLI spawns with the GUI environment. Restore editor paths before loading init.lua.
@@ -209,12 +234,10 @@ function M.open(root, checkout, callback, tabs)
     if receipt then vim.uv.fs_unlink(receipt) end
     callback(message)
   end
-  local prefix = vim.fs.basename(root) .. ":"
-  local branch = checkout.branch or ("detached:" .. vim.fs.joinpath(path:sub(#root + 2)))
-  local workspace = prefix .. branch
+  local workspace = workspace_name(root, checkout)
   list(function(panes, diagnostic)
     if not panes then finish(diagnostic) return end
-    local editor, window, conflict = existing(panes, workspace, prefix, target)
+    local editor, window, conflict = existing(panes, root, checkout)
     if conflict then finish(conflict) return end
     if editor then activate(editor, finish) return end
     local spawn = { "spawn", "--cwd", path }

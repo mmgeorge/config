@@ -30,7 +30,7 @@ return {
     init = function ()
       vim.api.nvim_create_user_command('Notifications', function(_opts)
         Snacks.notifier.show_history()
-      end, { desc = 'Get notification history (on)', nargs = '*' })
+      end, { desc = 'Get notification history', nargs = '*' })
 
 
       -- LSP notifier:
@@ -98,14 +98,6 @@ return {
       --   end,
       --   desc = "Lsp definitions"
       -- },
-     {
-        "on",
-        function()
-          Snacks.notifier.show_history()
-        end,
-        desc = "Notifications"
-      } ,
-
       {
         'of',
         function()

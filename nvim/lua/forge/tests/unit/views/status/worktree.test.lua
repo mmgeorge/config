@@ -18,6 +18,10 @@ local function fixture(settings, key)
     info = { workspace = source, branch_prefix = "project/" },
     repository = {
       root = root, source = source, checkouts = { checkout, { path = root .. "/other", commit = "b" } },
+      revisions = {
+        [checkout.path] = { committed_at = 1700000001, subject = "topic" },
+        [root .. "/other"] = { committed_at = 1700000000, subject = "other" },
+      },
       bases = {
         { reference = "refs/heads/dev", commit = "a" },
         { reference = "refs/heads/master", commit = "b" },
@@ -32,8 +36,10 @@ local function fixture(settings, key)
   options.worktree.repositories[key or "~/code/ferrous/"] = settings
   config.setup(options)
   flow.host:defer(method)
+  stub(package.loaded, "forge.views.status.status_context", { lookup_pr = function() end })
   stub(package.loaded, "forge.views.status.worktree_terminal", {
     check = function() return flow.unavailable end,
+    workspaces = function() end,
     preflight = function(done) done(flow.unavailable) end,
     open = function(repository, selection, done)
       table.insert(flow.launches, { repository, selection })
@@ -202,6 +208,7 @@ T["opening a detached checkout verifies the path and skips copying and setup"] =
   local flow = fixture({ copy_paths = { "build" }, setup = { "python" } })
   local recording = mock_client.recording("status-worktrees.json")
   flow.repository.checkouts = recording.checkouts
+  flow.repository.revisions = recording.revisions
   local page = flow.list("open")
   local detached = flow.repository.checkouts[2]
   eq(page.option_list[2].id, detached.path)

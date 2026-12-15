@@ -21,5 +21,19 @@
       "path": "/ferrous/team/previous",
       "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     }
-  ]
+  ],
+  "revisions": {
+    "/ferrous/main": {
+      "committed_at": 1700000000,
+      "subject": "main",
+      "upstream": {
+        "reference": "refs/remotes/origin/main",
+        "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "/ferrous/team/previous": {
+      "committed_at": 1700000000,
+      "subject": "remote"
+    }
+  }
 }

@@ -62,6 +62,10 @@ return {
         desc = "Search GitHub PR review requests",
       })
 
+      vim.keymap.set("n", "onr", "<Cmd>GithubReview<CR>", { desc = "Search GitHub PR review requests" })
+      vim.keymap.set("n", "oni", "<Cmd>GithubIssue<CR>", { desc = "Search GitHub issues" })
+      vim.keymap.set("n", "onp", "<Cmd>GithubPR<CR>", { desc = "Search my open GitHub PRs" })
+
       vim.api.nvim_create_user_command("GithubNotifications", function()
         require("github.notifications").open()
       end, {

@@ -318,6 +318,20 @@ The [Git backend](../../../rust/forge/crates/forge-git/src/worktree.rs) derives 
 | `base` | Object with `reference` and `commit` strings | Required |
 | `branch` | `String` | Required |
 
+## repository.status.context / StatusContextRequest / worktree_remove
+
+The [worktree picker](../../../lua/forge/views/status/worktree_picker.lua)
+sends the selected checkout and repeats the request with the returned
+confirmation only after the user accepts the list of changes.
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"worktree_remove"` | Required discriminator |
+| `root` | `PathBuf` | Required |
+| `source` | `PathBuf` | Required, invoking checkout or shared root |
+| `checkout` | Object with `path`, `commit` and optional `branch` strings | Required |
+| `confirmation` | `Option<String>` | Absent for the first request |
+
 ## repository.status.context / StatusContextRequest / worktree_copy
 
 Send the creation result and the literal paths from trusted editor configuration.

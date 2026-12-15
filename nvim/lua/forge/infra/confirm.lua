@@ -17,7 +17,8 @@ function M.open(lines, on_yes, on_no, options)
   local origin = options.origin or popup_window.capture_origin()
   local parent = vim.api.nvim_win_is_valid(origin.win) and vim.api.nvim_win_get_config(origin.win)
   local zindex = parent and parent.zindex and math.max(80, parent.zindex + 1) or nil
-  local buffer, window = popup_window.open({ relative = "editor", width = width, height = #body,
+  local buffer, window = popup_window.open({ relative = "editor", width = math.min(width, vim.o.columns - 4),
+    height = math.min(#body, vim.o.lines - 4), wrap = true,
     title = options.title or "Confirm", filetype = "ForgeConfirm", origin = origin, zindex = zindex })
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, body)
   vim.bo[buffer].modifiable = false

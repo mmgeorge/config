@@ -121,6 +121,19 @@ T["failed pane activation leaves the visible workspace alone"] = function()
   eq(state.switches, {})
 end
 
+T["one workspace snapshot recognizes shell subdirectories and rejects a same-name collision"] = function()
+  local state = session()
+  local root = vim.fs.dirname(vim.fs.dirname(state.target.path))
+  state.pane(5, "team project:team/topic", "shell", state.target.path .. "/src")
+  state.pane(6, "team project:other", "nvim", root .. "/other-copy")
+  local active
+  require("forge.views.status.worktree_terminal").workspaces(function(matches) active = matches end)
+  isolation.drain_scheduled_work()
+  eq(active(root, state.target), true)
+  eq(active(root, { path = root .. "/other", branch = "other" }), false)
+  eq(#state.commands, 1)
+end
+
 T["rejects an unrelated checkout in a same-named workspace"] = function()
   local state = session()
   state.pane(9, "team project:team/topic", "nvim.exe", state.target.path .. "-other")

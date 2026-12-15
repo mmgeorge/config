@@ -172,6 +172,9 @@
 ---@field add_before ForgeKeymap
 ---@field add_after ForgeKeymap
 ---@field delete_entry ForgeKeymap
+---@field toggle_pin ForgeKeymap
+---@field archive_entry ForgeKeymap
+---@field show_archived ForgeKeymap
 ---@field help ForgeKeymap
 ---@field search ForgeKeymap
 ---@field previous ForgeKeymap
@@ -456,6 +459,9 @@ M.defaults = {
       add_before = "B",
       add_after = "A",
       delete_entry = "J",
+      toggle_pin = "p",
+      archive_entry = "A",
+      show_archived = "<C-a>",
       help = "?",
       search = "/",
       previous = { "<Up>", "s" },

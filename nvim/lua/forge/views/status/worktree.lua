@@ -213,21 +213,9 @@ local function choose_base(repository, prefix, window, alive)
 end
 
 local function choose_checkout(repository, window, alive)
-  local choices = {}
-  for _, checkout in ipairs(repository.checkouts) do
-    choices[#choices + 1] = {
-      id = checkout.path, value = checkout,
-      label = (checkout.branch or "[detached]") .. "  " .. vim.fn.strtrans(checkout.path),
-    }
-  end
-  picker.open({
-    title = "Open worktree", host = { window_list = { window } },
-    page_list = { { id = "checkout", option_list = choices, search = { start_in_normal = true },
-      empty_text = "No matching worktrees" } },
-    on_confirm = function(result)
-      if alive() then verify(repository, result.option.value, open) end
-    end,
-  })
+  require("forge.views.status.worktree_picker").open(repository, window, alive, function(checkout)
+    if alive() then verify(repository, checkout, open) end
+  end)
 end
 
 ---@param action "new"|"open"

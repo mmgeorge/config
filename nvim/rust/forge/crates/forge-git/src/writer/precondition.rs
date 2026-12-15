@@ -685,7 +685,8 @@ fn index_entries(
     Ok(output.stdout)
 }
 
-fn fingerprint(
+/// Capture the same path identity and contents for write preconditions and deletion consent.
+pub(crate) fn fingerprint(
     repository: &RepositoryState,
     path: &RepositoryPath,
     check: &mut dyn FnMut() -> Result<()>,

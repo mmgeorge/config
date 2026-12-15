@@ -32,6 +32,7 @@ mod compound;
 mod config;
 mod precondition;
 use precondition::WritePrecondition;
+pub(crate) use precondition::fingerprint;
 
 const RECEIPT_RESERVATION: usize = 1024 * 1024;
 
@@ -78,6 +79,7 @@ enum GroupPatchDirection {
 
 enum SingleWrite<'action> {
     CreateWorktree(&'action crate::worktree::Create),
+    RemoveWorktree(&'action crate::worktree::Remove),
     CopyWorktreePaths(&'action crate::worktree::CopyPaths),
     Stash(&'action crate::stash::StashWrite),
     DiscardStaged(&'action PatchTarget),
@@ -116,6 +118,7 @@ impl SingleWrite<'_> {
             Self::UpdateRepositoryConfig { .. } => Some(RepositoryPath::project_config()),
             Self::CreateBranch { .. }
             | Self::CreateWorktree(_)
+            | Self::RemoveWorktree(_)
             | Self::CopyWorktreePaths(_)
             | Self::Stash(_)
             | Self::Commit { .. }
@@ -207,6 +210,8 @@ pub struct PatchTarget {
 pub enum GitWriteAction {
     /// Create a new branch and linked checkout without switching the source worktree.
     CreateWorktree(Box<crate::worktree::Create>),
+    /// Remove a registered checkout while retaining its branch.
+    RemoveWorktree(Box<crate::worktree::Remove>),
     /// Copy configured files under the destination worktree's mutation reservation.
     CopyWorktreePaths(Box<crate::worktree::CopyPaths>),
     /// A stash operation with explicit source and stack identities.
@@ -546,7 +551,8 @@ impl GitWriteService {
                     }
                 }
                 Err(error) => {
-                    let mut outcome = intent.failure(TargetCompletion::NotStarted, error.to_string());
+                    let mut outcome =
+                        intent.failure(TargetCompletion::NotStarted, error.to_string());
                     outcome.failures.push(Arc::new(error));
                     outcome
                 }
@@ -800,6 +806,7 @@ impl GitWriteAction {
             Self::DiscardCombined { .. } => "discard_combined",
             Self::CreateBranch { .. } => "create_branch",
             Self::CreateWorktree(_) => "create_worktree",
+            Self::RemoveWorktree(_) => "remove_worktree",
             Self::CopyWorktreePaths(_) => "copy_worktree_paths",
             Self::Commit { .. } => "commit",
             Self::CommitWithEditor { amend: true, .. } => "amend",
@@ -852,6 +859,7 @@ impl GitWriteAction {
         while let Some(action) = pending.pop() {
             let single = match action {
                 Self::CreateWorktree(create) => SingleWrite::CreateWorktree(create),
+                Self::RemoveWorktree(remove) => SingleWrite::RemoveWorktree(remove),
                 Self::CopyWorktreePaths(copy) => SingleWrite::CopyWorktreePaths(copy),
                 Self::Stash(action) => SingleWrite::Stash(action),
                 Self::Batch { action } => {
@@ -1062,6 +1070,7 @@ impl GitWriteAction {
                 .sum(),
             Self::CreateBranch { name } => name.capacity(),
             Self::CreateWorktree(create) => create.retained_bytes(),
+            Self::RemoveWorktree(remove) => remove.retained_bytes(),
             Self::CopyWorktreePaths(copy) => copy.retained_bytes(),
             Self::Stash(action) => action.retained_bytes(),
             Self::PublishBranch {
@@ -1115,6 +1124,7 @@ impl GitWriteAction {
             self,
             Self::CreateBranch { .. }
                 | Self::CreateWorktree(_)
+                | Self::RemoveWorktree(_)
                 | Self::Stash(_)
                 | Self::Commit { .. }
                 | Self::CommitWithEditor { .. }
@@ -1370,11 +1380,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         match settle_paths(&intent.repository, scope, &mut timing) {
             Ok(path) => outcome.settled = Some(path),
             Err(error) => {
-                retain_settlement_failure(
-                    &mut outcome,
-                    "affected-path settlement failed",
-                    error,
-                );
+                retain_settlement_failure(&mut outcome, "affected-path settlement failed", error);
             }
         }
         timing.insert("settlement_read", observing.elapsed().as_micros());
@@ -1391,11 +1397,9 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&outcome)));
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => retain_settlement_failure(
-                &mut outcome,
-                "native consumer settlement failed",
-                error,
-            ),
+            Ok(Err(error)) => {
+                retain_settlement_failure(&mut outcome, "native consumer settlement failed", error)
+            }
             Err(_) => retain_settlement_failure(
                 &mut outcome,
                 "native consumer settlement panicked",
@@ -1465,7 +1469,10 @@ fn retain_settlement_failure(outcome: &mut WriteOutcome, operation: &str, error:
     let error = Arc::new(error.context(operation));
     let diagnostic = format!("{error:#}");
     outcome.failures.push(error);
-    outcome.settlement_diagnostic = Some(bounded_diagnostic(&match outcome.settlement_diagnostic.take() {
+    outcome.settlement_diagnostic = Some(bounded_diagnostic(&match outcome
+        .settlement_diagnostic
+        .take()
+    {
         Some(previous) => format!("{previous}\n{diagnostic}"),
         None => diagnostic,
     }));
@@ -1680,6 +1687,9 @@ fn run_single_write(
                 .args(["worktree", "add", "--no-track", "-b", &create.branch, "--"])
                 .arg(create.root.join(&create.branch))
                 .arg(&create.base.commit);
+        }
+        SingleWrite::RemoveWorktree(remove) => {
+            remove.prepare(&intent.repository, &mut command, check)?;
         }
         SingleWrite::CopyWorktreePaths(copy) => {
             copy.execute(&intent.repository.identity, check)?;

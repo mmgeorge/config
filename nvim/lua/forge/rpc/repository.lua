@@ -294,10 +294,13 @@ local M = {}
 
 ---@alias ForgeWorktreeBase {reference:string, commit:string}
 ---@alias ForgeCheckout {path:string, branch?:string, commit:string}
----@alias ForgeWorktreeList {root:string, source:string, bases:ForgeWorktreeBase[], checkouts:ForgeCheckout[]}
+---@alias ForgeWorktreeRevision {committed_at:integer, subject:string, upstream?:ForgeWorktreeBase}
+---@alias ForgeWorktreeRemoval {state:"removed"}|{state:"confirm",changes:string[],confirmation:string}
+---@alias ForgeWorktreeList {root:string, source:string, bases:ForgeWorktreeBase[], checkouts:ForgeCheckout[], revisions:table<string, ForgeWorktreeRevision>}
 
 ---@alias ForgeRepoContextRequest
 ---| {operation:"worktree_list", workspace:string}
+---| {operation:"worktree_remove", root:string, source:string, checkout:ForgeCheckout, confirmation?:string}
 ---| {operation:"worktree_create", workspace:string, root:string, source:string, base:ForgeWorktreeBase, branch:string}
 ---| {operation:"worktree_copy", root:string, checkout:ForgeCheckout, copy_paths:string[]}
 ---| {operation:"worktree_verify", workspace:string, root:string, source:string, checkout:ForgeCheckout}
@@ -305,7 +308,7 @@ local M = {}
 ---| {operation:"issues", input:ForgeRepoStatusInput, text:string}
 ---| {operation:"commit_message", document:string, workspace:string, oid:string}
 ---| {operation:"about_message", document:string, text:string}
----@alias ForgeRepoContextResult {kind:"commit", oid:string}|{kind:"pull_request"|"about"}|{kind:"issues", text:string}|ForgeRepoWriteReceipt|ForgeRepoSourceOpen|ForgeWorktreeList|ForgeCheckout
+---@alias ForgeRepoContextResult {kind:"commit", oid:string}|{kind:"pull_request"|"about"}|{kind:"issues", text:string}|ForgeRepoWriteReceipt|ForgeRepoSourceOpen|ForgeWorktreeList|ForgeCheckout|ForgeWorktreeRemoval
 ---@alias ForgeRepoNavigation {input:ForgeRepoStatusInput, forward:boolean}
 ---@alias ForgeRepoNavigationEffect {document:string, revision:integer, view:string, sequence:integer, id:string, kind:string, location:ForgeRepoLocation}
 ---@alias ForgeRepoNavigationResult {effect?:ForgeRepoNavigationEffect, body?:ForgeRepoBody, more:boolean}

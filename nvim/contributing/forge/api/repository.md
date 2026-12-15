@@ -99,13 +99,18 @@ Resolve or act on context from a status document.
 
 [StatusContextRequest](native-schemas.md#statuscontextrequest) selects the operation. `action` requires a captured [StatusInput](repository-schemas.md#statusinput) and returns the resolved context action. `issues` requires that input plus `text` (string), finishes the resulting Git write ticket, and returns the [write outcome](#repositorywrite). `commit_message` requires a destination `document` ID, local `workspace` path, and commit `oid` string. It returns [SourceOpen](repository-schemas.md#sourceopen) containing the committed message. `about_message` requires destination `document` and `text` strings and returns SourceOpen for that immutable text.
 
-`worktree_list` returns the canonical repository `root`, `source` checkout,
-`bases` with full ref and commit, and live `checkouts`. `worktree_create`
+`worktree_list` returns the canonical repository `root`, the invoking checkout
+or shared root as `source`, `bases` with full ref and commit, and live `checkouts`.
+The `revisions` map keys each checkout's HEAD `committed_at` (Unix seconds),
+`subject` and optional `upstream` (full ref and commit) by path. `worktree_create`
 adds a new branch at the selected commit and returns the verified checkout.
 `worktree_copy` copies configured paths from a linked `main` or `master`
 checkout and returns the verified destination. It skips existing paths.
 `worktree_verify` returns the selected checkout if its registration, branch and
-commit still match. Only `issues`, `worktree_create` and `worktree_copy` write repository state.
+commit still match. `worktree_remove` returns `state = "removed"` on success
+or `state = "confirm"` with `changes` (strings) and an opaque `confirmation`
+for a dirty checkout. A stale selection or changed preview fails the write.
+Only `issues`, `worktree_create`, `worktree_copy` and `worktree_remove` write repository state.
 
 Target resolution checks the captured status identity and freshness. Unknown context roles, changed targets, unavailable commits, and Git/write failures fail explicitly. Source results belong to their new document and must be closed through the source-document API. These operations do not generate text with a provider or emit request progress.
 

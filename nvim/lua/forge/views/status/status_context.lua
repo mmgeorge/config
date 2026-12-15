@@ -57,6 +57,54 @@ local function select_branch_pr(prs)
   return active, closed
 end
 
+---Publish the cached PR immediately, then refresh it while the view is alive.
+---@param workspace string
+---@param info {branch?:string, head?:string|table}
+---@param alive fun():boolean
+---@param receive fun(pr:ForgeGhPR?, presentation:{state:string,text:string}, result?:ForgeGhPRResult)
+---@return fun()? cancel Stop a delayed lookup when its owner closes.
+function M.lookup_pr(workspace, info, alive, receive)
+  local key = cache_key(workspace, info)
+  local cached = pr_cache[key]
+  local pr = cached and vim.deepcopy(cached.pr) or nil
+  local presentation = cached and vim.deepcopy(cached.presentation) or { state = "fetching", text = "" }
+  receive(pr, presentation)
+  local function accept_pr(result, state)
+    if not alive() then return end
+    if result.ok then
+      pr = result.pr
+      presentation = { state = state or (pr and "ready" or "none"), text = pr and pr.title or "" }
+      retain_pr(key, pr, presentation)
+    elseif not cached then
+      presentation = { state = result.unavailable and "unavailable" or "error", text = "" }
+    end
+    receive(pr, presentation, result)
+  end
+  local config = require("forge.infra.config")
+  local settings = config.options or config.defaults
+  if settings.pr_lookup_mode == "mock-delay" then
+    local timer = vim.defer_fn(function()
+      accept_pr({ ok = true })
+    end, math.max(1, tonumber(settings.pr_mock_delay_ms) or 5000))
+    return function()
+      if not timer:is_closing() then timer:stop() timer:close() end
+    end
+  elseif type(info.branch) == "string" and info.branch ~= "" then
+    gh.prs_for_branch_async(workspace, info.branch, nil, function(result)
+      if not alive() then return end
+      if not result.ok or result.unavailable then accept_pr(result) return end
+      local active, closed = select_branch_pr(result.prs)
+      local candidate = active or closed
+      if not candidate then accept_pr({ ok = true }) return end
+      gh.pr_async(workspace, candidate.number, candidate.repo, function(detail)
+        accept_pr(detail, detail.ok and (active and "ready" or "closed") or nil)
+      end)
+    end)
+  else
+    gh.current_pr_async(workspace, accept_pr)
+  end
+end
+
 function M.producer_handlers(options)
   ---@type table|false
   local remote_active = false
@@ -208,10 +256,10 @@ function M.attach(options)
   local function alive(revision)
     return not owner.closed and options.is_alive() and (revision == nil or revision == owner.revision)
   end
-  local function stop_lookup_timers()
-    if owner.pr_timer then
-      pcall(function() owner.pr_timer:stop() owner.pr_timer:close() end)
-      owner.pr_timer = nil
+  local function cancel_lookup()
+    if owner.cancel_pr then
+      owner.cancel_pr()
+      owner.cancel_pr = nil
     end
   end
   local function publish()
@@ -373,36 +421,21 @@ function M.attach(options)
   function owner.refresh(refresh)
     if not alive() then return end
     refresh = refresh or {}
-    if owner.pr_timer then
-      pcall(function() owner.pr_timer:stop() owner.pr_timer:close() end)
-      owner.pr_timer = nil
-    end
+    cancel_lookup()
     owner.revision = owner.revision + 1
     local revision = owner.revision
     owner.info = assert(options.get_info(), "Missing native status context")
     local merge_changed = adopt_merge(owner.info.merge)
     local lookup_started = vim.uv.hrtime()
-    refresh.branch = type(owner.info.branch) == "string" and owner.info.branch or nil
-    local key = cache_key(options.workspace, owner.info)
-    local cached = pr_cache[key]
-    owner.pr = cached and vim.deepcopy(cached.pr) or nil
-    owner.presentation.pr = cached and vim.deepcopy(cached.presentation) or { state = "fetching", text = "" }
-    publish()
-    local function accept_pr(result, state)
-      if not alive(revision) then return end
+    local function accept_pr(pr, presentation, result)
+      owner.pr, owner.presentation.pr = pr, presentation
+      if not result then publish() return end
+      owner.cancel_pr = nil
       require("forge.startup_log").write("pr.lookup.complete", { status_document = options.document_id, revision = revision,
         elapsed_us = math.floor((vim.uv.hrtime() - lookup_started) / 1000), ok = result.ok })
-      if result.ok then
-        owner.pr = result.pr
-        owner.presentation.pr = { state = state or (result.pr and "ready" or "none"), text = result.pr and result.pr.title or "" }
-        retain_pr(key, owner.pr, owner.presentation.pr)
-        if owner.pr_view and owner.pr_view.active and result.pr and result.pr.snapshot
-          and owner.pr_view.number == result.pr.number then
-          require("forge.review_document").refresh_snapshot(owner.pr_view, result.pr.snapshot)
-        end
-      elseif not cached then
-        owner.pr = nil
-        owner.presentation.pr = { state = result.unavailable and "unavailable" or "error", text = "" }
+      if result.ok and owner.pr_view and owner.pr_view.active and pr and pr.snapshot
+        and owner.pr_view.number == pr.number then
+        require("forge.review_document").refresh_snapshot(owner.pr_view, pr.snapshot)
       end
       if result.error then notifications.error("Status pull request lookup failed: " .. tostring(result.error)) end
       publish()
@@ -413,25 +446,7 @@ function M.attach(options)
     end
     local config = require("forge.infra.config")
     local settings = config.options or config.defaults
-    if settings.pr_lookup_mode == "mock-delay" then
-      owner.pr_timer = vim.defer_fn(function()
-        owner.pr_timer = nil
-        accept_pr({ ok = true })
-      end, math.max(1, tonumber(settings.pr_mock_delay_ms) or 5000))
-    elseif refresh.branch and refresh.branch ~= "" then
-      gh.prs_for_branch_async(options.workspace, refresh.branch, nil, function(result)
-        if not alive(revision) then return end
-        if not result.ok or result.unavailable then accept_pr(result) return end
-        local active, closed = select_branch_pr(result.prs)
-        local candidate = active or closed
-        if not candidate then accept_pr({ ok = true }) return end
-        gh.pr_async(options.workspace, candidate.number, candidate.repo, function(detail)
-          accept_pr(detail, detail.ok and (active and "ready" or "closed") or nil)
-        end)
-      end)
-    else
-      gh.current_pr_async(options.workspace, accept_pr)
-    end
+    owner.cancel_pr = M.lookup_pr(options.workspace, owner.info, function() return alive(revision) end, accept_pr)
     if settings.about_auto_generate ~= false and not owner.about_started and not owner.merge then
       owner.generate_about(merge_changed or refresh.force)
     end
@@ -485,7 +500,7 @@ function M.attach(options)
     owner.closed = true
     if owner.stop_about_request then owner.stop_about_request() owner.stop_about_request = nil end
     if owner.stop_about_progress then owner.stop_about_progress() owner.stop_about_progress = nil end
-    stop_lookup_timers()
+    cancel_lookup()
     owner.pending_pr = nil
     owner.closed = true
     owner.revision = owner.revision + 1

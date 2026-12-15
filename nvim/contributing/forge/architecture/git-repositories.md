@@ -48,11 +48,24 @@ Statistics compare only changed sides with the pinned `gix-imara-diff` histogram
 
 ## Linked checkouts
 
-`forge_git::worktree` recognizes a linked checkout beneath a root whose
-`.git` file points to its shared `.bare` store. The read pool lists full
-branch refs with their object IDs and live checkouts by canonical path.
-The source checkout and shared parent travel with the selection. Verification
+`forge_git::worktree` accepts a linked checkout or its shared root, whose
+`.git` file points to the `.bare` store. The read pool lists full branch
+refs with their object IDs and live checkouts by canonical path. A picker
+opened at the shared root uses that root as its source. Verification
 rediscovers the source and compares the selected registration, branch and HEAD.
+Creation and copying require a registered linked checkout.
+
+Listing reads each HEAD's committer time and subject and resolves the configured
+tracking ref locally. The response keeps these details separate from checkout
+identity so verification and writes can skip commit reads.
+
+Removal inspects the selected checkout on demand. It refuses the invoking
+checkout and directories containing another registered checkout. For a dirty
+checkout, the read pool returns path descriptions and a digest of HEAD, index,
+paths, change descriptions and file contents. The writer reserves the target's
+index, files and shared refs and repeats the checks before running
+`git worktree remove` from the shared root. Only a matching confirmation
+enables `--force`. The operation leaves branch refs intact.
 
 The Git writer reserves shared refs for creation. At execution it checks the
 captured layout and base ref, validates the branch and rejects overlapping

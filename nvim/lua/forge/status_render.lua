@@ -245,6 +245,12 @@ local function summary_chunks(summary, failure_text)
   return { { text, capture } }
 end
 
+---@param summary {state:string,text:string}
+---@return table[]
+function M.pr_chunks(summary)
+  return summary_chunks(summary, "none")
+end
+
 local function context_entries(session, context)
   local leading, recent = {}, {}
   local function append(collection, role, label, chunks)
@@ -266,7 +272,7 @@ local function context_entries(session, context)
       append(leading, role, role == "upstream" and "Merge" or "Push", { { remote.status, "ForgeStatusFetching" } })
     elseif commit then append(leading, role, role == "upstream" and "Merge" or "Push", commit_chunks(commit, role, reference_width)) end
   end
-  append(leading, "pr", "PR", summary_chunks(session.presentation.pr, "none"))
+  append(leading, "pr", "PR", M.pr_chunks(session.presentation.pr))
   local about = session.presentation.about
   if context.merge and not vim.deep_equal(context.merge, about and about.merge) then
     about = { state = "ready", text = context.merge.subject or "Merge in progress" }

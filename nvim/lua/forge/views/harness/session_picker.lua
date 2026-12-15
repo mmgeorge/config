@@ -389,19 +389,19 @@ build_spec = function(instance)
         local entry = context.option and context.option.value
         if entry and not stopping[entry.id] then dispatch_selection(instance, entry, "fork", "tab") end
       end },
-    { id = "toggle-pin", key = "p", label = "pin", desc = "Pin or unpin selected session", show_hint = "after_help",
+    { command = "toggle_pin", desc = "Pin or unpin selected session", show_hint = "after_help",
       callback = function(context) toggle_pin(instance, context) end },
     { command = "select", show_hint = "after_help" },
     { command = "select_tab", show_hint = "after_help",
       callback = function(context) select_session(instance, context.option and context.option.value, "tab") end },
-    { id = "archive", key = "A", label = instance.show_archived and "unarchive" or "archive", show_hint = "after_help",
+    { command = "archive_entry", label = instance.show_archived and "unarchive" or "archive", show_hint = "after_help",
       desc = instance.show_archived and "Unarchive selected session" or "Archive selected session",
       callback = function(context) toggle_archive(instance, context.option and context.option.value) end },
-    { id = "delete", key = "J", label = "delete", show_hint = "after_help",
+    { command = "delete_entry", show_hint = "after_help",
       desc = "Delete selected Harness session",
       callback = function(context) delete_session(instance, context.option and context.option.value) end },
-    { id = "show-archive", key = "<C-a>", label = instance.show_archived and "unarchived" or "archived",
-      modes = { "n", "i" }, show_hint = "after_help", desc = "Toggle viewing archived sessions",
+    { command = "show_archived", label = instance.show_archived and "unarchived" or "archived",
+      show_hint = "after_help", desc = "Toggle viewing archived sessions",
       callback = function()
         instance.show_archived = not instance.show_archived
         picker.update(build_spec(instance))

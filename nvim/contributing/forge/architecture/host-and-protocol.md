@@ -192,6 +192,9 @@ Wire version 67 adds the control request `session.active.stop`. The request enve
 names the target session. The response reports its ID as `stopped` and the
 retired owner's `runtime_epoch` after cleanup releases the lease.
 
+Wire version 82 adds local checkout revisions to `worktree_list` and the
+`worktree_remove` request with confirmation for dirty checkouts.
+
 Wire version 81 adds `worktree_copy` for optional file copies before checkout setup.
 
 Wire version 80 adds worktree listing, creation and verification to

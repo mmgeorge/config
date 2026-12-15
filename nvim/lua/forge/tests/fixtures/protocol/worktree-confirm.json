@@ -1,0 +1,9 @@
+{
+  "state": "confirm",
+  "changes": [
+    "Untracked  local",
+    "Staged Added  tracked",
+    "Unstaged Modified  tracked"
+  ],
+  "confirmation": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}

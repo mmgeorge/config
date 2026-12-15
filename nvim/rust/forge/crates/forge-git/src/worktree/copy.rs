@@ -61,7 +61,7 @@ impl CopyPaths {
         admitted: &RepositoryIdentity,
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        let layout = Layout::open(&self.checkout.path)?;
+        let layout = Layout::open_checkout(&self.checkout.path)?;
         layout.validate_source(&self.root, &self.checkout.path)?;
         ensure!(
             layout.identity == *admitted,
