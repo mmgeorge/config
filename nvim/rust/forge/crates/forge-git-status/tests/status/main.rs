@@ -103,6 +103,98 @@ async fn status_watch_reports_external_linked_worktree_index_changes() {
     assert_eq!(receive.recv().await, Some(None));
 }
 
+#[tokio::test]
+async fn successive_ignores_from_one_revision_move_both_selected_paths() {
+    let (directory, service, _, _) = fixture().await;
+    let markers = tempfile::tempdir().unwrap();
+    service
+        .configure_ignored_directory(markers.path().into())
+        .unwrap();
+    fs::write(directory.path().join("second.txt"), "second\n").unwrap();
+    let snapshot = service
+        .open(DocumentId("rapid-ignore".into()), directory.path().into())
+        .await
+        .unwrap();
+    for (sequence, name) in [(1, "sample.txt"), (2, "second.txt")] {
+        let action = service
+            .act(input(&snapshot, name, sequence, "ignore"), None)
+            .await
+            .unwrap();
+        let forge_git_status::StatusAction::Projection(Some(delta)) = action else {
+            panic!("missing marker update")
+        };
+        assert_eq!(delta.file.len(), 1);
+        assert_eq!(delta.file[0].path, name);
+        assert_eq!(delta.file[0].section, StatusSection::Ignored);
+    }
+    let reopened = service
+        .open(DocumentId("saved-markers".into()), directory.path().into())
+        .await
+        .unwrap();
+    assert_eq!(reopened.file.len(), 2);
+    assert!(
+        reopened
+            .file
+            .iter()
+            .all(|file| file.section == StatusSection::Ignored)
+    );
+}
+
+#[tokio::test]
+async fn whole_stage_replaces_loaded_staged_hunks_without_recovery() {
+    let (directory, service, _, _) = fixture().await;
+    stage(directory.path(), &["sample.txt"]);
+    fs::write(directory.path().join("sample.txt"), "final contents\n").unwrap();
+    let snapshot = service
+        .open(DocumentId("loaded-stage".into()), directory.path().into())
+        .await
+        .unwrap();
+    for (sequence, section) in [(1, StatusSection::Staged), (2, StatusSection::Unstaged)] {
+        let id = file(&snapshot, "sample.txt", Some(section)).id;
+        service
+            .demand(captured(
+                &snapshot,
+                StatusLocation::File { id },
+                sequence,
+                "demand",
+            ))
+            .await
+            .unwrap();
+    }
+    let id = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged)).id;
+    let action = service
+        .act(
+            captured(&snapshot, StatusLocation::File { id }, 3, "stage"),
+            None,
+        )
+        .await
+        .unwrap();
+    let forge_git_status::StatusAction::Accepted(accepted, ticket) = action else {
+        panic!("missing prediction")
+    };
+    ticket.finish().await.unwrap();
+    assert!(!accepted.update.resync, "{:?}", accepted.update.diagnostic);
+}
+
+#[tokio::test]
+async fn absent_worktree_file_opens_the_staged_addition_from_the_index() {
+    let (directory, service, _, _) = fixture().await;
+    fs::write(directory.path().join("added.txt"), "staged contents\n").unwrap();
+    stage(directory.path(), &["added.txt"]);
+    fs::remove_file(directory.path().join("added.txt")).unwrap();
+    let snapshot = service
+        .open(DocumentId("missing-added".into()), directory.path().into())
+        .await
+        .unwrap();
+    let id = file(&snapshot, "added.txt", Some(StatusSection::Staged)).id;
+    let opened = service
+        .open_target(captured(&snapshot, StatusLocation::File { id }, 1, "open"))
+        .await
+        .unwrap();
+    assert_eq!(opened.kind, "open_source");
+    assert!(opened.source_revision.is_some());
+}
+
 /// Publish only the selected path when moving it into a populated section.
 #[tokio::test]
 async fn writes_to_large_sections_emit_only_affected_handles() {

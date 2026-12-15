@@ -256,7 +256,9 @@ nearby edits grouped together. An arrow in the gutter expands context and
 has no staging target. A Visual selection skips it. Use `VS` or `VU` on a changed
 line to move just that line.
 On a file heading the commands act on the whole file. `I` ignores whole files in Forge,
-including when invoked from a Visual selection.
+including when invoked from a Visual selection. On a file heading, `I` moves
+the cursor to the next available file without waiting for the host. Each press
+addresses the file under the cursor at that moment.
 
 Continue reviewing the original section after staging or unstaging. A line
 selection advances to the following source line, even if you selected upward.

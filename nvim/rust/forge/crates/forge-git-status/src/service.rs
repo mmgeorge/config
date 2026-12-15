@@ -1392,7 +1392,8 @@ impl StatusService {
                 .iter()
                 .map(|path| path.retained_bytes() * 2 + 64)
                 .sum::<usize>();
-            self.store
+            let ignored_paths = self
+                .store
                 .reads
                 .submit(retained, move |cancellation| {
                     cancellation.check()?;
@@ -1406,9 +1407,34 @@ impl StatusService {
                 })?
                 .finish()
                 .await??;
-            return Ok(StatusAction::Projection(
-                self.refresh(&input.document).await?,
-            ));
+            let mut document = owner.lock().await;
+            document._admission.check()?;
+            // A concurrent refresh or Git write owns newer observations. Reconcile from disk
+            // rather than applying a marker result to a different document version.
+            if document.revision != input.revision || !document.pending.is_empty() {
+                drop(document);
+                return Ok(StatusAction::Projection(
+                    self.refresh(&input.document).await?,
+                ));
+            }
+            // An in-flight repository refresh may still hold the previous marker set.
+            repository.invalidate()?;
+            let changed = document
+                .ignored
+                .symmetric_difference(&ignored_paths)
+                .collect();
+            let ids = document.affected_targets(&changed);
+            let paths: HashMap<_, _> = ids
+                .iter()
+                .map(|id| {
+                    let file = &document.file[id];
+                    (&file.record.path, crate::selection::observed(file))
+                })
+                .collect();
+            let paths = paths.into_values().collect::<Vec<_>>();
+            document.ignored = ignored_paths;
+            let delta = Self::replace_paths(&mut document, &ids, &paths)?;
+            return Ok(StatusAction::Projection(Some(delta)));
         }
         let action = if action.len() == 1 {
             action.pop().expect("one action")
@@ -1482,9 +1508,8 @@ impl StatusService {
             .comparison
             .as_ref()
             .is_some_and(|comparison| !comparison.worktree);
-        let old = coordinate.side == forge_syntax::source::SourceSide::Old
-            || (!historical && !path.try_exists()?);
-        let (kind, path, workspace, source_revision) = if historical || old {
+        let old = coordinate.side == forge_syntax::source::SourceSide::Old;
+        let (kind, path, workspace, source_revision) = if historical || old || !path.try_exists()? {
             let object = match &file.record.state {
                 forge_git::snapshot::PathState::Tracked { head, index, .. } => {
                     if file.section == StatusSection::Staged {

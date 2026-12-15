@@ -428,6 +428,16 @@ do not use these cached resolutions.
 
 Forge Ignore on a staged file unstages it first, including both rename endpoints, and saves the ignore marker only after the unstage completes.
 
+On a file heading, Ignore advances the invoking window immediately and skips files
+with outstanding Ignore requests. The editor predicts the cursor, not the marker:
+the row changes section only after persistence succeeds. A marker-only change
+reuses the document's observed paths rather than rescanning the worktree when
+the document revision still matches and no index operation is pending.
+
+A whole-file stage can replace the index without an edit mapping between the
+old and new hunks. Status assigns fresh identities to unmatched display hunks.
+A queued write targeting an old hunk still requires a matching edit.
+
 ## Stashes
 
 Status lists native Git stash entries by reflog position and object identity.

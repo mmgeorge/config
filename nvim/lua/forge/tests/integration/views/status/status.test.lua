@@ -3435,6 +3435,20 @@ T["a passive window follows a uniquely attached answer into the other section"] 
   eq(vim.fn.col("."), 3)
 end
 
+T["rapid ignores address successive files before the host replies"] = function()
+  local state, take, go = review_status("unstaged")
+  go("B.txt", 0)
+  keymap.invoke("I")
+  local first = take("input")
+  eq(vim.api.nvim_get_current_line(), "Modified C.txt")
+  keymap.invoke("I")
+  eq(vim.api.nvim_get_current_line(), "Modified D.txt")
+  local patch = move_file(state, first, "unstaged", 2, 0).delta
+  patch.file[1].section, patch.section[2].kind = "ignored", "ignored"
+  first:reply({ success = true, patch = patch })
+  eq(take("input").spec.params.input.location.id, 3)
+end
+
 T["a rejected prediction restores the file without dragging the reader back"] = function()
   local state, take, go = review_status("unstaged")
   go("B.txt", 9)

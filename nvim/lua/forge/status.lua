@@ -60,6 +60,7 @@ end
 ---@field view table<integer, ForgeStatusView>
 ---@field active boolean
 ---@field pending boolean
+---@field pending_ignore? table<integer, boolean> File headings already submitted for Ignore.
 ---@field pending_expansion? table<integer|string, integer>
 ---@field replacement? table
 ---@field deferred_updates? table[]
@@ -1135,11 +1136,25 @@ function M.action(state, action, visual)
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
   end
   position.begin(state.replica, window, captured, selection)
+  local pending_ignore
+  if action == "ignore" and not visual and captured.location.kind == "file" then
+    local id = captured.location.id
+    local model = state.replica.file[id]
+    if model and not model.owner and (model.record.section == "unstaged" or model.record.section == "untracked"
+      or model.record.section == "staged") then
+      state.pending_ignore = state.pending_ignore or {}
+      pending_ignore = state.pending_ignore
+      if pending_ignore[id] then return end
+      pending_ignore[id] = true
+      require("forge.views.status.row_map").advance_ignore(state.replica, window, id, pending_ignore)
+    end
+  end
   local function submit()
     log.write("status.action.submit", { document = state.document, action_id = action_id,
       elapsed_us = math.floor((vim.uv.hrtime() - action_started) / 1000) })
     request(state, { operation = "input", input = captured, selection = selection,
       accepted_via_event = state.unsubscribe_document and (action == "stage" or action == "unstage") or nil }, function(result, request_failure)
+      if pending_ignore then pending_ignore[captured.location.id] = nil end
       log.write("status.action.response", { document = state.document, action_id = action_id,
         operation = result and result.operation_id, error = request_failure,
         router_serialization_us = result and result.router_serialization_us,

@@ -1007,21 +1007,30 @@ impl StatusService {
             .iter()
             .flat_map(|path| document.path_targets(path))
             .collect();
-        let mut history =
-            SelectionVersion::capture_files(&document, ids.iter().map(|id| &document.file[id]));
-        let before: HashMap<_, _> = ids
-            .iter()
-            .map(|id| (id.clone(), document.file[id].semantic()))
-            .collect();
         let paths: Vec<_> = settled
             .path
             .iter()
             .filter(|p| affected.contains(&p.change.path))
             .cloned()
             .collect();
+        Ok(Some(Self::replace_paths(&mut document, &ids, &paths)?))
+    }
+
+    /// Publish changed headings and retain their prior identities for queued selections.
+    pub(crate) fn replace_paths(
+        document: &mut StatusDocument,
+        ids: &[TargetId],
+        paths: &[ObservedPath],
+    ) -> Result<crate::StatusDelta> {
+        let mut history =
+            SelectionVersion::capture_files(document, ids.iter().map(|id| &document.file[id]));
+        let before: HashMap<_, _> = ids
+            .iter()
+            .map(|id| (id.clone(), document.file[id].semantic()))
+            .collect();
         let mut delta = document.empty_delta();
-        let next = base.next()?;
-        let (edits, selected) = crate::reconcile::paths(&mut document, &ids, &paths)?;
+        let next = document.revision.next()?;
+        let (edits, selected) = crate::reconcile::paths(document, ids, paths)?;
         history.introduced = Some(
             selected
                 .iter()
@@ -1043,8 +1052,8 @@ impl StatusService {
             .collect();
         delta.next = next;
         document.revision = next;
-        remember(&mut document, history);
-        Ok(Some(delta))
+        remember(document, history);
+        Ok(delta)
     }
 
     pub(crate) async fn admit_mutation(
@@ -2866,8 +2875,9 @@ fn preserve_identity(
                 continue;
             }
         };
-        let selected = match rebase(selected, destination, &file.record.path, transition) {
-            Ok(selected) => selected,
+        let selected = match matching_rebase(selected, destination, &file.record.path, transition) {
+            Ok(Some(selected)) => selected,
+            Ok(None) => continue,
             Err(error) => {
                 failures.push(error);
                 continue;
@@ -3089,15 +3099,25 @@ fn rebase(
     path: &RepositoryPath,
     transition: &VecDeque<(RepositoryPath, AppliedEdit)>,
 ) -> Result<EditSelection> {
+    matching_rebase(selection, destination, path, transition)?
+        .context("selected edit conflicts with a newer source version")
+}
+
+fn matching_rebase(
+    selection: EditSelection,
+    destination: &SourceVersion,
+    path: &RepositoryPath,
+    transition: &VecDeque<(RepositoryPath, AppliedEdit)>,
+) -> Result<Option<EditSelection>> {
     if selection.before().identity() == destination.identity() {
-        return Ok(selection);
+        return Ok(Some(selection));
     }
     let mut pending = VecDeque::from([selection]);
     let mut visited = HashSet::new();
     let mut failures = Vec::new();
     while let Some(selection) = pending.pop_front() {
         if selection.before().identity() == destination.identity() {
-            return Ok(selection);
+            return Ok(Some(selection));
         }
         if !visited.insert(selection.before().identity()) {
             continue;
@@ -3106,6 +3126,10 @@ fn rebase(
             if owner == path {
                 match selection.rebase_over(transition) {
                     Ok(next) => pending.push_back(next),
+                    Err(
+                        forge_diff::edit::EditError::DifferentSource
+                        | forge_diff::edit::EditError::Overlap,
+                    ) => {}
                     Err(error) => failures.push(crate::StatusError::from(error)),
                 }
             }
@@ -3113,7 +3137,7 @@ fn rebase(
     }
     match crate::StatusError::combine(failures) {
         Some(error) => Err(error.context("selected edit conflicts with a newer source version")),
-        None => crate::error::bail!("selected edit conflicts with a newer source version"),
+        None => Ok(None),
     }
 }
 
