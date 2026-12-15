@@ -15,6 +15,41 @@ use forge_protocol::RpcRequest;
 use forge_test::{Test, TestState};
 use serde::Deserialize;
 
+/// Match inline references to the native attachments and the saved timeline.
+#[tokio::test]
+async fn attachment_prompt_keeps_its_labels() -> Result<()> {
+    let root = TestState::new()?;
+    let providers = crate::MockProvider::default();
+    let mut received = providers.record_turns("codex", "fixture-model")?;
+    let host = crate::service_with(&providers);
+    let mut client = crate::Client::new(&host);
+    let mut options = crate::initialize(&root)?;
+    options.provider.kind = forge_provider_api::ProviderId::new("codex")?;
+    let (session, store) = client.open_with(options).await?;
+    let file = root.path().join("notes.txt");
+    let image = root.path().join("photo.png");
+    std::fs::write(&file, "Notes")?;
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\nfixture")?;
+    let text = "Check [File #1]\nagainst [Image #1]";
+    let draft = PromptDraft {
+        text: text.into(),
+        attachments: vec![file, image],
+    };
+    let request = ApplyInput::submit_draft("submit-file", "file", InputIntent::Auto, draft, None);
+    let receipt = client.rpc(Some(&session), request).await?;
+    assert!(receipt.error.is_none(), "{receipt:?}");
+    let exchanges = forge_test::settled(&store, &session, 1).await?;
+    let turn = received.try_recv()?;
+    assert_eq!(exchanges[0].prompt, text);
+    assert_eq!(turn.input.label(), text);
+    assert_eq!(turn.attachments.len(), 2);
+    assert!(turn.attachments[0].context.contains("[File #1]"));
+    assert!(turn.attachments[1].context.contains("[Image #1]"));
+    host.sessions
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+}
+
 /// Replay the same submission after a lost response, then reject fresh operations on its removed ID.
 #[tokio::test]
 async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {

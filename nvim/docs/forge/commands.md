@@ -830,6 +830,7 @@ declaration and mark omitted lines with `...`, aligned with the excerpt's first
 nonblank line. You can select and copy these rows along with the excerpt.
 Press `.` on an added declaration line to open that line in the source file.
 
+Markdown table headers use the body row highlight by default.
 Wrapped Markdown table cells occupy real buffer rows. Use normal cursor motion
 and Visual mode to select them. A characterwise yank within a single cell joins
 its selected continuations in reading order, including the spaces at a wrap.
@@ -1171,7 +1172,11 @@ detail folds closed. Scroll to any exchange and open the fold you want to read.
 Expanding a Tools group shows all of its calls. Expand an individual call to
 read its output.
 
-Long prompts and responses fold to a preview of up to three display lines.
+Folded prompts show one display line. Forge joins nonblank lines with a space
+and shows as much as fits. Each quoted block becomes `<quote>`. A fenced block
+shows its filename, such as `<lib.rs>`, or its language, such as `<rust>`.
+An unlabeled fence shows `<code>`. Expand the prompt to read the original
+text and formatting. Response previews show up to three display lines.
 Each exchange shows one answer. Earlier answers within that exchange appear as
 commentary, and an empty reply leaves the latest answer visible.
 When the agent replies while waiting for checks it requested, Forge treats that
@@ -2084,6 +2089,9 @@ their existing behavior. Clipboard image pixels stay outside this workflow.
 
 Forge checks each pasted path asynchronously, then inserts an inline label such as
 `[Image #1]` at the paste position. Delete the label to remove its attachment.
+Forge keeps the labels in the submitted text and timeline. It numbers images
+and files separately in prompt order, so you can refer to `[Image #1]` and
+`[File #1]` in the same message.
 The Harness composer also offers `/detach`. Prompt history and queued-message
 editing keep the selected paths in order. Each send reads the source as it exists
 at that time. A missing or unreadable source fails the send with its path so you

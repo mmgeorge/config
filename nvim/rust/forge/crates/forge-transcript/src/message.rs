@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::error::{Context, Result};
@@ -410,7 +411,7 @@ fn always_printable_ascii(text: &str) -> bool {
         .all(|byte| byte == b'\n' || (b' '..=b'~').contains(&byte))
 }
 
-/// Marks long prompts and final responses with the source boundary after three display rows.
+/// Mark the source boundary for a one-row prompt or three-row response.
 pub fn prepare(block: &mut BufferBlock, width: &WidthProfile) -> Result<()> {
     prepare_preview(block, width)?;
     if let Some(node) = &block.metadata.node
@@ -450,6 +451,115 @@ pub fn prepare(block: &mut BufferBlock, width: &WidthProfile) -> Result<()> {
     Ok(())
 }
 
+fn is_prompt(block: &BufferBlock) -> bool {
+    block
+        .metadata
+        .layout
+        .as_ref()
+        .and_then(|layout| layout.marker.as_ref())
+        .is_some_and(|marker| {
+            matches!(
+                marker.capture.as_str(),
+                "ForgeHarnessPrompt" | "ForgeHarnessUnconfirmedPrompt"
+            )
+        })
+}
+
+/// Yield one label per fenced block or run of quoted lines. Keep source rows
+/// so measurement and projection agree without changing expanded text.
+fn prompt_parts<'a>(
+    rows: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = (usize, Cow<'a, str>)> {
+    let mut fence: Option<(char, usize)> = None;
+    let mut quoted = false;
+    rows.enumerate().filter_map(move |(row, line)| {
+        let line = if row == 0 {
+            line.strip_prefix("● ").unwrap_or(line)
+        } else {
+            line
+        };
+        let part = line.trim();
+        let block = line.len() - line.trim_start().len() <= 3 && !line.starts_with('\t');
+        if let Some((marker, length)) = fence {
+            if block && part.len() >= length && part.trim_start_matches(marker).is_empty() {
+                fence = None;
+            }
+            return None;
+        }
+        if block && part.starts_with('>') {
+            let first = !quoted;
+            quoted = true;
+            return first.then(|| (row, Cow::Owned("<quote>".to_owned())));
+        }
+        quoted = false;
+        if block && let Some(marker @ ('`' | '~')) = part.chars().next() {
+            let info = part.trim_start_matches(marker);
+            let length = part.len() - info.len();
+            if length >= 3 && (marker != '`' || !info.contains('`')) {
+                fence = Some((marker, length));
+                return Some((row, Cow::Owned(fence_label(info))));
+            }
+        }
+        (!part.is_empty()).then_some((row, Cow::Borrowed(part)))
+    })
+}
+
+fn fence_label(info: &str) -> String {
+    let mut fields = info.split_whitespace();
+    let language = fields.next().unwrap_or("code");
+    let path = fields
+        .next()
+        .filter(|field| !field.contains(['=', '{']))
+        .unwrap_or(language);
+    let path = path.split_once("#L").map_or(path, |(path, _)| path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    format!("<{}>", name.replace("%20", " "))
+}
+
+/// Measure the joined preview but keep the fold boundary in the original text.
+fn prompt_boundary(text: &BufferText, width: &WidthProfile) -> Result<Option<TextPosition>> {
+    if text.row_count() == 1 {
+        let first = width.wrapped_row_preview(text, 0, "● ".len(), 1)?;
+        if !first.more {
+            return Ok(None);
+        }
+        if !text
+            .row(0)
+            .is_some_and(|line| line["● ".len()..].trim_start().starts_with('>'))
+        {
+            return Ok(Some(TextPosition {
+                row: 0,
+                column: first.end,
+            }));
+        }
+    }
+    let mut joined = String::new();
+    for (row, part) in prompt_parts(text.rows()) {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        let start = joined.len();
+        joined.push_str(&part);
+        let (end, _) = width.wrapped_prefix(&joined, 1, 0)?;
+        if end < joined.len() {
+            let line = text.row(row).context("missing prompt line")?;
+            let prefix = if row == 0 { "● ".len() } else { 0 };
+            // A generated tag has no partial source span. Leave it out if it cannot fit.
+            let column = if matches!(part, Cow::Owned(_)) {
+                prefix
+            } else {
+                line.len() - line[prefix..].trim_start().len() + end.saturating_sub(start)
+            };
+            return Ok(Some(TextPosition { row, column }));
+        }
+    }
+    let row = text.row_count() - 1;
+    Ok(Some(TextPosition {
+        row,
+        column: text.row_byte_count(row).unwrap_or_default(),
+    }))
+}
+
 fn prepare_preview(block: &mut BufferBlock, width: &WidthProfile) -> Result<Option<TextPosition>> {
     let Some(node) = &block.metadata.node else {
         return Ok(None);
@@ -464,37 +574,11 @@ fn prepare_preview(block: &mut BufferBlock, width: &WidthProfile) -> Result<Opti
     let identity = node.id.clone();
     let closed = node.default_display == NodeDisplay::Preview;
     block.metadata.fold.retain(|fold| fold.id != identity);
-    let mut remaining = 3;
-    let mut boundary = None;
-    for row in 0..block.text.row_count() {
-        if remaining == 0 {
-            boundary = Some((TextPosition { row, column: 0 }, true));
-            break;
-        }
-        let skip = block
-            .metadata
-            .conceal
-            .iter()
-            .filter(|conceal| {
-                conceal.range.start == TextPosition { row, column: 0 }
-                    && conceal.range.end.row == row
-            })
-            .map(|conceal| conceal.range.end.column)
-            .max()
-            .unwrap_or(0);
-        let preview = width.wrapped_row_preview(&block.text, row, skip, remaining)?;
-        remaining -= preview.rows;
-        if preview.more {
-            boundary = Some((
-                TextPosition {
-                    row,
-                    column: preview.end,
-                },
-                preview.stable,
-            ));
-            break;
-        }
-    }
+    let boundary = if is_prompt(block) {
+        prompt_boundary(&block.text, width)?.map(|position| (position, true))
+    } else {
+        response_boundary(block, width)?
+    };
     if let Some((start, stable)) = boundary {
         // Keep a nested comparison wholly inside or outside the message preview.
         let start = block
@@ -535,6 +619,41 @@ fn prepare_preview(block: &mut BufferBlock, width: &WidthProfile) -> Result<Opti
         );
         super::transcript::TranscriptRenderer::fold_marker(block);
         return Ok(stable.then_some(start));
+    }
+    Ok(None)
+}
+
+fn response_boundary(
+    block: &BufferBlock,
+    width: &WidthProfile,
+) -> Result<Option<(TextPosition, bool)>> {
+    let mut remaining = 3;
+    for row in 0..block.text.row_count() {
+        if remaining == 0 {
+            return Ok(Some((TextPosition { row, column: 0 }, true)));
+        }
+        let skip = block
+            .metadata
+            .conceal
+            .iter()
+            .filter(|conceal| {
+                conceal.range.start == TextPosition { row, column: 0 }
+                    && conceal.range.end.row == row
+            })
+            .map(|conceal| conceal.range.end.column)
+            .max()
+            .unwrap_or(0);
+        let preview = width.wrapped_row_preview(&block.text, row, skip, remaining)?;
+        remaining -= preview.rows;
+        if preview.more {
+            return Ok(Some((
+                TextPosition {
+                    row,
+                    column: preview.end,
+                },
+                preview.stable,
+            )));
+        }
     }
     Ok(None)
 }
@@ -705,6 +824,22 @@ fn preview_text(source: &BufferBlock, mut end: TextPosition) -> Result<(BufferTe
         .transpose()?;
     if let Some(prefix) = &final_prefix {
         rows.push(prefix.as_ref());
+    }
+    if is_prompt(source) {
+        let mut row = String::from("● ");
+        for (_, part) in prompt_parts(rows.into_iter()) {
+            if row.len() > "● ".len() {
+                row.push(' ');
+            }
+            row.push_str(&part);
+        }
+        if row == "● " && end.row == 0 {
+            row.push('…');
+        }
+        return Ok((
+            BufferText::from_rows([row])?,
+            TextPosition { row: 1, column: 0 },
+        ));
     }
     if source
         .metadata

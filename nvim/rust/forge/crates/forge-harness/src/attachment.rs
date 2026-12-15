@@ -5,16 +5,51 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Prepare the source file using the selected adapter's delivery mode.
+/// Number references in prompt order, independently for each kind of attachment.
+#[derive(Default)]
+pub(crate) struct AttachmentLabels {
+    image_count: usize,
+    file_count: usize,
+}
+
+impl AttachmentLabels {
+    /// Match the editor's path-based label even if the file contents change before dispatch.
+    fn next(&mut self, path: &Path) -> String {
+        let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+        let (kind, count) = match extension.to_str().unwrap_or_default() {
+            "avif" | "bmp" | "gif" | "heic" | "ico" | "jpeg" | "jpg" | "png" | "svg" | "tif"
+            | "tiff" | "webp" => ("Image", &mut self.image_count),
+            _ => ("File", &mut self.file_count),
+        };
+        *count += 1;
+        format!("[{kind} #{count}]")
+    }
+
+    /// Prepare one selected path with the label used in the submitted text.
+    pub(crate) fn prepare(
+        &mut self,
+        attachment: &InputAttachment,
+        image_delivery: ImageAttachmentDelivery,
+    ) -> Result<FileAttachment> {
+        let path = attachment.path();
+        let label = path
+            .file_name()
+            .context("attachment path has no filename")?;
+        prepare_source_file(
+            path,
+            &label.to_string_lossy(),
+            &self.next(path),
+            image_delivery,
+        )
+    }
+}
+
+/// Check one source independently of its eventual position in a submission.
 pub(crate) fn prepare(
     attachment: &InputAttachment,
     image_delivery: ImageAttachmentDelivery,
 ) -> Result<FileAttachment> {
-    let label = attachment
-        .path()
-        .file_name()
-        .context("attachment path has no filename")?;
-    prepare_source_file(attachment.path(), &label.to_string_lossy(), image_delivery)
+    AttachmentLabels::default().prepare(attachment, image_delivery)
 }
 
 /// Resolve attached paths without opening their files.
@@ -91,6 +126,7 @@ fn detect_media_type(header: &[u8]) -> &'static str {
 fn prepare_source_file(
     path: &Path,
     label: &str,
+    reference: &str,
     image_delivery: ImageAttachmentDelivery,
 ) -> Result<FileAttachment> {
     let source = std::fs::metadata(path)
@@ -131,7 +167,7 @@ fn prepare_source_file(
     };
     Ok(FileAttachment {
         context: format!(
-            "<{tag} name=\"{}\" path=\"{}\" media_type=\"{media_type}\">\nUse file-reading tools to inspect the attached file.\n</{tag}>",
+            "<{tag} name=\"{}\" reference=\"{reference}\" path=\"{}\" media_type=\"{media_type}\">\nUse file-reading tools to inspect the attached file.\n</{tag}>",
             escape(label),
             escape(&path.to_string_lossy())
         ),

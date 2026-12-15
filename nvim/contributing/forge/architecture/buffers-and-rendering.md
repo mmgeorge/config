@@ -163,7 +163,7 @@ blocks in the same exchange in place.
 The preview resolves its visible boundary before building annotations. It
 copies the retained targets and decorations with their clipped ranges and
 preserves the message node's identity.
-The three-display-row fold preview reuses a proven boundary across appends.
+The three-display-row response preview reuses a proven boundary across appends.
 Unicode measurements read progressively larger UTF-8 prefixes of a
 fragmented row until a completed word or grapheme establishes the cutoff.
 An unfinished word whose width decides prewrap still needs an exact
@@ -203,8 +203,9 @@ already read and returns to the original composer. Pending admissions and explic
 draft saves settle before a new recall starts. Replies apply only while the same
 session owner, composer buffer, and browsing action still hold their authority.
 Each submitted prompt retains its original text and ordered attachment paths for
-recall. The editor uses exact placements while it holds the draft and appends
-labels in attachment order when recalling a saved path-only selection.
+recall. Draft capture numbers intact labels in text order within each kind.
+The editor rebinds labels in recalled text using the ordered paths and appends
+labels for older drafts that stored paths alone. Text alone never selects a path.
 
 Completion sources mark the inserted byte range of each accepted Harness `@`
 path or PR `#` issue and `@` mention with a buffer extmark. Insert-mode

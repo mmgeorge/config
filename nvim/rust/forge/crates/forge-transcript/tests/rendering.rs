@@ -356,7 +356,7 @@ fn mapped_markdown_matches_editor_recording() -> Result<()> {
 }
 
 #[test]
-fn message_preview_trims_blank_response_rows_and_keeps_prompt_rows() -> Result<()> {
+fn message_preview_trims_blank_response_rows() -> Result<()> {
     let width = WidthProfile::default();
     let renderer = TranscriptRenderer::new(&width)?;
     for (text, expected) in [
@@ -387,17 +387,93 @@ fn message_preview_trims_blank_response_rows_and_keeps_prompt_rows() -> Result<(
         let expanded = project(&source, &node, Some(true))?;
         assert_eq!(expanded.text, source.text);
     }
-    let mut prompt = renderer.prompt(BlockId("prompt".into()), "First\nSecond\n\nFourth")?;
+    Ok(())
+}
+
+#[test]
+fn prompt_preview_joins_lines_only_while_closed() -> Result<()> {
+    let width = WidthProfile::default();
+    let renderer = TranscriptRenderer::new(&width)?;
+    let mut prompt = renderer.prompt(BlockId("prompt".into()), "First  \n  Second\n\nFourth")?;
     prepare(&mut prompt, &width)?;
     let node = prompt
         .metadata
         .node
         .as_ref()
         .context("prompt node is missing")?;
+    let preview = project(&prompt, node, None)?;
+    preview.validate()?;
+    assert_eq!(preview.text.wire_rows(), ["● First Second Fourth"]);
+    let expanded = project(&prompt, node, Some(true))?;
+    expanded.validate()?;
     assert_eq!(
-        project(&prompt, node, None)?.text.wire_rows(),
-        ["● First", "Second", ""]
+        expanded.text.wire_rows(),
+        ["● First  ", "  Second", "", "Fourth"]
     );
+    Ok(())
+}
+
+#[test]
+fn prompt_preview_replaces_blocks_only_when_folded() -> Result<()> {
+    let width = WidthProfile::default();
+    let renderer = TranscriptRenderer::new(&width)?;
+    let text = "Check\n````lua\n```\n> inside\n````\nagainst\n> one\n>\n> two\n\nthen\n~~~\ncode\n~~~\nplease";
+    let mut prompt = renderer.prompt(BlockId("prompt".into()), text)?;
+    prepare(&mut prompt, &width)?;
+    let node = prompt.metadata.node.as_ref().context("missing prompt")?;
+    let preview = project(&prompt, node, None)?;
+    preview.validate()?;
+    assert_eq!(
+        preview.text.wire_rows(),
+        ["● Check <lua> against <quote> then <code> please"]
+    );
+    let expanded = project(&prompt, node, Some(true))?;
+    assert_eq!(expanded.text.wire_rows().join("\n"), format!("● {text}"));
+    Ok(())
+}
+
+#[test]
+fn prompt_preview_measures_the_filename_before_clipping() -> Result<()> {
+    let width = WidthProfile {
+        columns: 16,
+        ..WidthProfile::default()
+    };
+    let renderer = TranscriptRenderer::new(&width)?;
+    let text = "```rust src/lib.rs#L2-L3\nexample\n```\n> quoted text that wraps\n\nmore";
+    let mut prompt = renderer.prompt(BlockId("prompt".into()), text)?;
+    prepare(&mut prompt, &width)?;
+    let node = prompt.metadata.node.as_ref().context("missing prompt")?;
+    let preview = project(&prompt, node, None)?;
+    preview.validate()?;
+    assert_eq!(preview.text.wire_rows(), ["● <lib.rs> <quote>"]);
+    let mut quote = renderer.prompt(
+        BlockId("quote".into()),
+        "> This one line wraps across the window",
+    )?;
+    prepare(&mut quote, &width)?;
+    let node = quote.metadata.node.as_ref().context("missing quote")?;
+    assert_eq!(project(&quote, node, None)?.text.wire_rows(), ["● <quote>"]);
+    Ok(())
+}
+
+#[test]
+fn prompt_preview_respects_display_width_without_splitting_source_lines() -> Result<()> {
+    let width = WidthProfile {
+        columns: 10,
+        ..WidthProfile::default()
+    };
+    let renderer = TranscriptRenderer::new(&width)?;
+    for text in ["界界\nhello world", "界界 hello world"] {
+        let mut prompt = renderer.unconfirmed_prompt(BlockId("steer".into()), text)?;
+        prepare(&mut prompt, &width)?;
+        let node = prompt.metadata.node.as_ref().context("missing prompt")?;
+        let preview = project(&prompt, node, None)?;
+        preview.validate()?;
+        assert_eq!(preview.text.row_count(), 1);
+        assert_eq!(preview.text.row(0).unwrap().trim_end(), "● 界界");
+        let expanded = project(&prompt, node, Some(true))?;
+        assert_eq!(expanded.text.wire_rows().join("\n"), format!("● {text}"));
+    }
     Ok(())
 }
 

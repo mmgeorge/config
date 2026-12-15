@@ -17,7 +17,7 @@ local paste_owner
 ---@field placement? ForgeAttachmentPlacement[]
 
 ---@class ForgeAttachmentPlacement
----@field offset integer Zero-based byte offset in marker-free text.
+---@field offset integer Zero-based byte offset of the label in the prompt.
 ---@field label string
 
 ---@class ForgeAttachmentLabel
@@ -40,7 +40,7 @@ local paste_owner
 ---@field head integer
 ---@field active? ForgePendingAttachment
 ---@field labels table<integer, ForgeAttachmentLabel>
----@field next_label integer
+---@field label_count table<string, integer>
 ---@field render fun()
 ---@field paste_start_tick? integer Buffer change tick before the latest bracketed paste began.
 ---@field paste_end_tick? integer Buffer change tick after the latest bracketed paste ended.
@@ -92,12 +92,13 @@ local image_extension = {
 }
 
 ---@param path string
----@param number integer
+---@param counts table<string, integer>
 ---@return string
-local function numbered_label(path, number)
+local function numbered_label(path, counts)
   local extension = M.filename(path):lower():match("%.([^%.]+)$")
   local kind = extension and image_extension[extension] and "Image" or "File"
-  return ("[%s #%d]"):format(kind, number)
+  counts[kind] = (counts[kind] or 0) + 1
+  return ("[%s #%d]"):format(kind, counts[kind])
 end
 
 ---@param owner ForgeAttachmentOwner
@@ -136,14 +137,17 @@ function M.capture(buffer)
   local owner = owner_by_buffer[buffer]
   local source = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n")
   local chunks, attachments, placement = {}, {}, {}
-  local cursor, removed = 0, 0
+  local cursor, adjustment, counts = 0, 0, {}
   for _, label in ipairs(owner and intact_labels(owner) or {}) do
     local offset = vim.api.nvim_buf_get_offset(buffer, label.row) + label.column
     if offset >= cursor then
       chunks[#chunks + 1] = source:sub(cursor + 1, offset)
       attachments[#attachments + 1] = label.path
-      placement[#placement + 1] = { offset = offset - removed, label = label.label }
-      cursor, removed = offset + #label.label, removed + #label.label
+      -- Native image numbers follow document order, even after a deletion or register paste.
+      local inline = numbered_label(label.path, counts)
+      chunks[#chunks + 1] = inline
+      placement[#placement + 1] = { offset = offset + adjustment, label = inline }
+      cursor, adjustment = offset + #label.label, adjustment + #inline - #label.label
     end
   end
   chunks[#chunks + 1] = source:sub(cursor + 1)
@@ -168,6 +172,23 @@ function M.placement_for_text(draft, text)
   end, draft.placement)
 end
 
+---Recover inline positions from stored prompt text and the ordered selection.
+---Older drafts without labels still insert their files at the end.
+---@param text string
+---@param attachments ForgeAttachmentSelection[]
+---@return ForgeAttachmentPlacement[]?
+function M.positions(text, attachments)
+  local counts, points, cursor = {}, {}, 1
+  for index, path in ipairs(attachments) do
+    local label = numbered_label(path, counts)
+    local first, last = text:find(label, cursor, true)
+    if not first then return nil end
+    points[index] = { offset = first - 1, label = label }
+    cursor = last + 1
+  end
+  return points
+end
+
 ---@param buffer integer
 ---@param attachments ForgeAttachmentSelection[]
 ---@param placement? { offset: integer, label?: string }[]
@@ -186,14 +207,17 @@ function M.insert(buffer, attachments, placement)
       line_offset = line_offset + #lines[row] + 1
       row = row + 1
     end
-    local label = point and point.label or numbered_label(path, index)
-    owner.next_label = math.max(owner.next_label, (tonumber(label:match("#(%d+)%]$")) or 0) + 1)
+    local label = numbered_label(path, owner.label_count)
+    if point and point.label then label = point.label end
     placed[index] = { row = row - 1, column = offset - line_offset, path = path, label = label }
     previous_offset = offset
   end
   for index = #placed, 1, -1 do
     local label = placed[index]
-    vim.api.nvim_buf_set_text(buffer, label.row, label.column, label.row, label.column, { label.label })
+    local point = placement and placement[index]
+    if not (point and point.label and lines[label.row + 1]:sub(label.column + 1, label.column + #label.label) == label.label) then
+      vim.api.nvim_buf_set_text(buffer, label.row, label.column, label.row, label.column, { label.label })
+    end
     bind(owner, label.row, label.column, label)
   end
   owner.render()
@@ -208,10 +232,13 @@ function M.restore(buffer, attachments, placement)
   local labels = intact_labels(owner)
   vim.api.nvim_buf_clear_namespace(buffer, namespace, 0, -1)
   vim.api.nvim_buf_clear_namespace(buffer, pending_namespace, 0, -1)
-  owner.labels, owner.next_label = {}, 1
+  owner.labels, owner.label_count = {}, {}
   for index = #labels, 1, -1 do
     local label = labels[index]
     vim.api.nvim_buf_set_text(buffer, label.row, label.column, label.row, label.column + #label.label, { "" })
+  end
+  if not placement and attachments and #attachments > 0 then
+    placement = M.positions(table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n"), attachments)
   end
   M.insert(buffer, attachments or {}, placement)
 end
@@ -233,8 +260,7 @@ local function pump(owner)
     local first, last = range(owner, item)
     if owner_by_buffer[owner.buffer] == owner and first and last then
       if metadata and metadata.type == "file" then
-        local label = numbered_label(item.path, owner.next_label)
-        owner.next_label = owner.next_label + 1
+        local label = numbered_label(item.path, owner.label_count)
         vim.api.nvim_buf_set_text(owner.buffer, first[1], first[2], last[1], last[2], { label })
         bind(owner, first[1], first[2], { path = item.path, label = label })
         owner.render()
@@ -546,7 +572,7 @@ end
 ---@param resized fun()
 function M.attach(buffer, resized)
   if owner_by_buffer[buffer] then return end
-  local owner = { buffer = buffer, queue = {}, head = 1, labels = {}, next_label = 1, render = resized }
+  local owner = { buffer = buffer, queue = {}, head = 1, labels = {}, label_count = {}, render = resized }
   owner_by_buffer[buffer] = owner
   install_paste()
   M.decorate(buffer)

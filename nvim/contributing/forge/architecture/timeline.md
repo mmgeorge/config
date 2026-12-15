@@ -1030,6 +1030,14 @@ Full observation refreshes select the running exchange before a finalizing or ne
 
 The composer clears on submission. The transcript first shows the prompt when the host admits it into an exchange. `TranscriptRenderer::prompt` supplies the prompt's gutter marker, indentation, and text highlight from the first draw, while the provider can still be starting. The exchange projection supplies the separator when the transcript already has rows.
 
+Prompt blocks retain the submitted lines, including inline attachment labels.
+The message renderer measures a one-row preview across nonblank lines and
+keeps the fold boundary in source coordinates. Only the closed projection
+joins the lines. Measurement and projection use the same sequence of prompt
+parts. Each fenced block contributes a filename, language or generic code tag,
+and consecutive quoted lines contribute one quote tag. Expansion uses the
+original block, including its whitespace.
+
 The host builds pending rows from admitted submit commands and the committed
 input snapshot. Explicit follow-ups go under “Queued follow-up inputs”. A
 prompt directed at the active invocation goes under “Steering active turn”.

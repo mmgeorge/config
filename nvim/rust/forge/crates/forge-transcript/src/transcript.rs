@@ -284,7 +284,12 @@ impl<'profile> TranscriptRenderer<'profile> {
     ) -> Result<BufferBlock> {
         // The concealed marker moves into the sign column, which indents every display row.
         let line = format!("● {source}");
-        let mut block = self.literal(id, &line, 0)?;
+        id.validate()?;
+        let mut block = BufferBlock {
+            id,
+            text: BufferText::from_rows(line.split('\n'))?,
+            metadata: BlockMetadata::default(),
+        };
         let highlight = if matches!(access_label, Some("r" | "rx")) {
             block.metadata.marker_highlight = Some("ForgeHarnessReadOnlyPrompt".into());
             "ForgeHarnessReadOnlyPrompt"

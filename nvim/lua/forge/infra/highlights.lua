@@ -51,7 +51,7 @@ function M.setup()
     RenderMarkdownLink = "@markup.link.label.markdown_inline",
     RenderMarkdownMath = "@markup.math",
     RenderMarkdownQuote = "@markup.quote",
-    RenderMarkdownTableHead = "@markup.heading",
+    RenderMarkdownTableHead = "RenderMarkdownTableRow",
     RenderMarkdownTableRow = "Normal",
     RenderMarkdownUnchecked = "@markup.list.unchecked",
   }) do

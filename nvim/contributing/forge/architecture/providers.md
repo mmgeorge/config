@@ -521,6 +521,11 @@ Tool handlers return `ToolResult` with explicit `ToolError` variants and convers
 
 The host resolves selected file paths against the owning workspace and keeps them separate from prompt text. Authored paths live in the prompt's ordered attachment rows. Admitted input records capture the paths chosen for that send, including an explicitly empty selection.
 
+The submitted text retains the editor's numbered labels. The provider bridge
+adds the matching reference to each path context in selection order, counting
+images separately so local image numbers match Codex. The same prompt text
+feeds live and saved timelines. Labels never grant file access.
+
 At handoff, the host opens each source file and detects its current media type. Codex receives source paths for local images. Copilot receives source paths in its native file attachment list. Providers that need inline image data receive bytes from the same read used for media detection. ACP checks `promptCapabilities.image` before native publication. Path context uses the actual source file, including PDFs and other files for adapters that inspect them through tools. An unavailable file yields a preparation error naming the source path before any native send.
 
 ## Execution and cancellation

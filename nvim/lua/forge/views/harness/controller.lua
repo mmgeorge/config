@@ -3010,6 +3010,16 @@ local function submit_composer(intent)
   if text == "" and #draft.attachments == 0 then return end
 
   local parsed = slash_command.parse(draft.text)
+  if parsed.kind == "invalid" and draft.placement then
+    -- Attached labels are prompt content, but fixed commands such as /detach take no arguments.
+    local spelling = draft.text
+    for index = #draft.placement, 1, -1 do
+      local point = draft.placement[index]
+      spelling = spelling:sub(1, point.offset) .. spelling:sub(point.offset + #point.label + 1)
+    end
+    local command = slash_command.parse(spelling)
+    if command.kind == "command" then parsed = command end
+  end
   local command = parsed.name
   local activation = command == "/activate" or command == "/deactivate"
   if not activation and not admit_composer_input(state, command) then return end

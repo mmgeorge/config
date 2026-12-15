@@ -778,6 +778,8 @@ T["editor_and_agent_prompts_share_prompt_setup"] = function()
     return request.spec.method == "session.active.input.apply" and request.spec.params.action.message ~= nil
   end).spec
   eq({ sent.session_id, sent.params.action.message.attachments }, { "editor", { image } })
+  local message = sent.params.action.message
+  eq(vim.split(message.text, "\n\n", { plain = true })[2], "[Image #1]")
 
   local spawned
   require("forge.views.harness.spawn_picker").open({
@@ -829,7 +831,7 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   local older = "C:/earlier/report.txt"
   local label = "[File #1]"
   local function recalled(path)
-    return { text = draft, attachments = { path }, placement = { { offset = #draft, label = label } } }
+    return { text = draft .. label, attachments = { path }, placement = { { offset = #draft, label = label } } }
   end
   local newest_cursor = "9007199254740995"
   local next_cursor = "9007199254740994"
@@ -843,7 +845,7 @@ T["indexed_prompt_recall_reads_one_entry_per_step_and_returns_to_the_draft"] = f
   eq(buffer.text(state.composer_buf), "")
   requests[1]:reply({ recorded = true })
   eq(requests[2].spec, { method = "session.prompt.history.recall", params = {} })
-  requests[2]:reply({ entry = { cursor = newest_cursor, draft = { text = draft, attachments = { newer } } } })
+  requests[2]:reply({ entry = { cursor = newest_cursor, draft = { text = draft .. label, attachments = { newer } } } })
   eq(attachment.capture(state.composer_buf), recalled(newer))
   eq(requests[3].spec.params, { before = newest_cursor })
   requests[3]:reply({ entry = { cursor = next_cursor, draft = { text = draft, attachments = { older } } } })
@@ -2045,6 +2047,35 @@ T["report_command_submits_type_specific_instructions_and_keeps_the_authored_draf
   eq(message.text:match("[^\n]+$"), "Keep frequently used sessions at the top")
 end
 
+T["detach_command_ignores_attached_labels"] = function()
+  local state, controller = harness_controller.open()
+  local picker = require("forge.views.picker")
+  local attachment = require("forge.views.harness.attachment")
+  buffer.set(state.composer_buf, { "/detach", "" })
+  attachment.restore(state.composer_buf, { "C:/photo.png" })
+  controller.submit()
+  wait_until(function() return picker.is_open() end, "detach did not open the file picker")
+  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+  eq(attachment.capture(state.composer_buf), { text = "", attachments = {} })
+end
+
+T["composer_sends_mixed_attachments_in_text_order_after_deletion"] = function()
+  local state, controller, mock = harness_controller.open()
+  local attachment = require("forge.views.harness.attachment")
+  local composer = state.composer_buf
+  local paths = { "C:/first.png", "C:/notes.txt", "C:/second.png" }
+  buffer.set(composer, { "λ ", "Compare  against " })
+  attachment.insert(composer, paths, {
+    { offset = #"λ " }, { offset = #"λ \nCompare " }, { offset = #"λ \nCompare  against " },
+  })
+  vim.api.nvim_buf_set_text(composer, 0, #"λ ", 0, #"λ [Image #1]", {})
+  controller.submit()
+  wait_until(function() return mock.submitted ~= nil end, "prompt did not reach the host")
+  local message = mock.submitted.action.message
+  eq(message.text, "λ \nCompare [File #1] against [Image #1]")
+  eq(message.attachments, { paths[2], paths[3] })
+end
+
 T["stop_restores_drafts_and_attachments_before_newer_typing"] = function()
   local state, _, mock = harness_controller.open()
   local attachments = require("forge.views.harness.attachment")
@@ -2059,7 +2090,7 @@ T["stop_restores_drafts_and_attachments_before_newer_typing"] = function()
   }, restored_draft_ids = { { id = "returned-first", revision = 1 }, { id = "returned-next", revision = 2 } } })
 
   local draft = attachments.capture(state.composer_buf)
-  eq(draft.text, "λ first\n\nqueued next\n\ntyped later")
+  eq(draft.text, "λ first[File #1]\n\nqueued next\n\ntyped later[File #2]")
   eq(draft.attachments, { "C:/old.txt", "C:/new.txt" })
   eq(vim.api.nvim_win_get_cursor(state.composer_win), { 5, 5 })
   local first, second = mock.input_requests[2].params, mock.input_requests[3].params

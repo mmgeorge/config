@@ -12,8 +12,9 @@ function M.prepend_restored(buffer, drafts)
   local offset = 0
 
   for _, draft in ipairs(drafts) do
+    local points = draft.placement or attachment.positions(draft.text, draft.attachments or {})
     for index, path in ipairs(draft.attachments or {}) do
-      local point = draft.placement and draft.placement[index]
+      local point = points and points[index]
       selection[#selection + 1] = path
       placement[#placement + 1] = { offset = offset + (point and point.offset or #draft.text), label = point and point.label }
     end
