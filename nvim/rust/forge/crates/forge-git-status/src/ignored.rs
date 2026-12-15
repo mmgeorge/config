@@ -140,6 +140,14 @@ pub(crate) fn update(
         root: key,
         ignored_paths: paths,
     })?;
+    publish(&destination, &bytes)?;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    Ok(current)
+}
+
+/// Atomically replace a metadata file with a fully written sibling temporary file.
+pub(crate) fn publish(destination: &Path, bytes: &[u8]) -> Result<()> {
     let temporary = destination.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut temporary = Temporary {
         path: temporary,
@@ -153,14 +161,12 @@ pub(crate) fn update(
             .open(&temporary.path)?,
     );
     let output = temporary.file.as_mut().expect("created ignored temporary");
-    output.write_all(&bytes)?;
+    output.write_all(bytes)?;
     output.sync_all()?;
     drop(temporary.file.take());
-    std::fs::rename(&temporary.path, &destination)?;
+    std::fs::rename(&temporary.path, destination)?;
     temporary.published = true;
-    #[cfg(unix)]
-    File::open(directory)?.sync_all()?;
-    Ok(current)
+    Ok(())
 }
 
 struct Temporary {

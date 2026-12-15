@@ -166,7 +166,7 @@ local M = {}
 ---@field side "old"|"new"
 ---@field line_range? integer[]
 
----@alias ForgeStatusAnchorSource {document:string, base:string, file:integer, generation:integer, data_root:string, side:"old"|"new"}
+---@alias ForgeStatusAnchorSource {document:string, base:string, checkout?:string, file:integer, generation:integer, data_root:string, side:"old"|"new"}
 ---@alias ForgeRepoStatusRequest
 ---| {operation:"capture_discussion", source:ForgeStatusAnchorSource}
 ---| {operation:"map_discussion", source:ForgeStatusAnchorSource, blob:string, ranges:integer[][]}
@@ -184,10 +184,11 @@ local M = {}
 ---| {operation:"diff_view", input:ForgeRepoStatusInput, related?:string[]}
 ---| {operation:"reveal_line", input:ForgeRepoStatusInput, filename:string, line:integer}
 ---| {operation:"input", input:ForgeRepoStatusInput, selection?:ForgeRepoSelection, accepted_via_event?:boolean}
+---| {operation:"review", input:ForgeRepoStatusInput, selection?:ForgeRepoSelection}
 ---| {operation:"close_view", document:string, view:string}
 
 ---@alias ForgeRepoStatusView {kind:"status"}|{kind:"local", path:string}|{kind:"comparison", title:string, path?:string, worktree:boolean}
----@alias ForgeRepoHead {state:string, reference?:string, object?:string}
+---@alias ForgeRepoHead {state:string, reference?:string, object?:string, checkout?:string}
 ---@alias ForgeRepoCommit {oid:string, reference:string, subject:string}
 ---@alias ForgeRepoStatusReference {oid:string, summary:ForgeGithubTextChunk[]}
 ---@class ForgeRepoContext
@@ -315,7 +316,7 @@ local M = {}
 ---@alias ForgeRepoNavigationResult {effect?:ForgeRepoNavigationEffect, body?:ForgeRepoBody, more:boolean}
 
 ---@alias ForgeRepoThreadScope
----| {kind:"status", workspace:string, base:string}
+---| {kind:"status", workspace:string, base:string, checkout?:string}
 ---| {kind:"plan_review", plan:string, revision:string}
 ---| {kind:"pull_request", host:string, repository:string, number:integer, base:string, head:string}
 

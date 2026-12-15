@@ -64,6 +64,8 @@ local file_moves = {
   stage = { unstaged = true, untracked = true, ignored = true, conflicted = true },
   unstage = { staged = true, ignored = true },
   ignore = { unstaged = true, untracked = true, staged = true },
+  viewed = { unstaged = true },
+  unviewed = { staged = true },
 }
 
 ---Reserve the captured heading before moving the cursor for the next keypress.
@@ -76,8 +78,11 @@ function M.reserve_file(state, window, input)
   local session, id = state.replica, input.location.id
   local sections = file_moves[input.action]
   local model = input.location.kind == "file" and session.file[id]
-  if not model or model.owner or not sections or not sections[model.record.section]
-    or session.inventory.view.kind ~= "status" then return true end
+  if not model or model.owner or not sections or not sections[model.record.section] then return true end
+  local view = session.inventory.view
+  local review = input.action == "viewed" or input.action == "unviewed"
+  if review and not (view.kind == "comparison" and view.worktree)
+    or not review and view.kind ~= "status" then return true end
   -- Public-only staging can leave private edits under the same heading.
   local diff_view = session.inventory.diff_view
   if input.action ~= "ignore" and diff_view and diff_view.visibility == "public"
@@ -96,7 +101,7 @@ end
 ---@param input table
 ---@param selection? table
 function M.begin(session, window, input, selection)
-  if input.action ~= "stage" and input.action ~= "unstage" then return end
+  if input.action ~= "stage" and input.action ~= "unstage" and input.action ~= "viewed" and input.action ~= "unviewed" then return end
   local first, last
   for _, location in ipairs(selection and selection.target or { input.location }) do
     local edit = true
@@ -126,13 +131,28 @@ function M.moved(session, window, event)
 end
 
 ---@param session ForgeStatusReplica
----@param change? {snapshot?: table, updates?: table[], body?: table}
+---@param change? {snapshot?: table, updates?: table[], body?: table, origin?: table}
 ---@return table?
 function M.prepare(session, change)
   change = change or {}
-  if not session.inventory or (session.inventory.view.kind ~= "status" and not change.body) then return end
+  if not session.inventory then return end
+  local view = session.inventory.view
+  if view.kind ~= "status" and not (view.kind == "comparison" and view.worktree) and not change.body then return end
   local cache = { old = {}, new = {}, match = {}, paths = {}, removed = {}, command = {},
     affected = {}, untouched = change.updates ~= nil or change.body ~= nil }
+  local function accept(origin)
+    cache.index_edit = true
+    for window, pending in pairs(session.advance) do
+      if type(origin) == "table" and pending.view == origin.view and pending.sequence == origin.sequence then
+        session.advance[window] = nil
+        if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == session.buffer
+          and vim.deep_equal(pending.cursor, cursor_signature(session, window)) then
+          cache.command[window] = pending
+        end
+      end
+    end
+  end
+  if change.origin then accept(change.origin) end
   if change.body then
     local history = require("forge.status_history")
     local owner = history.owner(session, change.body.document)
@@ -161,19 +181,7 @@ function M.prepare(session, change)
         local section = file.section == "untracked" and "unstaged" or file.section
         cache.paths[section .. "\0" .. file.path] = file.id
       end
-      if update.phase == "accepted" then
-        cache.index_edit = true
-        local origin = update.origin
-        for window, pending in pairs(session.advance) do
-          if type(origin) == "table" and pending.view == origin.view and pending.sequence == origin.sequence then
-            session.advance[window] = nil
-            if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == session.buffer
-              and vim.deep_equal(pending.cursor, cursor_signature(session, window)) then
-              cache.command[window] = pending
-            end
-          end
-        end
-      end
+      if update.phase == "accepted" then accept(update.origin) end
     end
   end
   return cache

@@ -80,13 +80,24 @@ local function submit_change(destination, write_link, attempt, draft, context, d
   end
   read_queue(true)
 end
----@return { workspace: string, base: string }?
+---@class ForgeStatusDiscussionScope
+---@field workspace string
+---@field base string
+---@field checkout? string
+
+---@return ForgeStatusDiscussionScope?
 local function live_scope(replica)
   local inventory = replica.inventory
-  if not inventory or not inventory.view or inventory.view.kind ~= "status" then return end
+  if not inventory or not inventory.view then return end
   local context, head = inventory.context, inventory.head
-  if type(context) == "table" and type(context.workspace) == "string" and head and type(head.object) == "string" then
-    return { workspace = context.workspace, base = head.object }
+  local workspace
+  if inventory.view.kind == "status" and type(context) == "table" then
+    workspace = context.workspace
+  elseif inventory.view.kind == "comparison" and inventory.view.worktree and head and type(head.checkout) == "string" then
+    workspace = replica.workspace
+  end
+  if type(workspace) == "string" and head and type(head.object) == "string" then
+    return { workspace = workspace, base = head.object, checkout = head.checkout }
   end
 end
 
@@ -101,7 +112,7 @@ end
 ---@field text? string
 ---@field before? integer
 ---@field after? integer
----@field scope? {workspace: string, base: string}
+---@field scope? ForgeStatusDiscussionScope
 ---@field fingerprint? string
 ---@field snapshot? ForgeStatusAnchorSnapshot
 ---@field line_range? integer[] Original one-based selection endpoints.
@@ -594,7 +605,7 @@ function M.attach(replica)
   local function read_changes(scope, generation, window, ready)
     change_revision = change_revision + 1
     local revision = change_revision
-    rpc.status_change_list({ kind = "status", workspace = scope.workspace, base = scope.base },
+    rpc.status_change_list(vim.tbl_extend("force", scope, { kind = "status" }),
       function(changes, failure)
         if closed or revision ~= change_revision or generation ~= host_generation or not matches_scope(scope) then return end
         if failure then notifications.error(failure, "Forge change requests") return end
@@ -650,7 +661,7 @@ function M.attach(replica)
 
   function owner.sync(window, ready)
     local scope = live_scope(replica)
-    local key = scope and vim.json.encode({ scope.workspace, scope.base })
+    local key = scope and vim.json.encode({ scope.workspace, scope.base, scope.checkout })
     local generation = client.host_get_generation()
     if key == scope_key and host_generation == generation then return end
     for _, card in threads.each() do
@@ -665,7 +676,7 @@ function M.attach(replica)
       scope_key = nil
       return
     end
-    local source_scope = { kind = "status", workspace = scope.workspace, base = scope.base }
+    local source_scope = vim.tbl_extend("force", scope, { kind = "status" })
     rpc.thread_list(source_scope, function(links, failure)
       if closed or host_generation ~= generation or scope_key ~= key or not matches_scope(scope) then return end
       if failure then notifications.error(failure, "Forge discussions") return end
@@ -775,7 +786,7 @@ function M.attach(replica)
     if ask then
       if not discussion then
         discussion = discussions.capture({
-          scope = { kind = "status", workspace = scope.workspace, base = scope.base },
+          scope = vim.tbl_extend("force", scope, { kind = "status" }),
           anchor = { kind = "status", path = anchor.path, fingerprint = anchor.fingerprint, line_range = anchor.line_range },
           label = label, session_name = "diff@" .. label,
           context = context .. "\n" .. table.concat(excerpt, "\n"),
@@ -806,7 +817,7 @@ function M.attach(replica)
       return
     end
     harness = session.harness_by_id[destination]
-    local change_source = { workspace = scope.workspace, base = scope.base, path = anchor.path,
+    local change_source = { workspace = scope.workspace, base = scope.base, checkout = scope.checkout, path = anchor.path,
       fingerprint = anchor.fingerprint,
       discussion_session_id = discussion and discussion.link.fork_session_id }
     local attempt = { input_id = command.identity() }

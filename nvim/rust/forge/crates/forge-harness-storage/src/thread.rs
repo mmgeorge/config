@@ -23,6 +23,8 @@ pub enum SourceScope {
     Status {
         workspace: String,
         base: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<String>,
     },
     PlanReview {
         plan: String,
@@ -55,9 +57,18 @@ impl SourceScope {
             Ok(())
         }
         Ok(match self {
-            Self::Status { workspace, base } => {
+            Self::Status {
+                workspace,
+                base,
+                checkout,
+            } => {
                 present(&[workspace, base])?;
-                serde_json::to_string(&(workspace, base))?
+                if let Some(checkout) = checkout {
+                    present(&[checkout])?;
+                    serde_json::to_string(&(workspace, base, checkout))?
+                } else {
+                    serde_json::to_string(&(workspace, base))?
+                }
             }
             Self::PlanReview { plan, revision } => {
                 present(&[plan, revision])?;
@@ -389,7 +400,12 @@ pub fn status_change_list(
     root: &std::path::Path,
     scope: SourceScope,
 ) -> Result<Vec<StatusChangeLink>> {
-    let SourceScope::Status { workspace, base } = scope else {
+    let SourceScope::Status {
+        workspace,
+        base,
+        checkout,
+    } = scope
+    else {
         crate::bail!("change requests require a Status comparison");
     };
     let mut statement = connection.prepare_cached(
@@ -401,12 +417,13 @@ pub fn status_change_list(
                  THEN json_extract(entry.opening_generated_input_json, '$.kind') END = 'status_change'
                AND json_extract(entry.opening_generated_input_json, '$.context.source.workspace') = ?1
                AND json_extract(entry.opening_generated_input_json, '$.context.source.base') = ?2
+               AND json_extract(entry.opening_generated_input_json, '$.context.source.checkout') IS ?3
                AND session.deleted = 0 AND entry.history_disposition = 0
                AND entry.retracted_at_ms IS NULL AND entry.opening_input_id IS NOT NULL
                AND entry.opening_stream_id IS NOT NULL
              ORDER BY entry.opened_at_ms, entry.id",
         )?;
-    let mut rows = statement.query(params![workspace, base])?;
+    let mut rows = statement.query(params![workspace, base, checkout])?;
     let mut links = Vec::new();
     while let Some(row) = rows.next()? {
         links.push(StatusChangeLink {
@@ -429,10 +446,11 @@ pub fn status_change_list(
                  THEN json_type(CAST(queued.payload AS TEXT), '$.status_change') END = 'object'
                AND json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.turn.kind.context.source.workspace') = ?1
                AND json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.turn.kind.context.source.base') = ?2
+               AND json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.turn.kind.context.source.checkout') IS ?3
                AND session.deleted = 0
              ORDER BY queued.rowid",
         )?;
-    let mut rows = statement.query(params![workspace, base])?;
+    let mut rows = statement.query(params![workspace, base, checkout])?;
     while let Some(row) = rows.next()? {
         links.push(StatusChangeLink {
             session_id: row.get(0)?,
@@ -883,6 +901,7 @@ mod tests {
                  response_at_ms = 4 WHERE exchange_id = 2;",
         )?;
         let scope = SourceScope::Status {
+            checkout: None,
             workspace: "repo".into(),
             base: "base".into(),
         };

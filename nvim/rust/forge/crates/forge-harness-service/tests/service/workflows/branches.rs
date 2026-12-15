@@ -159,6 +159,7 @@ fn discussion(root: &tempfile::TempDir) -> OpenThread {
         source_label: "Standalone discussion".into(),
         reservation: Reservation {
             scope: SourceScope::Status {
+                checkout: None,
                 workspace: root.path().to_string_lossy().into_owned(),
                 base: "base".into(),
             },
@@ -467,6 +468,7 @@ fn status_change(test: &Test, discussion_session_id: Option<String>) -> ApplyInp
                 })
                 .collect(),
             source: Some(StatusDiffSource {
+                checkout: None,
                 workspace: test.state.path().to_string_lossy().into_owned(),
                 base: "base".into(),
                 path: "source.txt".into(),

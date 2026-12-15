@@ -133,6 +133,9 @@ pub struct StatusDiffContext {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusDiffSource {
+    /// Scope branch-review handoffs without changing ordinary Status history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
     pub workspace: String,
     pub base: String,
     pub path: String,

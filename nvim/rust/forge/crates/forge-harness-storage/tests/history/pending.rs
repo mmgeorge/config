@@ -43,9 +43,11 @@ fn archive_requires_a_status_change_addressed_to_the_recipient() -> Result<()> {
 fn archived_discussion_or_recipient_hides_the_link_without_retracting_the_exchange() -> Result<()> {
     let root = tempfile::tempdir()?;
     let connection = super::database(&["recipient", "discussion"])?;
+    let mut context = change_context();
+    context.source.as_mut().unwrap().checkout = Some("refs/heads/A".into());
     let change = UserInputContent::StatusChange {
         text: "Fix the parser".into(),
-        context: Box::new(change_context()),
+        context: Box::new(context),
     };
     connection.execute(
         "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, opening_input_id,
@@ -54,11 +56,15 @@ fn archived_discussion_or_recipient_hides_the_link_without_retracting_the_exchan
         [serde_json::to_string(&change)?],
     )?;
     super::deny_event_reads(&connection)?;
-    let scope = SourceScope::Status {
+    let scope = |checkout| SourceScope::Status {
+        checkout,
         workspace: "repository".into(),
         base: "base".into(),
     };
-    let links = || status_change_list(&connection, root.path(), scope.clone());
+    for other in [None, Some("refs/heads/B".into())] {
+        assert!(status_change_list(&connection, root.path(), scope(other))?.is_empty());
+    }
+    let links = || status_change_list(&connection, root.path(), scope(Some("refs/heads/A".into())));
     let archives = SessionListPreference::Archived;
     for session in ["discussion", "recipient"] {
         archives.set(root.path(), session, true)?;
@@ -77,6 +83,7 @@ fn change_context() -> StatusDiffContext {
         quote: None,
         thread: Vec::new(),
         source: Some(StatusDiffSource {
+            checkout: None,
             workspace: "repository".into(),
             base: "base".into(),
             path: "parser.rs".into(),

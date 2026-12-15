@@ -16,6 +16,7 @@ pub(super) struct Source {
     data_root: PathBuf,
     document: DocumentId,
     base: String,
+    checkout: Option<String>,
     file: u64,
     generation: u64,
     side: Side,
@@ -102,7 +103,13 @@ impl Source {
             "Harness data root must be absolute"
         );
         let (workspace, pair) = status
-            .discussion_source(&self.document, &self.base, self.file, self.generation)
+            .discussion_source(
+                &self.document,
+                &self.base,
+                self.checkout.as_deref(),
+                self.file,
+                self.generation,
+            )
             .await?;
         let (side, version) = match self.side {
             Side::Old if !pair.old.bytes().is_empty() => (Side::Old, pair.old),
@@ -183,6 +190,7 @@ mod tests {
             let document = DocumentId(name.into());
             let (base, file) = loaded_file(status, root, &document, section).await;
             let source = Source {
+                checkout: None,
                 data_root: data.path().to_owned(),
                 document: document.clone(),
                 base,
@@ -228,6 +236,7 @@ mod tests {
             let document = DocumentId(name.into());
             let (base, file) = loaded_file(status, root, &document, section).await;
             let source = |side| Source {
+                checkout: None,
                 data_root: data.path().to_owned(),
                 document: document.clone(),
                 base: base.clone(),

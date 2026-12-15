@@ -364,7 +364,11 @@ local function prepare(session, snapshot, checkpoint, totals, candidates)
     seen[section.kind] = true
     local text = section_label[section.kind] .. " (" .. (totals and totals[section.kind] or #section.file) .. "):"
     if snapshot.view.kind == "comparison" then
-      text = (snapshot.view.worktree and "Changes vs " or "Commit ") .. snapshot.view.title .. " (" .. #section.file .. "):"
+      local label = "Commit " .. snapshot.view.title
+      if snapshot.view.worktree then
+        label = section.kind == "staged" and "Viewed Changes" or "Unviewed Changes"
+      end
+      text = label .. " (" .. #section.file .. "):"
     end
     local section_node = push("section:" .. section.kind, entry({ "", text }, { {}, { { text, "ForgeStatusHeader" } } },
       { kind = "section", section = section.kind }, "section"))
@@ -714,9 +718,9 @@ local function adopt_prepared(session, prepared, initial)
   return { kind = "Applied", revision = session.revision, buffer_us = elapsed(started), edits = {} }
 end
 
-local function adopt(session, prepared, initial)
+local function adopt(session, prepared, initial, origin)
   return windows.transaction(session, function() return adopt_prepared(session, prepared, initial) end,
-    { snapshot = prepared.file })
+    { snapshot = prepared.file, origin = origin })
 end
 
 ---@param document string
@@ -825,7 +829,7 @@ end
 ---@param callback? fun(result: table)
 ---@param candidates? table<integer, table> Prepared replacement bodies.
 ---@return table?
-function M.apply_snapshot(session, snapshot, callback, candidates)
+function M.apply_snapshot(session, snapshot, callback, candidates, origin)
   local started = vim.uv.hrtime()
   if callback and not session.inventory and not session.projection and session.revision == nil then
     local tick = vim.api.nvim_buf_get_changedtick(session.buffer)
@@ -868,7 +872,7 @@ function M.apply_snapshot(session, snapshot, callback, candidates)
       prepared, initial = bulk_snapshot(session, snapshot, started, checkpoint)
     else prepared = prepare(session, snapshot, checkpoint, nil, candidates) end
     local formatting_us = elapsed(started) - prepared.index_us
-    local result = adopt(session, prepared, initial)
+    local result = adopt(session, prepared, initial, origin)
     if result.kind == "Applied" then
       timing.rows, timing.formatting_us = session.row_count, formatting_us
       timing.index_us, timing.buffer_us = prepared.index_us, result.buffer_us
@@ -1232,7 +1236,8 @@ end
 ---@param action? string
 ---@return table
 function M.selection(session, first, last, action)
-  local index_lines = action == "stage" or action == "unstage" or action == "stash_save" or action == "stash_restore"
+  local index_lines = action == "stage" or action == "unstage" or action == "viewed" or action == "unviewed"
+    or action == "stash_save" or action == "stash_restore"
   if index_lines then
     local selected = require("forge.change_selection").rows(first, last, function(row)
       local located = M.locate(session, row, 0)

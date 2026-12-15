@@ -268,7 +268,20 @@ local function prepare_replacement(state, change, bodies, publish)
     end)
 end
 
----@param state ForgeNativeStatus
+local function publish_snapshot(state, snapshot, complete, origin)
+  local bodies = {}
+  prepare_replacement(state, snapshot, bodies, function(candidates)
+    local generations = demand_generations(state)
+    buffer.apply_snapshot(state.replica, snapshot, function(applied)
+      if applied.kind == "Applied" then
+        retain_demand(state, generations)
+        for _, body in ipairs(bodies) do state.done[body.file] = not body.more end
+      end
+      complete(applied)
+    end, candidates, origin)
+  end)
+end
+
 local function recover(state)
   state.awaiting_visible = nil
   state.pending_file = nil
@@ -277,17 +290,10 @@ local function recover(state)
   state.recovering = true
   request(state, { operation = "snapshot", document = state.document }, function(result, failure)
     if failure or not result then state.recovering = nil notice(failure or "Missing status snapshot") return end
-    local bodies = {}
-    prepare_replacement(state, result, bodies, function(candidates)
-      local generations = demand_generations(state)
-      local applied = buffer.apply_snapshot(state.replica, result, nil, candidates)
+    publish_snapshot(state, result, function(applied)
       state.recovering = nil
       if applied.kind ~= "Applied" and applied.kind ~= "Superseded" then return end
       if applied.kind == "Superseded" and state.replica.status ~= "Applied" then recover(state) return end
-      if applied.kind == "Applied" then
-        retain_demand(state, generations)
-        for _, body in ipairs(bodies) do state.done[body.file] = not body.more end
-      end
       M.demand(state)
     end)
   end)
@@ -1077,20 +1083,22 @@ function M.action(state, action, visual)
   end
   local view = view_for(state, window)
   local selection
+  local review = action == "viewed" or action == "unviewed"
+  local moves_changes = review or action == "stage" or action == "unstage"
   if visual then
     local first, last = require("forge.document_commands").visual_row_range(window)
-    if first == last and (action == "stage" or action == "unstage") then
+    if first == last and moves_changes then
       local _, _, omitted = require("forge.gutter").bounds(state.replica, first + 1)
       if omitted then return end
     end
     local ok, result = pcall(buffer.selection, state.replica, first, last, action)
     if not ok then notice(tostring(result)) return end
     selection = result
-  elseif action == "stage" or action == "unstage" then
+  elseif moves_changes then
     local bounds = require("forge.gutter").bounds(state.replica, vim.fn.line("."))
     if bounds and bounds.gap then return end
   end
-  if state.replacement and (action == "stage" or action == "unstage" or action == "discard" or action == "ignore") then
+  if state.replacement and (moves_changes or action == "discard" or action == "ignore") then
     local target = buffer.locate(state.replica, vim.fn.line(".") - 1, vim.fn.col(".") - 1)
     if replacement.obsolete(state, selection, target and target.location) then return end
   end
@@ -1143,6 +1151,32 @@ function M.action(state, action, visual)
     if not submit then return end
   end
   position.begin(state.replica, window, captured, selection)
+  if review then
+    local record = captured.location.kind == "file" and state.replica.file[captured.location.id]
+    request(state, { operation = "review", input = captured, selection = selection }, function(snapshot, err)
+      if err or not snapshot then
+        if release_file then release_file() end
+        local advance = state.replica.advance[window]
+        if advance and advance.sequence == captured.sequence then state.replica.advance[window] = nil end
+        notice(err or "Missing branch review result")
+        return
+      end
+      publish_snapshot(state, snapshot, function(applied)
+        if release_file then release_file() end
+        if applied.kind == "Applied" or applied.kind == "Superseded" then M.demand(state) end
+      end, captured)
+      vim.api.nvim_exec_autocmds("User", { pattern = "ForgeBranchReviewChanged",
+        data = { document = state.document, workspace = state.replica.workspace, base = snapshot.head.object,
+          checkout = snapshot.head.checkout } })
+    end, nil, function()
+      local current = record and state.replica.file[captured.location.id]
+      if current and not selection and current.record.path == record.record.path
+        and current.record.section == record.record.section and current.record.generation == record.record.generation then
+        captured.revision = state.replica.revision
+      end
+    end)
+    return
+  end
   local function submit()
     log.write("status.action.submit", { document = state.document, action_id = action_id,
       elapsed_us = math.floor((vim.uv.hrtime() - action_started) / 1000) })
@@ -1436,6 +1470,26 @@ function M.open(options)
   for _, action in ipairs({ "stash_activate", "stash_save", "stash_new", "stash_apply", "stash_pop", "stash_drop", "stash_restore" }) do
     handler[action] = function(visual) M.stash_action(state, action, visual) end
   end
+  if options.comparison then
+    if options.comparison.worktree then
+      handler.viewed = function(visual) M.action(state, "viewed", visual) end
+      handler.unviewed = function(visual) M.action(state, "unviewed", visual) end
+      vim.api.nvim_create_autocmd("User", { group = state.group, pattern = "ForgeBranchReviewChanged",
+        callback = function(event)
+          local current = state.replica.inventory
+          if state.ready and state.active and current and event.data.document ~= state.document
+            and event.data.workspace == state.replica.workspace and event.data.base == current.head.object
+            and event.data.checkout == current.head.checkout then
+            M.refresh(state)
+          end
+        end })
+      handler.delete = function()
+        if state.diff_questions then state.diff_questions.archive_at_cursor(vim.api.nvim_get_current_win()) end
+      end
+    else
+      handler.ask, handler.request_changes = nil, nil
+    end
+  end
   local function change_effort(direction)
     if not state.active or not host_current(state) then return end
     local session = require("forge.session")
@@ -1704,7 +1758,7 @@ function M.open(options)
       end
       bind_commands()
     end
-    if options.bind ~= false and not options.comparison and not options.filename then
+    if options.bind ~= false and not options.filename and (not options.comparison or options.comparison.worktree) then
       state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
       vim.api.nvim_create_autocmd("User", { group = state.group, pattern = "ForgeActiveSessionChanged",
         callback = function() M.demand(state) end })

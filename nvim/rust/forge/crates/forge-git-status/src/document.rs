@@ -36,6 +36,7 @@ pub(crate) struct StatusDocument {
     pub context: Option<crate::context::StatusContext>,
     pub comparison: Option<forge_git::revision::comparison::ComparisonRequest>,
     pub comparison_label: Option<String>,
+    pub comparison_checkout: Option<String>,
     /// Stash layer associated with an immutable comparison document.
     pub stash: Option<(forge_git::stash::StashTarget, forge_git::stash::StashSide)>,
     pub local_path: Option<forge_git::RepositoryPath>,
@@ -86,6 +87,7 @@ pub(crate) struct FileTarget {
     pub old_syntax: Option<HighlightedSource>,
     pub new_syntax: Option<HighlightedSource>,
     pub projected: Option<Arc<crate::mutation::ProjectedIndex>>,
+    pub review: Option<Arc<crate::review::ReviewFile>>,
     pub context_requested: bool,
 }
 
@@ -320,7 +322,7 @@ impl StatusDocument {
         admission: DocumentAdmission,
         title: String,
     ) -> Result<Self> {
-        Self::create(
+        let mut document = Self::create(
             id,
             repository,
             HeadState::Detached {
@@ -333,7 +335,11 @@ impl StatusDocument {
             Some(request),
             Some(title),
             None,
-        )
+        )?;
+        document
+            .comparison_checkout
+            .clone_from(&observation.checkout);
+        Ok(document)
     }
 
     pub fn local(
@@ -402,6 +408,7 @@ impl StatusDocument {
             context,
             comparison,
             comparison_label,
+            comparison_checkout: None,
             stash: None,
             local_path,
             _admission: admission,
@@ -492,16 +499,19 @@ impl StatusDocument {
     pub(crate) fn status_head(&self) -> StatusHead {
         match &self.observed_head {
             HeadState::Unborn { reference } => StatusHead {
+                checkout: None,
                 state: "unborn",
                 reference: Some(String::from_utf8_lossy(reference).into()),
                 object: None,
             },
             HeadState::Attached { reference, target } => StatusHead {
+                checkout: None,
                 state: "attached",
                 reference: Some(String::from_utf8_lossy(reference).into()),
                 object: Some(target.to_string()),
             },
             HeadState::Detached { target } => StatusHead {
+                checkout: self.comparison_checkout.clone(),
                 state: "detached",
                 reference: None,
                 object: Some(target.to_string()),
@@ -675,6 +685,7 @@ pub(crate) fn inventory_for<'a>(
                     old_syntax: None,
                     new_syntax: None,
                     projected: None,
+                    review: None,
                     context_requested: false,
                 },
             );

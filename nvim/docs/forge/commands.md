@@ -223,6 +223,17 @@ preview in place.
 Press `ok` or run `:ForgeStatus` to open the `Status` buffer in a new tab,
 preserving the invoking window and its buffer. The winbar reads `Status`.
 Branch comparisons open `BranchDiff` or `BranchDiffFile` buffers.
+Use `A` to ask about a change and `C` to request changes, as in Status.
+Both branch commands use the same saved discussions for the worktree, resolved
+base commit, and checked-out branch. A detached checkout uses its commit instead
+of a branch name. Filtering to one file does not create a separate thread.
+Press `S` on a file heading to mark the file viewed, or on a changed line in
+Normal mode to mark its hunk. To mark only some lines, select them with `V`
+and press `S`. Press `U` in **Viewed Changes** to move the selection back.
+A partially viewed file appears in both sections. Reopening the same comparison
+restores its review progress, including after a Neovim restart. If a file's
+contents or mode have changed, it reopens as unviewed. Changing review marks
+does not modify the Git index.
 In a new Status tab, the cursor starts on the first Unstaged or Staged heading
 in display order, or on the first row if neither is present.
 It lists changed paths without waiting for line counts. The `+/-` suffixes fill in

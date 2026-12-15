@@ -50,6 +50,9 @@ pub enum StatusView {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StatusHead {
+    /// Identify the target checkout separately from the branch comparison base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
     pub state: &'static str,
     pub reference: Option<String>,
     pub object: Option<String>,

@@ -702,7 +702,7 @@ T["a closed discussion ignores a late model catalog"] = function()
   eq(editor.target.selection, nil)
 end
 
-local function discussion_status(host, path)
+local function discussion_status(host, path, comparison)
   host:defer(require("forge.rpc").markdown_preview)
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
@@ -724,6 +724,12 @@ local function discussion_status(host, path)
   local snapshot = fixture.snapshot(replica.document, {
     path = path, context = { workspace = origin.session.workspace, issues = {}, recent = {} },
   })
+  if comparison then
+    replica.workspace = origin.session.workspace
+    snapshot.context = vim.NIL
+    snapshot.view = { kind = "comparison", title = "topic", worktree = true, path = path }
+    snapshot.head = { state = "detached", object = "abc", checkout = "refs/heads/topic" }
+  end
   local applied = render.apply_snapshot(replica, snapshot)
   eq(applied.kind, "Applied", { fail_reason = applied.diagnostic })
   local body = fixture.body(replica.document, { "new content" })
@@ -807,6 +813,16 @@ local function next_mapping(host)
   local request = host:take(require("forge.rpc").repository_status_document)
   eq(request.spec.params.operation, "map_discussion")
   return request
+end
+
+T["a file-filtered branch comparison restores a saved discussion on its source row"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host, "source.txt", true)
+  local id = restored_pair(host, questions, workspace)
+  next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  local cards = replica.status_cards
+  local row = cards.rows[cards.threads[id].header].source
+  eq(vim.api.nvim_buf_get_lines(replica.buffer, row, row + 1, false), { "new content" })
 end
 
 T["file folds hide both discussions during placement and restore them only on reopen"] = function()
@@ -2650,28 +2666,34 @@ local function review_body(document, generation, lines)
   return body
 end
 
-local function review_status(section, lines)
+local function review_status(section, lines, comparison)
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local host, rpc = mock_client.new(), require("forge.rpc")
   local pending = {}
   host:handle(rpc.repository_status_document, function(item)
     local params = item.spec.params
-    if params.operation == "open" then
+    if params.operation == "open" or params.operation == "comparison" then
       local snapshot = fixture.snapshot(params.document)
+      if comparison then snapshot.view = { kind = "comparison", worktree = true, title = "topic" } end
       snapshot.section = { { kind = section, file = { 1, 2, 3, 4 } } }
       for i, path in ipairs({ "A.txt", "B.txt", "C.txt", "D.txt" }) do
         snapshot.file[i] = fixture.file(path, i)
         snapshot.file[i].section = section
       end
       item:reply(snapshot)
-    elseif params.operation == "input" or params.operation == "refresh" or params.operation == "demand"
+    elseif params.operation == "input" or params.operation == "review" or params.operation == "refresh" or params.operation == "demand"
       or params.operation == "expand_gap" then
       pending[params.operation] = item
     elseif params.operation == "stash_list" then item:reply({})
     else item:reply(nil) end
   end)
   local status = require("forge.status")
-  local state = status.open()
+  if comparison then
+    host:respond(rpc.thread_list, {})
+    host:respond(rpc.status_change_list, {})
+  end
+  local state = comparison and status.open_comparison({ workspace = vim.fn.getcwd(), reference = "topic", worktree = true })
+    or status.open()
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.ready and not state.request_active end, "status did not open")
   if lines then
@@ -3473,6 +3495,26 @@ end
 
 T["rapid unstage captures distinct files before acceptance"] = function()
   rapid_index_moves("staged", "U")
+end
+
+local function mark_selected_lines(section, key, heading, action)
+  local state, take, go = review_status(section, { "@@ group", "first", "second", "third", "fourth" }, true)
+  eq(buffer.find_row(state.replica.buffer, heading .. " (4):") ~= nil, true)
+  go("third")
+  vim.cmd("normal! V")
+  go("second")
+  keymap.invoke(key, { mode = "x" })
+  local request = take("review").spec.params
+  eq(request.input.action, action)
+  eq(vim.tbl_map(function(location) return location.block end, request.selection.target), { "row:1:3", "row:1:4" })
+end
+
+T["branch review marks just the Visual selection viewed"] = function()
+  mark_selected_lines("unstaged", "S", "Unviewed Changes", "viewed")
+end
+
+T["branch review marks just the Visual selection unviewed"] = function()
+  mark_selected_lines("staged", "U", "Viewed Changes", "unviewed")
 end
 
 T["a rejected prediction restores the file without dragging the reader back"] = function()

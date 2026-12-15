@@ -396,6 +396,7 @@ impl StatusService {
         &self,
         id: &DocumentId,
         base: &str,
+        checkout: Option<&str>,
         file: u64,
         generation: u64,
     ) -> Result<(PathBuf, forge_syntax::source::SourcePair)> {
@@ -403,8 +404,12 @@ impl StatusService {
         let document = owner.lock().await;
         ensure!(
             document.local_path.is_none()
-                && document.comparison.is_none()
+                && document
+                    .comparison
+                    .as_ref()
+                    .is_none_or(|view| view.worktree)
                 && document.stash.is_none()
+                && document.comparison_checkout.as_deref() == checkout
                 && document.status_head().object.as_deref() == Some(base),
             "Status comparison changed"
         );
@@ -627,7 +632,7 @@ impl StatusService {
             .open(workspace)
             .await?
             .context("comparison has no repository")?;
-        let observation = forge_git::revision::comparison::observe(
+        let mut observation = forge_git::revision::comparison::observe(
             &self.store,
             Arc::clone(&repository),
             request.clone(),
@@ -636,6 +641,11 @@ impl StatusService {
         .value;
         let title = request.reference.clone();
         request.reference = observation.commit.to_string();
+        let review = if request.worktree {
+            self.project_review(&repository, &mut observation).await?
+        } else {
+            Default::default()
+        };
         let mut document = StatusDocument::comparison(
             id.clone(),
             repository,
@@ -644,6 +654,7 @@ impl StatusService {
             admission,
             title,
         )?;
+        crate::review::attach(&mut document, &review);
         let prepared = document.diff_view.request_options(view).map_err(|error| {
             crate::StatusError::external("prepare initial comparison controls", error)
         })?;
@@ -669,7 +680,7 @@ impl StatusService {
         repository.invalidate()?;
         if let Some(comparison) = comparison {
             let generation = repository.generation();
-            let observation = forge_git::revision::comparison::observe(
+            let mut observation = forge_git::revision::comparison::observe(
                 &self.store,
                 Arc::clone(&repository),
                 comparison,
@@ -677,11 +688,17 @@ impl StatusService {
             .await?
             .value;
             let mut document = owner.lock().await;
+            let review = if observation.worktree {
+                self.project_review(&repository, &mut observation).await?
+            } else {
+                Default::default()
+            };
             ensure!(
                 generation == repository.generation(),
                 "status refresh was invalidated"
             );
-            return crate::reconcile::reconcile(
+            let before = document.snapshot();
+            let delta = crate::reconcile::reconcile(
                 &mut document,
                 &forge_git::snapshot::HeadState::Detached {
                     target: observation.commit,
@@ -689,7 +706,17 @@ impl StatusService {
                 &observation.path,
                 None,
                 Default::default(),
-            );
+            )?;
+            crate::review::attach(&mut document, &review);
+            let checkout_changed = document.comparison_checkout != observation.checkout;
+            document.comparison_checkout = observation.checkout;
+            if checkout_changed {
+                if delta.is_none() {
+                    document.revision = document.revision.next()?;
+                }
+                return Ok(Some(crate::reconcile::delta(&before, &document.snapshot())));
+            }
+            return Ok(delta);
         }
         let local_path = owner.lock().await.local_path.clone();
         let observation = if local_path.is_some() {
@@ -943,14 +970,27 @@ impl StatusService {
                 file.section,
                 file.prepared.clone(),
                 file.projected.clone(),
+                file.review.clone(),
             );
             let repository = Arc::clone(&document.repository);
             drop(document);
             let loaded = self
                 .load(
                     &repository,
-                    &captured.0,
-                    captured.2,
+                    captured
+                        .5
+                        .as_ref()
+                        .and_then(|mark| mark.whole_record())
+                        .unwrap_or(&captured.0),
+                    if captured
+                        .5
+                        .as_ref()
+                        .is_some_and(|mark| mark.whole_record().is_some())
+                    {
+                        StatusSection::Unstaged
+                    } else {
+                        captured.2
+                    },
                     captured.3.as_ref(),
                     captured.4.as_deref(),
                 )
@@ -1530,6 +1570,9 @@ impl StatusService {
         let old = coordinate.side == forge_syntax::source::SourceSide::Old;
         let (kind, path, workspace, source_revision) = if historical || old || !path.try_exists()? {
             let object = match &file.record.state {
+                forge_git::snapshot::PathState::Tracked { head, .. } if file.review.is_some() => {
+                    head
+                }
                 forge_git::snapshot::PathState::Tracked { head, index, .. } => {
                     if file.section == StatusSection::Staged {
                         if old || index.mode == 0 { head } else { index }
@@ -1563,7 +1606,16 @@ impl StatusService {
                 None,
             )
         };
-        let row = coordinate.line;
+        let row = if file.review.is_some() && matches!(&input.location, StatusLocation::Body { .. })
+        {
+            file.projected
+                .as_ref()
+                .map(|projected| projected.review_line(file.section, coordinate))
+                .unwrap_or(Some(coordinate.line))
+                .context("the reviewed row has no source location")?
+        } else {
+            coordinate.line
+        };
         let column = input.position().column;
         Ok(StatusOpenTarget {
             input,

@@ -67,6 +67,11 @@ async fn fixture() -> (
         .unwrap()
         .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
         .unwrap();
+    let (service, store, writer) = status_service();
+    (directory, service, store, writer)
+}
+
+fn status_service() -> (StatusService, Arc<RepositoryStore>, Arc<GitWriteService>) {
     let store = Arc::new(RepositoryStore::default());
     let diff = DiffEngine::with_cache(Arc::clone(&store.analysis), 4);
     let syntax = SourceAnalysis::new(diff.analysis_pool());
@@ -77,7 +82,7 @@ async fn fixture() -> (
         syntax,
         Arc::clone(&writer),
     );
-    (directory, service, store, writer)
+    (service, store, writer)
 }
 
 #[tokio::test]
@@ -1183,6 +1188,160 @@ async fn visual_selection_leaves_other_group_members_in_place() {
         }
     }
     assert!(observed);
+}
+
+#[tokio::test]
+async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
+    use forge_git::revision::comparison::ComparisonRequest;
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    fs::write(root.join("sample.txt"), b"first\nold\nsecond\n").unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let request = ComparisonRequest {
+        reference: head_commit(root).to_string(),
+        head: None,
+        worktree: true,
+        path: None,
+    };
+    let initial = service
+        .open_comparison(
+            DocumentId("branch-review".into()),
+            root.to_owned(),
+            request.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let loaded = service
+        .demand(input(&initial, "sample.txt", 1, "demand"))
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let (block, row) = loaded
+        .block
+        .iter()
+        .find_map(|block| {
+            let row = block
+                .text
+                .wire_rows()
+                .into_iter()
+                .position(|row| row.ends_with("first"))?;
+            Some((block, row))
+        })
+        .unwrap();
+    let location = body_location(&initial.file[0], &loaded, block, row);
+    let reviewed = service
+        .review(
+            captured(&initial, location.clone(), 2, "viewed"),
+            Some(forge_git_status::StatusSelection {
+                target: vec![location],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reviewed.file.len(), 2);
+    service.close(&initial.document);
+    drop(service);
+    let (service, _, _) = status_service();
+    let filtered = service
+        .open_comparison(
+            DocumentId("branch-review-file".into()),
+            root.to_owned(),
+            ComparisonRequest {
+                path: Some(forge_git::RepositoryPath::new(b"sample.txt".to_vec()).unwrap()),
+                ..request
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    for (sequence, section, included, excluded) in [
+        (1, StatusSection::Staged, "first", "second"),
+        (2, StatusSection::Unstaged, "second", "first"),
+    ] {
+        let file = file(&filtered, "sample.txt", Some(section));
+        let loaded = service
+            .demand(captured(
+                &filtered,
+                StatusLocation::File { id: file.id },
+                sequence,
+                "demand",
+            ))
+            .await
+            .unwrap()
+            .snapshot
+            .unwrap();
+        let changed_rows: Vec<_> = loaded
+            .block
+            .iter()
+            .flat_map(|block| {
+                block
+                    .text
+                    .wire_rows()
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(row, text)| {
+                        block
+                            .target_at(TextPosition { row, column: 0 })
+                            .map(|_| text)
+                    })
+            })
+            .collect();
+        assert!(
+            changed_rows.iter().any(|row| row.ends_with(included)),
+            "{changed_rows:?}"
+        );
+        assert!(
+            !changed_rows.iter().any(|row| row.ends_with(excluded)),
+            "{changed_rows:?}"
+        );
+    }
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+}
+
+#[tokio::test]
+async fn branch_review_refresh_uses_current_checkout_scope() {
+    use forge_git::{
+        revision::comparison::ComparisonRequest,
+        test_support::{create_branch, set_head_branch},
+    };
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    create_branch(root, "other-review-branch");
+    let initial = service
+        .open_comparison(
+            DocumentId("branch-review-checkout".into()),
+            root.to_owned(),
+            ComparisonRequest {
+                reference: head_commit(root).to_string(),
+                head: None,
+                worktree: true,
+                path: None,
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let viewed = service
+        .review(input(&initial, "sample.txt", 1, "viewed"), None)
+        .await
+        .unwrap();
+    assert_eq!(viewed.file[0].section, StatusSection::Staged);
+    set_head_branch(root, "other-review-branch");
+    assert!(
+        service
+            .review(input(&viewed, "sample.txt", 2, "unviewed"), None)
+            .await
+            .is_err()
+    );
+    let delta = service.refresh(&initial.document).await.unwrap().unwrap();
+    assert_eq!(
+        delta.head.unwrap().checkout.as_deref(),
+        Some("refs/heads/other-review-branch")
+    );
+    let refreshed = service.snapshot(&initial.document).await.unwrap();
+    assert_eq!(refreshed.file[0].section, StatusSection::Unstaged);
 }
 
 #[tokio::test]

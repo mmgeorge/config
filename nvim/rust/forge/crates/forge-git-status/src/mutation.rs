@@ -30,7 +30,7 @@ use forge_git::{
     },
 };
 use forge_syntax::{
-    source::{Representation, SourcePair, SourceVersion},
+    source::{Representation, SourceCoordinate, SourcePair, SourceSide, SourceVersion},
     syntax::{HighlightedSource, ParseRequest},
     workers::WorkPriority,
 };
@@ -185,6 +185,48 @@ pub(crate) struct ProjectedIndex {
 }
 
 impl ProjectedIndex {
+    /// Project a partial review as if the intermediate source were the index.
+    pub(crate) fn review(
+        original: ObservedPath,
+        source: SourcePair,
+        cursor: SourceVersion,
+    ) -> Self {
+        let (base, _) = object_state(&original.change);
+        let mode = original
+            .change
+            .worktree_mode
+            .filter(|mode| *mode != 0)
+            .unwrap_or(base.mode);
+        Self {
+            original,
+            index: IndexSource::Captured(cursor),
+            mode,
+            worktree: Some(source.new),
+            head: Some(source.old),
+        }
+    }
+
+    /// Translate an intermediate-side row to an actual base or worktree row.
+    pub(crate) fn review_line(
+        &self,
+        section: StatusSection,
+        coordinate: SourceCoordinate,
+    ) -> Option<usize> {
+        let IndexSource::Captured(intermediate) = &self.index else {
+            return None;
+        };
+        let endpoint = match (section, coordinate.side) {
+            (StatusSection::Staged, SourceSide::New) => self.worktree.as_ref()?,
+            (StatusSection::Unstaged, SourceSide::Old) => self.head.as_ref()?,
+            _ => return Some(coordinate.line),
+        };
+        let line = u64::try_from(coordinate.line).ok()?.checked_add(1)?;
+        let [first, _] =
+            forge_diff::line_mapping::LineMapping::new(intermediate.text(), endpoint.text())
+                .translate([line, line])?;
+        usize::try_from(first - 1).ok()
+    }
+
     fn captured_sources(&self, section: StatusSection) -> Option<SourcePair> {
         let index = match &self.index {
             IndexSource::Captured(source) => source.clone(),
@@ -204,7 +246,7 @@ impl ProjectedIndex {
         }
     }
 
-    fn record(&self, hash: gix::hash::Kind) -> Result<ObservedPath> {
+    pub(crate) fn record(&self, hash: gix::hash::Kind) -> Result<ObservedPath> {
         let mut observed = self.original.clone();
         observed.analysis = Default::default();
         let (mut head, mut index) = object_state(&observed.change);
@@ -504,7 +546,7 @@ impl SelectionVersion {
         }
     }
 
-    fn for_input(
+    pub(crate) fn for_input(
         document: &StatusDocument,
         input: &StatusInput,
         selection: Option<&StatusSelection>,
@@ -570,7 +612,7 @@ impl SelectionVersion {
         Ok(current)
     }
 
-    fn select(
+    pub(crate) fn select(
         &self,
         location: &StatusLocation,
         unit: SelectionUnit,
@@ -690,7 +732,7 @@ impl SelectionVersion {
     }
 }
 
-enum SelectionUnit {
+pub(crate) enum SelectionUnit {
     DisplayedHunk,
     Hunk,
     Line,

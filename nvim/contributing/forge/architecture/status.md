@@ -30,6 +30,21 @@ its buffer and pin, so picker teardown cannot remove the Status mount. A failed
 initial load closes its new tab only while it still contains the untouched opening
 buffer in its sole window.
 
+Worktree branch comparisons reuse the Status discussion store and anchor mapper.
+Their workspace comes from the resolved worktree root at open and their base
+from the comparison's detached commit. The scope also includes the checked-out
+ref, or its commit for detached HEAD, so switching branches does not reuse
+threads even if both branches point to the same commit. The path filter limits the rows on which
+threads can appear, not the identity used to save or retrieve them. Historical
+commit and stash views do not acquire a live worktree discussion scope.
+
+Worktree comparisons keep Viewed marks in `forge-branch-review` under the
+worktree's Git directory, outside the index and Harness history. Each base and
+checkout pair has a separate file. A partial mark saves the intermediate text
+between the base and worktree so Status can show the viewed and unviewed hunks
+as two ordinary file entries. Refresh restores a mark only when the file's
+worktree content identity and mode match the saved values.
+
 When Status opens from a saved file, Lua captures the worktree line and its
 screen row before switching tabs. Rust resolves the path in the Status
 inventory and loads bounded diff bodies only for that path. An unstaged edit

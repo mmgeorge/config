@@ -7,7 +7,7 @@ local M = {}
 
 local function source(replica, scope, file, generation, side)
   return { document = replica.document, file = file, generation = generation, side = side,
-    base = scope.base, data_root = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness") }
+    base = scope.base, checkout = scope.checkout, data_root = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness") }
 end
 
 ---@param replica ForgeStatusReplica
@@ -87,7 +87,7 @@ end
 ---@field unchanged boolean
 
 ---@param replica ForgeStatusReplica
----@param current fun(scope: {workspace:string, base:string}):boolean
+---@param current fun(scope: ForgeStatusDiscussionScope):boolean
 ---@param redraw fun()
 function M.attach(replica, current, redraw)
   local live, prepared = {}, {}

@@ -66,6 +66,7 @@ fn status_diff_separates_instruction_from_captured_context() {
         action: StatusDiffAction::RequestChanges,
         context: StatusDiffContext {
             source: Some(StatusDiffSource {
+                checkout: None,
                 workspace: "repository".into(),
                 base: "base".into(),
                 path: "src/example.rs".into(),

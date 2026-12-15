@@ -265,6 +265,10 @@ struct ReviewCommentParams {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusRequest {
+    Review {
+        input: forge_git_status::StatusInput,
+        selection: Option<forge_git_status::StatusSelection>,
+    },
     CaptureDiscussion {
         source: status_anchor::Source,
     },
@@ -1017,6 +1021,10 @@ impl HostRouter {
                         )?))?;
                         result
                     }
+                    StatusRequest::Review { input, selection } => Response::success(
+                        request.id,
+                        self.host.status.review(input, selection).await?,
+                    )?,
                     StatusRequest::CaptureDiscussion { source } => {
                         Response::success(request.id, source.capture(&self.host.status).await?)?
                     }

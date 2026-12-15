@@ -44,8 +44,24 @@ pub struct ComparisonRequest {
 #[derive(Debug)]
 pub struct ComparisonObservation {
     pub commit: gix::ObjectId,
+    /// Full symbolic ref, or commit ID for a detached worktree.
+    pub checkout: Option<String>,
     pub worktree: bool,
     pub path: Vec<ObservedPath>,
+}
+
+/// Identify the branch being reviewed independently of its moving tip.
+pub fn checkout_identity(repository: &gix::Repository) -> Result<String> {
+    use crate::snapshot::HeadState;
+    Ok(match crate::snapshot::read_head(repository)? {
+        HeadState::Detached { target } => target.to_string(),
+        HeadState::Attached { reference, .. } | HeadState::Unborn { reference } => {
+            String::from_utf8(reference).unwrap_or_else(|error| {
+                // Ref names can contain non-UTF-8 bytes. Never collapse them with lossy decoding.
+                format!("bytes:{:02x?}", error.as_bytes())
+            })
+        }
+    })
 }
 
 /// Compare the immutable snapshots of one stash layer without reading the live checkout.
@@ -71,6 +87,7 @@ pub async fn observe_stash(
                     StashSide::Untracked => {
                         let Some(untracked) = source.untracked else {
                             return Ok(ComparisonObservation {
+                                checkout: None,
                                 commit: source.worktree,
                                 worktree: false,
                                 path: Vec::new(),
@@ -134,6 +151,7 @@ pub async fn observe_stash(
                     }
                 }
                 Ok(ComparisonObservation {
+                    checkout: None,
                     commit: after,
                     worktree: false,
                     path,
@@ -184,6 +202,10 @@ pub async fn observe(
                 Ok(())
             };
             let root = local.workdir().context("comparison requires worktree")?;
+            let checkout = request
+                .worktree
+                .then(|| checkout_identity(&local))
+                .transpose()?;
             let index = request
                 .worktree
                 .then(|| read_index_stamp(&worker.identity.index, &mut check))
@@ -309,7 +331,14 @@ pub async fn observe(
                     "index changed during comparison enumeration"
                 );
             }
+            if let Some(head) = &checkout {
+                ensure!(
+                    *head == checkout_identity(&local)?,
+                    "checkout changed during comparison enumeration"
+                );
+            }
             Ok(ComparisonObservation {
+                checkout,
                 commit,
                 worktree: request.worktree,
                 path,
