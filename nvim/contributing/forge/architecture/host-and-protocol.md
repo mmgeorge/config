@@ -299,6 +299,8 @@ The exchange owner checks closed intake before advancing input preparation. Afte
 
 ## Local text correction
 
+The editor uses typed delimiters to identify a completed word. It sends the original prose context to the host and applies an accepted correction to the word range. The text after that range stays as typed.
+
 `forge-spelling` protects the union of configured terminology, SymSpell's frequency vocabulary, and the bundled expanded Harper 3.2.0 vocabulary before ranking spelling replacements. Harper's snapshot contains inflected forms exported by the upstream CLI and affects recognition only; SymSpell continues to own spelling candidates and frequency scores. Explicit contraction and capitalization rules still apply to recognized words.
 
 The model validates the bundled vocabulary checksum during initialization, including profiles with custom frequency files, and includes its bytes in the dictionary revision. Profiles and editor occurrences carry that revision, so results from another vocabulary cannot apply to the current input. The snapshot is compiled into the executable, uses no runtime network or Harper process, and leaves persistent user settings and personal vocabulary untouched; see [text correction](../../../docs/forge/text-correction.md) and the [asset provenance](../../../rust/forge/crates/forge-spelling/assets/LICENSES.md).

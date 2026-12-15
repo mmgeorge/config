@@ -37,11 +37,11 @@ local function fallback(mapping)
   return value
 end
 
-local function boundary(state,key)
+local function boundary(state)
   if not state.active or vim.fn.reg_executing()~="" or vim.fn.reg_recording()~="" or vim.o.paste or vim.fn.pumvisible()==1 then return end
   local cursor=vim.api.nvim_win_get_cursor(0)
   invalidate(state)
-  state.boundary={row=cursor[1]-1,column=cursor[2],key=key,started=vim.uv.hrtime()}
+  state.boundary={row=cursor[1]-1,column=cursor[2],started=vim.uv.hrtime()}
 end
 
 local function changed(state)
@@ -64,22 +64,17 @@ local function changed(state)
     end
     if not captured or state.generation~=generation then return end
     local suppressed=state.suppressed
-    local same_suppression=suppressed and suppressed.row==captured.start.row and suppressed.column==captured.start.column and suppressed.original==captured.original
-    if same_suppression and (not captured.punctuation_space or suppressed.punctuation) then return end
-    if not same_suppression then state.suppressed=nil end
+    if suppressed and suppressed.row==captured.start.row and suppressed.column==captured.start.column and suppressed.original==captured.original then return end
+    state.suppressed=nil
     local identity=table.concat({captured.start.row,captured.start.column,captured.original},":")
-    local already_evaluated=state.last_occurrence==identity or same_suppression
-    if already_evaluated and not captured.punctuation_space and not captured.question_slash then return end
+    if state.last_occurrence==identity then return end
     state.last_occurrence=identity
+    if not require("forge.text.prose").supports_english_correction(captured.original) then return end
     sequence=sequence+1
     local occurrence={id=tostring(sequence),generation=generation,context=captured,started=pending.started,
-      spelling_suppressed=same_suppression and suppressed.spelling,
       host_generation=require("forge.client").host_get_generation()}
     state.occurrence=occurrence
     transaction.anchor(state,occurrence)
-    transaction.replace_question_slash(state,occurrence)
-    transaction.remove_punctuation_space(state,occurrence)
-    if already_evaluated or not require("forge.text.prose").supports_english_correction(captured.original) then return end
     service.correct(state.owner,occurrence,function() return transaction.current(state,occurrence) end,function(result,failure)
       if failure then
         require("forge.infra.notifications").error(failure,"Text correction")
@@ -131,7 +126,7 @@ function M.attach(buffer,owner)
   end
   vim.keymap.set("i","<BS>",state.backspace,{buffer=buffer,expr=true,replace_keycodes=false,remap=state.previous.noremap==0,desc="Reject last text correction or Backspace"})
   vim.api.nvim_create_autocmd("InsertCharPre",{group=group,buffer=buffer,callback=function()
-    if not require("forge.text.prose").word_character(vim.v.char) and vim.v.char~="'" and vim.v.char~="’" then boundary(state,vim.v.char)
+    if not require("forge.text.prose").word_character(vim.v.char) and vim.v.char~="'" and vim.v.char~="’" then boundary(state)
     else invalidate(state) state.boundary=nil state.last_occurrence=nil end
   end})
   vim.api.nvim_create_autocmd({"TextChangedI","TextChangedP"},{group=group,buffer=buffer,callback=function() changed(state) end})
@@ -197,7 +192,7 @@ end
 vim.on_key(function(_,typed)
   local state=owners[vim.api.nvim_get_current_buf()]
   if not state or vim.api.nvim_get_mode().mode:sub(1,1)~="i" or not typed or typed=="" then return end
-  if typed=="\t" or typed=="\r" or typed=="\n" then boundary(state,typed) end
+  if typed=="\t" or typed=="\r" or typed=="\n" then boundary(state) end
 end,input_namespace)
 
 return M

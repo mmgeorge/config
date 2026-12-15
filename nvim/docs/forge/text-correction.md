@@ -55,14 +55,7 @@ A continuation stays lowercase unless the preceding text ends a sentence.
 Blank lines, empty comment lines, and intervening code still separate comment
 paragraphs. Markdown and prompt line-break behavior is unchanged.
 
-Typing `.`, `,`, `;`, `:`, `!`, or `?` after spaces following an eligible word removes those spaces: `This is a sentence .` becomes `This is a sentence.`. Immediate Backspace removes the punctuation and restores the original spacing, together with any spelling change in that transaction. Retyping the rejected punctuation keeps the original spacing for that occurrence. This rule uses the same prose and editable-region protection as spelling.
-
-Typing a space or newline after a slash immediately following a letter changes
-that slash to `?` in eligible prose: `foo/ ` becomes `foo? `. Typing the slash
-alone does nothing, so `foo/bar`, `@rust/skill`, URLs, code, and `1/2` remain
-unchanged. A standalone directory reference such as `foo/ ` also converts.
-Immediate Backspace restores the slash and any spelling change, consumes the
-space or newline, and suppresses repeat correction at that occurrence.
+Automatic spelling correction preserves typed punctuation and spacing, including a slash followed by a space or newline.
 
 ## Eligible text
 

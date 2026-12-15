@@ -360,14 +360,20 @@ T["comment_context"] = function()
   fixture.notices:assert_none()
 end
 
-T["punctuation_removes_spacing_until_rejection"] = function()
+T["punctuation_preserves_typed_spacing"] = function()
   local fixture = text_fixture.open()
+  fixture.hold = true
   text_fixture.run(function()
-    for _, punctuation in ipairs({ ".", ",", ":", "!", "?" }) do
+    for index, punctuation in ipairs({ ".", ",", ";", ":", "!", "?" }) do
       fixture.type("<Esc>")
       buffer.set(0, { "Please recieve  " })
-      fixture.type("A" .. punctuation)
-      fixture.wait("Please receive" .. punctuation)
+      fixture.type("A")
+      fixture.until_condition(function() return vim.api.nvim_get_mode().mode == "i" end,
+        "expected Insert mode")
+      fixture.type(punctuation)
+      expect_request(fixture, index)
+      fixture.reply(index)
+      eq(buffer.text(0), "Please receive  " .. punctuation)
       fixture.type("<BS>")
       fixture.wait("Please recieve  ")
       fixture.type(punctuation)
@@ -377,34 +383,30 @@ T["punctuation_removes_spacing_until_rejection"] = function()
   end)
 end
 
-T["prose_slash_becomes_question_mark_and_paths_stay_literal"] = function()
+T["space_and_newline_preserve_slashes"] = function()
   local fixture = text_fixture.open()
+  local changed_text
+  local autocmd = vim.api.nvim_create_autocmd({ "TextChangedI", "TextChangedP" }, {
+    buffer = 0,
+    callback = function() vim.schedule(function() changed_text = buffer.text(0) end) end,
+  })
+  MiniTest.finally(function() pcall(vim.api.nvim_del_autocmd, autocmd) end)
   text_fixture.run(function()
-    local function begin(text)
-      fixture.type("<Esc>")
-      buffer.set(0, { text })
-    end
-
-    for _, ending in ipairs({ { " ", " " }, { "<CR>", "\n" } }) do
-      begin("src/foo/")
-      fixture.type("A" .. ending[1])
-      fixture.wait("src/foo/" .. ending[2])
+    for _, text in ipairs({ "src/foo/", "foo/" }) do
+      for _, ending in ipairs({ { " ", " " }, { "<CR>", "\n" } }) do
+        fixture.type("<Esc>")
+        buffer.set(0, { text })
+        fixture.type("A")
+        fixture.until_condition(function() return vim.api.nvim_get_mode().mode == "i" end,
+          "expected Insert mode")
+        changed_text = nil
+        fixture.type(ending[1])
+        fixture.until_condition(function() return changed_text and vim.endswith(changed_text, ending[2]) end,
+          "expected a text change for the delimiter after the slash")
+        eq(buffer.text(0), text .. ending[2])
+      end
     end
     eq(#fixture.requests, 0)
-    for _, ending in ipairs({ { " ", " " }, { "<CR>", "\n" } }) do
-      begin("foo/")
-      fixture.type("A" .. ending[1])
-      fixture.wait("foo?" .. ending[2])
-    end
-
-    begin("Please recieve/")
-    fixture.type("A ")
-    fixture.wait("Please receive? ")
-    eq(#fixture.requests, 3)
-    fixture.type("<BS>")
-    fixture.wait("Please recieve/")
-    fixture.type(" teh ")
-    fixture.wait("Please recieve/ the ")
     fixture.notices:assert_none()
   end)
 end

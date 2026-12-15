@@ -37,51 +37,6 @@ function M.current(state,occurrence)
   return true
 end
 
----Replace a prose-ending slash after a typed space or newline in the current transaction.
----@param state table
----@param occurrence table
----@return boolean
-function M.replace_question_slash(state,occurrence)
-  if not occurrence.context.question_slash or not M.current(state,occurrence) then return false end
-  local finish=position(state.buffer,occurrence.end_mark)
-  local view=vim.fn.winsaveview()
-  state.applying=true
-  vim.api.nvim_buf_set_text(state.buffer,finish.row,finish.column,finish.row,finish.column+1,{"?"})
-  -- The word-end anchor must not absorb punctuation inserted at its boundary.
-  vim.api.nvim_buf_set_extmark(state.buffer,namespace,finish.row,finish.column,
-    {id=occurrence.end_mark,right_gravity=true})
-  occurrence.delimiter="?"..occurrence.delimiter:sub(2)
-  local delimiter=position(state.buffer,occurrence.delimiter_mark)
-  vim.api.nvim_win_set_cursor(0,{delimiter.row+1,delimiter.column})
-  vim.fn.winrestview({topline=view.topline,leftcol=view.leftcol,topfill=view.topfill})
-  state.own_tick=vim.api.nvim_buf_get_changedtick(state.buffer)
-  state.applying=false
-  occurrence.slash_applied=true
-  state.armed=occurrence
-  return true
-end
-
----@param state table
----@param occurrence table
----@return boolean
-function M.remove_punctuation_space(state,occurrence)
-  local whitespace=occurrence.context.punctuation_space
-  if not whitespace or not M.current(state,occurrence) then return false end
-  local finish=position(state.buffer,occurrence.end_mark)
-  local prefix_length=#occurrence.context.before_boundary-#whitespace
-  state.applying=true
-  vim.api.nvim_buf_set_text(state.buffer,finish.row,finish.column+prefix_length,
-    finish.row,finish.column+#occurrence.context.before_boundary,{""})
-  occurrence.delimiter=occurrence.delimiter:sub(1,prefix_length)..occurrence.delimiter:sub(#occurrence.context.before_boundary+1)
-  local delimiter=position(state.buffer,occurrence.delimiter_mark)
-  vim.api.nvim_win_set_cursor(0,{delimiter.row+1,delimiter.column})
-  state.own_tick=vim.api.nvim_buf_get_changedtick(state.buffer)
-  state.applying=false
-  occurrence.spacing_applied=true
-  state.armed=occurrence
-  return true
-end
-
 ---@param state table
 ---@param occurrence table
 ---@param result table
@@ -120,9 +75,7 @@ function M.reject(state)
   vim.api.nvim_win_set_cursor(0,{start.row+1,start.column+#restored})
   state.own_tick=vim.api.nvim_buf_get_changedtick(state.buffer)
   state.applying=false
-  state.suppressed={row=start.row,column=start.column,original=occurrence.context.original,
-    spelling=occurrence.replacement~=nil or occurrence.spelling_suppressed,
-    punctuation=occurrence.spacing_applied==true or occurrence.slash_applied==true}
+  state.suppressed={row=start.row,column=start.column,original=occurrence.context.original}
   state.armed,state.occurrence=nil,nil
   state.generation=state.generation+1
   return true
