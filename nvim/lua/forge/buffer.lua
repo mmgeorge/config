@@ -1191,6 +1191,7 @@ function M.apply_snapshot(session, snapshot, render_source, mark_phase)
   if not ok then return M.fail_apply(session, source) end
   source.editable_source = true
   local owner = session.projection or require("forge.node_projection").new(source)
+  owner.inline_removals = session.inline_removals
   owner.source = source
   session.projection = owner
   local applied, result = pcall(publish_projection, session)

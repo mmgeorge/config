@@ -823,7 +823,8 @@ The controls apply to the owning document across its windows.
 | `<leader>x` | Diff presentation | Full / Semantic |
 | `<leader>w` | Context around source edits | Enclosing syntax (default) / three unchanged lines on each side |
 | `<leader>u` | Status and BranchDiff matching | Tree-sitter / line by line |
-| `<leader>i` | Imports in the semantic outline | Show / Hide |
+| `<leader>N` | Highlight changes to references after a rename in Status and BranchDiff | Hidden by default / Shown |
+| `<leader>i` | Imports in Full and Semantic diffs | Hidden by default / Shown |
 | `<leader>a` / `<leader>r` / `<leader>m` | Additions / deletions / modifications | Show / Hide independently |
 | `<leader>c` | Source comment lines, including documentation | Show / Hide |
 | `<leader>t` | Type aliases and interfaces | Show / Hide |
@@ -840,6 +841,15 @@ to switch the current document and its linked comparisons without
 changing the default. The control works in Full and expanded Semantic bodies.
 Use line matching to inspect formatting alongside content changes.
 
+**Hide rename references** starts on in the same Display settings. In
+Full / All Tree-sitter diffs for TypeScript, TSX and Rust, Forge highlights
+a rename at the declaration.
+When Forge can match a reference to that declaration in both versions of the
+same file, it shows the new name without highlighting the rename again.
+Other edits on the line and uncertain matches stay highlighted. Press
+`<leader>N` to switch the current document and its linked comparisons.
+This changes only the display. Git hunks and staging targets stay the same.
+
 **Highlight diff delimiters** in the same Display settings starts on.
 Turn it off to hide emphasis on delimiter-only changes in new Status and
 BranchDiff views. The lines, hunk headings, counts and staging targets
@@ -850,14 +860,25 @@ Tree-sitter enabled, Status and BranchDiff can recognize a multiline initializer
 that moved into a new helper in the same Rust, TypeScript, TSX or JavaScript file.
 A struck-through `<inline>` marks the old expression. Press `gd` on the call to
 jump to the helper. Forge compares the moved body there and highlights new
-statements as additions. A selectable label such as `↳ extracted from L144–153`
-appears above the helper and its documentation. Press `.` or Enter on the label
-to return to the call or the first line of the expanded original.
+statements as additions. A selectable label such as `↳ extracted L143–153`
+starts in the gutter above the helper and its documentation. It uses the same colors and
+cursor highlight as an expandable gap. Press `.` or Enter on the label to
+return to the call or the first line of the expanded original.
 
-**Stage and unstage include both edits while the call is collapsed**, even
-when you select a single line in the helper. Press Enter on the call to show the
-original above it and select the edits independently. Press Enter again on the
-call to collapse it. Turn off **Detect extractions** to open new views with the
+Standalone comments directly above a statement or declaration follow it
+when they share its indentation and scope. A blank line breaks the attachment.
+For paired single-line comments, Forge compares the wording inside `//`,
+`///`, `/* … */` and `/** … */` and keeps the new markers visible.
+Forge compares the comments at a moved owner's destination. When an extraction
+collapses, the original comment collapses with it if the deletion belongs
+only to that extraction. Expand the call to see the original wording.
+Ordinary deletions and independent comment edits stay visible.
+
+**Stage and unstage include all linked edits while the call is collapsed**, even
+when you select a single line in the helper. Press Tab anywhere on the call to
+show the original above it and select the edits independently. Press Tab again
+on the call or any line of the expanded original to collapse it.
+Turn off **Detect extractions** to open new views with the
 ordinary diff.
 
 Forge matches statements across line breaks and intervening blank lines.
@@ -885,7 +906,11 @@ can shift the matching line. Ambiguous matches keep just their line backgrounds.
 In Status with Full view and All visibility, a matched pair appears once at
 the new line's position. Content substitutions use a yellow `~` row with both line numbers. Red
 struck-through text shows what disappeared and green marks what replaced it.
-Yank and search see only the new source. Visual staging selects both sides
+In Status and BranchDiff, search and selection include the struck-through text.
+Enter on that text opens the old source. Enter on the current text opens the
+new source. Copies made with `v`, `V`, or `W` wrap the selected deletion in
+tildes, for example `~<inline>~`. A normal `yy` copies the new source.
+Visual staging selects both sides
 of the pair. The modifications filter controls the entire row.
 
 With a change, comment, or type filter active, Status and BranchDiff check
@@ -894,7 +919,8 @@ that check is pending remembers the open request. A nonmatching heading
 disappears without displaying context or gap arrows. A read error leaves the
 file listed. Opening a view without those filters starts no file-matching pass.
 
-Configure these keys through `keymaps.diff.toggle_tree_sitter_diff`, `keymaps.diff.toggle_visibility`,
+Configure these keys through `keymaps.diff.toggle_tree_sitter_diff`,
+`keymaps.diff.toggle_rename_references`, `keymaps.diff.toggle_visibility`,
 `keymaps.diff.toggle_presentation`, and `keymaps.diff.toggle_imports`. Harness binds visibility and presentation in the transcript, leaving
 the composer available for editing.
 
@@ -922,11 +948,12 @@ body-only edits. Folded sibling declarations keep a blank line when the source
 separates them. This spacing stays neutral even when the blank line was added
 or removed. Full view still shows the underlying edit. Attached documentation and decorators stay in the declaration
 heading, with line numbers and diff colors for their own source rows. Full/Public and expanded Semantic hunks show enclosing context
-for visible edits, such as the callback containing a changed statement.
+for visible edits, such as the callback containing a changed statement or
+the TypeScript type alias containing a changed field.
 Classes and implementation blocks open by default so their changed members
 are visible. Methods, field initializers, and deleted declarations start
 collapsed. A collapsed heading shows its signature without a body or change count.
-Semantic view hides imports by default and omits decorative section banners.
+Full and Semantic views hide recognized imports by default. Semantic view also omits decorative section banners.
 Press `<leader>i` to see import lines in their source positions, without an extra heading.
 Unfold the declaration to
 read its source diff. TypeScript classes start open, with method headings at
@@ -2564,7 +2591,7 @@ Both timeout settings show one value, such as `10m`. Enter opens an
 inline editor: Up/Down adjust the duration, Enter saves, and Esc cancels. Values
 step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
 The endpoints do not wrap.
-**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, Sticky prompt, Tree-sitter diff, Highlight diff delimiters and Detect extractions under Display and Logging under Debug.
+**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, Sticky prompt, Tree-sitter diff, Hide rename references, Highlight diff delimiters and Detect extractions under Display and Logging under Debug.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default. It records rate-limited slow UI and queue-edit diagnostics
 locally in `stdpath("cache")/forge/harness-perf.log`. Trace enables detailed

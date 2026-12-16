@@ -25,6 +25,7 @@ use forge_diff::display::{
     ChunkLimits, DisplayGap, DisplayHunk, DisplayRow, DisplaySource, DisplayState,
 };
 use forge_diff::extraction::{Extraction, detect};
+use forge_diff::intraline::LineComparison;
 use forge_diff::semantic_view::{SourceComparison, SourceDeclarationNode};
 use forge_diff::visibility::DiffVisibility;
 use forge_syntax::source::SourceSide;
@@ -44,6 +45,8 @@ pub struct SourceDiffProjection {
     diff: AnalysisHandle,
     inline_replacements: bool,
     extractions: Arc<std::sync::OnceLock<Vec<Extraction>>>,
+    moved_comments: Arc<std::sync::OnceLock<BTreeMap<usize, LineComparison>>>,
+    renames: Arc<forge_diff::rename::RenameComparison>,
     old_syntax: Option<HighlightedSource>,
     new_syntax: Option<HighlightedSource>,
     comparison: Option<Arc<SourceComparison>>,
@@ -226,6 +229,8 @@ impl SourceDiffProjection {
             diff,
             inline_replacements: false,
             extractions: Default::default(),
+            moved_comments: Default::default(),
+            renames: Default::default(),
             expanded_calls: Default::default(),
             old_syntax,
             new_syntax,
@@ -271,6 +276,7 @@ impl SourceDiffProjection {
         let previous_visibility = self.options.visibility;
         if options.compact_context != self.options.compact_context
             || options.tree_sitter_diff != self.options.tree_sitter_diff
+            || options.hide_rename_references != self.options.hide_rename_references
         {
             self.expansion_quota = self.expansion_state().declaration;
             self.full = None;
@@ -638,6 +644,12 @@ impl SourceDiffProjection {
             if self.inline_replacements {
                 page.cursor
                     .enable_inline_replacements(self.options.tree_sitter_diff);
+                if self.options.tree_sitter_diff
+                    && self.options.hide_rename_references
+                    && self.options.visibility == DiffVisibility::All
+                {
+                    page.cursor.hide_rename_references(self.renames.clone());
+                }
             }
             page.demand(limits);
             return Ok(());
@@ -1135,13 +1147,49 @@ impl SourceDiffProjection {
         crate::source_filter::is_type_row(syntax.as_ref(), line)
     }
 
+    fn full_structural(&self) -> bool {
+        self.inline_replacements
+            && self.options.presentation == DiffPresentation::Full
+            && self.options.visibility == DiffVisibility::All
+            && self.options.tree_sitter_diff
+    }
+
+    fn moved_comment(&self, row: &DisplayRow) -> Option<&LineComparison> {
+        if !self.full_structural() || row.old_coordinate().is_some() {
+            return None;
+        }
+        let line = row.new_coordinate()?.line;
+        let before = self.old_syntax.as_ref()?;
+        let after = self.new_syntax.as_ref()?;
+        if !crate::source_filter::is_comment_row(after, line, &row.text) {
+            return None;
+        }
+        self.moved_comments
+            .get_or_init(|| forge_diff::structural::moved_comments(&self.diff, before, after))
+            .get(&line)
+    }
+
+    /// The displayed comparison can differ from the raw row used for staging.
+    pub fn presented_comparison<'a>(&'a self, row: &'a DisplayRow) -> &'a LineComparison {
+        self.comparison_override(row).unwrap_or(&row.comparison)
+    }
+
+    fn comparison_override(&self, row: &DisplayRow) -> Option<&LineComparison> {
+        if let Some(line) = row.new_coordinate().map(|coordinate| coordinate.line) {
+            for link in self.links() {
+                if line == link.call && !self.expanded_calls.contains(&line) {
+                    return Some(&link.replacement);
+                }
+                if let Some(moved) = link.moved.get(&line) {
+                    return Some(moved);
+                }
+            }
+        }
+        self.moved_comment(row)
+    }
+
     fn links(&self) -> &[Extraction] {
-        if !self.inline_replacements
-            || self.options.presentation != DiffPresentation::Full
-            || self.options.visibility != DiffVisibility::All
-            || !self.options.tree_sitter_diff
-            || self.options.disable_extractions
-        {
+        if !self.full_structural() || self.options.disable_extractions {
             return &[];
         }
         self.extractions
@@ -1235,26 +1283,28 @@ impl SourceDiffProjection {
                 let new = row
                     .new_coordinate()
                     .map_or_else(|| "none".into(), |coordinate| coordinate.line.to_string());
-                if row.new_coordinate().is_none()
-                    && row.old_coordinate().is_some_and(|c| {
-                        links.iter().any(|link| {
-                            link.original.contains(&c.line)
-                                && !self.expanded_calls.contains(&link.call)
-                        })
-                    })
-                {
+                let line = row.new_coordinate().map(|c| c.line);
+                let original = row
+                    .old_coordinate()
+                    .filter(|_| line.is_none())
+                    .and_then(|c| {
+                        links
+                            .iter()
+                            .find(|link| (link.source_start..link.original.end).contains(&c.line))
+                    });
+                if original.is_some_and(|link| !self.expanded_calls.contains(&link.call)) {
                     return Ok(());
                 }
-                let line = row.new_coordinate().map(|c| c.line);
+                let call_anchor = |link: &Extraction| BlockAnchor {
+                    block: BlockId(format!("{prefix}:source:none:{}", link.call)),
+                    position: TextPosition {
+                        row: 0,
+                        column: link.replacement.spans[0].start,
+                    },
+                };
                 let call = links.iter().find(|link| Some(link.call) == line);
-                let helper = line
-                    .and_then(|line| links.iter().find(|link| link.destination.contains(&line)));
-                let comparison = call
-                    .filter(|link| !self.expanded_calls.contains(&link.call))
-                    .map(|link| &link.replacement)
-                    .or_else(|| helper?.moved.get(&line?));
                 // Keep the original coordinates for navigation, selection and writes.
-                let presentation = comparison.map(|comparison| DisplayRow {
+                let presentation = self.comparison_override(row).map(|comparison| DisplayRow {
                     comparison: comparison.clone(),
                     ..row.clone()
                 });
@@ -1265,7 +1315,9 @@ impl SourceDiffProjection {
                     self.old_syntax.as_ref(),
                     self.new_syntax.as_ref(),
                 )?;
-                if let Some(link) = call {
+                if let Some(link) = original {
+                    rendered.metadata.extraction_target = Some(call_anchor(link));
+                } else if let Some(link) = call {
                     rendered.metadata.extraction_target = Some(BlockAnchor {
                         block: BlockId(format!("{prefix}:source:none:{}", link.destination.start)),
                         position: TextPosition { row: 0, column: 0 },
@@ -1273,33 +1325,53 @@ impl SourceDiffProjection {
                 }
                 if let Some(link) = links.iter().find(|link| Some(link.heading) == line) {
                     // The caption is searchable buffer text, with no Git target or source line.
+                    let lines = link.original.end - link.source_start;
+                    let (left, _) = crate::projection::gap_padding(
+                        number_width(group),
+                        lines.to_string().len(),
+                        1,
+                    );
                     let mut label = crate::projection::header(
                         BlockId(format!("{prefix}:extraction:{}", link.call)),
-                        vec![TextChunk {
-                            text: format!(
-                                "↳ extracted from L{}–{}",
-                                link.original.start + 1,
-                                link.original.end
-                            ),
-                            capture: "ForgeDiffExtraction".into(),
-                        }],
-                        self.presentation.indent + number_width(group) + 2,
+                        vec![
+                            TextChunk {
+                                text: "↳ ".into(),
+                                capture: "ForgeDiffGapArrow".into(),
+                            },
+                            TextChunk {
+                                text: format!(
+                                    "extracted L{}–{}",
+                                    link.source_start + 1,
+                                    link.original.end
+                                ),
+                                capture: "ForgeDiffGapCount".into(),
+                            },
+                        ],
+                        self.presentation.indent + left,
                     )?;
                     label.metadata.layout = self.presentation.layout.clone();
                     label.metadata.content_node = owner.cloned();
-                    label.metadata.decoration[0].range.end = TextPosition { row: 1, column: 0 };
-                    let (target, column) = if self.expanded_calls.contains(&link.call) {
-                        (format!("{prefix}:source:{}:none", link.original.start), 0)
-                    } else {
-                        (
-                            format!("{prefix}:source:none:{}", link.call),
-                            link.replacement.spans[0].start,
-                        )
-                    };
-                    label.metadata.extraction_target = Some(BlockAnchor {
-                        block: BlockId(target),
-                        position: TextPosition { row: 0, column },
-                    });
+                    for gutter in &mut label.metadata.gutter {
+                        for chunk in &mut gutter.chunk {
+                            chunk.capture = "ForgeDiffGapCount".into();
+                        }
+                    }
+                    label
+                        .metadata
+                        .decoration
+                        .insert(0, crate::projection::gap_background());
+                    label.metadata.extraction_target =
+                        Some(if self.expanded_calls.contains(&link.call) {
+                            BlockAnchor {
+                                block: BlockId(format!(
+                                    "{prefix}:source:{}:none",
+                                    link.source_start
+                                )),
+                                position: TextPosition { row: 0, column: 0 },
+                            }
+                        } else {
+                            call_anchor(link)
+                        });
                     block.push(label);
                 }
                 rendered.metadata.source_anchor = Some(SourceAnchor {
@@ -1314,9 +1386,22 @@ impl SourceDiffProjection {
                 rendered
             };
             rendered.metadata.content_node = owner.cloned();
-            rendered.metadata.type_row = row
-                .new_coordinate()
-                .or_else(|| row.old_coordinate())
+            // A replacement that also removes non-import code must stay visible.
+            let old = row.old_coordinate();
+            let new = row.new_coordinate();
+            rendered.metadata.import_row = (old.is_some() || new.is_some())
+                && old.is_none_or(|c| {
+                    self.old_syntax
+                        .as_ref()
+                        .is_some_and(|s| crate::source_filter::is_import_row(s, c.line))
+                })
+                && new.is_none_or(|c| {
+                    self.new_syntax
+                        .as_ref()
+                        .is_some_and(|s| crate::source_filter::is_import_row(s, c.line))
+                });
+            rendered.metadata.type_row = new
+                .or(old)
                 .is_some_and(|coordinate| self.is_type_row(coordinate.side, coordinate.line));
             decorate(SourceDiffElement::Row(row), &mut rendered)?;
             block.push(rendered);

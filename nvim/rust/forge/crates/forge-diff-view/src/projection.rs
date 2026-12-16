@@ -45,6 +45,13 @@ pub fn number_width(group: &DisplayHunk) -> usize {
     old + 2 + new
 }
 
+/// Center the arrows and line count within the number columns.
+pub(crate) fn gap_padding(width: usize, digits: usize, arrows: usize) -> (usize, usize) {
+    let cells = digits + 2 * arrows;
+    let left = width.saturating_sub(cells) / 2;
+    (left, (width + 4).saturating_sub(cells + left))
+}
+
 /// Render one empty physical line. The arrow-count unit can borrow the
 /// separator and sign cells after the number columns in a narrow gutter.
 pub fn gap_block(id: BlockId, gap: DiffGap, width: usize) -> Result<BufferBlock, ContractError> {
@@ -52,9 +59,8 @@ pub fn gap_block(id: BlockId, gap: DiffGap, width: usize) -> Result<BufferBlock,
         return Err(ContractError("invalid diff gap control"));
     }
     let count = gap.remaining.to_string();
-    let cells = count.len() + 2 * (usize::from(gap.up) + usize::from(gap.down));
-    let left = width.saturating_sub(cells) / 2;
-    let right = (width + 4).saturating_sub(cells + left);
+    let arrows = usize::from(gap.up) + usize::from(gap.down);
+    let (left, right) = gap_padding(width, count.len(), arrows);
     let mut chunk = Vec::new();
     let mut push = |text: String, capture: &str| {
         if !text.is_empty() {
@@ -87,17 +93,22 @@ pub fn gap_block(id: BlockId, gap: DiffGap, width: usize) -> Result<BufferBlock,
                 chunk,
                 priority: 100,
             }],
-            decoration: vec![Decoration {
-                range: TextRange {
-                    start,
-                    end: TextPosition { row: 1, column: 0 },
-                },
-                capture: "ForgeDiffGap".into(),
-                priority: 90,
-            }],
+            decoration: vec![gap_background()],
             ..Default::default()
         },
     })
+}
+
+/// Fill one unnumbered diff control row to the window edge.
+pub(crate) fn gap_background() -> Decoration {
+    Decoration {
+        range: TextRange {
+            start: TextPosition { row: 0, column: 0 },
+            end: TextPosition { row: 1, column: 0 },
+        },
+        capture: "ForgeDiffGap".into(),
+        priority: 90,
+    }
 }
 
 /// Offer syntax as an optional enhancement and retain the diagnostic on failure.

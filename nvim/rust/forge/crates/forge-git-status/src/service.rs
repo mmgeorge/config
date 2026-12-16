@@ -1803,14 +1803,31 @@ impl StatusService {
         let coordinate = match &input.location {
             StatusLocation::Body {
                 block, position, ..
-            } => file
-                .source_row
-                .get(block)
-                .and_then(|source| source.get(position.row)),
+            } => {
+                let source = file.source_row.get(block);
+                if input.action == "open_removed" {
+                    Some(
+                        source
+                            .and_then(|source| {
+                                source
+                                    .removals
+                                    .iter()
+                                    .find(|(column, _)| *column == position.column)
+                            })
+                            .context("inline deletion has no source")?
+                            .1,
+                    )
+                } else {
+                    source
+                        .and_then(|source| source.start)
+                        .map(|mut coordinate| {
+                            coordinate.line += position.row;
+                            coordinate
+                        })
+                }
+            }
             _ => None,
         }
-        .copied()
-        .flatten()
         .unwrap_or(forge_syntax::source::SourceCoordinate {
             side: forge_syntax::source::SourceSide::New,
             line: 0,
@@ -1889,7 +1906,11 @@ impl StatusService {
         } else {
             coordinate.line
         };
-        let column = input.position().column;
+        let column = if input.action == "open_removed" {
+            coordinate.byte_column
+        } else {
+            input.position().column
+        };
         Ok(StatusOpenTarget {
             input,
             id: document.next_id("open")?,

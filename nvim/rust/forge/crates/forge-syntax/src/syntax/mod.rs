@@ -15,6 +15,8 @@ mod cache;
 mod configuration;
 mod context;
 mod diff;
+mod rename;
+pub use rename::{RenameReference, RenameReferences};
 mod extraction;
 pub use diff::{DiffToken, DiffUnit, StatementPair, delimiters_only};
 pub use extraction::ExtractionCandidate;

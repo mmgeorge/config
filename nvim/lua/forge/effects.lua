@@ -65,13 +65,14 @@ function M.apply(session, view, effect)
         and vim.fs.abspath(effect.workspace) == vim.fs.normalize(effect.workspace), "invalid source workspace")
       assert(type(effect.path) == "string" and #effect.path <= 65536, "invalid encoded source path")
       assert(type(effect.source_revision) == "string" and #effect.source_revision <= 256, "invalid source revision")
-      local row = effect.row or 0
-      assert(type(row) == "number" and row >= 0 and row == math.floor(row), "invalid source row")
+      local row, column = effect.row or 0, effect.column or 0
+      assert(type(row) == "number" and row >= 0 and row == math.floor(row)
+        and type(column) == "number" and column >= 0 and column == math.floor(column), "invalid source position")
       local path = vim.base64.decode(effect.path)
       assert(#path > 0 and not path:find("%z"), "invalid source path")
       view.effect[effect.id] = true
       require("forge.source_document").open({ workspace = effect.workspace, path = path,
-        revision = effect.source_revision, line = row + 1, window = view.window, layout = effect.layout,
+        revision = effect.source_revision, line = row + 1, column = column, window = view.window, layout = effect.layout,
         is_current = function()
           return view.active and view.sequence == effect.sequence and session.revision == effect.revision
             and session.status == "Applied" and vim.api.nvim_win_is_valid(view.window)

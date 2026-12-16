@@ -18,6 +18,17 @@ function M.set_extractions(enabled)
 end
 
 ---@return boolean
+function M.hide_rename_references()
+  return vim.uv.fs_stat(markers.path("display", "hide-rename-references") .. ".disabled") == nil
+end
+
+---@param enabled boolean
+---@return boolean
+function M.set_hide_rename_references(enabled)
+  return markers.set(markers.path("display", "hide-rename-references"), "disabled", not enabled)
+end
+
+---@return boolean
 function M.structural()
   return vim.uv.fs_stat(path() .. ".disabled") == nil
 end

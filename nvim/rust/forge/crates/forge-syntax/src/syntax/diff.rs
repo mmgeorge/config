@@ -23,6 +23,8 @@ pub struct DiffUnit<'a> {
     pub subject: &'a str,
     /// A callback's enclosing call and parameter list survive a binding rename.
     pub callback: Option<(&'a str, &'a str)>,
+    /// Adjacent complete comment siblings at this unit's indentation.
+    pub leading_comments: Range<usize>,
     pub lines: Range<usize>,
     pub tokens: Vec<DiffToken<'a>>,
 }
@@ -66,6 +68,82 @@ fn children<'tree, 'source>(
 }
 
 impl ParsedSource {
+    /// Byte columns of the wording in a standalone, single-line comment.
+    pub fn comment_body(&self, row: usize) -> Option<Range<usize>> {
+        let line = self.source_row(row)?;
+        let text = line.trim();
+        let prefix = if text.starts_with("///") || text.starts_with("/**") {
+            3
+        } else if text.starts_with("//") || text.starts_with("/*") {
+            2
+        } else {
+            return None;
+        };
+        let column = line.len() - line.trim_start().len();
+        let start = self.line[row] + column;
+        let end = start + text.len();
+        let node = self.root_node().descendant_for_byte_range(start, end)?;
+        if !matches!(node.kind(), "comment" | "line_comment" | "block_comment")
+            || node.start_byte() != start
+            || node.has_error()
+            || !self
+                .source()
+                .text()
+                .get(end..node.end_byte())?
+                .trim()
+                .is_empty()
+        {
+            return None;
+        }
+        let body = if text.starts_with("/*") {
+            text.strip_suffix("*/")?
+        } else {
+            text
+        };
+        let content = body.get(prefix..)?;
+        let first = column + prefix + content.len() - content.trim_start().len();
+        Some(first..first + content.trim().len())
+    }
+
+    // Only a contiguous run of standalone comments in the owner's sibling list
+    // can travel with it. Rust doc tokens can include the terminating newline.
+    fn leading_comments(&self, node: Node<'_>) -> Range<usize> {
+        let owner = node.start_position();
+        let mut start = owner.row;
+        let Some(indent) = self
+            .source_row(start)
+            .and_then(|line| line.get(..owner.column))
+        else {
+            return start..start;
+        };
+        if !indent.trim().is_empty() {
+            return start..start;
+        }
+        let mut previous = node.prev_sibling();
+        while let Some(comment) = previous {
+            let first = comment.start_position();
+            let last = comment.end_position();
+            if !matches!(comment.kind(), "comment" | "line_comment" | "block_comment")
+                || comment.has_error()
+                || last.row + usize::from(last.column != 0) != start
+                || self
+                    .source_row(first.row)
+                    .and_then(|line| line.get(..first.column))
+                    != Some(indent)
+                || last.column != 0
+                    && !self.source().text()[comment.end_byte()..]
+                        .split('\n')
+                        .next()
+                        .is_some_and(|tail| tail.trim().is_empty())
+            {
+                break;
+            }
+            start = first.row;
+            previous = comment.prev_sibling();
+        }
+        start..owner.row
+    }
+
     /// Align siblings before line matching so a blank line cannot split a
     /// replacement. Never search another function for a missing sibling.
     pub fn statement_pairs(
@@ -73,8 +151,47 @@ impl ParsedSource {
         after: &Self,
         budget: &WorkBudget,
     ) -> Result<Vec<StatementPair>, super::SyntaxError> {
-        let mut pending = vec![(self.root_node(), after.root_node())];
         let mut pairs = Vec::new();
+        self.visit_pairs(after, budget, |a, b, unchanged| {
+            if !unchanged
+                && (a.kind().ends_with("_statement")
+                    || a.kind().ends_with("_declaration")
+                        && a.child_by_field_name("body").is_none())
+                && let (Some(old), Some(new)) = (self.statement_lines(a), after.statement_lines(b))
+            {
+                pairs.push(StatementPair { old, new });
+            }
+        })?;
+        Ok(pairs)
+    }
+
+    /// Match complete adjacent comments by their owners, even after reordering.
+    /// The first line after each range belongs to the owner.
+    pub fn comment_pairs(&self, after: &Self) -> Result<Vec<StatementPair>, super::SyntaxError> {
+        let mut pairs = Vec::new();
+        self.visit_pairs(after, &super::tree::budget(), |a, b, _| {
+            if a.has_error() || b.has_error() {
+                return;
+            }
+            let old = self.leading_comments(a);
+            if old.is_empty() {
+                return;
+            }
+            let new = after.leading_comments(b);
+            if !new.is_empty() {
+                pairs.push(StatementPair { old, new })
+            }
+        })?;
+        Ok(pairs)
+    }
+
+    fn visit_pairs(
+        &self,
+        after: &Self,
+        budget: &WorkBudget,
+        mut visit: impl FnMut(Node<'_>, Node<'_>, bool),
+    ) -> Result<(), super::SyntaxError> {
+        let mut pending = vec![(self.root_node(), after.root_node())];
         while let Some((left, right)) = pending.pop() {
             budget.check().map_err(super::service::stop_error)?;
             let old = children(left, self.source().text(), budget)?;
@@ -83,17 +200,13 @@ impl ParsedSource {
                 let (Some(a), Some(Some(b))) = (child, new.get(&key).copied()) else {
                     continue;
                 };
-                if self.source().text()[a.byte_range()] == after.source().text()[b.byte_range()] {
-                    continue;
+                let unchanged =
+                    self.source().text()[a.byte_range()] == after.source().text()[b.byte_range()];
+                if key.1.is_some() {
+                    visit(a, b, unchanged);
                 }
-                if key.1.is_some()
-                    && (a.kind().ends_with("_statement")
-                        || a.kind().ends_with("_declaration")
-                            && a.child_by_field_name("body").is_none())
-                    && let (Some(old), Some(new)) =
-                        (self.statement_lines(a), after.statement_lines(b))
-                {
-                    pairs.push(StatementPair { old, new });
+                if unchanged {
+                    continue;
                 }
                 if a.start_position().row != a.end_position().row
                     || b.start_position().row != b.end_position().row
@@ -103,7 +216,7 @@ impl ParsedSource {
             }
         }
 
-        Ok(pairs)
+        Ok(())
     }
 
     /// The innermost multiline construct owning a standalone delimiter.
@@ -244,6 +357,7 @@ impl ParsedSource {
                 kind: node.kind_id(),
                 subject,
                 callback: callback(node, source),
+                leading_comments: self.leading_comments(node),
                 lines: first..end,
                 tokens,
             });
@@ -266,7 +380,7 @@ fn punctuation_owner(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-fn callback<'a>(node: Node<'_>, source: &'a str) -> Option<(&'a str, &'a str)> {
+pub(super) fn callback<'a>(node: Node<'_>, source: &'a str) -> Option<(&'a str, &'a str)> {
     let declaration = binding(node)?;
     let name = subject(declaration)?;
     if name.kind() != "identifier" {
@@ -296,6 +410,10 @@ fn callback<'a>(node: Node<'_>, source: &'a str) -> Option<(&'a str, &'a str)> {
 }
 
 fn binding(mut node: Node<'_>) -> Option<Node<'_>> {
+    // Sibling exports share a keyword. Match the declaration inside each one.
+    if node.kind() == "export_statement" {
+        node = node.child_by_field_name("declaration")?;
+    }
     while matches!(
         node.kind(),
         "expression_statement" | "lexical_declaration" | "variable_declaration"

@@ -1,5 +1,6 @@
 mod context;
 mod file_filter;
+mod rename_references;
 mod restore_index;
 mod worktree;
 
@@ -102,11 +103,86 @@ const INLINE: &str = "class Service {\n  dispatch(current: Order, waiting: Item[
 const EXTRACTED: &str = "class Service {\n  dispatch(current: Order, waiting: Item[]) {\n    const handoffs = this.prepareHandoffs(current, waiting)\n    return handoffs\n  }\n  private prepareHandoffs(order: Order, waiting: Item[]) {\n    const result = []\n    for (const shipment of waiting) {\n      const slot = order.slots.find(entry => entry.id === shipment.id)\n      if (!slot) throw new Error('missing slot')\n      result.push(shipment.id)\n    }\n    return result\n  }\n}\n";
 
 #[tokio::test]
-async fn extraction_expands_in_place_and_keeps_the_destination_comparison() {
+async fn opening_inline_removals_uses_the_index_and_keeps_the_worktree_target() {
     use forge_git::test_support::stage_and_commit;
     let (directory, service, _, _) = fixture().await;
     let path = directory.path().join("order.ts");
     fs::write(&path, INLINE).unwrap();
+    stage_and_commit(directory.path(), &["order.ts"], "inline");
+    fs::write(&path, EXTRACTED).unwrap();
+    let (snapshot, _) = service
+        .open_with_view(
+            DocumentId("open-inline".into()),
+            directory.path().to_owned(),
+            forge_diff_view::view::DiffViewOptions {
+                tree_sitter_diff: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let record = file(&snapshot, "order.ts", None);
+    service
+        .demand(input(&snapshot, "order.ts", 1, "demand"))
+        .await
+        .unwrap();
+    let loaded = body(&service, &snapshot, record).await;
+    for (sequence, text, old, new, column) in [
+        (2, "<inline>", 2, 2, "    const handoffs = ".len()),
+        (4, "current", 3, 8, "      const slot = ".len()),
+    ] {
+        let (block, mark) = loaded
+            .block
+            .iter()
+            .find_map(|block| {
+                block
+                    .metadata
+                    .gutter
+                    .iter()
+                    .find(|mark| mark.chunk[0].text == text)
+                    .map(|mark| (block, mark))
+            })
+            .unwrap();
+        let mut location = body_location(record, &loaded, block, 0);
+        let StatusLocation::Body { position, .. } = &mut location else {
+            unreachable!()
+        };
+        *position = mark.position;
+        let removed = service
+            .open_target(captured(
+                &snapshot,
+                location.clone(),
+                sequence,
+                "open_removed",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            (removed.kind, removed.row, removed.column),
+            ("open_source", old, column)
+        );
+        assert!(removed.source_revision.is_some());
+        let current = service
+            .open_target(captured(&snapshot, location, sequence + 1, "open"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (current.kind, current.row, current.column),
+            ("open_file", new, mark.position.column)
+        );
+    }
+}
+
+#[tokio::test]
+async fn extraction_expands_in_place_and_keeps_the_destination_comparison() {
+    use forge_git::test_support::stage_and_commit;
+    let (directory, service, _, _) = fixture().await;
+    let path = directory.path().join("order.ts");
+    let documented = INLINE.replace(
+        "    const handoffs",
+        "    // Validate before dispatch.\n    const handoffs",
+    );
+    fs::write(&path, documented).unwrap();
     stage_and_commit(directory.path(), &["order.ts"], "inline");
     fs::write(&path, format!("{EXTRACTED}const unrelated = 1\n")).unwrap();
     let (snapshot, _) = service
@@ -143,6 +219,10 @@ async fn extraction_expands_in_place_and_keeps_the_destination_comparison() {
             rows(&loaded).contains(&INLINE.lines().nth(2).unwrap()),
             expanded
         );
+        assert_eq!(
+            rows(&loaded).contains(&"    // Validate before dispatch."),
+            expanded
+        );
         let moved = loaded
             .block
             .iter()
@@ -176,7 +256,16 @@ async fn extraction_expands_in_place_and_keeps_the_destination_comparison() {
         assert_eq!(helper.text.row(0), EXTRACTED.lines().nth(5));
         assert_eq!(helper.metadata.gutter[0].chunk[4].text, "+");
         assert_eq!(helper.metadata.gutter[0].chunk.len(), 6);
-        assert_eq!(label.text.row(0), Some("↳ extracted from L3–7"));
+        assert_eq!(label.text.row(0), Some("↳ extracted L3–8"));
+        assert_eq!(
+            label
+                .metadata
+                .decoration
+                .iter()
+                .map(|d| d.capture.as_str())
+                .collect::<Vec<_>>(),
+            ["ForgeDiffGap", "ForgeDiffGapArrow", "ForgeDiffGapCount"]
+        );
         assert!(label.metadata.source_anchor.is_none());
         assert!(label.metadata.target.is_empty());
         assert!(
@@ -192,7 +281,7 @@ async fn extraction_expands_in_place_and_keeps_the_destination_comparison() {
         assert_eq!(
             origin.text.row(0),
             if expanded {
-                INLINE.lines().nth(2)
+                Some("    // Validate before dispatch.")
             } else {
                 EXTRACTED.lines().nth(2)
             }
@@ -2473,6 +2562,7 @@ async fn comparison_inherits_semantic_visibility_from_status() {
     let options = DiffViewOptions {
         compact_context: false,
         tree_sitter_diff: false,
+        hide_rename_references: false,
         hide_delimiter_changes: false,
         disable_extractions: false,
         presentation: DiffPresentation::Semantic,

@@ -14,6 +14,7 @@ A language feature can work in one consumer and silently fail in another, becaus
 | Capability | Source of truth | Result |
 | --- | --- | --- |
 | Native syntax rendering | `forge-syntax/src/syntax/assets.rs` and grammar dependencies | Highlight and injection captures |
+| Enclosing diff context | `query/forge/<language>/diff_context.scm` | Named scopes around changed lines, including TypeScript and TSX type aliases |
 | Source declarations | `query/forge/<language>/declarations.scm` | Named declarations, signature and body ranges, nesting, and visibility |
 | Declaration planning | `query/forge/<language>/design.scm` | Body-free interfaces, imports, fields, and documentation |
 | Complete configuration planning | `ConfigurationFormat::for_path` | Validated configuration with its original text |

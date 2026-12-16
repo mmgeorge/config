@@ -65,6 +65,7 @@ local configuration_field_description = {
   ["sticky-prompt"] = "Keep the opening prompt visible when you scroll past it.",
   ["tree-sitter-diff"] = "Default for new Status views. Match syntax across lines in Full and Semantic bodies. Disable to review formatting line by line.",
   ["diff-extractions"] = "Compare extracted code at its new helper in new Tree-sitter Status views. Expand the call to see the original.",
+  ["hide-rename-references"] = "In new Tree-sitter Status views, highlight the declaration without repeating the rename at each reference in the same file.",
   ["diff-delimiters"] = "Highlight delimiter-only changes in new Status views. Turning this off keeps the rows and staging targets.",
   ["logging"] = "Select None, Error, Warn, Info, or Trace. Info records major operations without verbose instrumentation.",
 }
@@ -678,6 +679,9 @@ function M.open(state, host, resume_state, defaults)
       elseif id == "diff-extractions" then
         local preferences = require("forge.shared.diff_preferences")
         if preferences.set_extractions(not preferences.extractions()) then picker.update(build_spec()) end
+      elseif id == "hide-rename-references" then
+        local preferences = require("forge.shared.diff_preferences")
+        if preferences.set_hide_rename_references(not preferences.hide_rename_references()) then picker.update(build_spec()) end
       elseif id == "logging" then
         return_state = picker.capture_state()
         select_log_level(session_id, status, host, reopen)
@@ -981,6 +985,9 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("system", "diff-extractions", "Display", "Detect extractions", {
               field("diff-extractions", "toggle", require("forge.shared.diff_preferences").extractions(), "Enabled"),
+            }),
+            row("system", "hide-rename-references", "Display", "Hide rename references", {
+              field("hide-rename-references", "toggle", require("forge.shared.diff_preferences").hide_rename_references(), "Enabled"),
             }),
             row("system", "logging", "Debug", "Logging", {
               field("logging", "action", status.level, "Level"),

@@ -2,6 +2,7 @@ local keymaps = require("forge.shared.keymaps")
 local specs = require("forge.shared.command_specs")
 local buffer = require("forge.buffer")
 local gutter = require("forge.gutter")
+local removals = require("forge.inline_removals")
 
 local M = {}
 local window_owner = {}
@@ -39,7 +40,9 @@ local function selected_rows(session, first, last)
       end
     end
     table.sort(concealed, function(left, right) return left.range.start.column < right.range.start.column end)
+    local layout, _, _, deleted = gutter.bounds(session, first + index - 1)
     local function visible_text(start_column, end_column)
+      if deleted then return removals.copy(text:sub(start_column + 1, end_column), deleted, start_column, true) end
       local fragment, column = {}, start_column
       for _, conceal in ipairs(concealed) do
         local start = math.max(column, conceal.range.start.column)
@@ -53,7 +56,6 @@ local function selected_rows(session, first, last)
       fragment[#fragment + 1] = text:sub(column + 1, end_column)
       return table.concat(fragment)
     end
-    local layout = gutter.bounds(session, first + index - 1)
     if layout then
       local fragment, column = {}, 0
       for _, entry in ipairs(layout.insertion) do
@@ -90,7 +92,12 @@ local function source_rows(session, lines, first, column, gaps_only)
   local rows, changed = {}, false
   for index, text in ipairs(lines) do
     local row = first + index - 1
-    local bounds, header = gutter.bounds(session, row)
+    local bounds, header, _, deleted = gutter.bounds(session, row)
+    if deleted then
+      local copied = removals.copy(text, deleted, column, not gaps_only)
+      changed = changed or copied ~= text
+      text = copied
+    end
     if gaps_only and not (bounds and bounds.gap) then
       rows[#rows + 1] = text
     elseif header then
@@ -251,6 +258,7 @@ function M.attach(session, options)
   local handler = vim.tbl_extend("force", {
     toggle = function()
       if options.toggle_thread and options.toggle_thread() then return end
+      if options.toggle_extraction and options.toggle_extraction() then return end
       local notified = false
       require("forge.nodes").toggle_heading(session, vim.api.nvim_get_current_win(), {
         before_toggle = function(identity, opening)

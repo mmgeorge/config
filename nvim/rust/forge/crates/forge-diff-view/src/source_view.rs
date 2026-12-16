@@ -177,6 +177,14 @@ impl SourceViewCursor {
         }
     }
 
+    /// Share the file's reference analysis across rebuilt Full cursors.
+    pub(crate) fn hide_rename_references(
+        &mut self,
+        renames: Arc<forge_diff::rename::RenameComparison>,
+    ) {
+        self.cursor.hide_rename_references(renames);
+    }
+
     /// Return a bounded batch, retaining continuation when a filtered batch is empty.
     /// Limits bound source work per call rather than the total accessible content.
     pub fn next_rows(&mut self, limits: ChunkLimits) -> DisplayChunk {

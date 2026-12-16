@@ -37,7 +37,7 @@ pub enum DiffCapabilities {
 }
 
 /// Independent controls published with the corresponding buffer contents.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DiffViewOptions {
     /// Limit unchanged source to three lines on either side of edits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -45,6 +45,9 @@ pub struct DiffViewOptions {
     /// Use complete syntax units for cross-line comparisons in inline source views.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tree_sitter_diff: bool,
+    /// Neutral display for references to a renamed declaration in the same file.
+    #[serde(default = "enabled_default", skip_serializing_if = "is_enabled")]
+    pub hide_rename_references: bool,
     /// Suppress delimiter-only emphasis without changing hunk membership.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_delimiter_changes: bool,
@@ -53,6 +56,30 @@ pub struct DiffViewOptions {
     pub disable_extractions: bool,
     pub visibility: DiffVisibility,
     pub presentation: DiffPresentation,
+}
+
+impl DiffViewOptions {
+    /// Initialize a document's display preferences for its available presentations.
+    fn new(capabilities: DiffCapabilities, visibility: DiffVisibility) -> Self {
+        Self {
+            compact_context: false,
+            tree_sitter_diff: false,
+            hide_rename_references: enabled_default(),
+            hide_delimiter_changes: false,
+            disable_extractions: false,
+            visibility,
+            presentation: match capabilities {
+                DiffCapabilities::Source => DiffPresentation::Full,
+                DiffCapabilities::SemanticOnly => DiffPresentation::Semantic,
+            },
+        }
+    }
+}
+
+impl Default for DiffViewOptions {
+    fn default() -> Self {
+        Self::new(DiffCapabilities::Source, DiffVisibility::All)
+    }
 }
 
 /// Shared Normal-mode actions, mapped by the editor to ov and ox.
@@ -92,17 +119,7 @@ pub struct DiffViewState {
 impl DiffViewState {
     /// Initialize source documents in Full and declaration-only documents in Semantic.
     pub fn new(capabilities: DiffCapabilities, visibility: DiffVisibility) -> Self {
-        let options = DiffViewOptions {
-            compact_context: false,
-            tree_sitter_diff: false,
-            hide_delimiter_changes: false,
-            disable_extractions: false,
-            visibility,
-            presentation: match capabilities {
-                DiffCapabilities::Source => DiffPresentation::Full,
-                DiffCapabilities::SemanticOnly => DiffPresentation::Semantic,
-            },
-        };
+        let options = DiffViewOptions::new(capabilities, visibility);
         Self {
             capabilities,
             committed: options,
@@ -191,4 +208,14 @@ impl DiffViewState {
         self.requested.options = self.committed;
         true
     }
+}
+
+/// Enable the preference for callers that omit the field.
+fn enabled_default() -> bool {
+    true
+}
+
+/// Keep explicit opt-outs in serialized view updates.
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
 }

@@ -93,6 +93,24 @@ function M.reveal(owner, block, offset)
   return true
 end
 
+-- Keep the file available for the import toggle, but omit a hunk heading
+-- when all of its source rows are hidden imports.
+local function import_hunk(source, record, last)
+  local heading = source.block[record.owner]
+  if not heading.hunk_header or not heading.hunk_header[record.fold.start.row] then return false end
+  local index, first = source.sequence:position(record.owner)
+  first = first + heading.row_count
+  local found = false
+  while first < last do
+    index = index + 1
+    local entry = source.sequence:at(index).entry
+    if entry.metadata.import_row then found = true
+    elseif entry.row_count > 0 and not entry.hunk_gap then return false end
+    first = first + entry.row_count
+  end
+  return found
+end
+
 local function project(owner)
   local source = owner.source
   local hidden, ranges = {}, {}
@@ -106,7 +124,9 @@ local function project(owner)
       if closed == nil then closed = record.fold.closed end
     end
     ranges[id] = { first = first, last = last, closed = closed, record = record }
-    if closed and first + 1 < last then hidden[#hidden + 1] = { first = first + 1, last = last } end
+    if not owner.choice[show_imports] and import_hunk(source, record, last) then
+      hidden[#hidden + 1] = { first = first, last = last }
+    elseif closed and first + 1 < last then hidden[#hidden + 1] = { first = first + 1, last = last } end
     cooperative.checkpoint()
   end
   table.sort(hidden, function(left, right) return left.first < right.first end)
@@ -280,6 +300,9 @@ local function project(owner)
           if text == entry.text then text = vim.list_slice(text) end
           text[fold.start.row + 1] = text[fold.start.row + 1] .. fold.collapsed_suffix
         end
+      end
+      if owner.inline_removals and metadata.source_anchor then
+        text = require("forge.inline_removals").project(text, metadata)
       end
       projected = { id = item.id, text = text, metadata = metadata }
     end

@@ -7,6 +7,7 @@ pub struct ExtractionCandidate<'a> {
     pub original: DiffUnit<'a>,
     pub call: usize,
     pub expression: Range<usize>,
+    pub original_column: usize,
     pub destination: DiffUnit<'a>,
     pub arguments: HashMap<&'a str, &'a str>,
 }
@@ -253,6 +254,7 @@ impl ParsedSource {
                     original: self.diff_units(original.byte_range())?.pop()?,
                     call: call_line,
                     expression: call.start_position().column..call.end_position().column,
+                    original_column: previous.start_position().column,
                     destination: after.diff_units(method.byte_range())?.pop()?,
                     arguments,
                 })

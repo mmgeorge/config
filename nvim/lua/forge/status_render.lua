@@ -734,6 +734,7 @@ function M.open(document, options)
     preserve_view = true, retain_removed_position = true,
   }))
   session.file, session.body_owner, session.root, session.commit = {}, {}, Sequence.new(), {}
+  session.inline_removals = true
   session.presentation, session.width = { pr = { state = "fetching" }, about = { state = "none" } }, 80
   session.publication_revision = 0
   session.position_policy = require("forge.views.status.position")
@@ -783,6 +784,7 @@ local function bulk_snapshot(session, snapshot, started, checkpoint)
   local buffer_started = vim.uv.hrtime()
   local projection = require("forge.node_projection")
   local owner = projection.new(buffer.fragment(source, true))
+  owner.inline_removals = session.inline_removals
   if session.projection then owner.choice = vim.tbl_extend("force", {}, session.projection.choice) end
   local visible, mapping = projection.render(owner)
   owner.blocks, owner.mapping = visible.block, mapping
@@ -1170,6 +1172,9 @@ function M.locate(session, row, column)
   local node = source_row and session.sequence.node[source_row.block] or session.sequence:locate(row)
   if not node then return nil end
   local _, start = session.sequence:position(node.id)
+  local displayed = source_row and source_row.position.row or row - start
+  local removal
+  column, removal = require("forge.inline_removals").source(node.entry.metadata, displayed, column)
   local relative = require("forge.node_projection").source_position(session, node.id,
     source_row and source_row.position or {row=row-start,column=column}).row
   local source = session.source_entry[node.id] or node.entry
@@ -1193,7 +1198,7 @@ function M.locate(session, row, column)
     target = semantic.kind == "file" and file_key(semantic.id) or semantic.kind == "context" and ("status:context:" .. semantic.role)
       or "section:" .. semantic.section
   end
-  return { block = node.id, position = { row = relative, column = column }, target = target, location = semantic }
+  return { block = node.id, position = { row = relative, column = column }, target = target, location = semantic, removal = removal }
 end
 
 ---@param session ForgeStatusReplica

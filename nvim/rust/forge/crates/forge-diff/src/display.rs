@@ -245,6 +245,7 @@ pub struct DisplayCursor {
     inline_replacements: bool,
     blank_run: Option<(RowKind, Range<usize>, bool)>,
     syntax_pair: Option<[HighlightedSource; 2]>,
+    renames: Option<Arc<crate::rename::RenameComparison>>,
     syntax_scope: Option<Arc<crate::semantic_view::SourceComparison>>,
     structural_rows: Option<(RawHunkId, Option<Vec<LineComparison>>)>,
     context: usize,
@@ -648,6 +649,7 @@ impl DisplayCursor {
             inline_replacements: false,
             blank_run: None,
             syntax_pair: None,
+            renames: None,
             syntax_scope: None,
             structural_rows: None,
             context,
@@ -722,6 +724,11 @@ impl DisplayCursor {
     ) {
         self.syntax_scope = scope;
         self.syntax_pair = Some([before.clone(), after.clone()]);
+    }
+
+    /// Suppress matching reference edits using the current file's parse trees.
+    pub fn hide_rename_references(&mut self, renames: Arc<crate::rename::RenameComparison>) {
+        self.renames = Some(renames);
     }
 
     /// Emit bounded batches while allowing one complete source line beyond the byte target.
@@ -999,14 +1006,19 @@ impl DisplayCursor {
                 .as_ref()
                 .is_none_or(|(id, _)| *id != identity)
             {
-                let rows = crate::structural::compare(
+                let mut rows = crate::structural::compare(
                     &self.diff,
                     self.raw_index,
                     before,
                     after,
                     self.syntax_scope.as_deref(),
-                )
-                .filter(|rows| {
+                );
+                if let Some(cache) = &self.renames
+                    && self.inline_replacements
+                {
+                    cache.apply(&self.diff, self.raw_index, before, after, &mut rows);
+                }
+                let rows = rows.filter(|rows| {
                     rows.iter().all(|row| {
                         row.spans.len() + row.inline.as_ref().map_or(0, Vec::len) < decoration_limit
                     })

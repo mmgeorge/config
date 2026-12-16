@@ -83,6 +83,7 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
   local original = projection_owner.source
   local fragment = buffer.fragment(source, true)
   local candidate = projection.new(fragment)
+  candidate.inline_removals = projection_owner.inline_removals
   candidate.choice = projection_owner.choice
   local visible, mapping = projection.render(candidate)
   local source_patch = patch(original, source.block, plan.bands,

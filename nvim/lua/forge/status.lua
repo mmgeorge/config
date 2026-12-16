@@ -456,14 +456,34 @@ local function source_control(state, view, identity, action, gap, done)
       revision = model.body.revision, block = identity, position = { row = row, column = 0 }, target = target and target.id },
   })
   request(state, { operation = gap and "expand_gap" or "source_section", input = captured, gap = gap }, function(delivery, failure)
-    if not state.active and done then done(false) return end
+    if not state.active then
+      if done then done(false) end
+      return
+    end
     if failure or not delivery then
       notice(failure or "Missing source control delivery")
       if done then done(false) end
       return
     end
+    -- A collapse removes the selected original row. Follow its call only if
+    -- the user is still on that original when the response arrives.
+    local destination
+    if action == "toggle_extraction" and view.active and view.window == vim.api.nvim_get_current_win()
+      and vim.api.nvim_win_get_buf(view.window) == replica.buffer then
+      local cursor = vim.api.nvim_win_get_cursor(view.window)
+      local located = buffer.locate(replica, cursor[1] - 1, cursor[2])
+      local current = located and model.body and model.body.block[located.block]
+      local link = current and current.metadata.extraction_target
+      if type(link) == "table" and link.block == identity and current.metadata.source_anchor then destination = link end
+    end
     local result = buffer.apply_body(replica, delivery)
-    if result.kind == "Applied" then state.done[file] = delivery.more ~= true end
+    if result.kind == "Applied" then
+      state.done[file] = delivery.more ~= true
+      if destination then
+        buffer.reveal_line(replica, view.window, { file = file, generation = model.record.generation,
+          revision = replica.file[file].body.revision, block = identity, position = destination.position }, 0)
+      end
+    end
     if done then done(result.kind == "Applied") end
   end)
   return true
@@ -491,7 +511,8 @@ function M.flush_diff_controls(state)
   if not window then return false end
   local view = view_for(state, window)
   local action
-  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context", "toggle_tree_sitter_diff" }) do
+  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context",
+    "toggle_tree_sitter_diff", "toggle_rename_references" }) do
     if state.diff_pending and state.diff_pending[candidate] then action = candidate state.diff_pending[candidate] = nil break end
   end
   if action then
@@ -1098,24 +1119,31 @@ function M.action(state, action, visual)
     return
   end
   local window = vim.api.nvim_get_current_win()
+  local removed_offset
   if action == "discard" and drop_stashes(state, window, visual, true) then return end
-  if (action == "open" or action == "goto_extraction") and not visual then
+  if (action == "open" or action == "goto_extraction" or action == "toggle_extraction") and not visual then
     local cursor = vim.api.nvim_win_get_cursor(window)
     local located = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
     local location = located and located.location
     local file = location and location.kind == "body" and state.replica.file[location.file]
     local origin = file and file.body and file.body.block[location.block]
     local link = origin and origin.metadata.extraction_target
-    if type(link) == "table" then
-      if action == "goto_extraction" or not origin.metadata.source_anchor then
-        if file.body.block[link.block] then
-          reveal_extraction(state, window, location, link, file.body.revision)
-        else
-          state.extraction_jump = { window = window, location = location, destination = link, cursor = cursor }
-          M.demand(state)
-        end
+    local anchor = origin and origin.metadata.source_anchor
+    if action == "toggle_extraction" then
+      if type(link) ~= "table" or type(anchor) ~= "table" then return false end
+      local call = type(anchor.after) == "table" and location.block or link.block
+      source_control(state, view_for(state, window), call, action)
+      return true
+    end
+    if located and located.removal then
+      removed_offset = link and 0 or cursor[2] - located.removal.first
+    end
+    if type(link) == "table" and (action == "goto_extraction" or not anchor) then
+      if file.body.block[link.block] then
+        reveal_extraction(state, window, location, link, file.body.revision)
       else
-        source_control(state, view_for(state, window), location.block, "toggle_extraction")
+        state.extraction_jump = { window = window, location = location, destination = link, cursor = cursor }
+        M.demand(state)
       end
       return
     elseif action == "goto_extraction" then
@@ -1171,11 +1199,13 @@ function M.action(state, action, visual)
     return
   end
   if action == "open" then
+    if removed_offset then captured.action = "open_removed" end
     local file = captured.location.kind == "file" and state.replica.file[captured.location.id]
     local function open()
       request(state, { operation = "open_target", input = captured }, function(effect, request_failure)
         if request_failure or not effect then notice(request_failure or "Missing file target") return end
         if effect.kind == "open_file" or effect.kind == "open_source" then
+          if removed_offset then effect.column = effect.column + removed_offset end
           effect.layout = require("forge.infra.config").options.status_open_target == "buffer" and "current" or "tab"
         end
         buffer.apply_effect(state.replica, view, effect)
@@ -1544,6 +1574,7 @@ function M.open(options)
     toggle_context = function() M.toggle_diff(state, "toggle_context") end,
     goto_extraction = function() M.action(state, "goto_extraction") end,
     toggle_tree_sitter_diff = function() M.toggle_diff(state, "toggle_tree_sitter_diff") end,
+    toggle_rename_references = function() M.toggle_diff(state, "toggle_rename_references") end,
   }
   for _, action in ipairs({ "stash_activate", "stash_save", "stash_new", "stash_apply", "stash_pop", "stash_drop", "stash_restore" }) do
     handler[action] = function(visual) M.stash_action(state, action, visual) end
@@ -1621,6 +1652,7 @@ function M.open(options)
       return state.diff_questions and require("forge.draft_comments").toggle_thread_fold(
         state.replica.buffer, vim.api.nvim_get_current_win())
     end,
+    toggle_extraction = function() return M.action(state, "toggle_extraction") end,
     keymaps = options.keymaps, handler = vim.tbl_extend("force", handler, options.handler or {}), changed = function(identity, closed)
       local source = identity and state.replica.source_entry[identity]
       if source and source.metadata and source.metadata.section and #source.metadata.section > 0 then
@@ -1667,9 +1699,11 @@ function M.open(options)
   local preferences = require("forge.shared.diff_preferences")
   local structural, delimiters = preferences.structural(), preferences.delimiters()
   local extractions = preferences.extractions()
-  if structural or not delimiters or not extractions then
+  local hide_references = preferences.hide_rename_references()
+  if structural or not delimiters or not extractions or not hide_references then
     opening.diff_view = { presentation = "full", visibility = "all", tree_sitter_diff = structural,
       hide_delimiter_changes = not delimiters or nil, disable_extractions = not extractions or nil }
+    if not hide_references then opening.diff_view.hide_rename_references = false end
   end
   if options.comparison then
     opening.operation = "comparison"

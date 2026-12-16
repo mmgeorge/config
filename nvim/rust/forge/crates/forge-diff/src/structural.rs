@@ -41,13 +41,32 @@ pub fn compare(
     let (old, new) = hunk_lines(diff, index, policy).ok()?;
     policy.validate(&old, &new).ok()?;
     let hunk = &diff.hunks()[index];
+    let mut remaining = policy.output_spans;
+    if scope.is_none()
+        && old.len() == 1
+        && new.len() == 1
+        && let Some(comparison) = comment_line(
+            before,
+            after,
+            hunk.old_lines.start,
+            hunk.new_lines.start,
+            &mut remaining,
+        )
+    {
+        return Some(vec![
+            LineComparison {
+                inline: Some(Vec::new()),
+                ..Default::default()
+            },
+            comparison,
+        ]);
+    }
     let left = before.diff_units(hunk.old_bytes.clone())?;
     let right = after.diff_units(hunk.new_bytes.clone())?;
     let mut rows = vec![LineComparison::default(); old.len() + new.len()];
     let (removed, added) = rows.split_at_mut(old.len());
     let mut next = 0;
     let mut matched = false;
-    let mut remaining = policy.output_spans;
     for a in &left {
         if a.subject.is_empty() {
             continue;
@@ -112,8 +131,189 @@ pub fn compare(
             .position(|row| row.inline.is_some())
             .map(|offset| a.lines.start + offset);
         matched = true;
+        if scope.is_none()
+            && !a.leading_comments.is_empty()
+            && !b.leading_comments.is_empty()
+            && a.leading_comments.start >= hunk.old_lines.start
+            && b.leading_comments.start >= hunk.new_lines.start
+        {
+            for (left, right) in a.leading_comments.clone().zip(b.leading_comments.clone()) {
+                let comparison =
+                    comment_line(before, after, left, right, &mut remaining).or_else(|| {
+                        moved_line(
+                            before.source_row(left)?,
+                            after.source_row(right)?,
+                            left,
+                            right,
+                            &mut remaining,
+                        )
+                    })?;
+                removed[left - hunk.old_lines.start].inline = Some(Vec::new());
+                added[right - hunk.new_lines.start] = comparison;
+            }
+        }
     }
     matched.then_some(rows)
+}
+
+/// Compare comments at a moved owner's destination. Both original edits remain
+/// independently addressable while the owner itself is visible at both sites.
+pub fn moved_comments(
+    diff: &RawDiff,
+    before: &HighlightedSource,
+    after: &HighlightedSource,
+) -> std::collections::BTreeMap<usize, LineComparison> {
+    let mut output = std::collections::BTreeMap::new();
+    if before.language() != after.language()
+        || before.source_identity() != diff.source().old.identity()
+        || after.source_identity() != diff.source().new.identity()
+        || diff.hunks().len() < 2
+    {
+        return output;
+    }
+    let Ok(pairs) = before.comment_pairs(after) else {
+        return output;
+    };
+    for pair in pairs {
+        let old = diff
+            .hunks()
+            .partition_point(|h| h.old_lines.end <= pair.old.start);
+        let new = diff
+            .hunks()
+            .partition_point(|h| h.new_lines.end <= pair.new.start);
+        if old != new
+            && diff.hunks().get(old).is_some_and(|h| {
+                h.old_lines.contains(&pair.old.start) && h.old_lines.contains(&pair.old.end)
+            })
+            && diff.hunks().get(new).is_some_and(|h| {
+                h.new_lines.contains(&pair.new.start) && h.new_lines.contains(&pair.new.end)
+            })
+        {
+            let mut remaining = IntralinePolicy::default().output_spans;
+            compare_comments(
+                before,
+                after,
+                pair.old,
+                pair.new,
+                &mut remaining,
+                &mut output,
+            );
+        }
+    }
+    output
+}
+
+/// Compare corresponding comment lines independently of the owning code.
+pub(crate) fn compare_comments(
+    before: &HighlightedSource,
+    after: &HighlightedSource,
+    old: Range<usize>,
+    new: Range<usize>,
+    remaining: &mut usize,
+    output: &mut std::collections::BTreeMap<usize, LineComparison>,
+) {
+    for (left, right) in old.zip(new) {
+        let Some(original) = before.source_row(left) else {
+            continue;
+        };
+        let Some(current) = after.source_row(right) else {
+            continue;
+        };
+        let Some(comparison) = comment_line(before, after, left, right, remaining)
+            .or_else(|| moved_line(original, current, left, right, remaining))
+        else {
+            continue;
+        };
+        output.insert(right, comparison);
+    }
+}
+
+fn comment_line(
+    before: &HighlightedSource,
+    after: &HighlightedSource,
+    left: usize,
+    right: usize,
+    remaining: &mut usize,
+) -> Option<LineComparison> {
+    let old = before.comment_body(left)?;
+    let new = after.comment_body(right)?;
+    compare_fragments(
+        (before.source_row(left)?.get(old.clone())?, old.start),
+        (after.source_row(right)?.get(new.clone())?, new.start),
+        left,
+        right,
+        remaining,
+    )
+}
+
+/// Compare moved content in the new line's indentation and byte coordinates.
+pub(crate) fn moved_line(
+    original: &str,
+    current: &str,
+    old: usize,
+    line: usize,
+    remaining: &mut usize,
+) -> Option<LineComparison> {
+    let trimmed = current.trim_start();
+    let old_indent = original.len() - original.trim_start().len();
+    let original = original.trim_start();
+    let indent = current.len() - trimmed.len();
+    compare_fragments(
+        (original, old_indent),
+        (trimmed, indent),
+        old,
+        line,
+        remaining,
+    )
+}
+
+fn compare_fragments(
+    (original, old_indent): (&str, usize),
+    (trimmed, indent): (&str, usize),
+    old: usize,
+    line: usize,
+    remaining: &mut usize,
+) -> Option<LineComparison> {
+    IntralinePolicy::default()
+        .validate(&[original], &[trimmed])
+        .ok()?;
+    let mut spans = Vec::new();
+    let mut removed = Vec::new();
+    crate::intraline::compare_tokens(
+        original,
+        trimmed,
+        remaining,
+        &mut Vec::new(),
+        &mut spans,
+        Some(&mut removed),
+    )
+    .ok()?;
+    for part in &mut removed {
+        part.column += indent;
+        part.old_line = Some(old);
+        part.old_column += old_indent;
+    }
+    for range in &mut spans {
+        range.start += indent;
+        range.end += indent;
+    }
+    let change = match (removed.is_empty(), spans.is_empty()) {
+        (true, true) => Change::Preserved,
+        (true, false) => Change::Insertion,
+        (false, true) => Change::Deletion,
+        (false, false) => Change::Substitution,
+    };
+    Some(LineComparison {
+        counterpart: Some(old),
+        spans,
+        inline: Some(removed),
+        structural: Some(StructuralRow {
+            old: old..old + 1,
+            new: line..line + 1,
+            change,
+        }),
+        ..Default::default()
+    })
 }
 
 fn mark_delimiters(
@@ -236,6 +436,8 @@ fn project<'source>(
             let row = &mut rows[new.row - b.lines.start];
             row.inline.get_or_insert_default().push(InlineRemoval {
                 column: new.columns.start,
+                old_line: Some(old.row),
+                old_column: old.columns.start,
                 text: removed.to_owned(),
             });
             row.spans
@@ -284,7 +486,12 @@ fn project<'source>(
             rows[row - b.lines.start]
                 .inline
                 .get_or_insert_default()
-                .push(InlineRemoval { column, text });
+                .push(InlineRemoval {
+                    column,
+                    text,
+                    old_line: Some(first.row),
+                    old_column: first.columns.start,
+                });
         }
         for group in b.tokens[start..end].chunk_by(|l, r| l.row == r.row) {
             *remaining = remaining.checked_sub(1)?;

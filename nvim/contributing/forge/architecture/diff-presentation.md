@@ -124,16 +124,44 @@ a unique match on the callee and callback parameters can pair renamed
 bindings. The presenter preserves shared camelCase and snake_case suffixes
 and compares punctuation with its enclosing call or field.
 
+In Full / All, **Hide rename references** uses both complete syntax trees
+for TypeScript, TSX and Rust. `forge-syntax` pairs lexical scopes by owner
+and matches unchanged names first. Among the remaining declarations it
+requires a unique match by kind and definition with the name removed.
+Recursive type names and the callback match above can survive an edit.
+It resolves each use separately on both sides, distinguishing type, value
+and member names. Unknown receivers, ambiguous bindings, shorthand keys,
+macro bodies and files with parse errors keep their ordinary diff.
+
+`forge-diff` caches the resolved byte ranges for the exact source pair.
+They guide line alignment within each raw hunk. When paired rows use the
+same renamed declarations in the same order, the presenter compares the
+source between those uses. A row with no remaining change gets context
+styling and keeps its Git coordinates. The toggle rebuilds retained pages
+without changing the raw edits, selection boundaries or hunk counts.
+
+For statements and declarations, `forge-syntax` walks preceding comment
+siblings until it encounters a gap, a different indentation or another node.
+Only complete standalone comments qualify. The presenter compares attached
+comments independently of a matched statement and at the destination of
+a reordered owner. A visible deletion keeps its comment. A collapsed
+extraction includes a deleted comment in its source range only when the
+original edit contains it or a separate adjacent edit deletes just that run.
+
 In Full / All, `forge-syntax` finds a multiline binding replaced by a call
-to a new sibling helper. `forge-diff` requires two exclusive edits and
+to a new sibling helper. `forge-diff` requires exclusive edits and
 aligns syntax leaves after mapping simple parameters to arguments. Most
 content leaves must survive, with complete matching nodes on two distinct
 lines on both sides. Ambiguity preserves the ordinary display.
 `SourceDiffProjection` retains the result across pages. It substitutes a
-virtual `<inline>` at the call and compares moved lines at the helper.
+selectable `<inline>` at the call and compares moved lines at the helper.
+Paired standalone line and single-line block comments compare their wording
+in the original byte coordinates, leaving comment delimiters unhighlighted.
 The extraction label occupies its own unnumbered text block before the
-first documentation line or signature. It has a navigation link and no Git
-target. Blank runs in a helper retain their addition background only between
+first attached documentation line or signature. Its arrow aligns with a
+one-way gap for the same number of lines. Its arrow, text, background
+and per-window focus reuse the gap highlights. It has a navigation link and
+no Git target. Blank runs in a helper retain their addition background only between
 two rows that still display as additions after matching. The presenter keeps
 the original source coordinates for actions. Expansion
 belongs to the exact source pair and leaves the helper comparison intact.
@@ -176,7 +204,10 @@ whole. Plan Review can supply a
 known signature pair directly. Exceeding 256 spans discards emphasis for
 the whole replacement. Matched rows belong to the modification filter.
 Status combines them in Full/All, placing removed text at the matching
-new-side byte offset in a virtual gutter chunk. When spans are unavailable,
+new-side byte offset in a gutter chunk. The Status editor projects these
+chunks into selectable text while retaining the source blocks for actions.
+Full and Semantic views mark syntax-recognized imports for the same local
+visibility toggle. When spans are unavailable,
 both rows remain accessible. Scoped views using line matching and side-specific review actions
 keep separate rows. Raw hunk identities and Git totals stay unchanged.
 

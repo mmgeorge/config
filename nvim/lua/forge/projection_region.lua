@@ -63,6 +63,7 @@ function M.replace(session, before, after, trailing, file, retained_source, cont
   end
   local replacement = retained_source or buffer.fragment({ document = source.document, revision = source.revision, block = after }, true)
   local local_owner = projection.new(replacement)
+  local_owner.inline_removals = owner.inline_removals
   local_owner.choice = owner.choice
   local visible, mapping = projection.render(local_owner)
   local hidden = file and not session.sequence.node[file]

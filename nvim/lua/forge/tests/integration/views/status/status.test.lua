@@ -2008,7 +2008,7 @@ local function open_revision_status()
         callback({
           id = "open-source-" .. target, kind = "open_source", document = params.input.document,
           revision = params.input.revision, view = params.input.view, sequence = params.input.sequence,
-          workspace = root, path = vim.base64.encode(path), source_revision = "abc1234", row = 1,
+          workspace = root, path = vim.base64.encode(path), source_revision = "abc1234", row = 1, column = 4,
         })
       elseif target == "a-added" or target == "b-deleted" then
         local path = target == "a-added" and "a.txt" or "b.txt"
@@ -2074,6 +2074,7 @@ T["file_revision"] = function()
   end, "open on unstaged deleted line did not open a revision buffer",
     { context = function() return table.concat(captured_notifications:messages(), "\n") end })
   local index_buf = assert_revision_buffer("FileRevision://a.txt@abc1234", "old a.txt")
+  eq(vim.api.nvim_win_get_cursor(0), { 2, 4 })
   assert(
     vim.wo.winbar:find("a.txt @ abc1234", 1, true) ~= nil,
     "revision winbar header missing: " .. vim.wo.winbar
@@ -2372,11 +2373,10 @@ T["diff_controls"] = function()
   wait_until(function() return #controls == 4 and not state.request_active end,
     "visibility control did not apply the full view of every item", { context = notice_text })
   text = table.concat(vim.api.nvim_buf_get_lines(state.replica.buffer, 0, -1, true), "\n")
-  assert(text:find("private_after", 1, true) and not text:find("private_before", 1, true), text)
+  assert(text:find("private_beforeprivate_after", 1, true), text)
   local marks = vim.api.nvim_buf_get_extmarks(state.replica.buffer, -1, 0, -1, { details = true })
   assert(vim.iter(marks):any(function(mark)
-    local chunks = mark[4].virt_text
-    return chunks and chunks[1][1] == "private_before" and chunks[1][2] == "ForgeInlineRemovedText"
+    return mark[4].hl_group == "ForgeInlineRemovedText" and mark[4].end_col == mark[3] + #"private_before"
   end), "missing inline deletion after restoring Full/All")
   notices:assert_none()
   status.close(state)
@@ -2688,7 +2688,7 @@ local function review_status(section, lines, comparison)
       item:reply(snapshot)
     elseif params.operation == "input" or params.operation == "review" or params.operation == "refresh" or params.operation == "demand"
       or params.operation == "source_section" or params.operation == "expand_gap" or params.operation == "restore_branch_index" or params.operation == "filter_files"
-      or params.operation == "diff_view" then
+      or params.operation == "diff_view" or params.operation == "open_target" then
       pending[params.operation] = item
     elseif params.operation == "stash_list" then item:reply({})
     else item:reply(nil) end
@@ -2752,7 +2752,7 @@ T["an extraction jump cannot override subsequent cursor movement"] = function()
   eq(vim.api.nvim_get_current_line(), "consume(value)")
 end
 
-T["Enter expands an extraction and gd visits the helper"] = function()
+T["Enter opens the current call and gd visits the helper"] = function()
   local state, take, go = review_status("unstaged", nil, true)
   local delivery = review_body(state.document, 1, { "const handoffs = this.prepare()", "private prepare() {" })
   delivery.snapshot.block[1].metadata.extraction_target = { block = delivery.snapshot.block[2].id, position = { row = 0, column = 0 } }
@@ -2762,15 +2762,108 @@ T["Enter expands an extraction and gd visits the helper"] = function()
   wait_until(function() return vim.api.nvim_get_current_line() == "private prepare() {" end, "helper jump")
   go("const handoffs")
   keymap.invoke("<CR>")
-  local input = take("source_section").spec.params.input
-  eq(input.action, "toggle_extraction")
+  local input = take("open_target").spec.params.input
+  eq(input.action, "open")
   eq(input.location.block, delivery.snapshot.block[1].id)
+end
+
+T["Tab toggles an extraction from the call and each expanded deletion"] = function()
+  local state, take, go = review_status("unstaged", nil, true)
+  local call = "const handoffs = this.prepare()"
+  local function body(revision, expanded)
+    local delivery = review_body(state.document, 1, expanded
+      and { "// Validate", "const handoffs = map()", "})", call, "next()" } or { call, "next()" })
+    delivery.snapshot.revision = revision
+    local rows = delivery.snapshot.block
+    local index = expanded and 4 or 1
+    rows[index].id = "call"
+    rows[index].metadata.extraction_target = { block = "helper", position = { row = 0, column = 0 } }
+    for i = 1, index - 1 do
+      rows[i].metadata.source_anchor = { owner = "old", before = { start = i, ["end"] = i + 1 } }
+      rows[i].metadata.extraction_target = { block = "call", position = { row = 0, column = #"const handoffs = " } }
+    end
+    return delivery
+  end
+  eq(require("forge.status_render").apply_body(state.replica, body(1, false), true).kind, "Applied")
+  local revision = 1
+  local function toggle(text, column, expand)
+    go(text, column)
+    keymap.invoke("<Tab>")
+    local item = take("source_section")
+    eq(item.spec.params.input.action, "toggle_extraction")
+    eq(item.spec.params.input.location.block, "call")
+    revision = revision + 1
+    item:reply(body(revision, expand))
+    wait_until(function() return state.replica.file[1].body.revision == revision end, "extraction update")
+    eq(vim.api.nvim_get_current_line(), call)
+  end
+  for i, text in ipairs({ call, "// Validate", "map()", "})" }) do
+    toggle(call, i == 1 and 0 or #call - 1, true)
+    toggle(text, 1, false)
+  end
+end
+
+T["Full diff keeps imports hidden until toggled and remembers the choice on updates"] = function()
+  local state = review_status("unstaged", nil, true)
+  local function publish(revision)
+    local delivery = review_body(state.document, 1, { "@@ +1 -0", "import { foo } from 'foo'", "foo()" })
+    delivery.snapshot.revision = revision
+    local heading, import = delivery.snapshot.block[1], delivery.snapshot.block[2]
+    heading.metadata.fold = { { id = heading.id, start = { row = 0, column = 0 },
+      ["end"] = { block = import.id, position = { row = 1, column = 0 } }, closed = false } }
+    import.metadata.import_row = true
+    eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  end
+  local function visible()
+    local shown = buffer.find_row(state.replica.buffer, "import { foo }") ~= nil
+    eq(buffer.find_row(state.replica.buffer, "@@ +1 -0") ~= nil, shown)
+    assert(buffer.find_row(state.replica.buffer, "foo()"))
+    return shown
+  end
+  publish(1)
+  eq(visible(), false)
+  keymap.invoke("<leader>i")
+  eq(visible(), true)
+  publish(2)
+  eq(visible(), true)
+  keymap.invoke("<leader>i")
+  eq(visible(), false)
+end
+
+T["extraction caption follows gap colors and cursor focus without covering its text"] = function()
+  vim.o.columns, vim.o.lines = 96, 22
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local state, _, go = review_status("unstaged", nil, true)
+  require("forge.infra.highlights").setup()
+  local caption = "↳ extracted L143–153"
+  local delivery = review_body(state.document, 1, { "const rows = prepare()", caption, "function prepare() {" })
+  local label = delivery.snapshot.block[2].metadata
+  label.target, label.source_anchor = {}, nil
+  label.extraction_target = { block = delivery.snapshot.block[1].id, position = { row = 0, column = 0 } }
+  label.gutter = { { position = { row = 0, column = 0 }, priority = 100,
+    chunk = { { text = "  ", capture = "ForgeDiffGapCount" } } } }
+  label.decoration = {
+    { capture = "ForgeDiffGap", priority = 90, range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } },
+    { capture = "ForgeDiffGapArrow", priority = 100, range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #"↳ " } } },
+    { capture = "ForgeDiffGapCount", priority = 100, range = { start = { row = 0, column = #"↳ " }, ["end"] = { row = 0, column = #caption } } },
+  }
+  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  go("extracted L", #"↳ extracted ")
+  vim.cmd("redraw!")
+  local row = vim.fn.screenpos(0, vim.fn.line("."), 1).row - 1
+  local function background(column) return vim.api.nvim__inspect_cell(1, row, column)[2].background end
+  eq(vim.api.nvim_get_current_line(), caption)
+  eq(vim.fn.screenstring(row + 1, 3), "↳")
+  eq({ background(1), background(10), background(55) }, { 0x1C1C1C, 0x1C1C1C, 0x1C1C1C })
+  keymap.feed("j")
+  vim.cmd("redraw!")
+  eq({ background(1), background(10), background(55) }, { 0x101010, 0x101010, 0x101010 })
 end
 
 T["Enter and dot follow selectable extraction labels without staging them"] = function()
   local state, _, go = review_status("unstaged", nil, true)
   local render = require("forge.status_render")
-  local caption = "↳ extracted from L144–153"
+  local caption = "↳ extracted L144–153"
   local call = "const handoffs = this.prepare()"
   local original = "const handoffs = waiting.map(item => {"
   for revision, key in ipairs({ "<CR>", "." }) do
@@ -2782,7 +2875,7 @@ T["Enter and dot follow selectable extraction labels without staging them"] = fu
     label.target, label.source_anchor = {}, nil
     label.extraction_target = { block = delivery.snapshot.block[1].id, position = { row = 0, column = column } }
     eq(render.apply_body(state.replica, delivery, true).kind, "Applied")
-    go("extracted from", #"↳ extracted from ")
+    go("extracted L", #"↳ extracted ")
     eq(vim.api.nvim_get_current_line(), caption)
     local row = vim.fn.line(".") - 1
     local selected = render.selection(state.replica, row, row + 1, "stage")
@@ -2799,10 +2892,40 @@ T["Status requests neutral delimiters independently of Tree-sitter"] = function(
   stub(preferences, "structural", function() return false end)
   stub(preferences, "delimiters", function() return false end)
   stub(preferences, "extractions", function() return false end)
+  stub(preferences, "hide_rename_references", function() return false end)
   local _, _, _, host = review_status("unstaged", nil, true)
   local opening = vim.tbl_filter(function(item) return item.spec.params.operation == "comparison" end, host.requests)[1]
   eq((opening.spec.params.diff_view or {}).hide_delimiter_changes, true)
   eq(opening.spec.params.diff_view.disable_extractions, true)
+  eq(opening.spec.params.diff_view.hide_rename_references, false)
+end
+
+T["Status queues the rename toggle and preserves subsequent cursor movement"] = function()
+  local preferences = require("forge.shared.diff_preferences")
+  stub(preferences, "structural", function() return true end)
+  stub(preferences, "hide_rename_references", function() return true end)
+  stub(preferences, "set_hide_rename_references", function() error("unexpected default change") end)
+  local lines = { "const finalPickup = 1", "return finalPickup" }
+  local state, take, go, host = review_status("unstaged", lines, true)
+  local opening = vim.tbl_filter(function(item) return item.spec.params.operation == "comparison" end, host.requests)[1]
+  eq(opening.spec.params.diff_view.hide_rename_references, nil)
+  keymap.invoke("<leader>w")
+  local context = take("diff_view")
+  keymap.invoke("<leader>N")
+  context:reply({})
+  local rename = take("diff_view")
+  eq(rename.spec.params.input.action, "toggle_rename_references")
+  eq(rename.spec.params.input.document, state.document)
+  go("return finalPickup", 7)
+  local delivery = review_body(state.document, 1, lines)
+  delivery.snapshot.revision = 2
+  local options = vim.tbl_extend("force", opening.spec.params.diff_view, { hide_rename_references = false })
+  rename:reply({ { document = state.document, body = { delivery }, delta = {
+    document = state.document, base = 0, next = 1, file = {}, removed = {}, section = {}, diff_view = options,
+  } } })
+  wait_until(function() return state.replica.revision == 1 end, "rename toggle did not settle")
+  eq(vim.api.nvim_get_current_line(), "return finalPickup")
+  eq(vim.api.nvim_win_get_cursor(0)[2], 7)
 end
 
 T["Tree-sitter binding changes only the active Status view"] = function()
@@ -2859,19 +2982,20 @@ T["structural filters separate inline punctuation, deletions and substitutions"]
   local replica = state.replica
   eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
   local function visible()
-    return vim.tbl_filter(function(text) return buffer.find_row(replica.buffer, text) ~= nil end, lines)
+    local displayed = { "warehouse,", "send(4)", "quota4 = 8", "trackingNumber,", "unchanged" }
+    return vim.tbl_filter(function(text) return buffer.find_row(replica.buffer, text) ~= nil end, displayed)
   end
   keymap.invoke("<leader>a")
-  eq(visible(), { "send()", "quota = 8", "unchanged" })
+  eq(visible(), { "send(4)", "quota4 = 8", "unchanged" })
   keymap.invoke("<leader>m")
-  eq(visible(), { "send()", "unchanged" })
+  eq(visible(), { "send(4)", "unchanged" })
   keymap.invoke("<leader>r")
   eq(visible(), {})
   keymap.invoke("<leader>a")
   eq(visible(), { "warehouse,", "trackingNumber,", "unchanged" })
 end
 
-T["inline modifications keep deleted tokens out of yanks and filter as one row"] = function()
+T["inline modifications are selectable and filter as one row"] = function()
   local state = review_status("unstaged", nil, true)
   local delivery = review_body(state.document, 1, { "quota = 8" })
   delivery.snapshot.block[1].metadata.gutter = {
@@ -2882,17 +3006,58 @@ T["inline modifications keep deleted tokens out of yanks and filter as one row"]
   eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
   keymap.invoke("<leader>a")
   keymap.invoke("<leader>r")
-  local row = assert(buffer.find_row(replica.buffer, "quota = 8"))
+  local row = assert(buffer.find_row(replica.buffer, "quota = 48"))
   local marks = vim.api.nvim_buf_get_extmarks(replica.buffer, -1, { row - 1, 0 }, { row - 1, -1 }, { details = true })
   eq(vim.iter(marks):any(function(mark)
-    local chunks = mark[4].virt_text
-    return mark[3] == 8 and chunks and chunks[1][1] == "4" and chunks[1][2] == "ForgeInlineRemovedText"
+    return mark[3] == 8 and mark[4].end_col == 9 and mark[4].hl_group == "ForgeInlineRemovedText"
   end), true)
   vim.api.nvim_win_set_cursor(0, { row, 0 })
   keymap.feed("Vy")
-  eq(vim.fn.getreg('"', 1, true), { "quota = 8" })
+  eq(vim.fn.getreg('"', 1, true), { "quota = ~4~8" })
   keymap.invoke("<leader>m")
-  eq(buffer.find_row(replica.buffer, "quota = 8"), nil)
+  eq(buffer.find_row(replica.buffer, "quota = 48"), nil)
+end
+
+T["visual selections quote only selected deletion bytes and W keeps the gutter"] = function()
+  local state, _, go = review_status("unstaged", nil, true)
+  local delivery = review_body(state.document, 1, { "a = run(β)" })
+  delivery.snapshot.block[1].metadata.gutter = {
+    { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = "~ ", capture = "ForgeModifyLineNr" } } },
+    { position = { row = 0, column = 4 }, priority = 101, chunk = { { text = "<inline>", capture = "ForgeInlineRemovedText" } } },
+    { position = { row = 0, column = 8 }, priority = 101, chunk = { { text = "α", capture = "ForgeInlineRemovedText" } } },
+  }
+  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  go("a = ", 5)
+  eq(vim.api.nvim_get_current_line(), "a = <inline>run(αβ)")
+  keymap.feed("v5ly")
+  eq(vim.fn.getreg('"'), "~inline~")
+  keymap.feed("Vy")
+  eq(vim.fn.getreg('"'), "a = ~<inline>~run(~α~β)\n")
+  keymap.invoke("W")
+  keymap.feed("y")
+  eq(vim.fn.getreg('"'), "~ a = ~<inline>~run(~α~β)\n")
+  keymap.feed("yy")
+  eq(vim.fn.getreg('"'), "a = run(β)\n")
+  local row = vim.fn.line(".") - 1
+  local render = require("forge.status_render")
+  eq(render.locate(state.replica, row, #"a = <inline>run(α").position.column, #"a = run(")
+end
+
+T["Enter distinguishes both sides of the inline marker at the same source column"] = function()
+  for _, removed in ipairs({ true, false }) do
+    local state, take, go = review_status("unstaged", nil, true)
+    local delivery = review_body(state.document, 1, { "a = run()" })
+    local meta = delivery.snapshot.block[1].metadata
+    meta.extraction_target = { block = "helper", position = { row = 0, column = 0 } }
+    meta.gutter = { { position = { row = 0, column = 4 }, priority = 101,
+      chunk = { { text = "<inline>", capture = "ForgeInlineRemovedText" } } } }
+    eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+    go("a = ", removed and 6 or 12)
+    keymap.invoke("<CR>")
+    local input = take("open_target").spec.params.input
+    eq(input.action, removed and "open_removed" or "open")
+    eq(input.location.position.column, 4)
+  end
 end
 
 T["modification filters keep both halves together across source blocks"] = function()

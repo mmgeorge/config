@@ -221,6 +221,9 @@ vim.api.nvim_set_decoration_provider(namespace, {
       gutter.draw_gap(session, window, row, namespace, row_layout, in_selection)
       return
     end
+    if row_layout and row_layout.extraction_label then
+      gutter.draw_extraction_label(session, window, row, namespace, row_layout)
+    end
     local visual_highlight = in_selection and vim.api.nvim_get_mode().mode == "V" and "Visual" or nil
     if relative == 0 and session.source_entry then
       local header = session.source_entry[node.id]

@@ -18,6 +18,7 @@ local M = {}
 ---@field diff? boolean
 ---@field editable_prefix? boolean Leading inline text precedes an editable range.
 ---@field gap? ForgeDiffGap
+---@field extraction_label? boolean Selectable link back to the original source.
 ---@field insertion ForgePrefixInsertion[]
 ---@field continuation {column: integer, text: string, capture: string}[]
 
@@ -36,6 +37,8 @@ local M = {}
 ---@field gutter? table[]
 ---@field editable_region? table[]
 ---@field gaps? ForgeDiffGap[]
+---@field extraction_target? ForgeGithubBlockAnchor
+---@field source_anchor? table
 ---@field source_overlay? table[]
 ---@field decoration? table[]
 ---@field visible_decoration? table[]
@@ -113,6 +116,9 @@ function M.prepare(entry, read_row)
     if layout then layout.gap = gap end
   end
   for row, row_layout in pairs(entry.row_layout) do
+    if row == 0 and type(entry.metadata.extraction_target) == "table" and not entry.metadata.source_anchor then
+      row_layout.extraction_label = true
+    end
     local preceding_width = 0
     for _, insertion in ipairs(row_layout.insertion) do
       local start = preceding_width

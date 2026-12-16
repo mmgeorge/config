@@ -45,6 +45,153 @@ async fn extracted_blank_runs_follow_the_presented_neighbors() {
 }
 
 #[tokio::test]
+async fn collapsed_comments_expand_with_their_owner_and_compare_at_the_helper() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let old = "function run(data) {\n  // Validate all orders.\n  // Complete before dispatch.\n  const rows = data.map(item => {\n    const price = item.price * item.count\n    return format(price, item.id)\n  })\n  consume(rows)\n}\n";
+    let new = "function run(data) {\n  const rows = prepare(data)\n  consume(rows)\n}\n\n/** Validate selected orders. */\n// Complete before dispatch.\nfunction prepare(data) {\n  const price = item.price * item.count\n  return format(price, item.id)\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements()
+        .reconfigure(DiffViewOptions {
+            tree_sitter_diff: true,
+            ..Default::default()
+        })
+        .unwrap();
+    while view.more() {
+        view.demand(ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+    for expanded in [false, true, false] {
+        let frame = source_frame(&view);
+        for text in old.lines().skip(1).take(3) {
+            assert_eq!(
+                frame.iter().any(|b| b.text.row(0) == Some(text)),
+                expanded,
+                "{text}"
+            );
+        }
+        let heading = source_row(&frame, "↳ extracted L2–7");
+        let target = heading.metadata.extraction_target.as_ref().unwrap();
+        let owner = if expanded {
+            "  // Validate all orders."
+        } else {
+            "  const rows = prepare(data)"
+        };
+        assert_eq!(target.block, source_row(&frame, owner).id);
+        assert_eq!(
+            inline_changes(source_row(&frame, "/** Validate selected orders. */")),
+            (vec!["all"], vec!["selected"])
+        );
+        assert_eq!(
+            source_row(&frame, "// Complete before dispatch.")
+                .metadata
+                .gutter[0]
+                .chunk[4]
+                .text,
+            " "
+        );
+        view.toggle_extraction(1).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn comment_delimiters_preserve_the_new_spelling_but_only_emphasize_words() {
+    for new in [
+        "/// Validate rows.",
+        "/* Validate rows. */",
+        "/** Validate rows. */",
+    ] {
+        let rows = inline_frame(
+            SyntaxLanguage::Typescript,
+            "// Validate rows.\n",
+            &format!("{new}\n"),
+        )
+        .await;
+        let row = source_row(&rows, new);
+        assert_eq!(inline_changes(row), (vec![], vec![]));
+        assert_eq!(row.metadata.gutter[0].chunk[4].text, " ");
+    }
+    let rows = inline_frame(
+        SyntaxLanguage::Rust,
+        "/// Read /old/items.\n",
+        "  /** Read /new/items. */\n",
+    )
+    .await;
+    assert_eq!(
+        inline_changes(source_row(&rows, "  /** Read /new/items. */")),
+        (vec!["old"], vec!["new"])
+    );
+}
+
+#[tokio::test]
+async fn moved_functions_and_statements_keep_their_documentation() {
+    for (prefix, owner, anchor, suffix) in [
+        (
+            "",
+            "function save() { flush() }",
+            "function run() {\n  work()\n  finish()\n}\n",
+            "",
+        ),
+        (
+            "export type Row = number\nexport class Reporter {\n",
+            "private save() { flush() }",
+            "run() {\n  work()\n  finish()\n}\n",
+            "}\n",
+        ),
+        (
+            "function run() {\n",
+            "const saved = flush()",
+            "const values = load()\nstore(values)\nfinish()\n",
+            "}\n",
+        ),
+    ] {
+        let old = format!("{prefix}// Save all rows.\n{owner}\n{anchor}{suffix}");
+        let new = format!("{prefix}{anchor}// Save selected rows.\n{owner}\n{suffix}");
+        let frame = inline_frame(SyntaxLanguage::Typescript, &old, &new).await;
+        assert_eq!(
+            inline_changes(source_row(&frame, "// Save selected rows.")),
+            (vec!["all"], vec!["selected"])
+        );
+        assert!(
+            frame
+                .windows(2)
+                .any(|rows| rows[0].text.row(0) == Some("// Save all rows.")
+                    && rows[1].text.row(0) == Some(owner))
+        );
+    }
+}
+
+#[tokio::test]
+async fn visible_deletions_keep_their_comments_and_modifications_compare_separately() {
+    let old = "function run() {\n  // Save all rows.\n  const rows = save(1)\n  finish()\n}\n";
+    let frame = inline_frame(
+        SyntaxLanguage::Typescript,
+        old,
+        &old.replace("all", "selected").replace("save(1)", "save(2)"),
+    )
+    .await;
+    assert_eq!(
+        inline_changes(source_row(&frame, "  // Save selected rows.")),
+        (vec!["all"], vec!["selected"])
+    );
+    assert_eq!(
+        inline_changes(source_row(&frame, "  const rows = save(2)")),
+        (vec!["1"], vec!["2"])
+    );
+    for keep in ["", "  const rows = save(1)\n"] {
+        let new = format!("function run() {{\n{keep}  finish()\n}}\n");
+        let frame = inline_frame(SyntaxLanguage::Typescript, old, &new).await;
+        assert_eq!(
+            source_row(&frame, "  // Save all rows.").metadata.gutter[0].chunk[4].text,
+            "-"
+        );
+    }
+}
+
+#[tokio::test]
 async fn extraction_is_optional_reversible_and_page_independent() {
     use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
     let before_text = "function run(input) {\n  const résumé = input.map(row => {\n    const label = row.label.trim()\n    return format(label, row.id)\n  })\n  consume(résumé)\n}\n";
@@ -88,7 +235,9 @@ async fn extraction_is_optional_reversible_and_page_independent() {
         .windows(3)
         .find(|blocks| blocks[1].text.row(0) == Some("/** Prepare labels. */"))
         .unwrap();
-    assert_eq!(group[0].text.row(0), Some("↳ extracted from L2–5"));
+    // Align with the arrow of a four-line gap in the eight-cell number gutter.
+    assert_eq!(group[0].metadata.gutter[0].chunk[0].text, "  ");
+    assert_eq!(group[0].text.row(0), Some("↳ extracted L2–5"));
     assert_eq!(group[2].text.row(0), Some("function prepare(input) {"));
     assert_eq!(
         call.metadata.extraction_target.as_ref().unwrap().block,
@@ -108,6 +257,22 @@ async fn extraction_is_optional_reversible_and_page_independent() {
     assert!(view.toggle_extraction(2).is_err());
     view.toggle_extraction(1).unwrap();
     assert!(contains_original(&view));
+    let expanded = source_frame(&view);
+    for text in before_text.lines().skip(1).take(4) {
+        assert_eq!(
+            source_row(&expanded, text)
+                .metadata
+                .extraction_target
+                .as_ref(),
+            Some(origin)
+        );
+    }
+    assert!(
+        source_row(&expanded, "  consume(résumé)")
+            .metadata
+            .extraction_target
+            .is_none()
+    );
     let mut restored = projection.reconfigure(options).unwrap();
     restored.restore_expansion(view.expansion_state());
     while restored.more() {
@@ -206,6 +371,7 @@ async fn structural_details_survive_semantic_visibility_and_context_changes() {
                         compact_context,
                         tree_sitter_diff: true,
                         hide_delimiter_changes: false,
+                        hide_rename_references: true,
                         disable_extractions: false,
                     })
                     .unwrap();
@@ -1568,20 +1734,7 @@ async fn renamed_reducer_distributes_single_line_changes_across_new_rows() {
             let Some(gutter) = block.metadata.gutter.first() else {
                 continue;
             };
-            let removed = block
-                .metadata
-                .gutter
-                .iter()
-                .filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
-                .map(|g| g.chunk[0].text.as_str())
-                .collect::<Vec<_>>();
-            let added = block
-                .metadata
-                .visible_decoration
-                .iter()
-                .filter(|m| m.capture == "ForgeInlineAddBg")
-                .map(|m| &text[m.range.start.column..m.range.end.column])
-                .collect::<Vec<_>>();
+            let (removed, added) = inline_changes(block);
             actual.push((text, gutter.chunk[4].text.as_str(), removed, added));
         }
         let parts = long.lines().collect::<Vec<_>>();
@@ -1615,6 +1768,378 @@ async fn renamed_reducer_distributes_single_line_changes_across_new_rows() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn rename_references_follow_the_reflowed_reducer_across_hunks() {
+    let old = "function checkout() {\n  const lastPickup = plan.slots.reduce((latest, slot) => Math.max(latest, Date.parse(slot.date)), now)\n  const order = {\n    id,\n    request,\n    quote,\n    ...plan,\n    shipments,\n    expiresAt: lastPickup + hold,\n  }\n}\n";
+    let new = "function checkout() {\n  const finalPickup = plan.slots.reduce((latest, slot) => {\n    const pickup = CarrierCalendar.pickup(slot.date, slot.cutoffHour, request.service)\n    return Math.max(latest, pickup.cutoff)\n  }, now)\n  const order = {\n    id,\n    request,\n    quote,\n    ...plan,\n    shipments,\n    reservedAt: now,\n    expiresAt: finalPickup + hold,\n  }\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    assert_changed(
+        &frame,
+        "  const finalPickup = plan.slots.reduce((latest, slot) => {",
+    );
+    assert_changed(&frame, "    return Math.max(latest, pickup.cutoff)");
+    assert_changed(&frame, "    reservedAt: now,");
+    assert_neutral_reference(
+        &frame,
+        "    expiresAt: lastPickup + hold,",
+        "    expiresAt: finalPickup + hold,",
+    );
+}
+
+#[tokio::test]
+async fn rename_references_are_optional_when_reconfiguring_a_retained_view() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let old = "function total(price: number) {\n  return price * 2\n}\n";
+    let new = old.replace("price", "cost");
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements();
+    for hide_rename_references in [true, false, true] {
+        view = view
+            .reconfigure(DiffViewOptions {
+                tree_sitter_diff: true,
+                hide_rename_references,
+                ..Default::default()
+            })
+            .unwrap();
+        view.demand(ChunkLimits::default()).unwrap();
+        let frame = source_frame(&view);
+        assert_changed(&frame, "function total(cost: number) {");
+        if hide_rename_references {
+            assert_neutral_reference(&frame, "  return price * 2", "  return cost * 2");
+        } else {
+            assert_changed(&frame, "  return cost * 2");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rename_references_leave_other_substitutions_on_the_same_row_visible() {
+    let old = "fn total(items: &[u8]) -> usize {\n    let count = items.len();\n    record(count);\n    let total = count + 1;\n    total\n}\n";
+    let new = "fn total(items: &[u8]) -> usize {\n    let size = items.len();\n    record(size);\n    let total = size + 2;\n    total\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Rust, old, new).await;
+    assert_changed(&frame, "    let size = items.len();");
+    assert_neutral_reference(&frame, "    record(count);", "    record(size);");
+    let (removed, added) = inline_changes(source_row(&frame, "    let total = size + 2;"));
+    assert_eq!(removed, ["1"]);
+    assert_eq!(added, ["2"]);
+}
+
+#[tokio::test]
+async fn rename_references_cover_typescript_types_and_constructors() {
+    for (declaration, reference) in [
+        (
+            "interface Shipment { id: number }",
+            "function inspect(value: Shipment) {}",
+        ),
+        (
+            "type Shipment = string",
+            "function read(): Shipment { return 'id' }",
+        ),
+        (
+            "enum Shipment { Ready, Sent }",
+            "const state = Shipment.Ready",
+        ),
+        ("class Shipment { id = 1 }", "const order = new Shipment()"),
+    ] {
+        let old = format!("{declaration}\n{reference}\n");
+        let new = old.replace("Shipment", "Delivery");
+        let frame = inline_frame(SyntaxLanguage::Typescript, &old, &new).await;
+        assert_changed(&frame, &declaration.replace("Shipment", "Delivery"));
+        assert_neutral_reference(
+            &frame,
+            reference,
+            &reference.replace("Shipment", "Delivery"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_references_cover_rust_types_and_qualified_variants() {
+    for (declaration, reference) in [
+        (
+            "struct Shipment { id: u64 }",
+            "fn inspect(value: Shipment) {}",
+        ),
+        ("type Shipment = u64;", "fn read() -> Shipment { 1 }"),
+        (
+            "trait Shipment { fn send(&self); }",
+            "fn send(value: &dyn Shipment) {}",
+        ),
+        (
+            "enum Shipment { Ready, Sent }",
+            "const STATE: Shipment = Shipment::Ready;",
+        ),
+    ] {
+        let old = format!("{declaration}\n{reference}\n");
+        let new = old.replace("Shipment", "Delivery");
+        let frame = inline_frame(SyntaxLanguage::Rust, &old, &new).await;
+        assert_changed(&frame, &declaration.replace("Shipment", "Delivery"));
+        assert_neutral_reference(
+            &frame,
+            reference,
+            &reference.replace("Shipment", "Delivery"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_references_resolve_generic_parameters_inside_their_owner() {
+    let old = "struct Package<Item> {\n    item: Item,\n}\n";
+    let new = "struct Package<Value> {\n    item: Value,\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Rust, old, new).await;
+    assert_changed(&frame, "struct Package<Value> {");
+    assert_neutral_reference(&frame, "    item: Item,", "    item: Value,");
+}
+
+#[tokio::test]
+async fn rename_references_follow_free_functions_and_methods_on_their_own_receiver() {
+    for (language, old, reference) in [
+        (
+            SyntaxLanguage::Typescript,
+            "function prepare() { return 1 }\nconst result = prepare()\n",
+            "const result = prepare()",
+        ),
+        (
+            SyntaxLanguage::Rust,
+            "fn prepare() -> usize { 1 }\nfn run() {\n    let result = prepare();\n}\n",
+            "    let result = prepare();",
+        ),
+        (
+            SyntaxLanguage::Typescript,
+            "class Service {\n  prepare() { return 1 }\n  run() {\n    return this.prepare()\n  }\n}\n",
+            "    return this.prepare()",
+        ),
+        (
+            SyntaxLanguage::Rust,
+            "struct Service;\nimpl Service {\n    fn prepare(&self) {}\n    fn run(&self) {\n        self.prepare();\n    }\n}\n",
+            "        self.prepare();",
+        ),
+    ] {
+        let new = old.replace("prepare", "calculate");
+        let frame = inline_frame(language, old, &new).await;
+        let declaration = new.lines().find(|line| line.contains("calculate")).unwrap();
+        assert_changed(&frame, declaration);
+        assert_neutral_reference(
+            &frame,
+            reference,
+            &reference.replace("prepare", "calculate"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_references_preserve_property_names_literals_and_shadowed_uses() {
+    let old = "const previous = 42\nreport(previous)\nconst data = { previous }\nreport('previous')\nreport(order.previous)\nfunction select(previous, current) {\n  return previous\n}\n";
+    let new = "const current = 42\nreport(current)\nconst data = { current }\nreport('current')\nreport(order.current)\nfunction select(previous, current) {\n  return current\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    assert_neutral_reference(&frame, "report(previous)", "report(current)");
+    assert_changed(&frame, "const data = { current }");
+    assert_changed(&frame, "report('current')");
+    assert_changed(&frame, "report(order.current)");
+    assert_changed(&frame, "  return current");
+}
+
+#[tokio::test]
+async fn rename_references_do_not_guess_between_identical_function_bodies() {
+    let old =
+        "function first() { return 1 }\nfunction second() { return 1 }\nconst value = first()\n";
+    let new =
+        "function left() { return 1 }\nfunction right() { return 1 }\nconst value = right()\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    assert_changed(&frame, "const value = right()");
+}
+
+#[tokio::test]
+async fn rename_references_inside_a_nested_booking_callback() {
+    let old = "class OrderService {\n  checkout() {\n    using booking = reserve()\n    return booking.commit((plan) => {\n      const lastPickup = plan.slots.reduce((latest, slot) => Math.max(latest, Date.parse(slot.date)), now)\n      const order = {\n        shipments: plan.slots.map((slot) => slot.id),\n        expiresAt: lastPickup + hold,\n      }\n      return order\n    })\n  }\n}\n";
+    let new=old.replace("lastPickup","finalPickup").replace("Math.max(latest, Date.parse(slot.date))","{\n        const pickup = calendar.lookup(slot)\n        return Math.max(latest, pickup.cutoff)\n      }");
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, &new).await;
+    assert_neutral_reference(
+        &frame,
+        "        expiresAt: lastPickup + hold,",
+        "        expiresAt: finalPickup + hold,",
+    );
+}
+
+#[tokio::test]
+async fn rename_references_respect_destructured_parameters() {
+    let old =
+        "const count = 1\nrecord(count)\nfunction read({ count, size }) {\n  return count\n}\n";
+    let new = "const size = 1\nrecord(size)\nfunction read({ count, size }) {\n  return size\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    assert_neutral_reference(&frame, "record(count)", "record(size)");
+    assert_changed(&frame, "  return size");
+}
+
+#[tokio::test]
+async fn rename_references_keep_independent_scopes_separate() {
+    let old = "function first(value: number) {\n  return value + 1\n}\nfunction second(value: number) {\n  return value + 2\n}\n";
+    let new = "function first(price: number) {\n  return price + 1\n}\nfunction second(cost: number) {\n  return cost + 2\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    assert_neutral_reference(&frame, "  return value + 1", "  return price + 1");
+    assert_neutral_reference(&frame, "  return value + 2", "  return cost + 2");
+}
+
+#[tokio::test]
+async fn rename_references_follow_explicitly_qualified_variants_and_fields() {
+    use SyntaxLanguage::{Rust, Typescript};
+    for (language, scope, usage) in [
+        (
+            Typescript,
+            "enum Status { Queued, Done }",
+            "const ready = Status.Queued",
+        ),
+        (
+            Rust,
+            "enum Status { Queued, Done }",
+            "const READY: Status = Status::Queued;",
+        ),
+        (
+            Typescript,
+            "interface Status { Queued: number }\nfunction count(state: Status) {",
+            "  return state.Queued",
+        ),
+        (
+            Rust,
+            "struct Status { Queued: usize }\nimpl Status {\n  fn count(&self) -> usize {",
+            "    self.Queued",
+        ),
+    ] {
+        let closing = "}\n".repeat(scope.matches('{').count() - scope.matches('}').count());
+        let old = format!("{scope}\n{usage}\n{closing}");
+        let new = old.replace("Queued", "Pending");
+        let frame = inline_frame(language, &old, &new).await;
+        assert_changed(
+            &frame,
+            &scope.lines().next().unwrap().replace("Queued", "Pending"),
+        );
+        assert_neutral_reference(&frame, usage, &usage.replace("Queued", "Pending"));
+    }
+}
+
+#[tokio::test]
+async fn rename_references_handle_recursive_types_without_masking_the_declaration() {
+    let old = "interface Branch { next?: Branch }\nfunction visit(node: Branch) {}\n";
+    let new = old.replace("Branch", "Tree");
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, &new).await;
+    assert_changed(&frame, "interface Tree { next?: Tree }");
+    assert_neutral_reference(
+        &frame,
+        "function visit(node: Branch) {}",
+        "function visit(node: Tree) {}",
+    );
+}
+
+#[tokio::test]
+async fn rename_references_respect_type_and_value_namespaces() {
+    let old = "type Key = string\nconst Key = 2\nfunction lookup(id: Key) {\n  return Key + 1\n}\n";
+    let new = "type Id = string\nconst Key = 2\nfunction lookup(id: Id) {\n  return Id + 1\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    assert_neutral_reference(
+        &frame,
+        "function lookup(id: Key) {",
+        "function lookup(id: Id) {",
+    );
+    assert_changed(&frame, "  return Id + 1");
+}
+
+#[tokio::test]
+async fn rename_references_keep_reordered_arguments_and_new_captures_visible() {
+    let old = "const base = 1\nconst rate = 2\nsend(base, rate)\nfunction f(price: number) {\n  return base + price\n}\n";
+    let new = "const price = 1\nconst tax = 2\nsend(tax, price)\nfunction f(price: number) {\n  return price + price\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    assert_changed(&frame, "send(tax, price)");
+    assert_changed(&frame, "  return price + price");
+}
+
+#[tokio::test]
+async fn rename_references_leave_rust_shorthand_and_macros_visible() {
+    let old = "fn ship() {\n    let quantity = 1;\n    send(quantity);\n    log!(quantity);\n    let item = Item { quantity };\n}\n";
+    let new = old.replace("quantity", "amount");
+    let frame = inline_frame(SyntaxLanguage::Rust, old, &new).await;
+    assert_neutral_reference(&frame, "    send(quantity);", "    send(amount);");
+    assert_changed(&frame, "    log!(amount);");
+    assert_changed(&frame, "    let item = Item { amount };");
+}
+
+#[tokio::test]
+async fn rename_references_keep_byte_offsets_around_repeated_unicode_uses() {
+    let old = "const coût = 3\nrecord(coût, 10, coût, 20)\n";
+    let new = "const price = 3\nrecord(price, 11, price, 25)\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let (red, green) = inline_changes(source_row(&frame, "record(price, 11, price, 25)"));
+    assert_eq!(red, ["10", "20"]);
+    assert_eq!(green, ["11", "25"]);
+}
+
+fn source_row<'a>(frame: &'a [BufferBlock], text: &str) -> &'a BufferBlock {
+    frame
+        .iter()
+        .find(|block| block.text.row(0) == Some(text))
+        .unwrap_or_else(|| panic!("missing row {text:?}"))
+}
+
+fn inline_changes(block: &BufferBlock) -> (Vec<&str>, Vec<&str>) {
+    let text = block.text.row(0).unwrap();
+    let removed = block
+        .metadata
+        .gutter
+        .iter()
+        .filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
+        .map(|g| g.chunk[0].text.as_str())
+        .collect();
+    let added = block
+        .metadata
+        .visible_decoration
+        .iter()
+        .filter(|m| m.capture == "ForgeInlineAddBg")
+        .map(|m| &text[m.range.start.column..m.range.end.column])
+        .collect();
+    (removed, added)
+}
+
+fn assert_changed(frame: &[BufferBlock], text: &str) {
+    let row = source_row(frame, text);
+    let (removed, added) = inline_changes(row);
+    assert!(
+        row.metadata.gutter[0].chunk[4].text != " " || !removed.is_empty() || !added.is_empty(),
+        "expected a visible change in {text:?}"
+    );
+}
+
+fn assert_neutral_reference(frame: &[BufferBlock], old: &str, new: &str) {
+    let row = source_row(frame, new);
+    assert!(
+        !frame.iter().any(|block| block.text.row(0) == Some(old)),
+        "unexpected old row {old:?}"
+    );
+    assert_eq!(row.metadata.gutter[0].chunk[4].text, " ", "{new}");
+    assert!(row.metadata.decoration.is_empty(), "{new}");
+    assert_eq!(inline_changes(row), (vec![], vec![]), "{new}");
+}
+
+#[tokio::test]
+async fn full_diff_marks_imports_on_both_sides_without_hiding_neighboring_code() {
+    let rows = inline_frame(
+        SyntaxLanguage::Typescript,
+        "import { removed } from './old'\nconst keep = 1\n",
+        "import {\n  added,\n  other,\n} from './new'\nconst keep = 2\n",
+    )
+    .await;
+    for text in ["  added,", "  other,", "} from './new'"] {
+        assert!(source_row(&rows, text).metadata.import_row);
+    }
+    assert!(!source_row(&rows, "const keep = 2").metadata.import_row);
+    let rows = inline_frame(
+        SyntaxLanguage::Rust,
+        "use crate::item;\nfn run() {}\n",
+        "fn run() {}\n",
+    )
+    .await;
+    assert!(source_row(&rows, "use crate::item;").metadata.import_row);
 }
 
 async fn inline_frame(
@@ -2056,6 +2581,48 @@ fn function(header: &str, binding: &str) -> Vec<String> {
     source.push("    return value_44;".into());
     source.push("}".into());
     source
+}
+
+#[tokio::test]
+async fn field_changes_keep_their_typescript_alias_context() {
+    for language in [SyntaxLanguage::Typescript, SyntaxLanguage::Tsx] {
+        let original = "export type Candidate = {\n  id: string\n  route: Route\n  slot: Slot\n}\n\nexport type QuotedLine = OrderLine & {\n  product: Product\n  price: number\n  total: number\n}\n";
+        let modified = original
+            .replace("  slot: Slot", "  slot: Slot\n  departures: number")
+            .replace(
+                "  total: number",
+                "  total: number\n  handling: Handling\n  taxExempt: boolean",
+            );
+        for (before, after) in [(original, modified.as_str()), (modified.as_str(), original)] {
+            let (diff, old, new) = analysis(language, before, after).await;
+            let mut cursor =
+                DisplayCursor::new(diff, 3).with_syntax_context(Some(&old), Some(&new));
+            let rows = drain(&mut cursor, 1);
+            let boundaries = rows
+                .iter()
+                .map(|row| row.text.as_str())
+                .filter(|text| {
+                    text.starts_with("export type")
+                        || *text == "}"
+                        || text.contains("departures:")
+                        || text.contains("handling:")
+                        || text.contains("taxExempt:")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                boundaries,
+                [
+                    "export type Candidate = {",
+                    "  departures: number",
+                    "}",
+                    "export type QuotedLine = OrderLine & {",
+                    "  handling: Handling",
+                    "  taxExempt: boolean",
+                    "}",
+                ]
+            );
+        }
+    }
 }
 
 #[tokio::test]

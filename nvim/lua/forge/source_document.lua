@@ -92,10 +92,16 @@ local function position_requested(state)
   if not state.requested_row then return end
   if state.replica.row_count < state.requested_row and state.more then return end
   if vim.api.nvim_win_is_valid(state.window) and vim.api.nvim_win_get_buf(state.window) == state.replica.buffer then
-    vim.api.nvim_win_set_cursor(state.window, { math.max(1, math.min(state.requested_row, state.replica.row_count)), 0 })
+    local row = math.max(1, math.min(state.requested_row, state.replica.row_count))
+    local text = vim.api.nvim_buf_get_lines(state.replica.buffer, row - 1, row, false)[1] or ""
+    local column = math.min(state.requested_column or 0, #text)
+    while column > 0 and text:byte(column + 1) and text:byte(column + 1) >= 128 and text:byte(column + 1) < 192 do
+      column = column - 1
+    end
+    vim.api.nvim_win_set_cursor(state.window, { row, column })
     vim.api.nvim_win_call(state.window, function() vim.cmd("normal! zz") end)
   end
-  state.requested_row = nil
+  state.requested_row, state.requested_column = nil, nil
 end
 
 local function display_source(state, window, layout)
@@ -276,7 +282,8 @@ function M.open(options)
   next_document = next_document + 1
   local state = { document = "source:" .. vim.uv.hrtime() .. ":" .. next_document,
     active = true, pending = false, scheduled = false, more = false, view = {}, return_view = {}, presentation = {},
-    window = options.window or vim.api.nvim_get_current_win(), requested_row = options.line, used = next_document, session_id = options.session_id }
+    window = options.window or vim.api.nvim_get_current_win(), requested_row = options.line, requested_column = options.column,
+    used = next_document, session_id = options.session_id }
   state.origin = vim.api.nvim_win_get_buf(state.window)
   state.notice = options.on_error or function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge source" }) end
   state.replica = buffer.open(state.document, { preserve_view = true, notice = state.notice, recover = function()
@@ -329,6 +336,7 @@ function M.open(options)
     local existing = cache[key]
     if existing and existing.active and host_current(existing) then
       existing.window, existing.requested_row = state.window, state.requested_row
+      existing.requested_column = state.requested_column
       existing.used = next_document
       if (not options.is_current or options.is_current()) and vim.api.nvim_win_is_valid(state.window) and vim.api.nvim_win_get_buf(state.window) == state.origin then
         display_source(existing, state.window, options.layout)

@@ -160,16 +160,22 @@ pub fn match_lines(
     new: &[&str],
 ) -> Result<Vec<LinePair>, FallbackReason> {
     policy.validate(old, new)?;
+    let mut pairs = align_lines(old, new);
+    pairs.retain(|pair| old[pair.old] != new[pair.new]);
+    Ok(pairs)
+}
+
+/// Align admitted lines, including those equal after reference normalization.
+pub(crate) fn align_lines(old: &[&str], new: &[&str]) -> Vec<LinePair> {
     let mut dictionary = HashMap::new();
     if old.len() == 1 && new.len() == 1 {
-        let matched = old[0] != new[0]
-            && Line::parse(old[0], &mut dictionary).score(&Line::parse(new[0], &mut dictionary))
-                > 0;
-        return Ok(if matched {
+        let matched =
+            Line::parse(old[0], &mut dictionary).score(&Line::parse(new[0], &mut dictionary)) > 0;
+        return if matched {
             vec![LinePair { old: 0, new: 0 }]
         } else {
             Vec::new()
-        });
+        };
     }
     let mut before: Vec<_> = old
         .iter()
@@ -184,10 +190,8 @@ pub fn match_lines(
     demote_repeated_declarations(&mut after);
     let scores = candidate_scores(&before, &after, dictionary.len());
     let mut pairs = align(&scores, before.len(), after.len());
-    pairs.retain(|pair| {
-        old[pair.old] != new[pair.new] && unique(&before, pair.old) && unique(&after, pair.new)
-    });
-    Ok(pairs)
+    pairs.retain(|pair| unique(&before, pair.old) && unique(&after, pair.new));
+    pairs
 }
 
 fn demote_repeated_declarations(lines: &mut [Line<'_>]) {

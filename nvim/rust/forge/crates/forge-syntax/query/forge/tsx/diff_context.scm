@@ -16,6 +16,9 @@
 (interface_declaration
   name: (type_identifier) @scope.name) @scope
 
+(type_alias_declaration
+  name: (type_identifier) @scope.name) @scope
+
 (enum_declaration
   name: (identifier) @scope.name) @scope
 

@@ -12,6 +12,7 @@ pub mod line_mapping;
 pub mod line_matching;
 pub mod patch;
 pub mod raw;
+pub mod rename;
 pub mod saved_source;
 pub mod semantic_view;
 pub mod structural;

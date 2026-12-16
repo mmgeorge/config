@@ -905,6 +905,7 @@ local M = {}
 ---@class ForgeGithubDiffViewOptions
 ---@field compact_context? boolean
 ---@field tree_sitter_diff? boolean
+---@field hide_rename_references? boolean
 ---@field disable_extractions? boolean
 ---@field hide_delimiter_changes? boolean
 ---@field visibility 'all'|'public'

@@ -8,6 +8,7 @@ local blank_cursor
 ---@return ForgeRowLayout?
 ---@return boolean? excluded Presentation row skipped by ordinary selections.
 ---@return boolean? omitted
+---@return table? removals
 function M.bounds(session, row)
   local location = session.decoration_location and session.decoration_location(row - 1)
   if session.decoration_location and not location then return nil end
@@ -17,7 +18,8 @@ function M.bounds(session, row)
   local relative = location and location.position.row or row - 1 - start
   local omitted = node.entry.hunk_gap and node.entry.hunk_gap[relative]
   return node.entry.row_layout and node.entry.row_layout[relative],
-    omitted or node.entry.hunk_header and node.entry.hunk_header[relative], omitted
+    omitted or node.entry.hunk_header and node.entry.hunk_header[relative], omitted,
+    node.entry.metadata.inline_removals and node.entry.metadata.inline_removals[relative]
 end
 
 ---Byte offset of the source when the gutter covers real padding.
@@ -99,7 +101,7 @@ function M.normalize(session, selection, previous, diff_only)
     position = vim.fn.getcurpos()
     bounds = M.bounds(session, target)
   end
-  if bounds and bounds.gap then return position[2] - 1 end
+  if bounds and (bounds.gap or bounds.extraction_label) then return position[2] - 1 end
   if not bounds or (not selection and not bounds.diff and (diff_only or visual)) then return end
   local text = vim.api.nvim_buf_get_lines(session.buffer, position[2] - 1, position[2], true)[1]
   local column, offset = position[3] - 1, position[4]
@@ -132,6 +134,28 @@ function M.normalize(session, selection, previous, diff_only)
   end
 end
 
+local function control_background(window, row)
+  return vim.api.nvim_win_get_cursor(window)[1] == row + 1 and "ForgeDiffGapFocus" or "ForgeDiffGap"
+end
+
+---Color the selectable caption and its virtual indent independently in each window.
+---@param session table
+---@param window integer
+---@param row integer
+---@param namespace integer
+---@param layout ForgeRowLayout
+function M.draw_extraction_label(session, window, row, namespace, layout)
+  local background = control_background(window, row)
+  vim.api.nvim_buf_set_extmark(session.buffer, namespace, row, 0, {
+    end_row = row + 1, end_col = 0, hl_eol = true, hl_group = background,
+    line_hl_group = background, priority = 95, ephemeral = true,
+  })
+  vim.api.nvim_buf_set_extmark(session.buffer, namespace, row, 0, {
+    virt_text = { { string.rep(" ", layout.width), background } }, virt_text_win_col = 0,
+    hl_mode = "replace", priority = 101, ephemeral = true,
+  })
+end
+
 ---Paint the control per window. Native linewise Visual also colors empty
 ---columns after the gutter, so cover those cells when crossing the bar.
 ---@param session table
@@ -142,8 +166,7 @@ end
 ---@param selected boolean
 function M.draw_gap(session, window, row, namespace, layout, selected)
   local explicit = selected and session.gutter_selection and session.gutter_selection.window == window
-  local focused = vim.api.nvim_win_get_cursor(window)[1] == row + 1
-  local background = explicit and "Visual" or focused and "ForgeDiffGapFocus" or "ForgeDiffGap"
+  local background = explicit and "Visual" or control_background(window, row)
   local chunks, column = {}, 0
   local function pad(count)
     if count > 0 then chunks[#chunks + 1] = { string.rep(" ", count), background } end

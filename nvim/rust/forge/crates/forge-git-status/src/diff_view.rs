@@ -19,7 +19,7 @@ use forge_syntax::{
 
 use crate::{
     BodyDelivery, BodyState, StatusInput, StatusService, StatusUpdate,
-    document::{DisplayGroupTarget, FileTarget, HunkTarget, StatusDocument},
+    document::{BlockSource, DisplayGroupTarget, FileTarget, HunkTarget, StatusDocument},
     mutation::{SelectionVersion, remember},
 };
 
@@ -56,7 +56,7 @@ struct PreparedSource {
     hunk: HashMap<TargetId, HunkTarget>,
     raw_target: Arc<HashMap<RawHunkId, TargetId>>,
     group: HashMap<usize, DisplayGroupTarget>,
-    source: HashMap<BlockId, Vec<Option<SourceCoordinate>>>,
+    source: HashMap<BlockId, BlockSource>,
     changed_row: HashMap<BlockId, crate::selection::ChangedRow>,
     row_group: HashMap<BlockId, TargetId>,
     retained: usize,
@@ -127,6 +127,11 @@ impl StatusService {
                 "toggle_tree_sitter_diff" => {
                     let mut options = view.requested().options;
                     options.tree_sitter_diff = !options.tree_sitter_diff;
+                    view.request_options(options)
+                }
+                "toggle_rename_references" => {
+                    let mut options = view.requested().options;
+                    options.hide_rename_references = !options.hide_rename_references;
                     view.request_options(options)
                 }
                 "toggle_visibility" => view.request(DiffViewAction::ToggleVisibility),
@@ -584,7 +589,9 @@ impl SourcePreparation {
         let restored_rows = match &change {
             SourceViewChange::Restore { rows, .. } => *rows,
             SourceViewChange::Options(options)
-                if options.tree_sitter_diff != projection.options().tree_sitter_diff =>
+                if options.tree_sitter_diff != projection.options().tree_sitter_diff
+                    || options.hide_rename_references
+                        != projection.options().hide_rename_references =>
             {
                 projection.retained_source_rows()
             }
@@ -675,6 +682,7 @@ impl SourcePreparation {
                 .as_ref()
                 .and_then(|owner| declaration.get(owner))
                 .cloned();
+            let mut removals = Vec::new();
             let (raw, scope, coordinate) = match element {
                 SourceDiffElement::Hunk(display) => {
                     if start > 0
@@ -723,6 +731,25 @@ impl SourcePreparation {
                         return Ok(());
                     }
                     let coordinate = row.new_coordinate().or(row.old_coordinate());
+                    if block.metadata.gutter.iter().any(|g| {
+                        g.chunk
+                            .iter()
+                            .any(|c| c.capture == "ForgeInlineRemovedText")
+                    }) {
+                        let comparison = projection.presented_comparison(row);
+                        for part in comparison.inline.iter().flatten() {
+                            if let Some(line) = part.old_line.or(comparison.counterpart) {
+                                removals.push((
+                                    part.column,
+                                    SourceCoordinate {
+                                        side: SourceSide::Old,
+                                        line,
+                                        byte_column: part.old_column,
+                                    },
+                                ));
+                            }
+                        }
+                    }
                     if let Some((identity, coordinate)) = row.raw_id.zip(coordinate) {
                         changed_row.insert(
                             block.id.clone(),
@@ -822,14 +849,10 @@ impl SourcePreparation {
             }
             source.insert(
                 block.id.clone(),
-                (0..block.text.row_count())
-                    .map(|row| {
-                        coordinate.map(|coordinate| SourceCoordinate {
-                            line: coordinate.line + row,
-                            ..coordinate
-                        })
-                    })
-                    .collect(),
+                BlockSource {
+                    start: coordinate,
+                    removals,
+                },
             );
             Ok(())
         })?;

@@ -59,6 +59,11 @@ pub(crate) struct DisplayGroupTarget {
     pub target: TargetId,
 }
 
+pub(crate) struct BlockSource {
+    pub start: Option<forge_syntax::source::SourceCoordinate>,
+    pub removals: Vec<(usize, forge_syntax::source::SourceCoordinate)>,
+}
+
 pub(crate) struct FileTarget {
     pub id: u64,
     pub generation: u64,
@@ -79,7 +84,7 @@ pub(crate) struct FileTarget {
     /// Entries this file owns in the document's action target index.
     pub published_targets: Vec<TargetId>,
     pub group: HashMap<usize, DisplayGroupTarget>,
-    pub source_row: HashMap<BlockId, Vec<Option<forge_syntax::source::SourceCoordinate>>>,
+    pub source_row: HashMap<BlockId, BlockSource>,
     /// Owning display heading for changed lines and omitted context.
     pub row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the published body.

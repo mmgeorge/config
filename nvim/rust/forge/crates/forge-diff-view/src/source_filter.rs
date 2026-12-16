@@ -97,11 +97,25 @@ impl SourceFilters {
             crate::outline_groups::OutlineRun::default(),
             crate::outline_groups::OutlineRun::default(),
         ];
+        let renames = forge_diff::rename::RenameComparison::default();
         for (index, hunk) in diff.hunks().iter().enumerate() {
             let structural = if options.tree_sitter_diff
                 && let (Some(before), Some(after)) = (old, new)
             {
-                forge_diff::structural::compare(diff, index, before, after, comparison.as_ref())
+                let mut rows = forge_diff::structural::compare(
+                    diff,
+                    index,
+                    before,
+                    after,
+                    comparison.as_ref(),
+                );
+                if options.hide_rename_references
+                    && !semantic
+                    && options.visibility == DiffVisibility::All
+                {
+                    renames.apply(diff, index, before, after, &mut rows);
+                }
+                rows
             } else {
                 None
             };
@@ -213,7 +227,7 @@ fn in_ranges(ranges: &[std::ops::Range<usize>], row: usize) -> bool {
         .is_some_and(|range| range.contains(&row))
 }
 
-fn is_comment_row(syntax: &HighlightedSource, row: usize, text: &str) -> bool {
+pub(crate) fn is_comment_row(syntax: &HighlightedSource, row: usize, text: &str) -> bool {
     syntax
         .captures_intersecting_rows(row, row + 1)
         .filter(|capture| {

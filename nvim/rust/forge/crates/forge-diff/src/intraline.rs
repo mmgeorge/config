@@ -38,6 +38,9 @@ pub enum IntralineResult {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InlineRemoval {
     pub column: usize,
+    /// Reflow may put a deletion on a row with no one-to-one counterpart.
+    pub old_line: Option<usize>,
+    pub old_column: usize,
     pub text: String,
 }
 
@@ -315,6 +318,8 @@ pub(crate) fn compare_tokens(
             if let Some(removal) = removal.as_deref_mut() {
                 removal.push(InlineRemoval {
                     column: new_offset[hunk.after.start as usize],
+                    old_line: None,
+                    old_column: range.start,
                     text: old[range.clone()].to_owned(),
                 });
             }

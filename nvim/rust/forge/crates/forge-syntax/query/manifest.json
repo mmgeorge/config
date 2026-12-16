@@ -298,12 +298,12 @@
     {
       "path": "query/forge/tsx/diff_context.scm",
       "origin": "nvim/lua/forge/queries/tsx/diff_context.scm",
-      "sha256": "215d03feb8e1fd090f994f884087f38b3e76462205e24855ec7b7ce0ea58e3cc"
+      "sha256": "5bd6523ed4ab1ab63acec50f982ff6b13c7855fc18a6e2c9663a2eaac1cf5085"
     },
     {
       "path": "query/forge/typescript/diff_context.scm",
       "origin": "nvim/lua/forge/queries/typescript/diff_context.scm",
-      "sha256": "215d03feb8e1fd090f994f884087f38b3e76462205e24855ec7b7ce0ea58e3cc"
+      "sha256": "5bd6523ed4ab1ab63acec50f982ff6b13c7855fc18a6e2c9663a2eaac1cf5085"
     },
     {
       "path": "query/upstream/python/highlights.scm",

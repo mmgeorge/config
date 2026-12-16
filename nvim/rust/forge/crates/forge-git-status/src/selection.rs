@@ -164,7 +164,7 @@ impl ChangeSelection {
 
 #[derive(Clone)]
 pub(crate) struct SelectedSource {
-    extractions: Vec<[RawHunkId; 2]>,
+    extractions: Vec<Vec<RawHunkId>>,
     pub(crate) observed: ObservedPath,
     pub(crate) section: StatusSection,
     pub(crate) analysis: Option<AnalysisHandle>,
@@ -315,7 +315,7 @@ impl SelectedSource {
             extractions: file
                 .source_view
                 .iter()
-                .flat_map(|view| view.collapsed_extractions().map(|link| link.edits))
+                .flat_map(|view| view.collapsed_extractions().map(|link| link.edits.clone()))
                 .collect(),
             changed_row: Arc::clone(&file.changed_row),
             row_group: Arc::clone(&file.row_group),

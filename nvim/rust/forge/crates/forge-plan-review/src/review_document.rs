@@ -3043,6 +3043,7 @@ impl ReadOnlyPlanReview {
         DiffViewOptions {
             compact_context: false,
             tree_sitter_diff: false,
+            hide_rename_references: true,
             hide_delimiter_changes: false,
             disable_extractions: false,
             presentation: DiffPresentation::Semantic,

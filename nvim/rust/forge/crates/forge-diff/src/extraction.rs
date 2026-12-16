@@ -1,5 +1,5 @@
 //! Presentation links between exact source edits. Never synthesize replacement bytes.
-use crate::intraline::{InlineRemoval, IntralinePolicy, LineComparison, compare_tokens};
+use crate::intraline::{InlineRemoval, IntralinePolicy, LineComparison};
 use crate::raw::{RawDiff, RawHunkId};
 use crate::structural::{Change, StructuralRow};
 use forge_syntax::syntax::{DiffToken, ExtractionCandidate, HighlightedSource};
@@ -9,12 +9,14 @@ use std::ops::Range;
 
 #[derive(Clone)]
 pub struct Extraction {
+    /// First deleted comment line, or the original statement if no comment moved.
+    pub source_start: usize,
     pub original: Range<usize>,
     pub call: usize,
     /// First documentation line, or the signature when there is no comment.
     pub heading: usize,
     pub destination: Range<usize>,
-    pub edits: [RawHunkId; 2],
+    pub edits: Vec<RawHunkId>,
     pub replacement: LineComparison,
     pub moved: BTreeMap<usize, LineComparison>,
 }
@@ -56,6 +58,7 @@ fn align(
         original,
         call,
         expression,
+        original_column,
         destination,
         arguments,
     } = candidate;
@@ -67,7 +70,26 @@ fn align(
     let helper = find(destination.lines.start)?;
     // The link must never pull another declaration into a write. Allow only
     // whitespace or documentation preceding the helper in its insertion.
-    if site.old_lines != original.lines
+    let mut edits = vec![site.id, helper.id];
+    let mut source_start = original.lines.start;
+    let comments = &original.leading_comments;
+    if !comments.is_empty() {
+        if site.old_lines.start == comments.start {
+            source_start = comments.start;
+        } else if let Some(deletion) = diff.hunks().get(
+            diff.hunks()
+                .partition_point(|h| h.old_lines.end <= comments.start),
+        ) && deletion.old_lines == *comments
+            && deletion.new_lines.is_empty()
+            && deletion.new_lines.start == call
+        {
+            // Statement anchors can put a deleted comment in a separate raw edit.
+            // Only link it when staging the whole edit cannot include unrelated work.
+            source_start = comments.start;
+            edits.push(deletion.id);
+        }
+    }
+    if site.old_lines != original.lines && site.old_lines != (source_start..original.lines.end)
         || site.new_lines != (call..call + 1)
         || !helper.old_lines.is_empty()
         || helper.new_lines.start > destination.lines.start
@@ -194,6 +216,20 @@ fn align(
     let mut moved = BTreeMap::new();
     let mut used = HashSet::new();
     let mut remaining = IntralinePolicy::default().output_spans;
+    let heading = destination
+        .leading_comments
+        .start
+        .max(helper.new_lines.start);
+    if source_start < original.lines.start {
+        crate::structural::compare_comments(
+            before,
+            after,
+            source_start..original.lines.start,
+            heading..destination.lines.start,
+            &mut remaining,
+            &mut moved,
+        );
+    }
     let mut fragments = HashMap::<usize, usize>::new();
     for choices in votes.values() {
         for old in choices.keys() {
@@ -207,16 +243,20 @@ fn align(
         let source = before.source_row(old)?;
         let new_text = after.source_row(line)?;
         let trimmed = new_text.trim_start();
-        let indent = new_text.len() - trimmed.len();
         let mut original = source.trim_start();
+        let mut old_column = source.len() - original.len();
         if fragments[&old] > 1 {
             // A statement may split into a guard and a throw, or an object
             // into many properties. Compare only the matching fragment.
             let prefix = trimmed.trim_end_matches(['{', ',']).trim_end();
-            if original.contains(prefix) && !prefix.is_empty() {
+            if let Some(offset) = original.find(prefix)
+                && !prefix.is_empty()
+            {
+                old_column += offset;
                 original = prefix;
             } else if anchors.len() >= 2 {
                 let start = anchors.first()?.start;
+                old_column = start;
                 let end = anchors.last()?.end;
                 original = &source[start..end];
             } else {
@@ -226,42 +266,12 @@ fn align(
         if anchors.len() < 2 && !trimmed.starts_with(original) {
             continue;
         }
-        let mut comparison = LineComparison {
-            counterpart: used.insert(old).then_some(old),
-            ..Default::default()
-        };
-        let mut removed = Vec::new();
-        IntralinePolicy::default()
-            .validate(&[original], &[trimmed])
-            .ok()?;
-        compare_tokens(
-            original,
-            trimmed,
-            &mut remaining,
-            &mut Vec::new(),
-            &mut comparison.spans,
-            Some(&mut removed),
-        )
-        .ok()?;
-        for part in &mut removed {
-            part.column += indent;
+        let mut comparison =
+            crate::structural::moved_line(original, new_text, old, line, &mut remaining)?;
+        comparison.counterpart = used.insert(old).then_some(old);
+        for removal in comparison.inline.iter_mut().flatten() {
+            removal.old_column += old_column;
         }
-        for range in &mut comparison.spans {
-            range.start += indent;
-            range.end += indent;
-        }
-        let change = match (removed.is_empty(), comparison.spans.is_empty()) {
-            (true, true) => Change::Preserved,
-            (true, false) => Change::Insertion,
-            (false, true) => Change::Deletion,
-            (false, false) => Change::Substitution,
-        };
-        comparison.inline = Some(removed);
-        comparison.structural = Some(StructuralRow {
-            old: old..old + 1,
-            new: line..line + 1,
-            change,
-        });
         moved.insert(line, comparison);
     }
     align_closing_delimiters(
@@ -290,22 +300,19 @@ fn align(
         spans: vec![expression.clone()],
         inline: Some(vec![InlineRemoval {
             column: expression.start,
+            old_line: Some(original.lines.start),
+            old_column: original_column,
             text: "<inline>".into(),
         }]),
         ..Default::default()
     };
     Some(Extraction {
+        source_start,
         original: original.lines,
         call,
-        heading: (helper.new_lines.start..destination.lines.start)
-            .find(|&line| {
-                after
-                    .source_row(line)
-                    .is_some_and(|text| !text.trim().is_empty())
-            })
-            .unwrap_or(destination.lines.start),
+        heading,
         destination: destination.lines,
-        edits: [site.id, helper.id],
+        edits,
         replacement,
         moved,
     })

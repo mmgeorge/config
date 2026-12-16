@@ -118,6 +118,13 @@ source pair, and body revision before adopting the bodies and publishing the
 per-view option deltas. A standalone source buffer applies its prepared blocks
 directly as an atomic splice after rechecking admission.
 
+Status and BranchDiff read **Hide rename references** when opening a document.
+Lua omits `hide_rename_references` for the enabled default and sends `false`
+when disabled. The `toggle_rename_references` action uses the diff control
+queue for the current document and its linked comparisons. It leaves the
+saved preference unchanged. Rust suppresses highlighting for confirmed
+same-file references while retaining the original Git hunks for actions.
+
 When staging publishes a predicted index before its syntax is ready, the immediate body can use the line matcher. The background syntax task computes the supported declaration comparison before adopting the new body and counts under the document lock. Adoption verifies the file generation and both source identities. A hunk keeps its identity when both matchers produce the same edit.
 
 Count collection checks attributes before consulting its cache or reading sources. A `filter=lfs` path supplies the shared file heading's muted `lfs` suffix instead of counts. On expansion, the Git reader resolves local payloads, and the shared diff code groups display-only text into one review unit. Normal stage and unstage on that unit select the whole file. Git applies its own filters. Visual line writes and discard still reject LFS payloads. Binary previews use the shared byte-size summary regardless of storage.
@@ -376,8 +383,11 @@ A combined Full/All modification selects both sides. A structural row
 selects the full old and new line ranges of its matched syntax unit,
 deduplicated by the old start line. The edit captures the
 pair at its own offset so unselected neighbors keep their relative order.
-Navigation uses the new coordinate. Removed tokens live in inline virtual
-text and do not enter the buffer or a yank.
+The host retains each removal's old line and byte column. Status projects
+the removed bytes into the editor copy with strikethrough. It maps the
+cursor back to the source column before capturing input. Enter on a removal
+uses `open_removed` at that anchor. Other columns open the current source.
+Visual copies wrap selected removal fragments in tildes.
 Discard and stash use their existing target units.
 
 Only the initiating document's accepted update carries `origin`, the input
@@ -413,12 +423,14 @@ use normal reconciliation. None of these display shortcuts authorize a write.
 Staging an already-staged selection, or unstaging an already-unstaged selection, completes without a write or an error. Inventory refreshes retain bounded selection history. Queued whole-file Ignore and Unignore actions can cross an unrelated revision change only after validating every original file's identity, section, source generation, and observed source. Section selections retain their original membership; newly appearing files are not added. Hunk selections and Discard keep their stricter revision checks.
 
 The editor reads the default-on **Detect extractions** preference when
-opening Status and BranchDiff. Enter toggles the original block on a linked
-call. Enter or `.` on the extraction label follows its return link.
+opening Status and BranchDiff. Tab toggles the original block on a linked
+call. Each expanded deletion points to its call so Tab can collapse it.
+Enter or `.` on the extraction label follows its return link.
 Navigation requests missing pages while the same origin, generation,
-window and cursor remain current. A selection snapshot retains the raw hunk
-pairs for collapsed calls. After validating the selected rows, stage and
-unstage include both raw edits for each touched pair. Expanding the call
+window and cursor remain current. A selection snapshot retains the raw hunks
+for collapsed calls, including an independently deleted attached comment.
+After validating the selected rows, stage and unstage include all raw edits
+for each touched extraction. Expanding the call
 removes this coupling. Other actions retain ordinary selection rules.
 
 For Visual stage and unstage, Lua submits each selected visible body row. The

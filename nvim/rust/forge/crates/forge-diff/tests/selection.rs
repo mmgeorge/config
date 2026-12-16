@@ -36,6 +36,56 @@ async fn extraction_links(
 }
 
 #[tokio::test]
+async fn extraction_attaches_only_complete_deleted_comment_siblings() {
+    let original = "function run(data) {\n  const output = data.map(item => {\n    const price = item.cost()\n    const tax = item.tax()\n    return price + tax\n  })\n  use(output)\n}\n";
+    let replacement = "function run(data) {\n  const output = convert(data)\n  use(output)\n}\n/** Convert prices. */\nfunction convert(data) {\n  const price = item.cost()\n  const tax = item.tax()\n  return price + tax\n}\n";
+    for (prefix, expected) in [
+        ("  // A\n  // B\n", 2),
+        ("  /* A\n   * B */\n", 2),
+        ("  // Separated\n\n", 0),
+        ("    // Other indent\n", 0),
+        ("  audit() // Trailing\n", 0),
+        ("  /* first */ /* second */\n", 0),
+    ] {
+        let old = original.replace("  const output", &format!("{prefix}  const output"));
+        let links = extraction_links(SyntaxLanguage::Typescript, &old, replacement).await;
+        assert_eq!(links.len(), 1, "{prefix}");
+        let link = &links[0];
+        assert_eq!(
+            link.original.start - link.source_start,
+            expected,
+            "{prefix}"
+        );
+        assert_eq!(
+            link.moved.contains_key(&link.heading),
+            expected > 0,
+            "{prefix}"
+        );
+    }
+    for keep in ["  // Original\n", "  // Rewritten\n"] {
+        let old = original.replace("  const output", "  // Original\n  const output");
+        let new = replacement.replace("  const output", &format!("{keep}  const output"));
+        let links = extraction_links(SyntaxLanguage::Typescript, &old, &new).await;
+        assert_eq!(links[0].source_start, links[0].original.start);
+    }
+}
+
+#[tokio::test]
+async fn rust_extraction_carries_crlf_comments_to_the_documented_helper() {
+    let old = "fn dispatch(current: &Order) {\n    // Check capacity.\n    let total = {\n        let count = current.items.len();\n        let limit = current.capacity();\n        count > limit\n    };\n    use_value(total);\n}\n";
+    let new = "fn dispatch(current: &Order) {\n    let total = calculate(current);\n    use_value(total);\n}\n\n/// Check available capacity.\nfn calculate(order: &Order) -> bool {\n    let count = order.items.len();\n    let limit = order.capacity();\n    count > limit\n}\n";
+    let links = extraction_links(
+        SyntaxLanguage::Rust,
+        &old.replace('\n', "\r\n"),
+        &new.replace('\n', "\r\n"),
+    )
+    .await;
+    assert_eq!(links[0].source_start, 1);
+    assert_eq!(links[0].heading, 5);
+    assert_eq!(links[0].moved[&5].counterpart, Some(1));
+}
+
+#[tokio::test]
 async fn rust_extractions_resolve_receivers_and_reject_lookalikes() {
     let old = r#"fn dispatch(current: &Order) {
     let total = {
@@ -241,6 +291,24 @@ async fn extraction_requires_a_unique_new_helper_and_shared_body() {
             assert_eq!(link.original, 5..13);
             assert_eq!(link.call, 6);
             assert_eq!(link.destination, 12..31);
+            let comment = link
+                .moved
+                .get(&11)
+                .expect("compare attached source comment at helper");
+            assert_eq!(comment.counterpart, Some(4));
+            assert!(
+                comment
+                    .inline
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .any(|span| span.text.contains("request"))
+            );
+            assert_eq!(
+                link.edits.len(),
+                3,
+                "the adjacent deletion participates in staging"
+            );
             assert_eq!(link.moved[&16].inline.as_ref().unwrap()[0].text, "current");
             assert_eq!(
                 link.moved[&18].structural.as_ref().unwrap().change,

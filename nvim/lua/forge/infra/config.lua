@@ -154,6 +154,7 @@
 ---@field toggle_context ForgeKeymap
 ---@field goto_extraction ForgeKeymap
 ---@field toggle_tree_sitter_diff ForgeKeymap
+---@field toggle_rename_references ForgeKeymap
 ---@field toggle_imports ForgeKeymap
 
 ---@class ForgePlanReviewKeymapConfig
@@ -376,6 +377,7 @@ M.defaults = {
       toggle_context = "<leader>w",
       goto_extraction = "gd",
       toggle_tree_sitter_diff = "<leader>u",
+      toggle_rename_references = "<leader>N",
       toggle_imports = "<leader>i",
       toggle_adds = "<leader>a",
       toggle_deletes = "<leader>r",
