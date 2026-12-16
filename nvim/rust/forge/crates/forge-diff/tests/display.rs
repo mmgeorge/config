@@ -86,9 +86,9 @@ fn drain(cursor: &mut DisplayCursor, limits: ChunkLimits) -> Vec<DisplayRow> {
     let mut rows = Vec::new();
     for _ in 0..10000 {
         let chunk = cursor.next_rows(limits);
-        assert!(chunk.rows.len() <= limits.rows.min(256).min(limits.decorations));
-        assert!(chunk.rows.len() == 1 || chunk.text_bytes <= limits.text_bytes.min(128 * 1024));
-        assert!(chunk.decorations <= limits.decorations.min(8192));
+        assert!(chunk.rows.len() <= limits.rows.min(ChunkLimits::MAX.rows).min(limits.decorations));
+        assert!(chunk.rows.len() == 1 || chunk.text_bytes <= limits.text_bytes.min(ChunkLimits::MAX.text_bytes));
+        assert!(chunk.decorations <= limits.decorations.min(ChunkLimits::MAX.decorations));
         assert_eq!(
             chunk.decorations,
             chunk

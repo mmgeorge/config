@@ -360,6 +360,15 @@ struct Candidate {
     structural_before: Option<bool>,
 }
 
+impl ChunkLimits {
+    /// Largest source page a consumer can request in one delivery.
+    pub const MAX: Self = Self {
+        rows: 2048,
+        text_bytes: 2 * 1024 * 1024,
+        decorations: 131_072,
+    };
+}
+
 impl Default for ChunkLimits {
     fn default() -> Self {
         Self {
@@ -789,9 +798,9 @@ impl DisplayCursor {
     /// Emit bounded batches while allowing one complete source line beyond the byte target.
     /// Preserve the cursor for a zero budget without splitting source text.
     pub fn next_rows(&mut self, limits: ChunkLimits) -> DisplayChunk {
-        let row_limit = limits.rows.min(256).min(limits.decorations.min(8192));
-        let byte_limit = limits.text_bytes.min(128 * 1024);
-        let decoration_limit = limits.decorations.min(8192);
+        let decoration_limit = limits.decorations.min(ChunkLimits::MAX.decorations);
+        let row_limit = limits.rows.min(ChunkLimits::MAX.rows).min(decoration_limit);
+        let byte_limit = limits.text_bytes.min(ChunkLimits::MAX.text_bytes);
         let mut chunk = DisplayChunk {
             rows: Vec::new(),
             text_bytes: 0,

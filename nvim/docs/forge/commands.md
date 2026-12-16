@@ -864,6 +864,15 @@ Turn it off to hide emphasis on delimiter-only changes in new Status and
 BranchDiff views. The lines, hunk headings, counts and staging targets
 stay available even when the only change is a comma.
 
+In Status and BranchDiff, press Tab anywhere on a combined modified line (`~`)
+to show the original deletion above the addition. If the change combines several
+original lines, the split shows them in source order. Press Tab on either side
+to return to the combined line.
+
+In Semantic view, `Additional source rows are available` means Forge has not
+finished loading the expanded declaration's diff. It disappears when the last
+page arrives. It is not a source line or an indication that the file changed.
+
 **Detect extractions** starts on in the same settings. In Full / All with
 Tree-sitter enabled, Status and BranchDiff can recognize a multiline initializer
 that moved into a new helper in the same Rust, TypeScript, TSX or JavaScript file.

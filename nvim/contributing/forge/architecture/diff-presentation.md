@@ -40,6 +40,11 @@ includes both, using the same layout to draw and copy them.
 
 ## Expansion and continuation
 
+A split replacement keeps the combined block ID on the addition. Each
+displayed deletion carries its own old source coordinate and raw hunk ID.
+Both sides address the combined block for refolding. Splitting changes the
+projection of a retained row without advancing its pagination cursor.
+
 Source documents switch context independently of visibility and presentation.
 Compact context uses the three-line hunk windows rather than enclosing syntax
 scopes. Changing context rebuilds the retained pages from the same raw comparison.
@@ -108,7 +113,7 @@ Saved diff option changes reuse the loaded file bodies and prepare new cursors f
 
 ## Compact rows
 
-`DisplayCursor` keeps changed rows, context between grouped edits, and enclosing structural boundaries, and omits ordinary context outside each group. DiffView requests 128 source rows per delivery and 128 KiB of text, but a single long line always makes progress and is never split. No file size or line count disables expansion.
+`DisplayCursor` keeps changed rows, context between grouped edits, and enclosing structural boundaries, and omits ordinary context outside each group. Status and BranchDiff request up to 2,048 source rows, 2 MiB of text, or 131,072 decorations per page, whichever budget runs out first. Other diff consumers use the shared budget of 128 rows and 128 KiB. A single long line always makes progress and is never split. No file size or line count disables expansion.
 
 Forge aligns statements before computing exact edits. Within paired scopes,
 unique siblings match by syntax kind and subject. A leading keyword can identify

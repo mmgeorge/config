@@ -58,6 +58,7 @@ function M.owner(session, document)
 end
 
 local function metadata(owner, value)
+  if type(value.replacement_target) == "string" then value.replacement_target = owner.prefix .. value.replacement_target end
   if type(value.extraction_target) == "table" then
     value.extraction_target.block = owner.prefix .. value.extraction_target.block
   end

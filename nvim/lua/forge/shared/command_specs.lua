@@ -34,7 +34,7 @@ M.specs = {
   { id = "toggle_modified", label = "modified", desc = "Show or hide modifications", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_comments", label = "comments", desc = "Show or hide source comment lines", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_types", label = "types", desc = "Show or hide type aliases and interfaces", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
-  { id = "toggle", label = "toggle", desc = "Toggle fold or extraction, or reveal diff context upward", modes = "n", views = { status = true, pr = true, diff = true, review = true } },
+  { id = "toggle", label = "toggle", desc = "Toggle fold, replacement, or extraction, or reveal diff context upward", modes = "n", views = { status = true, pr = true, diff = true, review = true } },
   { id = "collapse_parent", label = "Collapse Parent", desc = "Collapse Parent", modes = "n", views = { status = true, pr = true, diff = true, review = true } },
   { id = "next_hunk", label = "next hunk", desc = "Jump to the next hunk", modes = "n", views = { status = true, diff = true } },
   { id = "previous_hunk", label = "previous hunk", desc = "Jump to the previous hunk", modes = "n", views = { status = true, diff = true } },

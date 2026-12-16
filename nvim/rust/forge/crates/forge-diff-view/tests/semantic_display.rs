@@ -2252,6 +2252,14 @@ async fn inline_frame(
     old: &str,
     new: &str,
 ) -> Vec<forge_buffer::block::BufferBlock> {
+    source_frame(&inline_view(language, old, new).await)
+}
+
+async fn inline_view(
+    language: SyntaxLanguage,
+    old: &str,
+    new: &str,
+) -> forge_diff_view::source_projection::SourceDiffProjection {
     use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
     let (diff, before, after) = analysis(language, old, new).await;
     let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
@@ -2268,7 +2276,29 @@ async fn inline_frame(
         })
         .unwrap();
     }
-    source_frame(&view)
+    view
+}
+
+#[tokio::test]
+async fn split_replacement_restores_original_source_lines_above_the_addition() {
+    let old = "const stream = query(\n  files,\n  signal\n)\n";
+    let new = "const stream = query(dataset, lifetime)\n";
+    let mut view = inline_view(SyntaxLanguage::Typescript, old, new).await;
+    let combined = source_frame(&view);
+    let target = &source_row(&combined, new.trim_end()).id;
+    view.toggle_replacement(0).unwrap();
+    let split = source_frame(&view);
+    let rows: Vec<_> = split.iter().filter(|row| row.metadata.replacement_target.as_ref() == Some(target)).collect();
+    assert_eq!(rows.iter().filter_map(|row| row.text.row(0)).collect::<Vec<_>>(), old.lines().chain(new.lines()).collect::<Vec<_>>());
+    for (line, row) in rows[..4].iter().enumerate() {
+        let anchor = row.metadata.source_anchor.as_ref().unwrap();
+        assert_eq!(anchor.before, Some(line..line + 1));
+        assert!(anchor.after.is_none());
+    }
+    assert_eq!(&rows[4].id, target);
+    assert!(rows[4].metadata.source_anchor.as_ref().unwrap().before.is_none());
+    view.toggle_replacement(0).unwrap();
+    assert_eq!(source_frame(&view), combined);
 }
 
 #[tokio::test]

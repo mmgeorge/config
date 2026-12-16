@@ -298,6 +298,9 @@ pub struct BlockMetadata {
     /// Jump between an extracted call and its helper, independent of edit targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extraction_target: Option<BlockAnchor>,
+    /// Combined row selected by the split or refold command on either side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_target: Option<BlockId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusPresentation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -352,6 +352,7 @@
                   "end": 1
                 }
               },
+              "replacement_target": "status:1:source:0:0",
               "target": [
                 {
                   "id": "action:status:1:source:0:0",
@@ -666,6 +667,7 @@
                   "end": 2
                 }
               },
+              "replacement_target": "status:1:source:1:1",
               "target": [
                 {
                   "id": "action:status:1:source:1:1",
@@ -4781,6 +4783,7 @@
                       "end": 1
                     }
                   },
+                  "replacement_target": "status:1:source:0:0",
                   "target": [
                     {
                       "id": "action:status:1:source:0:0",
@@ -5093,6 +5096,7 @@
                       "end": 2
                     }
                   },
+                  "replacement_target": "status:1:source:1:1",
                   "target": [
                     {
                       "id": "action:status:1:source:1:1",

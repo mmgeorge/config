@@ -342,8 +342,10 @@ T["diff filters independently toggle marked rows, source comments and types"] = 
   local buffer = require("forge.buffer")
   local owner = buffer.open("diff-filters")
   vim.api.nvim_set_current_buf(owner.buffer)
+  vim.keymap.set("n", "<leader>tn", function() error("unexpected test runner mapping") end)
+  MiniTest.finally(function() pcall(vim.keymap.del, "n", "<leader>tn") end)
   local commands = require("forge.document_commands").attach(owner, {
-    view = "diff", winbar = false, handler = { toggle_presentation = function() end },
+    view = "diff", winbar = false,
   })
   MiniTest.finally(function() pcall(commands.close) pcall(buffer.close, owner) end)
   local blocks = {}
@@ -384,7 +386,9 @@ T["diff filters independently toggle marked rows, source comments and types"] = 
   for _, key in ipairs({ "a", "r" }) do keymap.invoke("<leader>" .. key) end
   local function lines() return vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false) end
   eq(lines(), { "edited" })
-  for _, key in ipairs({ "m", "a", "c", "t" }) do keymap.invoke("<leader>" .. key) end
+  for _, key in ipairs({ "m", "a", "c" }) do keymap.invoke("<leader>" .. key) end
+  eq(vim.fn.maparg("<leader>t", "n", false, true).nowait, 1)
+  keymap.feed("<leader>t")
   eq(lines(), { "addition" })
   keymap.invoke("<leader>c")
   eq(lines(), { "addition", "// note" })

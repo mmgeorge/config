@@ -2836,6 +2836,30 @@ T["Tab toggles an extraction from the call and each expanded deletion"] = functi
   end
 end
 
+T["Tab splits a replacement and refolds from either side"] = function()
+  local state, take, go = review_status("unstaged", nil, true)
+  local function body(revision, split)
+    local delivery = review_body(state.document, 1, split and { "old()", "new()" } or { "new()" })
+    delivery.snapshot.revision = revision
+    for i, block in ipairs(delivery.snapshot.block) do
+      block.id = split and i == 1 and "removed" or "combined"
+      block.metadata.replacement_target = "combined"
+    end
+    return delivery
+  end
+  eq(require("forge.status_render").apply_body(state.replica, body(1, false), true).kind, "Applied")
+  for i, text in ipairs({ "new()", "old()", "new()", "new()" }) do
+    go(text)
+    keymap.invoke("<Tab>")
+    local request = take("source_section")
+    eq(request.spec.params.input.action, "toggle_replacement")
+    eq(request.spec.params.input.location.block, "combined")
+    request:reply(body(i + 1, i % 2 == 1))
+    wait_until(function() return state.replica.file[1].body.revision == i + 1 end, "replacement toggle")
+    eq(vim.api.nvim_get_current_line(), "new()")
+  end
+end
+
 T["Full diff keeps imports hidden until toggled and remembers the choice on updates"] = function()
   local state = review_status("unstaged", nil, true)
   local function publish(revision)

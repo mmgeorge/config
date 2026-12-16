@@ -258,7 +258,7 @@ function M.attach(session, options)
   local handler = vim.tbl_extend("force", {
     toggle = function()
       if options.toggle_thread and options.toggle_thread() then return end
-      if options.toggle_extraction and options.toggle_extraction() then return end
+      if options.toggle_diff_row and options.toggle_diff_row() then return end
       local notified = false
       require("forge.nodes").toggle_heading(session, vim.api.nvim_get_current_win(), {
         before_toggle = function(identity, opening)
@@ -279,7 +279,13 @@ function M.attach(session, options)
       if options.changed then options.changed() end
     end,
   }, options.handler or {})
-  if handler.toggle_presentation then
+  local diff_filters = handler.toggle_presentation ~= nil or options.view == "diff"
+  local prior_clue_disable = vim.b[session.buffer].miniclue_disable
+  if diff_filters then
+    -- Let the local type filter win immediately over global <leader>t prefixes.
+    local clue = package.loaded["mini.clue"]
+    if clue and clue.disable_buf_triggers then clue.disable_buf_triggers(session.buffer) end
+    vim.b[session.buffer].miniclue_disable = true
     session.diff_filter_controls = true
     for _, filter in ipairs({ "imports", "adds", "deletes", "modified", "comments", "types" }) do
       local name = "toggle_" .. filter
@@ -346,7 +352,7 @@ function M.attach(session, options)
   function owner.sync_editing()
     if not options.editable or owner.closed then return end
     local editing = options.editable()
-    local keep = { sync = true, toggle = true,
+    local keep = { sync = true, toggle = true, toggle_types = true,
       toggle_visibility = true, toggle_presentation = true }
     for _, mapping in ipairs(owner.mapping) do
       local active = not editing or keep[mapping.command] == true
@@ -427,6 +433,11 @@ function M.attach(session, options)
       end)
     end
     owner.mapping = {}
+    if diff_filters and vim.api.nvim_buf_is_valid(session.buffer) then
+      vim.b[session.buffer].miniclue_disable = prior_clue_disable
+      local clue = package.loaded["mini.clue"]
+      if clue and clue.ensure_buf_triggers then clue.ensure_buf_triggers(session.buffer) end
+    end
   end
   owner.sync_editing()
   return owner

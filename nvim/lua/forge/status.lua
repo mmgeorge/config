@@ -468,12 +468,15 @@ local function source_control(state, view, identity, action, gap, done)
     -- A collapse removes the selected original row. Follow its call only if
     -- the user is still on that original when the response arrives.
     local destination
-    if action == "toggle_extraction" and view.active and view.window == vim.api.nvim_get_current_win()
+    if (action == "toggle_extraction" or action == "toggle_replacement") and view.active and view.window == vim.api.nvim_get_current_win()
       and vim.api.nvim_win_get_buf(view.window) == replica.buffer then
       local cursor = vim.api.nvim_win_get_cursor(view.window)
       local located = buffer.locate(replica, cursor[1] - 1, cursor[2])
       local current = located and model.body and model.body.block[located.block]
       local link = current and current.metadata.extraction_target
+      if current and current.id ~= identity and current.metadata.replacement_target == identity then
+        destination = { position = { row = 0, column = 0 } }
+      end
       if type(link) == "table" and link.block == identity and current.metadata.source_anchor then destination = link end
     end
     local result = buffer.apply_body(replica, delivery)
@@ -1121,7 +1124,7 @@ function M.action(state, action, visual)
   local window = vim.api.nvim_get_current_win()
   local removed_offset
   if action == "discard" and drop_stashes(state, window, visual, true) then return end
-  if (action == "open" or action == "goto_extraction" or action == "toggle_extraction") and not visual then
+  if (action == "open" or action == "goto_extraction" or action == "toggle_diff_row") and not visual then
     local cursor = vim.api.nvim_win_get_cursor(window)
     local located = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
     local location = located and located.location
@@ -1129,10 +1132,13 @@ function M.action(state, action, visual)
     local origin = file and file.body and file.body.block[location.block]
     local link = origin and origin.metadata.extraction_target
     local anchor = origin and origin.metadata.source_anchor
-    if action == "toggle_extraction" then
+    if action == "toggle_diff_row" then
+      if origin and type(origin.metadata.replacement_target) == "string" then
+        return source_control(state, view_for(state, window), origin.metadata.replacement_target, "toggle_replacement")
+      end
       if type(link) ~= "table" or type(anchor) ~= "table" then return false end
       local call = type(anchor.after) == "table" and location.block or link.block
-      source_control(state, view_for(state, window), call, action)
+      source_control(state, view_for(state, window), call, "toggle_extraction")
       return true
     end
     local removal = located and located.removal
@@ -1654,7 +1660,7 @@ function M.open(options)
       return state.diff_questions and require("forge.draft_comments").toggle_thread_fold(
         state.replica.buffer, vim.api.nvim_get_current_win())
     end,
-    toggle_extraction = function() return M.action(state, "toggle_extraction") end,
+    toggle_diff_row = function() return M.action(state, "toggle_diff_row") end,
     keymaps = options.keymaps, handler = vim.tbl_extend("force", handler, options.handler or {}), changed = function(identity, closed)
       local source = identity and state.replica.source_entry[identity]
       if source and source.metadata and source.metadata.section and #source.metadata.section > 0 then

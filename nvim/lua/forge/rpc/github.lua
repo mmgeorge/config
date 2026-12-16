@@ -389,6 +389,7 @@ local M = {}
 ---@field diff_question_anchor? string
 ---@field diff_question_file? string
 ---@field extraction_target? ForgeGithubBlockAnchor
+---@field replacement_target? string
 ---@field source_anchor? ForgeGithubSourceAnchor
 ---@field status? ForgeGithubStatusPresentation
 ---@field node? ForgeGithubNodeState

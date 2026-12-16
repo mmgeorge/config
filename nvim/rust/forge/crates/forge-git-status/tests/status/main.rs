@@ -2363,20 +2363,21 @@ async fn unchanged_refresh_keeps_generations_of_deleted_and_binary_paths() {
 #[tokio::test]
 async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
     let (directory, service, _, _) = fixture().await;
-    std::fs::write(directory.path().join("added.txt"), "line\n".repeat(1000)).unwrap();
+    let content = "line\n".repeat(2050);
+    std::fs::write(directory.path().join("added.txt"), &content).unwrap();
     let snapshot = service
         .open(DocumentId("status".into()), directory.path().to_owned())
         .await
         .unwrap();
     let mut first = None;
-    for sequence in 1..=8 {
+    for sequence in 1..=2 {
         let delivery = service
             .demand(input(&snapshot, "added.txt", sequence, "demand"))
             .await
             .unwrap();
         if sequence == 1 {
             let snapshot = delivery.snapshot.unwrap();
-            assert!(rows(&snapshot).len() <= 129);
+            assert_eq!(rows(&snapshot).len(), 2049);
             first = Some(snapshot.block[1].clone());
         } else {
             let patch = delivery.patch.unwrap();
@@ -2387,23 +2388,21 @@ async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
                     .iter()
                     .map(|edit| edit.text.row_count())
                     .sum::<usize>()
-                    <= 129
+                    <= 3
             );
             assert!(delivery.snapshot.is_none());
         }
-        assert_eq!(delivery.more, sequence < 8);
+        assert_eq!(delivery.more, sequence == 1);
     }
     let loaded = body(&service, &snapshot, file(&snapshot, "added.txt", None)).await;
-    assert_eq!(rows(&loaded).len(), 1001);
-    // The projection renders every source row as its own block, so all eight continuation chunks
-    // remain loaded exactly when the body holds one source block per added line.
+    assert_eq!(rows(&loaded).len(), 2051);
     assert_eq!(
         loaded
             .block
             .iter()
             .filter(|block| block.id.0.contains(":source:"))
             .count(),
-        1000
+        2050
     );
     assert_eq!(loaded.block[1], first.unwrap());
     assert_eq!(
@@ -2435,7 +2434,7 @@ async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
     ticket.finish().await.unwrap();
     assert_eq!(
         forge_git::test_support::git(directory.path(), &["show", ":added.txt"]),
-        "line\n".repeat(1000).as_bytes()
+        content.as_bytes()
     );
 }
 

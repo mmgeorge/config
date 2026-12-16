@@ -296,8 +296,8 @@ return {
         },
         keymaps = { -- normal & visual mode, if not stated otherwise
           abort = "<Esc>",
-          confirm = "<CR>",
-          insertModeConfirm = "<C-CR>",
+          confirmAndSubstituteInBuffer = "<CR>",
+          insertModeConfirmAndSubstituteInBuffer = "<C-CR>",
           prevSubst = "<Up>",
           nextSubst = "<Down>",
           toggleFixedStrings = "<C-f>",
@@ -305,10 +305,7 @@ return {
         },
         incrementalPreview = {
           matchHlGroup = "IncSearch",
-          rangeBackdrop = {
-            enabled = true,
-            blend = 50, -- between 0 and 100
-          },
+          rangeBackdropBrightness = 50,
         },
       }
     end

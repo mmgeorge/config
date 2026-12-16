@@ -78,6 +78,7 @@ pub(crate) enum SourceViewChange {
     Demand,
     Gap(GapExpansion),
     Extraction(usize),
+    Replacement(usize),
     Declaration {
         identity: String,
         expanded: bool,
@@ -344,15 +345,18 @@ impl StatusService {
 
     /// Resolve expansion from the captured native declaration target.
     pub async fn source_section(&self, input: StatusInput) -> Result<BodyDelivery> {
-        if input.action == "toggle_extraction" {
+        if matches!(
+            input.action.as_str(),
+            "toggle_extraction" | "toggle_replacement"
+        ) {
             let crate::StatusLocation::Body { file, block, .. } = &input.location else {
-                crate::error::bail!("expected a call site in a file body");
+                crate::error::bail!("expected a source row in a file body");
             };
             let owner = self.get(&input.document)?;
-            let (work, line) = {
+            let (work, change) = {
                 let mut document = owner.lock().await;
                 crate::service::resolve_position(&document, &input)?
-                    .context("call site target is missing")?;
+                    .context("source row target is missing")?;
                 let target = crate::protocol::file_target(*file);
                 let file = document
                     .file
@@ -362,30 +366,39 @@ impl StatusService {
                     .body
                     .as_ref()
                     .and_then(|body| body.block(block))
-                    .context("call site disappeared")?;
-                ensure!(
-                    row.metadata.extraction_target.is_some(),
-                    "expected an extracted call"
-                );
+                    .context("source row disappeared")?;
                 let line = row
                     .metadata
                     .source_anchor
                     .as_ref()
                     .and_then(|anchor| anchor.after.as_ref())
-                    .context("missing call site")?
+                    .context("missing new source line")?
                     .start;
+                let change = if input.action == "toggle_replacement" {
+                    ensure!(
+                        row.metadata.replacement_target.as_ref() == Some(block),
+                        "expected a combined row"
+                    );
+                    SourceViewChange::Replacement(line)
+                } else {
+                    ensure!(
+                        row.metadata.extraction_target.is_some(),
+                        "expected an extracted call"
+                    );
+                    SourceViewChange::Extraction(line)
+                };
                 let work = SourcePreparation::capture(&document, target, file)?;
                 document.input.insert(input.view, input.sequence);
-                (work, line)
+                (work, change)
             };
             let prepared = self
-                .prepare_source_view(&input.document, work, SourceViewChange::Extraction(line))
+                .prepare_source_view(&input.document, work, change)
                 .await?;
             let mut document = owner.lock().await;
             document._admission.check()?;
             ensure!(
                 document.revision == input.revision && prepared.current(&document),
-                "extraction expansion was superseded"
+                "source row toggle was superseded"
             );
             return Ok(prepared.adopt(&mut document));
         }
@@ -583,7 +596,7 @@ impl SourcePreparation {
                 SourceDiffProjection::new(self.analysis, self.old, self.new, Default::default())
             })
             .with_inline_replacements();
-        let limits = forge_diff_view::view::page_limits();
+        let limits = forge_diff::display::ChunkLimits::MAX;
         use forge_diff_view::view::projection::PageCursor;
         let mut start = 0;
         let restored_rows = match &change {
@@ -615,6 +628,7 @@ impl SourcePreparation {
             }
             SourceViewChange::Gap(gap) => projection.expand_gap(&gap)?,
             SourceViewChange::Extraction(line) => projection.toggle_extraction(line)?,
+            SourceViewChange::Replacement(line) => projection.toggle_replacement(line)?,
         }
         while projection.options().presentation == DiffPresentation::Full
             && projection.retained_source_rows() < restored_rows

@@ -38,6 +38,7 @@ local M = {}
 ---@field editable_region? table[]
 ---@field gaps? ForgeDiffGap[]
 ---@field extraction_target? ForgeGithubBlockAnchor
+---@field replacement_target? string
 ---@field source_anchor? table
 ---@field source_overlay? table[]
 ---@field decoration? table[]
