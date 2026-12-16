@@ -238,13 +238,14 @@ restores its review progress, including after a Neovim restart. If a file's
 indexed contents or mode have changed, it reopens as unviewed. Changing review marks
 does not modify the Git index.
 
-Press `J` on a file heading, a hunk, or selected changed lines to restore that
-selection **in the index** from the base. Confirm with `y` or cancel with `n`.
-Working files and commits stay untouched. For a staged-only edit this unstages
-the selection. For a committed edit it stages a reversal and leaves the original
-working-file content as an unstaged edit. Forge refuses an overlapping unstaged
-edit rather than assuming the working file still contains the selected version.
-Conflicted or renamed paths cannot be restored with `J`.
+Press `J` on a file heading, a hunk, or selected changed lines to discard that
+change **from both the index and the working file**. Confirm with `y` or cancel
+with `n`. A staged-only edit disappears. A committed edit leaves a staged
+reversal, with no corresponding unstaged change. Neither action rewrites commits.
+Forge refuses the discard if a selected file has unsaved edits in this Neovim
+instance (even in a hidden buffer), or if an unstaged edit on disk overlaps
+the selection. Conflicted or renamed paths cannot be discarded with `J`.
+In a commit-to-commit comparison, `J` shows an error without changing anything.
 On an AI thread, `J` archives the thread instead.
 
 In a new Status tab, the cursor starts on the first Unstaged or Staged heading

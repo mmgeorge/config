@@ -1248,6 +1248,7 @@ function M.action(state, action, visual)
   position.begin(state.replica, window, captured, selection)
   if review or restore_index then
     local record = captured.location.kind == "file" and state.replica.file[captured.location.id]
+    local discard_error
     local function submit_review()
       local params = { operation = restore_index and "restore_branch_index" or "review", input = captured, selection = selection }
       request(state, params, function(snapshot, err)
@@ -1266,6 +1267,10 @@ function M.action(state, action, visual)
           data = { document = state.document, workspace = state.replica.workspace, base = snapshot.head.object,
             checkout = snapshot.head.checkout } })
       end, nil, function()
+        if discard_error then
+          local failure = discard_error()
+          if failure then error(failure, 0) end
+        end
         local current = record and state.replica.file[captured.location.id]
         if not restore_index and current and not selection and current.record.path == record.record.path
           and current.record.section == record.record.section and current.record.generation == record.record.generation then
@@ -1275,11 +1280,18 @@ function M.action(state, action, visual)
     end
     if restore_index then
       local replica = state.replica
-      local message = require("forge.views.status.dialogs").restore_index_message(replica, captured, selection)
-      if not message then notice("Select a file, hunk, or changed lines") return end
+      local dialogs = require("forge.views.status.dialogs")
+      local message, files = dialogs.restore_index_message(replica, captured, selection)
+      if not message or not files then notice("Select a file, hunk, or changed lines") return end
+      local root = status_workspace(state)
+      discard_error = function() return dialogs.unsaved_discard_error(root, files) end
+      local failure = discard_error()
+      if failure then notice(failure) return end
       require("forge.infra.confirm").open(message, function()
         if not state.active or not host_current(state) or not view.active or state.view[window] ~= view
           or replica.revision ~= captured.revision then notice("Branch comparison changed. Select the change again.") return end
+        local unsaved = discard_error()
+        if unsaved then notice(unsaved) return end
         submit_review()
       end)
     else submit_review() end
@@ -1605,6 +1617,7 @@ function M.open(options)
       end
     else
       handler.ask, handler.request_changes = nil, nil
+      handler.delete = function() notice("Can't discard changes between two commits. Compare against your current checkout instead.") end
     end
   end
   local function change_effort(direction)

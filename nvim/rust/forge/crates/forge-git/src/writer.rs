@@ -220,7 +220,7 @@ pub enum GitWriteAction {
     CopyWorktreePaths(Box<crate::worktree::CopyPaths>),
     /// A stash operation with explicit source and stack identities.
     Stash(Box<crate::stash::StashWrite>),
-    /// Restore captured branch changes in one index-only transaction.
+    /// Discard captured branch changes from the index and worktree.
     RestoreBranchIndex(Box<RestoreBranchIndex>),
     Batch {
         action: Vec<GitWriteAction>,

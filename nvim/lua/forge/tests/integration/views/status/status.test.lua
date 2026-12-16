@@ -2717,7 +2717,7 @@ local function review_status(section, lines, comparison)
     local params = item.spec.params
     if params.operation == "open" or params.operation == "comparison" then
       local snapshot = fixture.snapshot(params.document)
-      if comparison then snapshot.view = { kind = "comparison", worktree = true, title = "topic" } end
+      if comparison then snapshot.view = { kind = "comparison", worktree = comparison == true, title = "topic" } end
       snapshot.section = { { kind = section, file = { 1, 2, 3, 4 } } }
       for i, path in ipairs({ "A.txt", "B.txt", "C.txt", "D.txt" }) do
         snapshot.file[i] = fixture.file(path, i)
@@ -2736,7 +2736,7 @@ local function review_status(section, lines, comparison)
     host:respond(rpc.thread_list, {})
     host:respond(rpc.status_change_list, {})
   end
-  local state = comparison and status.open_comparison({ workspace = vim.fn.getcwd(), reference = "topic", worktree = true })
+  local state = comparison and status.open_comparison({ workspace = vim.fn.getcwd(), reference = "topic", worktree = comparison == true })
     or status.open()
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.ready and not state.request_active end, "status did not open")
@@ -4042,7 +4042,7 @@ T["branch restore confirms before sending captured Visual rows to the index writ
     go("third")
     keymap.invoke("J", { mode = "x" })
     eq(vim.bo.filetype, "ForgeConfirm")
-    eq(buffer.lines(0), { "Restore 2 lines from topic (index only)?", "  A.txt", "", "  [y] yes    [n] no" })
+    eq(buffer.lines(0), { "Discard 2 lines from the index and working file?", "  A.txt", "", "  [y] yes    [n] no" })
   end
   select_lines()
   keymap.invoke("n")
@@ -4051,6 +4051,33 @@ T["branch restore confirms before sending captured Visual rows to the index writ
   keymap.invoke("y")
   local request = take("restore_branch_index").spec.params
   eq(vim.tbl_map(function(location) return location.block end, request.selection.target), { "row:1:3", "row:1:4" })
+end
+
+T["branch discard refuses a hidden modified buffer before and during confirmation"] = function()
+  local state, _, go = review_status("unstaged", nil, true)
+  local errors = notify.capture()
+  local target = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_name(target, vim.fs.joinpath(vim.fn.getcwd(), "A.txt"))
+  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, target, { force = true }) end)
+  go("A.txt")
+  keymap.invoke("J")
+  eq(vim.bo.filetype, "ForgeConfirm")
+  vim.api.nvim_buf_set_lines(target, 0, -1, false, { "unsaved" })
+  keymap.invoke("y")
+  keymap.invoke("J")
+  eq(errors:messages(), { "Can't discard changes: A.txt has unsaved edits.", "Can't discard changes: A.txt has unsaved edits." })
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+  eq(state.request_active, false)
+end
+
+T["historical comparisons reject discard without prompting"] = function()
+  local state, _, go = review_status("staged", nil, "historical")
+  local errors = notify.capture()
+  go("A.txt")
+  keymap.invoke("J")
+  eq(errors:messages(), { "Can't discard changes between two commits. Compare against your current checkout instead." })
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+  eq(state.request_active, false)
 end
 
 T["a rejected prediction restores the file without dragging the reader back"] = function()

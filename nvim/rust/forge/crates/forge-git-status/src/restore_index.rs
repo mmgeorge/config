@@ -35,7 +35,7 @@ pub(super) async fn restore(
         .comparison
         .as_ref()
         .filter(|view| view.worktree)
-        .context("index restore requires a branch comparison")?;
+        .context("Can't discard changes outside a comparison against your current checkout.")?;
     let checkout = document
         .comparison_checkout
         .clone()
@@ -82,7 +82,7 @@ pub(super) async fn restore(
     document.input.insert(input.view, input.sequence);
     drop(document);
     service.refresh(&input.document).await.map_err(|error| {
-        crate::error::rejected!("index restored, but branch review refresh failed: {error:#}")
+        crate::error::rejected!("changes discarded, but branch review refresh failed: {error:#}")
     })?;
     service.snapshot(&input.document).await
 }
@@ -121,6 +121,10 @@ async fn capture(
             .as_ref()
             .context("branch review source expired")?
             .original_record();
+        ensure!(
+            std::str::from_utf8(record.path.raw()).is_ok(),
+            "cannot check for unsaved buffers for a non-UTF-8 path"
+        );
         let PathState::Tracked {
             head: base,
             index,

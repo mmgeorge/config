@@ -51,7 +51,11 @@ between the base and index so Status can show the viewed and unviewed hunks
 as two ordinary file entries. Refresh restores a mark only when the file's
 indexed content identity and mode match the saved values. A branch restore is
 separate from a review mark. It addresses the captured comparison and modifies
-the real index without writing the working file.
+both the real index and the working file. Lua checks selected paths for unsaved
+buffers before opening the confirmation and before sending the write. Rust
+rejects historical comparisons and overlapping unstaged edits. It prepares a
+private index for Git to check out just the selected paths, carrying disjoint
+unstaged edits forward without adding them to the real index.
 If the index contains Git's resolve-undo records, the writer applies the
 validated entries to a private index copy with `git update-index --index-info`.
 It holds the real index lock until verification succeeds, then publishes the

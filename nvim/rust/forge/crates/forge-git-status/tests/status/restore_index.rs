@@ -14,7 +14,7 @@ use gix::{ObjectId, bstr::ByteSlice};
 use super::{body_location, captured, file, fixture, input};
 
 #[tokio::test]
-async fn committed_restore_stages_reversal_without_moving_head_or_worktree() {
+async fn committed_restore_stages_reversal_without_an_unstaged_edit() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     let base = head_commit(root);
@@ -33,11 +33,11 @@ async fn committed_restore_stages_reversal_without_moving_head_or_worktree() {
     assert!(restored.file.is_empty());
     assert_eq!(indexed_sample(root), b"old\n");
     assert_eq!(head_commit(root), branch);
-    assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"new\n");
+    assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"old\n");
 }
 
 #[tokio::test]
-async fn staged_restore_preserves_resolve_undo_and_worktree_bytes() {
+async fn staged_restore_discards_worktree_edit_and_preserves_resolve_undo() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     let base = head_commit(root);
@@ -60,7 +60,7 @@ async fn staged_restore_preserves_resolve_undo_and_worktree_bytes() {
     assert_eq!(indexed_sample(root), b"old\n");
     assert_eq!(git(root, &["ls-files", "--resolve-undo", "-z"]), recorded);
     assert_eq!(head_commit(root), base);
-    assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"new\n");
+    assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"old\n");
 }
 
 #[tokio::test]
@@ -104,7 +104,7 @@ async fn visual_restore_preserves_unrelated_unstaged_edits_to_the_same_file() {
     assert_eq!(indexed_sample(root), b"");
     assert_eq!(
         fs::read(root.join("sample.txt")).unwrap(),
-        b"new\nunstaged\n"
+        b"unstaged\n"
     );
 }
 
@@ -140,7 +140,7 @@ async fn visual_restore_of_viewed_line_targets_the_real_index() {
     assert_eq!(indexed_sample(root), b"old\nsecond\n");
     assert_eq!(
         fs::read(root.join("sample.txt")).unwrap(),
-        b"first\nold\nsecond\n"
+        b"old\nsecond\n"
     );
 }
 
@@ -163,6 +163,35 @@ async fn restore_rejects_an_index_entry_changed_after_capture() {
 
     assert!(format!("{error:#}").contains("selected index entry changed"));
     assert_eq!(indexed_sample(root), b"newer\n");
+}
+
+#[tokio::test]
+async fn historical_comparison_to_head_cannot_discard() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let base = head_commit(root);
+    stage_and_commit(root, &["sample.txt"], "branch change");
+    let review = service
+        .open_comparison(
+            DocumentId("historical".into()),
+            root.to_owned(),
+            ComparisonRequest {
+                reference: base.to_string(),
+                head: Some("HEAD".into()),
+                worktree: false,
+                path: None,
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let error = service
+        .restore_branch_index(input(&review, "sample.txt", 1, "restore_branch_index"), None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("current checkout"));
+    assert_eq!(indexed_sample(root), b"new\n");
+    assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"new\n");
 }
 
 async fn open_review(

@@ -81,9 +81,10 @@ end
 ---@param replica ForgeStatusReplica
 ---@param captured ForgeStatusInput
 ---@param selection? {target: table[]}
----@return string[]?
+---@return string[]? message
+---@return table<string, boolean>? files Repository-relative names, independent of display cwd.
 function M.restore_index_message(replica, captured, selection)
-  local paths, count = {}, 0
+  local paths, files, count = {}, {}, 0
   for _, location in ipairs(selection and selection.target or { captured.location }) do
     local model = replica.file[location.kind == "file" and location.id or location.file]
     if not model then return end
@@ -97,15 +98,38 @@ function M.restore_index_message(replica, captured, selection)
       end
     end
     paths[model.display_path or model.record.path] = true
+    files[model.record.path] = true
   end
   local scope = captured.location.kind == "file" and "the entire file" or "this hunk"
   if selection then
     if count == 0 then return end
     scope = count == 1 and "this line" or ("%d lines"):format(count)
   end
-  local message = { ("Restore %s from %s (index only)?"):format(scope, replica.inventory.view.title) }
+  local message = { ("Discard %s from the index and working file?"):format(scope) }
   for _, path in ipairs(vim.fn.sort(vim.tbl_keys(paths))) do message[#message + 1] = "  " .. path end
-  return message
+  return message, files
+end
+
+---@param root string
+---@param files table<string, boolean>
+---@return string? failure
+function M.unsaved_discard_error(root, files)
+  local function identity(path)
+    local name = vim.fs.normalize(vim.fn.resolve(path), { expand_env = false })
+    return vim.fn.has("win32") == 1 and name:lower() or name
+  end
+  local modified = {}
+  for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buffer) and vim.bo[buffer].modified then
+      local name = vim.api.nvim_buf_get_name(buffer)
+      if name ~= "" then modified[identity(name)] = true end
+    end
+  end
+  for path in pairs(files) do
+    if modified[identity(vim.fs.joinpath(root, path))] then
+      return ("Can't discard changes: %s has unsaved edits."):format(path)
+    end
+  end
 end
 
 return M

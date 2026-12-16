@@ -73,7 +73,7 @@ M.specs = {
   { id = "comment", label = "comment", desc = "Post a PR conversation comment in Overview or compose an inline review comment or reply", modes = { "n", "x" }, keymap = "review", visual = true, views = { pr = true, review = true } },
   { id = "reply", label = "reply", desc = "Reply in Review", modes = "n", views = { pr = true } },
   { id = "delete", label = "delete", desc = "Archive an agent thread or delete a published or draft comment", modes = "n", keymap = "review", views = { pr = true, review = true } },
-  { id = "delete", label = "restore index", desc = "Restore the selection in the index from the comparison base, or archive a thread", modes = { "n", "x" }, visual = true, keymap = "review", views = { diff = true } },
+  { id = "delete", label = "discard", desc = "Discard the selection from the current index and working file, or archive a thread", modes = { "n", "x" }, visual = true, keymap = "review", views = { diff = true } },
   { id = "next_comment", label = "next", desc = "Jump to next draft comment", modes = "n", keymap = "review", views = { review = true } },
   { id = "prev_comment", label = "prev", desc = "Jump to previous draft comment", modes = "n", keymap = "review", views = { review = true } },
   { id = "walkthrough_generate", label = "walkthrough", desc = "Ask the active session to write a review walkthrough", modes = "n", keymap = "review", views = { pr = true, review = true } },

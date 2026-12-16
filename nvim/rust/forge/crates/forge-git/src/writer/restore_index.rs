@@ -43,7 +43,7 @@ pub struct RestoreIndexPath {
     pub change: RestoreIndexChange,
 }
 
-/// Restore selected branch-review changes together, without changing HEAD or working files.
+/// Restore selected branch-review changes in the index and worktree without changing HEAD.
 #[derive(Clone, Debug)]
 pub struct RestoreBranchIndex {
     /// Original comparison revision expression, re-resolved before publishing the index.
@@ -91,6 +91,23 @@ impl RestoreBranchIndex {
     }
 }
 
+struct Replacement {
+    index: Option<ObjectState>,
+    original_worktree: Option<ObjectState>,
+    worktree: Option<ObjectState>,
+}
+
+impl Replacement {
+    fn matching(target: &RestoreIndexPath) -> Self {
+        let base = (!target.base.object.is_null()).then(|| target.base.clone());
+        Self {
+            index: base.clone(),
+            original_worktree: (!target.index.object.is_null()).then(|| target.index.clone()),
+            worktree: base,
+        }
+    }
+}
+
 /// Publish all selected paths while excluding concurrent Git index writers.
 pub(super) fn run(
     repository: &RepositoryState,
@@ -124,9 +141,22 @@ pub(super) fn run(
         "branch restore does not support sparse or split indexes"
     );
     let preserve_resolutions = index.resolve_undo().is_some();
+    let objects = repository.local_repository()?;
+    let mut before = objects.empty_tree().edit()?;
+    let mut after = objects.empty_tree().edit()?;
     for target in &action.paths {
         check()?;
-        replace_path(&mut local, repository, &mut index, target, check)?;
+        let replacement = replace_path(&mut local, repository, &mut index, target, check)?;
+        for (tree, state) in [
+            (&mut before, replacement.original_worktree),
+            (&mut after, replacement.worktree),
+        ] {
+            if let Some(state) = state {
+                let mode = gix::objs::tree::EntryMode::try_from(state.mode)
+                    .map_err(|mode| crate::error::rejected!("unsupported file mode {mode:o}"))?;
+                tree.upsert(target.path.raw().as_bstr(), mode.kind(), state.object)?;
+            }
+        }
     }
     if preserve_resolutions {
         write_with_resolutions(repository, &index, action, &mut lock, check)?;
@@ -137,10 +167,55 @@ pub(super) fn run(
             .map_err(|error| crate::GitError::external("serialize restored index", error))?;
     }
 
-    // Recheck the admitted worktree bytes and scope before making the replacement visible.
+    // A private index lets Git check out the rebased working files with their native filters
+    // and modes, without staging any of the user's unrelated working-file edits.
+    let before = before.write()?.detach().to_string();
+    let after = after.write()?.detach().to_string();
+    let scratch = tempfile::tempdir()?;
+    let private_index = scratch.path().join("index");
+    let checkout = |args: &[&str], check: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+        let mut command = super::git_command(repository)?;
+        let mut hooks = std::ffi::OsString::from("core.hooksPath=");
+        hooks.push(scratch.path().join("no-hooks"));
+        command
+            .env("GIT_INDEX_FILE", &private_index)
+            .arg("-c")
+            .arg(hooks)
+            .args([
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "core.sparseCheckout=false",
+            ])
+            .args(args);
+        let output = crate::command::read_command(
+            &mut command,
+            crate::command::CommandLimits {
+                stderr_bytes: 4096,
+                timeout: std::time::Duration::from_secs(30),
+            },
+            check,
+        )?;
+        ensure!(
+            output.status.success(),
+            "Git {} failed: {}{}",
+            args[0],
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    checkout(&["read-tree", &before], check)?;
+    checkout(&["update-index", "--refresh"], check)?;
     verify(&mut local, check)?;
     action.validate_scope(&local)?;
-    lock.commit()?;
+    // Finish both publications once mutation starts, even if the request is cancelled.
+    checkout(&["read-tree", "-m", "-u", &before, &after], &mut || Ok(()))?;
+    if let Err(error) = lock.commit() {
+        checkout(&["read-tree", "-m", "-u", &after, &before], &mut || Ok(()))
+            .with_context(|| format!("index publication failed ({error}), reverting working files failed"))?;
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -203,7 +278,7 @@ fn replace_path(
     index: &mut gix::index::File,
     target: &RestoreIndexPath,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
+) -> Result<Replacement> {
     let path = target.path.raw().as_bstr();
     let old_range = index.entry_range(path);
     if let Some(range) = &old_range {
@@ -231,7 +306,7 @@ fn replace_path(
     if let Some(range) = old_range {
         index.remove_entry_at_index(range.start);
     }
-    if let Some(replacement) = replacement {
+    if let Some(replacement) = &replacement.index {
         // Adding a file cannot silently replace an unrelated indexed directory or ancestor.
         ensure!(
             !index.path_is_directory(path)
@@ -253,7 +328,7 @@ fn replace_path(
         );
         index.sort_entries();
     }
-    Ok(())
+    Ok(replacement)
 }
 
 fn replacement(
@@ -261,7 +336,7 @@ fn replacement(
     repository: &RepositoryState,
     target: &RestoreIndexPath,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<ObjectState>> {
+) -> Result<Replacement> {
     let present = !target.index.object.is_null();
     let root = repository
         .identity
@@ -282,7 +357,7 @@ fn replacement(
         "unstaged file presence or mode conflicts with the selected branch change"
     );
     if !present && matches!(target.change, RestoreIndexChange::Whole) {
-        return Ok((!target.base.object.is_null()).then(|| target.base.clone()));
+        return Ok(Replacement::matching(target));
     }
 
     let mut identity = None;
@@ -310,7 +385,7 @@ fn replacement(
                 identity == Some(indexed),
                 "unstaged changes overlap the selected branch file"
             );
-            Ok((!target.base.object.is_null()).then(|| target.base.clone()))
+            Ok(Replacement::matching(target))
         }
         RestoreIndexChange::Text(edit) => {
             let worktree = match content {
@@ -331,7 +406,7 @@ fn replacement(
             );
             let diff = compute_hunks(SourcePair {
                 old: edit.before().clone(),
-                new: worktree,
+                new: worktree.clone(),
             });
             let hunks = diff.hunks().iter().map(|hunk| hunk.id).collect::<Vec<_>>();
             let unstaged = EditSelection::capture(&diff, &hunks, EditDirection::Forward)?;
@@ -345,16 +420,41 @@ fn replacement(
                     unstaged.is_empty(),
                     "unstaged changes overlap removal of the selected branch file"
                 );
-                return Ok(None);
+                return Ok(Replacement::matching(target));
             }
-            Ok(Some(ObjectState {
-                mode: if present {
-                    target.index.mode
-                } else {
-                    target.base.mode
-                },
+            let mode = if present {
+                target.index.mode
+            } else {
+                target.base.mode
+            };
+            let index = ObjectState {
+                mode,
                 object: local.write_blob(applied.after().bytes())?.detach(),
-            }))
+            };
+            let original_worktree = if !present {
+                None
+            } else if unstaged.is_empty() {
+                Some(target.index.clone())
+            } else {
+                Some(ObjectState {
+                    mode,
+                    object: local.write_blob(worktree.bytes())?.detach(),
+                })
+            };
+            let worktree = if unstaged.is_empty() {
+                index.clone()
+            } else {
+                let remaining = unstaged.rebase_over(&applied)?.apply()?;
+                ObjectState {
+                    mode,
+                    object: local.write_blob(remaining.after().bytes())?.detach(),
+                }
+            };
+            Ok(Replacement {
+                index: Some(index),
+                original_worktree,
+                worktree: Some(worktree),
+            })
         }
     }
 }

@@ -923,7 +923,7 @@ impl StatusService {
         self.register_document(document).await
     }
 
-    /// Restore confirmed branch-review selections in the index without touching HEAD or the worktree.
+    /// Discard confirmed branch-review selections from the index and worktree without moving HEAD.
     ///
     /// Whole-file targets restore the base entry. Normal body targets restore their
     /// raw hunks, and Visual targets restore only the selected changed lines.
