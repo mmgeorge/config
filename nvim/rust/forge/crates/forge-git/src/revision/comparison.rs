@@ -322,7 +322,9 @@ pub async fn observe(
                     worktree_count: None,
                 });
             }
-            if head.is_none() {
+            // Branch reviews request header counts by page. Embedded commit
+            // comparisons publish their counts with the initial headings.
+            if !request.worktree && head.is_none() {
                 crate::snapshot::collect_line_stats(
                     &local,
                     &worker.identity,

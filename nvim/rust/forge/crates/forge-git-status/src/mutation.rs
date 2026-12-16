@@ -229,7 +229,8 @@ impl ProjectedIndex {
         usize::try_from(first - 1).ok()
     }
 
-    fn captured_sources(&self, section: StatusSection) -> Option<SourcePair> {
+    /// Get the source pair when both endpoints of a projected section are in memory.
+    pub(crate) fn captured_sources(&self, section: StatusSection) -> Option<SourcePair> {
         let index = match &self.index {
             IndexSource::Captured(source) => source.clone(),
             IndexSource::Head => self.head.clone()?,

@@ -510,6 +510,39 @@ T["cursor_gates_count_pages"] = function()
   MiniTest.expect.equality(#requests[4].params.files, 20)
 end
 
+T["branch review paints counts on a collapsed heading after opening"] = function()
+  local status, rpc = require("forge.status"), require("forge.rpc")
+  local host = mock_client.new()
+  local recording = mock_client.recording("branch-review-counts.json")
+  local snapshot, page = recording[1], recording[2]
+  local pending
+  host:respond(rpc.thread_list, {})
+  host:respond(rpc.status_change_list, {})
+  host:handle(rpc.repository_status_document, function(item)
+    local params = item.spec.params
+    if params.operation == "comparison" then
+      snapshot.document = params.document
+      item:reply(snapshot)
+    elseif params.operation == "line_counts" then pending = item
+    else item:reply(nil) end
+  end)
+  local state = status.open_comparison({ workspace = vim.fn.getcwd(), reference = snapshot.view.title, worktree = true })
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.ready and pending end, "missing branch count request")
+  local row = assert(buffer.find_row(state.replica.buffer, "Modified sample.txt"))
+  local tick = vim.api.nvim_buf_get_changedtick(state.replica.buffer)
+  pending:reply(page)
+  wait_until(function() return not state.count_pending end, "branch counts did not settle")
+  vim.cmd("redraw")
+  local position = vim.fn.screenpos(0, row, 1)
+  local cells = {}
+  for column = position.col, vim.api.nvim_win_get_width(0) do
+    cells[#cells + 1] = vim.fn.screenstring(position.row, column)
+  end
+  eq(vim.trim(table.concat(cells)), "Modified sample.txt +2 -1")
+  eq(vim.api.nvim_buf_get_changedtick(state.replica.buffer), tick)
+end
+
 T["visual_line_highlights_file_path_and_counts"] = function()
   vim.o.columns, vim.o.lines = 80, 16
   local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")

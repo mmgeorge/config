@@ -1,0 +1,85 @@
+[
+  {
+    "cursor_counts": true,
+    "document": "branch-index-counts",
+    "revision": 0,
+    "view": {
+      "kind": "comparison",
+      "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "path": null,
+      "worktree": true
+    },
+    "diff_view": {
+      "visibility": "all",
+      "presentation": "full"
+    },
+    "head": {
+      "checkout": "refs/heads/main",
+      "state": "detached",
+      "reference": null,
+      "object": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "context": null,
+    "section": [
+      {
+        "kind": "unstaged",
+        "file": [
+          1
+        ]
+      }
+    ],
+    "file": [
+      {
+        "header": [
+          {
+            "text": "Modified",
+            "capture": "ForgeStatusFileModified"
+          },
+          {
+            "text": " sample.txt",
+            "capture": "ForgeStatusPath"
+          }
+        ],
+        "id": 1,
+        "section": "unstaged",
+        "change": "modified",
+        "path": "sample.txt",
+        "untracked": false,
+        "stats": {
+          "state": "unknown"
+        },
+        "generation": 1
+      }
+    ],
+    "pending": []
+  },
+  [
+    {
+      "id": 1,
+      "generation": 1,
+      "stats": {
+        "state": "exact",
+        "added": 2,
+        "deleted": 1
+      },
+      "suffix": [
+        {
+          "text": " ",
+          "capture": "ForgeStatusPath"
+        },
+        {
+          "text": "+2",
+          "capture": "ForgeAddRange"
+        },
+        {
+          "text": " ",
+          "capture": "ForgeStatusPath"
+        },
+        {
+          "text": "-1",
+          "capture": "ForgeDeleteRange"
+        }
+      ]
+    }
+  ]
+]

@@ -249,10 +249,11 @@ On an AI thread, `J` archives the thread instead.
 
 In a new Status tab, the cursor starts on the first Unstaged or Staged heading
 in display order, or on the first row if neither is present.
-It lists changed paths without waiting for line counts. The `+/-` suffixes fill in
+Status, BranchDiff and BranchDiffFile list changed paths without waiting for
+line counts. The `+/-` suffixes fill in
 as you move the cursor, in batches of up to 100 files. Jumping to a distant file
 does not load counts for all the files in between.
-If its buffer is already displayed, the command focuses that tab.
+If the Status buffer is already displayed, `:ForgeStatus` focuses that tab.
 When invoked from a saved file on a changed line, it opens the matching diff row
 and keeps it as close as possible to the original row on the screen. Unstaged
 changes take priority over staged changes. If no exact row is available, Status

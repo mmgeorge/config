@@ -464,8 +464,6 @@ impl StatusService {
         id: &DocumentId,
         files: Vec<crate::protocol::CountTarget>,
     ) -> Result<Vec<crate::protocol::FileCount>> {
-        use crate::protocol::{FileCount, StatusStatistics};
-        use forge_diff_view::file_header::line_count_suffix;
         use forge_git::snapshot::{ChangeKind, ObservedPath, WorktreeStamp};
         ensure!(
             files.len() <= FILE_QUERY_PAGE_LIMIT,
@@ -474,21 +472,33 @@ impl StatusService {
         let owner = self.get(id)?;
         let document = owner.lock().await;
         ensure!(
-            document.comparison.is_none() && document.local_path.is_none(),
-            "counts require a status inventory"
+            document.cursor_counts(),
+            "document does not page line counts"
         );
         let repository = Arc::clone(&document.repository);
+        let generation = repository.generation();
         let mut targets = Vec::new();
         let mut paths = Vec::new();
+        let mut partial = Vec::new();
         for target in files {
             let Some(file) = document.file.get(&file_target(target.id)) else {
                 continue;
             };
-            if file.generation != target.generation || file.projected.is_some() {
+            if file.generation != target.generation {
                 continue;
             }
-            let mut change = file.record.clone();
-            if file.section == StatusSection::Staged {
+            if let Some(projected) = &file.projected {
+                if file.review.is_some() {
+                    let source = projected
+                        .captured_sources(file.section)
+                        .context("missing partial review sources")?;
+                    partial.push((target, source));
+                }
+                continue;
+            }
+            let (record, section) = file.comparison_source();
+            let mut change = record.clone();
+            if section == StatusSection::Staged {
                 change.unstaged = ChangeKind::Unchanged;
             } else {
                 change.staged = ChangeKind::Unchanged;
@@ -503,29 +513,50 @@ impl StatusService {
             });
         }
         drop(document);
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let read = match repository.count_headers(&self.store, paths).await {
-            Err(error) if forge_git::repository::transient_observation_failure(&error) => {
-                return Ok(Vec::new());
+        let observed = if paths.is_empty() {
+            Vec::new()
+        } else {
+            match repository.count_headers(&self.store, paths).await {
+                Err(error) if forge_git::repository::transient_observation_failure(&error) => {
+                    return Ok(Vec::new());
+                }
+                result => result?.value,
             }
-            result => result?,
         };
+        // The saved review split has no Git object. Count its two sections
+        // against their captured endpoints on the shared diff worker.
+        let mut counts = Vec::with_capacity(partial.len());
+        for (target, source) in partial {
+            let analysis = self
+                .diff
+                .compare(DiffRequest {
+                    matcher: forge_diff::engine::DiffMatcher::Lines,
+                    source,
+                    priority: WorkPriority::Visible,
+                })
+                .await
+                .map_err(|error| crate::StatusError::external("count partial review", error))?;
+            let lines = analysis.line_counts();
+            let stats = LineStats::Exact {
+                added: lines.added,
+                deleted: lines.deleted,
+            };
+            counts.push((target, stats));
+        }
         let mut document = owner.lock().await;
         document._admission.check()?;
-        if repository.generation() != read.generation {
+        if repository.generation() != generation {
             return Ok(Vec::new());
         }
-        let mut result = Vec::new();
-        for (target, observed) in targets.into_iter().zip(read.value) {
+        let mut result = Vec::with_capacity(observed.len() + counts.len());
+        for (target, observed) in targets.into_iter().zip(observed) {
             let Some(file) = document.file.get_mut(&file_target(target.id)) else {
                 continue;
             };
             if file.generation != target.generation || file.projected.is_some() {
                 continue;
             }
-            let stats = if file.section == StatusSection::Staged {
+            let stats = if file.comparison_source().1 == StatusSection::Staged {
                 observed.change.staged_stats
             } else if observed.change.unstaged_stats == LineStats::Lfs {
                 LineStats::Lfs
@@ -535,25 +566,15 @@ impl StatusService {
             } else {
                 LineStats::Unknown
             };
-            let (stats, suffix) = match stats {
-                LineStats::Exact { added, deleted } => {
-                    file.filter_counts = Some((added, deleted));
-                    (
-                        StatusStatistics::Exact { added, deleted },
-                        Some(line_count_suffix(added, deleted).into()),
-                    )
-                }
-                LineStats::Unknown => (StatusStatistics::Unknown, None),
-                LineStats::Lfs => (
-                    StatusStatistics::Lfs,
-                    Some(forge_diff_view::file_header::FileSummary::Lfs.chunks()),
-                ),
+            result.push(file.header_count(stats));
+        }
+        for (target, stats) in counts {
+            let Some(file) = document.file.get_mut(&file_target(target.id)) else {
+                continue;
             };
-            result.push(FileCount {
-                target,
-                stats,
-                suffix,
-            });
+            if file.generation == target.generation && file.projected.is_some() {
+                result.push(file.header_count(stats));
+            }
         }
         Ok(result)
     }
@@ -588,22 +609,10 @@ impl StatusService {
             .filter_map(|target| {
                 let file = document.file.get(&file_target(target.id))?;
                 (file.generation == target.generation).then(|| {
-                    let record = file
-                        .review
-                        .as_ref()
-                        .filter(|_| file.projected.is_none())
-                        .map_or_else(
-                            || file.record.clone(),
-                            |review| review.original_record().clone(),
-                        );
-                    let section = if file.review.is_some() && file.projected.is_none() {
-                        StatusSection::Staged
-                    } else {
-                        file.section
-                    };
+                    let (record, section) = file.comparison_source();
                     (
                         target,
-                        record,
+                        record.clone(),
                         section,
                         file.stamp.clone(),
                         file.prepared.clone(),
@@ -1227,32 +1236,20 @@ impl StatusService {
             let active = Arc::new(AtomicBool::new(true));
             file.projection = crate::document::SourceProjection::Loading(Arc::clone(&active));
             let lease = LoadingLease(active);
-            let captured = (
-                file.record.clone(),
-                file.stamp.clone(),
-                file.section,
-                file.prepared.clone(),
-                file.projected.clone(),
-                file.review.clone(),
-            );
+            let (record, section) = file.comparison_source();
+            let record = record.clone();
+            let stamp = file.stamp.clone();
+            let prepared = file.prepared.clone();
+            let projected = file.projected.clone();
             let repository = Arc::clone(&document.repository);
             drop(document);
             let loaded = self
                 .load(
                     &repository,
-                    captured
-                        .5
-                        .as_ref()
-                        .filter(|_| captured.4.is_none())
-                        .map(|review| review.original_record())
-                        .unwrap_or(&captured.0),
-                    if captured.5.is_some() && captured.4.is_none() {
-                        StatusSection::Staged
-                    } else {
-                        captured.2
-                    },
-                    captured.3.as_ref(),
-                    captured.4.as_deref(),
+                    &record,
+                    section,
+                    prepared.as_ref(),
+                    projected.as_deref(),
                 )
                 .await;
             ensure!(
@@ -1280,8 +1277,8 @@ impl StatusService {
                 .get_mut(&file_id)
                 .context("status demand target disappeared")?;
             ensure!(
-                file.record == captured.0
-                    && file.stamp == captured.1
+                file.comparison_source() == (&record, section)
+                    && file.stamp == stamp
                     && file
                         .projection
                         .loading()

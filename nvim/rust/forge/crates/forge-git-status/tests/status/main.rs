@@ -1845,6 +1845,14 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
         (3, StatusSection::Unstaged, "second", "first"),
     ] {
         let file = file(&filtered, "sample.txt", Some(section));
+        assert!(filtered.cursor_counts);
+        assert_eq!(
+            load_counts(&service, &filtered.document, file).await,
+            StatusStatistics::Exact {
+                added: 1,
+                deleted: 0
+            }
+        );
         let loaded = service
             .demand(captured(
                 &filtered,
@@ -1939,10 +1947,56 @@ async fn branch_review_counts_only_the_changes_between_base_and_index() {
         .await
         .unwrap();
     assert_eq!(snapshot.file.len(), 1);
+    let unviewed = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged));
+    assert!(snapshot.cursor_counts);
+    assert_eq!(unviewed.stats, StatusStatistics::Unknown);
+    let target = forge_git_status::protocol::CountTarget {
+        id: unviewed.id,
+        generation: unviewed.generation,
+    };
+    let page = service
+        .line_counts(&snapshot.document, vec![target])
+        .await
+        .unwrap();
+    forge_test_support::protocol::assert_matches_recording_with_commits(
+        "branch-review-counts.json",
+        &(&snapshot, &page),
+        &[(&base.to_string(), 'a')],
+    );
+    let expected = StatusStatistics::Exact {
+        added: 2,
+        deleted: 1,
+    };
+    assert_eq!(page[0].stats, expected);
+    let viewed = service
+        .review(input(&snapshot, "sample.txt", 1, "viewed"), None)
+        .await
+        .unwrap();
+    let marked = file(&viewed, "sample.txt", Some(StatusSection::Staged));
+    assert_eq!(load_counts(&service, &viewed.document, marked).await, expected);
+    fs::write(root.join("sample.txt"), b"").unwrap();
+    stage(root, &["sample.txt"]);
+    service.refresh(&snapshot.document).await.unwrap();
+    let refreshed = service.snapshot(&snapshot.document).await.unwrap();
+    let deleted = file(&refreshed, "sample.txt", Some(StatusSection::Unstaged));
+    assert_eq!(deleted.stats, StatusStatistics::Unknown);
+    let target = forge_git_status::protocol::CountTarget {
+        id: deleted.id,
+        generation: deleted.generation,
+    };
+    let filters = forge_diff_view::source_filter::SourceFilters {
+        deletes: true,
+        ..Default::default()
+    };
+    let matches = service
+        .filter_files(&refreshed.document, refreshed.revision, vec![target], filters)
+        .await
+        .unwrap();
+    assert!(!matches[0].matches);
     assert_eq!(
-        file(&snapshot, "sample.txt", Some(StatusSection::Unstaged)).stats,
+        load_counts(&service, &refreshed.document, deleted).await,
         StatusStatistics::Exact {
-            added: 2,
+            added: 0,
             deleted: 1
         }
     );

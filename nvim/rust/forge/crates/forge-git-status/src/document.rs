@@ -147,6 +147,41 @@ impl SourceProjection {
 }
 
 impl FileTarget {
+    /// Select the captured Git endpoints independently of the displayed review section.
+    pub(crate) fn comparison_source(&self) -> (&PathRecord, StatusSection) {
+        if let Some(review) = &self.review
+            && self.projected.is_none()
+        {
+            return (review.original_record(), StatusSection::Staged);
+        }
+        (&self.record, self.section)
+    }
+
+    /// Format a deferred heading and retain exact counts for subsequent file filters.
+    pub(crate) fn header_count(&mut self, statistics: forge_git::snapshot::LineStats) -> FileCount {
+        use forge_diff_view::file_header::{FileSummary, line_count_suffix};
+        use forge_git::snapshot::LineStats;
+        let (stats, suffix) = match statistics {
+            LineStats::Exact { added, deleted } => {
+                self.filter_counts = Some((added, deleted));
+                (
+                    StatusStatistics::Exact { added, deleted },
+                    Some(line_count_suffix(added, deleted).into()),
+                )
+            }
+            LineStats::Unknown => (StatusStatistics::Unknown, None),
+            LineStats::Lfs => (StatusStatistics::Lfs, Some(FileSummary::Lfs.chunks())),
+        };
+        FileCount {
+            target: CountTarget {
+                id: self.id,
+                generation: self.generation,
+            },
+            stats,
+            suffix,
+        }
+    }
+
     pub(crate) fn retain_statistics(&mut self, statistics: forge_git::snapshot::LineStats) {
         self.source_statistics = Some(statistics);
         if self.section == StatusSection::Staged {
@@ -443,6 +478,15 @@ impl StatusDocument {
         }
     }
 
+    /// Enable paged counts for the main Status and base-to-index review documents.
+    pub(crate) fn cursor_counts(&self) -> bool {
+        self.local_path.is_none()
+            && self
+                .comparison
+                .as_ref()
+                .is_none_or(|request| request.worktree)
+    }
+
     pub fn snapshot(&self) -> StatusSnapshot {
         let view = if let Some(comparison) = &self.comparison {
             StatusView::Comparison {
@@ -490,7 +534,7 @@ impl StatusDocument {
         }
         section.extend(current);
         StatusSnapshot {
-            cursor_counts: matches!(view, StatusView::Status),
+            cursor_counts: self.cursor_counts(),
             document: self.id.clone(),
             revision: self.revision,
             view,
