@@ -1,6 +1,9 @@
 local M = {}
 
-local kinds = { ForgeAddLineNr = "adds", ForgeDeleteLineNr = "deletes", ForgeModifyLineNr = "modified" }
+local kinds = {
+  ForgeAddLineNr = "adds", ForgeDeleteLineNr = "deletes", ForgeModifyLineNr = "modified",
+  ForgeInlineAddLineNr = "adds", ForgeInlineDeleteLineNr = "deletes", ForgeInlineModifyLineNr = "modified",
+}
 
 -- A line containing code and a trailing comment is still a code line.
 local function comment_rows(entry)
@@ -73,8 +76,14 @@ function M.collect(source, choice, hidden)
     local comments = choice.comments and comment_rows(entry)
     local changed = {}
     if not (scope and scope.kind) then
+      for _, mark in ipairs(meta.visible_decoration or {}) do
+        if mark.capture == "ForgeInlineAddBg" then changed[mark.range.start.row] = "adds" end
+      end
       for _, gutter in ipairs(meta.gutter or {}) do
         for _, chunk in ipairs(gutter.chunk) do
+          if chunk.capture == "ForgeInlineRemovedText" and not changed[gutter.position.row] then
+            changed[gutter.position.row] = "deletes"
+          end
           if kinds[chunk.capture] then changed[gutter.position.row] = kinds[chunk.capture] break end
         end
       end

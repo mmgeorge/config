@@ -335,318 +335,7 @@
             }
           },
           {
-            "id": "status:1:source:0:none",
-            "text": [
-              "pub fn visible() { before(); }"
-            ],
-            "metadata": {
-              "diff_question_anchor": "9aa7aa94459d98e124dad7245c762489fd6db62e10daf1a34b98954e87549eae:old:0",
-              "source_anchor": {
-                "owner": "a34ee81982795233131cedab74d757b966305b9d305f33fb0438b97ef6039006",
-                "before": {
-                  "start": 0,
-                  "end": 1
-                },
-                "after": null
-              },
-              "target": [
-                {
-                  "id": "action:status:1:source:0:none",
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 1,
-                      "column": 0
-                    }
-                  }
-                }
-              ],
-              "decoration": [
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 1,
-                      "column": 0
-                    }
-                  },
-                  "capture": "ForgeDeleteBg",
-                  "priority": 90
-                }
-              ],
-              "visible_decoration": [
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 3
-                    }
-                  },
-                  "capture": "@keyword.modifier.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 4
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 6
-                    }
-                  },
-                  "capture": "@keyword.function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 7
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 14
-                    }
-                  },
-                  "capture": "@declaration.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 15
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 15
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 16
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 17
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 18
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 19
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 25
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 19
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 25
-                    }
-                  },
-                  "capture": "@function.call.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 25
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 26
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 26
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 27
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 27
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 28
-                    }
-                  },
-                  "capture": "@punctuation.delimiter.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 29
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 30
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 19
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 21
-                    }
-                  },
-                  "capture": "ForgeInlineDeleteBg",
-                  "priority": 200
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 22
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 24
-                    }
-                  },
-                  "capture": "ForgeInlineDeleteBg",
-                  "priority": 200
-                }
-              ],
-              "editable_region": [],
-              "gutter": [
-                {
-                  "placement": "inline",
-                  "position": {
-                    "row": 0,
-                    "column": 0
-                  },
-                  "chunk": [
-                    {
-                      "text": "  1",
-                      "capture": "ForgeDeleteLineNr"
-                    },
-                    {
-                      "text": "  ",
-                      "capture": "ForgeDeleteBg"
-                    },
-                    {
-                      "text": "   ",
-                      "capture": "ForgeDeleteBg"
-                    },
-                    {
-                      "text": "  ",
-                      "capture": "ForgeDeleteBg"
-                    },
-                    {
-                      "text": "-",
-                      "capture": "ForgeDeleteLineNr"
-                    },
-                    {
-                      "text": " ",
-                      "capture": "ForgeDeleteBg"
-                    }
-                  ],
-                  "priority": 100
-                }
-              ]
-            }
-          },
-          {
-            "id": "status:1:source:none:0",
+            "id": "status:1:source:0:0",
             "text": [
               "pub fn visible() { after(); }"
             ],
@@ -654,7 +343,10 @@
               "diff_question_anchor": "9aa7aa94459d98e124dad7245c762489fd6db62e10daf1a34b98954e87549eae:new:0",
               "source_anchor": {
                 "owner": "a34ee81982795233131cedab74d757b966305b9d305f33fb0438b97ef6039006",
-                "before": null,
+                "before": {
+                  "start": 0,
+                  "end": 1
+                },
                 "after": {
                   "start": 0,
                   "end": 1
@@ -662,7 +354,7 @@
               },
               "target": [
                 {
-                  "id": "action:status:1:source:0:none",
+                  "id": "action:status:1:source:0:0",
                   "range": {
                     "start": {
                       "row": 0,
@@ -687,7 +379,7 @@
                       "column": 0
                     }
                   },
-                  "capture": "ForgeAddBg",
+                  "capture": "ForgeModifyBg",
                   "priority": 90
                 }
               ],
@@ -896,34 +588,6 @@
                     },
                     "end": {
                       "row": 0,
-                      "column": 20
-                    }
-                  },
-                  "capture": "ForgeInlineAddBg",
-                  "priority": 200
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 21
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 22
-                    }
-                  },
-                  "capture": "ForgeInlineAddBg",
-                  "priority": 200
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 23
-                    },
-                    "end": {
-                      "row": 0,
                       "column": 24
                     }
                   },
@@ -941,334 +605,51 @@
                   },
                   "chunk": [
                     {
-                      "text": "   ",
-                      "capture": "ForgeAddBg"
+                      "text": "  1",
+                      "capture": "ForgeModifyLineNr"
                     },
                     {
                       "text": "  ",
-                      "capture": "ForgeAddBg"
+                      "capture": "ForgeModifyBg"
                     },
                     {
                       "text": "  1",
-                      "capture": "ForgeAddLineNr"
+                      "capture": "ForgeModifyLineNr"
                     },
                     {
                       "text": "  ",
-                      "capture": "ForgeAddBg"
+                      "capture": "ForgeModifyBg"
                     },
                     {
-                      "text": "+",
-                      "capture": "ForgeAddLineNr"
+                      "text": "~",
+                      "capture": "ForgeModifyLineNr"
                     },
                     {
                       "text": " ",
-                      "capture": "ForgeAddBg"
+                      "capture": "ForgeModifyBg"
                     }
                   ],
                   "priority": 100
-                }
-              ]
-            }
-          },
-          {
-            "id": "status:1:source:1:none",
-            "text": [
-              "fn hidden() { private_before(); }"
-            ],
-            "metadata": {
-              "diff_question_anchor": "3a29364108d974385fe20a36f98ba1b496462351cf889cbc2e2d8c0c19a69207:old:0",
-              "source_anchor": {
-                "owner": "a34ee81982795233131cedab74d757b966305b9d305f33fb0438b97ef6039006",
-                "before": {
-                  "start": 1,
-                  "end": 2
                 },
-                "after": null
-              },
-              "target": [
-                {
-                  "id": "action:status:1:source:1:none",
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 1,
-                      "column": 0
-                    }
-                  }
-                }
-              ],
-              "decoration": [
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 1,
-                      "column": 0
-                    }
-                  },
-                  "capture": "ForgeDeleteBg",
-                  "priority": 90
-                }
-              ],
-              "visible_decoration": [
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 0
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 2
-                    }
-                  },
-                  "capture": "@keyword.function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@function.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 3
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 9
-                    }
-                  },
-                  "capture": "@declaration.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 9
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 10
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 10
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 11
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 12
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 13
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 28
-                    }
-                  },
-                  "capture": "@variable.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 14
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 28
-                    }
-                  },
-                  "capture": "@function.call.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 28
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 29
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 29
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 30
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 30
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 31
-                    }
-                  },
-                  "capture": "@punctuation.delimiter.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 32
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 33
-                    }
-                  },
-                  "capture": "@punctuation.bracket.rust",
-                  "priority": 100
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 22
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 24
-                    }
-                  },
-                  "capture": "ForgeInlineDeleteBg",
-                  "priority": 200
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 25
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 27
-                    }
-                  },
-                  "capture": "ForgeInlineDeleteBg",
-                  "priority": 200
-                }
-              ],
-              "editable_region": [],
-              "gutter": [
                 {
                   "placement": "inline",
                   "position": {
                     "row": 0,
-                    "column": 0
+                    "column": 19
                   },
                   "chunk": [
                     {
-                      "text": "  2",
-                      "capture": "ForgeDeleteLineNr"
-                    },
-                    {
-                      "text": "  ",
-                      "capture": "ForgeDeleteBg"
-                    },
-                    {
-                      "text": "   ",
-                      "capture": "ForgeDeleteBg"
-                    },
-                    {
-                      "text": "  ",
-                      "capture": "ForgeDeleteBg"
-                    },
-                    {
-                      "text": "-",
-                      "capture": "ForgeDeleteLineNr"
-                    },
-                    {
-                      "text": " ",
-                      "capture": "ForgeDeleteBg"
+                      "text": "before",
+                      "capture": "ForgeInlineRemovedText"
                     }
                   ],
-                  "priority": 100
+                  "priority": 101
                 }
               ]
             }
           },
           {
-            "id": "status:1:source:none:1",
+            "id": "status:1:source:1:1",
             "text": [
               "fn hidden() { private_after(); }"
             ],
@@ -1276,7 +657,10 @@
               "diff_question_anchor": "3a29364108d974385fe20a36f98ba1b496462351cf889cbc2e2d8c0c19a69207:new:0",
               "source_anchor": {
                 "owner": "a34ee81982795233131cedab74d757b966305b9d305f33fb0438b97ef6039006",
-                "before": null,
+                "before": {
+                  "start": 1,
+                  "end": 2
+                },
                 "after": {
                   "start": 1,
                   "end": 2
@@ -1284,7 +668,7 @@
               },
               "target": [
                 {
-                  "id": "action:status:1:source:1:none",
+                  "id": "action:status:1:source:1:1",
                   "range": {
                     "start": {
                       "row": 0,
@@ -1309,7 +693,7 @@
                       "column": 0
                     }
                   },
-                  "capture": "ForgeAddBg",
+                  "capture": "ForgeModifyBg",
                   "priority": 90
                 }
               ],
@@ -1500,35 +884,7 @@
                   "range": {
                     "start": {
                       "row": 0,
-                      "column": 22
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 23
-                    }
-                  },
-                  "capture": "ForgeInlineAddBg",
-                  "priority": 200
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 24
-                    },
-                    "end": {
-                      "row": 0,
-                      "column": 25
-                    }
-                  },
-                  "capture": "ForgeInlineAddBg",
-                  "priority": 200
-                },
-                {
-                  "range": {
-                    "start": {
-                      "row": 0,
-                      "column": 26
+                      "column": 14
                     },
                     "end": {
                       "row": 0,
@@ -1549,31 +905,45 @@
                   },
                   "chunk": [
                     {
-                      "text": "   ",
-                      "capture": "ForgeAddBg"
+                      "text": "  2",
+                      "capture": "ForgeModifyLineNr"
                     },
                     {
                       "text": "  ",
-                      "capture": "ForgeAddBg"
+                      "capture": "ForgeModifyBg"
                     },
                     {
                       "text": "  2",
-                      "capture": "ForgeAddLineNr"
+                      "capture": "ForgeModifyLineNr"
                     },
                     {
                       "text": "  ",
-                      "capture": "ForgeAddBg"
+                      "capture": "ForgeModifyBg"
                     },
                     {
-                      "text": "+",
-                      "capture": "ForgeAddLineNr"
+                      "text": "~",
+                      "capture": "ForgeModifyLineNr"
                     },
                     {
                       "text": " ",
-                      "capture": "ForgeAddBg"
+                      "capture": "ForgeModifyBg"
                     }
                   ],
                   "priority": 100
+                },
+                {
+                  "placement": "inline",
+                  "position": {
+                    "row": 0,
+                    "column": 14
+                  },
+                  "chunk": [
+                    {
+                      "text": "private_before",
+                      "capture": "ForgeInlineRemovedText"
+                    }
+                  ],
+                  "priority": 101
                 }
               ]
             }
@@ -2331,14 +1701,14 @@
             "document": "body:1:1",
             "base": 1,
             "next": 2,
-            "base_rows": 5,
+            "base_rows": 3,
             "next_rows": 4,
-            "base_blocks": 6,
+            "base_blocks": 4,
             "next_blocks": 4,
             "text_edit": [
               {
                 "start_row": 0,
-                "removed_rows": 5,
+                "removed_rows": 3,
                 "text": [
                   "pub fn visible()",
                   "",
@@ -2798,16 +2168,14 @@
             ],
             "removed_block": [
               "status:1:group:0:generation:1:revision:0",
-              "status:1:source:0:none",
-              "status:1:source:none:0",
-              "status:1:source:1:none",
-              "status:1:source:none:1",
+              "status:1:source:0:0",
+              "status:1:source:1:1",
               "status:1:group:0:generation:1:revision:0:end"
             ],
             "block_edit": [
               {
                 "start_block": 0,
-                "removed_blocks": 6,
+                "removed_blocks": 4,
                 "inserted": [
                   "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                   "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
@@ -3417,7 +2785,7 @@
                     "column": 0
                   }
                 },
-                "capture": "ForgeDeleteBg",
+                "capture": "ForgeModifyBg",
                 "priority": 90
               }
             ],
@@ -3626,21 +2994,7 @@
                   },
                   "end": {
                     "row": 0,
-                    "column": 21
-                  }
-                },
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 22
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 24
+                    "column": 25
                   }
                 },
                 "capture": "ForgeInlineDeleteBg",
@@ -3684,27 +3038,27 @@
                 "chunk": [
                   {
                     "text": "  1",
-                    "capture": "ForgeDeleteLineNr"
+                    "capture": "ForgeModifyLineNr"
                   },
                   {
                     "text": "  ",
-                    "capture": "ForgeDeleteBg"
+                    "capture": "ForgeModifyBg"
                   },
                   {
                     "text": "   ",
-                    "capture": "ForgeDeleteBg"
+                    "capture": "ForgeModifyBg"
                   },
                   {
                     "text": "  ",
-                    "capture": "ForgeDeleteBg"
+                    "capture": "ForgeModifyBg"
                   },
                   {
-                    "text": "-",
-                    "capture": "ForgeDeleteLineNr"
+                    "text": "~",
+                    "capture": "ForgeModifyLineNr"
                   },
                   {
                     "text": " ",
-                    "capture": "ForgeDeleteBg"
+                    "capture": "ForgeModifyBg"
                   }
                 ],
                 "priority": 100
@@ -3753,7 +3107,7 @@
                     "column": 0
                   }
                 },
-                "capture": "ForgeAddBg",
+                "capture": "ForgeModifyBg",
                 "priority": 90
               }
             ],
@@ -3962,34 +3316,6 @@
                   },
                   "end": {
                     "row": 0,
-                    "column": 20
-                  }
-                },
-                "capture": "ForgeInlineAddBg",
-                "priority": 200
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 21
-                  },
-                  "end": {
-                    "row": 0,
-                    "column": 22
-                  }
-                },
-                "capture": "ForgeInlineAddBg",
-                "priority": 200
-              },
-              {
-                "range": {
-                  "start": {
-                    "row": 0,
-                    "column": 23
-                  },
-                  "end": {
-                    "row": 0,
                     "column": 24
                   }
                 },
@@ -4008,27 +3334,27 @@
                 "chunk": [
                   {
                     "text": "   ",
-                    "capture": "ForgeAddBg"
+                    "capture": "ForgeModifyBg"
                   },
                   {
                     "text": "  ",
-                    "capture": "ForgeAddBg"
+                    "capture": "ForgeModifyBg"
                   },
                   {
                     "text": "  1",
-                    "capture": "ForgeAddLineNr"
+                    "capture": "ForgeModifyLineNr"
                   },
                   {
                     "text": "  ",
-                    "capture": "ForgeAddBg"
+                    "capture": "ForgeModifyBg"
                   },
                   {
-                    "text": "+",
-                    "capture": "ForgeAddLineNr"
+                    "text": "~",
+                    "capture": "ForgeModifyLineNr"
                   },
                   {
                     "text": " ",
-                    "capture": "ForgeAddBg"
+                    "capture": "ForgeModifyBg"
                   }
                 ],
                 "priority": 100
@@ -4330,7 +3656,7 @@
                   },
                   "target": [
                     {
-                      "id": "action:status:1:source:0:none",
+                      "id": "action:status:1:source:0:0",
                       "range": {
                         "start": {
                           "row": 0,
@@ -4355,7 +3681,7 @@
                           "column": 0
                         }
                       },
-                      "capture": "ForgeDeleteBg",
+                      "capture": "ForgeModifyBg",
                       "priority": 90
                     }
                   ],
@@ -4564,21 +3890,7 @@
                         },
                         "end": {
                           "row": 0,
-                          "column": 21
-                        }
-                      },
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 22
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 24
+                          "column": 25
                         }
                       },
                       "capture": "ForgeInlineDeleteBg",
@@ -4596,27 +3908,27 @@
                       "chunk": [
                         {
                           "text": "  1",
-                          "capture": "ForgeDeleteLineNr"
+                          "capture": "ForgeModifyLineNr"
                         },
                         {
                           "text": "  ",
-                          "capture": "ForgeDeleteBg"
+                          "capture": "ForgeModifyBg"
                         },
                         {
                           "text": "   ",
-                          "capture": "ForgeDeleteBg"
+                          "capture": "ForgeModifyBg"
                         },
                         {
                           "text": "  ",
-                          "capture": "ForgeDeleteBg"
+                          "capture": "ForgeModifyBg"
                         },
                         {
-                          "text": "-",
-                          "capture": "ForgeDeleteLineNr"
+                          "text": "~",
+                          "capture": "ForgeModifyLineNr"
                         },
                         {
                           "text": " ",
-                          "capture": "ForgeDeleteBg"
+                          "capture": "ForgeModifyBg"
                         }
                       ],
                       "priority": 100
@@ -4639,7 +3951,7 @@
                   },
                   "target": [
                     {
-                      "id": "action:status:1:source:0:none",
+                      "id": "action:status:1:source:0:0",
                       "range": {
                         "start": {
                           "row": 0,
@@ -4664,7 +3976,7 @@
                           "column": 0
                         }
                       },
-                      "capture": "ForgeAddBg",
+                      "capture": "ForgeModifyBg",
                       "priority": 90
                     }
                   ],
@@ -4873,34 +4185,6 @@
                         },
                         "end": {
                           "row": 0,
-                          "column": 20
-                        }
-                      },
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 21
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 22
-                        }
-                      },
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 23
-                        },
-                        "end": {
-                          "row": 0,
                           "column": 24
                         }
                       },
@@ -4919,27 +4203,27 @@
                       "chunk": [
                         {
                           "text": "   ",
-                          "capture": "ForgeAddBg"
+                          "capture": "ForgeModifyBg"
                         },
                         {
                           "text": "  ",
-                          "capture": "ForgeAddBg"
+                          "capture": "ForgeModifyBg"
                         },
                         {
                           "text": "  1",
-                          "capture": "ForgeAddLineNr"
+                          "capture": "ForgeModifyLineNr"
                         },
                         {
                           "text": "  ",
-                          "capture": "ForgeAddBg"
+                          "capture": "ForgeModifyBg"
                         },
                         {
-                          "text": "+",
-                          "capture": "ForgeAddLineNr"
+                          "text": "~",
+                          "capture": "ForgeModifyLineNr"
                         },
                         {
                           "text": " ",
-                          "capture": "ForgeAddBg"
+                          "capture": "ForgeModifyBg"
                         }
                       ],
                       "priority": 100
@@ -5467,331 +4751,39 @@
             "base": 5,
             "next": 6,
             "base_rows": 3,
-            "next_rows": 5,
+            "next_rows": 3,
             "base_blocks": 4,
-            "next_blocks": 6,
+            "next_blocks": 4,
             "text_edit": [
               {
-                "start_row": 3,
-                "removed_rows": 0,
+                "start_row": 1,
+                "removed_rows": 2,
                 "text": [
-                  "fn hidden() { private_before(); }",
+                  "pub fn visible() { after(); }",
                   "fn hidden() { private_after(); }"
                 ]
               }
             ],
             "metadata_edit": [
               {
-                "block": "status:1:source:1:none",
+                "block": "status:1:source:0:0",
                 "row_count": 1,
                 "metadata": {
-                  "diff_question_anchor": "3a29364108d974385fe20a36f98ba1b496462351cf889cbc2e2d8c0c19a69207:old:0",
+                  "diff_question_anchor": "9aa7aa94459d98e124dad7245c762489fd6db62e10daf1a34b98954e87549eae:new:0",
                   "source_anchor": {
                     "owner": "a34ee81982795233131cedab74d757b966305b9d305f33fb0438b97ef6039006",
                     "before": {
-                      "start": 1,
-                      "end": 2
+                      "start": 0,
+                      "end": 1
                     },
-                    "after": null
-                  },
-                  "target": [
-                    {
-                      "id": "action:status:1:source:1:none",
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 1,
-                          "column": 0
-                        }
-                      }
-                    }
-                  ],
-                  "decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 1,
-                          "column": 0
-                        }
-                      },
-                      "capture": "ForgeDeleteBg",
-                      "priority": 90
-                    }
-                  ],
-                  "visible_decoration": [
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 0
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 2
-                        }
-                      },
-                      "capture": "@keyword.function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@function.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 3
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 9
-                        }
-                      },
-                      "capture": "@declaration.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 9
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 10
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 10
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 11
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 12
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 13
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 28
-                        }
-                      },
-                      "capture": "@variable.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 14
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 28
-                        }
-                      },
-                      "capture": "@function.call.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 28
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 29
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 29
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 30
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 30
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 31
-                        }
-                      },
-                      "capture": "@punctuation.delimiter.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 32
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 33
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 22
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 24
-                        }
-                      },
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 25
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 27
-                        }
-                      },
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200
-                    }
-                  ],
-                  "editable_region": [],
-                  "gutter": [
-                    {
-                      "placement": "inline",
-                      "position": {
-                        "row": 0,
-                        "column": 0
-                      },
-                      "chunk": [
-                        {
-                          "text": "  2",
-                          "capture": "ForgeDeleteLineNr"
-                        },
-                        {
-                          "text": "  ",
-                          "capture": "ForgeDeleteBg"
-                        },
-                        {
-                          "text": "   ",
-                          "capture": "ForgeDeleteBg"
-                        },
-                        {
-                          "text": "  ",
-                          "capture": "ForgeDeleteBg"
-                        },
-                        {
-                          "text": "-",
-                          "capture": "ForgeDeleteLineNr"
-                        },
-                        {
-                          "text": " ",
-                          "capture": "ForgeDeleteBg"
-                        }
-                      ],
-                      "priority": 100
-                    }
-                  ]
-                }
-              },
-              {
-                "block": "status:1:source:none:1",
-                "row_count": 1,
-                "metadata": {
-                  "diff_question_anchor": "3a29364108d974385fe20a36f98ba1b496462351cf889cbc2e2d8c0c19a69207:new:0",
-                  "source_anchor": {
-                    "owner": "a34ee81982795233131cedab74d757b966305b9d305f33fb0438b97ef6039006",
-                    "before": null,
                     "after": {
-                      "start": 1,
-                      "end": 2
+                      "start": 0,
+                      "end": 1
                     }
                   },
                   "target": [
                     {
-                      "id": "action:status:1:source:1:none",
+                      "id": "action:status:1:source:0:0",
                       "range": {
                         "start": {
                           "row": 0,
@@ -5816,7 +4808,7 @@
                           "column": 0
                         }
                       },
-                      "capture": "ForgeAddBg",
+                      "capture": "ForgeModifyBg",
                       "priority": 90
                     }
                   ],
@@ -5829,7 +4821,21 @@
                         },
                         "end": {
                           "row": 0,
-                          "column": 2
+                          "column": 3
+                        }
+                      },
+                      "capture": "@keyword.modifier.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 4
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 6
                         }
                       },
                       "capture": "@keyword.function.rust",
@@ -5839,11 +4845,11 @@
                       "range": {
                         "start": {
                           "row": 0,
-                          "column": 3
+                          "column": 7
                         },
                         "end": {
                           "row": 0,
-                          "column": 9
+                          "column": 14
                         }
                       },
                       "capture": "@variable.rust",
@@ -5853,11 +4859,11 @@
                       "range": {
                         "start": {
                           "row": 0,
-                          "column": 3
+                          "column": 7
                         },
                         "end": {
                           "row": 0,
-                          "column": 9
+                          "column": 14
                         }
                       },
                       "capture": "@function.rust",
@@ -5867,11 +4873,11 @@
                       "range": {
                         "start": {
                           "row": 0,
-                          "column": 3
+                          "column": 7
                         },
                         "end": {
                           "row": 0,
-                          "column": 9
+                          "column": 14
                         }
                       },
                       "capture": "@declaration.rust",
@@ -5881,53 +4887,53 @@
                       "range": {
                         "start": {
                           "row": 0,
-                          "column": 9
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 10
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 10
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 11
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 12
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 13
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
                           "column": 14
                         },
                         "end": {
                           "row": 0,
-                          "column": 27
+                          "column": 15
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 15
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 16
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 17
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 18
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 19
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 24
                         }
                       },
                       "capture": "@variable.rust",
@@ -5937,85 +4943,15 @@
                       "range": {
                         "start": {
                           "row": 0,
-                          "column": 14
+                          "column": 19
                         },
                         "end": {
                           "row": 0,
-                          "column": 27
+                          "column": 24
                         }
                       },
                       "capture": "@function.call.rust",
                       "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 27
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 28
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 28
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 29
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 29
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 30
-                        }
-                      },
-                      "capture": "@punctuation.delimiter.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 31
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 32
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 22
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 23
-                        }
-                      },
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200
                     },
                     {
                       "range": {
@@ -6028,8 +4964,22 @@
                           "column": 25
                         }
                       },
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 25
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 26
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
                     },
                     {
                       "range": {
@@ -6042,6 +4992,34 @@
                           "column": 27
                         }
                       },
+                      "capture": "@punctuation.delimiter.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 28
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 29
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 19
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 24
+                        }
+                      },
                       "capture": "ForgeInlineAddBg",
                       "priority": 200
                     }
@@ -6056,44 +5034,359 @@
                       },
                       "chunk": [
                         {
-                          "text": "   ",
-                          "capture": "ForgeAddBg"
+                          "text": "  1",
+                          "capture": "ForgeModifyLineNr"
                         },
                         {
                           "text": "  ",
-                          "capture": "ForgeAddBg"
+                          "capture": "ForgeModifyBg"
                         },
                         {
-                          "text": "  2",
-                          "capture": "ForgeAddLineNr"
+                          "text": "  1",
+                          "capture": "ForgeModifyLineNr"
                         },
                         {
                           "text": "  ",
-                          "capture": "ForgeAddBg"
+                          "capture": "ForgeModifyBg"
                         },
                         {
-                          "text": "+",
-                          "capture": "ForgeAddLineNr"
+                          "text": "~",
+                          "capture": "ForgeModifyLineNr"
                         },
                         {
                           "text": " ",
-                          "capture": "ForgeAddBg"
+                          "capture": "ForgeModifyBg"
                         }
                       ],
                       "priority": 100
+                    },
+                    {
+                      "placement": "inline",
+                      "position": {
+                        "row": 0,
+                        "column": 19
+                      },
+                      "chunk": [
+                        {
+                          "text": "before",
+                          "capture": "ForgeInlineRemovedText"
+                        }
+                      ],
+                      "priority": 101
+                    }
+                  ]
+                }
+              },
+              {
+                "block": "status:1:source:1:1",
+                "row_count": 1,
+                "metadata": {
+                  "diff_question_anchor": "3a29364108d974385fe20a36f98ba1b496462351cf889cbc2e2d8c0c19a69207:new:0",
+                  "source_anchor": {
+                    "owner": "a34ee81982795233131cedab74d757b966305b9d305f33fb0438b97ef6039006",
+                    "before": {
+                      "start": 1,
+                      "end": 2
+                    },
+                    "after": {
+                      "start": 1,
+                      "end": 2
+                    }
+                  },
+                  "target": [
+                    {
+                      "id": "action:status:1:source:1:1",
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 0
+                        },
+                        "end": {
+                          "row": 1,
+                          "column": 0
+                        }
+                      }
+                    }
+                  ],
+                  "decoration": [
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 0
+                        },
+                        "end": {
+                          "row": 1,
+                          "column": 0
+                        }
+                      },
+                      "capture": "ForgeModifyBg",
+                      "priority": 90
+                    }
+                  ],
+                  "visible_decoration": [
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 0
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 2
+                        }
+                      },
+                      "capture": "@keyword.function.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 3
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 9
+                        }
+                      },
+                      "capture": "@variable.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 3
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 9
+                        }
+                      },
+                      "capture": "@function.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 3
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 9
+                        }
+                      },
+                      "capture": "@declaration.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 9
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 10
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 10
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 11
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 12
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 13
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 14
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 27
+                        }
+                      },
+                      "capture": "@variable.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 14
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 27
+                        }
+                      },
+                      "capture": "@function.call.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 27
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 28
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 28
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 29
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 29
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 30
+                        }
+                      },
+                      "capture": "@punctuation.delimiter.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 31
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 32
+                        }
+                      },
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100
+                    },
+                    {
+                      "range": {
+                        "start": {
+                          "row": 0,
+                          "column": 14
+                        },
+                        "end": {
+                          "row": 0,
+                          "column": 27
+                        }
+                      },
+                      "capture": "ForgeInlineAddBg",
+                      "priority": 200
+                    }
+                  ],
+                  "editable_region": [],
+                  "gutter": [
+                    {
+                      "placement": "inline",
+                      "position": {
+                        "row": 0,
+                        "column": 0
+                      },
+                      "chunk": [
+                        {
+                          "text": "  2",
+                          "capture": "ForgeModifyLineNr"
+                        },
+                        {
+                          "text": "  ",
+                          "capture": "ForgeModifyBg"
+                        },
+                        {
+                          "text": "  2",
+                          "capture": "ForgeModifyLineNr"
+                        },
+                        {
+                          "text": "  ",
+                          "capture": "ForgeModifyBg"
+                        },
+                        {
+                          "text": "~",
+                          "capture": "ForgeModifyLineNr"
+                        },
+                        {
+                          "text": " ",
+                          "capture": "ForgeModifyBg"
+                        }
+                      ],
+                      "priority": 100
+                    },
+                    {
+                      "placement": "inline",
+                      "position": {
+                        "row": 0,
+                        "column": 14
+                      },
+                      "chunk": [
+                        {
+                          "text": "private_before",
+                          "capture": "ForgeInlineRemovedText"
+                        }
+                      ],
+                      "priority": 101
                     }
                   ]
                 }
               }
             ],
-            "removed_block": [],
+            "removed_block": [
+              "status:1:source:0:none",
+              "status:1:source:none:0"
+            ],
             "block_edit": [
               {
-                "start_block": 3,
-                "removed_blocks": 0,
+                "start_block": 1,
+                "removed_blocks": 2,
                 "inserted": [
-                  "status:1:source:1:none",
-                  "status:1:source:none:1"
+                  "status:1:source:0:0",
+                  "status:1:source:1:1"
                 ]
               }
             ]

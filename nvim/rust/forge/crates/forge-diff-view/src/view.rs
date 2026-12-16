@@ -42,6 +42,12 @@ pub struct DiffViewOptions {
     /// Limit unchanged source to three lines on either side of edits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact_context: bool,
+    /// Use complete syntax units for cross-line comparisons in inline source views.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree_sitter_diff: bool,
+    /// Suppress delimiter-only emphasis without changing hunk membership.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_delimiter_changes: bool,
     pub visibility: DiffVisibility,
     pub presentation: DiffPresentation,
 }
@@ -85,6 +91,8 @@ impl DiffViewState {
     pub fn new(capabilities: DiffCapabilities, visibility: DiffVisibility) -> Self {
         let options = DiffViewOptions {
             compact_context: false,
+            tree_sitter_diff: false,
+            hide_delimiter_changes: false,
             visibility,
             presentation: match capabilities {
                 DiffCapabilities::Source => DiffPresentation::Full,

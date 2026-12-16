@@ -178,6 +178,7 @@
       "df *": "allow",
       "diff": "allow",
       "diff *": "allow",
+      "difft *": "allow",
       "dig": "allow",
       "dig *": "allow",
       "dirname": "allow",

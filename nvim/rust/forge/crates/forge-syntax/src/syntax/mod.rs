@@ -14,6 +14,8 @@ pub use algorithm_diff::{
 mod cache;
 mod configuration;
 mod context;
+mod diff;
+pub use diff::{DiffToken, DiffUnit, StatementPair, delimiters_only};
 mod declaration;
 mod declaration_contract;
 mod highlight;

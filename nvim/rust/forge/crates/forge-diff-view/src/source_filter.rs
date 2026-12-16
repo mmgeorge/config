@@ -1,8 +1,6 @@
 //! Membership checks on source edits, independent of body pagination.
 
-use forge_diff::{
-    display::RowKind, raw::RawDiff, semantic_view::SourceComparison, visibility::DiffVisibility,
-};
+use forge_diff::{raw::RawDiff, semantic_view::SourceComparison, visibility::DiffVisibility};
 use forge_syntax::{
     source::SourceError,
     syntax::{HighlightedSource, SyntaxFamily},
@@ -39,8 +37,23 @@ impl SourceFilters {
         if options.presentation != DiffPresentation::Full || added == 0 && deleted == 0 {
             return None;
         }
-        let visible = added > 0 && !self.adds || deleted > 0 && !self.deletes;
-        if !visible {
+        if options.tree_sitter_diff
+            && added > 0
+            && deleted > 0
+            && (self.adds || self.deletes || self.modified)
+        {
+            return None;
+        }
+        // Counts prove membership only if both extremes (no partners and
+        // the maximum possible number of partners) give the same answer.
+        let unpaired = added > 0 && !self.adds || deleted > 0 && !self.deletes;
+        let paired = added > deleted && !self.adds
+            || deleted > added && !self.deletes
+            || added.min(deleted) > 0 && !self.modified;
+        if unpaired != paired {
+            return None;
+        }
+        if !unpaired {
             return Some(false);
         }
         (options.visibility == DiffVisibility::All && !self.comments && !self.types).then_some(true)
@@ -80,21 +93,70 @@ impl SourceFilters {
             }
         }
 
-        for (old_side, syntax, source, kind) in [
-            (true, old, &diff.source().old, RowKind::Removed),
-            (false, new, &diff.source().new, RowKind::Added),
-        ] {
-            let mut outline = crate::outline_groups::OutlineRun::default();
-            if self.hides(RowChange::from(kind)) {
-                continue;
-            }
-            for hunk in diff.hunks() {
-                let (lines, bytes) = if old_side {
-                    (&hunk.old_lines, &hunk.old_bytes)
-                } else {
-                    (&hunk.new_lines, &hunk.new_bytes)
-                };
+        let mut outlines = [
+            crate::outline_groups::OutlineRun::default(),
+            crate::outline_groups::OutlineRun::default(),
+        ];
+        for (index, hunk) in diff.hunks().iter().enumerate() {
+            let structural = if options.tree_sitter_diff
+                && let (Some(before), Some(after)) = (old, new)
+            {
+                forge_diff::structural::compare(diff, index, before, after, comparison.as_ref())
+            } else {
+                None
+            };
+            let pairs = if structural.is_none()
+                && (self.modified != self.adds || self.modified != self.deletes)
+            {
+                forge_diff::intraline::hunk_pairs(diff, index)
+            } else {
+                Vec::new()
+            };
+            for (side, (syntax, source, lines, bytes, hidden)) in [
+                (
+                    old,
+                    &diff.source().old,
+                    &hunk.old_lines,
+                    &hunk.old_bytes,
+                    self.deletes,
+                ),
+                (
+                    new,
+                    &diff.source().new,
+                    &hunk.new_lines,
+                    &hunk.new_bytes,
+                    self.adds,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let old_side = side == 0;
+                let mut partners = pairs
+                    .iter()
+                    .map(|pair| if old_side { pair.old } else { pair.new })
+                    .peekable();
                 for (line, text) in lines.clone().zip(source.text()[bytes.clone()].lines()) {
+                    let paired = partners.next_if_eq(&(line - lines.start)).is_some();
+                    let hidden = if let Some(rows) = &structural {
+                        use forge_diff::structural::Change;
+                        let index =
+                            line - lines.start + if old_side { 0 } else { hunk.old_lines.len() };
+                        match rows[index].structural.as_ref().map(|row| row.change) {
+                            Some(Change::Preserved) => true,
+                            Some(Change::Added | Change::Insertion) => self.adds,
+                            Some(Change::Removed | Change::Deletion) => self.deletes,
+                            Some(Change::Substitution) => self.modified,
+                            None => rows[index].inline.is_some() || hidden,
+                        }
+                    } else if paired {
+                        self.modified
+                    } else {
+                        hidden
+                    };
+                    if hidden {
+                        continue;
+                    }
                     if let Some(comparison) = &comparison {
                         if semantic && comparison.row_change(old_side, line).is_some() {
                             continue;
@@ -111,7 +173,7 @@ impl SourceFilters {
                             continue;
                         }
                         if semantic {
-                            let (import, banner) = outline.flags(syntax, line);
+                            let (import, banner) = outlines[side].flags(syntax, line);
                             if banner || import && self.imports {
                                 continue;
                             }

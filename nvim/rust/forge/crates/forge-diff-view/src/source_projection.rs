@@ -41,6 +41,7 @@ pub enum SourceDiffElement<'source> {
 #[derive(Clone)]
 pub struct SourceDiffProjection {
     diff: AnalysisHandle,
+    inline_replacements: bool,
     old_syntax: Option<HighlightedSource>,
     new_syntax: Option<HighlightedSource>,
     comparison: Option<Arc<SourceComparison>>,
@@ -219,6 +220,7 @@ impl SourceDiffProjection {
                 new_syntax.as_ref(),
             ))),
             diff,
+            inline_replacements: false,
             old_syntax,
             new_syntax,
             comparison: None,
@@ -234,6 +236,12 @@ impl SourceDiffProjection {
             semantic_prepared: false,
             alternate: None,
         }
+    }
+
+    /// Combine changes when actions can address both sides at once.
+    pub fn with_inline_replacements(mut self) -> Self {
+        self.inline_replacements = true;
+        self
     }
 
     /// Prepare a successor without changing the currently usable projection or reacquiring source.
@@ -255,7 +263,10 @@ impl SourceDiffProjection {
             return Ok(());
         }
         let previous_visibility = self.options.visibility;
-        if options.compact_context != self.options.compact_context {
+        if options.compact_context != self.options.compact_context
+            || options.tree_sitter_diff != self.options.tree_sitter_diff
+        {
+            self.expansion_quota = self.expansion_state().declaration;
             self.full = None;
             self.section = Default::default();
             self.published = 0;
@@ -284,7 +295,10 @@ impl SourceDiffProjection {
         }
         self.options = options;
         let mut prepared_semantic = false;
-        if options != DiffViewOptions::default() {
+        if options.visibility == DiffVisibility::Public
+            || options.presentation == DiffPresentation::Semantic
+            || options.compact_context
+        {
             if self.comparison.is_none() {
                 self.comparison = Some(Arc::new(
                     SourceComparison::analyze(
@@ -406,6 +420,9 @@ impl SourceDiffProjection {
         new: Option<HighlightedSource>,
     ) -> Self {
         let mut next = Self::from_parts(diff, old, new, Arc::clone(&self.presentation));
+        if self.inline_replacements {
+            next = next.with_inline_replacements();
+        }
         next.restore_expansion(self.expansion_state());
         next
     }
@@ -608,10 +625,12 @@ impl SourceDiffProjection {
     /// An empty filtered batch can retain continuation. No total-content limit is imposed.
     pub fn demand(&mut self, mut limits: ChunkLimits) -> Result<(), ContractError> {
         if self.options.presentation == DiffPresentation::Full {
-            self.full
-                .as_mut()
-                .expect("prepared Full cursor")
-                .demand(limits);
+            let page = self.full.as_mut().expect("prepared Full cursor");
+            if self.inline_replacements {
+                page.cursor
+                    .enable_inline_replacements(self.options.tree_sitter_diff);
+            }
+            page.demand(limits);
             return Ok(());
         }
         let comparison = self.comparison.as_ref().expect("semantic comparison");
@@ -655,6 +674,10 @@ impl SourceDiffProjection {
                             self.options.compact_context,
                         ),
                     );
+                    if self.inline_replacements {
+                        page.cursor
+                            .enable_inline_replacements(self.options.tree_sitter_diff);
+                    }
                     page.demand(limits);
                     let quota = self
                         .expansion_quota
@@ -687,13 +710,18 @@ impl SourceDiffProjection {
                     self.options.visibility,
                 )
                 .map_err(|_| ContractError("unclassified source cursor is inconsistent"))?
-                .with_optional_line_context(self.options.compact_context),
+                .with_optional_line_context(
+                    self.options.compact_context,
+                    [self.old_syntax.clone(), self.new_syntax.clone()],
+                ),
             ));
         }
-        self.fallback
-            .as_mut()
-            .expect("initialized fallback")
-            .demand(limits);
+        let page = self.fallback.as_mut().expect("initialized fallback");
+        if self.inline_replacements {
+            page.cursor
+                .enable_inline_replacements(self.options.tree_sitter_diff);
+        }
+        page.demand(limits);
         Ok(())
     }
 
@@ -744,11 +772,12 @@ impl SourceDiffProjection {
                     ),
                 ));
             }
-            section
-                .page
-                .as_mut()
-                .expect("initialized declaration body")
-                .demand(limits);
+            let page = section.page.as_mut().expect("initialized declaration body");
+            if self.inline_replacements {
+                page.cursor
+                    .enable_inline_replacements(self.options.tree_sitter_diff);
+            }
+            page.demand(limits);
         }
         if !continuing {
             Arc::make_mut(&mut self.collapsed).remove(identity);
@@ -782,7 +811,8 @@ impl SourceDiffProjection {
             return Ok(block);
         }
         let navigation_scope = self.navigation_scope(prefix);
-        let presenter = DiffPresenter::new(self.presentation.as_ref().clone());
+        let presenter = DiffPresenter::new(self.presentation.as_ref().clone())
+            .hide_delimiter_changes(self.options.hide_delimiter_changes);
         let mut block = Vec::new();
         let mut open = Vec::<(usize, usize, FoldId)>::new();
         let fallback = self
@@ -1104,7 +1134,8 @@ impl SourceDiffProjection {
         owner: Option<&FoldId>,
         decorate: &mut impl FnMut(SourceDiffElement<'_>, &mut BufferBlock) -> Result<(), ContractError>,
     ) -> Result<Vec<BufferBlock>, ContractError> {
-        let mut presenter = DiffPresenter::new(self.presentation.as_ref().clone());
+        let mut presenter = DiffPresenter::new(self.presentation.as_ref().clone())
+            .hide_delimiter_changes(self.options.hide_delimiter_changes);
         let navigation_scope = self.navigation_scope(prefix);
         let mut block = Vec::new();
         let mut opening = None;
@@ -1204,8 +1235,7 @@ impl SourceDiffProjection {
                         text: String::new(),
                         source: DisplaySource::Gap,
                         raw_id: None,
-                        emphasis: Vec::new(),
-                        emphasis_fallback: None,
+                        comparison: Default::default(),
                     };
                     append(&marker, Some(gap))?;
                 }

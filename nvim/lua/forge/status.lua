@@ -490,7 +490,7 @@ function M.flush_diff_controls(state)
   if not window then return false end
   local view = view_for(state, window)
   local action
-  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
+  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context", "toggle_tree_sitter_diff" }) do
     if state.diff_pending and state.diff_pending[candidate] then action = candidate state.diff_pending[candidate] = nil break end
   end
   if action then
@@ -1492,6 +1492,7 @@ function M.open(options)
     toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
     toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
     toggle_context = function() M.toggle_diff(state, "toggle_context") end,
+    toggle_tree_sitter_diff = function() M.toggle_diff(state, "toggle_tree_sitter_diff") end,
   }
   for _, action in ipairs({ "stash_activate", "stash_save", "stash_new", "stash_apply", "stash_pop", "stash_drop", "stash_restore" }) do
     handler[action] = function(visual) M.stash_action(state, action, visual) end
@@ -1612,6 +1613,12 @@ function M.open(options)
     if state.view[window] then close_view(state, window, state.view[window]) end
   end })
   local opening = { operation = "open", document = document, workspace = options.workspace or vim.fn.getcwd() }
+  local preferences = require("forge.shared.diff_preferences")
+  local structural, delimiters = preferences.structural(), preferences.delimiters()
+  if structural or not delimiters then
+    opening.diff_view = { presentation = "full", visibility = "all", tree_sitter_diff = structural,
+      hide_delimiter_changes = not delimiters or nil }
+  end
   if options.comparison then
     opening.operation = "comparison"
     opening.reference, opening.worktree = options.comparison.reference, options.comparison.worktree == true

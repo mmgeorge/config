@@ -15,6 +15,72 @@ use forge_syntax::workers::WorkBudget;
 use forge_syntax::workers::WorkPriority;
 use std::collections::HashMap;
 
+#[tokio::test]
+async fn syntax_alignment_precedes_blank_lines_and_round_trips_both_sources() {
+    let old = "function dispatch() {\r\n  if (!ready) return current\r\n\r\n  // validate\r\n  const handoffs = waiting.map((shipment) => {\r\n    return shipment.id\r\n  })\r\n  use(handoffs)\r\n}\r\n";
+    let new = "function dispatch() {\r\n  if (!ready) {\r\n    return current\r\n  }\r\n\r\n  const handoffs = prepare(current, waiting)\r\n\r\n  use(handoffs)\r\n}";
+    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    let source = sources(old, new);
+    let (before, after) = syntax(
+        &engine.source_analysis(),
+        &source,
+        SyntaxLanguage::Typescript,
+    )
+    .await;
+    let diff = engine
+        .compare_with_syntax(
+            source,
+            Some(before.clone()),
+            Some(after.clone()),
+            WorkPriority::Visible,
+        )
+        .await
+        .unwrap();
+    let index = diff
+        .hunks()
+        .iter()
+        .position(|h| h.old_lines.contains(&4) && h.new_lines.contains(&5))
+        .expect("one write hunk for the matched declaration");
+    let hunk = &diff.hunks()[index];
+    let rows = forge_diff::structural::compare(&diff, index, &before, &after, None).unwrap();
+    let row = &rows[hunk.old_lines.len() + 5 - hunk.new_lines.start];
+    let unit = row.structural.as_ref().unwrap();
+    assert_eq!(unit.old, 4..7);
+    assert_eq!(unit.new, 5..6);
+    assert_eq!(unit.change, forge_diff::structural::Change::Added);
+    assert_eq!(row.counterpart, None);
+    let selected = EditSelection::capture(&diff, &[hunk.id], EditDirection::Forward).unwrap();
+    let expected = format!(
+        "{}{}{}",
+        &old[..old.find("  const handoffs").unwrap()],
+        "  const handoffs = prepare(current, waiting)\r\n",
+        &old[old.find("  use(handoffs)").unwrap()..]
+    );
+    assert_eq!(selected.apply().unwrap().after().text(), expected);
+    let all = diff.hunks().iter().map(|h| h.id).collect::<Vec<_>>();
+    for (direction, expected) in [(EditDirection::Forward, new), (EditDirection::Reverse, old)] {
+        let edit = EditSelection::capture(&diff, &all, direction).unwrap();
+        assert_eq!(edit.apply().unwrap().after().bytes(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn selected_pair_keeps_its_position_in_both_directions() {
+    let analysis = comparison(
+        "quota = 4\nprice = 2\n",
+        "announce()\nquota = 8\nprice = 7\n",
+    );
+    let mut selected = HunkLineSelection::default();
+    selected.include_pair(0, 1);
+    let selected = HashMap::from([(analysis.hunks()[0].id, selected)]);
+    for (direction, expected) in [
+        (EditDirection::Forward, "quota = 8\nprice = 2\n"),
+        (EditDirection::Reverse, "announce()\nquota = 4\nprice = 7\n"),
+    ] {
+        let edit = EditSelection::capture_lines(&analysis, &selected, direction).unwrap();
+        assert_eq!(edit.apply().unwrap().after().text(), expected);
+    }
+}
 const BEFORE: &str =
     "fn a() {\n    setup();\n    x1();\n    x2();\n    x3();\n    x4();\n    finish();\n}\n";
 const AFTER: &str = "fn a() {\n    setup();\n    helper();\n    finish();\n}\n\nfn helper() {\n    x1();\n    x2();\n    x3();\n    x4();\n}\n";

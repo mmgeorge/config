@@ -83,7 +83,7 @@ pub(crate) struct FileTarget {
     /// Owning display heading for changed lines and omitted context.
     pub row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the published body.
-    pub changed_row: Arc<HashMap<BlockId, (RawHunkId, forge_syntax::source::SourceCoordinate)>>,
+    pub changed_row: Arc<HashMap<BlockId, crate::selection::ChangedRow>>,
     pub projection: SourceProjection,
     pub source_view: Option<forge_diff_view::source_projection::SourceDiffProjection>,
     pub old_syntax: Option<HighlightedSource>,

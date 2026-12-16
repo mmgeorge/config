@@ -1,5 +1,137 @@
 use std::sync::Arc;
 
+#[tokio::test]
+async fn structural_collapse_separates_deleted_properties_from_the_separator() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let old = "events.push({\n  id,\n  name,\n  trackingNumber,\n})\n";
+    let new = "events.push({ id, name })\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements()
+        .reconfigure(DiffViewOptions {
+            tree_sitter_diff: true,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&view);
+    let deleted = frame
+        .iter()
+        .filter(|block| {
+            block
+                .metadata
+                .gutter
+                .iter()
+                .any(|mark| mark.chunk.iter().any(|chunk| chunk.text == "-"))
+        })
+        .map(|block| block.text.row(0).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(deleted, ["  trackingNumber,"]);
+    let row = frame
+        .iter()
+        .find(|block| block.text.row(0) == Some(new.trim_end()))
+        .unwrap();
+    assert!(row.metadata.gutter.iter().any(|mark| mark.position.column
+        == "events.push({ id, name".len()
+        && mark.chunk[0].text == ","));
+}
+
+#[tokio::test]
+async fn structural_details_survive_semantic_visibility_and_context_changes() {
+    use forge_diff::visibility::DiffVisibility;
+    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old = "export function dispatch() {\n  events.push({ id, name })\n}\nfunction privateHelper() {\n  hidden(1)\n}\n";
+    let new = old
+        .replace(
+            "events.push({ id, name })",
+            "events.push({\n    id,\n    name,\n    trackingNumber,\n  })",
+        )
+        .replace("hidden(1)", "hidden(2)");
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements();
+    for compact_context in [false, true] {
+        for visibility in [DiffVisibility::All, DiffVisibility::Public] {
+            for presentation in [DiffPresentation::Semantic, DiffPresentation::Full] {
+                view = view
+                    .into_reconfigured(DiffViewOptions {
+                        presentation,
+                        visibility,
+                        compact_context,
+                        tree_sitter_diff: true,
+                        hide_delimiter_changes: false,
+                    })
+                    .unwrap();
+                view.demand(ChunkLimits::default()).unwrap();
+                if presentation == DiffPresentation::Semantic {
+                    let mut identity = String::new();
+                    view.render("file", |element, _| {
+                        if let SourceDiffElement::Declaration(signature) = element
+                            && signature.text.contains("dispatch")
+                        {
+                            identity.clone_from(&signature.identity);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    view.declaration(&identity, true, ChunkLimits::default())
+                        .unwrap();
+                }
+                let frame = source_frame(&view);
+                let text = frame
+                    .iter()
+                    .flat_map(|block| block.text.wire_rows())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    text.contains("trackingNumber,") && !text.contains("events.push({ id"),
+                    "{presentation:?} {visibility:?} {text}"
+                );
+                if visibility == DiffVisibility::Public {
+                    assert!(!text.contains("privateHelper"), "{text}");
+                }
+                assert!(frame.iter().any(|block| {
+                    block.text.row(0) == Some("    name,")
+                        && block.metadata.visible_decoration.iter().any(|mark| {
+                            mark.capture == "ForgeInlineAddBg" && mark.range.start.column == 8
+                        })
+                }));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn structural_matching_is_optional_and_keeps_formatting_only_edits_visible() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let old = "events.push({ id })\n";
+    for (enabled, new) in [
+        (false, "events.push({\n  id,\n  trackingNumber,\n})\n"),
+        (true, "events.push({\n  id\n})\n"),
+    ] {
+        let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+        let mut view =
+            SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+                .with_inline_replacements()
+                .reconfigure(DiffViewOptions {
+                    tree_sitter_diff: enabled,
+                    ..Default::default()
+                })
+                .unwrap();
+        view.demand(ChunkLimits::default()).unwrap();
+        let frame = source_frame(&view);
+        assert!(frame.iter().any(|block| {
+            block.text.row(0) == Some(old.trim_end())
+                || block.metadata.gutter.iter().any(|mark| {
+                    mark.chunk.iter().any(|chunk| {
+                        chunk.capture == "ForgeInlineRemovedText" && chunk.text.contains("id")
+                    })
+                })
+        }));
+    }
+}
+
 use forge_buffer::block::{BufferBlock, DiffGap, GapDirection, GapExpansion};
 use forge_diff::cache::AnalysisHandle;
 use forge_diff::display::{
@@ -981,6 +1113,399 @@ async fn public_gaps_do_not_bridge_filtered_edits_or_unchanged_private_bodies() 
             2
         );
         assert!(controls(&frame).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn paired_rows_keep_both_sides_of_the_multiline_assertion() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+
+    let old = "assert_eq!(\n    heading.metadata.fold[0].collapsed_suffix.as_deref(),\n    Some(\" … 1 change }\")\n);\n";
+    let new = "assert!(heading.metadata.fold[0].closed);\nassert_eq!(heading.metadata.fold[0].collapsed_suffix, None);\n";
+    let (diff, _, _) = analysis(SyntaxLanguage::Rust, old, new).await;
+    let mut projection = SourceDiffProjection::new(diff, None, None, Default::default());
+    while projection.more() {
+        projection
+            .demand(ChunkLimits {
+                rows: 1,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let frame = source_frame(&projection);
+    let signs: Vec<_> = frame
+        .iter()
+        .flat_map(|block| &block.metadata.gutter)
+        .flat_map(|gutter| &gutter.chunk)
+        .map(|chunk| chunk.text.as_str())
+        .filter(|text| matches!(*text, "+" | "-" | "~"))
+        .collect();
+    assert_eq!(signs, ["-", "~", "-", "+", "~"]);
+    let closing = frame
+        .iter()
+        .find(|block| block.text.row(0) == Some(");"))
+        .unwrap();
+    assert_eq!(
+        closing.metadata.gutter[0].chunk[0].capture,
+        "ForgeInlineDeleteLineNr"
+    );
+    assert_eq!(closing.metadata.gutter[0].chunk[4].text, " ");
+    assert!(closing.metadata.visible_decoration.iter().any(|mark| {
+        mark.capture == "ForgeInlineRemovedText"
+            && mark.range.start.column == 0
+            && mark.range.end.column == 2
+    }));
+}
+
+#[tokio::test]
+async fn inline_replacement_keeps_new_text_and_anchors_virtual_deletions() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    let old = "const fingerprint = JSON.stringify(claims)\n";
+    let new = "const requested = prepare()\nconst fingerprint = JSON.stringify(requested)\n";
+    let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let mut projection =
+        SourceDiffProjection::new(diff, None, None, Default::default()).with_inline_replacements();
+    while projection.more() {
+        projection
+            .demand(ChunkLimits {
+                rows: 1,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let frame = source_frame(&projection);
+    let rows: Vec<_> = frame
+        .iter()
+        .filter(|block| {
+            block
+                .text
+                .row(0)
+                .is_some_and(|line| line.contains("fingerprint"))
+        })
+        .collect();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0];
+    assert_eq!(row.text.row(0), new.lines().nth(1));
+    let anchor = row.metadata.source_anchor.as_ref().unwrap();
+    assert_eq!((&anchor.before, &anchor.after), (&Some(0..1), &Some(1..2)));
+    let deleted = row
+        .metadata
+        .gutter
+        .iter()
+        .find(|mark| mark.chunk[0].text == "claims")
+        .unwrap();
+    assert_eq!(
+        deleted.position.column,
+        "const fingerprint = JSON.stringify(".len()
+    );
+    assert_eq!(deleted.chunk[0].capture, "ForgeInlineRemovedText");
+}
+
+#[tokio::test]
+async fn standalone_delimiters_and_blank_lines_keep_filter_identity_without_bands() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    let source = " \t \n\n  })  ,\n  ;\n  !\n  +\n  // comment\n  trackingNumber,\n";
+    for (old, new, number, emphasis, sign) in [
+        ("", source, "ForgeInlineAddLineNr", "ForgeInlineAddBg", "+"),
+        (
+            source,
+            "",
+            "ForgeInlineDeleteLineNr",
+            "ForgeInlineRemovedText",
+            "-",
+        ),
+    ] {
+        let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
+        let mut view = SourceDiffProjection::new(diff, None, None, Default::default())
+            .with_inline_replacements();
+        view.demand(ChunkLimits::default()).unwrap();
+        let frame = source_frame(&view);
+        for (line, text) in source.lines().enumerate() {
+            let row = frame
+                .iter()
+                .find(|block| block.text.row(0) == Some(text))
+                .unwrap();
+            let gutter = &row.metadata.gutter[0].chunk;
+            if line >= 4 {
+                assert_eq!(gutter[4].text, sign, "{text:?}");
+                continue;
+            }
+            assert_eq!(gutter[4].text, " ", "{text:?}");
+            assert!(gutter.iter().any(|chunk| chunk.capture == number));
+            assert!(row.metadata.decoration.is_empty());
+            let marks = row
+                .metadata
+                .visible_decoration
+                .iter()
+                .map(|mark| {
+                    assert_eq!(mark.capture, emphasis);
+                    &text[mark.range.start.column..mark.range.end.column]
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(marks, text.split_whitespace().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[tokio::test]
+async fn structural_reflow_preserves_existing_properties_and_return() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    let old = "events.push({ orderId: id, warehouse: shipment.warehouse })\nconst separator = true\nif (events.length === 0) return structuredClone(latest)\n";
+    let new = "events.push({\n  orderId: id,\n  warehouse: shipment.warehouse,\n  trackingNumber,\n})\nconst separator = true\nif (events.length === 0) {\n  return structuredClone(latest)\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let mut projection =
+        SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+            .with_inline_replacements()
+            .reconfigure(forge_diff_view::view::DiffViewOptions {
+                tree_sitter_diff: true,
+                ..Default::default()
+            })
+            .unwrap();
+    while projection.more() {
+        projection
+            .demand(ChunkLimits {
+                rows: 1,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let frame = source_frame(&projection);
+    let mut additions = Vec::new();
+    let mut highlights = Vec::new();
+    for block in &frame {
+        let Some(text) = block.text.row(0) else {
+            continue;
+        };
+        for chunk in block.metadata.gutter.iter().flat_map(|mark| &mark.chunk) {
+            assert_ne!(chunk.capture, "ForgeInlineRemovedText", "{text}");
+            assert!(!matches!(chunk.text.as_str(), "-" | "~"), "{text}");
+            if chunk.text == "+" {
+                additions.push(text.trim());
+            }
+        }
+        for mark in &block.metadata.visible_decoration {
+            if mark.capture == "ForgeInlineAddBg" {
+                highlights.push(&text[mark.range.start.column..mark.range.end.column]);
+            }
+        }
+    }
+    assert_eq!(additions, ["trackingNumber,"]);
+    assert_eq!(highlights, [",", "{", "}"]);
+}
+
+#[tokio::test]
+async fn structural_destructuring_preserves_identifiers_in_the_result() {
+    let old = "const tracking = new Map(approvals.map((entry) => [entry.warehouse, entry.trackingNumber]))\n";
+    let new = "const tracking = new Map(approvals.map(({ warehouse, trackingNumber }) => [warehouse, trackingNumber]))\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let rows = forge_diff::structural::compare(&diff, 0, &before, &after, None).unwrap();
+    let deleted: Vec<_> = rows[1]
+        .inline
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect();
+    assert_eq!(deleted, ["entry", "entry.", "entry."]);
+    let added: Vec<_> = rows[1]
+        .spans
+        .iter()
+        .map(|span| &new[span.clone()])
+        .collect();
+    assert_eq!(added, ["{ warehouse, trackingNumber }"]);
+}
+
+#[tokio::test]
+async fn delimiter_substitutions_are_quiet_but_operator_substitutions_are_modified() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    let old = "const value = [item]\nconst ready = count > 1\n";
+    let new = "const value = (item)\nconst ready = count < 1\n";
+    let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let mut view =
+        SourceDiffProjection::new(diff, None, None, Default::default()).with_inline_replacements();
+    view.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&view);
+    let row = |text| {
+        frame
+            .iter()
+            .find(|block| block.text.row(0) == Some(text))
+            .unwrap()
+    };
+    let value = row("const value = (item)");
+    assert_eq!(value.metadata.gutter[0].chunk[4].text, " ");
+    assert_eq!(
+        value.metadata.gutter[0].chunk[0].capture,
+        "ForgeInlineModifyLineNr"
+    );
+    assert!(value.metadata.decoration.is_empty());
+    assert_eq!(
+        value
+            .metadata
+            .visible_decoration
+            .iter()
+            .filter(|mark| mark.capture == "ForgeInlineAddBg")
+            .count(),
+        2
+    );
+    assert_eq!(
+        row("const ready = count < 1").metadata.gutter[0].chunk[4].text,
+        "~"
+    );
+}
+
+#[tokio::test]
+async fn whole_callback_delimiters_follow_the_changed_body() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let callback = "const handoffs = waiting.map((shipment) => {\n  if (slot.date > CarrierCalendar.dateKey(now)) {\n    throw Error()\n  }\n  return shipment.id\n})\n";
+    let call = "const handoffs = this.prepareHandoffs(current, waiting, now)\n";
+    for other in [call, ""] {
+        for (old, new, sign) in [(callback, other, "-"), (other, callback, "+")] {
+            let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+            let mut view =
+                SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+                    .with_inline_replacements()
+                    .reconfigure(DiffViewOptions {
+                        tree_sitter_diff: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+            while view.more() {
+                view.demand(ChunkLimits {
+                    rows: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let frame = source_frame(&view);
+            if other == call {
+                for (source, sign) in [(old, "-"), (new, "+")] {
+                    let declaration = frame
+                        .iter()
+                        .find(|block| block.text.row(0) == source.lines().next())
+                        .expect("separate declaration for each side");
+                    assert_eq!(declaration.metadata.gutter[0].chunk[4].text, sign);
+                    assert_eq!(declaration.metadata.gutter.len(), 1, "no virtual deletion");
+                }
+            }
+            for text in [
+                "  if (slot.date > CarrierCalendar.dateKey(now)) {",
+                "  }",
+                "})",
+            ] {
+                let row = frame
+                    .iter()
+                    .find(|block| block.text.row(0) == Some(text))
+                    .unwrap_or_else(|| panic!("missing {text} for {sign} against {other:?}"));
+                assert_eq!(
+                    row.metadata.gutter[0].chunk[4].text, sign,
+                    "{text} against {other:?}"
+                );
+                assert!(!row.metadata.decoration.is_empty());
+                assert!(
+                    !row.metadata
+                        .visible_decoration
+                        .iter()
+                        .any(|mark| mark.capture.starts_with("ForgeInline"))
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn hidden_delimiter_emphasis_preserves_hunks_and_content_changes() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    for (old, new) in [
+        ("send(item)\n", "send(item,)\n"),
+        ("send(item,)\n", "send(item)\n"),
+        ("if (ok) return item\n", "if (ok) {\n  return item\n}\n"),
+        ("send({ id })\n", "send({\n  id,\n  trackingNumber,\n})\n"),
+    ] {
+        let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+        let mut view =
+            SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+                .with_inline_replacements()
+                .reconfigure(DiffViewOptions {
+                    tree_sitter_diff: true,
+                    hide_delimiter_changes: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        view.demand(ChunkLimits::default()).unwrap();
+        let frame = source_frame(&view);
+        assert!(
+            frame
+                .iter()
+                .any(|block| block.text.row(0).is_some_and(|text| text.starts_with("@@")))
+        );
+        for line in new.lines() {
+            let row = frame
+                .iter()
+                .find(|block| block.text.row(0) == Some(line))
+                .unwrap();
+            assert_eq!(
+                row.metadata.gutter[0].chunk[4].text,
+                if line.contains("trackingNumber") {
+                    "+"
+                } else {
+                    " "
+                }
+            );
+            assert_eq!(row.metadata.gutter.len(), 1);
+            assert!(
+                !row.metadata
+                    .visible_decoration
+                    .iter()
+                    .any(|mark| mark.capture == "ForgeInlineAddBg"),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn blank_runs_inherit_only_enclosing_additions_or_deletions() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let body = "\nif (ok) {\n  send()\n}\n\n  \t\nfinish()\n\n";
+    for (old, new, sign) in [(body, "", "-"), ("", body, "+")] {
+        let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+        for hide_delimiter_changes in [false, true] {
+            let mut view = SourceDiffProjection::new(
+                diff.clone(),
+                Some(before.clone()),
+                Some(after.clone()),
+                Default::default(),
+            )
+            .with_inline_replacements()
+            .reconfigure(DiffViewOptions {
+                tree_sitter_diff: true,
+                hide_delimiter_changes,
+                ..Default::default()
+            })
+            .unwrap();
+            while view.more() {
+                view.demand(ChunkLimits {
+                    rows: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let frame = source_frame(&view);
+            let blanks = frame
+                .iter()
+                .filter(|block| block.text.row(0).is_some_and(|text| text.trim().is_empty()))
+                .map(|block| {
+                    (
+                        block.metadata.gutter[0].chunk[4].text.as_str(),
+                        !block.metadata.decoration.is_empty(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                blanks,
+                [(" ", false), (sign, true), (sign, true), (" ", false)]
+            );
+        }
     }
 }
 

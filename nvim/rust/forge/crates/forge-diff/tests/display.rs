@@ -5,6 +5,76 @@ use forge_diff::display::{ChunkLimits, DisplayCursor, DisplayRow, DisplayState};
 use forge_diff::raw::compute_hunks;
 use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
+#[test]
+fn combined_rows_preserve_pure_deletions_and_fall_back_together() {
+    let source = diff("send(茶, x)\n", "send(茶)\n");
+    let mut cursor = DisplayCursor::new(source, 3);
+    cursor.enable_inline_replacements();
+    let mut limited = cursor.clone();
+    let rows = drain(
+        &mut cursor,
+        ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rows.len(), 1);
+    let deleted = rows[0].comparison.inline.as_ref().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].column, "send(茶".len());
+    assert_eq!(deleted[0].text, ", x");
+    let separate = drain(
+        &mut limited,
+        ChunkLimits {
+            decorations: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(separate.len(), 2);
+    assert!(separate.iter().all(|row| row.comparison.inline.is_none()));
+}
+
+#[test]
+fn paired_rows_survive_decoration_limits_and_a_missing_final_newline() {
+    let source = diff("before\r\nsend(x)", "before\r\nsend(x, y)");
+    let rows = drain(
+        &mut DisplayCursor::new(source, 3).with_line_context(),
+        ChunkLimits {
+            rows: 1,
+            decorations: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rows[1].comparison.counterpart, Some(1));
+    assert_eq!(rows[2].comparison.counterpart, Some(1));
+    assert!(rows[2].comparison.spans.is_empty());
+    assert_eq!(
+        rows[2].comparison.fallback,
+        Some(forge_diff::intraline::FallbackReason::DecorationLimit)
+    );
+    assert_eq!(rows[1].raw_id, rows[2].raw_id);
+    assert!(rows[1].new_coordinate().is_none());
+    assert!(rows[2].old_coordinate().is_none());
+}
+
+#[test]
+fn paired_rows_charge_terminators_only_for_source_admission() {
+    let padding = " ".repeat(8192 - "send(1)".len());
+    let old = format!("{padding}send(1)");
+    let new = format!("{padding}send(2)");
+    let source = diff(&format!("{old}\n"), &format!("{new}\n"));
+    let rows = drain(&mut DisplayCursor::new(source, 3), Default::default());
+    assert_eq!(
+        rows[0].comparison.fallback,
+        Some(forge_diff::intraline::FallbackReason::ByteLimit)
+    );
+    assert_eq!(rows[0].comparison.counterpart, None);
+    let patch = format!("@@ -1 +1 @@\n-{old}\n+{new}\n");
+    let hunk = forge_diff::patch::PatchHunk::parse_at_header(&patch).unwrap();
+    let saved = forge_diff::intraline::patch_emphasis(Default::default(), &hunk.row);
+    assert_eq!(saved[0].counterpart, Some(0));
+}
+
 fn diff(old: &str, new: &str) -> AnalysisHandle {
     retain(compute_hunks(SourcePair {
         old: SourceVersion::new(old.as_bytes().to_vec(), Representation::Raw).unwrap(),
@@ -24,7 +94,9 @@ fn drain(cursor: &mut DisplayCursor, limits: ChunkLimits) -> Vec<DisplayRow> {
             chunk
                 .rows
                 .iter()
-                .map(|row| row.emphasis.len() + 1)
+                .map(|row| row.comparison.spans.len()
+                    + row.comparison.inline.as_ref().map_or(0, Vec::len)
+                    + 1)
                 .sum::<usize>()
         );
         assert_eq!(
@@ -42,6 +114,32 @@ fn drain(cursor: &mut DisplayCursor, limits: ChunkLimits) -> Vec<DisplayRow> {
         }
     }
     panic!("cursor did not terminate");
+}
+
+#[test]
+fn intraline_pairs_shifted_rows_across_pages() {
+    let source = diff(
+        "ring_bell()\nquota = reserve(4)\n",
+        "quota = reserve(8)\nseal_crate()\n",
+    );
+    let rows = drain(
+        &mut DisplayCursor::new(source, 3),
+        ChunkLimits {
+            rows: 1,
+            ..ChunkLimits::default()
+        },
+    );
+    let changed = rows
+        .iter()
+        .map(|row| {
+            row.comparison
+                .spans
+                .iter()
+                .map(|range| &row.text[range.clone()])
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(changed, ["", "4", "8", ""]);
 }
 
 #[test]

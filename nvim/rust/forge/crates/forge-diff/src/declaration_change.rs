@@ -174,6 +174,66 @@ pub struct DeclarationPartition {
 }
 
 impl DeclarationPartition {
+    /// Keep declaration boundaries authoritative. Refine their gaps with
+    /// ordered statement pairs before any line matching or hunk creation.
+    pub(crate) fn for_sources(
+        old: &ParsedSource,
+        new: &ParsedSource,
+        budget: &WorkBudget,
+    ) -> Result<Option<Self>, SyntaxError> {
+        let partition = Self::between(old, new, budget)?;
+        let boundaries = partition.map(|part| part.anchors).unwrap_or_default();
+        let mut anchors = Vec::new();
+        let mut next = boundaries.iter().copied().peekable();
+        let mut pairs = old.statement_pairs(new, budget)?;
+        pairs.sort_unstable_by_key(|pair| {
+            (
+                pair.old.start,
+                pair.new.start,
+                std::cmp::Reverse(pair.old.end),
+            )
+        });
+        let mut ends: Vec<LineAnchor> = Vec::new();
+        for pair in pairs {
+            budget.check().map_err(syntax_stop)?;
+            let start = LineAnchor {
+                old: pair.old.start,
+                new: pair.new.start,
+            };
+            let end = LineAnchor {
+                old: pair.old.end,
+                new: pair.new.end,
+            };
+            while ends.last().is_some_and(|line| line.old <= start.old) {
+                anchors.push(ends.pop().unwrap());
+            }
+            while next
+                .peek()
+                .is_some_and(|line| line.old <= start.old && line.new <= start.new)
+            {
+                anchors.push(next.next().unwrap());
+            }
+            if anchors
+                .last()
+                .is_some_and(|line| line.old > start.old || line.new > start.new)
+                || ends
+                    .last()
+                    .is_some_and(|line| line.old < end.old || line.new < end.new)
+                || next
+                    .peek()
+                    .is_some_and(|line| line.old < end.old || line.new < end.new)
+            {
+                continue;
+            }
+            anchors.push(start);
+            ends.push(end);
+        }
+        anchors.extend(ends.into_iter().rev());
+        anchors.extend(next);
+        anchors.dedup();
+        Ok((!anchors.is_empty()).then_some(Self { anchors }))
+    }
+
     /// Pair only well-formed semantic declarations and their directly paired children.
     pub fn between(
         old: &ParsedSource,

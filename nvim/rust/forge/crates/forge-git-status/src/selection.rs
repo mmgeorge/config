@@ -24,6 +24,14 @@ use forge_buffer::{
 };
 use forge_git::snapshot::ObservedPath;
 
+/// A physical source row and any deletion it represents in the same raw hunk.
+#[derive(Clone)]
+pub(crate) struct ChangedRow {
+    pub hunk: RawHunkId,
+    pub coordinate: SourceCoordinate,
+    pub replacement: Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+}
+
 /// Per-hunk scopes prevent a raw selection from broadening another declaration's edits.
 #[derive(Clone, Default)]
 pub(crate) struct ChangeSelection {
@@ -54,11 +62,13 @@ impl ChangeSelection {
     }
 
     /// Select one published changed row from its raw hunk.
-    pub fn include_line(&mut self, hunk: RawHunkId, coordinate: SourceCoordinate) {
-        self.line
-            .entry(hunk)
-            .or_default()
-            .include(coordinate.side, coordinate.line);
+    pub fn include_line(&mut self, row: &ChangedRow) {
+        let selection = self.line.entry(row.hunk).or_default();
+        if let Some((old, new)) = &row.replacement {
+            selection.include_replacement(old.clone(), new.clone());
+        } else {
+            selection.include(row.coordinate.side, row.coordinate.line);
+        }
     }
 
     pub fn requires_comparison(&self, visibility: DiffVisibility) -> bool {
@@ -141,7 +151,7 @@ pub(crate) struct SelectedSource {
     pub(crate) block: HashMap<BlockId, Vec<TargetRange>>,
     pub(crate) row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the captured body revision.
-    pub(crate) changed_row: Arc<HashMap<BlockId, (RawHunkId, SourceCoordinate)>>,
+    pub(crate) changed_row: Arc<HashMap<BlockId, ChangedRow>>,
     pub(crate) hunk: Arc<HashMap<RawHunkId, TargetId>>,
     pub(crate) group: Vec<(crate::document::DisplayGroupTarget, Vec<RawHunkId>)>,
 }

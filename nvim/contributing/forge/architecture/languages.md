@@ -1,5 +1,10 @@
 # Languages and syntax
 
+Status uses `ParsedSource::diff_units` to inspect complete statements in
+an admitted raw replacement. It reads byte ranges from the existing root
+and leaves injected syntax and highlighting unchanged. The diff engine owns
+matching, fallback and the projection onto physical source rows.
+
 A language feature can work in one consumer and silently fail in another, because Forge's language support is several independent capabilities rather than one switch. Tree-sitter supplies syntax analysis, declaration projection, token coordinates, and highlighting. No language server parses or validates a virtual plan.
 
 [Adding a language](../adding-language.md) and [Updating Tree-sitter](../updating-tree-sitter.md) are the procedures, and [Agent LSP tools](lsp.md) covers semantic queries.

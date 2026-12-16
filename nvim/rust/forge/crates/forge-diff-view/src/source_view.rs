@@ -164,6 +164,19 @@ impl SourceViewCursor {
         Ok(cursor)
     }
 
+    pub(crate) fn enable_inline_replacements(&mut self, structural: bool) {
+        if self.declaration.is_none()
+            && self.unclassified.is_none()
+            && self.visibility == DiffVisibility::All
+        {
+            self.cursor.enable_inline_replacements();
+        }
+        if structural && let [Some(before), Some(after)] = &self.full_syntax {
+            self.cursor
+                .enable_structural_matching(before, after, self.comparison.clone());
+        }
+    }
+
     /// Return a bounded batch, retaining continuation when a filtered batch is empty.
     /// Limits bound source work per call rather than the total accessible content.
     pub fn next_rows(&mut self, limits: ChunkLimits) -> DisplayChunk {
@@ -185,7 +198,13 @@ impl SourceViewCursor {
         let mut chunk = self.cursor.next_rows(limits);
         chunk.rows.retain(|row| self.includes(row));
         chunk.text_bytes = chunk.rows.iter().map(|row| row.text.len() + 1).sum();
-        chunk.decorations = chunk.rows.iter().map(|row| row.emphasis.len() + 1).sum();
+        chunk.decorations = chunk
+            .rows
+            .iter()
+            .map(|row| {
+                row.comparison.spans.len() + row.comparison.inline.as_ref().map_or(0, Vec::len) + 1
+            })
+            .sum();
         chunk
     }
 
@@ -272,7 +291,12 @@ impl SourceViewCursor {
         self.declaration
     }
 
-    pub(crate) fn with_optional_line_context(mut self, compact: bool) -> Self {
+    pub(crate) fn with_optional_line_context(
+        mut self,
+        compact: bool,
+        syntax: [Option<HighlightedSource>; 2],
+    ) -> Self {
+        self.full_syntax = syntax;
         if compact {
             self.cursor = self.cursor.with_line_context();
         }

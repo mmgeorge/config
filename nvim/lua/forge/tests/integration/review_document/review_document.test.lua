@@ -1009,7 +1009,7 @@ local function replay_diff_controls(recording, expanded_text, commit)
     for row, line in ipairs(buffer.lines(replica.buffer)) do
       local location = require("forge.buffer").locate(replica, row - 1, 0)
       if not commit or (location and location.block:find(commit, 1, true) == 1) then
-        if line:find("pub fn visible() {", 1, true) then
+        if line:find("pub fn visible()", 1, true) then
           vim.api.nvim_win_set_cursor(state.window, { row, 0 })
           return
         end
@@ -1026,7 +1026,9 @@ local function replay_diff_controls(recording, expanded_text, commit)
   end
   focus_source()
   press("<leader>x", 1)
-  assert(buffer.find_row(replica.buffer, "{ … 1 change }"), "semantic summary is missing")
+  assert(buffer.find_row(replica.buffer, "pub fn visible()"), "semantic signature is missing")
+  eq(buffer.find_row(replica.buffer, "pub fn visible() {"), nil)
+  eq(buffer.find_row(replica.buffer, expanded_text), nil)
   vim.cmd("vsplit")
   wait_until(function()
     return state.window == vim.api.nvim_get_current_win() and state.view_ready

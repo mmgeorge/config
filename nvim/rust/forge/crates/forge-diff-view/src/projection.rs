@@ -473,13 +473,48 @@ pub(crate) fn append_change_row(
     Ok(())
 }
 
-/// Projects source coordinates, change styling, syntax, and intraline emphasis.
 /// Syntax trees for both sides of a projected diff row.
 pub struct RowSyntax<'syntax> {
+    pub hide_delimiter_changes: bool,
     pub old: Option<&'syntax HighlightedSource>,
     pub new: Option<&'syntax HighlightedSource>,
 }
 
+/// Keep the filter category on the neutral line number even when no visible
+/// token remains. Operators and literals still warrant normal row emphasis.
+fn inline_number(
+    display: &DisplayRow,
+    change: crate::presentation::RowChange,
+) -> Option<&'static str> {
+    use crate::presentation::RowChange;
+    if display.comparison.whole_line_change {
+        return None;
+    }
+    use forge_syntax::syntax::delimiters_only as delimiters;
+    match change {
+        RowChange::Added if delimiters(&display.text) => Some("ForgeInlineAddLineNr"),
+        RowChange::Removed if delimiters(&display.text) => Some("ForgeInlineDeleteLineNr"),
+        RowChange::Modified => {
+            let removed = display.comparison.inline.as_ref()?;
+            let spans = &display.comparison.spans;
+            let mut changed = spans
+                .iter()
+                .filter_map(|range| display.text.get(range.clone()))
+                .chain(removed.iter().map(|part| part.text.as_str()));
+            let has_tokens = changed.clone().any(|part| !part.trim().is_empty());
+            // Preserve explicit indentation changes in the line-based view.
+            let inline_only = if has_tokens {
+                removed.is_empty() || spans.is_empty() || changed.all(delimiters)
+            } else {
+                display.text.trim().is_empty()
+            };
+            inline_only.then_some("ForgeInlineModifyLineNr")
+        }
+        _ => None,
+    }
+}
+
+/// Projects source coordinates, change styling, syntax, and intraline emphasis.
 pub fn append_display_row(
     metadata: &mut BlockMetadata,
     row: usize,
@@ -489,8 +524,62 @@ pub fn append_display_row(
     change: Option<crate::presentation::RowChange>,
     indent: usize,
 ) -> Result<(), ContractError> {
-    let change = change.unwrap_or_else(|| crate::presentation::RowChange::from(display.kind()));
-    let (_, background, number, emphasis) = change.style();
+    use crate::presentation::RowChange;
+    let raw = RowChange::from(display.kind());
+    let (category, emphasis) = match (change, &display.comparison.structural) {
+        (Some(explicit), _) => (explicit, explicit.style().3),
+        (None, Some(unit)) => {
+            use forge_diff::structural::Change;
+            let style = match unit.change {
+                Change::Removed => RowChange::Removed,
+                Change::Added => RowChange::Added,
+                Change::Substitution => RowChange::Modified,
+                Change::Preserved | Change::Insertion | Change::Deletion => RowChange::Context,
+            };
+            (style, RowChange::Added.style().3)
+        }
+        (None, None) if display.comparison.counterpart.is_some() => {
+            (RowChange::Modified, raw.style().3)
+        }
+        (None, None) => (raw, raw.style().3),
+    };
+    // Keep the same line-number capture for filtering when the only visible
+    // evidence of an insertion or deletion would otherwise disappear.
+    let quiet =
+        syntax.hide_delimiter_changes
+            && change.is_none()
+            && !display.comparison.whole_line_change
+            && {
+                use forge_syntax::syntax::delimiters_only;
+                match category {
+                    RowChange::Added | RowChange::Removed => delimiters_only(&display.text),
+                    _ => display.comparison.inline.as_ref().is_some_and(|removed| {
+                        (!removed.is_empty() || !display.comparison.spans.is_empty())
+                            && removed.iter().all(|part| delimiters_only(&part.text))
+                            && display.comparison.spans.iter().all(|span| {
+                                display.text.get(span.clone()).is_some_and(delimiters_only)
+                            })
+                    }),
+                }
+            };
+    let muted = if quiet && category == RowChange::Context {
+        Some(if display.comparison.spans.is_empty() {
+            "ForgeInlineDeleteLineNr"
+        } else {
+            "ForgeInlineAddLineNr"
+        })
+    } else if change.is_none() {
+        inline_number(display, category)
+    } else {
+        None
+    };
+    let change = if muted.is_some() {
+        RowChange::Context
+    } else {
+        category
+    };
+    let (_, background, number, _) = change.style();
+    let number = muted.unwrap_or(number);
     let old = display
         .old_coordinate()
         .map_or(String::new(), |coordinate| {
@@ -557,7 +646,42 @@ pub fn append_display_row(
     if let (Some(syntax), Some(coordinate)) = (syntax, coordinate) {
         append_syntax_row(metadata, syntax, coordinate.line, row, &display.text)?;
     }
-    for range in &display.emphasis {
+    if quiet {
+        return Ok(());
+    }
+    for removed in display.comparison.inline.iter().flatten() {
+        if muted.is_some() && removed.text.trim().is_empty() {
+            continue;
+        }
+        metadata.gutter.push(Gutter {
+            placement: Default::default(),
+            position: TextPosition {
+                row,
+                column: removed.column,
+            },
+            chunk: vec![TextChunk {
+                text: removed.text.clone(),
+                capture: "ForgeInlineRemovedText".into(),
+            }],
+            priority: 101,
+        });
+    }
+    let standalone = muted.is_some() && category != RowChange::Modified;
+    let emphasis = if standalone {
+        match category {
+            RowChange::Removed => "ForgeInlineRemovedText",
+            _ => "ForgeInlineAddBg",
+        }
+    } else {
+        emphasis
+    };
+    let whole = 0..display.text.len();
+    let spans = if standalone && !whole.is_empty() {
+        std::slice::from_ref(&whole)
+    } else {
+        display.comparison.spans.as_slice()
+    };
+    for range in spans {
         if range.start >= range.end
             || range.end > display.text.len()
             || !display.text.is_char_boundary(range.start)
@@ -567,20 +691,38 @@ pub fn append_display_row(
                 "diff emphasis is outside source byte boundaries",
             ));
         }
-        metadata.visible_decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition {
-                    row,
-                    column: range.start,
+        let mut highlight = |start, end| {
+            metadata.visible_decoration.push(Decoration {
+                range: TextRange {
+                    start: TextPosition { row, column: start },
+                    end: TextPosition { row, column: end },
                 },
-                end: TextPosition {
-                    row,
-                    column: range.end,
-                },
-            },
-            capture: emphasis.into(),
-            priority: 200,
-        });
+                capture: emphasis.into(),
+                priority: 200,
+            })
+        };
+        if muted.is_some() {
+            // Bound extra marks on pathological lines using the existing span budget.
+            let text = &display.text[range.clone()];
+            let limit = forge_diff::intraline::IntralinePolicy::default().output_spans;
+            if text.split_whitespace().nth(limit).is_some() {
+                highlight(
+                    range.end - text.trim_start().len(),
+                    range.start + text.trim_end().len(),
+                );
+                continue;
+            }
+            let mut start = range.start;
+            for part in text.split_inclusive(char::is_whitespace) {
+                let end = start + part.trim_end().len();
+                if start < end {
+                    highlight(start, end);
+                }
+                start += part.len();
+            }
+        } else {
+            highlight(range.start, range.end);
+        }
     }
     Ok(())
 }

@@ -63,6 +63,8 @@ local configuration_field_description = {
   ["transcript-guides"] = "Show gutter guides beside top-level transcript entries.",
   ["exchange-timestamps"] = "Show when each exchange started above its prompt.",
   ["sticky-prompt"] = "Keep the opening prompt visible when you scroll past it.",
+  ["tree-sitter-diff"] = "Default for new Status views. Match syntax across lines in Full and Semantic bodies. Disable to review formatting line by line.",
+  ["diff-delimiters"] = "Highlight delimiter-only changes in new Status views. Turning this off keeps the rows and staging targets.",
   ["logging"] = "Select None, Error, Warn, Info, or Trace. Info records major operations without verbose instrumentation.",
 }
 
@@ -666,6 +668,12 @@ function M.open(state, host, resume_state, defaults)
         configure({ show_exchange_timestamps = not active.show_exchange_timestamps })
       elseif id == "sticky-prompt" then
         configure({ show_sticky_prompt = not active.show_sticky_prompt })
+      elseif id == "tree-sitter-diff" then
+        local preferences = require("forge.shared.diff_preferences")
+        if preferences.set_structural(not preferences.structural()) then picker.update(build_spec()) end
+      elseif id == "diff-delimiters" then
+        local preferences = require("forge.shared.diff_preferences")
+        if preferences.set_delimiters(not preferences.delimiters()) then picker.update(build_spec()) end
       elseif id == "logging" then
         return_state = picker.capture_state()
         select_log_level(session_id, status, host, reopen)
@@ -960,6 +968,12 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("system", "sticky-prompt", "Display", "Sticky prompt", {
               field("sticky-prompt", "toggle", active.show_sticky_prompt ~= false, "Enabled"),
+            }),
+            row("system", "tree-sitter-diff", "Display", "Tree-sitter diff", {
+              field("tree-sitter-diff", "toggle", require("forge.shared.diff_preferences").structural(), "Enabled"),
+            }),
+            row("system", "diff-delimiters", "Display", "Highlight diff delimiters", {
+              field("diff-delimiters", "toggle", require("forge.shared.diff_preferences").delimiters(), "Enabled"),
             }),
             row("system", "logging", "Debug", "Logging", {
               field("logging", "action", status.level, "Level"),

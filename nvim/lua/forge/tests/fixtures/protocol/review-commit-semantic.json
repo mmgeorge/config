@@ -1533,34 +1533,6 @@
                     "row": 0
                   }
                 }
-              },
-              {
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 10,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 6,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 12,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 11,
-                    "row": 0
-                  }
-                }
               }
             ]
           },
@@ -1714,34 +1686,6 @@
                   },
                   "start": {
                     "column": 16,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 8,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 6,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 14,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 9,
                     "row": 0
                   }
                 }
@@ -2133,20 +2077,6 @@
                     "row": 0
                   }
                 }
-              },
-              {
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 7,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 4,
-                    "row": 0
-                  }
-                }
               }
             ]
           },
@@ -2300,20 +2230,6 @@
                   },
                   "start": {
                     "column": 16,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 6,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 4,
                     "row": 0
                   }
                 }
@@ -3018,20 +2934,6 @@
                     "row": 0
                   }
                 }
-              },
-              {
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 11,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 4,
-                    "row": 0
-                  }
-                }
               }
             ]
           },
@@ -3176,20 +3078,6 @@
                   },
                   "start": {
                     "column": 19,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 17,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 5,
                     "row": 0
                   }
                 }
@@ -3582,20 +3470,6 @@
                     "row": 0
                   }
                 }
-              },
-              {
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 6,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 5,
-                    "row": 0
-                  }
-                }
               }
             ]
           },
@@ -3740,34 +3614,6 @@
                   },
                   "start": {
                     "column": 20,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 7,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 4,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 9,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 8,
                     "row": 0
                   }
                 }
@@ -4385,34 +4231,6 @@
                     "row": 0
                   }
                 }
-              },
-              {
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 8,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 4,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 11,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 9,
-                    "row": 0
-                  }
-                }
               }
             ]
           },
@@ -4557,48 +4375,6 @@
                   },
                   "start": {
                     "column": 18,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 5,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 4,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 7,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 6,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 16,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 8,
                     "row": 0
                   }
                 }
@@ -4991,20 +4767,6 @@
                     "row": 0
                   }
                 }
-              },
-              {
-                "capture": "ForgeInlineDeleteBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 7,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 4,
-                    "row": 0
-                  }
-                }
               }
             ]
           },
@@ -5149,20 +4911,6 @@
                   },
                   "start": {
                     "column": 19,
-                    "row": 0
-                  }
-                }
-              },
-              {
-                "capture": "ForgeInlineAddBg",
-                "priority": 200,
-                "range": {
-                  "end": {
-                    "column": 9,
-                    "row": 0
-                  },
-                  "start": {
-                    "column": 4,
                     "row": 0
                   }
                 }
@@ -5333,7 +5081,6 @@
                     {
                       "closed": true,
                       "collapse_children": false,
-                      "collapsed_suffix": " … 1 change }",
                       "end": {
                         "block": "file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                         "position": {
@@ -5524,20 +5271,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 18,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 17,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -5578,7 +5311,6 @@
                     {
                       "closed": true,
                       "collapse_children": false,
-                      "collapsed_suffix": " … 1 change }",
                       "end": {
                         "block": "file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                         "position": {
@@ -5755,20 +5487,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 13,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 12,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -5805,9 +5523,9 @@
                 "removed_rows": 9,
                 "start_row": 23,
                 "text": [
-                  "pub fn visible() {",
+                  "pub fn visible()",
                   "",
-                  "fn hidden() {",
+                  "fn hidden()",
                   ""
                 ]
               }
@@ -5856,7 +5574,6 @@
                     {
                       "closed": true,
                       "collapse_children": false,
-                      "collapsed_suffix": " … 1 change }",
                       "end": {
                         "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                         "position": {
@@ -6052,20 +5769,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 18,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 17,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -6111,7 +5814,6 @@
                     {
                       "closed": true,
                       "collapse_children": false,
-                      "collapsed_suffix": " … 1 change }",
                       "end": {
                         "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                         "position": {
@@ -6293,20 +5995,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 13,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 12,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -6391,9 +6079,9 @@
                 "removed_rows": 9,
                 "start_row": 43,
                 "text": [
-                  "pub fn visible() {",
+                  "pub fn visible()",
                   "",
-                  "fn hidden() {",
+                  "fn hidden()",
                   ""
                 ]
               }
@@ -6442,7 +6130,6 @@
                     {
                       "closed": true,
                       "collapse_children": false,
-                      "collapsed_suffix": " … 1 change }",
                       "end": {
                         "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                         "position": {
@@ -6638,20 +6325,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 18,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 17,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -6697,7 +6370,6 @@
                     {
                       "closed": true,
                       "collapse_children": false,
-                      "collapsed_suffix": " … 1 change }",
                       "end": {
                         "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                         "position": {
@@ -6879,20 +6551,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 13,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 12,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -6934,9 +6592,9 @@
                 "removed_rows": 9,
                 "start_row": 32,
                 "text": [
-                  "pub fn visible() {",
+                  "pub fn visible()",
                   "",
-                  "fn hidden() {",
+                  "fn hidden()",
                   ""
                 ]
               }
@@ -8070,7 +7728,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -8261,25 +7918,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 18,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 17,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "pub fn visible() {"
+                "pub fn visible()"
               ]
             },
             {
@@ -8319,7 +7962,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                       "position": {
@@ -8496,25 +8138,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 13,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 12,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "fn hidden() {"
+                "fn hidden()"
               ]
             },
             {
@@ -8758,7 +8386,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -8954,25 +8581,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 18,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 17,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "pub fn visible() {"
+                "pub fn visible()"
               ]
             },
             {
@@ -9017,7 +8630,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                       "position": {
@@ -9199,25 +8811,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 13,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 12,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "fn hidden() {"
+                "fn hidden()"
               ]
             },
             {
@@ -9369,7 +8967,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -9565,25 +9162,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 18,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 17,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "pub fn visible() {"
+                "pub fn visible()"
               ]
             },
             {
@@ -9628,7 +9211,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                       "position": {
@@ -9810,25 +9392,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 13,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 12,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "fn hidden() {"
+                "fn hidden()"
               ]
             },
             {
@@ -9875,11 +9443,9 @@
               {
                 "inserted": [
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                  "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:1:none",
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:none:1",
-                  "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:2:2",
-                  "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0:end"
+                  "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:2:2"
                 ],
                 "removed_blocks": 1,
                 "start_block": 39
@@ -9891,28 +9457,12 @@
                 "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                 "metadata": {
                   "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                  "decoration": [
-                    {
-                      "capture": "ForgeModifyBg",
-                      "priority": 90,
-                      "range": {
-                        "end": {
-                          "column": 0,
-                          "row": 1
-                        },
-                        "start": {
-                          "column": 0,
-                          "row": 0
-                        }
-                      }
-                    }
-                  ],
+                  "decoration": [],
                   "editable_region": [],
                   "fold": [
                     {
                       "closed": false,
                       "collapse_children": false,
-                      "collapsed_suffix": " … 1 change }",
                       "end": {
                         "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                         "position": {
@@ -9939,27 +9489,27 @@
                     {
                       "chunk": [
                         {
-                          "capture": "ForgeModifyLineNr",
+                          "capture": "ForgeContextLineNr",
                           "text": "  1"
                         },
                         {
-                          "capture": "ForgeModifyBg",
+                          "capture": "ForgeContextBg",
                           "text": "  "
                         },
                         {
-                          "capture": "ForgeModifyLineNr",
+                          "capture": "ForgeContextLineNr",
                           "text": "  1"
                         },
                         {
-                          "capture": "ForgeModifyBg",
+                          "capture": "ForgeContextBg",
                           "text": "  "
                         },
                         {
-                          "capture": "ForgeModifyLineNr",
-                          "text": "~"
+                          "capture": "ForgeContextLineNr",
+                          "text": " "
                         },
                         {
-                          "capture": "ForgeModifyBg",
+                          "capture": "ForgeContextBg",
                           "text": " "
                         }
                       ],
@@ -9986,30 +9536,16 @@
                   ],
                   "source_anchor": {
                     "after": {
-                      "end": 3,
+                      "end": 1,
                       "start": 0
                     },
                     "before": {
-                      "end": 3,
+                      "end": 1,
                       "start": 0
                     },
                     "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
                   },
-                  "target": [
-                    {
-                      "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                      "range": {
-                        "end": {
-                          "column": 0,
-                          "row": 1
-                        },
-                        "start": {
-                          "column": 0,
-                          "row": 0
-                        }
-                      }
-                    }
-                  ],
+                  "target": [],
                   "visible_decoration": [
                     {
                       "capture": "@keyword.modifier.rust",
@@ -10124,94 +9660,6 @@
                       }
                     }
                   ]
-                },
-                "row_count": 1
-              },
-              {
-                "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-                "metadata": {
-                  "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                  "decoration": [
-                    {
-                      "capture": "ForgeHunkHeader",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 8,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 0,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeAddRange",
-                      "priority": 110,
-                      "range": {
-                        "end": {
-                          "column": 5,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 3,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeDeleteRange",
-                      "priority": 110,
-                      "range": {
-                        "end": {
-                          "column": 8,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 6,
-                          "row": 0
-                        }
-                      }
-                    }
-                  ],
-                  "editable_region": [],
-                  "fold": [
-                    {
-                      "closed": false,
-                      "collapse_children": false,
-                      "end": {
-                        "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0:end",
-                        "position": {
-                          "column": 0,
-                          "row": 0
-                        }
-                      },
-                      "expand_children": false,
-                      "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-                      "start": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    }
-                  ],
-                  "layout": {
-                    "indent": 6,
-                    "marker": null,
-                    "source_indent": 0
-                  },
-                  "source_anchor": {
-                    "after": {
-                      "end": 6,
-                      "start": 0
-                    },
-                    "before": {
-                      "end": 6,
-                      "start": 0
-                    },
-                    "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
-                  },
-                  "target": []
                 },
                 "row_count": 1
               },
@@ -10353,34 +9801,6 @@
                         },
                         "start": {
                           "column": 14,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 8,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 11,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
                           "row": 0
                         }
                       }
@@ -10530,48 +9950,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 5,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 7,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 6,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 16,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 8,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -10654,33 +10032,18 @@
                   ]
                 },
                 "row_count": 1
-              },
-              {
-                "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0:end",
-                "metadata": {
-                  "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-                  "decoration": [],
-                  "editable_region": [],
-                  "layout": {
-                    "indent": 6,
-                    "marker": null,
-                    "source_indent": 0
-                  },
-                  "target": []
-                },
-                "row_count": 0
               }
             ],
             "next": 8,
-            "next_blocks": 48,
-            "next_rows": 46,
+            "next_blocks": 46,
+            "next_rows": 45,
             "removed_block": [],
             "text_edit": [
               {
-                "removed_rows": 0,
-                "start_row": 39,
+                "removed_rows": 1,
+                "start_row": 38,
                 "text": [
-                  "@@ +2 -2",
+                  "pub fn visible() {",
                   "    previous();",
                   "    first_commit();",
                   "}"
@@ -11816,7 +11179,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -12007,25 +11369,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 18,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 17,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "pub fn visible() {"
+                "pub fn visible()"
               ]
             },
             {
@@ -12065,7 +11413,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                       "position": {
@@ -12242,25 +11589,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 13,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 12,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "fn hidden() {"
+                "fn hidden()"
               ]
             },
             {
@@ -12504,7 +11837,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -12700,25 +12032,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 18,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 17,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "pub fn visible() {"
+                "pub fn visible()"
               ]
             },
             {
@@ -12763,7 +12081,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                       "position": {
@@ -12945,25 +12262,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 13,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 12,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "fn hidden() {"
+                "fn hidden()"
               ]
             },
             {
@@ -13094,28 +12397,12 @@
               "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
               "metadata": {
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                "decoration": [
-                  {
-                    "capture": "ForgeModifyBg",
-                    "priority": 90,
-                    "range": {
-                      "end": {
-                        "column": 0,
-                        "row": 1
-                      },
-                      "start": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    }
-                  }
-                ],
+                "decoration": [],
                 "editable_region": [],
                 "fold": [
                   {
                     "closed": false,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -13142,27 +12429,27 @@
                   {
                     "chunk": [
                       {
-                        "capture": "ForgeModifyLineNr",
+                        "capture": "ForgeContextLineNr",
                         "text": "  1"
                       },
                       {
-                        "capture": "ForgeModifyBg",
+                        "capture": "ForgeContextBg",
                         "text": "  "
                       },
                       {
-                        "capture": "ForgeModifyLineNr",
+                        "capture": "ForgeContextLineNr",
                         "text": "  1"
                       },
                       {
-                        "capture": "ForgeModifyBg",
+                        "capture": "ForgeContextBg",
                         "text": "  "
                       },
                       {
-                        "capture": "ForgeModifyLineNr",
-                        "text": "~"
+                        "capture": "ForgeContextLineNr",
+                        "text": " "
                       },
                       {
-                        "capture": "ForgeModifyBg",
+                        "capture": "ForgeContextBg",
                         "text": " "
                       }
                     ],
@@ -13189,30 +12476,16 @@
                 ],
                 "source_anchor": {
                   "after": {
-                    "end": 3,
+                    "end": 1,
                     "start": 0
                   },
                   "before": {
-                    "end": 3,
+                    "end": 1,
                     "start": 0
                   },
                   "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
                 },
-                "target": [
-                  {
-                    "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                    "range": {
-                      "end": {
-                        "column": 0,
-                        "row": 1
-                      },
-                      "start": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    }
-                  }
-                ],
+                "target": [],
                 "visible_decoration": [
                   {
                     "capture": "@keyword.modifier.rust",
@@ -13330,96 +12603,6 @@
               },
               "text": [
                 "pub fn visible() {"
-              ]
-            },
-            {
-              "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-              "metadata": {
-                "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                "decoration": [
-                  {
-                    "capture": "ForgeHunkHeader",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeAddRange",
-                    "priority": 110,
-                    "range": {
-                      "end": {
-                        "column": 5,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeDeleteRange",
-                    "priority": 110,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  }
-                ],
-                "editable_region": [],
-                "fold": [
-                  {
-                    "closed": false,
-                    "collapse_children": false,
-                    "end": {
-                      "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0:end",
-                      "position": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    },
-                    "expand_children": false,
-                    "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-                    "start": {
-                      "column": 0,
-                      "row": 0
-                    }
-                  }
-                ],
-                "layout": {
-                  "indent": 6,
-                  "marker": null,
-                  "source_indent": 0
-                },
-                "source_anchor": {
-                  "after": {
-                    "end": 6,
-                    "start": 0
-                  },
-                  "before": {
-                    "end": 6,
-                    "start": 0
-                  },
-                  "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
-                },
-                "target": []
-              },
-              "text": [
-                "@@ +2 -2"
               ]
             },
             {
@@ -13560,34 +12743,6 @@
                       },
                       "start": {
                         "column": 14,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 11,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
                         "row": 0
                       }
                     }
@@ -13739,48 +12894,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 5,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 7,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 16,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 8,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -13869,21 +12982,6 @@
               ]
             },
             {
-              "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0:end",
-              "metadata": {
-                "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-                "decoration": [],
-                "editable_region": [],
-                "layout": {
-                  "indent": 6,
-                  "marker": null,
-                  "source_indent": 0
-                },
-                "target": []
-              },
-              "text": []
-            },
-            {
               "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
               "metadata": {
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
@@ -13925,7 +13023,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end",
                       "position": {
@@ -14107,25 +13204,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 13,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 12,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "fn hidden() {"
+                "fn hidden()"
               ]
             },
             {
@@ -14170,8 +13253,8 @@
         "patch": [
           {
             "base": 8,
-            "base_blocks": 48,
-            "base_rows": 46,
+            "base_blocks": 46,
+            "base_rows": 45,
             "block_edit": [
               {
                 "inserted": [],
@@ -14182,8 +13265,8 @@
             "document": "review-00000000-0000-0000-0000-000000000001-1",
             "metadata_edit": [],
             "next": 9,
-            "next_blocks": 46,
-            "next_rows": 44,
+            "next_blocks": 44,
+            "next_rows": 43,
             "removed_block": [
               "file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf",
               "file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end"
@@ -14198,13 +13281,13 @@
           },
           {
             "base": 9,
-            "base_blocks": 46,
-            "base_rows": 44,
+            "base_blocks": 44,
+            "base_rows": 43,
             "block_edit": [
               {
                 "inserted": [],
                 "removed_blocks": 2,
-                "start_block": 44
+                "start_block": 42
               }
             ],
             "document": "review-00000000-0000-0000-0000-000000000001-1",
@@ -14254,8 +13337,8 @@
               }
             ],
             "next": 10,
-            "next_blocks": 44,
-            "next_rows": 42,
+            "next_blocks": 42,
+            "next_rows": 41,
             "removed_block": [
               "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf",
               "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end"
@@ -14263,15 +13346,15 @@
             "text_edit": [
               {
                 "removed_rows": 2,
-                "start_row": 42,
+                "start_row": 41,
                 "text": []
               }
             ]
           },
           {
             "base": 10,
-            "base_blocks": 44,
-            "base_rows": 42,
+            "base_blocks": 42,
+            "base_rows": 41,
             "block_edit": [
               {
                 "inserted": [],
@@ -14282,8 +13365,8 @@
             "document": "review-00000000-0000-0000-0000-000000000001-1",
             "metadata_edit": [],
             "next": 11,
-            "next_blocks": 42,
-            "next_rows": 40,
+            "next_blocks": 40,
+            "next_rows": 39,
             "removed_block": [
               "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf",
               "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf:end"
@@ -15424,7 +14507,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -15615,25 +14697,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 18,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 17,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "pub fn visible() {"
+                "pub fn visible()"
               ]
             },
             {
@@ -15877,7 +14945,6 @@
                   {
                     "closed": true,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -16073,25 +15140,11 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "@punctuation.bracket.rust",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 18,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 17,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
               "text": [
-                "pub fn visible() {"
+                "pub fn visible()"
               ]
             },
             {
@@ -16222,28 +15275,12 @@
               "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
               "metadata": {
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                "decoration": [
-                  {
-                    "capture": "ForgeModifyBg",
-                    "priority": 90,
-                    "range": {
-                      "end": {
-                        "column": 0,
-                        "row": 1
-                      },
-                      "start": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    }
-                  }
-                ],
+                "decoration": [],
                 "editable_region": [],
                 "fold": [
                   {
                     "closed": false,
                     "collapse_children": false,
-                    "collapsed_suffix": " … 1 change }",
                     "end": {
                       "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
                       "position": {
@@ -16270,27 +15307,27 @@
                   {
                     "chunk": [
                       {
-                        "capture": "ForgeModifyLineNr",
+                        "capture": "ForgeContextLineNr",
                         "text": "  1"
                       },
                       {
-                        "capture": "ForgeModifyBg",
+                        "capture": "ForgeContextBg",
                         "text": "  "
                       },
                       {
-                        "capture": "ForgeModifyLineNr",
+                        "capture": "ForgeContextLineNr",
                         "text": "  1"
                       },
                       {
-                        "capture": "ForgeModifyBg",
+                        "capture": "ForgeContextBg",
                         "text": "  "
                       },
                       {
-                        "capture": "ForgeModifyLineNr",
-                        "text": "~"
+                        "capture": "ForgeContextLineNr",
+                        "text": " "
                       },
                       {
-                        "capture": "ForgeModifyBg",
+                        "capture": "ForgeContextBg",
                         "text": " "
                       }
                     ],
@@ -16317,30 +15354,16 @@
                 ],
                 "source_anchor": {
                   "after": {
-                    "end": 3,
+                    "end": 1,
                     "start": 0
                   },
                   "before": {
-                    "end": 3,
+                    "end": 1,
                     "start": 0
                   },
                   "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
                 },
-                "target": [
-                  {
-                    "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                    "range": {
-                      "end": {
-                        "column": 0,
-                        "row": 1
-                      },
-                      "start": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    }
-                  }
-                ],
+                "target": [],
                 "visible_decoration": [
                   {
                     "capture": "@keyword.modifier.rust",
@@ -16458,96 +15481,6 @@
               },
               "text": [
                 "pub fn visible() {"
-              ]
-            },
-            {
-              "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-              "metadata": {
-                "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-                "decoration": [
-                  {
-                    "capture": "ForgeHunkHeader",
-                    "priority": 100,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeAddRange",
-                    "priority": 110,
-                    "range": {
-                      "end": {
-                        "column": 5,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 3,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeDeleteRange",
-                    "priority": 110,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  }
-                ],
-                "editable_region": [],
-                "fold": [
-                  {
-                    "closed": false,
-                    "collapse_children": false,
-                    "end": {
-                      "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0:end",
-                      "position": {
-                        "column": 0,
-                        "row": 0
-                      }
-                    },
-                    "expand_children": false,
-                    "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-                    "start": {
-                      "column": 0,
-                      "row": 0
-                    }
-                  }
-                ],
-                "layout": {
-                  "indent": 6,
-                  "marker": null,
-                  "source_indent": 0
-                },
-                "source_anchor": {
-                  "after": {
-                    "end": 6,
-                    "start": 0
-                  },
-                  "before": {
-                    "end": 6,
-                    "start": 0
-                  },
-                  "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
-                },
-                "target": []
-              },
-              "text": [
-                "@@ +2 -2"
               ]
             },
             {
@@ -16688,34 +15621,6 @@
                       },
                       "start": {
                         "column": 14,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 11,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
                         "row": 0
                       }
                     }
@@ -16867,48 +15772,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 5,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 7,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 16,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 8,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -16997,21 +15860,6 @@
               ]
             },
             {
-              "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0:end",
-              "metadata": {
-                "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-                "decoration": [],
-                "editable_region": [],
-                "layout": {
-                  "indent": 6,
-                  "marker": null,
-                  "source_indent": 0
-                },
-                "target": []
-              },
-              "text": []
-            },
-            {
               "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end",
               "metadata": {
                 "content_node": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
@@ -17069,12 +15917,13 @@
         "patch": [
           {
             "base": 11,
-            "base_blocks": 42,
-            "base_rows": 40,
+            "base_blocks": 40,
+            "base_rows": 39,
             "block_edit": [
               {
                 "inserted": [
                   "file:cb0d1df92d2bca57:group:0",
+                  "file:cb0d1df92d2bca57:source:0:0",
                   "file:cb0d1df92d2bca57:source:1:none",
                   "file:cb0d1df92d2bca57:source:none:1",
                   "file:cb0d1df92d2bca57:source:2:2",
@@ -17165,6 +16014,176 @@
                     "owner": "7d105692daf406c077593ebdd883d111aab927461710a1a9308f2a32e5f948fe"
                   },
                   "target": []
+                },
+                "row_count": 1
+              },
+              {
+                "block": "file:cb0d1df92d2bca57:source:0:0",
+                "metadata": {
+                  "decoration": [],
+                  "editable_region": [],
+                  "gutter": [
+                    {
+                      "chunk": [
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": "  1"
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": "  "
+                        },
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": "  1"
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": "  "
+                        },
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": " "
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": " "
+                        }
+                      ],
+                      "placement": "inline",
+                      "position": {
+                        "column": 0,
+                        "row": 0
+                      },
+                      "priority": 100
+                    }
+                  ],
+                  "source_anchor": {
+                    "after": {
+                      "end": 1,
+                      "start": 0
+                    },
+                    "before": {
+                      "end": 1,
+                      "start": 0
+                    },
+                    "owner": "7d105692daf406c077593ebdd883d111aab927461710a1a9308f2a32e5f948fe"
+                  },
+                  "target": [],
+                  "visible_decoration": [
+                    {
+                      "capture": "@keyword.modifier.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 3,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 6,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 4,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@variable.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 15,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 14,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 16,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 15,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 18,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 17,
+                          "row": 0
+                        }
+                      }
+                    }
+                  ]
                 },
                 "row_count": 1
               },
@@ -17314,34 +16333,6 @@
                         },
                         "start": {
                           "column": 14,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 10,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 6,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 12,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 11,
                           "row": 0
                         }
                       }
@@ -17499,34 +16490,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 8,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 6,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -17616,7 +16579,7 @@
               }
             ],
             "next": 12,
-            "next_blocks": 45,
+            "next_blocks": 44,
             "next_rows": 42,
             "removed_block": [
               "file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
@@ -17628,6 +16591,7 @@
                 "start_row": 23,
                 "text": [
                   "@@ +2 -2",
+                  "pub fn visible() {",
                   "    previous();",
                   "    pr_current();",
                   "}"
@@ -17637,19 +16601,20 @@
           },
           {
             "base": 12,
-            "base_blocks": 45,
+            "base_blocks": 44,
             "base_rows": 42,
             "block_edit": [
               {
                 "inserted": [
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:group:0",
+                  "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:0:0",
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:1:none",
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:none:1",
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:2:2",
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:group:0:end"
                 ],
-                "removed_blocks": 7,
-                "start_block": 38
+                "removed_blocks": 5,
+                "start_block": 39
               }
             ],
             "document": "review-00000000-0000-0000-0000-000000000001-1",
@@ -17738,6 +16703,181 @@
                     "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
                   },
                   "target": []
+                },
+                "row_count": 1
+              },
+              {
+                "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:0:0",
+                "metadata": {
+                  "decoration": [],
+                  "editable_region": [],
+                  "gutter": [
+                    {
+                      "chunk": [
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": "  1"
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": "  "
+                        },
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": "  1"
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": "  "
+                        },
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": " "
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": " "
+                        }
+                      ],
+                      "placement": "inline",
+                      "position": {
+                        "column": 0,
+                        "row": 0
+                      },
+                      "priority": 100
+                    }
+                  ],
+                  "layout": {
+                    "indent": 6,
+                    "marker": null,
+                    "source_indent": 0
+                  },
+                  "source_anchor": {
+                    "after": {
+                      "end": 1,
+                      "start": 0
+                    },
+                    "before": {
+                      "end": 1,
+                      "start": 0
+                    },
+                    "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
+                  },
+                  "target": [],
+                  "visible_decoration": [
+                    {
+                      "capture": "@keyword.modifier.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 3,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 6,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 4,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@variable.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 15,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 14,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 16,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 15,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 18,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 17,
+                          "row": 0
+                        }
+                      }
+                    }
+                  ]
                 },
                 "row_count": 1
               },
@@ -17878,34 +17018,6 @@
                         },
                         "start": {
                           "column": 14,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 8,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 11,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 9,
                           "row": 0
                         }
                       }
@@ -18054,48 +17166,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 5,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 7,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 6,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 16,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 8,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -18238,20 +17308,19 @@
               }
             ],
             "next": 13,
-            "next_blocks": 43,
-            "next_rows": 40,
+            "next_blocks": 45,
+            "next_rows": 42,
             "removed_block": [
               "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
-              "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0",
-              "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:group:0:end",
               "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end"
             ],
             "text_edit": [
               {
-                "removed_rows": 6,
-                "start_row": 36,
+                "removed_rows": 5,
+                "start_row": 37,
                 "text": [
                   "@@ +2 -2",
+                  "pub fn visible() {",
                   "    previous();",
                   "    first_commit();",
                   "}"
@@ -18261,19 +17330,20 @@
           },
           {
             "base": 13,
-            "base_blocks": 43,
-            "base_rows": 40,
+            "base_blocks": 45,
+            "base_rows": 42,
             "block_edit": [
               {
                 "inserted": [
                   "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:group:0",
+                  "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:0:0",
                   "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:1:none",
                   "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:none:1",
                   "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:2:2",
                   "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:group:0:end"
                 ],
                 "removed_blocks": 2,
-                "start_block": 34
+                "start_block": 35
               }
             ],
             "document": "review-00000000-0000-0000-0000-000000000001-1",
@@ -18362,6 +17432,181 @@
                     "owner": "0a0338001306b9842059fc7eb2b3c47f5b87acde5d0033add5a1b0e88a2ef701"
                   },
                   "target": []
+                },
+                "row_count": 1
+              },
+              {
+                "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:0:0",
+                "metadata": {
+                  "decoration": [],
+                  "editable_region": [],
+                  "gutter": [
+                    {
+                      "chunk": [
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": "  1"
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": "  "
+                        },
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": "  1"
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": "  "
+                        },
+                        {
+                          "capture": "ForgeContextLineNr",
+                          "text": " "
+                        },
+                        {
+                          "capture": "ForgeContextBg",
+                          "text": " "
+                        }
+                      ],
+                      "placement": "inline",
+                      "position": {
+                        "column": 0,
+                        "row": 0
+                      },
+                      "priority": 100
+                    }
+                  ],
+                  "layout": {
+                    "indent": 6,
+                    "marker": null,
+                    "source_indent": 0
+                  },
+                  "source_anchor": {
+                    "after": {
+                      "end": 1,
+                      "start": 0
+                    },
+                    "before": {
+                      "end": 1,
+                      "start": 0
+                    },
+                    "owner": "0a0338001306b9842059fc7eb2b3c47f5b87acde5d0033add5a1b0e88a2ef701"
+                  },
+                  "target": [],
+                  "visible_decoration": [
+                    {
+                      "capture": "@keyword.modifier.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 3,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 0,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@keyword.function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 6,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 4,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@variable.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@function.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@declaration.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 14,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 7,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 15,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 14,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 16,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 15,
+                          "row": 0
+                        }
+                      }
+                    },
+                    {
+                      "capture": "@punctuation.bracket.rust",
+                      "priority": 100,
+                      "range": {
+                        "end": {
+                          "column": 18,
+                          "row": 0
+                        },
+                        "start": {
+                          "column": 17,
+                          "row": 0
+                        }
+                      }
+                    }
+                  ]
                 },
                 "row_count": 1
               },
@@ -18502,20 +17747,6 @@
                         },
                         "start": {
                           "column": 14,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 11,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
                           "row": 0
                         }
                       }
@@ -18664,20 +17895,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 17,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 5,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -18777,8 +17994,8 @@
               }
             ],
             "next": 14,
-            "next_blocks": 46,
-            "next_rows": 42,
+            "next_blocks": 49,
+            "next_rows": 45,
             "removed_block": [
               "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
               "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef:end"
@@ -18786,9 +18003,10 @@
             "text_edit": [
               {
                 "removed_rows": 2,
-                "start_row": 32,
+                "start_row": 33,
                 "text": [
                   "@@ +2 -2",
+                  "pub fn visible() {",
                   "    previous();",
                   "    second_commit();",
                   "}"
@@ -19999,6 +19217,178 @@
               ]
             },
             {
+              "id": "file:cb0d1df92d2bca57:source:0:0",
+              "metadata": {
+                "decoration": [],
+                "editable_region": [],
+                "gutter": [
+                  {
+                    "chunk": [
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": "  1"
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": "  "
+                      },
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": "  1"
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": "  "
+                      },
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": " "
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": " "
+                      }
+                    ],
+                    "placement": "inline",
+                    "position": {
+                      "column": 0,
+                      "row": 0
+                    },
+                    "priority": 100
+                  }
+                ],
+                "source_anchor": {
+                  "after": {
+                    "end": 1,
+                    "start": 0
+                  },
+                  "before": {
+                    "end": 1,
+                    "start": 0
+                  },
+                  "owner": "7d105692daf406c077593ebdd883d111aab927461710a1a9308f2a32e5f948fe"
+                },
+                "target": [],
+                "visible_decoration": [
+                  {
+                    "capture": "@keyword.modifier.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 3,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 6,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 4,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@variable.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 15,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 14,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 16,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 15,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 18,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 17,
+                        "row": 0
+                      }
+                    }
+                  }
+                ]
+              },
+              "text": [
+                "pub fn visible() {"
+              ]
+            },
+            {
               "id": "file:cb0d1df92d2bca57:source:1:none",
               "metadata": {
                 "decoration": [
@@ -20144,34 +19534,6 @@
                       },
                       "start": {
                         "column": 14,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 12,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 11,
                         "row": 0
                       }
                     }
@@ -20328,34 +19690,6 @@
                       },
                       "start": {
                         "column": 16,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
                         "row": 0
                       }
                     }
@@ -20744,6 +20078,183 @@
               ]
             },
             {
+              "id": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:0:0",
+              "metadata": {
+                "decoration": [],
+                "editable_region": [],
+                "gutter": [
+                  {
+                    "chunk": [
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": "  1"
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": "  "
+                      },
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": "  1"
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": "  "
+                      },
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": " "
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": " "
+                      }
+                    ],
+                    "placement": "inline",
+                    "position": {
+                      "column": 0,
+                      "row": 0
+                    },
+                    "priority": 100
+                  }
+                ],
+                "layout": {
+                  "indent": 6,
+                  "marker": null,
+                  "source_indent": 0
+                },
+                "source_anchor": {
+                  "after": {
+                    "end": 1,
+                    "start": 0
+                  },
+                  "before": {
+                    "end": 1,
+                    "start": 0
+                  },
+                  "owner": "0a0338001306b9842059fc7eb2b3c47f5b87acde5d0033add5a1b0e88a2ef701"
+                },
+                "target": [],
+                "visible_decoration": [
+                  {
+                    "capture": "@keyword.modifier.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 3,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 6,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 4,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@variable.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 15,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 14,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 16,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 15,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 18,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 17,
+                        "row": 0
+                      }
+                    }
+                  }
+                ]
+              },
+              "text": [
+                "pub fn visible() {"
+              ]
+            },
+            {
               "id": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:1:none",
               "metadata": {
                 "decoration": [
@@ -20880,20 +20391,6 @@
                       },
                       "start": {
                         "column": 14,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 11,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
                         "row": 0
                       }
                     }
@@ -21041,20 +20538,6 @@
                       },
                       "start": {
                         "column": 19,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 17,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 5,
                         "row": 0
                       }
                     }
@@ -21356,6 +20839,183 @@
               ]
             },
             {
+              "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:0:0",
+              "metadata": {
+                "decoration": [],
+                "editable_region": [],
+                "gutter": [
+                  {
+                    "chunk": [
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": "  1"
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": "  "
+                      },
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": "  1"
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": "  "
+                      },
+                      {
+                        "capture": "ForgeContextLineNr",
+                        "text": " "
+                      },
+                      {
+                        "capture": "ForgeContextBg",
+                        "text": " "
+                      }
+                    ],
+                    "placement": "inline",
+                    "position": {
+                      "column": 0,
+                      "row": 0
+                    },
+                    "priority": 100
+                  }
+                ],
+                "layout": {
+                  "indent": 6,
+                  "marker": null,
+                  "source_indent": 0
+                },
+                "source_anchor": {
+                  "after": {
+                    "end": 1,
+                    "start": 0
+                  },
+                  "before": {
+                    "end": 1,
+                    "start": 0
+                  },
+                  "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
+                },
+                "target": [],
+                "visible_decoration": [
+                  {
+                    "capture": "@keyword.modifier.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 3,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 0,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@keyword.function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 6,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 4,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@variable.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@function.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@declaration.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 14,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 7,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 15,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 14,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 16,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 15,
+                        "row": 0
+                      }
+                    }
+                  },
+                  {
+                    "capture": "@punctuation.bracket.rust",
+                    "priority": 100,
+                    "range": {
+                      "end": {
+                        "column": 18,
+                        "row": 0
+                      },
+                      "start": {
+                        "column": 17,
+                        "row": 0
+                      }
+                    }
+                  }
+                ]
+              },
+              "text": [
+                "pub fn visible() {"
+              ]
+            },
+            {
               "id": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:1:none",
               "metadata": {
                 "decoration": [
@@ -21492,34 +21152,6 @@
                       },
                       "start": {
                         "column": 14,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 11,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
                         "row": 0
                       }
                     }
@@ -21670,48 +21302,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 5,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 7,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 16,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 8,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -21854,8 +21444,8 @@
         "patch": [
           {
             "base": 14,
-            "base_blocks": 46,
-            "base_rows": 42,
+            "base_blocks": 49,
+            "base_rows": 45,
             "block_edit": [
               {
                 "inserted": [
@@ -21865,14 +21455,7 @@
                   "file:cb0d1df92d2bca57:source:5:5"
                 ],
                 "removed_blocks": 0,
-                "start_block": 28
-              },
-              {
-                "inserted": [
-                  "file:cb0d1df92d2bca57:source:0:0"
-                ],
-                "removed_blocks": 0,
-                "start_block": 25
+                "start_block": 29
               }
             ],
             "document": "review-00000000-0000-0000-0000-000000000001-1",
@@ -22182,20 +21765,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 7,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -22350,20 +21919,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 6,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -22440,206 +21995,29 @@
                   ]
                 },
                 "row_count": 1
-              },
-              {
-                "block": "file:cb0d1df92d2bca57:source:0:0",
-                "metadata": {
-                  "decoration": [],
-                  "editable_region": [],
-                  "gutter": [
-                    {
-                      "chunk": [
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": "  1"
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": "  "
-                        },
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": "  1"
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": "  "
-                        },
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": " "
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": " "
-                        }
-                      ],
-                      "placement": "inline",
-                      "position": {
-                        "column": 0,
-                        "row": 0
-                      },
-                      "priority": 100
-                    }
-                  ],
-                  "source_anchor": {
-                    "after": {
-                      "end": 1,
-                      "start": 0
-                    },
-                    "before": {
-                      "end": 1,
-                      "start": 0
-                    },
-                    "owner": "7d105692daf406c077593ebdd883d111aab927461710a1a9308f2a32e5f948fe"
-                  },
-                  "target": [],
-                  "visible_decoration": [
-                    {
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 3,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 0,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@keyword.function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 6,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 15,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 14,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 16,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 15,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 18,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 17,
-                          "row": 0
-                        }
-                      }
-                    }
-                  ]
-                },
-                "row_count": 1
               }
             ],
             "next": 15,
-            "next_blocks": 51,
-            "next_rows": 47,
+            "next_blocks": 53,
+            "next_rows": 49,
             "removed_block": [],
             "text_edit": [
               {
                 "removed_rows": 0,
-                "start_row": 27,
+                "start_row": 28,
                 "text": [
                   "fn hidden() {",
                   "    old_private();",
                   "    pr_private();",
                   "}"
                 ]
-              },
-              {
-                "removed_rows": 0,
-                "start_row": 24,
-                "text": [
-                  "pub fn visible() {"
-                ]
               }
             ]
           },
           {
             "base": 15,
-            "base_blocks": 51,
-            "base_rows": 47,
+            "base_blocks": 53,
+            "base_rows": 49,
             "block_edit": [
               {
                 "inserted": [
@@ -22649,14 +22027,7 @@
                   "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:5:5"
                 ],
                 "removed_blocks": 0,
-                "start_block": 50
-              },
-              {
-                "inserted": [
-                  "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:0:0"
-                ],
-                "removed_blocks": 0,
-                "start_block": 47
+                "start_block": 52
               }
             ],
             "document": "review-00000000-0000-0000-0000-000000000001-1",
@@ -22962,20 +22333,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 7,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -23121,20 +22478,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 9,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -23216,211 +22559,29 @@
                   ]
                 },
                 "row_count": 1
-              },
-              {
-                "block": "commit:ffffffffffffffffffffffffffffffffffffffff:file:cb0d1df92d2bca57:source:0:0",
-                "metadata": {
-                  "decoration": [],
-                  "editable_region": [],
-                  "gutter": [
-                    {
-                      "chunk": [
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": "  1"
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": "  "
-                        },
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": "  1"
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": "  "
-                        },
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": " "
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": " "
-                        }
-                      ],
-                      "placement": "inline",
-                      "position": {
-                        "column": 0,
-                        "row": 0
-                      },
-                      "priority": 100
-                    }
-                  ],
-                  "layout": {
-                    "indent": 6,
-                    "marker": null,
-                    "source_indent": 0
-                  },
-                  "source_anchor": {
-                    "after": {
-                      "end": 1,
-                      "start": 0
-                    },
-                    "before": {
-                      "end": 1,
-                      "start": 0
-                    },
-                    "owner": "a96dc8be114c2277b1fa19c623a55016389ca8df63489910a6fe6cca5761a5cb"
-                  },
-                  "target": [],
-                  "visible_decoration": [
-                    {
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 3,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 0,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@keyword.function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 6,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 15,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 14,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 16,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 15,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 18,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 17,
-                          "row": 0
-                        }
-                      }
-                    }
-                  ]
-                },
-                "row_count": 1
               }
             ],
             "next": 16,
-            "next_blocks": 56,
-            "next_rows": 52,
+            "next_blocks": 57,
+            "next_rows": 53,
             "removed_block": [],
             "text_edit": [
               {
                 "removed_rows": 0,
-                "start_row": 47,
+                "start_row": 49,
                 "text": [
                   "fn hidden() {",
                   "    old_private();",
                   "    first_private();",
                   "}"
                 ]
-              },
-              {
-                "removed_rows": 0,
-                "start_row": 44,
-                "text": [
-                  "pub fn visible() {"
-                ]
               }
             ]
           },
           {
             "base": 16,
-            "base_blocks": 56,
-            "base_rows": 52,
+            "base_blocks": 57,
+            "base_rows": 53,
             "block_edit": [
               {
                 "inserted": [
@@ -23430,14 +22591,7 @@
                   "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:5:5"
                 ],
                 "removed_blocks": 0,
-                "start_block": 43
-              },
-              {
-                "inserted": [
-                  "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:0:0"
-                ],
-                "removed_blocks": 0,
-                "start_block": 40
+                "start_block": 44
               }
             ],
             "document": "review-00000000-0000-0000-0000-000000000001-1",
@@ -23743,20 +22897,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineDeleteBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 6,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 5,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -23902,34 +23042,6 @@
                           "row": 0
                         }
                       }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 7,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "ForgeInlineAddBg",
-                      "priority": 200,
-                      "range": {
-                        "end": {
-                          "column": 9,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 8,
-                          "row": 0
-                        }
-                      }
                     }
                   ]
                 },
@@ -24011,181 +23123,6 @@
                   ]
                 },
                 "row_count": 1
-              },
-              {
-                "block": "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:file:cb0d1df92d2bca57:source:0:0",
-                "metadata": {
-                  "decoration": [],
-                  "editable_region": [],
-                  "gutter": [
-                    {
-                      "chunk": [
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": "  1"
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": "  "
-                        },
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": "  1"
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": "  "
-                        },
-                        {
-                          "capture": "ForgeContextLineNr",
-                          "text": " "
-                        },
-                        {
-                          "capture": "ForgeContextBg",
-                          "text": " "
-                        }
-                      ],
-                      "placement": "inline",
-                      "position": {
-                        "column": 0,
-                        "row": 0
-                      },
-                      "priority": 100
-                    }
-                  ],
-                  "layout": {
-                    "indent": 6,
-                    "marker": null,
-                    "source_indent": 0
-                  },
-                  "source_anchor": {
-                    "after": {
-                      "end": 1,
-                      "start": 0
-                    },
-                    "before": {
-                      "end": 1,
-                      "start": 0
-                    },
-                    "owner": "0a0338001306b9842059fc7eb2b3c47f5b87acde5d0033add5a1b0e88a2ef701"
-                  },
-                  "target": [],
-                  "visible_decoration": [
-                    {
-                      "capture": "@keyword.modifier.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 3,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 0,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@keyword.function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 6,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 4,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@variable.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@function.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@declaration.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 14,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 7,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 15,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 14,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 16,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 15,
-                          "row": 0
-                        }
-                      }
-                    },
-                    {
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100,
-                      "range": {
-                        "end": {
-                          "column": 18,
-                          "row": 0
-                        },
-                        "start": {
-                          "column": 17,
-                          "row": 0
-                        }
-                      }
-                    }
-                  ]
-                },
-                "row_count": 1
               }
             ],
             "next": 17,
@@ -24195,19 +23132,12 @@
             "text_edit": [
               {
                 "removed_rows": 0,
-                "start_row": 41,
+                "start_row": 42,
                 "text": [
                   "fn hidden() {",
                   "    old_private();",
                   "    second_private();",
                   "}"
-                ]
-              },
-              {
-                "removed_rows": 0,
-                "start_row": 38,
-                "text": [
-                  "pub fn visible() {"
                 ]
               }
             ]
@@ -25749,34 +24679,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 10,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 12,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 11,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -25930,34 +24832,6 @@
                       },
                       "start": {
                         "column": 16,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 14,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
                         "row": 0
                       }
                     }
@@ -26349,20 +25223,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 7,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -26516,20 +25376,6 @@
                       },
                       "start": {
                         "column": 16,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 6,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
                         "row": 0
                       }
                     }
@@ -27234,20 +26080,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 11,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -27392,20 +26224,6 @@
                       },
                       "start": {
                         "column": 19,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 17,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 5,
                         "row": 0
                       }
                     }
@@ -27798,20 +26616,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 6,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 5,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -27956,34 +26760,6 @@
                       },
                       "start": {
                         "column": 20,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 7,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 8,
                         "row": 0
                       }
                     }
@@ -28601,34 +27377,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 8,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 11,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 9,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -28773,48 +27521,6 @@
                       },
                       "start": {
                         "column": 18,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 5,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 7,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 6,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 16,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 8,
                         "row": 0
                       }
                     }
@@ -29207,20 +27913,6 @@
                         "row": 0
                       }
                     }
-                  },
-                  {
-                    "capture": "ForgeInlineDeleteBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 7,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
-                        "row": 0
-                      }
-                    }
                   }
                 ]
               },
@@ -29365,20 +28057,6 @@
                       },
                       "start": {
                         "column": 19,
-                        "row": 0
-                      }
-                    }
-                  },
-                  {
-                    "capture": "ForgeInlineAddBg",
-                    "priority": 200,
-                    "range": {
-                      "end": {
-                        "column": 9,
-                        "row": 0
-                      },
-                      "start": {
-                        "column": 4,
                         "row": 0
                       }
                     }

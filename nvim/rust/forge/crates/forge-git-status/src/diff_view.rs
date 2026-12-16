@@ -57,7 +57,7 @@ struct PreparedSource {
     raw_target: Arc<HashMap<RawHunkId, TargetId>>,
     group: HashMap<usize, DisplayGroupTarget>,
     source: HashMap<BlockId, Vec<Option<SourceCoordinate>>>,
-    changed_row: HashMap<BlockId, (RawHunkId, SourceCoordinate)>,
+    changed_row: HashMap<BlockId, crate::selection::ChangedRow>,
     row_group: HashMap<BlockId, TargetId>,
     retained: usize,
     append: bool,
@@ -99,12 +99,6 @@ impl StatusService {
         input: StatusInput,
         related: Vec<DocumentId>,
     ) -> Result<Vec<StatusUpdate>> {
-        let action = match input.action.as_str() {
-            "toggle_visibility" => DiffViewAction::ToggleVisibility,
-            "toggle_presentation" => DiffViewAction::TogglePresentation,
-            "toggle_context" => DiffViewAction::ToggleContext,
-            _ => crate::error::bail!("unknown diff control"),
-        };
         let parent = self.get(&input.document)?;
         let mut selected = Vec::new();
         for id in related {
@@ -127,10 +121,19 @@ impl StatusService {
         let request = {
             let mut document = parent.lock().await;
             crate::service::resolve_position(&document, &input)?;
-            let request = document
-                .diff_view
-                .request(action)
-                .map_err(|error| crate::StatusError::external("apply diff controls", error))?;
+            let view = &mut document.diff_view;
+            let request = match input.action.as_str() {
+                "toggle_tree_sitter_diff" => {
+                    let mut options = view.requested().options;
+                    options.tree_sitter_diff = !options.tree_sitter_diff;
+                    view.request_options(options)
+                }
+                "toggle_visibility" => view.request(DiffViewAction::ToggleVisibility),
+                "toggle_presentation" => view.request(DiffViewAction::TogglePresentation),
+                "toggle_context" => view.request(DiffViewAction::ToggleContext),
+                _ => crate::error::bail!("unknown diff control"),
+            }
+            .map_err(|error| crate::StatusError::external("apply diff controls", error))?;
             document.input.insert(input.view.clone(), input.sequence);
             request
         };
@@ -523,14 +526,22 @@ impl SourcePreparation {
     }
 
     fn prepare(self, document: DocumentId, change: SourceViewChange) -> Result<PreparedSource> {
-        let mut projection = self.projection.unwrap_or_else(|| {
-            SourceDiffProjection::new(self.analysis, self.old, self.new, Default::default())
-        });
+        let mut projection = self
+            .projection
+            .unwrap_or_else(|| {
+                SourceDiffProjection::new(self.analysis, self.old, self.new, Default::default())
+            })
+            .with_inline_replacements();
         let limits = forge_diff_view::view::page_limits();
         use forge_diff_view::view::projection::PageCursor;
         let mut start = 0;
         let restored_rows = match &change {
             SourceViewChange::Restore { rows, .. } => *rows,
+            SourceViewChange::Options(options)
+                if options.tree_sitter_diff != projection.options().tree_sitter_diff =>
+            {
+                projection.retained_source_rows()
+            }
             _ => 0,
         };
         match change {
@@ -666,7 +677,26 @@ impl SourcePreparation {
                     }
                     let coordinate = row.new_coordinate().or(row.old_coordinate());
                     if let Some((identity, coordinate)) = row.raw_id.zip(coordinate) {
-                        changed_row.insert(block.id.clone(), (identity, coordinate));
+                        changed_row.insert(
+                            block.id.clone(),
+                            crate::selection::ChangedRow {
+                                hunk: identity,
+                                coordinate,
+                                replacement: row
+                                    .comparison
+                                    .structural
+                                    .as_ref()
+                                    .map(|unit| (unit.old.clone(), unit.new.clone()))
+                                    .or_else(|| {
+                                        let old = row
+                                            .comparison
+                                            .inline
+                                            .as_ref()
+                                            .and(row.comparison.counterpart)?;
+                                        Some((old..old + 1, coordinate.line..coordinate.line + 1))
+                                    }),
+                            },
+                        );
                         if let Some(heading) = &group_action {
                             row_group.insert(block.id.clone(), TargetId::clone(heading));
                         }

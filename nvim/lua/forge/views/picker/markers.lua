@@ -12,7 +12,7 @@ function M.path(collection, identity)
 end
 
 ---@param path string
----@param flag "pinned"|"archived"|"unread"
+---@param flag "pinned"|"archived"|"unread"|"disabled"
 ---@param enabled boolean
 ---@return boolean
 function M.set(path, flag, enabled)

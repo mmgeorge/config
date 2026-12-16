@@ -663,7 +663,7 @@ async fn diff_transitions(
                 .block
                 .iter()
                 .find(|block| {
-                    block.text.row(0) == Some("pub fn visible() {")
+                    block.text.row(0) == Some("pub fn visible()")
                         && first_commit.is_none_or(|commit| {
                             block.id.0.starts_with(&format!("commit:{commit}:"))
                         })
@@ -943,12 +943,10 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
                         .snapshot
                         .block
                         .iter()
-                        .find(|block| block.text.row(0) == Some("pub fn visible() {"))
+                        .find(|block| block.text.row(0) == Some("pub fn visible()"))
                         .unwrap();
-                    assert_eq!(
-                        heading.metadata.fold[0].collapsed_suffix.as_deref(),
-                        Some(" … 1 change }")
-                    );
+                    assert!(heading.metadata.fold[0].closed);
+                    assert_eq!(heading.metadata.fold[0].collapsed_suffix, None);
                     assert!(heading.metadata.gutter.iter().any(|gutter| {
                         gutter.chunk.iter().any(|chunk| chunk.text.contains('~'))
                     }));
@@ -3837,15 +3835,13 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
                         .snapshot
                         .block
                         .iter()
-                        .filter(|block| block.text.row(0) == Some("pub fn visible() {"))
+                        .filter(|block| block.text.row(0) == Some("pub fn visible()"))
                         .collect::<Vec<_>>();
                     assert_eq!(headings.len(), 3);
-                    assert!(
-                        headings
-                            .iter()
-                            .all(|block| block.metadata.fold[0].collapsed_suffix.as_deref()
-                                == Some(" … 1 change }"))
-                    );
+                    for heading in headings {
+                        assert!(heading.metadata.fold[0].closed);
+                        assert_eq!(heading.metadata.fold[0].collapsed_suffix, None);
+                    }
                 }
                 1 => {
                     assert!(contains(frame, "first_commit"));

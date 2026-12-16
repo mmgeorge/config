@@ -9,7 +9,7 @@ use forge_buffer::identity::{BlockId, EditSequence, FoldId, RegionRevision, Targ
 use forge_buffer::text::BufferText;
 use forge_buffer::width::{LayoutWidth, WidthProfile};
 use forge_diff::display::{DisplayRow, DisplaySource, RowCoordinates, RowKind};
-use forge_diff::intraline::{IntralineResult, compare_replacement};
+use forge_diff::intraline::proposed_emphasis;
 use forge_diff_view::file_header::FileChange;
 use forge_diff_view::presentation::{FoldPolicy, RowChange};
 use forge_syntax::source::SourceSide;
@@ -1659,7 +1659,9 @@ fn inspection_row<'row>(
     line: usize,
 ) -> std::borrow::Cow<'row, DisplayRow> {
     let body = source.body.get(&line);
-    if body.is_none() && (row.emphasis.is_empty() || !source.behavior_row.contains_key(&line)) {
+    if body.is_none()
+        && (row.comparison.spans.is_empty() || !source.behavior_row.contains_key(&line))
+    {
         return std::borrow::Cow::Borrowed(row);
     }
     std::borrow::Cow::Owned(DisplayRow {
@@ -1667,8 +1669,7 @@ fn inspection_row<'row>(
         text: body.map_or(&row.text, |body| &body.declaration).clone(),
         source: row.source,
         raw_id: row.raw_id,
-        emphasis: Vec::new(),
-        emphasis_fallback: row.emphasis_fallback,
+        comparison: Default::default(),
     })
 }
 
@@ -1680,11 +1681,9 @@ fn paired_signature_row(
     let old_line = baseline.old_coordinate()?.line;
     let new_line = proposed.new_coordinate()?.line;
     let (emphasis, emphasis_fallback) =
-        match compare_replacement(Default::default(), &[&baseline.text], &[&proposed.text]) {
-            IntralineResult::Emphasis(lines) => {
-                (lines.into_iter().flat_map(|line| line.new).collect(), None)
-            }
-            IntralineResult::LineStyle(reason) => (Vec::new(), Some(reason)),
+        match proposed_emphasis(Default::default(), &baseline.text, &proposed.text) {
+            Ok(spans) => (spans, None),
+            Err(reason) => (Vec::new(), Some(reason)),
         };
     let group_index = proposed.group_index;
     let raw_id = proposed.raw_id;
@@ -1697,8 +1696,14 @@ fn paired_signature_row(
         text,
         source: DisplaySource::Diff(RowCoordinates::Context { old_line, new_line }),
         raw_id,
-        emphasis,
-        emphasis_fallback,
+        comparison: forge_diff::intraline::LineComparison {
+            whole_line_change: false,
+            structural: None,
+            inline: None,
+            spans: emphasis,
+            fallback: emphasis_fallback,
+            counterpart: Some(old_line),
+        },
     })
 }
 
@@ -3001,8 +3006,7 @@ mod tests {
                             byte_column: 0,
                         }),
                         raw_id: None,
-                        emphasis: Vec::new(),
-                        emphasis_fallback: None,
+                        comparison: Default::default(),
                     })
                     .collect(),
                 contextual: false,

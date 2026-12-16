@@ -9,6 +9,113 @@ use forge_git_status::protocol::CountTarget;
 use super::{fixture, head_commit};
 
 #[tokio::test]
+async fn structural_filters_follow_view_toggles_before_demand() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    std::fs::write(
+        root.join("order.ts"),
+        "events.push({ orderId: id, warehouse: shipment.warehouse })\n",
+    )
+    .unwrap();
+    forge_git::test_support::stage_and_commit(root, &["order.ts"], "before");
+    std::fs::write(
+        root.join("order.ts"),
+        "events.push({\n  orderId: id,\n  warehouse: shipment.warehouse,\n  trackingNumber,\n})\n",
+    )
+    .unwrap();
+    let id = DocumentId("structural-file".into());
+    let mut snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
+    let file = snapshot
+        .file
+        .iter()
+        .find(|file| file.path == "order.ts")
+        .unwrap();
+    let target = CountTarget {
+        id: file.id,
+        generation: file.generation,
+    };
+    for sequence in 1..=2 {
+        service
+            .change_diff_views(
+                super::input(&snapshot, "order.ts", sequence, "toggle_tree_sitter_diff"),
+                vec![],
+            )
+            .await
+            .unwrap();
+        snapshot = service.snapshot(&id).await.unwrap();
+        let structural = sequence == 1;
+        assert_eq!(snapshot.diff_view.tree_sitter_diff, structural);
+        for mask in 1..8 {
+            let filters = SourceFilters {
+                adds: mask & 1 != 0,
+                deletes: mask & 2 != 0,
+                modified: mask & 4 != 0,
+                comments: mask & 1 != 0,
+                types: mask & 2 != 0,
+                ..Default::default()
+            };
+            let result = service
+                .filter_files(&id, snapshot.revision, vec![target], filters)
+                .await
+                .unwrap();
+            assert!(result[0].diagnostic.is_none());
+            assert_eq!(
+                result[0].matches,
+                !filters.adds || (!structural && !filters.deletes),
+                "{structural} {filters:?}"
+            );
+        }
+    }
+    assert_eq!(
+        service
+            .body_snapshot(&id, target.id, target.generation)
+            .await
+            .unwrap()
+            .state,
+        forge_git_status::BodyState::Deferred
+    );
+}
+
+#[tokio::test]
+async fn paired_rows_determine_collapsed_membership_for_all_filters() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    std::fs::write(root.join("quota.txt"), "quota = 4\n").unwrap();
+    forge_git::test_support::stage_and_commit(root, &["quota.txt"], "quota");
+    std::fs::write(root.join("quota.txt"), "quota = 100\n").unwrap();
+    let id = DocumentId("paired-file".into());
+    let snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
+    let file = snapshot
+        .file
+        .iter()
+        .find(|file| file.path == "quota.txt")
+        .unwrap();
+    let target = CountTarget {
+        id: file.id,
+        generation: file.generation,
+    };
+    for mask in 1..8 {
+        let filters = SourceFilters {
+            adds: mask & 1 != 0,
+            deletes: mask & 2 != 0,
+            modified: mask & 4 != 0,
+            ..Default::default()
+        };
+        let result = service
+            .filter_files(&id, snapshot.revision, vec![target], filters)
+            .await
+            .unwrap();
+        assert!(result[0].diagnostic.is_none());
+        assert_eq!(result[0].matches, !filters.modified, "{filters:?}");
+    }
+    let body = service
+        .body_snapshot(&id, target.id, target.generation)
+        .await
+        .unwrap();
+    assert_eq!(body.state, forge_git_status::BodyState::Deferred);
+}
+
+#[tokio::test]
 async fn full_file_filter_hides_replacements_without_demanding_bodies() {
     let (temp, service, _, _) = fixture().await;
     let id = DocumentId("full-file-filter".into());

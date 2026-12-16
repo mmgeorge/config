@@ -41,6 +41,31 @@ fn syntax_service() -> Arc<SourceAnalysis> {
 }
 
 #[test]
+fn intraline_saved_runs_preserve_context_and_side_offsets() {
+    let patch = forge_diff::patch::PatchHunk::parse_at_header(concat!(
+        "@@ -10,5 +20,3 @@\n",
+        "-unlock_gate()\r\n",
+        "-stamp_ticket(\"east\")\r\n",
+        "-close_gate()\r\n",
+        "+stamp_ticket(\"west\")\r\n",
+        " context\n",
+        "-unrelated()\n",
+        "+close_gate(1)\n",
+    ))
+    .unwrap();
+    let (_, rows) = forge_diff_view::presentation::patch_rows(&patch);
+    let emphasized = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.comparison.spans.is_empty())
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    assert_eq!(emphasized, [1, 3]);
+    assert_eq!(rows[1].old_coordinate().unwrap().line, 10);
+    assert_eq!(rows[3].new_coordinate().unwrap().line, 19);
+}
+
+#[test]
 fn invalid_saved_patch_retains_the_parser_error_variant() {
     let source = SavedDiffSource {
         text: Arc::new("not a unified patch".into()),
@@ -113,8 +138,8 @@ async fn patch_only_edit_preserves_line_numbers_and_json_styling() {
     assert_eq!(hunk.text.row(1), Some("    \"title\": \"New title\""));
     assert_eq!(hunk.text.row(2), Some("  }"));
     for (row, index, line, background, emphasis) in [
-        (0, 0, "10", "ForgeDeleteBg", "ForgeInlineDeleteBg"),
-        (1, 2, "20", "ForgeAddBg", "ForgeInlineAddBg"),
+        (0, 0, "10", "ForgeModifyBg", "ForgeInlineDeleteBg"),
+        (1, 2, "20", "ForgeModifyBg", "ForgeInlineAddBg"),
     ] {
         assert_eq!(hunk.metadata.gutter[row].chunk[index].text.trim(), line);
         assert!(hunk.metadata.decoration.iter().any(|decoration| {

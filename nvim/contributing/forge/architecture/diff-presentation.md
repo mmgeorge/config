@@ -107,13 +107,64 @@ Saved diff option changes reuse the loaded file bodies and prepare new cursors f
 
 `DisplayCursor` keeps changed rows, context between grouped edits, and enclosing structural boundaries, and omits ordinary context outside each group. DiffView requests 128 source rows per delivery and 128 KiB of text, but a single long line always makes progress and is never split. No file size or line count disables expansion.
 
-Intraline emphasis compares at most 64 paired lines, 16 KiB, and 256 spans per replacement. Larger or unpaired replacements fall back to base added and removed styles.
+Forge aligns statements before computing exact edits. Within paired scopes,
+unique siblings match by syntax kind and subject. A leading keyword can identify
+a statement such as `return` when its entire operand changes. Ordered whole-line
+boundaries keep a shared blank line from splitting a matched declaration.
+The source cursor reuses both exact Tree-sitter roots. With structural display
+enabled, it compares complete units inside each edit using a histogram diff over
+leaf kinds and text. Tokens inside a call that initializes a binding also
+carry its call target. Changing the target prevents a nested callback's
+identifiers from matching arguments of the replacement call. A multiline
+content replacement keeps separate removed and added rows with the same
+statement selection. Only single-line substitutions merge into a `~` row.
+The renderer maps leaves back to byte columns in the new
+layout. Unchanged tokens can cross line breaks. Comments and string contents
+remain significant. Added punctuation receives inline emphasis. Whitespace-only
+rows stay neutral unless whole additions or whole deletions bound the blank
+run on both sides within one edit. Standalone delimiters inherit the row background when
+their enclosing syntax node is wholly added or removed. When the node retains
+content or ownership is unknown, only the changed delimiters get emphasis.
+The line number capture keeps the filter category even when
+`hide_delimiter_changes` suppresses inline emphasis and virtual deletions.
+The setting leaves hunk headings, counts and write targets intact.
+Content substitutions receive a modification marker. Raw coordinates
+still determine actions on every row.
+
+Semantic and Public projections check both ownership and visibility before
+combining the rows. Unavailable trees, unsafe boundaries, formatting-only
+edits and exhausted budgets defer to the existing line comparison. The
+collapsed file filter uses the same classification as the body.
+
+`forge_diff::line_matching` aligns each raw replacement or adjacent removal
+and addition run in a saved patch. It interns words within that run and
+indexes removed rows by word. A shared binding, key or call gives extra
+weight. Otherwise two distinct words must survive in order. Candidates
+need at least two-thirds weighted Dice similarity unless both sides declare
+the same unique binding. Prefix and suffix scores
+identify pairs shared by every optimal ordered alignment. Indistinguishable
+duplicates stay unpaired even if their positions break the tie.
+
+The matcher admits at most 64 rows per side and 16 KiB combined per run.
+The source cursor checks raw bytes including line endings before splitting
+lines. Saved patches check display text. Neither path needs a syntax parse.
+The cursor retains emphasis for the current raw hunk across pages. Saved
+patches prepare emphasis when normalizing each demanded hunk.
+
+Only accepted pairs enter the token diff. Identifiers and numbers stay
+whole. Plan Review can supply a
+known signature pair directly. Exceeding 256 spans discards emphasis for
+the whole replacement. Matched rows belong to the modification filter.
+Status combines them in Full/All, placing removed text at the matching
+new-side byte offset in a virtual gutter chunk. When spans are unavailable,
+both rows remain accessible. Scoped views using line matching and side-specific review actions
+keep separate rows. Raw hunk identities and Git totals stay unchanged.
 
 ## Analysis engine
 
 `ForgeRuntime` owns one `DiffEngine` with four job slots on an `AnalysisPool` of at most four threads. Requests check the cache and join matching in-flight work before reserving a job, and one analysis serves at most 64 waiting callers. Dropping the last waiter removes queued work, while running native work finishes and its result is discarded. Foreground, visible, and speculative queues keep FIFO order, and a foreground consumer promotes matching queued work. Priority never interrupts running code, because the histogram algorithm has no cancellation checkpoint.
 
-Status, saved source diffs, and local walkthroughs ask for declaration matching when both parsed roots identify the exact comparison sources and agree on a grammar with a declaration query. The cache key records the requested matcher and grammar before admission. Only the admitted worker extracts declarations and builds the partition. It pairs unique declaration identities in source order and repeats that process within each paired parent. Each pair contributes its start and end on both sides. The worker matches lines independently between those boundaries and skips byte-identical ranges. It checks cancellation between ranges and before publication. If no declarations pair, the same job computes a line diff under the original request key.
+Status, saved source diffs, and local walkthroughs ask for declaration matching when both parsed roots identify the exact comparison sources and agree on a grammar with a declaration query. The cache key records the requested matcher and grammar before admission. Only the admitted worker extracts declarations and builds the partition. It pairs unique declaration identities in source order and repeats that process within each paired parent. Each pair contributes its start and end on both sides. Paired statements refine the gaps without crossing declaration boundaries. The worker matches lines independently between those boundaries and skips byte-identical ranges. It checks cancellation between ranges and before publication. If no declarations or statements pair, the same job computes a line diff under the original request key.
 
 The boundaries stop a comparison from treating lines moved between paired declarations as unchanged. Inside a gap between boundaries, the line matcher can still preserve text shared with an unpaired construct. Scoped staging requires every changed row to have unambiguous ownership. A helper that shares preserved context with an old block can require staging the complete raw hunk.
 

@@ -1053,7 +1053,7 @@ impl SavedPatchBody {
             let hunk = self.hunk.last_mut().expect("pending hunk has display rows");
             let row = &hunk.display.rows[hunk.visible_rows];
             let length = row.text.len() + 1;
-            let row_decorations = 1 + row.emphasis.len();
+            let row_decorations = 1 + row.comparison.spans.len();
             if rows > 0
                 && (bytes + length > limits.text_bytes
                     || decorations + row_decorations > limits.decorations)

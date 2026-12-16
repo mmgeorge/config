@@ -3,6 +3,146 @@ mod file_filter;
 mod restore_index;
 mod worktree;
 
+#[tokio::test]
+async fn delimiter_only_hunk_stages_with_emphasis_disabled() {
+    use forge_git::test_support::{git, stage_and_commit};
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    std::fs::write(root.join("send.ts"), "send(item)\n").unwrap();
+    stage_and_commit(root, &["send.ts"], "before");
+    std::fs::write(root.join("send.ts"), "send(item,)\n").unwrap();
+    let (snapshot, _) = service
+        .open_with_view(
+            DocumentId("delimiter".into()),
+            root.to_owned(),
+            forge_diff_view::view::DiffViewOptions {
+                tree_sitter_diff: true,
+                hide_delimiter_changes: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let loaded = service
+        .demand(input(&snapshot, "send.ts", 1, "demand"))
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let heading = loaded
+        .block
+        .iter()
+        .find(|block| block.text.row(0).is_some_and(|row| row.starts_with("@@")))
+        .unwrap();
+    let line = loaded
+        .block
+        .iter()
+        .find(|block| block.text.row(0) == Some("send(item,)"))
+        .unwrap();
+    assert!(
+        !line
+            .metadata
+            .visible_decoration
+            .iter()
+            .any(|mark| mark.capture == "ForgeInlineAddBg")
+    );
+    let location = body_location(file(&snapshot, "send.ts", None), &loaded, heading, 0);
+    let forge_git_status::StatusAction::Accepted(_, ticket) = service
+        .act(captured(&snapshot, location, 2, "stage"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected hunk stage")
+    };
+    ticket.finish().await.unwrap();
+    assert_eq!(git(root, &["show", ":send.ts"]), b"send(item,)\n");
+}
+
+#[tokio::test]
+async fn structural_selection_stages_only_the_reflowed_statement() {
+    use forge_git::test_support::{git, stage_and_commit};
+    use forge_git_status::StatusSelection;
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let old = "if (order.state === \"dispatched\") this.yard.finish(id, \"consume\")\nreturn this.publish(order, events)\n";
+    let condition =
+        "if (order.state === \"dispatched\") {\n  this.yard.finish(id, \"consume\")\n}\n";
+    let new = format!("const snapshot = this.publish(order, events)\n{condition}return snapshot\n");
+    std::fs::write(root.join("order.ts"), old).unwrap();
+    stage_and_commit(root, &["order.ts"], "before");
+    std::fs::write(root.join("order.ts"), new).unwrap();
+    let (snapshot, _) = service
+        .open_with_view(
+            DocumentId("reflow".into()),
+            root.to_owned(),
+            forge_diff_view::view::DiffViewOptions {
+                tree_sitter_diff: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let loaded = service
+        .demand(input(&snapshot, "order.ts", 1, "demand"))
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let find = |text: &str| {
+        loaded
+            .block
+            .iter()
+            .find(|block| block.text.row(0) == Some(text))
+            .unwrap()
+    };
+    for (text, sign) in [
+        ("const snapshot = this.publish(order, events)", "+"),
+        ("  this.yard.finish(id, \"consume\")", " "),
+        ("}", " "),
+        ("return snapshot", "~"),
+    ] {
+        let block = find(text);
+        assert_eq!(block.metadata.gutter[0].chunk[4].text, sign, "{text}");
+    }
+    assert!(
+        find("}")
+            .metadata
+            .visible_decoration
+            .iter()
+            .any(|mark| mark.capture == "ForgeInlineAddBg"
+                && mark.range.start.column == 0
+                && mark.range.end.column == 1)
+    );
+    assert!(find("return snapshot").metadata.gutter.iter().any(
+        |mark| mark.position.column == 7 && mark.chunk[0].text == "this.publish(order, events)"
+    ));
+    assert!(
+        !loaded
+            .block
+            .iter()
+            .any(|block| block.text.row(0) == Some("return this.publish(order, events)"))
+    );
+    let target = body_location(file(&snapshot, "order.ts", None), &loaded, find("}"), 0);
+    let command = captured(&snapshot, target.clone(), 2, "stage");
+    let forge_git_status::StatusAction::Accepted(_, ticket) = service
+        .act(
+            command,
+            Some(StatusSelection {
+                target: vec![target],
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected stage")
+    };
+    ticket.finish().await.unwrap();
+    assert_eq!(
+        git(root, &["show", ":order.ts"]),
+        format!("{condition}return this.publish(order, events)\n").as_bytes()
+    );
+}
+
 use std::{fs, sync::Arc, time::Duration};
 
 use forge_buffer::{
@@ -619,9 +759,21 @@ async fn hydrated_lfs_displays_payload_diff_without_line_writes() {
         let loaded = delivery.snapshot.as_ref().unwrap();
         let text = rows(loaded).join("\n");
         assert!(
-            text.contains("value = 1") && text.contains("value = 2"),
+            text.contains("value = 2") && !text.contains("value = 1"),
             "{text}"
         );
+        let row = loaded
+            .block
+            .iter()
+            .find(|block| block.text.row(0) == Some(content.trim_end()))
+            .unwrap();
+        assert!(row.metadata.gutter.iter().any(|mark| {
+            mark.position.column == "export const value = ".len()
+                && mark
+                    .chunk
+                    .iter()
+                    .any(|chunk| chunk.text == "1" && chunk.capture == "ForgeInlineRemovedText")
+        }));
         assert!(!text.contains("oid sha256:"));
         let mut hunk = input(&snapshot, "sample.spec.ts", 3, "stage");
         hunk.location = body_location(
@@ -1143,6 +1295,51 @@ async fn status_gap_rejects_stale_requests_and_expands_from_both_ends() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn paired_rows_stage_only_the_selected_modification() {
+    use forge_git::test_support::{git, stage_and_commit};
+    use forge_git_status::StatusSelection;
+
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    std::fs::write(root.join("sample.txt"), "quota = 4\n").unwrap();
+    stage_and_commit(root, &["sample.txt"], "before");
+    std::fs::write(root.join("sample.txt"), "announce()\nquota = 8\n").unwrap();
+    let snapshot = service
+        .open(DocumentId("paired".into()), root.to_owned())
+        .await
+        .unwrap();
+    let loaded = service
+        .demand(input(&snapshot, "sample.txt", 1, "demand"))
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let target: Vec<_> = loaded
+        .block
+        .iter()
+        .filter(|block| {
+            block
+                .metadata
+                .gutter
+                .iter()
+                .any(|gutter| gutter.chunk.iter().any(|chunk| chunk.text == "~"))
+        })
+        .map(|block| body_location(&snapshot.file[0], &loaded, block, 0))
+        .collect();
+    assert_eq!(target.len(), 1);
+    let command = captured(&snapshot, target[0].clone(), 2, "stage");
+    let forge_git_status::StatusAction::Accepted(_, ticket) = service
+        .act(command, Some(StatusSelection { target }))
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted selection")
+    };
+    ticket.finish().await.unwrap();
+    assert_eq!(git(root, &["show", ":sample.txt"]), b"quota = 8\n");
 }
 
 /// A visual line still addresses exactly one side of a grouped edit.
@@ -1981,6 +2178,8 @@ async fn comparison_inherits_semantic_visibility_from_status() {
     let (directory, service, _, _, _) = semantic_status_fixture(false).await;
     let options = DiffViewOptions {
         compact_context: false,
+        tree_sitter_diff: false,
+        hide_delimiter_changes: false,
         presentation: DiffPresentation::Semantic,
         visibility: DiffVisibility::Public,
     };

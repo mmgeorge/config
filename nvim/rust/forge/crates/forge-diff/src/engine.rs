@@ -556,7 +556,7 @@ fn compute_comparison(
         return Ok(compute_hunks(source));
     };
     let partition =
-        DeclarationPartition::between(&old, &new, budget).map_err(|error| match error {
+        DeclarationPartition::for_sources(&old, &new, budget).map_err(|error| match error {
             SyntaxError::Cancelled => EngineError::Cancelled,
             SyntaxError::Deadline => EngineError::Deadline,
             _ => EngineError::WorkerFailed,

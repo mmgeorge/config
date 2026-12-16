@@ -119,9 +119,10 @@ fn changed_destination(file: &FileTarget, line: usize) -> SourceDestination {
         return End;
     }
     if let Some(body) = &file.body
-        && let Some((block, _)) = file.changed_row.iter().find(|(_, (_, coordinate))| {
-            coordinate.side == SourceSide::New && coordinate.line == line
-        })
+        && let Some((block, _)) = file
+            .changed_row
+            .iter()
+            .find(|(_, row)| row.coordinate.side == SourceSide::New && row.coordinate.line == line)
     {
         return Row(StatusLocation::Body {
             file: file.id,

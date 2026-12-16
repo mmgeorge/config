@@ -21,11 +21,24 @@ pub enum EditDirection {
 /// Selected zero-based source lines on each side of a raw hunk.
 #[derive(Clone, Default)]
 pub struct HunkLineSelection {
+    paired: std::collections::BTreeMap<usize, (usize, Range<usize>)>,
     old: HashSet<usize>,
     new: HashSet<usize>,
 }
 
 impl HunkLineSelection {
+    /// Keep the replacement at its original position among unselected neighbors.
+    pub fn include_pair(&mut self, old: usize, new: usize) {
+        self.include_replacement(old..old + 1, new..new + 1);
+    }
+
+    /// A reflowed statement is one replacement even when its sides have different heights.
+    pub fn include_replacement(&mut self, old: Range<usize>, new: Range<usize>) {
+        self.old.extend(old.clone());
+        self.new.extend(new.clone());
+        self.paired.insert(old.start, (old.end, new));
+    }
+
     /// Include a changed line from the indicated side of the comparison.
     pub fn include(&mut self, side: SourceSide, line: usize) {
         match side {
@@ -511,6 +524,55 @@ fn line_replacements(
     selected: &HunkLineSelection,
     direction: EditDirection,
 ) -> Result<Vec<ByteReplacement>, EditError> {
+    if selected.paired.is_empty() {
+        return selected_run(pair, hunk, selected, direction);
+    }
+    // Split at selected pairs so an insertion cannot slide past a surviving line.
+    let mut rest = hunk.clone();
+    let mut edits = Vec::new();
+    for (&old, &(end, ref incoming)) in &selected.paired {
+        let new = incoming.start;
+        if !rest.old_lines.contains(&old)
+            || !rest.new_lines.contains(&new)
+            || end <= old
+            || incoming.is_empty()
+            || end > rest.old_lines.end
+            || incoming.end > rest.new_lines.end
+        {
+            return Err(EditError::UnknownLine);
+        }
+        for (old_end, new_end) in [(old, new), (end, incoming.end)] {
+            let mut run = rest.clone();
+            run.old_lines.end = old_end;
+            run.new_lines.end = new_end;
+            for (source, lines, bytes) in [
+                (&pair.old, &run.old_lines, &mut run.old_bytes),
+                (&pair.new, &run.new_lines, &mut run.new_bytes),
+            ] {
+                bytes.end = bytes.start
+                    + source.bytes()[bytes.clone()]
+                        .split_inclusive(|byte| *byte == b'\n')
+                        .take(lines.len())
+                        .map(<[u8]>::len)
+                        .sum::<usize>();
+            }
+            edits.extend(selected_run(pair, &run, selected, direction)?);
+            rest.old_lines.start = old_end;
+            rest.new_lines.start = new_end;
+            rest.old_bytes.start = run.old_bytes.end;
+            rest.new_bytes.start = run.new_bytes.end;
+        }
+    }
+    edits.extend(selected_run(pair, &rest, selected, direction)?);
+    Ok(edits)
+}
+
+fn selected_run(
+    pair: &SourcePair,
+    hunk: &RawHunk,
+    selected: &HunkLineSelection,
+    direction: EditDirection,
+) -> Result<Vec<ByteReplacement>, EditError> {
     let (before, baseline, outgoing, source, incoming, inserts) = match direction {
         EditDirection::Forward => (
             &pair.old,
@@ -553,7 +615,11 @@ fn line_replacements(
         }
         offset = end;
     }
-    if inserts.is_empty() {
+    let incoming_lines = match direction {
+        EditDirection::Forward => &hunk.new_lines,
+        EditDirection::Reverse => &hunk.old_lines,
+    };
+    if !incoming_lines.clone().any(|line| inserts.contains(&line)) {
         return Ok(replacement);
     }
 

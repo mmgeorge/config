@@ -2372,7 +2372,12 @@ T["diff_controls"] = function()
   wait_until(function() return #controls == 4 and not state.request_active end,
     "visibility control did not apply the full view of every item", { context = notice_text })
   text = table.concat(vim.api.nvim_buf_get_lines(state.replica.buffer, 0, -1, true), "\n")
-  assert(text:find("private_after", 1, true) and text:find("private_before", 1, true), text)
+  assert(text:find("private_after", 1, true) and not text:find("private_before", 1, true), text)
+  local marks = vim.api.nvim_buf_get_extmarks(state.replica.buffer, -1, 0, -1, { details = true })
+  assert(vim.iter(marks):any(function(mark)
+    local chunks = mark[4].virt_text
+    return chunks and chunks[1][1] == "private_before" and chunks[1][2] == "ForgeInlineRemovedText"
+  end), "missing inline deletion after restoring Full/All")
   notices:assert_none()
   status.close(state)
   wait_until(function() return not state.request_active end, "Status close did not settle", { context = notice_text })
@@ -2682,7 +2687,8 @@ local function review_status(section, lines, comparison)
       end
       item:reply(snapshot)
     elseif params.operation == "input" or params.operation == "review" or params.operation == "refresh" or params.operation == "demand"
-      or params.operation == "expand_gap" or params.operation == "restore_branch_index" or params.operation == "filter_files" then
+      or params.operation == "expand_gap" or params.operation == "restore_branch_index" or params.operation == "filter_files"
+      or params.operation == "diff_view" then
       pending[params.operation] = item
     elseif params.operation == "stash_list" then item:reply({})
     else item:reply(nil) end
@@ -2711,6 +2717,126 @@ local function review_status(section, lines, comparison)
     vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(state.replica.buffer, text)), column or 0 })
   end
   return state, take, go, host
+end
+
+T["Status requests neutral delimiters independently of Tree-sitter"] = function()
+  local preferences = require("forge.shared.diff_preferences")
+  stub(preferences, "structural", function() return false end)
+  stub(preferences, "delimiters", function() return false end)
+  local _, _, _, host = review_status("unstaged", nil, true)
+  local opening = vim.tbl_filter(function(item) return item.spec.params.operation == "comparison" end, host.requests)[1]
+  eq((opening.spec.params.diff_view or {}).hide_delimiter_changes, true)
+end
+
+T["Tree-sitter binding changes only the active Status view"] = function()
+  local preferences = require("forge.shared.diff_preferences")
+  stub(preferences, "structural", function() return true end)
+  stub(preferences, "set_structural", function() error("unexpected default change") end)
+  local state, take = review_status("unstaged", nil, true)
+  keymap.invoke("<leader>u")
+  local request = take("diff_view")
+  eq(request.spec.params.input.action, "toggle_tree_sitter_diff")
+  eq(request.spec.params.input.document, state.document)
+  request:reply({})
+end
+
+T["neutral delimiter and whitespace rows retain their change filters"] = function()
+  local state = review_status("unstaged", nil, true)
+  local delivery = review_body(state.document, 1, { "  }", "   ", "  )", "  ]" })
+  for i, capture in ipairs({ "ForgeInlineAddLineNr", "ForgeInlineAddLineNr", "ForgeInlineDeleteLineNr", "ForgeInlineModifyLineNr" }) do
+    delivery.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
+      chunk = { { text = tostring(i), capture = capture }, { text = " ", capture = "ForgeContextLineNr" } } } }
+  end
+  local replica = state.replica
+  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  local function rows()
+    return vim.tbl_filter(function(line) return line:match("^  [})%] ]$") end,
+      vim.api.nvim_buf_get_lines(replica.buffer, 0, -1, true))
+  end
+  eq(rows(), { "  }", "   ", "  )", "  ]" })
+  keymap.invoke("<leader>a")
+  eq(rows(), { "  )", "  ]" })
+  keymap.invoke("<leader>r")
+  eq(rows(), { "  ]" })
+  keymap.invoke("<leader>m")
+  eq(rows(), {})
+end
+
+T["structural filters separate inline punctuation, deletions and substitutions"] = function()
+  local state = review_status("unstaged", nil, true)
+  local lines = { "warehouse,", "send()", "quota = 8", "trackingNumber,", "unchanged" }
+  local delivery = review_body(state.document, 1, lines)
+  for i, text in ipairs(lines) do
+    local meta = delivery.snapshot.block[i].metadata
+    local capture = ({ [3] = "ForgeModifyLineNr", [4] = "ForgeAddLineNr" })[i] or "ForgeContextLineNr"
+    meta.gutter = { { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = "1", capture = capture } } } }
+    if i == 1 or i == 3 then
+      meta.visible_decoration = { { capture = "ForgeInlineAddBg", priority = 120,
+        range = { start = { row = 0, column = #text - 1 }, ["end"] = { row = 0, column = #text } } } }
+    end
+    if i == 2 or i == 3 then
+      meta.gutter[2] = { position = { row = 0, column = 5 }, priority = 101,
+        chunk = { { text = "4", capture = "ForgeInlineRemovedText" } } }
+    end
+  end
+  local replica = state.replica
+  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  local function visible()
+    return vim.tbl_filter(function(text) return buffer.find_row(replica.buffer, text) ~= nil end, lines)
+  end
+  keymap.invoke("<leader>a")
+  eq(visible(), { "send()", "quota = 8", "unchanged" })
+  keymap.invoke("<leader>m")
+  eq(visible(), { "send()", "unchanged" })
+  keymap.invoke("<leader>r")
+  eq(visible(), {})
+  keymap.invoke("<leader>a")
+  eq(visible(), { "warehouse,", "trackingNumber,", "unchanged" })
+end
+
+T["inline modifications keep deleted tokens out of yanks and filter as one row"] = function()
+  local state = review_status("unstaged", nil, true)
+  local delivery = review_body(state.document, 1, { "quota = 8" })
+  delivery.snapshot.block[1].metadata.gutter = {
+    { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = "~", capture = "ForgeModifyLineNr" } } },
+    { position = { row = 0, column = 8 }, priority = 101, chunk = { { text = "4", capture = "ForgeInlineRemovedText" } } },
+  }
+  local replica = state.replica
+  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  keymap.invoke("<leader>a")
+  keymap.invoke("<leader>r")
+  local row = assert(buffer.find_row(replica.buffer, "quota = 8"))
+  local marks = vim.api.nvim_buf_get_extmarks(replica.buffer, -1, { row - 1, 0 }, { row - 1, -1 }, { details = true })
+  eq(vim.iter(marks):any(function(mark)
+    local chunks = mark[4].virt_text
+    return mark[3] == 8 and chunks and chunks[1][1] == "4" and chunks[1][2] == "ForgeInlineRemovedText"
+  end), true)
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  keymap.feed("Vy")
+  eq(vim.fn.getreg('"', 1, true), { "quota = 8" })
+  keymap.invoke("<leader>m")
+  eq(buffer.find_row(replica.buffer, "quota = 8"), nil)
+end
+
+T["modification filters keep both halves together across source blocks"] = function()
+  local state = review_status("unstaged", nil, true)
+  local delivery = review_body(state.document, 1, { "quota = 4", "announce()", "quota = 8" })
+  for i, capture in ipairs({ "ForgeModifyLineNr", "ForgeAddLineNr", "ForgeModifyLineNr" }) do
+    delivery.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
+      chunk = { { text = i == 2 and "+" or "~", capture = capture } } } }
+  end
+  local replica = state.replica
+  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  keymap.invoke("<leader>a")
+  keymap.invoke("<leader>r")
+  eq(buffer.find_row(replica.buffer, "announce()"), nil)
+  for _, text in ipairs({ "quota = 4", "quota = 8" }) do
+    eq(buffer.find_row(replica.buffer, text) ~= nil, true)
+  end
+  keymap.invoke("<leader>m")
+  for _, text in ipairs({ "quota = 4", "quota = 8", "A.txt" }) do
+    eq(buffer.find_row(replica.buffer, text), nil)
+  end
 end
 
 T["filters hide the file heading when its last changed row disappears"] = function()

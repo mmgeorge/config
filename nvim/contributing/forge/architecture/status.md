@@ -93,6 +93,10 @@ Opening or refreshing the main Status inventory does not read file contents for 
 The host formats the same highlighted suffix for count pages and complete file headings. Lua fits an on-demand heading using the actual count widths and overlays it on the buffer row, replacing the trailing marker on an untracked file. On selected Visual-line rows, Lua layers the selection highlight over the heading's path and counts during redraw. A resize reflows the file headings from the retained inventory. Neither operation needs a new Git read.
 
 An unfiltered Status or BranchDiff open sends no file-matching requests.
+The editor reads its Tree-sitter diff default from a display marker on open.
+The document owns the active value in `diff_view.tree_sitter_diff`. A
+`toggle_tree_sitter_diff` request updates linked comparisons through the
+same publication transaction as visibility changes. It leaves the marker alone.
 With a content filter active, Lua submits file handles and generations in
 batches. Rust uses known line counts where they decide membership and otherwise
 checks the selected source without publishing a body. Lua keeps exclusions only
@@ -367,7 +371,13 @@ Unknown counts stay distinct from zero.
 Normal stage and unstage validate the original target before resolving a
 changed block's owning display heading in the captured selection version.
 The heading supplies the raw zero-context hunk IDs in the same declaration
-scope. Visual commands still use the individual side and line coordinates.
+scope. Visual commands use the raw coordinates of each selected row.
+A combined Full/All modification selects both sides. A structural row
+selects the full old and new line ranges of its matched syntax unit,
+deduplicated by the old start line. The edit captures the
+pair at its own offset so unselected neighbors keep their relative order.
+Navigation uses the new coordinate. Removed tokens live in inline virtual
+text and do not enter the buffer or a yank.
 Discard and stash use their existing target units.
 
 Only the initiating document's accepted update carries `origin`, the input

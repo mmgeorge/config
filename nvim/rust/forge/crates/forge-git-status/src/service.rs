@@ -202,6 +202,23 @@ pub struct StatusService {
     pub(crate) mutation: Arc<crate::mutation::MutationStore>,
 }
 
+fn initial_view(
+    document: &mut StatusDocument,
+    view: forge_diff_view::view::DiffViewOptions,
+) -> Result<()> {
+    if document.diff_view.committed() == view {
+        return Ok(());
+    }
+    let prepared = document.diff_view.request_options(view).map_err(|error| {
+        crate::StatusError::external("prepare initial comparison controls", error)
+    })?;
+    ensure!(
+        document.diff_view.commit(prepared),
+        "initial comparison controls were superseded"
+    );
+    Ok(())
+}
+
 struct LoadingLease(Arc<AtomicBool>);
 
 impl Drop for LoadingLease {
@@ -301,6 +318,16 @@ impl StatusService {
         id: DocumentId,
         path: PathBuf,
     ) -> Result<(StatusSnapshot, StatusOpenTiming)> {
+        self.open_with_view(id, path, Default::default()).await
+    }
+
+    /// Open a working tree with the editor's current diff preferences.
+    pub async fn open_with_view(
+        &self,
+        id: DocumentId,
+        path: PathBuf,
+        view: forge_diff_view::view::DiffViewOptions,
+    ) -> Result<(StatusSnapshot, StatusOpenTiming)> {
         let started = Instant::now();
         id.validate()?;
         ensure!(
@@ -336,7 +363,7 @@ impl StatusService {
         let ignored = self.load_ignored(&repository).await?;
         let ignored_paths_ms = stage_started.elapsed().as_millis();
         let stage_started = Instant::now();
-        let document = StatusDocument::new(
+        let mut document = StatusDocument::new(
             id.clone(),
             repository,
             &observation,
@@ -344,6 +371,7 @@ impl StatusService {
             context,
             ignored,
         )?;
+        initial_view(&mut document, view)?;
         let document_build_ms = stage_started.elapsed().as_millis();
         let stage_started = Instant::now();
         let snapshot_ms = stage_started.elapsed().as_millis();
@@ -649,6 +677,7 @@ impl StatusService {
                 if options.presentation == forge_diff_view::view::DiffPresentation::Full
                     && filters.adds
                     && filters.deletes
+                    && filters.modified
                     && source.old.identity() != source.new.identity()
                 {
                     return Ok((false, None));
@@ -738,6 +767,16 @@ impl StatusService {
     }
 
     pub async fn open_local(&self, id: DocumentId, filename: PathBuf) -> Result<StatusSnapshot> {
+        self.open_local_with_view(id, filename, Default::default())
+            .await
+    }
+
+    pub async fn open_local_with_view(
+        &self,
+        id: DocumentId,
+        filename: PathBuf,
+        view: forge_diff_view::view::DiffViewOptions,
+    ) -> Result<StatusSnapshot> {
         id.validate()?;
         ensure!(
             filename.is_absolute(),
@@ -818,7 +857,7 @@ impl StatusService {
         forge_git::resolve_argument(&path)?;
         let observation = repository.observe(&self.store).await?;
         let ignored = self.load_ignored(&repository).await?;
-        let document = StatusDocument::local(
+        let mut document = StatusDocument::local(
             id.clone(),
             repository,
             &observation,
@@ -826,6 +865,7 @@ impl StatusService {
             admission,
             ignored,
         )?;
+        initial_view(&mut document, view)?;
         self.register_document(document).await
     }
 
@@ -870,13 +910,7 @@ impl StatusService {
             title,
         )?;
         crate::review::attach(&mut document, &review);
-        let prepared = document.diff_view.request_options(view).map_err(|error| {
-            crate::StatusError::external("prepare initial comparison controls", error)
-        })?;
-        ensure!(
-            document.diff_view.commit(prepared),
-            "initial comparison controls were superseded"
-        );
+        initial_view(&mut document, view)?;
         self.register_document(document).await
     }
 

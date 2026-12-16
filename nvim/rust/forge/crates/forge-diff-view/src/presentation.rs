@@ -193,6 +193,7 @@ impl From<RowKind> for RowChange {
 pub struct DiffPresenter {
     options: PresentationOptions,
     current_group: Option<usize>,
+    hide_delimiter_changes: bool,
 }
 
 impl DiffPresenter {
@@ -249,7 +250,13 @@ impl DiffPresenter {
         Self {
             options,
             current_group: None,
+            hide_delimiter_changes: false,
         }
+    }
+
+    pub(crate) fn hide_delimiter_changes(mut self, hide: bool) -> Self {
+        self.hide_delimiter_changes = hide;
+        self
     }
 
     /// Emits a streamed group heading once across consecutive bounded deliveries.
@@ -477,6 +484,7 @@ impl DiffPresenter {
             row,
             group,
             crate::projection::RowSyntax {
+                hide_delimiter_changes: self.hide_delimiter_changes,
                 old: None,
                 new: None,
             },
@@ -509,7 +517,11 @@ impl DiffPresenter {
                 index,
                 row,
                 group,
-                crate::projection::RowSyntax { old, new },
+                crate::projection::RowSyntax {
+                    old,
+                    new,
+                    hide_delimiter_changes: self.hide_delimiter_changes,
+                },
                 None,
                 self.options.indent,
             )?;
@@ -542,13 +554,12 @@ pub fn patch_rows(hunk: &PatchHunk<'_>) -> (DisplayHunk, Vec<DisplayRow>) {
         .row
         .iter()
         .zip(emphasis)
-        .map(|(row, emphasis)| DisplayRow {
+        .map(|(row, comparison)| DisplayRow {
             group_index: 0,
             text: row.text.trim_end_matches('\r').into(),
             source: forge_diff::display::DisplaySource::Diff(row.coordinates()),
             raw_id: None,
-            emphasis,
-            emphasis_fallback: None,
+            comparison,
         })
         .collect::<Vec<_>>();
     let mut group = DisplayHunk::context(hunk.old_lines.clone(), hunk.new_lines.clone());

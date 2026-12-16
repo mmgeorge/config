@@ -25,6 +25,7 @@ M.specs = {
   { id = "toggle_visibility", label = "visibility", desc = "Toggle All/Public diff visibility", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_presentation", label = "presentation", desc = "Toggle Full/Semantic diff presentation", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_context", label = "context", desc = "Toggle enclosing syntax context or three surrounding lines", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
+  { id = "toggle_tree_sitter_diff", label = "Tree-sitter diff", desc = "Toggle Tree-sitter or line matching for this view", modes = "n", keymap = "diff", views = { status = true, diff = true } },
   { id = "toggle_imports", label = "imports", desc = "Show or hide imports in the semantic diff", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_adds", label = "adds", desc = "Show or hide additions", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_deletes", label = "deletes", desc = "Show or hide deletions", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },

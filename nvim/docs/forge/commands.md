@@ -822,23 +822,61 @@ The controls apply to the owning document across its windows.
 | `<leader>v` | Declaration visibility | All / Public |
 | `<leader>x` | Diff presentation | Full / Semantic |
 | `<leader>w` | Context around source edits | Enclosing syntax (default) / three unchanged lines on each side |
+| `<leader>u` | Status and BranchDiff matching | Tree-sitter / line by line |
 | `<leader>i` | Imports in the semantic outline | Show / Hide |
 | `<leader>a` / `<leader>r` / `<leader>m` | Additions / deletions / modifications | Show / Hide independently |
 | `<leader>c` | Source comment lines, including documentation | Show / Hide |
 | `<leader>t` | Type aliases and interfaces | Show / Hide |
 
 Change categories, comments and types start visible. Semantic view filters by
-declaration, keeping enclosing headings for visible members. Full view uses each
-line's change marker: a red removal next to a green addition does not count as a
-yellow modification. Hiding comments leaves code with trailing comments visible.
+declaration, keeping enclosing headings for visible members. Full view filters
+inline insertions as additions and inline deletions as removals. A substitution
+counts as a modification. Hiding comments leaves code with trailing comments visible.
 These display filters do not alter the files or Git index.
+
+**Tree-sitter diff** in `/config` → **System** → **Display** sets the default
+for new Status and BranchDiff documents. It starts on. Press `<leader>u`
+to switch the current document and its linked comparisons without
+changing the default. The control works in Full and expanded Semantic bodies.
+Use line matching to inspect formatting alongside content changes.
+
+**Highlight diff delimiters** in the same Display settings starts on.
+Turn it off to hide emphasis on delimiter-only changes in new Status and
+BranchDiff views. The lines, hunk headings, counts and staging targets
+stay available even when the only change is a comma.
+
+Forge matches statements across line breaks and intervening blank lines.
+For example, when a return value changes from a call to a variable,
+Tree-sitter keeps `return` visible once and highlights the two values.
+Only single-line substitutions merge into a `~` row. Replacing a multiline
+callback with a call shows the old block and the new line separately. A reformatted
+call keeps its new layout, with green highlights on new tokens such as a
+trailing comma. Blank lines between additions or between deletions share
+their background. Other blank lines stay neutral. Braces around preserved code get
+inline highlights. When an entire block is added or deleted, its standalone
+delimiters share the block's background, including the last line.
+These rows retain their change filters and staging targets. New
+content such as a property or operator gets `+`. **Selecting a row in a reflowed
+statement for a Visual write selects the whole matched statement**, including
+its original lines. Switch to line matching for finer raw selections.
+
+When disabled, for formatting-only edits, or when syntax matching cannot
+establish a correspondence, Forge highlights changed text in lines that share
+a recognizable name or enough words in order. An extra insertion or deletion
+can shift the matching line. Ambiguous matches keep just their line backgrounds.
+In Status with Full view and All visibility, a matched pair appears once at
+the new line's position. Content substitutions use a yellow `~` row with both line numbers. Red
+struck-through text shows what disappeared and green marks what replaced it.
+Yank and search see only the new source. Visual staging selects both sides
+of the pair. The modifications filter controls the entire row.
+
 With a change, comment, or type filter active, Status and BranchDiff check
 collapsed files for matching edits without opening them. Pressing `Tab` while
 that check is pending remembers the open request. A nonmatching heading
 disappears without displaying context or gap arrows. A read error leaves the
 file listed. Opening a view without those filters starts no file-matching pass.
 
-Configure these keys through `keymaps.diff.toggle_visibility`,
+Configure these keys through `keymaps.diff.toggle_tree_sitter_diff`, `keymaps.diff.toggle_visibility`,
 `keymaps.diff.toggle_presentation`, and `keymaps.diff.toggle_imports`. Harness binds visibility and presentation in the transcript, leaving
 the composer available for editing.
 
@@ -2508,7 +2546,7 @@ Both timeout settings show one value, such as `10m`. Enter opens an
 inline editor: Up/Down adjust the duration, Enter saves, and Esc cancels. Values
 step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
 The endpoints do not wrap.
-**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, and Sticky prompt under Display and Logging under Debug.
+**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, Sticky prompt, Tree-sitter diff and Highlight diff delimiters under Display and Logging under Debug.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default. It records rate-limited slow UI and queue-edit diagnostics
 locally in `stdpath("cache")/forge/harness-perf.log`. Trace enables detailed

@@ -7,7 +7,9 @@ use std::{
 };
 
 use crate::cache::AnalysisHandle;
-use crate::intraline::{FallbackReason, IntralinePolicy, IntralineResult, compare_replacement};
+use crate::intraline::{
+    FallbackReason, IntralineResult, LineComparison, Replacement, compare_hunk,
+};
 use crate::raw::{RawDiff, RawHunkId};
 use forge_syntax::source::{SourceCoordinate, SourceSide, SourceVersion};
 use forge_syntax::syntax::{HighlightedSource, HunkContext, SyntaxRange};
@@ -92,8 +94,7 @@ impl DisplayGap {
                 new_line: self.new.start + index,
             }),
             raw_id: None,
-            emphasis: Vec::new(),
-            emphasis_fallback: None,
+            comparison: LineComparison::default(),
         }
     }
 }
@@ -152,8 +153,8 @@ pub struct DisplayRow {
     pub text: String,
     pub source: DisplaySource,
     pub raw_id: Option<RawHunkId>,
-    pub emphasis: Vec<Range<usize>>,
-    pub emphasis_fallback: Option<FallbackReason>,
+    /// Correspondence and spans for this row, independent of raw edit identity.
+    pub comparison: LineComparison,
 }
 
 impl DisplayRow {
@@ -166,13 +167,19 @@ impl DisplayRow {
 
     pub fn old_coordinate(&self) -> Option<SourceCoordinate> {
         match self.source {
-            DisplaySource::Diff(coordinates) => {
-                coordinates.old_line().map(|line| SourceCoordinate {
+            DisplaySource::Diff(coordinates) => coordinates
+                .old_line()
+                .or_else(|| {
+                    self.comparison
+                        .inline
+                        .as_ref()
+                        .and(self.comparison.counterpart)
+                })
+                .map(|line| SourceCoordinate {
                     side: SourceSide::Old,
                     line,
                     byte_column: 0,
-                })
-            }
+                }),
             DisplaySource::Context(coordinate) if coordinate.side == SourceSide::Old => {
                 Some(coordinate)
             }
@@ -234,7 +241,12 @@ pub struct DisplayCursor {
     new: SourcePosition,
     initialized: bool,
     terminal: Option<DisplayState>,
-    emphasis: Option<(RawHunkId, IntralineResult)>,
+    emphasis: Option<(RawHunkId, Replacement, bool)>,
+    inline_replacements: bool,
+    blank_run: Option<(RowKind, Range<usize>, bool)>,
+    syntax_pair: Option<[HighlightedSource; 2]>,
+    syntax_scope: Option<Arc<crate::semantic_view::SourceComparison>>,
+    structural_rows: Option<(RawHunkId, Option<Vec<LineComparison>>)>,
     context: usize,
     structural: Arc<Vec<StructuralContext>>,
     before_index: usize,
@@ -633,6 +645,11 @@ impl DisplayCursor {
             initialized: false,
             terminal: None,
             emphasis: None,
+            inline_replacements: false,
+            blank_run: None,
+            syntax_pair: None,
+            syntax_scope: None,
+            structural_rows: None,
             context,
             structural: Default::default(),
             before_index: 0,
@@ -691,6 +708,22 @@ impl DisplayCursor {
         cursor
     }
 
+    /// Keep the new source once when both sides of each raw change are visible.
+    pub fn enable_inline_replacements(&mut self) {
+        self.inline_replacements = true;
+    }
+
+    /// Use existing parse trees for inline comparisons without re-parsing a page.
+    pub fn enable_structural_matching(
+        &mut self,
+        before: &HighlightedSource,
+        after: &HighlightedSource,
+        scope: Option<Arc<crate::semantic_view::SourceComparison>>,
+    ) {
+        self.syntax_scope = scope;
+        self.syntax_pair = Some([before.clone(), after.clone()]);
+    }
+
     /// Emit bounded batches while allowing one complete source line beyond the byte target.
     /// Preserve the cursor for a zero budget without splitting source text.
     pub fn next_rows(&mut self, limits: ChunkLimits) -> DisplayChunk {
@@ -717,7 +750,7 @@ impl DisplayCursor {
                 if !chunk.rows.is_empty() && charge > byte_limit.saturating_sub(chunk.text_bytes) {
                     break;
                 }
-                if chunk.decorations == decoration_limit {
+                if chunk.decorations >= decoration_limit {
                     break;
                 }
                 if let Some((old, new)) = continuation {
@@ -740,30 +773,42 @@ impl DisplayCursor {
             if !chunk.rows.is_empty() && charge > byte_limit.saturating_sub(chunk.text_bytes) {
                 break;
             }
-            let (mut emphasis, mut emphasis_fallback) = self.row_emphasis(&candidate);
-            if emphasis.len() + 1 > decoration_limit {
-                emphasis.clear();
-                emphasis_fallback = Some(FallbackReason::DecorationLimit);
+            let blank = candidate.raw_id.is_some() && text.trim().is_empty();
+            let mut comparison = self.row_comparison(&candidate, decoration_limit);
+            if blank && comparison.counterpart.is_none() {
+                comparison.whole_line_change = self.enclosed_blank(&candidate);
             }
-            let decoration_charge = emphasis.len() + 1;
-            if decoration_charge > decoration_limit - chunk.decorations {
-                break;
+            let hidden =
+                candidate.coordinates.kind() == RowKind::Removed && comparison.inline.is_some();
+            if !hidden {
+                let virtual_count = comparison.inline.as_ref().map_or(0, Vec::len);
+                if comparison.spans.len() + 1 + virtual_count > decoration_limit
+                    && comparison.inline.is_none()
+                {
+                    comparison.spans.clear();
+                    comparison.fallback = Some(FallbackReason::DecorationLimit);
+                }
+                let decoration_charge = comparison.spans.len() + 1 + virtual_count;
+                if !chunk.rows.is_empty()
+                    && decoration_charge > decoration_limit.saturating_sub(chunk.decorations)
+                {
+                    break;
+                }
+                let source = if candidate.coordinates.kind() == RowKind::Added {
+                    self.diff.source().new.text()
+                } else {
+                    self.diff.source().old.text()
+                };
+                chunk.rows.push(DisplayRow {
+                    group_index: self.group_index,
+                    text: source[candidate.bytes.clone()].to_owned(),
+                    source: DisplaySource::Diff(candidate.coordinates),
+                    raw_id: candidate.raw_id,
+                    comparison,
+                });
+                chunk.text_bytes += charge;
+                chunk.decorations += decoration_charge;
             }
-            let source = if candidate.coordinates.kind() == RowKind::Added {
-                self.diff.source().new.text()
-            } else {
-                self.diff.source().old.text()
-            };
-            chunk.rows.push(DisplayRow {
-                group_index: self.group_index,
-                text: source[candidate.bytes.clone()].to_owned(),
-                source: DisplaySource::Diff(candidate.coordinates),
-                raw_id: candidate.raw_id,
-                emphasis,
-                emphasis_fallback,
-            });
-            chunk.text_bytes += charge;
-            chunk.decorations += decoration_charge;
             if self.previous_group != Some(self.group_index) {
                 self.previous_old = None;
                 self.previous_new = None;
@@ -858,57 +903,194 @@ impl DisplayCursor {
                 text,
                 source,
                 raw_id: None,
-                emphasis: Vec::new(),
-                emphasis_fallback: None,
+                comparison: LineComparison::default(),
             },
             continuation,
         ))
     }
 
-    fn row_emphasis(
-        &mut self,
-        candidate: &Candidate,
-    ) -> (Vec<Range<usize>>, Option<FallbackReason>) {
+    // Inspect each blank run once, even when it spans delivery pages. Both
+    // neighbours must be whole changes on the same side of the same edit.
+    fn enclosed_blank(&mut self, candidate: &Candidate) -> bool {
+        let kind = candidate.coordinates.kind();
+        let hunk = &self.diff.hunks()[self.raw_index];
+        let (source, bytes, lines, line, syntax) = match candidate.coordinates {
+            RowCoordinates::Removed { old_line } => (
+                &self.diff.source().old,
+                &hunk.old_bytes,
+                &hunk.old_lines,
+                old_line,
+                0,
+            ),
+            RowCoordinates::Added { new_line } => (
+                &self.diff.source().new,
+                &hunk.new_bytes,
+                &hunk.new_lines,
+                new_line,
+                1,
+            ),
+            RowCoordinates::Context { .. } => return false,
+        };
+        if let Some((side, range, filled)) = &self.blank_run
+            && *side == kind
+            && range.contains(&line)
+        {
+            return *filled;
+        }
+        let before = source.text()[bytes.start..candidate.bytes.start]
+            .lines()
+            .next_back();
+        let mut following = source.text()[candidate.bytes.start..bytes.end]
+            .lines()
+            .enumerate();
+        let next = following.find(|(_, text)| !text.trim().is_empty());
+        let end = next.map_or(lines.end, |(offset, _)| line + offset);
+        let full = |index: usize, text: &str| {
+            let offset = index - lines.start;
+            if let Some((id, Some(rows))) = &self.structural_rows
+                && *id == hunk.id
+            {
+                let row = &rows[offset + if syntax == 1 { hunk.old_lines.len() } else { 0 }];
+                if row.inline.is_some() && row.structural.is_none() {
+                    return false;
+                }
+                if let Some(unit) = &row.structural {
+                    return matches!(
+                        unit.change,
+                        crate::structural::Change::Added | crate::structural::Change::Removed
+                    ) && (row.whole_line_change
+                        || !forge_syntax::syntax::delimiters_only(text));
+                }
+            } else if let Some((id, result, _)) = &self.emphasis
+                && *id == hunk.id
+                && result.pairs.iter().any(|pair| {
+                    if syntax == 0 {
+                        pair.old == offset
+                    } else {
+                        pair.new == offset
+                    }
+                })
+            {
+                return false;
+            }
+            !forge_syntax::syntax::delimiters_only(text)
+                || self
+                    .syntax_pair
+                    .as_ref()
+                    .and_then(|pair| pair[syntax].delimiter_owner(index))
+                    .is_some_and(|owner| {
+                        lines.contains(&owner.start.0) && lines.contains(&owner.end.0)
+                    })
+        };
+        let filled = before.is_some_and(|text| full(line - 1, text))
+            && next.is_some_and(|(_, text)| full(end, text));
+        self.blank_run = Some((kind, line..end, filled));
+        filled
+    }
+
+    fn row_comparison(&mut self, candidate: &Candidate, decoration_limit: usize) -> LineComparison {
         let Some(identity) = candidate.raw_id else {
-            return (Vec::new(), None);
+            return LineComparison::default();
         };
         let hunk = &self.diff.hunks()[self.raw_index];
+        if let Some([before, after]) = &self.syntax_pair {
+            if self
+                .structural_rows
+                .as_ref()
+                .is_none_or(|(id, _)| *id != identity)
+            {
+                let rows = crate::structural::compare(
+                    &self.diff,
+                    self.raw_index,
+                    before,
+                    after,
+                    self.syntax_scope.as_deref(),
+                )
+                .filter(|rows| {
+                    rows.iter().all(|row| {
+                        row.spans.len() + row.inline.as_ref().map_or(0, Vec::len) < decoration_limit
+                    })
+                });
+                self.structural_rows = Some((identity, rows));
+            }
+            if let Some((_, Some(rows))) = &self.structural_rows {
+                let index = match candidate.coordinates {
+                    RowCoordinates::Removed { old_line } => old_line - hunk.old_lines.start,
+                    RowCoordinates::Added { new_line } => {
+                        hunk.old_lines.len() + new_line - hunk.new_lines.start
+                    }
+                    RowCoordinates::Context { .. } => return LineComparison::default(),
+                };
+                return rows[index].clone();
+            }
+        }
         if self
             .emphasis
             .as_ref()
-            .is_some_and(|(cached, _)| *cached != identity)
+            .is_some_and(|(cached, _, _)| *cached != identity)
         {
             self.emphasis = None;
         }
-        let (_, result) = self.emphasis.get_or_insert_with(|| {
-            let policy = IntralinePolicy::default();
-            let result = if hunk.old_lines.len() != hunk.new_lines.len() {
-                IntralineResult::LineStyle(FallbackReason::UnpairedLines)
-            } else if hunk.old_lines.len() > policy.line_pairs {
-                IntralineResult::LineStyle(FallbackReason::PairLimit)
-            } else if hunk.old_bytes.len() + hunk.new_bytes.len() > policy.input_bytes {
-                IntralineResult::LineStyle(FallbackReason::ByteLimit)
-            } else {
-                let old = display_lines(&self.diff.source().old.text()[hunk.old_bytes.clone()]);
-                let new = display_lines(&self.diff.source().new.text()[hunk.new_bytes.clone()]);
-                compare_replacement(policy, &old, &new)
-            };
-            (identity, result)
-        });
-        match result {
-            IntralineResult::LineStyle(reason) => (Vec::new(), Some(*reason)),
-            IntralineResult::Emphasis(line) => {
-                let spans = match candidate.coordinates {
-                    RowCoordinates::Removed { old_line } => {
-                        &line[old_line - hunk.old_lines.start].old
-                    }
-                    RowCoordinates::Added { new_line } => {
-                        &line[new_line - hunk.new_lines.start].new
-                    }
-                    RowCoordinates::Context { .. } => return (Vec::new(), None),
+        let (_, result, inline) = self.emphasis.get_or_insert_with(|| {
+            let result = compare_hunk(&self.diff, self.raw_index);
+            // Decide once before crossing a page boundary. Never suppress an old
+            // row if the combined row cannot carry all of its removed tokens.
+            let inline = self.inline_replacements
+                && match &result.emphasis {
+                    IntralineResult::Emphasis { new, .. } => new
+                        .iter()
+                        .zip(&result.removal)
+                        .all(|(spans, removed)| spans.len() + removed.len() < decoration_limit),
+                    IntralineResult::LineStyle(_) => false,
                 };
-                (spans.clone(), None)
+            (identity, result, inline)
+        });
+        let (removed, offset) = match candidate.coordinates {
+            RowCoordinates::Removed { old_line } => (true, old_line - hunk.old_lines.start),
+            RowCoordinates::Added { new_line } => (false, new_line - hunk.new_lines.start),
+            RowCoordinates::Context { .. } => return LineComparison::default(),
+        };
+        let counterpart = result.pairs.iter().find_map(|pair| {
+            if removed {
+                (pair.old == offset).then_some(hunk.new_lines.start + pair.new)
+            } else {
+                (pair.new == offset).then_some(hunk.old_lines.start + pair.old)
             }
+        });
+        let (spans, fallback) = match &result.emphasis {
+            IntralineResult::LineStyle(reason) => (Vec::new(), Some(*reason)),
+            IntralineResult::Emphasis { old, new } => {
+                let side = if removed { old } else { new };
+                (side[offset].clone(), None)
+            }
+        };
+        let inline = (*inline && counterpart.is_some()).then(|| {
+            if removed {
+                Vec::new()
+            } else {
+                result.removal[offset].clone()
+            }
+        });
+        let whole_line_change = self.syntax_pair.as_ref().is_some_and(|[before, after]| {
+            let (syntax, lines, opposite) = if removed {
+                (before, &hunk.old_lines, &hunk.new_lines)
+            } else {
+                (after, &hunk.new_lines, &hunk.old_lines)
+            };
+            opposite.is_empty()
+                && syntax
+                    .delimiter_owner(lines.start + offset)
+                    .is_some_and(|owner| {
+                        lines.contains(&owner.start.0) && lines.contains(&owner.end.0)
+                    })
+        });
+        LineComparison {
+            whole_line_change,
+            structural: None,
+            counterpart,
+            spans,
+            fallback,
+            inline,
         }
     }
 
@@ -1084,15 +1266,4 @@ fn line_range(content: &[u8], start: usize) -> (Range<usize>, usize) {
         }
     }
     (start..text_end, end)
-}
-
-fn display_lines(content: &str) -> Vec<&str> {
-    let mut line = Vec::new();
-    let mut position = 0;
-    while position < content.len() {
-        let (range, next) = line_range(content.as_bytes(), position);
-        line.push(&content[range]);
-        position = next;
-    }
-    line
 }

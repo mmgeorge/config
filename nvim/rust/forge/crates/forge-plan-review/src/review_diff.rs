@@ -313,8 +313,7 @@ impl FileDiff {
                     text: "...".into(),
                     source: forge_diff::display::DisplaySource::Gap,
                     raw_id: None,
-                    emphasis: Vec::new(),
-                    emphasis_fallback: None,
+                    comparison: Default::default(),
                 });
             }
             let coordinate = SourceCoordinate {
@@ -327,8 +326,7 @@ impl FileDiff {
                 text: lines[line].into(),
                 source: forge_diff::display::DisplaySource::Context(coordinate),
                 raw_id: None,
-                emphasis: Vec::new(),
-                emphasis_fallback: None,
+                comparison: Default::default(),
             });
             previous = Some(line);
         }
@@ -487,8 +485,7 @@ impl FileDiff {
                                     byte_column: 0,
                                 }),
                                 raw_id: None,
-                                emphasis: Vec::new(),
-                                emphasis_fallback: None,
+                                comparison: Default::default(),
                             },
                             line < range.start + top,
                         );
@@ -533,8 +530,7 @@ impl FileDiff {
                             text: String::new(),
                             source: DisplaySource::Gap,
                             raw_id: None,
-                            emphasis: Vec::new(),
-                            emphasis_fallback: None,
+                            comparison: Default::default(),
                         });
                     }
                     expanded.control.insert(index, control);

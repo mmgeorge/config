@@ -715,15 +715,12 @@ impl SelectionVersion {
                         .or_default()
                         .include(raw, declaration.as_deref()),
                     SelectionUnit::Line => {
-                        if let Some(&(hunk, coordinate)) = source.changed_row.get(block) {
+                        if let Some(row) = source.changed_row.get(block) {
                             ensure!(
-                                position.row == 0 && raw.contains(&hunk),
+                                position.row == 0 && raw.contains(&row.hunk),
                                 "selected line differs from its raw hunk"
                             );
-                            selected
-                                .entry(*file)
-                                .or_default()
-                                .include_line(hunk, coordinate);
+                            selected.entry(*file).or_default().include_line(row);
                         }
                     }
                 }

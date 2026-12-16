@@ -305,6 +305,8 @@ enum StatusRequest {
     Local {
         document: DocumentId,
         filename: PathBuf,
+        #[serde(default)]
+        diff_view: forge_diff_view::view::DiffViewOptions,
     },
     Comparison {
         document: DocumentId,
@@ -322,6 +324,8 @@ enum StatusRequest {
     Open {
         document: DocumentId,
         workspace: PathBuf,
+        #[serde(default)]
+        diff_view: forge_diff_view::view::DiffViewOptions,
     },
     Snapshot {
         document: DocumentId,
@@ -945,14 +949,21 @@ impl HostRouter {
                             },
                         )?
                     }
-                    StatusRequest::Local { document, filename } => {
+                    StatusRequest::Local {
+                        document,
+                        filename,
+                        diff_view,
+                    } => {
                         ensure!(
                             filename.is_absolute(),
                             "local diff requires an absolute file path"
                         );
                         Response::success(
                             request.id,
-                            self.host.status.open_local(document, filename).await?,
+                            self.host
+                                .status
+                                .open_local_with_view(document, filename, diff_view)
+                                .await?,
                         )?
                     }
                     StatusRequest::Comparison {
@@ -996,11 +1007,12 @@ impl HostRouter {
                     StatusRequest::Open {
                         document,
                         workspace,
+                        diff_view,
                     } => {
                         let (snapshot, timing) = self
                             .host
                             .status
-                            .open_with_timing(document, workspace)
+                            .open_with_view(document, workspace, diff_view)
                             .await?;
                         let target = snapshot.document.clone();
                         let delivery = sink.clone();
