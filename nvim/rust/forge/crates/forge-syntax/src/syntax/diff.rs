@@ -105,9 +105,8 @@ impl ParsedSource {
         Some(first..first + content.trim().len())
     }
 
-    // Only a contiguous run of standalone comments in the owner's sibling list
-    // can travel with it. Rust doc tokens can include the terminating newline.
-    fn leading_comments(&self, node: Node<'_>) -> Range<usize> {
+    /// Find contiguous standalone comment siblings at the owner's indentation.
+    pub(super) fn leading_comments(&self, node: Node<'_>) -> Range<usize> {
         let owner = node.start_position();
         let mut start = owner.row;
         let Some(indent) = self

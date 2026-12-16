@@ -11,6 +11,8 @@ pub struct SourceOutline {
     pub scope: Vec<SourceScope>,
     /// Recognized import statements, including multiline imports.
     pub import: Vec<Range<usize>>,
+    /// Import groups, including attached comments and blank lines between imports.
+    pub import_groups: Vec<Range<usize>>,
     /// Outer source extents of type aliases and interfaces, excluding executable classes.
     pub type_declarations: Vec<Range<usize>>,
 }
@@ -87,7 +89,18 @@ impl ParsedSource {
             };
             if let Some(import_node) = import_node.filter(|import| !import.has_error()) {
                 if complete_lines(import_node, source) {
-                    outline.import.push(extent(import_node));
+                    let rows = extent(import_node);
+                    let start = self.leading_comments(import_node).start;
+                    if let Some(group) = outline.import_groups.last_mut()
+                        && source_lines
+                            .get(group.end..start)
+                            .is_some_and(|gap| gap.iter().all(|line| line.trim().is_empty()))
+                    {
+                        group.end = rows.end;
+                    } else {
+                        outline.import_groups.push(start..rows.end);
+                    }
+                    outline.import.push(rows);
                 }
                 continue;
             }

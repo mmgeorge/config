@@ -2217,11 +2217,34 @@ async fn full_diff_marks_imports_on_both_sides_without_hiding_neighboring_code()
     assert!(!source_row(&rows, "const keep = 2").metadata.import_row);
     let rows = inline_frame(
         SyntaxLanguage::Rust,
-        "use crate::item;\nfn run() {}\n",
+        "// item dependency\nuse crate::item;\nfn run() {}\n",
         "fn run() {}\n",
     )
     .await;
     assert!(source_row(&rows, "use crate::item;").metadata.import_row);
+    assert!(source_row(&rows, "// item dependency").metadata.import_row);
+}
+
+#[tokio::test]
+async fn full_diff_groups_attached_import_comments_in_a_new_file() {
+    let rows = inline_frame(
+        SyntaxLanguage::Typescript,
+        "",
+        "// File header\n\n// esri\nimport './base'\n\n/* Utilities */\n// esri.core\nimport './core'\n\n// Public API\nexport const value = 1\n",
+    )
+    .await;
+    for text in ["// esri", "/* Utilities */", "// esri.core"] {
+        assert!(source_row(&rows, text).metadata.import_row, "{text}");
+    }
+    for text in ["// File header", "// Public API", "export const value = 1"] {
+        assert!(!source_row(&rows, text).metadata.import_row, "{text}");
+    }
+    let blank_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row.metadata.source_anchor.is_some() && row.text.row(0) == Some(""))
+        .map(|row| row.metadata.import_row)
+        .collect();
+    assert_eq!(blank_rows, [false, true, false]);
 }
 
 async fn inline_frame(

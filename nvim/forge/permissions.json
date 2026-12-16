@@ -462,6 +462,7 @@
       "wasm-tools *": "allow",
       "wc": "allow",
       "wc *": "allow",
+      "wezterm ls-fonts *": "allow",
       "where *": "allow",
       "whereis": "allow",
       "whereis *": "allow",

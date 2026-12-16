@@ -216,9 +216,9 @@ pub(crate) fn is_type_row(syntax: Option<&HighlightedSource>, row: usize) -> boo
     syntax.is_some_and(|syntax| in_ranges(&syntax.outline().type_declarations, row))
 }
 
-/// Check the displayed side's syntax import ranges.
+/// Check whether the displayed row belongs to an import group.
 pub(crate) fn is_import_row(syntax: &HighlightedSource, row: usize) -> bool {
-    in_ranges(&syntax.outline().import, row)
+    in_ranges(&syntax.outline().import_groups, row)
 }
 
 fn in_ranges(ranges: &[std::ops::Range<usize>], row: usize) -> bool {

@@ -3,8 +3,6 @@ use forge_syntax::syntax::HighlightedSource;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    Import,
-    Blank,
     Comment,
     EmptyComment,
     Rule,
@@ -15,12 +13,6 @@ fn classify(source: &HighlightedSource, row: usize) -> Kind {
     let Some(text) = source.source_row(row).map(str::trim) else {
         return Kind::Other;
     };
-    if crate::source_filter::is_import_row(source, row) {
-        return Kind::Import;
-    }
-    if text.is_empty() {
-        return Kind::Blank;
-    }
     if text.starts_with("//")
         && source
             .captures_intersecting_rows(row, row + 1)
@@ -38,7 +30,7 @@ fn classify(source: &HighlightedSource, row: usize) -> Kind {
     Kind::Other
 }
 
-/// Classify one contiguous run of import and comment rows at a time.
+/// Detect decorative banners in one run of line comments at a time.
 #[derive(Default)]
 pub(crate) struct OutlineRun {
     start: usize,
@@ -48,11 +40,12 @@ pub(crate) struct OutlineRun {
 impl OutlineRun {
     /// Get import visibility and decorative-banner suppression for a source row.
     pub(crate) fn flags(&mut self, source: &HighlightedSource, row: usize) -> (bool, bool) {
+        let import = crate::source_filter::is_import_row(source, row);
         if let Some(kind) = row.checked_sub(self.start).and_then(|i| self.kinds.get(i)) {
-            return (*kind == Kind::Import, *kind == Kind::Rule);
+            return (import, *kind == Kind::Rule);
         }
         if classify(source, row) == Kind::Other {
-            return (false, false);
+            return (import, false);
         }
         let mut start = row;
         while start > 0 && classify(source, start - 1) != Kind::Other {
@@ -90,21 +83,10 @@ impl OutlineRun {
                 }
                 kinds[i] = Kind::Other;
             }
-            if matches!(kinds[i], Kind::Comment | Kind::Import | Kind::Blank) {
-                let run = kinds[i..]
-                    .iter()
-                    .take_while(|&&k| matches!(k, Kind::Import | Kind::Blank | Kind::Comment))
-                    .count();
-                if let Some(last) = kinds[i..i + run].iter().rposition(|&k| k == Kind::Import) {
-                    kinds[i..=i + last].fill(Kind::Import);
-                }
-                i += run;
-                continue;
-            }
             i += 1;
         }
         let kind = kinds[row - start];
-        (kind == Kind::Import, kind == Kind::Rule)
+        (import, kind == Kind::Rule)
     }
 }
 

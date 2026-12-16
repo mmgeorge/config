@@ -964,7 +964,7 @@ the TypeScript type alias containing a changed field.
 Classes and implementation blocks open by default so their changed members
 are visible. Methods, field initializers, and deleted declarations start
 collapsed. A collapsed heading shows its signature without a body or change count.
-Full and Semantic views hide recognized imports by default. Semantic view also omits decorative section banners.
+Full and Semantic views hide recognized imports, their attached comments, and blank lines between them by default. Use `<leader>i` to show them together. A blank line between a comment and an import leaves the comment visible. Semantic view also omits decorative section banners.
 Press `<leader>i` to see import lines in their source positions, without an extra heading.
 Unfold the declaration to
 read its source diff. TypeScript classes start open, with method headings at

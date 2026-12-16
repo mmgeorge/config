@@ -166,3 +166,7 @@ knip
 unviewed
 
 fg
+
+cascadia
+
+unsplit
