@@ -234,6 +234,11 @@ of a branch name. Filtering to one file does not create a separate thread.
 Press `S` on a file heading to mark the file viewed, or on a changed line in
 Normal mode to mark its hunk. To mark only some lines, select them with `V`
 and press `S`. Press `U` in **Viewed Changes** to move the selection back.
+On a file heading, both commands keep the cursor in the same column when
+advancing to another file, or at the end of the heading if it is shorter.
+These buffer-local shortcuts run without waiting for longer global mappings
+such as `Sa`. Forge still waits for the next key when a shortcut starts another
+configured command or uses the shared `o` prefix.
 A partially viewed file appears in both sections. Reopening the same comparison
 restores its review progress, including after a Neovim restart. If a file's
 saved contents or mode have changed, it reopens as unviewed. Changing review marks

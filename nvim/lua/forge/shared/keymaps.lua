@@ -51,6 +51,7 @@ end
 ---@field prior table
 ---@field command string
 ---@field active boolean
+---@field nowait boolean
 ---@field desc string
 
 ---@class ForgeCommandBindings
@@ -75,6 +76,21 @@ function M.bind_commands(buf, group, specs, handlers, options)
       end
     end
   end
+  local prefixes = {}
+  if group == "status" then
+    -- Keep global o shortcuts available even when installed after this view opens.
+    prefixes.n = { o = true }
+    for _, binding in ipairs(owner.binding) do
+      local modes = binding.spec.modes
+      for _, mode in ipairs(type(modes) == "table" and modes or { modes or "n" }) do
+        prefixes[mode] = prefixes[mode] or {}
+        for _, key in ipairs(binding.keys) do
+          local sequence = vim.keycode(key)
+          for i = 1, #sequence - 1 do prefixes[mode][sequence:sub(1, i)] = true end
+        end
+      end
+    end
+  end
   for _, binding in ipairs(owner.binding) do
     local spec = binding.spec
     local modes = type(spec.modes) == "table" and spec.modes or { spec.modes or "n" }
@@ -83,9 +99,10 @@ function M.bind_commands(buf, group, specs, handlers, options)
         local prior = vim.api.nvim_buf_call(buf, function() return vim.fn.maparg(key, mode, false, true) end)
         local handle = handlers[spec.id]
         local mapping = { key = key, mode = mode, callback = options.pass_key and function() handle(key) end or handle, prior = prior,
-          command = spec.id, active = true, desc = spec.desc }
+          command = spec.id, active = true, desc = spec.desc,
+          nowait = prefixes[mode] ~= nil and not prefixes[mode][vim.keycode(key)] }
         owner.mapping[#owner.mapping + 1] = mapping
-        vim.keymap.set(mode, key, mapping.callback, { buffer = buf, silent = true,
+        vim.keymap.set(mode, key, mapping.callback, { buffer = buf, silent = true, nowait = mapping.nowait,
           desc = spec.desc })
       end
     end

@@ -360,7 +360,7 @@ function M.attach(session, options)
       if mapping.active ~= active then
         if active then
           vim.keymap.set(mapping.mode, mapping.key, mapping.callback, { buffer = session.buffer,
-            silent = true, desc = mapping.desc })
+            silent = true, nowait = mapping.nowait, desc = mapping.desc })
         else
           local current = vim.fn.maparg(mapping.key, mapping.mode, false, true)
           if current.buffer == 1 and current.callback == mapping.callback then

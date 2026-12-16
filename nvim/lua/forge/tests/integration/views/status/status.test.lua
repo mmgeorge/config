@@ -2784,6 +2784,11 @@ end
 
 T["a global shortcut installed after BranchDiff opens can share its local prefix"] = function()
   local state, _, go = review_status("unstaged", nil, true)
+  for _, key in ipairs({ "S", "U", "J" }) do
+    for _, mode in ipairs({ "n", "x" }) do
+      eq(vim.fn.maparg(key, mode, false, true).nowait, 1)
+    end
+  end
   require("plugins.github")[1].init()
   local opened_from
   stub(package.loaded, "github.pickers", { reviews = function() opened_from = vim.api.nvim_get_current_buf() end })
@@ -4082,7 +4087,7 @@ T["moving an expanded branch file retains its body and advances to the next file
   wait_until(function() return replica.file[1].record.section == "staged" end, "review move did not publish")
   eq(replica.file[1].body == body, true)
   eq(buffer.find_row(replica.buffer, "Unviewed Changes (3):") ~= nil, true)
-  eq(vim.api.nvim_get_current_line(), "Modified B.txt")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "Modified B.txt", 1 })
 end
 
 T["branch review marks just the Visual selection unviewed"] = function()

@@ -258,6 +258,9 @@ local function target(session, old, cache, command, inward)
   end
   local map, heading = rows.match(session, old, cache)
   if not map then
+    if heading.file and command and not command.lines and command.last.kind == "file" then
+      return { row = heading.row }, heading.file == old.file
+    end
     if heading.file == old.file and not old.item and not command then
       return { row = heading.row }, true
     end
