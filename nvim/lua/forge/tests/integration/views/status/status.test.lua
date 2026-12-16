@@ -3043,21 +3043,28 @@ T["visual selections quote only selected deletion bytes and W keeps the gutter"]
   eq(render.locate(state.replica, row, #"a = <inline>run(α").position.column, #"a = run(")
 end
 
-T["Enter distinguishes both sides of the inline marker at the same source column"] = function()
-  for _, removed in ipairs({ true, false }) do
-    local state, take, go = review_status("unstaged", nil, true)
-    local delivery = review_body(state.document, 1, { "a = run()" })
-    local meta = delivery.snapshot.block[1].metadata
-    meta.extraction_target = { block = "helper", position = { row = 0, column = 0 } }
-    meta.gutter = { { position = { row = 0, column = 4 }, priority = 101,
-      chunk = { { text = "<inline>", capture = "ForgeInlineRemovedText" } } } }
-    eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
-    go("a = ", removed and 6 or 12)
-    keymap.invoke("<CR>")
-    local input = take("open_target").spec.params.input
-    eq(input.action, removed and "open_removed" or "open")
-    eq(input.location.position.column, 4)
+T["Enter and dot on the inline marker jump to the extracted helper"] = function()
+  local state, take, go = review_status("unstaged", nil, true)
+  local helper = "private run() {"
+  local delivery = review_body(state.document, 1, { "a = run()", helper })
+  local meta = delivery.snapshot.block[1].metadata
+  meta.extraction_target = { block = delivery.snapshot.block[2].id, position = { row = 0, column = 0 } }
+  meta.gutter = { { position = { row = 0, column = 4 }, priority = 101,
+    chunk = { { text = "<inline>", capture = "ForgeInlineRemovedText" } } } }
+  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  for _, key in ipairs({ "<CR>", "." }) do
+    go("a = ", 6)
+    keymap.invoke(key)
+    eq(vim.api.nvim_get_current_line(), helper)
+    keymap.feed("<C-o>")
+    eq(vim.api.nvim_win_get_cursor(0)[2], 6)
+    eq(vim.api.nvim_get_current_line(), "a = <inline>run()")
   end
+  go("a = ", 12)
+  keymap.invoke("<CR>")
+  local input = take("open_target").spec.params.input
+  eq(input.action, "open")
+  eq(input.location.position.column, 4)
 end
 
 T["modification filters keep both halves together across source blocks"] = function()

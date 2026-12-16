@@ -1135,10 +1135,9 @@ function M.action(state, action, visual)
       source_control(state, view_for(state, window), call, action)
       return true
     end
-    if located and located.removal then
-      removed_offset = link and 0 or cursor[2] - located.removal.first
-    end
-    if type(link) == "table" and (action == "goto_extraction" or not anchor) then
+    local removal = located and located.removal
+    if type(link) == "table" and (action == "goto_extraction" or not anchor
+      or removal and removal.text == "<inline>") then
       if file.body.block[link.block] then
         reveal_extraction(state, window, location, link, file.body.revision)
       else
@@ -1149,6 +1148,9 @@ function M.action(state, action, visual)
     elseif action == "goto_extraction" then
       notice("No extracted helper on this line")
       return
+    end
+    if removal then
+      removed_offset = link and 0 or cursor[2] - removal.first
     end
     if located and located.location and located.location.kind == "stash" then
       M.stash_action(state, "stash_activate", false)

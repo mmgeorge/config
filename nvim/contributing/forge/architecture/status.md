@@ -425,7 +425,8 @@ Staging an already-staged selection, or unstaging an already-unstaged selection,
 The editor reads the default-on **Detect extractions** preference when
 opening Status and BranchDiff. Tab toggles the original block on a linked
 call. Each expanded deletion points to its call so Tab can collapse it.
-Enter or `.` on the extraction label follows its return link.
+Enter or `.` on the `<inline>` marker follows the call's link to the extracted
+function's name. On the extraction label, those keys follow its return link.
 Navigation requests missing pages while the same origin, generation,
 window and cursor remain current. A selection snapshot retains the raw hunks
 for collapsed calls, including an independently deleted attached comment.

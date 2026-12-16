@@ -830,9 +830,10 @@ The controls apply to the owning document across its windows.
 | `<leader>t` | Type aliases and interfaces | Show / Hide |
 
 Change categories, comments and types start visible. Semantic view filters by
-declaration, keeping enclosing headings for visible members. Full view filters
-inline insertions as additions and inline deletions as removals. A substitution
-counts as a modification. Hiding comments leaves code with trailing comments visible.
+declaration, keeping enclosing headings for visible members. In Full view,
+token edits on paired lines count as modifications. Unpaired inline insertions
+and deletions count as additions and removals. Hiding comments leaves code with
+trailing comments visible.
 These display filters do not alter the files or Git index.
 
 **Tree-sitter diff** in `/config` → **System** → **Display** sets the default
@@ -840,6 +841,8 @@ for new Status and BranchDiff documents. It starts on. Press `<leader>u`
 to switch the current document and its linked comparisons without
 changing the default. The control works in Full and expanded Semantic bodies.
 Use line matching to inspect formatting alongside content changes.
+Structural context includes the binding declaration above changed properties
+of a JavaScript, TypeScript or TSX object literal.
 
 **Hide rename references** starts on in the same Display settings. In
 Full / All Tree-sitter diffs for TypeScript, TSX and Rust, Forge highlights
@@ -858,9 +861,10 @@ stay available even when the only change is a comma.
 **Detect extractions** starts on in the same settings. In Full / All with
 Tree-sitter enabled, Status and BranchDiff can recognize a multiline initializer
 that moved into a new helper in the same Rust, TypeScript, TSX or JavaScript file.
-A struck-through `<inline>` marks the old expression. Press `gd` on the call to
-jump to the helper. Forge compares the moved body there and highlights new
-statements as additions. A selectable label such as `↳ extracted L143–153`
+A struck-through `<inline>` marks the old expression. Press Enter or `.` on
+the marker, or `gd` on the call, to jump to the helper's name. Forge compares the moved
+body there and highlights new statements as additions. A selectable label such
+as `↳ extracted L143–153`
 starts in the gutter above the helper and its documentation. It uses the same colors and
 cursor highlight as an expandable gap. Press `.` or Enter on the label to
 return to the call or the first line of the expanded original.
@@ -904,8 +908,9 @@ establish a correspondence, Forge highlights changed text in lines that share
 a recognizable name or enough words in order. An extra insertion or deletion
 can shift the matching line. Ambiguous matches keep just their line backgrounds.
 In Status with Full view and All visibility, a matched pair appears once at
-the new line's position. Content substitutions use a yellow `~` row with both line numbers. Red
-struck-through text shows what disappeared and green marks what replaced it.
+the new line's position. Content edits, including token insertions and deletions,
+use a yellow `~` row with both line numbers. Red struck-through text shows what
+disappeared and green marks added text.
 In Status and BranchDiff, search and selection include the struck-through text.
 Enter on that text opens the old source. Enter on the current text opens the
 new source. Copies made with `v`, `V`, or `W` wrap the selected deletion in

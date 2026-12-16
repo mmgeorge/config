@@ -1,5 +1,6 @@
 //! Syntax evidence for a newly introduced helper replacing an inline initializer.
 use super::{DiffUnit, ParsedSource, SyntaxLanguage};
+use crate::source::{SourceCoordinate, SourceSide};
 use std::{collections::HashMap, ops::Range};
 use tree_sitter::Node;
 
@@ -9,6 +10,7 @@ pub struct ExtractionCandidate<'a> {
     pub expression: Range<usize>,
     pub original_column: usize,
     pub destination: DiffUnit<'a>,
+    pub destination_name: SourceCoordinate,
     pub arguments: HashMap<&'a str, &'a str>,
 }
 
@@ -250,12 +252,18 @@ impl ParsedSource {
                 let call_line = after.statement_lines(statement)?.start;
                 self.statement_lines(original)?;
                 after.statement_lines(method)?;
+                let name = method.child_by_field_name("name")?.start_position();
                 Some(ExtractionCandidate {
                     original: self.diff_units(original.byte_range())?.pop()?,
                     call: call_line,
                     expression: call.start_position().column..call.end_position().column,
                     original_column: previous.start_position().column,
                     destination: after.diff_units(method.byte_range())?.pop()?,
+                    destination_name: SourceCoordinate {
+                        side: SourceSide::New,
+                        line: name.row,
+                        byte_column: name.column,
+                    },
                     arguments,
                 })
             })

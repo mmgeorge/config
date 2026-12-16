@@ -2,6 +2,7 @@
 use crate::intraline::{InlineRemoval, IntralinePolicy, LineComparison};
 use crate::raw::{RawDiff, RawHunkId};
 use crate::structural::{Change, StructuralRow};
+use forge_syntax::source::SourceCoordinate;
 use forge_syntax::syntax::{DiffToken, ExtractionCandidate, HighlightedSource};
 use imara_diff::{Algorithm, Diff, InternedInput};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,6 +17,8 @@ pub struct Extraction {
     /// First documentation line, or the signature when there is no comment.
     pub heading: usize,
     pub destination: Range<usize>,
+    /// Start of the extracted function's identifier.
+    pub destination_name: SourceCoordinate,
     pub edits: Vec<RawHunkId>,
     pub replacement: LineComparison,
     pub moved: BTreeMap<usize, LineComparison>,
@@ -60,6 +63,7 @@ fn align(
         expression,
         original_column,
         destination,
+        destination_name,
         arguments,
     } = candidate;
     let find = |line| {
@@ -312,6 +316,7 @@ fn align(
         call,
         heading,
         destination: destination.lines,
+        destination_name,
         edits,
         replacement,
         moved,

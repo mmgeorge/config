@@ -1044,8 +1044,8 @@ an ordinary preview. The closed projection maps the selected rows back to
 their authored bytes. Expansion uses the full block. Saved projections make
 the same selection within the response prefix already loaded for the page.
 
-The main chat prompt points to the short `forge-diffs` skill for showing
-examples and explaining specific changes. Review threads skip that guidance.
+The shared system prompt describes illustrative and linked diff fences for
+main chat. Review threads skip that guidance.
 Populated `diff` and `diff:language` fences use DiffView's change captures
 and intraline matcher. Typed fences send the source on each side to the
 Markdown syntax worker. Illustrative fences render exclusively from authored text.

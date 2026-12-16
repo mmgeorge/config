@@ -507,15 +507,16 @@ fn inline_number(
         RowChange::Removed if delimiters(&display.text) => Some("ForgeInlineDeleteLineNr"),
         RowChange::Modified => {
             let removed = display.comparison.inline.as_ref()?;
-            let spans = &display.comparison.spans;
-            let mut changed = spans
+            let mut changed = display
+                .comparison
+                .spans
                 .iter()
                 .filter_map(|range| display.text.get(range.clone()))
                 .chain(removed.iter().map(|part| part.text.as_str()));
             let has_tokens = changed.clone().any(|part| !part.trim().is_empty());
             // Preserve explicit indentation changes in the line-based view.
             let inline_only = if has_tokens {
-                removed.is_empty() || spans.is_empty() || changed.all(delimiters)
+                changed.all(delimiters)
             } else {
                 display.text.trim().is_empty()
             };
@@ -545,6 +546,12 @@ pub fn append_display_row(
                 Change::Removed => RowChange::Removed,
                 Change::Added => RowChange::Added,
                 Change::Substitution => RowChange::Modified,
+                Change::Insertion | Change::Deletion
+                    if display.old_coordinate().is_some()
+                        && display.new_coordinate().is_some() =>
+                {
+                    RowChange::Modified
+                }
                 Change::Preserved | Change::Insertion | Change::Deletion => RowChange::Context,
             };
             (style, RowChange::Added.style().3)

@@ -1318,9 +1318,13 @@ impl SourceDiffProjection {
                 if let Some(link) = original {
                     rendered.metadata.extraction_target = Some(call_anchor(link));
                 } else if let Some(link) = call {
+                    let name = link.destination_name;
                     rendered.metadata.extraction_target = Some(BlockAnchor {
-                        block: BlockId(format!("{prefix}:source:none:{}", link.destination.start)),
-                        position: TextPosition { row: 0, column: 0 },
+                        block: BlockId(format!("{prefix}:source:none:{}", name.line)),
+                        position: TextPosition {
+                            row: 0,
+                            column: name.byte_column,
+                        },
                     });
                 }
                 if let Some(link) = links.iter().find(|link| Some(link.heading) == line) {

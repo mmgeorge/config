@@ -239,10 +239,9 @@ async fn extraction_is_optional_reversible_and_page_independent() {
     assert_eq!(group[0].metadata.gutter[0].chunk[0].text, "  ");
     assert_eq!(group[0].text.row(0), Some("↳ extracted L2–5"));
     assert_eq!(group[2].text.row(0), Some("function prepare(input) {"));
-    assert_eq!(
-        call.metadata.extraction_target.as_ref().unwrap().block,
-        group[2].id
-    );
+    let destination = call.metadata.extraction_target.as_ref().unwrap();
+    assert_eq!(destination.block, group[2].id);
+    assert_eq!(destination.position.column, "function ".len());
     let origin = group[0].metadata.extraction_target.as_ref().unwrap();
     assert_eq!(origin.block, call.id);
     assert_eq!(origin.position, marker.position);
@@ -1635,6 +1634,26 @@ async fn structural_destructuring_preserves_identifiers_in_the_result() {
 }
 
 #[tokio::test]
+async fn meaningful_one_sided_edits_mark_the_existing_row_modified() {
+    let old = "for (const { warehouse, slot, route } of candidates()) {\n  visit(warehouse, slot, route)\n}\n";
+    let new = old.replace("slot, route }", "slot, route, departures }");
+    for (before, after, added) in [(old, new.as_str(), true), (new.as_str(), old, false)] {
+        let frame = inline_frame(SyntaxLanguage::Typescript, before, after).await;
+        let row = source_row(&frame, after.lines().next().unwrap());
+        assert_eq!(row.metadata.gutter[0].chunk[4].text, "~");
+        assert!(
+            row.metadata
+                .decoration
+                .iter()
+                .any(|mark| mark.capture == "ForgeModifyBg")
+        );
+        let (removed, inserted) = inline_changes(row);
+        let changed = if added { inserted } else { removed };
+        assert!(changed.iter().any(|text| text.contains("departures")));
+    }
+}
+
+#[tokio::test]
 async fn delimiter_substitutions_are_quiet_but_operator_substitutions_are_modified() {
     use forge_diff_view::source_projection::SourceDiffProjection;
     let old = "const value = [item]\nconst ready = count > 1\n";
@@ -2581,6 +2600,16 @@ fn function(header: &str, binding: &str) -> Vec<String> {
     source.push("    return value_44;".into());
     source.push("}".into());
     source
+}
+
+#[tokio::test]
+async fn object_property_changes_keep_the_binding_as_context() {
+    let old = "const returnPolicy: Record<ReturnReason, ReturnPolicy> = {\n  unwanted: { days: 30, fee: retailRestockingFee },\n  damaged: { days: 14, fee: () => 0 },\n  incorrect: { days: 60, fee: () => 0 },\n}\n";
+    let new = "const returnPolicy: Record<ReturnReason, ReturnPolicy> = {\n  damaged: { days: 21, fee: () => 0 },\n  unwanted: { days: 30, fee: retailRestockingFee },\n  incorrect: { days: 45, fee: () => 0 },\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let mut cursor = DisplayCursor::new(diff, 3).with_syntax_context(Some(&before), Some(&after));
+    let rows = drain(&mut cursor, 1);
+    assert_eq!(rows.first().map(|row| row.text.as_str()), new.lines().next());
 }
 
 #[tokio::test]

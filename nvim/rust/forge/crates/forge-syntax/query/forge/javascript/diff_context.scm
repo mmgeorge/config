@@ -7,8 +7,8 @@
 (method_definition
   name: (property_identifier) @scope.name) @scope
 
-; Arrow function assigned to variable: const foo = () => {}
+; Bindings with an arrow function or object initializer
 (lexical_declaration
   (variable_declarator
     name: (identifier) @scope.name
-    value: (arrow_function))) @scope
+    value: [(arrow_function) (object)])) @scope
