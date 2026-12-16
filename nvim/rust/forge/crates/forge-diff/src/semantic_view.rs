@@ -168,8 +168,11 @@ impl SourceComparison {
             }
         }
         let mut change = Vec::new();
+        let touched_old = before.touched_declarations(diff.hunks().iter().map(|h| h.old_lines.clone()));
+        let touched_new = after.touched_declarations(diff.hunks().iter().map(|h| h.new_lines.clone()));
         for (index, paired) in paired_old.into_iter().enumerate() {
             if !before.semantic[index]
+                || !(touched_old[index] || paired.is_some_and(|next| touched_new[next]))
                 || occurrence[before.identity[index].as_str()]
                     .iter()
                     .any(|count| *count > 1)
@@ -188,6 +191,7 @@ impl SourceComparison {
         for (index, paired) in paired_new.into_iter().enumerate() {
             if !paired
                 && after.semantic[index]
+                && touched_new[index]
                 && occurrence[after.identity[index].as_str()]
                     .iter()
                     .all(|count| *count <= 1)
@@ -360,6 +364,21 @@ impl DeclarationInventory {
         }
     }
 
+    fn touched_declarations(&self, edits: impl Iterator<Item = Range<usize>>) -> Vec<bool> {
+        let mut touched = vec![false; self.declaration.len()];
+        for line in edits.flatten() {
+            let mut owner = self.row_owner.get(line).copied().flatten();
+            while let Some(index) = owner {
+                if touched[index] {
+                    break;
+                }
+                touched[index] = true;
+                owner = self.declaration[index].parent;
+            }
+        }
+        touched
+    }
+
     fn visible_edit(&self, diff: &RawDiff, index: usize, old_side: bool, owner: usize) -> bool {
         if self.private_scope[owner] {
             return false;
@@ -432,8 +451,11 @@ fn row_owners(
                     let extent = &declaration[*index].source_bytes;
                     let prefix_end = extent.start.saturating_sub(offset).min(content.len());
                     let suffix_start = extent.end.saturating_sub(offset).min(content.len());
+                    let suffix = content[suffix_start..].trim();
                     content[..prefix_end].trim().is_empty()
-                        && content[suffix_start..].trim().is_empty()
+                        && (suffix.is_empty()
+                            || declaration[*index].role == forge_syntax::syntax::SourceDeclarationRole::Field
+                                && matches!(suffix, ";" | ","))
                 }),
         );
         offset += content.len();

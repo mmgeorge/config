@@ -275,6 +275,30 @@ impl ParsedSource {
             .then_some((start.row, start.column)..(end.row, end.column))
     }
 
+    /// Find the actual opening token paired with the first closer on a punctuation-only row.
+    pub fn matching_opener_line(&self, row: usize) -> Option<usize> {
+        let line = self.source_row(row)?;
+        let text = line.trim_start();
+        let opener = match text.as_bytes().first()? {
+            b'}' => b'{',
+            b')' => b'(',
+            b']' => b'[',
+            _ => return None,
+        };
+        if !delimiters_only(text) { return None; }
+        let offset = self.line[row] + line.len() - text.len();
+        let token = self.root_node().descendant_for_byte_range(offset, offset + 1)?;
+        if token.is_named() || token.byte_range() != (offset..offset + 1) { return None; }
+        let mut sibling = token.prev_sibling();
+        while let Some(node) = sibling {
+            if !node.is_named() && !node.is_missing() && self.source().bytes()[node.byte_range()] == [opener] {
+                return Some(node.start_position().row);
+            }
+            sibling = node.prev_sibling();
+        }
+        None
+    }
+
     pub(super) fn statement_lines(&self, node: Node<'_>) -> Option<Range<usize>> {
         let first = node.start_position();
         let last = node.end_position();

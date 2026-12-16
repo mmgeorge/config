@@ -925,7 +925,7 @@ function M.drain_diff_controls(state)
     or state.resizing or state.refresh_pending
     or state.host_lost or state.rebinding or operation_busy(state) or not state.view_ready or not state.replica
     or not state.local_comment_view and editable.suspend_generated_text(state.replica.editable) then return false end
-  for _, action in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
+  for _, action in ipairs(diff_view.controls) do
     if state.diff_controls[action] then
       state.diff_controls[action] = false
       if M.activate(state, action) then return true end
@@ -2260,6 +2260,7 @@ function M.open(options)
           or not M.activate(state, diff_view.gap_action(gap), nil, location, done) then done(false) end
       end,
       before_toggle = function(id, opening) return toggle_file(state, id, opening) end,
+      filter_source = function(action) M.toggle_diff(state, action) return true end,
       changed = function(identity, closed)
         local cursor = vim.api.nvim_win_get_cursor(state.window)
         local location = buffer.locate(state.replica, cursor[1] - 1, cursor[2])

@@ -1,8 +1,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::{ParsedSource, SyntaxLanguage};
-use tree_sitter::Node;
+use super::ParsedSource;
+use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
 /// Source-line regions used to select excerpts from an exact parsed source.
 #[derive(Clone, Debug, Default)]
@@ -48,62 +48,10 @@ impl ParsedSource {
         let tree = &self.tree;
         let source = self.source().text();
         let source_lines: Vec<_> = source.lines().collect();
+        self.collect_filter_ranges(&mut outline, &source_lines);
         let mut pending = vec![tree.root_node()];
         while let Some(node) = pending.pop() {
             let kind = node.kind();
-            if matches!(
-                kind,
-                "type_alias_declaration"
-                    | "interface_declaration"
-                    | "type_item"
-                    | "trait_item"
-                    | "interface_declaration_statement"
-            ) {
-                let mut range = extent(node);
-                range.start = declaration_prefix(node, source).start_position().row;
-                if outline
-                    .type_declarations
-                    .last()
-                    .is_none_or(|outer| outer.end <= range.start)
-                {
-                    outline.type_declarations.push(range);
-                }
-            }
-            let import = matches!(
-                kind,
-                "import_statement"
-                    | "import_from_statement"
-                    | "future_import_statement"
-                    | "import_declaration"
-                    | "import_header"
-                    | "import_alias"
-                    | "import_directive"
-                    | "use_declaration"
-                    | "using_directive"
-                    | "preproc_include"
-            );
-            let import_node = if import {
-                Some(node)
-            } else {
-                require_import(node, self.language(), source)
-            };
-            if let Some(import_node) = import_node.filter(|import| !import.has_error()) {
-                if complete_lines(import_node, source) {
-                    let rows = extent(import_node);
-                    let start = self.leading_comments(import_node).start;
-                    if let Some(group) = outline.import_groups.last_mut()
-                        && source_lines
-                            .get(group.end..start)
-                            .is_some_and(|gap| gap.iter().all(|line| line.trim().is_empty()))
-                    {
-                        group.end = rows.end;
-                    } else {
-                        outline.import_groups.push(start..rows.end);
-                    }
-                    outline.import.push(rows);
-                }
-                continue;
-            }
             if let Some(body) = node.child_by_field_name("body")
                 && let Some((declaration_node, name)) = declaration(node, source)
             {
@@ -155,6 +103,52 @@ impl ParsedSource {
             pending.extend(children.into_iter().rev());
         }
         outline
+    }
+
+    fn collect_filter_ranges(&self, outline: &mut SourceOutline, lines: &[&str]) {
+        use super::language::{LanguageCapability, LanguageQueries};
+        let Some(query) = LanguageQueries::of(self.language()).get(LanguageCapability::DiffFilters) else {
+            return;
+        };
+        let source = self.source().text();
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query.query, self.root_node(), source.as_bytes());
+        while let Some(found) = matches.next() {
+            for capture in found.captures() {
+                let node = capture.node;
+                let import = match query.query.capture_names()[capture.index as usize] {
+                    "filter.type" => {
+                        let start = declaration_prefix(declaration_owner(node), source).start_position().row;
+                        if let Some(last) = outline.type_declarations.last_mut()
+                            && last.end > start
+                        {
+                            last.end = last.end.max(extent(node).end);
+                        } else {
+                            outline.type_declarations.push(start..extent(node).end);
+                        }
+                        continue;
+                    }
+                    "filter.import" => node,
+                    _ => continue,
+                };
+                if import.has_error() || !complete_lines(import, source) {
+                    continue;
+                }
+                let rows = extent(import);
+                if outline.import.last().is_some_and(|outer| outer.end > rows.start) {
+                    continue;
+                }
+                let start = self.leading_comments(import).start;
+                if let Some(group) = outline.import_groups.last_mut()
+                    && lines.get(group.end..start).is_some_and(|gap| gap.iter().all(|line| line.trim().is_empty()))
+                {
+                    group.end = rows.end;
+                } else {
+                    outline.import_groups.push(start..rows.end);
+                }
+                outline.import.push(rows);
+            }
+        }
     }
 }
 
@@ -344,37 +338,4 @@ fn complete_lines(node: Node<'_>, source: &str) -> bool {
         .map_or(source.len(), |position| end + position);
     source[line_start..start].trim().is_empty()
         && (source[..end].ends_with('\n') || source[end..line_end].trim().is_empty())
-}
-
-fn require_import<'tree>(
-    node: Node<'tree>,
-    language: SyntaxLanguage,
-    source: &str,
-) -> Option<Node<'tree>> {
-    if !matches!(
-        language,
-        SyntaxLanguage::Lua
-            | SyntaxLanguage::Javascript
-            | SyntaxLanguage::Typescript
-            | SyntaxLanguage::Tsx
-    ) || !matches!(node.kind(), "function_call" | "call_expression")
-        || node
-            .named_child(0)
-            .is_none_or(|name| source.get(name.byte_range()) != Some("require"))
-    {
-        return None;
-    }
-    let arguments = node.child_by_field_name("arguments")?;
-    if arguments.named_child_count() != 1 || arguments.named_child(0)?.kind() != "string" {
-        return None;
-    }
-    let (owner, _) = binding(node)?;
-    let mut ancestor = owner.parent();
-    while let Some(parent) = ancestor {
-        if parent.child_by_field_name("body").is_some() {
-            return None;
-        }
-        ancestor = parent.parent();
-    }
-    Some(owner)
 }

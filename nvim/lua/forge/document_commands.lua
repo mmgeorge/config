@@ -26,8 +26,7 @@ local function selected_rows(session, first, last)
   end
   local rows = vim.api.nvim_buf_get_lines(session.buffer, first - 1, last, true)
   for index, text in ipairs(rows) do
-    local location = session.decoration_location and session.decoration_location(first + index - 2)
-      or not session.decoration_location and session.sequence and buffer.locate(session, first + index - 2, 0)
+    local location = session.sequence and buffer.display_location(session, first + index - 2, 0)
     text = text:sub((location and location.display_indent or 0) + 1)
     rows[index] = text
     local node = location and session.sequence.node[location.block]
@@ -289,7 +288,10 @@ function M.attach(session, options)
     session.diff_filter_controls = true
     for _, filter in ipairs({ "imports", "adds", "deletes", "modified", "comments", "types" }) do
       local name = "toggle_" .. filter
-      handler[name] = handler[name] or function() buffer.toggle_diff_filter(session, filter) end
+      handler[name] = handler[name] or function()
+        if options.filter_source and options.filter_source(name) then return end
+        buffer.toggle_diff_filter(session, filter)
+      end
     end
   end
   local owner = { binding = {}, mapping = {}, window = {} }
@@ -301,8 +303,7 @@ function M.attach(session, options)
       local row = vim.api.nvim_win_get_cursor(0)[1] - 1
       -- A draft annotation can resolve to its preceding source for navigation.
       -- Only rows actually rendered by the source may activate a gap.
-      local location = session.decoration_location and session.decoration_location(row)
-        or not session.decoration_location and buffer.locate(session, row, 0)
+      local location = buffer.display_location(session, row, 0)
       if not location then return end
       id, relative = location.block, location.position.row
     end

@@ -1,5 +1,8 @@
 ; Later patterns override properties on the same declaration.
 
+([(function_declaration) (variable_declaration) (assignment_statement)
+  (field)] @annotate (#set! diff.outline))
+
 (function_declaration
   name: (_) @declaration.name
   body: (_)? @declaration.body

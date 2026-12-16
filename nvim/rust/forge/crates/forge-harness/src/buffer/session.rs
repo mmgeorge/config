@@ -7377,6 +7377,12 @@ mod tests {
                         TogglePresentation => "toggle_presentation",
                         DiffViewAction::ToggleContext => "toggle_context",
                         ToggleVisibility => "toggle_visibility",
+                        DiffViewAction::ToggleAdds => "toggle_adds",
+                        DiffViewAction::ToggleDeletes => "toggle_deletes",
+                        DiffViewAction::ToggleModified => "toggle_modified",
+                        DiffViewAction::ToggleComments => "toggle_comments",
+                        DiffViewAction::ToggleImports => "toggle_imports",
+                        DiffViewAction::ToggleTypes => "toggle_types",
                     }
                     .into(),
                     block: block.id.clone(),

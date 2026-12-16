@@ -5,6 +5,21 @@
     "revision": "42fc28ba918343ebfd5565147a42a26580579482"
   },
   "file": [
+    { "path": "query/forge/c/diff_filters.scm", "origin": "Forge", "sha256": "cc71a386a53c115d532e0b019b9787a8e1dece935c02a5d548fbe09f15c71d01" },
+    { "path": "query/forge/c_sharp/diff_filters.scm", "origin": "Forge", "sha256": "b883e0ab3413ee8718697870aa10997e907ce2daac73c9d8943400925c0cc9ea" },
+    { "path": "query/forge/cpp/diff_filters.scm", "origin": "Forge", "sha256": "e721d3ecb16a6bb63c84329693d5756b63e1aa3d3732f03631921bfa0d13d536" },
+    { "path": "query/forge/css/diff_filters.scm", "origin": "Forge", "sha256": "6523b4126d7e4f7416c3822e6f6efaad43ba3b48eb77fabd22bba6cf7d71d1f3" },
+    { "path": "query/forge/cue/diff_filters.scm", "origin": "Forge", "sha256": "1015590372ce0f92ac816478b32ba3c29b925f4e35cc0f369b5d1f797bd88def" },
+    { "path": "query/forge/ecma/diff_filters.scm", "origin": "Forge", "sha256": "9827579d4c969b786577763d73b83c5d44188b3f0a07df9da0ae30bfc680fd2e" },
+    { "path": "query/forge/glsl/diff_filters.scm", "origin": "Forge", "sha256": "e721d3ecb16a6bb63c84329693d5756b63e1aa3d3732f03631921bfa0d13d536" },
+    { "path": "query/forge/javascript/diff_filters.scm", "origin": "Forge", "sha256": "26f6b37dcbf96f3b8adb47665cc457275beb36cb79c138fb9e5c8f9e694eb37c" },
+    { "path": "query/forge/lua/diff_filters.scm", "origin": "Forge", "sha256": "e5b50df4d5cf29a38d6647c5e85fb861ae7b4bfb990e51cd591f4ba23c52050c" },
+    { "path": "query/forge/python/diff_filters.scm", "origin": "Forge", "sha256": "8c066e2e2bf9cb64c3e5c45416c36285f5b410a1fc92bc058dc5356780a45085" },
+    { "path": "query/forge/rust/diff_filters.scm", "origin": "Forge", "sha256": "8792317e47b5903c15b8f9e2efae0fff5a9009e8ef92525d6401ffac50859d76" },
+    { "path": "query/forge/slang/diff_filters.scm", "origin": "Forge", "sha256": "44098034abbb6617a7cc61b3fffac7ba55cf4b0499f6fb3d225b241555f66cb6" },
+    { "path": "query/forge/tsx/diff_filters.scm", "origin": "Forge", "sha256": "4005262cb792c982cc97218b384dbd4d41a1b8fdd08374a7c1e45ecf3cd49460" },
+    { "path": "query/forge/typescript/diff_filters.scm", "origin": "Forge", "sha256": "e40ff4c912c338ce9ce551d42b782c2f38c919e5f79e549f99c8d5408e3503ba" },
+    { "path": "query/forge/wgsl/diff_filters.scm", "origin": "Forge", "sha256": "d3e4f0f7b291627b0c01184caad3bec3fdcb075a374d2b38d80d59dbcd94eb81" },
     {
       "path": "query/upstream/cue/highlights.scm",
       "origin": "nvim-treesitter/queries/cue/highlights.scm",
@@ -323,17 +338,17 @@
     {
       "path": "query/forge/rust/declarations.scm",
       "origin": "Forge",
-      "sha256": "e00408de55c0732672572829250bdb0ae3d07696e83637a2b28aa06c0e0a7aa1"
+      "sha256": "d1fe68780f3cd0f128ca2866a7c1bb1c3de68c3c81ebad30b013e8ecc7a78b68"
     },
     {
       "path": "query/forge/lua/declarations.scm",
       "origin": "Forge",
-      "sha256": "e0eb1b6b9bc5fd0303ae6f24b22f82b9ba7849b0bdd5d5640d4dbbd77abe76c6"
+      "sha256": "c7902546c2467a6b79825049e5deecc37b3c3ad229ac4f646010f608cf587622"
     },
     {
       "path": "query/forge/ecma/declarations.scm",
       "origin": "Forge",
-      "sha256": "98d6b10b07b2f5ff2316748102cfdd06de34d39eacf503224f9f80f202d7db73"
+      "sha256": "620d3b3663be314c622da8add43bdbefc6cc85a619ae4d344c9c490cc928f213"
     },
     {
       "path": "query/forge/javascript/declarations.scm",
@@ -343,7 +358,7 @@
     {
       "path": "query/forge/typescript/declarations.scm",
       "origin": "Forge",
-      "sha256": "67f73d5cb4d3de9d1a54b5e31ca8bc9588c9bd5ad60ec8f87bedc983dc588b8f"
+      "sha256": "fc77bf2e2be22958983279e796f5263ceb118cff4a1ac7adb88d2770db9184cb"
     },
     {
       "path": "query/forge/tsx/declarations.scm",

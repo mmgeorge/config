@@ -428,6 +428,7 @@ async fn structural_details_survive_semantic_visibility_and_context_changes() {
             for presentation in [DiffPresentation::Semantic, DiffPresentation::Full] {
                 view = view
                     .into_reconfigured(DiffViewOptions {
+                        filters: None,
                         presentation,
                         visibility,
                         compact_context,
@@ -901,7 +902,7 @@ async fn semantic_decorated_class_preserves_spacing_and_each_heading_rows_change
         .replace("old();", "run();")
         .replace(
             "\n}\n",
-            "\n\n  /** Close it. */\n  close() { stop(); }\n}\n",
+            "\n  /**\n   * Close it.\n   */\n  close() { stop(); }\n}\n",
         );
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
     let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
@@ -928,10 +929,11 @@ async fn semantic_decorated_class_preserves_spacing_and_each_heading_rows_change
     );
     let doc_index = frame
         .iter()
-        .position(|b| b.text.row(0) == Some("  /** Close it. */"))
+        .position(|b| b.text.row(0) == Some("  /**"))
         .unwrap();
     let doc = &frame[doc_index];
     let spacer = &frame[doc_index - 1];
+    assert!(spacer.id.0.ends_with(":spacing"), "{spacer:?}");
     assert_eq!(spacer.text.row(0), Some(""));
     assert!(spacer.metadata.gutter.is_empty() && spacer.metadata.decoration.is_empty());
     assert!(
@@ -1003,9 +1005,10 @@ async fn expanded_method_shows_each_signature_once() {
         Ok(())
     })
     .unwrap();
-    view.declaration(&method, true, ChunkLimits::default())
+    view.declaration(&method, true, ChunkLimits { rows: 1, ..Default::default() })
         .unwrap();
     let frame = source_frame(&view);
+    assert!(!frame.iter().any(|row| row.id.0.ends_with(":more")));
     let signatures: Vec<_> = frame
         .iter()
         .flat_map(|b| b.text.wire_rows())
@@ -1053,12 +1056,68 @@ async fn deleted_declarations_precede_the_surviving_code_below_them() {
         let fold = &heading.metadata.fold[0];
         assert!(fold.closed && fold.collapsed_suffix.is_none());
     }
-    assert_eq!(text.matches("name: string").count(), 1, "{text}");
-    assert!(
-        text.find("interface Other").unwrap() < text.find("name: string").unwrap(),
-        "{text}"
-    );
+    assert!(!text.contains("name: string"), "{text}");
     assert!(!text.contains("\n…\n\n…"), "{text}");
+}
+
+#[tokio::test]
+async fn interface_property_edits_belong_to_the_collapsed_interface_in_both_directions() {
+    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    use forge_diff_view::presentation::RowChange;
+    let with = "export interface Chunk {\n  fileId: number;\n  value: string;\n}\n";
+    let without = "export interface Chunk {\n  value: string;\n}\n";
+    for (old, new, marker) in [
+        (with, without, RowChange::Modified),
+        (without, with, RowChange::Modified),
+        ("", with, RowChange::Added),
+        (with, "", RowChange::Removed),
+    ] {
+        let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+        let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+            .reconfigure(DiffViewOptions {
+                presentation: DiffPresentation::Semantic,
+                ..Default::default()
+            })
+            .unwrap();
+        view.demand(ChunkLimits::default()).unwrap();
+        let mut headings = Vec::new();
+        let blocks = view.render("source", |element, _| {
+            if let SourceDiffElement::Declaration(signature) = element {
+                headings.push((signature.identity.clone(), signature.change));
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(headings.len(), 1);
+        assert_eq!(headings[0].1, marker);
+        assert!(source_row(&blocks, "export interface Chunk;").metadata.fold[0].closed);
+        assert!(!blocks.iter().any(|b| b.text.wire_rows().iter().any(|s| s.contains("fileId"))));
+        view.declaration(&headings[0].0, true, ChunkLimits::default()).unwrap();
+        assert!(source_frame(&view).iter().any(|b| b.text.row(0) == Some("  fileId: number;")));
+    }
+}
+
+#[tokio::test]
+async fn semantic_outline_omits_neighbors_but_keeps_field_comment_edits_and_module_edits() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old = "run(1);\ninterface Neighbor { keep: string }\nclass Store {\n  // Old units\n  size: number;\n  unrelated: boolean;\n}\n";
+    let new = old.replace("run(1)", "run(2)").replace("Old units", "New units");
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&view);
+    let rows: Vec<_> = frame.iter().flat_map(|block| block.text.wire_rows()).collect();
+    for text in ["run(1);", "run(2);", "class Store {", "  // Old units", "  // New units", "  size: number;"] {
+        assert_eq!(rows.iter().filter(|row| **row == text).count(), 1, "{rows:?}");
+    }
+    assert!(!rows.iter().any(|row| row.contains("Neighbor") || row.contains("unrelated")), "{rows:?}");
+    assert!(source_row(&frame, "  size: number;").metadata.gutter.iter().flat_map(|g| &g.chunk).all(|c| !c.capture.contains("Modify")));
 }
 
 #[tokio::test]
@@ -2226,6 +2285,37 @@ async fn full_diff_marks_imports_on_both_sides_without_hiding_neighboring_code()
 }
 
 #[tokio::test]
+async fn import_queries_select_only_literal_dependency_bindings() {
+    for (language, source) in [
+        (SyntaxLanguage::Javascript, "const x = require('x');\nconst y = require(name);\nfunction nested() {\n  const z = require('z');\n}\n"),
+        (SyntaxLanguage::Lua, "local x = require('x')\nlocal y = require(name)\nlocal function nested()\n  local z = require('z')\nend\n"),
+    ] {
+        let (_, _, syntax) = analysis(language, "", source).await;
+        assert_eq!(syntax.outline().import.as_slice(), &[0..1]);
+    }
+}
+
+#[tokio::test]
+async fn documented_exports_hide_as_complete_types_in_full_and_semantic_diffs() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let source = "/** Source variants. */\nexport type Source =\n  | 'direct'\n  | 'portal';\n/** Request fields. */\nexport interface Request {\n  id: number;\n}\nexport function run() {}\n";
+    let (diff, old, new) = analysis(SyntaxLanguage::Typescript, "", source).await;
+    for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
+        let mut view = SourceDiffProjection::new(diff.clone(), Some(old.clone()), Some(new.clone()), Default::default())
+            .reconfigure(DiffViewOptions { presentation, ..Default::default() }).unwrap();
+        view.demand(ChunkLimits::default()).unwrap();
+        let frame = source_frame(&view);
+        let remaining: Vec<_> = frame.iter()
+            .filter(|b| b.metadata.source_anchor.is_some())
+            .filter(|b| !b.metadata.type_row)
+            .flat_map(|b| b.text.wire_rows()).collect();
+        assert!(remaining.iter().any(|s| s.contains("function run")), "{remaining:?}");
+        assert!(!remaining.iter().any(|s| s.contains("/**") || s.contains("export type") || s.contains("export interface") || s.contains("'portal'")), "{remaining:?}");
+    }
+}
+
+#[tokio::test]
 async fn full_diff_groups_attached_import_comments_in_a_new_file() {
     let rows = inline_frame(
         SyntaxLanguage::Typescript,
@@ -2299,6 +2389,37 @@ async fn split_replacement_restores_original_source_lines_above_the_addition() {
     assert!(rows[4].metadata.source_anchor.as_ref().unwrap().before.is_none());
     view.toggle_replacement(0).unwrap();
     assert_eq!(source_frame(&view), combined);
+}
+
+#[tokio::test]
+async fn mixed_replacement_closers_follow_their_actual_openers() {
+    let original = "if (!field) {\n  throw new Error(\n    'missing',\n  );\n}\n";
+    let replacement = "reportFailure();\n";
+    for (old, new, sign) in [(original, replacement, "-"), (replacement, original, "+")] {
+        let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+        for text in ["  );", "}"] {
+            let block = source_row(&frame, text);
+            assert_eq!(block.metadata.gutter[0].chunk[4].text, sign, "{text}");
+            assert!(!block.metadata.decoration.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn removing_the_only_field_edit_hides_its_class_in_either_presentation() {
+    use forge_diff_view::{source_filter::SourceFilters, source_projection::SourceDiffProjection, view::{DiffPresentation, DiffViewOptions}};
+    let old = "export class Gone {\n  fileId: number;\n}\n\nexport class Kept {}\n";
+    let new = "export class Gone {\n}\n\nexport class Kept {}\nexport const added = 1;\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
+        let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+            .reconfigure(DiffViewOptions { presentation, filters: Some(SourceFilters { deletes: true, ..Default::default() }), ..Default::default() }).unwrap();
+        while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
+        let frame = source_frame(&view);
+        let rows: Vec<_> = frame.iter().flat_map(|b| b.text.wire_rows()).collect();
+        assert!(rows.iter().any(|s| s.contains("added")), "{rows:?}");
+        assert!(!rows.iter().any(|s| s.contains("Gone") || s.contains("fileId")), "{rows:?}");
+    }
 }
 
 #[tokio::test]

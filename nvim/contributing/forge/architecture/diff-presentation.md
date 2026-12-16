@@ -22,10 +22,20 @@ Neovim filters those source blocks in place according to the document's import
 visibility choice. Showing imports restores their original coordinates and edit
 targets without creating a heading or changing declaration folds.
 
-The editor applies change and comment filters to the source projection before
-mapping visible positions. Semantic declaration filters use the old and new
+For source-backed comparisons, the host selects changed old and new source
+rows before building the Full or Semantic presentation. File membership uses
+the same edit traversal. A declaration survives if its extent contains an
+admitted edit, not merely because the unfiltered declaration was modified.
+Documents without a source comparison use the editor's block filters.
+Syntax colors and gutters use row offsets in the
+displayed block. Status translates those offsets back to the original block
+only when resolving action targets. Semantic declaration filters use the old and new
 source extents. Full view uses the rendered row's change marker. The host marks
 type alias and interface rows from the parsed sources in both presentations.
+
+The Semantic outline keeps raw edits that lack a unique changed declaration,
+but does not pull unchanged context or gap controls into that fallback. Expanded
+declarations still show source context within their own extents.
 
 ### Editor selection
 
@@ -178,7 +188,9 @@ The renderer maps leaves back to byte columns in the new
 layout. Unchanged tokens can cross line breaks. Comments and string contents
 remain significant. Added punctuation receives inline emphasis. Whitespace-only
 rows stay neutral unless whole additions or whole deletions bound the blank
-run on both sides within one edit. Standalone delimiters inherit the row background when
+run on both sides within one edit. A punctuation-only closer also takes the
+whole-line color of a wholly added or removed matching opener, even in a
+mixed replacement or when the opener is in another hunk. Standalone delimiters inherit the row background when
 their enclosing syntax node is wholly added or removed. When the node retains
 content or ownership is unknown, only the changed delimiters get emphasis.
 The line number capture keeps the filter category even when

@@ -1,4 +1,9 @@
 local M = {}
+local show_imports = "forge:show-imports"
+
+function M.toggle_imports(choice)
+  choice[show_imports] = not choice[show_imports]
+end
 
 local kinds = {
   ForgeAddLineNr = "adds", ForgeDeleteLineNr = "deletes", ForgeModifyLineNr = "modified",
@@ -23,9 +28,33 @@ function M.active(choice)
   return choice.adds or choice.deletes or choice.modified or choice.comments or choice.types
 end
 
----Add hidden source intervals before the normal fold and cursor projection.
+-- An import-only hunk disappears with its imports, but the file stays
+-- available for the import toggle when no other filter is active.
+local function import_hunk(source, record)
+  local heading = source.block[record.owner]
+  if not heading.hunk_header or not heading.hunk_header[record.fold.start.row] then return false end
+  local endpoint = record.fold["end"]
+  local _, last = source.sequence:position(endpoint.block)
+  last = last + endpoint.position.row
+  local index, first = source.sequence:position(record.owner)
+  first = first + heading.row_count
+  local found = false
+  while first < last do
+    index = index + 1
+    local entry = source.sequence:at(index).entry
+    if entry.metadata.import_row then found = true
+    elseif entry.row_count > 0 and not entry.hunk_gap then return false end
+    first = first + entry.row_count
+  end
+  return found
+end
+
+---Collect every filter exclusion in unfiltered block coordinates.
 function M.collect(source, choice, hidden)
-  if not M.active(choice) then return end
+  local active = M.active(choice) or choice.excluded_files ~= nil
+  local hide_imports = not choice[show_imports]
+  if not active and not hide_imports then return false end
+  local compact = active
   local stack = {}
   local function hide(first, last)
     if first < last then hidden[#hidden + 1] = { first = first, last = last } end
@@ -36,13 +65,24 @@ function M.collect(source, choice, hidden)
     local parent = stack[#stack]
     if parent and scope.recognized then parent.recognized = true end
     if not scope.visible then hide(scope.first, scope.last)
-    elseif stack[#stack] then stack[#stack].visible = true end
+    elseif parent and not scope.excluded then parent.visible = true end
   end
-  local first = 0
+  local next_row = 0
   for index = 0, source.sequence:count() - 1 do
     local node = source.sequence:at(index)
     local entry = node.entry
     local meta = entry.metadata
+    local first = next_row
+    next_row = first + entry.row_count
+    local block_hidden = hide_imports and meta.import_row or choice.types and meta.type_row
+    if block_hidden then hide(first, first + entry.row_count) compact = true end
+    local record = hide_imports and source.fold.record[node.id]
+    if record and import_hunk(source, record) then
+      local endpoint = record.fold["end"]
+      local _, last = source.sequence:position(endpoint.block)
+      hide(first, last + endpoint.position.row)
+    end
+    if not active then goto next_block end
     while stack[#stack] and first >= stack[#stack].last do finish() end
     local fold = (meta.fold or {})[1]
     if choice.excluded_files and choice.excluded_files[node.id] then
@@ -69,8 +109,8 @@ function M.collect(source, choice, hidden)
       local _, last = source.sequence:position(endpoint.block)
       stack[#stack + 1] = { kind = kind, first = first, last = last + endpoint.position.row,
         file = meta.complete_diff_file, recognized = kind ~= nil,
-        visible = kind ~= nil and not choice[kind] and not (choice.types and meta.type_row) }
-      if choice.types and meta.type_row then hide(first, last + endpoint.position.row) end
+        visible = false, excluded = block_hidden }
+      if block_hidden then hide(first, last + endpoint.position.row) end
     end
     local scope = stack[#stack]
     local comments = choice.comments and comment_rows(entry)
@@ -91,14 +131,14 @@ function M.collect(source, choice, hidden)
     for row = 0, entry.row_count - 1 do
       local category = scope and scope.kind or changed[row]
       if scope and category then scope.recognized = true end
-      if meta.import_row and not choice["forge:show-imports"] or choice.types and meta.type_row
-        or comments and comments[row] or category and choice[category] and not header then
+      if block_hidden or comments and comments[row] or category and choice[category] and not header then
         hide(first + row, first + row + 1)
       elseif scope and category and not choice[category] then scope.visible = true end
     end
-    first = first + entry.row_count
+    ::next_block::
   end
   while stack[#stack] do finish() end
+  return compact
 end
 
 return M

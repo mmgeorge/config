@@ -204,7 +204,7 @@ function M.open_change(state)
     local view = window and owner.annotation_view[window]
     if not view then return end
     local action, location
-    for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
+    for _, candidate in ipairs(require("forge.shared.diff_view").controls) do
       if owner.review_toggle and owner.review_toggle[candidate] then owner.review_toggle[candidate] = nil action = candidate break end
     end
     if not action then
@@ -276,6 +276,7 @@ function M.open_change(state)
       vim.bo[owner.annotation.buffer].readonly = true
       vim.api.nvim_buf_set_name(owner.annotation.buffer, owner.annotation_name)
       owner.annotation_commands = require("forge.document_commands").attach(owner.annotation, { view = "diff", title = "Walkthrough review",
+        filter_source = function(action) owner.toggle_review(action) return true end,
         expand_gap = function(gap, block, done)
           local view = owner.annotation_view[vim.api.nvim_get_current_win()]
           if not view or not owner.active then done(false) return end

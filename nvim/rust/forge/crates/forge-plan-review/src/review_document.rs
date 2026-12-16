@@ -3041,6 +3041,7 @@ impl ReadOnlyPlanReview {
 
     fn diff_view(&self) -> DiffViewOptions {
         DiffViewOptions {
+            filters: None,
             compact_context: false,
             tree_sitter_diff: false,
             hide_rename_references: true,

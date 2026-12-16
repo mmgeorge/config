@@ -9,6 +9,8 @@ use super::query::{CompiledQuery, has_assets, source};
 /// Select a syntax capability provided by a language's bundled queries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LanguageCapability {
+    /// Normalize source rows for diff filters.
+    DiffFilters,
     /// Identify declarations, signatures, and extents.
     Declarations,
     /// Extract module and import evidence.
@@ -21,7 +23,8 @@ pub enum LanguageCapability {
 
 impl LanguageCapability {
     /// Enumerate the query kinds used by the registry.
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 5] = [
+        Self::DiffFilters,
         Self::Declarations,
         Self::Imports,
         Self::References,
@@ -31,6 +34,7 @@ impl LanguageCapability {
     /// Get the bundled query kind for this capability.
     pub(super) fn kind(self) -> &'static str {
         match self {
+            Self::DiffFilters => "diff_filters",
             Self::Declarations => "declarations",
             Self::Imports => "imports",
             Self::References => "references",

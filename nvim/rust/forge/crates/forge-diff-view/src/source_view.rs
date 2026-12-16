@@ -26,12 +26,15 @@ pub struct DeclarationSignature {
     pub new_line: Option<usize>,
     pub change: RowChange,
     pub signature_changed: bool,
+    pub(crate) initially_open: bool,
+    pub(crate) field_comment_changed: bool,
 }
 
 /// Bounded detail delivery for an entire comparison or one selected semantic declaration.
 /// Creating a cursor formats no body rows and never reparses or reacquires sources.
 #[derive(Clone)]
 pub struct SourceViewCursor {
+    pub(crate) selection: Option<Arc<crate::source_filter::EditSelection>>,
     cursor: DisplayCursor,
     full_syntax: [Option<HighlightedSource>; 2],
     comparison: Option<Arc<SourceComparison>>,
@@ -44,8 +47,6 @@ pub struct SourceViewCursor {
 struct UnclassifiedScope {
     all_hunk: HashSet<RawHunkId>,
     public_hunk: HashSet<RawHunkId>,
-    all_group: HashSet<usize>,
-    public_group: HashSet<usize>,
 }
 
 impl SourceViewCursor {
@@ -74,6 +75,7 @@ impl SourceViewCursor {
         Self {
             cursor,
             full_syntax: [old.cloned(), new.cloned()],
+            selection: None,
             comparison: None,
             extent: None,
             declaration: None,
@@ -124,6 +126,7 @@ impl SourceViewCursor {
         Ok(Self {
             cursor,
             full_syntax: [None, None],
+            selection: None,
             comparison: Some(comparison),
             extent,
             declaration,
@@ -141,25 +144,7 @@ impl SourceViewCursor {
         visibility: DiffVisibility,
     ) -> Result<Self, SourceError> {
         let mut cursor = Self::new(diff.clone(), comparison.clone(), None, visibility)?;
-        let mut scope = UnclassifiedScope::new(&diff, &comparison);
-        let mut index = 0;
-        while let Some(group) = cursor.cursor.group(index) {
-            if group
-                .raw_ids
-                .iter()
-                .any(|identity| scope.all_hunk.contains(identity))
-            {
-                scope.all_group.insert(index);
-            }
-            if group
-                .raw_ids
-                .iter()
-                .any(|identity| scope.public_hunk.contains(identity))
-            {
-                scope.public_group.insert(index);
-            }
-            index += 1;
-        }
+        let scope = UnclassifiedScope::new(&diff, &comparison);
         cursor.unclassified = Some(Arc::new(scope));
         Ok(cursor)
     }
@@ -250,6 +235,9 @@ impl SourceViewCursor {
     /// Filter the original run as a unit. A hidden declaration is a boundary,
     /// even when a subset of the omitted lines could be displayed.
     pub(crate) fn gap_between(&self, upper: &DisplayRow, lower: &DisplayRow) -> Option<DisplayGap> {
+        if self.unclassified.is_some() {
+            return None;
+        }
         let gap = self.cursor.gap_between(upper, lower)?;
         // Full can skip semantic analysis. Use its existing context captures to
         // distinguish an intervening declaration from a scope enclosing an edit.
@@ -323,6 +311,9 @@ impl SourceViewCursor {
     }
 
     fn includes(&self, row: &DisplayRow) -> bool {
+        if self.selection.as_ref().is_some_and(|selection| !selection.includes(row)) {
+            return false;
+        }
         let Some(comparison) = &self.comparison else {
             return true;
         };
@@ -345,13 +336,11 @@ impl SourceViewCursor {
                 _ => None,
             };
             if let Some(scope) = &self.unclassified {
-                let (hunk, group) = match self.visibility {
-                    DiffVisibility::All => (&scope.all_hunk, &scope.all_group),
-                    DiffVisibility::Public => (&scope.public_hunk, &scope.public_group),
+                let hunk = match self.visibility {
+                    DiffVisibility::All => &scope.all_hunk,
+                    DiffVisibility::Public => &scope.public_hunk,
                 };
-                return owner.is_none()
-                    && group.contains(&row.group_index)
-                    && row.raw_id.is_none_or(|identity| hunk.contains(&identity));
+                return owner.is_none() && row.raw_id.is_some_and(|identity| hunk.contains(&identity));
             }
             if owner != self.declaration {
                 return false;
@@ -373,6 +362,18 @@ impl SourceViewCursor {
 }
 
 impl DeclarationSignature {
+    /// Omit attached comment rows before computing heading layout or syntax spans.
+    pub(crate) fn omit_leading_comments(&mut self, source: &HighlightedSource) {
+        let count = self.text.lines().enumerate().take_while(|(offset, text)| {
+            crate::source_filter::is_comment_row(source, self.origin.line + offset, text)
+        }).count();
+        if count > 0 && let Some((start, _)) = self.text.match_indices('\n').nth(count - 1) {
+            self.text.drain(..=start);
+            self.origin.line += count;
+            self.origin.byte_column = 0;
+        }
+    }
+
     /// Prepare one declaration heading from original signature bytes, including documentation.
     /// A body-only change receives Modified without altering the signature-change evidence.
     /// Invalid indices return InconsistentMetadata. No implementation body text is copied.
@@ -408,7 +409,20 @@ impl DeclarationSignature {
             text.push_str(" {");
         }
         let row_change = declaration_row_change(change);
+        let field_comment_changed = declaration.role == forge_syntax::syntax::SourceDeclarationRole::Field
+            && change.before.zip(change.after).is_some_and(|(old, new)| {
+                let old = &comparison.before.declaration[old];
+                let new = &comparison.after.declaration[new];
+                comparison.source.old.text()[old.signature_bytes.clone()]
+                    .lines()
+                    .take(old.range_start_line - old.start_line)
+                    .ne(comparison.source.new.text()[new.signature_bytes.clone()]
+                        .lines()
+                        .take(new.range_start_line - new.start_line))
+            });
         Ok(DeclarationSignature {
+            initially_open: declaration.diff_fold_closed == Some(false) || field_comment_changed,
+            field_comment_changed,
             source_identity: source.identity(),
             origin: SourceCoordinate {
                 side: if change.after.is_some() {
@@ -449,8 +463,6 @@ impl UnclassifiedScope {
         let mut scope = Self {
             all_hunk: HashSet::new(),
             public_hunk: HashSet::new(),
-            all_group: HashSet::new(),
-            public_group: HashSet::new(),
         };
         for hunk in diff.hunks() {
             for (old_side, lines, inventory) in [

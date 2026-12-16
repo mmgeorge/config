@@ -7,14 +7,10 @@ use forge_syntax::{
 };
 use serde::Deserialize;
 
-use crate::{
-    presentation::RowChange,
-    source_view::declaration_row_change,
-    view::{DiffPresentation, DiffViewOptions},
-};
+use crate::view::{DiffPresentation, DiffViewOptions};
 
 /// Hidden edit categories and content classes in a source comparison.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceFilters {
     pub adds: bool,
@@ -56,7 +52,7 @@ impl SourceFilters {
         if !unpaired {
             return Some(false);
         }
-        (options.visibility == DiffVisibility::All && !self.comments && !self.types).then_some(true)
+        (options.visibility == DiffVisibility::All && !self.comments && !self.types && !self.imports).then_some(true)
     }
 
     /// Find a surviving declaration or changed source row without preparing display pages.
@@ -67,36 +63,28 @@ impl SourceFilters {
         new: Option<&HighlightedSource>,
         options: DiffViewOptions,
     ) -> Result<bool, SourceError> {
-        let semantic = options.presentation == DiffPresentation::Semantic;
-        let comparison = (semantic || options.visibility == DiffVisibility::Public)
+        Ok(diff.hunks().is_empty() || self.visit(diff, old, new, options, |_, _| true)?)
+    }
+
+    pub(crate) fn selection(
+        self, diff: &RawDiff, old: Option<&HighlightedSource>, new: Option<&HighlightedSource>,
+        options: DiffViewOptions,
+    ) -> Result<EditSelection, SourceError> {
+        let mut selection = EditSelection::default();
+        self.visit(diff, old, new, options, |side, line| {
+            selection.lines[side].insert(line);
+            false
+        })?;
+        Ok(selection)
+    }
+
+    fn visit(
+        self, diff: &RawDiff, old: Option<&HighlightedSource>, new: Option<&HighlightedSource>,
+        options: DiffViewOptions, mut stop: impl FnMut(usize, usize) -> bool,
+    ) -> Result<bool, SourceError> {
+        let comparison = (options.visibility == DiffVisibility::Public)
             .then(|| SourceComparison::analyze(diff, old, new))
             .transpose()?;
-
-        if semantic && let Some(comparison) = &comparison {
-            // A declaration fold survives on its heading even when its details remain closed.
-            for change in &comparison.change {
-                if self.hides(declaration_row_change(change))
-                    || options.visibility == DiffVisibility::Public && !change.public_changed
-                {
-                    continue;
-                }
-                let (syntax, line) = if let Some(position) = change.after {
-                    (new, comparison.after.declaration[position].start_line - 1)
-                } else if let Some(position) = change.before {
-                    (old, comparison.before.declaration[position].start_line - 1)
-                } else {
-                    return Err(SourceError::InconsistentMetadata);
-                };
-                if !self.types || !is_type_row(syntax, line) {
-                    return Ok(true);
-                }
-            }
-        }
-
-        let mut outlines = [
-            crate::outline_groups::OutlineRun::default(),
-            crate::outline_groups::OutlineRun::default(),
-        ];
         let renames = forge_diff::rename::RenameComparison::default();
         for (index, hunk) in diff.hunks().iter().enumerate() {
             let structural = if options.tree_sitter_diff
@@ -110,7 +98,6 @@ impl SourceFilters {
                     comparison.as_ref(),
                 );
                 if options.hide_rename_references
-                    && !semantic
                     && options.visibility == DiffVisibility::All
                 {
                     renames.apply(diff, index, before, after, &mut rows);
@@ -172,9 +159,6 @@ impl SourceFilters {
                         continue;
                     }
                     if let Some(comparison) = &comparison {
-                        if semantic && comparison.row_change(old_side, line).is_some() {
-                            continue;
-                        }
                         if !comparison.visible_source_line(old_side, line, options.visibility) {
                             continue;
                         }
@@ -186,30 +170,41 @@ impl SourceFilters {
                         if self.comments && is_comment_row(syntax, line, text) {
                             continue;
                         }
-                        if semantic {
-                            let (import, banner) = outlines[side].flags(syntax, line);
-                            if banner || import && self.imports {
-                                continue;
-                            }
+                        if self.imports && is_import_row(syntax, line) {
+                            continue;
                         }
                     }
-                    return Ok(true);
+                    if stop(side, line) { return Ok(true); }
                 }
             }
         }
-        // A text comparison without source changes can represent a mode or path change.
-        Ok(diff.hunks().is_empty())
-    }
-
-    fn hides(self, kind: RowChange) -> bool {
-        match kind {
-            RowChange::Context => true,
-            RowChange::Added => self.adds,
-            RowChange::Modified => self.modified,
-            RowChange::Removed => self.deletes,
-        }
+        Ok(false)
     }
 }
+
+    /// Surviving edits in original source coordinates, before layout or expansion.
+    #[derive(Default)]
+    pub(crate) struct EditSelection {
+        lines: [std::collections::BTreeSet<usize>; 2],
+    }
+
+    impl EditSelection {
+        pub(crate) fn includes(&self, row: &forge_diff::display::DisplayRow) -> bool {
+            row.old_coordinate().is_some_and(|c| self.lines[0].contains(&c.line))
+                || row.new_coordinate().is_some_and(|c| self.lines[1].contains(&c.line))
+        }
+
+        pub(crate) fn touches(&self, comparison: &SourceComparison, index: usize) -> bool {
+            let change = &comparison.change[index];
+            [(change.before, &comparison.before), (change.after, &comparison.after)]
+                .into_iter().enumerate().any(|(side, (position, inventory))| {
+                    position.is_some_and(|position| {
+                        let decl = &inventory.declaration[position];
+                        self.lines[side].range(decl.start_line - 1..decl.end_line).next().is_some()
+                    })
+                })
+        }
+    }
 
 /// Check the displayed side's syntax declaration ranges.
 pub(crate) fn is_type_row(syntax: Option<&HighlightedSource>, row: usize) -> bool {

@@ -41,6 +41,9 @@ pub enum DiffCapabilities {
 /// Independent controls published with the corresponding buffer contents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DiffViewOptions {
+    /// Explicit source filters applied before choosing a presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<crate::source_filter::SourceFilters>,
     /// Limit unchanged source to three lines on either side of edits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact_context: bool,
@@ -64,6 +67,7 @@ impl DiffViewOptions {
     /// Initialize a document's display preferences for its available presentations.
     fn new(capabilities: DiffCapabilities, visibility: DiffVisibility) -> Self {
         Self {
+            filters: None,
             compact_context: false,
             tree_sitter_diff: false,
             hide_rename_references: enabled_default(),
@@ -90,6 +94,30 @@ pub enum DiffViewAction {
     ToggleContext,
     ToggleVisibility,
     TogglePresentation,
+    ToggleAdds,
+    ToggleDeletes,
+    ToggleModified,
+    ToggleImports,
+    ToggleComments,
+    ToggleTypes,
+}
+
+impl DiffViewAction {
+    /// Resolve editor commands consistently across repository and saved comparisons.
+    pub fn from_command(command: &str) -> Option<Self> {
+        Some(match command {
+            "toggle_context" => Self::ToggleContext,
+            "toggle_visibility" => Self::ToggleVisibility,
+            "toggle_presentation" => Self::TogglePresentation,
+            "toggle_adds" => Self::ToggleAdds,
+            "toggle_deletes" => Self::ToggleDeletes,
+            "toggle_modified" => Self::ToggleModified,
+            "toggle_imports" => Self::ToggleImports,
+            "toggle_comments" => Self::ToggleComments,
+            "toggle_types" => Self::ToggleTypes,
+            _ => return None,
+        })
+    }
 }
 
 /// Immutable preparation token scoped to its owning document and source comparison.
@@ -149,6 +177,22 @@ impl DiffViewState {
     pub fn request(&mut self, action: DiffViewAction) -> Result<DiffViewRequest, DiffViewError> {
         let mut options = self.requested.options;
         match action {
+            DiffViewAction::ToggleAdds | DiffViewAction::ToggleDeletes | DiffViewAction::ToggleModified
+            | DiffViewAction::ToggleImports | DiffViewAction::ToggleComments | DiffViewAction::ToggleTypes => {
+                let f = options.filters.get_or_insert(crate::source_filter::SourceFilters {
+                    imports: true, ..Default::default()
+                });
+                let value = match action {
+                    DiffViewAction::ToggleAdds => &mut f.adds,
+                    DiffViewAction::ToggleDeletes => &mut f.deletes,
+                    DiffViewAction::ToggleModified => &mut f.modified,
+                    DiffViewAction::ToggleImports => &mut f.imports,
+                    DiffViewAction::ToggleComments => &mut f.comments,
+                    DiffViewAction::ToggleTypes => &mut f.types,
+                    _ => unreachable!("source filter command"),
+                };
+                *value = !*value;
+            }
             DiffViewAction::ToggleContext => options.compact_context = !options.compact_context,
             DiffViewAction::ToggleVisibility => {
                 options.visibility = match options.visibility {

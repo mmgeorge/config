@@ -245,6 +245,7 @@ pub struct DisplayCursor {
     inline_replacements: bool,
     blank_run: Option<(RowKind, Range<usize>, bool)>,
     syntax_pair: Option<[HighlightedSource; 2]>,
+    delimiter_syntax: [Option<HighlightedSource>; 2],
     renames: Option<Arc<crate::rename::RenameComparison>>,
     syntax_scope: Option<Arc<crate::semantic_view::SourceComparison>>,
     structural_rows: Option<(RawHunkId, Option<Vec<LineComparison>>)>,
@@ -392,10 +393,12 @@ impl DisplayCursor {
         old: Option<&HighlightedSource>,
         new: Option<&HighlightedSource>,
     ) -> Self {
-        self.with_context(|side, row| match side {
+        let mut cursor = self.with_context(|side, row| match side {
             SourceSide::Old => old?.hunk_context(row),
             SourceSide::New => new?.hunk_context(row),
-        })
+        });
+        cursor.delimiter_syntax = [old.cloned(), new.cloned()];
+        cursor
     }
 
     /// Groups nearby changes and emits shared scope boundaries once per file.
@@ -672,6 +675,7 @@ impl DisplayCursor {
             inline_replacements: false,
             blank_run: None,
             syntax_pair: None,
+            delimiter_syntax: [None, None],
             renames: None,
             syntax_scope: None,
             structural_rows: None,
@@ -788,6 +792,7 @@ impl DisplayCursor {
     ) {
         self.syntax_scope = scope;
         self.syntax_pair = Some([before.clone(), after.clone()]);
+        self.delimiter_syntax = [Some(before.clone()), Some(after.clone())];
     }
 
     /// Suppress matching reference edits using the current file's parse trees.
@@ -846,6 +851,9 @@ impl DisplayCursor {
             }
             let blank = candidate.raw_id.is_some() && text.trim().is_empty();
             let mut comparison = self.row_comparison(&candidate, decoration_limit);
+            if candidate.raw_id.is_some() && self.closer_follows_opener(&candidate) {
+                comparison.whole_line_change = true;
+            }
             if blank && comparison.counterpart.is_none() {
                 comparison.whole_line_change = self.enclosed_blank(&candidate);
             }
@@ -1057,6 +1065,41 @@ impl DisplayCursor {
             && next.is_some_and(|(_, text)| full(end, text));
         self.blank_run = Some((kind, line..end, filled));
         filled
+    }
+
+    fn closer_follows_opener(&self, candidate: &Candidate) -> bool {
+        let (side, line) = match candidate.coordinates {
+            RowCoordinates::Removed { old_line } => (0, old_line),
+            RowCoordinates::Added { new_line } => (1, new_line),
+            RowCoordinates::Context { .. } => return false,
+        };
+        let Some(open) = self.delimiter_syntax[side].as_ref().and_then(|s| s.matching_opener_line(line)) else {
+            return false;
+        };
+        let hunk = &self.diff.hunks()[self.raw_index];
+        let lines = if side == 0 { &hunk.old_lines } else { &hunk.new_lines };
+        if !lines.contains(&open) {
+            let hunks = self.diff.hunks();
+            let index = hunks.partition_point(|h| if side == 0 { h.old_lines.end } else { h.new_lines.end } <= open);
+            let Some(other) = hunks.get(index) else { return false; };
+            let range = if side == 0 { &other.old_lines } else { &other.new_lines };
+            if !range.contains(&open) { return false; }
+            let offset = open - range.start;
+            if let Some([before, after]) = &self.syntax_pair
+                && let Some(rows) = crate::structural::compare(&self.diff, index, before, after, self.syntax_scope.as_deref())
+            {
+                return whole_opener(&rows[offset + if side == 0 { 0 } else { other.old_lines.len() }]);
+            }
+            return !crate::intraline::hunk_pairs(&self.diff, index).iter()
+                .any(|pair| if side == 0 { pair.old == offset } else { pair.new == offset });
+        }
+        let offset = open - lines.start;
+        if let Some((id, Some(rows))) = &self.structural_rows && *id == hunk.id {
+            let row = &rows[offset + if side == 0 { 0 } else { hunk.old_lines.len() }];
+            return whole_opener(row);
+        }
+        self.emphasis.as_ref().is_some_and(|(id, result, _)| *id == hunk.id &&
+            !result.pairs.iter().any(|pair| if side == 0 { pair.old == offset } else { pair.new == offset }))
     }
 
     fn row_comparison(&mut self, candidate: &Candidate, decoration_limit: usize) -> LineComparison {
@@ -1293,6 +1336,13 @@ impl SourcePosition {
 /// Merges touching context windows without changing the contributing raw identities.
 pub fn group_hunks(diff: &RawDiff, context: usize) -> Vec<DisplayHunk> {
     visible_groups(diff, context, &BTreeSet::new())
+}
+
+fn whole_opener(row: &LineComparison) -> bool {
+    row.structural.as_ref().map_or(
+        row.inline.is_none() && row.counterpart.is_none(),
+        |unit| matches!(unit.change, crate::structural::Change::Added | crate::structural::Change::Removed),
+    )
 }
 
 fn covers_method(source: &HighlightedSource, lines: &Range<usize>, method: &Range<usize>) -> bool {

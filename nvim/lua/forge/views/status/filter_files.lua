@@ -12,15 +12,17 @@ local buffer = require("forge.buffer")
 function M.prepare(state, send, again, notice)
   local replica = state.replica
   local choice = replica.projection and replica.projection.choice
-  if not choice or not filters.active(choice) then
+  local options = replica.inventory.diff_view or {}
+  local native = type(options.filters) == "table" and options.filters
+  if not choice or not filters.active(native or choice) then
+    if state.filter_pass then buffer.set_file_exclusions(replica, {}) end
     state.filter_pass = nil
     return false
   end
   local snapshot = replica.inventory
-  local options = snapshot.diff_view or {}
-  local selected = { adds = choice.adds == true, deletes = choice.deletes == true, modified = choice.modified == true,
+  local selected = native or { adds = choice.adds == true, deletes = choice.deletes == true, modified = choice.modified == true,
     types = choice.types == true, comments = choice.comments == true,
-    imports = options.presentation == "semantic" and not choice["forge:show-imports"] }
+    imports = not choice["forge:show-imports"] }
   local pass = state.filter_pass
   if pass and pass.revision == replica.revision and vim.deep_equal(pass.filters, selected)
     and vim.deep_equal(pass.options, options) then return not pass.done end

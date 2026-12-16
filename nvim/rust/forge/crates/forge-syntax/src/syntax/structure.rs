@@ -172,6 +172,8 @@ impl SourceDeclarationRole {
 /// One declaration in an exact source snapshot. Coordinates count Unicode code points from one.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceDeclaration {
+    /// Initial fold state for a Semantic heading, absent for detail-only nodes.
+    pub diff_fold_closed: Option<bool>,
     /// Query role used for structure and filtering.
     pub role: SourceDeclarationRole,
     /// Body extent used for declaration folds.

@@ -10,12 +10,10 @@ local blank_cursor
 ---@return boolean? omitted
 ---@return table? removals
 function M.bounds(session, row)
-  local location = session.decoration_location and session.decoration_location(row - 1)
-  if session.decoration_location and not location then return nil end
-  local node = location and session.sequence.node[location.block] or session.sequence:locate(row - 1)
+  local location = require("forge.buffer").display_location(session, row - 1, 0)
+  local node = location and session.sequence.node[location.block]
   if not node then return nil end
-  local _, start = session.sequence:position(node.id)
-  local relative = location and location.position.row or row - 1 - start
+  local relative = location.position.row
   local omitted = node.entry.hunk_gap and node.entry.hunk_gap[relative]
   return node.entry.row_layout and node.entry.row_layout[relative],
     omitted or node.entry.hunk_header and node.entry.hunk_header[relative], omitted,
@@ -274,8 +272,7 @@ function M.highlight(session, window, row, namespace, preview)
       })
     end
   end
-  local location = session.decoration_location and session.decoration_location(row)
-    or require("forge.buffer").locate(session, row, 0)
+  local location = require("forge.buffer").display_location(session, row, 0)
   local node = location and session.sequence.node[location.block]
   if not location or not node then return end
   if location.position.row ~= 0 then return end

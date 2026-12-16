@@ -338,6 +338,35 @@ T["semantic import toggle shows original rows without adding a heading"] = funct
   eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "method()" })
 end
 
+T["semantic separators follow surviving declarations across combined filters"] = function()
+  local buffer = require("forge.buffer")
+  local owner = buffer.open("semantic-spacing")
+  vim.api.nvim_set_current_buf(owner.buffer)
+  local commands = require("forge.document_commands").attach(owner, { view = "diff", winbar = false })
+  MiniTest.finally(function() pcall(commands.close) pcall(buffer.close, owner) end)
+  local blocks, range = {}, { start = 1, ["end"] = 2 }
+  local function append(id, text, meta)
+    blocks[#blocks + 1] = { id = id, text = { text }, metadata = vim.tbl_extend("force",
+      { target = {}, decoration = {}, editable_region = {} }, meta or {}) }
+  end
+  for _, name in ipairs({ "removed", "added", "modified", "deleted" }) do
+    local anchor = { owner = "file", before = name ~= "added" and range or nil,
+      after = (name == "added" or name == "modified") and range or nil }
+    append(name .. ":blank:omission", "…")
+    append(name .. ":blank", "", { source_anchor = anchor })
+    append(name, name, { source_anchor = anchor, section = { { id = name, open = false, more = false, revision = 0 } },
+      fold = { { id = name, closed = true, start = { row = 0, column = 0 },
+        ["end"] = { block = name .. ":end", position = { row = 1, column = 0 } } } } })
+    append(name .. ":end", "", { content_node = name })
+  end
+  eq(buffer.apply_snapshot(owner, { document = owner.document, revision = 1, block = blocks }).kind, "Applied")
+  for _, step in ipairs({ { "r", { "added", "", "modified" } }, { "a", { "modified" } },
+    { "a", { "added", "", "modified" } }, { "m", { "added" } } }) do
+    keymap.invoke("<leader>" .. step[1])
+    eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), step[2])
+  end
+end
+
 T["diff filters independently toggle marked rows, source comments and types"] = function()
   local buffer = require("forge.buffer")
   local owner = buffer.open("diff-filters")

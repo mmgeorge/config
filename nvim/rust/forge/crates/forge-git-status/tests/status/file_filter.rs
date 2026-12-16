@@ -193,7 +193,7 @@ async fn branch_file_filter_reads_index_and_distinguishes_binary_notices() {
 }
 
 #[tokio::test]
-async fn semantic_file_filter_keeps_a_declaration_with_an_added_detail() {
+async fn semantic_file_filter_drops_a_declaration_when_its_only_edit_is_hidden() {
     let (temp, service, _, _) = fixture().await;
     let root = temp.path();
     let path = root.join("code.ts");
@@ -231,7 +231,7 @@ async fn semantic_file_filter_keeps_a_declaration_with_an_added_detail() {
         .await
         .unwrap();
     assert!(
-        matches[0].matches && matches[0].diagnostic.is_none(),
+        !matches[0].matches && matches[0].diagnostic.is_none(),
         "{matches:?}"
     );
 }

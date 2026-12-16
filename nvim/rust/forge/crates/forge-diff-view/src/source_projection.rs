@@ -51,6 +51,7 @@ pub struct SourceDiffProjection {
     new_syntax: Option<HighlightedSource>,
     comparison: Option<Arc<SourceComparison>>,
     options: DiffViewOptions,
+    selection: Option<Arc<crate::source_filter::EditSelection>>,
     presentation: Arc<PresentationOptions>,
     full: Option<SourcePage>,
     section: Arc<Vec<SourceSection>>,
@@ -239,6 +240,7 @@ impl SourceDiffProjection {
             new_syntax,
             comparison: None,
             options: DiffViewOptions::default(),
+            selection: None,
             presentation,
             section: Default::default(),
             published: 0,
@@ -282,6 +284,8 @@ impl SourceDiffProjection {
         if options.compact_context != self.options.compact_context
             || options.tree_sitter_diff != self.options.tree_sitter_diff
             || options.hide_rename_references != self.options.hide_rename_references
+            || options.filters != self.options.filters
+            || options.filters.is_some() && self.options.visibility != options.visibility
         {
             self.expansion_quota = self.expansion_state().declaration;
             self.full = None;
@@ -310,6 +314,9 @@ impl SourceDiffProjection {
                 self.semantic_prepared = cached.semantic_prepared;
             }
         }
+        self.selection = options.filters.filter(|f| f.active() || f.imports)
+            .map(|filters| filters.selection(&self.diff, self.old_syntax.as_ref(), self.new_syntax.as_ref(), options))
+            .transpose().map_err(|_| ContractError("source filter comparison is inconsistent"))?.map(Arc::new);
         self.options = options;
         let mut prepared_semantic = false;
         let needs_comparison = options.visibility == DiffVisibility::Public
@@ -332,6 +339,7 @@ impl SourceDiffProjection {
                     comparison
                         .declaration_tree(options.visibility)
                         .into_iter()
+                        .filter(|node| self.selection.as_ref().is_none_or(|edits| edits.touches(comparison, node.change)))
                         .map(|node| SourceSection {
                             node,
                             signature: None,
@@ -663,6 +671,7 @@ impl SourceDiffProjection {
                     page.cursor.hide_rename_references(self.renames.clone());
                 }
             }
+            page.cursor.selection = self.selection.clone();
             page.demand(limits);
             return Ok(());
         }
@@ -673,8 +682,17 @@ impl SourceDiffProjection {
             let mut bytes = 0;
             while self.published < sections.len() {
                 let section = &mut sections[self.published];
-                let signature = DeclarationSignature::new(comparison, section.node.change)
+                let mut signature = DeclarationSignature::new(comparison, section.node.change)
                     .map_err(|_| ContractError("semantic declaration is missing"))?;
+                if self.options.filters.is_some_and(|filters| filters.comments) {
+                    let syntax = match signature.origin.side {
+                        SourceSide::Old => self.old_syntax.as_ref(),
+                        SourceSide::New => self.new_syntax.as_ref(),
+                    };
+                    if let Some(syntax) = syntax {
+                        signature.omit_leading_comments(syntax);
+                    }
+                }
                 let count = signature.text.lines().count();
                 if rows > 0
                     && (rows + count > limits.rows
@@ -684,13 +702,7 @@ impl SourceDiffProjection {
                 }
                 rows += count;
                 bytes += signature.text.len();
-                if comparison.change[section.node.change]
-                    .after
-                    .is_some_and(|next| {
-                        comparison.after.declaration[next].fold_closed == Some(false)
-                    })
-                    && !self.collapsed.contains(&signature.identity)
-                {
+                if signature.initially_open && !self.collapsed.contains(&signature.identity) {
                     Arc::make_mut(&mut self.expanded).insert(signature.identity.clone());
                 }
                 if self.expanded.contains(&signature.identity) && section.page.is_none() {
@@ -704,13 +716,14 @@ impl SourceDiffProjection {
                         .map_err(|_| ContractError("declaration source cursor is inconsistent"))?
                         .with_context(
                             [self.old_syntax.clone(), self.new_syntax.clone()],
-                            self.options.compact_context,
+                            signature.field_comment_changed || self.options.compact_context,
                         ),
                     );
                     if self.inline_replacements {
                         page.cursor
                             .enable_inline_replacements(self.options.tree_sitter_diff);
                     }
+                    page.cursor.selection = self.selection.clone();
                     page.demand(limits);
                     let quota = self
                         .expansion_quota
@@ -750,6 +763,7 @@ impl SourceDiffProjection {
             ));
         }
         let page = self.fallback.as_mut().expect("initialized fallback");
+        page.cursor.selection = self.selection.clone();
         if self.inline_replacements {
             page.cursor
                 .enable_inline_replacements(self.options.tree_sitter_diff);
@@ -788,7 +802,10 @@ impl SourceDiffProjection {
             return Ok(());
         }
         let continuing = self.expanded.contains(identity);
-        if continuing || self.section[index].page.is_none() {
+        if self.section[index].page.as_ref().is_none_or(|page| page.more) {
+            if limits.rows == 0 || limits.text_bytes == 0 || limits.decorations == 0 {
+                return Err(ContractError("declaration expansion requires a nonzero page budget"));
+            }
             let section = &mut Arc::make_mut(&mut self.section)[index];
             if section.page.is_none() {
                 section.page = Some(SourcePage::new(
@@ -806,11 +823,14 @@ impl SourceDiffProjection {
                 ));
             }
             let page = section.page.as_mut().expect("initialized declaration body");
+            page.cursor.selection = self.selection.clone();
             if self.inline_replacements {
                 page.cursor
                     .enable_inline_replacements(self.options.tree_sitter_diff);
             }
-            page.demand(limits);
+            while page.more {
+                page.demand(limits);
+            }
         }
         if !continuing {
             Arc::make_mut(&mut self.collapsed).remove(identity);
@@ -996,14 +1016,16 @@ impl SourceDiffProjection {
                         .wire_rows()
                         .last()
                         .is_some_and(|line| !line.trim().is_empty())
-            }) && source.text()[..token]
+            }) && (block.last().is_some_and(|last| last.id.0.ends_with(":end"))
+                && signature.origin.line + 1 < signature.new_line.or(signature.old_line).unwrap_or(0)
+                || source.text()[..token]
                 .rsplit_once('\n')
                 .is_some_and(|(preceding, _)| {
                     preceding
                         .rsplit('\n')
                         .next()
                         .is_some_and(|line| line.trim().is_empty())
-                })
+                }))
             {
                 block.push(BufferBlock {
                     id: BlockId(format!("{}:spacing", id.0)),
@@ -1100,6 +1122,11 @@ impl SourceDiffProjection {
             self.old_syntax.as_ref(),
             self.new_syntax.as_ref(),
         );
+        if self.options.filters.is_some() {
+            for row in &mut block {
+                row.metadata.import_row = false;
+            }
+        }
         if block.is_empty() && !self.more() {
             block.push(BufferBlock {
                 id: BlockId(format!("{prefix}:empty")),
@@ -1487,7 +1514,7 @@ impl SourceDiffProjection {
             // A replacement that also removes non-import code must stay visible.
             let old = row.old_coordinate();
             let new = row.new_coordinate();
-            rendered.metadata.import_row = (old.is_some() || new.is_some())
+            rendered.metadata.import_row = self.options.filters.is_none() && (old.is_some() || new.is_some())
                 && old.is_none_or(|c| {
                     self.old_syntax
                         .as_ref()

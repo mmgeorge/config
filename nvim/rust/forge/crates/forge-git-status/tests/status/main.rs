@@ -2613,6 +2613,7 @@ async fn comparison_inherits_semantic_visibility_from_status() {
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let (directory, service, _, _, _) = semantic_status_fixture(false).await;
     let options = DiffViewOptions {
+        filters: None,
         compact_context: false,
         tree_sitter_diff: false,
         hide_rename_references: false,

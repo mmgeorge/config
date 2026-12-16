@@ -514,8 +514,7 @@ function M.flush_diff_controls(state)
   if not window then return false end
   local view = view_for(state, window)
   local action
-  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context",
-    "toggle_tree_sitter_diff", "toggle_rename_references" }) do
+  for _, candidate in ipairs(require("forge.shared.diff_view").controls) do
     if state.diff_pending and state.diff_pending[candidate] then action = candidate state.diff_pending[candidate] = nil break end
   end
   if action then
@@ -1538,9 +1537,7 @@ function M.open(options)
   vim.api.nvim_create_autocmd({ "BufEnter", "FocusGained" }, { group = state.group, callback = function()
     if require("forge.infra.popup_window").restoring_origin then return end
     if state.ready and state.active and host_current(state) and vim.api.nvim_get_current_buf() == state.replica.buffer then
-      M.refresh(state, function(success)
-        if success and state.context then state.context.refocus() end
-      end)
+      flush_worktree(state)
     end
   end })
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled", "BufLeave", "ModeChanged" }, {
@@ -1661,6 +1658,19 @@ function M.open(options)
         state.replica.buffer, vim.api.nvim_get_current_win())
     end,
     toggle_diff_row = function() return M.action(state, "toggle_diff_row") end,
+    filter_source = function(action)
+      if type(state.replica.inventory.diff_view) ~= "table" then return false end
+      M.toggle_diff(state, action)
+      return true
+    end,
+    before_toggle = function(identity, opening)
+      local heading = state.replica.source_entry[identity]
+      local section = heading and (heading.metadata.section or {})[1]
+      if opening and section and section.more then
+        M.source_section(state, identity, true)
+        return true
+      end
+    end,
     keymaps = options.keymaps, handler = vim.tbl_extend("force", handler, options.handler or {}), changed = function(identity, closed)
       local source = identity and state.replica.source_entry[identity]
       if source and source.metadata and source.metadata.section and #source.metadata.section > 0 then
@@ -1925,10 +1935,6 @@ end
 function M.open_local(options)
   local state = M.open(options)
   vim.api.nvim_buf_set_name(state.replica.buffer, buffer_uri("diff", options.filename) .. "#" .. state.replica.buffer)
-  vim.api.nvim_create_autocmd("BufEnter", { group = state.group, buffer = state.replica.buffer, callback = function()
-    if require("forge.infra.popup_window").restoring_origin then return end
-    if state.replica.status == "Applied" then M.refresh(state) end
-  end })
   return state
 end
 

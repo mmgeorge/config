@@ -1,5 +1,9 @@
 ; A later pattern overrides an earlier pattern's properties on the same node.
 
+([(function_item) (function_signature_item) (struct_item) (enum_item) (enum_variant)
+  (trait_item) (impl_item) (mod_item) (type_item) (const_item) (static_item)
+  (field_declaration) (macro_definition)] @annotate (#set! diff.outline))
+
 (function_item
   name: (identifier) @declaration.name
   body: (block) @declaration.body

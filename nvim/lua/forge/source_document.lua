@@ -158,7 +158,7 @@ end
 dispatch_diff = function(state)
   if not state.diff_view or state.pending or not state.active or state.replica.status ~= "Applied" then return false end
   local action
-  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
+  for _, candidate in ipairs(require("forge.shared.diff_view").controls) do
     if state.diff_toggle and state.diff_toggle[candidate] then action = candidate break end
   end
   if not action then return false end
@@ -361,6 +361,11 @@ function M.open(options)
     if state.diff_view then
       state.commands = require("forge.document_commands").attach(state.replica, {
         view = "diff", title = state.title,
+        filter_source = function(action)
+          if not state.diff_view then return false end
+          M.toggle_diff(state, action)
+          return true
+        end,
         expand_gap = function(gap, block, done)
           if state.pending or not state.active then done(false) return end
           local captured, failure = input.capture(state.replica, view_for(state, vim.api.nvim_get_current_win()),

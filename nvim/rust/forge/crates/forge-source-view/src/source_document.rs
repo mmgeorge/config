@@ -391,7 +391,7 @@ impl SourceDocumentService {
                     | "toggle_context"
                     | "source_expand"
                     | "source_collapse"
-            ) || input.action.starts_with("source_gap:"),
+            ) || input.action.starts_with("source_gap:") || forge_diff_view::view::DiffViewAction::from_command(&input.action).is_some(),
             "unsupported source document input"
         );
         let owner = self.get(&input.document)?;
@@ -432,13 +432,8 @@ impl SourceDocumentService {
             "source input sequence is stale"
         );
         if input.action != "demand" {
-            let result = document.change_diff_view(if input.action == "toggle_visibility" {
-                forge_diff_view::view::DiffViewAction::ToggleVisibility
-            } else if input.action == "toggle_context" {
-                forge_diff_view::view::DiffViewAction::ToggleContext
-            } else {
-                forge_diff_view::view::DiffViewAction::TogglePresentation
-            })?;
+            let result = document.change_diff_view(forge_diff_view::view::DiffViewAction::from_command(&input.action)
+                .context("unsupported diff control")?)?;
             document.input.insert(input.view, input.sequence);
             return Ok(result);
         }

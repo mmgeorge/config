@@ -1,5 +1,8 @@
 ; Later patterns override properties on the same declaration.
 
+([(function_declaration) (generator_function_declaration) (class_declaration)
+  (method_definition) (variable_declarator)] @annotate (#set! diff.outline))
+
 (function_declaration name: (_) @declaration.name body: (_) @declaration.body
   (#set! role "function") (#set! callable)) @declaration
 

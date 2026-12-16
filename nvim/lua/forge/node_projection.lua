@@ -2,10 +2,8 @@ local M = {}
 local cooperative = require("forge.cooperative")
 
 -- Visibility travels with document choices through incremental file projections.
-local show_imports = "forge:show-imports"
-function M.toggle_imports(choice)
-  choice[show_imports] = not choice[show_imports]
-end
+local filters = require("forge.diff_filters")
+M.toggle_imports = filters.toggle_imports
 
 -- Source blocks remain outside Neovim. Only this projection contributes buffer rows.
 local function clipped(values, mapping, editable)
@@ -93,40 +91,53 @@ function M.reveal(owner, block, offset)
   return true
 end
 
--- Keep the file available for the import toggle, but omit a hunk heading
--- when all of its source rows are hidden imports.
-local function import_hunk(source, record, last)
-  local heading = source.block[record.owner]
-  if not heading.hunk_header or not heading.hunk_header[record.fold.start.row] then return false end
-  local index, first = source.sequence:position(record.owner)
-  first = first + heading.row_count
-  local found = false
-  while first < last do
-    index = index + 1
-    local entry = source.sequence:at(index).entry
-    if entry.metadata.import_row then found = true
-    elseif entry.row_count > 0 and not entry.hunk_gap then return false end
-    first = first + entry.row_count
+-- Choose outline separators after all visibility decisions, including folds and
+-- import hiding. Raw source blanks can supply spacing instead of synthetic blocks.
+local function compact_outline(source, semantic, visible, mapping)
+  local result, previous, pending = {}, nil, nil
+  for _, item in ipairs(visible) do
+    local entry = item.entry
+    local base, suffix = item.id:match("^(.*):(%a+)$")
+    local layout = suffix == "spacing" or suffix == "omission" or suffix == "end"
+    local target = layout and source.block[base]
+    local anchor = (target or entry).metadata.source_anchor
+    local scope = type(anchor) == "table" and semantic[anchor.owner] and anchor.owner or nil
+    if scope and (target or type(entry.metadata.content_node) ~= "string" and entry.row_count == 1
+      and not entry.text[1]:find("%S") and #(entry.metadata.gutter or {}) == 0) then
+      mapping[item.id] = nil
+      if previous == scope and suffix ~= "end" then
+        if suffix ~= "omission" or not pending then pending = item end
+      end
+    else
+      if pending and previous == scope then
+        result[#result + 1] = pending
+        mapping[pending.id] = pending.spans
+      end
+      result[#result + 1] = item
+      previous, pending = scope, nil
+    end
   end
-  return found
+  return result
 end
 
 local function project(owner)
   local source = owner.source
-  local hidden, ranges = {}, {}
-  require("forge.diff_filters").collect(source, owner.choice, hidden)
+  local hidden, ranges, semantic = {}, {}, {}
+  local compact = filters.collect(source, owner.choice, hidden)
   for id, record in pairs(source.fold.record) do
     local first, last = fold_rows(source, record)
-    local state = source.block[record.owner].metadata.node
+    local meta = source.block[record.owner].metadata
+    if (meta.section or {})[1] and type(meta.source_anchor) == "table" and meta.source_anchor.owner then
+      semantic[meta.source_anchor.owner] = true
+    end
+    local state = meta.node
     local closed = state and state ~= vim.NIL and state.id == id and state.display == "heading"
     if not state or state == vim.NIL or state.id ~= id then
       closed = owner.choice[id]
       if closed == nil then closed = record.fold.closed end
     end
     ranges[id] = { first = first, last = last, closed = closed, record = record }
-    if not owner.choice[show_imports] and import_hunk(source, record, last) then
-      hidden[#hidden + 1] = { first = first, last = last }
-    elseif closed and first + 1 < last then hidden[#hidden + 1] = { first = first + 1, last = last } end
+    if closed and first + 1 < last then hidden[#hidden + 1] = { first = first + 1, last = last } end
     cooperative.checkpoint()
   end
   table.sort(hidden, function(left, right) return left.first < right.first end)
@@ -157,7 +168,7 @@ local function project(owner)
       cursor = math.max(cursor, hidden_range.last)
       current = current + 1
     end
-    if #spans > 0 and (not entry.metadata.import_row or owner.choice[show_imports]) then
+    if #spans > 0 then
       mapping[node.id] = spans
       visible[#visible + 1] = { id = node.id, entry = entry, spans = spans, first = first, fold = {} }
     end
@@ -168,6 +179,7 @@ local function project(owner)
     else index = index + 1 end
     cooperative.checkpoint()
   end
+  if compact and next(semantic) then visible = compact_outline(source, semantic, visible, mapping) end
   local by_id = {}
   for _, item in ipairs(visible) do by_id[item.id] = item end
   local function anchor(source_row, forward, column)

@@ -1,6 +1,10 @@
 ---Coordinate comparison controls against the last published document.
 local M = {}
 
+M.controls = { "toggle_visibility", "toggle_presentation", "toggle_context",
+  "toggle_adds", "toggle_deletes", "toggle_modified", "toggle_comments", "toggle_types", "toggle_imports",
+  "toggle_tree_sitter_diff", "toggle_rename_references" }
+
 ---@class ForgeDiffGap
 ---@field row integer
 ---@field id string

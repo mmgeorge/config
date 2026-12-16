@@ -830,8 +830,9 @@ The controls apply to the owning document across its windows.
 | `<leader>c` | Source comment lines, including documentation | Show / Hide |
 | `<leader>t` | Type aliases and interfaces | Show / Hide |
 
-Change categories, comments and types start visible. Semantic view filters by
-declaration, keeping enclosing headings for visible members. In Full view,
+Change categories, comments and types start visible. Source-backed Full and
+Semantic views filter the underlying edits. A declaration with no surviving
+edit disappears even if the unfiltered outline labeled it modified. In Full view,
 token edits on paired lines count as modifications. Unpaired inline insertions
 and deletions count as additions and removals. Hiding comments leaves code with
 trailing comments visible.
@@ -869,7 +870,8 @@ to show the original deletion above the addition. If the change combines several
 original lines, the split shows them in source order. Press Tab on either side
 to return to the combined line.
 
-In Semantic view, `Additional source rows are available` means Forge has not
+Opening a Semantic declaration explicitly loads its body before revealing it.
+For automatically opened declarations, `Additional source rows are available` means Forge has not
 finished loading the expanded declaration's diff. It disappears when the last
 page arrives. It is not a source line or an indication that the file changed.
 
@@ -965,22 +967,28 @@ arrows cannot expand.
 
 Semantic presentation shows declaration signatures. A `~` marker also identifies
 body-only edits. Folded sibling declarations keep a blank line when the source
-separates them. This spacing stays neutral even when the blank line was added
+separates them. A documented sibling also has a blank line before its comment
+block, even when the declarations are adjacent in the source. This spacing stays neutral even when the blank line was added
 or removed. Full view still shows the underlying edit. Attached documentation and decorators stay in the declaration
 heading, with line numbers and diff colors for their own source rows. Full/Public and expanded Semantic hunks show enclosing context
 for visible edits, such as the callback containing a changed statement or
 the TypeScript type alias containing a changed field.
 Classes and implementation blocks open by default so their changed members
-are visible. Methods, field initializers, and deleted declarations start
-collapsed. A collapsed heading shows its signature without a body or change count.
+are visible. TypeScript interfaces, methods, and field initializers start
+collapsed. Interface properties are details, not separate headings. Expand the
+interface to see them. Adding and removing a property use the same rule.
 Full and Semantic views hide recognized imports, their attached comments, and blank lines between them by default. Use `<leader>i` to show them together. A blank line between a comment and an import leaves the comment visible. Semantic view also omits decorative section banners.
 Press `<leader>i` to see import lines in their source positions, without an extra heading.
 Unfold the declaration to
 read its source diff. TypeScript classes start open, with method headings at
 their source indentation. When the diff starts at a declaration's signature,
 the first source row doubles as the expanded heading. Imports, grouping comments, and module-level statements
-appear between declarations in source order. The outline shows nearby source
-context and marks omitted spans rather than repeating a whole-file hunk count.
+appear between declarations in source order when they change. Nearby unchanged
+declarations do not appear just because they share a diff hunk. When filters
+hide declarations, the outline keeps at most one separator between surviving
+entries and none before the first or after the last. A property
+keeps its attached comments. When an attached comment changes, the field opens
+to show the edit with the property line as context.
 PlanReview starts with All declarations and hides tests and imports.
 It supports Semantic presentation only. Its unfolded declarations contain
 the saved Change or Algorithm. Plans store no Calls, Constructs, or Accesses, so

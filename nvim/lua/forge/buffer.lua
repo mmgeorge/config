@@ -1047,9 +1047,8 @@ end
 ---@param row integer
 ---@param column integer
 ---@return {block: string, position: {row: integer, column: integer}, target: string?, display_indent?: integer}?
-function M.locate(session, row, column)
-  if session.locate then return session.locate(row, column) end
-  local native = session.editable.native
+local function projected_location(session, row, column)
+  local native = session.editable and session.editable.native
   if native then
     local low, high = 0, session.sequence:count() - 1
     local selected
@@ -1071,6 +1070,18 @@ function M.locate(session, row, column)
   local _, start_row = session.sequence:position(node.id)
   local position = { row = row - start_row, column = column }
   return { block = node.id, position = position, target = M.target_at(node.entry.metadata.target, position) }
+end
+
+---Resolve a position in the displayed block, never an action's source coordinates.
+function M.display_location(session, row, column)
+  if session.decoration_location then return session.decoration_location(row) end
+  return projected_location(session, row, column)
+end
+
+---Resolve a command target, which may use unfiltered source coordinates.
+function M.locate(session, row, column)
+  if session.locate then return session.locate(row, column) end
+  return projected_location(session, row, column)
 end
 
 ---@param session table

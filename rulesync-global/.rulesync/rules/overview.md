@@ -38,6 +38,7 @@ globs:
 
 # Programming
 
+- **Reserve Python for Python tasks.** Use Python only when the task itself involves writing, running, testing, or debugging Python code. Do not use Python scripts or one-liners as helpers for unrelated tasks. Use the available file-editing tool to edit files.
 - **Adapt the new implementation to the existing contract.** First trace how the closest existing implementation uses the shared code. Match its event order, invariants, and user-visible behavior. Translate differences inside the new implementation rather than adding caller-specific events, flags, or states to a shared type. If the contract cannot be met, explain why and get approval before changing it. Model genuinely different lifecycles as separate types.
 - **Fix at the source**: Resolve defects at the root abstraction instead of monkey-patching or masking symptoms. Remove duplicated logic and update affected call sites without spilling into unrelated refactors. *If a bug uncovers a major design flaw requiring significant refactoring, call it out. Ask the user how to proceed.*
 - **Semantic naming**: In new code, name types, functions, and variables by role, ownership, and scope—using singular roles for collections (TaskStore, TaskMap) and abbreviating only url, id, and config. Leave existing names unchanged unless renaming a type, in which case update matching variables too.

@@ -135,10 +135,7 @@ impl StatusService {
                     options.hide_rename_references = !options.hide_rename_references;
                     view.request_options(options)
                 }
-                "toggle_visibility" => view.request(DiffViewAction::ToggleVisibility),
-                "toggle_presentation" => view.request(DiffViewAction::TogglePresentation),
-                "toggle_context" => view.request(DiffViewAction::ToggleContext),
-                _ => crate::error::bail!("unknown diff control"),
+                command => view.request(DiffViewAction::from_command(command).context("unknown diff control")?),
             }
             .map_err(|error| crate::StatusError::external("apply diff controls", error))?;
             document.input.insert(input.view.clone(), input.sequence);

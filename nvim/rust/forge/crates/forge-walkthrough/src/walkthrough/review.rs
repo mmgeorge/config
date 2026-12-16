@@ -200,16 +200,10 @@ impl WalkthroughService {
                 None
             };
             let request = match input.action.as_str() {
-                "toggle_visibility" | "toggle_presentation" | "toggle_context" => Some(
+                command if DiffViewAction::from_command(command).is_some() => Some(
                     annotation
                         .diff_view
-                        .request(if input.action == "toggle_visibility" {
-                            DiffViewAction::ToggleVisibility
-                        } else if input.action == "toggle_context" {
-                            DiffViewAction::ToggleContext
-                        } else {
-                            DiffViewAction::TogglePresentation
-                        })
+                        .request(DiffViewAction::from_command(command).expect("matched command"))
                         .map_err(crate::error::WalkthroughError::DiffControl)?,
                 ),
                 "source_expand" | "source_collapse" => {

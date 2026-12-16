@@ -78,7 +78,7 @@ impl ReviewService {
                     | "lifecycle:draft"
                     | "lifecycle:open"
                     | "lifecycle:closed"
-            ) || input.action.starts_with("source_gap:"),
+            ) || input.action.starts_with("source_gap:") || forge_diff_view::view::DiffViewAction::from_command(&input.action).is_some(),
             "unsupported review input action"
         );
         let owner = self.owner(&input.document)?;
@@ -497,19 +497,10 @@ impl ReviewDocument {
             row.is_char_boundary(input.position.column),
             "review input byte position is invalid"
         );
-        if matches!(
-            input.action.as_str(),
-            "toggle_visibility" | "toggle_presentation" | "toggle_context"
-        ) {
+        if let Some(action) = forge_diff_view::view::DiffViewAction::from_command(&input.action) {
             self.input.insert(input.view.clone(), input.sequence);
             return Ok(ReviewTarget::DiffView {
-                action: if input.action == "toggle_visibility" {
-                    forge_diff_view::view::DiffViewAction::ToggleVisibility
-                } else if input.action == "toggle_context" {
-                    forge_diff_view::view::DiffViewAction::ToggleContext
-                } else {
-                    forge_diff_view::view::DiffViewAction::TogglePresentation
-                },
+                action,
             });
         }
         if input.action.starts_with("source_gap:") {

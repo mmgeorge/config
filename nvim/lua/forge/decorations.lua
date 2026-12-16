@@ -206,8 +206,7 @@ vim.api.nvim_set_decoration_provider(namespace, {
     local session = sessions[buffer]
     if not session or session.status ~= "Applied" or session.applying then return end
     if session.draw_header and session.draw_header(row, namespace) then return end
-    local location = session.decoration_location and session.decoration_location(row)
-      or not session.decoration_location and require("forge.buffer").locate(session, row, 0)
+    local location = require("forge.buffer").display_location(session, row, 0)
     local node = location and session.sequence.node[location.block]
     if not location and session.gutter_selection and session.preview_gutter then
       local preview = session.preview_gutter(row)

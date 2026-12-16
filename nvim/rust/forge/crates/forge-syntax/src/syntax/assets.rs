@@ -211,7 +211,35 @@ pub(super) const LANGUAGE_SPEC_ASSET: &[(SyntaxLanguage, &str)] = &[
     ),
 ];
 
+macro_rules! diff_filters {
+    ($lang:literal) => {
+        QueryAsset {
+            language: $lang,
+            kind: "diff_filters",
+            origin: "forge",
+            #[cfg(test)]
+            path: concat!("query/forge/", $lang, "/diff_filters.scm"),
+            text: include_str!(concat!("../../query/forge/", $lang, "/diff_filters.scm")),
+        }
+    };
+}
+
 pub(crate) const QUERY_ASSET: &[QueryAsset] = &[
+    diff_filters!("ecma"),
+    diff_filters!("typescript"),
+    diff_filters!("tsx"),
+    diff_filters!("javascript"),
+    diff_filters!("rust"),
+    diff_filters!("lua"),
+    diff_filters!("python"),
+    diff_filters!("c"),
+    diff_filters!("cpp"),
+    diff_filters!("c_sharp"),
+    diff_filters!("cue"),
+    diff_filters!("wgsl"),
+    diff_filters!("css"),
+    diff_filters!("glsl"),
+    diff_filters!("slang"),
     QueryAsset {
         language: "rust",
         kind: "references",

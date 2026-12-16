@@ -100,9 +100,11 @@ T["open_places_cursor_on_first_staged_or_unstaged_heading"] = function()
     MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), { row, 0 })
     local moved = { case.heading and 1 or assert(buffer.find_row(state.replica.buffer, "Stashes (1)")), 0 }
     vim.api.nvim_win_set_cursor(0, moved)
+    local refresh_epoch = state.refresh_epoch
     vim.api.nvim_set_current_tabpage(origin)
     MiniTest.expect.equality(forge.open(), state)
     wait_until(function() return not state.refresh_active end, "Status refocus did not settle")
+    MiniTest.expect.equality(state.refresh_epoch, refresh_epoch)
     MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), moved)
     vim.cmd.tabclose()
     MiniTest.expect.equality(forge.open(), state)
@@ -2320,7 +2322,7 @@ T["diff_controls"] = function()
     elseif params.operation == "source_section" then
       sections[#sections + 1] = params.input
       assert(params.input.action == "source_expand")
-      callback(fixture.expanded)
+      delayed = function() callback(fixture.expanded) end
     elseif params.operation == "refresh" or params.operation == "close_view" then callback(nil)
     elseif params.operation == "close" then callback({ closed = true })
     else error("unexpected status request: " .. params.operation) end
@@ -2376,9 +2378,12 @@ T["diff_controls"] = function()
   local _, row = state.replica.sequence:position(parent_heading)
   vim.api.nvim_win_set_cursor(second_window, { row + 1, 0 })
   keymap.invoke("<Tab>")
-  wait_until(function() return #sections == 1 and not state.request_active end,
+  wait_until(function() return #sections == 1 end,
     "semantic heading did not expand its source section", { context = notice_text })
-  assert(not nodes.closed(state.replica, parent_heading))
+  assert(nodes.closed(state.replica, parent_heading), "heading opened before its body arrived")
+  delayed()
+  wait_until(function() return not nodes.closed(state.replica, parent_heading) end,
+    "prepared declaration body did not open")
   local text = table.concat(vim.api.nvim_buf_get_lines(state.replica.buffer, 0, -1, true), "\n")
   assert(text:find("before()", 1, true) and text:find("after()", 1, true), text)
   local source_block
@@ -2857,6 +2862,32 @@ T["Tab splits a replacement and refolds from either side"] = function()
     request:reply(body(i + 1, i % 2 == 1))
     wait_until(function() return state.replica.file[1].body.revision == i + 1 end, "replacement toggle")
     eq(vim.api.nvim_get_current_line(), "new()")
+  end
+end
+
+T["hiding documentation keeps signature token colors and the original action row"] = function()
+  local state, _, go = review_status("unstaged", nil, true)
+  local delivery = review_body(state.document, 1, { "unused" })
+  local block = delivery.snapshot.block[1]
+  block.text = { "/** units */", "function load()" }
+  local function token(row, last, capture)
+    return { capture = capture, priority = 110,
+      range = { start = { row = row, column = 0 }, ["end"] = { row = row, column = last } } }
+  end
+  block.metadata.visible_decoration = { token(0, 12, "@comment.typescript"), token(1, 8, "@keyword.typescript") }
+  vim.api.nvim_set_hl(0, "@keyword.typescript", { fg = "#123456" })
+  local render = require("forge.status_render")
+  eq(render.apply_body(state.replica, delivery, true).kind, "Applied")
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  for _, hidden in ipairs({ false, true, false }) do
+    go("function load")
+    vim.cmd.redraw()
+    local row = vim.fn.line(".")
+    local pos = vim.fn.screenpos(0, row, 1)
+    eq(vim.api.nvim__inspect_cell(1, pos.row - 1, pos.col - 1)[2].foreground, 0x123456)
+    eq(render.locate(state.replica, row - 1, 0).position.row, 1)
+    eq(buffer.find_row(state.replica.buffer, "/** units */") == nil, hidden)
+    keymap.invoke("<leader>c")
   end
 end
 

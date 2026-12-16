@@ -221,7 +221,7 @@ fn extract(
         exports,
         ..
     } = collect_facts(tree, source, query, plan_signatures, budget)?;
-    resolve_records(records, &exports, source, spec, lines, budget)
+    resolve_records(records, &exports, tree, spec, lines, budget)
 }
 
 fn collect_facts<'query, 'tree>(
@@ -286,11 +286,12 @@ fn collect_facts<'query, 'tree>(
 fn resolve_records(
     records: HashMap<usize, Facts<'_, '_>>,
     exports: &HashSet<&str>,
-    source: &str,
+    tree: &ParsedSource,
     spec: &LanguageSpec,
     lines: &[usize],
     budget: &WorkBudget,
 ) -> Result<Vec<SourceDeclaration>, SyntaxError> {
+    let source = tree.source().text();
     // Restore tree order before assigning parents and resolving inherited visibility.
     let mut ordered = records
         .into_values()
@@ -327,7 +328,21 @@ fn resolve_records(
             spec,
         );
         let owner = facts.owner.unwrap_or(node);
-        let start_line = attached_row(owner, source, spec) + 1;
+        let mut first = attached_row(owner, source, spec);
+        if role == SourceDeclarationRole::Field {
+            for row in tree.leading_comments(owner).rev() {
+                // A section divider labels the group rather than its first field.
+                let text = tree.source_row(row).unwrap_or_default().trim();
+                if text.strip_prefix("//").is_some_and(|body| {
+                    let body = body.trim();
+                    body.starts_with("---") && body.bytes().all(|byte| byte == b'-')
+                }) {
+                    break;
+                }
+                first = first.min(row);
+            }
+        }
+        let start_line = first + 1;
         let signature_end = facts
             .body
             .as_ref()
@@ -357,6 +372,9 @@ fn resolve_records(
         };
         enclosing.push((result.len(), node.byte_range(), facts.property("members")));
         result.push(SourceDeclaration {
+            diff_fold_closed: facts.flag("diff.outline").then(|| {
+                facts.property("diff.outline").or(facts.property("fold")) != Some("open")
+            }),
             source_bytes: start..owner.end_byte(),
             signature_bytes: start..signature_end,
             detail_bytes: signature_end..owner.end_byte(),

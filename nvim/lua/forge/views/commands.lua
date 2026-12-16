@@ -220,14 +220,7 @@ function M.open(started_at)
       elapsed_ms = math.floor((vim.uv.hrtime() - command_started) / 1e6),
     })
     local state = native_main_status.state
-    local cursor = vim.api.nvim_win_get_cursor(window)
-    native.refresh(state, source and function(success)
-      if success and vim.api.nvim_get_current_win() == window
-        and vim.api.nvim_win_get_buf(window) == state.replica.buffer
-        and vim.deep_equal(vim.api.nvim_win_get_cursor(window), cursor) then
-        native.reveal_line(state, window, source)
-      end
-    end or nil)
+    if source then native.reveal_line(state, window, source) end
     return native_main_status.state
   end
   if native_main_status and native_main_status.state.active then native.close(native_main_status.state) end

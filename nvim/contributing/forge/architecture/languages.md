@@ -15,6 +15,7 @@ A language feature can work in one consumer and silently fail in another, becaus
 | --- | --- | --- |
 | Native syntax rendering | `forge-syntax/src/syntax/assets.rs` and grammar dependencies | Highlight and injection captures |
 | Enclosing diff context | `query/forge/<language>/diff_context.scm` | Named scopes around changed lines, including TypeScript and TSX type aliases |
+| Diff filter classification | `query/forge/<language>/diff_filters.scm` | `@filter.import` for import statements and `@filter.type` for type declarations |
 | Source declarations | `query/forge/<language>/declarations.scm` | Named declarations, signature and body ranges, nesting, and visibility |
 | Declaration planning | `query/forge/<language>/design.scm` | Body-free interfaces, imports, fields, and documentation |
 | Complete configuration planning | `ConfigurationFormat::for_path` | Validated configuration with its original text |
@@ -24,6 +25,12 @@ A language feature can work in one consumer and silently fail in another, becaus
 | Check invocation | Harness typed inputs and literal argv substitution | One configured command with recorded inputs |
 
 Rust, TypeScript, TSX, JavaScript, and Lua provide source declarations. Rust, TypeScript, TSX, and Lua also provide plan projection. Python, CUE, C, and C++ have syntax and commit excerpts. The `.scm` extension selects the Tree-sitter query grammar.
+
+Each language's `declarations.scm` marks Semantic diff heading candidates with
+`#set! diff.outline`. Unmarked members still participate in declaration analysis
+but their diff rows belong to the enclosing heading. TSX inherits TypeScript's
+rules, and both use the shared ECMAScript rules. The heading takes its default
+fold state from the displayed declaration, regardless of the change direction.
 
 Parse errors disable only the affected declarations, so a recovered C or C++ header still produces excerpts.
 

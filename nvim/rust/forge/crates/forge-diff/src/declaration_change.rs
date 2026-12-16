@@ -357,7 +357,7 @@ pub(crate) fn declaration_evidence(
         let inside_callable = entry.parent.is_some_and(|parent| executable[parent]);
         executable.push(entry.callable || inside_callable);
         semantic.push(
-            entry.syntax_valid
+            entry.diff_fold_closed.is_some() && entry.syntax_valid
                 && (!inside_callable
                     || entry.callable
                     || entry.role != SourceDeclarationRole::Binding && !entry.nested_binding),

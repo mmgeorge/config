@@ -362,8 +362,9 @@ If the backend reports dropped events or requests a rescan, the host requests
 a refresh without relying on the reported paths. An initial notification covers
 changes made while registration ran. Lua routes notifications through its
 existing request queue and keeps one pending refresh during an active one.
-Only refresh results advance the document. A watcher failure leaves manual
-and focus refresh available.
+Only refresh results advance the document. Returning to a ready Status buffer
+reuses the loaded diff bodies and only flushes outstanding worktree changes.
+Manual refresh remains available if the watcher fails.
 
 An external refresh observes the whole inventory because Forge does not know which paths changed. A known write instead reconciles the staged and unstaged sides of its affected paths. Both send changed records, retired handles, and section edits. Adding one file to Staged sends its handle and insertion offset, not the other staged handles. The host still maintains a sorted vector, so an insertion can shift handles in memory without reading those files or serializing their rows.
 

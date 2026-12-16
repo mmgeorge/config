@@ -1,11 +1,16 @@
 ; inherits: ecma
 ; Later patterns override inherited properties.
 
+([(abstract_class_declaration) (interface_declaration) (type_alias_declaration)
+  (enum_declaration) (internal_module) (function_signature)
+  (abstract_method_signature) (public_field_definition)] @annotate (#set! diff.outline))
+
 (abstract_class_declaration name: (_) @declaration.name body: (_) @declaration.body
   (#set! role "type") (#set! members "public") (#set! fold "open")) @declaration
 
 (interface_declaration name: (_) @declaration.name body: (_) @declaration.body
-  (#set! role "interface") (#set! members "public") (#set! fold "open")) @declaration
+  (#set! role "interface") (#set! members "public") (#set! fold "open")
+  (#set! diff.outline "closed")) @declaration
 
 (type_alias_declaration name: (_) @declaration.name
   (#set! role "type")) @declaration
