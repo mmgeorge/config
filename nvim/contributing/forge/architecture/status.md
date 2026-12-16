@@ -103,6 +103,11 @@ checks the selected source without publishing a body. Lua keeps exclusions only
 for the current filter and revision. It holds pending expansions until the
 result arrives and drops open requests for excluded files.
 
+Full / All omits isolated, unchanged class method moves before grouping
+Tree-sitter diff rows. The two raw hunks remain available for whole-file
+actions and line matching. Omitted hunks split display groups so staging
+an adjacent edit only selects its visible group.
+
 Loading an editable file body delivers its header counts beside the body. This
 does not advance the inventory revision or capture a repository-wide selection
 history. The host replaces only action targets owned by the selected file. In

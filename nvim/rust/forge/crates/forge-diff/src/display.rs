@@ -403,10 +403,23 @@ impl DisplayCursor {
         self.with_context_plan(|diff, group| {
             let first = &diff.hunks()[group.raw_range.start];
             let last = &diff.hunks()[group.raw_range.end - 1];
+            // Stop at omitted edits on either side, keeping context aligned.
             let before = (group.old_lines.start..first.old_lines.start)
-                .zip(group.new_lines.start..first.new_lines.start);
+                .rev()
+                .zip((group.new_lines.start..first.new_lines.start).rev())
+                .take_while(|&(old, new)| {
+                    group.raw_range.start == 0 || {
+                        let previous = &diff.hunks()[group.raw_range.start - 1];
+                        old >= previous.old_lines.end && new >= previous.new_lines.end
+                    }
+                });
             let after = (last.old_lines.end..group.old_lines.end)
-                .zip(last.new_lines.end..group.new_lines.end);
+                .zip(last.new_lines.end..group.new_lines.end)
+                .take_while(|&(old, new)| {
+                    diff.hunks().get(group.raw_range.end).is_none_or(|next| {
+                        old < next.old_lines.start && new < next.new_lines.start
+                    })
+                });
             let mut plan = ContextPlan::default();
             plan.selected.extend(before.chain(after));
             plan
@@ -423,6 +436,7 @@ impl DisplayCursor {
         for next in Arc::unwrap_or_clone(std::mem::take(&mut self.group)) {
             let context = plan_for(&self.diff, &next);
             if let Some((previous, previous_context)) = grouped.last_mut()
+                && previous.raw_range.end == next.raw_range.start
                 && next.old_lines.start.saturating_sub(previous.old_lines.end)
                     <= self.context.saturating_mul(2)
                 && next.new_lines.start.saturating_sub(previous.new_lines.end)
@@ -661,6 +675,47 @@ impl DisplayCursor {
             previous_new: None,
             gap_emitted: false,
         }
+    }
+
+    /// Omit complete method moves before grouping context. Retain the original
+    /// raw indices so a neighboring hunk can never stage the hidden move.
+    pub fn without_method_moves(
+        mut self,
+        before: &HighlightedSource,
+        after: &HighlightedSource,
+    ) -> Self {
+        let hunks = self.diff.hunks();
+        if !hunks.iter().any(|hunk| hunk.old_lines.is_empty())
+            || !hunks.iter().any(|hunk| hunk.new_lines.is_empty())
+            || self.diff.source().display_only()
+            || before.language() != after.language()
+            || before.source_identity() != self.diff.source().old.identity()
+            || after.source_identity() != self.diff.source().new.identity()
+        {
+            return self;
+        }
+        let Ok(methods) = before.unchanged_methods(after) else {
+            return self;
+        };
+        let mut hidden = BTreeSet::new();
+        for method in methods {
+            let old = hunks.partition_point(|h| h.old_lines.end <= method.old.start);
+            let new = hunks.partition_point(|h| h.new_lines.end <= method.new.start);
+            let (Some(deletion), Some(addition)) = (hunks.get(old), hunks.get(new)) else {
+                continue;
+            };
+            if deletion.new_lines.is_empty()
+                && addition.old_lines.is_empty()
+                && covers_method(before, &deletion.old_lines, &method.old)
+                && covers_method(after, &addition.new_lines, &method.new)
+            {
+                hidden.extend([old, new]);
+            }
+        }
+        if !hidden.is_empty() {
+            self.group = Arc::new(visible_groups(&self.diff, self.context, &hidden));
+        }
+        self
     }
 
     /// Selects the nearest changed group without projecting preceding groups.
@@ -1228,8 +1283,23 @@ impl SourcePosition {
 
 /// Merges touching context windows without changing the contributing raw identities.
 pub fn group_hunks(diff: &RawDiff, context: usize) -> Vec<DisplayHunk> {
+    visible_groups(diff, context, &BTreeSet::new())
+}
+
+fn covers_method(source: &HighlightedSource, lines: &Range<usize>, method: &Range<usize>) -> bool {
+    lines.start <= method.start
+        && lines.end >= method.end
+        && (lines.start..method.start)
+            .chain(method.end..lines.end)
+            .all(|line| source.source_row(line).is_some_and(|text| text.trim().is_empty()))
+}
+
+fn visible_groups(diff: &RawDiff, context: usize, hidden: &BTreeSet<usize>) -> Vec<DisplayHunk> {
     let mut group: Vec<DisplayHunk> = Vec::new();
     for (index, hunk) in diff.hunks().iter().enumerate() {
+        if hidden.contains(&index) {
+            continue;
+        }
         let old_lines = hunk.old_lines.start.saturating_sub(context)
             ..hunk
                 .old_lines
@@ -1243,6 +1313,7 @@ pub fn group_hunks(diff: &RawDiff, context: usize) -> Vec<DisplayHunk> {
                 .saturating_add(context)
                 .min(diff.source().new.newline().line_count);
         if let Some(previous) = group.last_mut()
+            && previous.raw_range.end == index
             && old_lines.start <= previous.old_lines.end
             && new_lines.start <= previous.new_lines.end
         {

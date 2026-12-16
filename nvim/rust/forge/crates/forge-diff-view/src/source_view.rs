@@ -221,6 +221,17 @@ impl SourceViewCursor {
         self.cursor.group(index)
     }
 
+    pub(crate) fn without_method_moves(
+        mut self,
+        before: Option<&HighlightedSource>,
+        after: Option<&HighlightedSource>,
+    ) -> Self {
+        if let (Some(before), Some(after)) = (before, after) {
+            self.cursor = self.cursor.without_method_moves(before, after);
+        }
+        self
+    }
+
     pub(crate) fn with_context(
         mut self,
         syntax: [Option<HighlightedSource>; 2],

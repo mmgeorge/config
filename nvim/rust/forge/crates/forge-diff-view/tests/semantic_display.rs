@@ -127,6 +127,69 @@ async fn comment_delimiters_preserve_the_new_spelling_but_only_emphasize_words()
 }
 
 #[tokio::test]
+async fn unchanged_reordered_methods_leave_only_the_independent_edit() {
+    use forge_diff::edit::{EditDirection, EditSelection};
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let commit = "  /** Publish a hold. */\n  commit<Result>(publish: () => Result): Result {\n    return publish()\n  }";
+    let dispose = "  /** Release the hold. */\n  [Symbol.dispose](): void {\n    this.rollback()\n  }";
+    let old = format!("export class WarehouseHold {{\n{commit}\n\n{dispose}\n}}\n\nconst count = 1\n");
+    let new = format!("export class WarehouseHold {{\n{dispose}\n\n{commit}\n}}\n\nconst count = 2\n");
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, &old, &new).await;
+    let diff = forge_diff::engine::DiffEngine::new(Default::default(), 2)
+        .compare_with_syntax(
+            diff.source().clone(),
+            Some(before.clone()),
+            Some(after.clone()),
+            WorkPriority::Foreground,
+        )
+        .await
+        .unwrap();
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements()
+        .reconfigure(DiffViewOptions {
+            tree_sitter_diff: true,
+            ..Default::default()
+        })
+        .unwrap();
+    while view.more() {
+        view.demand(ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let frame = source_frame(&view);
+    let rows: Vec<_> = frame.iter().filter_map(|block| block.text.row(0)).collect();
+    assert!(rows.contains(&"const count = 2"));
+    assert!(
+        !rows.iter().any(|row| row.contains("hold.")
+            || row.contains("commit")
+            || row.contains("dispose")),
+        "{rows:?}"
+    );
+    let raw = view
+        .full_groups()
+        .flat_map(|group| group.raw_ids.iter().copied())
+        .collect::<Vec<_>>();
+    let edit = EditSelection::capture(view.analysis(), &raw, EditDirection::Forward).unwrap();
+    assert_eq!(
+        edit.apply().unwrap().after().text(),
+        old.replace("count = 1", "count = 2")
+    );
+
+    let mut lines = view.reconfigure(DiffViewOptions::default()).unwrap();
+    while lines.more() {
+        lines.demand(Default::default()).unwrap();
+    }
+    assert!(source_frame(&lines).iter().any(|block| {
+        block
+            .text
+            .row(0)
+            .is_some_and(|text| text.contains("commit<Result>"))
+    }));
+}
+
+#[tokio::test]
 async fn moved_functions_and_statements_keep_their_documentation() {
     for (prefix, owner, anchor, suffix) in [
         (

@@ -1,5 +1,5 @@
 //! Statement alignment and whole syntax units for source comparisons. All coordinates are source-relative.
-use super::ParsedSource;
+use super::{ParsedSource, SyntaxLanguage};
 use crate::workers::WorkBudget;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -158,6 +158,40 @@ impl ParsedSource {
                     || a.kind().ends_with("_declaration")
                         && a.child_by_field_name("body").is_none())
                 && let (Some(old), Some(new)) = (self.statement_lines(a), after.statement_lines(b))
+            {
+                pairs.push(StatementPair { old, new });
+            }
+        })?;
+        Ok(pairs)
+    }
+
+    /// Pair unique, unchanged methods inside corresponding class bodies.
+    /// Include the full attached comment so a documentation edit stays visible.
+    pub fn unchanged_methods(&self, after: &Self) -> Result<Vec<StatementPair>, super::SyntaxError> {
+        let mut pairs = Vec::new();
+        if !matches!(
+            self.language(),
+            SyntaxLanguage::Typescript | SyntaxLanguage::Tsx | SyntaxLanguage::Javascript
+        ) {
+            return Ok(pairs);
+        }
+        self.visit_pairs(after, &super::tree::budget(), |a, b, unchanged| {
+            if !unchanged
+                || a.kind() != "method_definition"
+                || !a.parent().is_some_and(|parent| parent.kind() == "class_body")
+            {
+                return;
+            }
+            let (Some(mut old), Some(mut new)) = (self.statement_lines(a), after.statement_lines(b))
+            else {
+                return;
+            };
+            old.start = self.leading_comments(a).start;
+            new.start = after.leading_comments(b).start;
+            if old.len() == new.len()
+                && old.clone().zip(new.clone()).all(|(left, right)| {
+                    self.source_row(left) == after.source_row(right)
+                })
             {
                 pairs.push(StatementPair { old, new });
             }

@@ -844,6 +844,11 @@ Use line matching to inspect formatting alongside content changes.
 Structural context includes the binding declaration above changed properties
 of a JavaScript, TypeScript or TSX object literal.
 
+In Full / All, Tree-sitter hides an unchanged JavaScript, TypeScript or TSX
+method reordered within its class when its attached comments also match and
+the move occupies separate deletion and insertion hunks. Press `<leader>u`
+to review the move line by line. Whole-file actions include the move.
+
 **Hide rename references** starts on in the same Display settings. In
 Full / All Tree-sitter diffs for TypeScript, TSX and Rust, Forge highlights
 a rename at the declaration.

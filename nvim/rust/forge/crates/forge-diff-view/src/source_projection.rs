@@ -307,10 +307,10 @@ impl SourceDiffProjection {
         }
         self.options = options;
         let mut prepared_semantic = false;
-        if options.visibility == DiffVisibility::Public
+        let needs_comparison = options.visibility == DiffVisibility::Public
             || options.presentation == DiffPresentation::Semantic
-            || options.compact_context
-        {
+            || options.compact_context;
+        if needs_comparison {
             if self.comparison.is_none() {
                 self.comparison = Some(Arc::new(
                     SourceComparison::analyze(
@@ -322,21 +322,6 @@ impl SourceDiffProjection {
                 ));
             }
             let comparison = self.comparison.as_ref().expect("prepared comparison");
-            if self.full.is_none() {
-                self.full = Some(SourcePage::new(
-                    SourceViewCursor::new(
-                        self.diff.clone(),
-                        comparison.clone(),
-                        None,
-                        options.visibility,
-                    )
-                    .map_err(|_| ContractError("filtered source cursor is inconsistent"))?
-                    .with_context(
-                        [self.old_syntax.clone(), self.new_syntax.clone()],
-                        options.compact_context,
-                    ),
-                ));
-            }
             if options.presentation == DiffPresentation::Semantic && !self.semantic_prepared {
                 self.section = Arc::new(
                     comparison
@@ -352,11 +337,29 @@ impl SourceDiffProjection {
                 self.semantic_prepared = true;
                 prepared_semantic = true;
             }
-        } else if self.full.is_none() {
-            self.full = Some(SourcePage::new(SourceViewCursor::full(
-                self.diff.clone(),
-                self.old_syntax.as_ref(),
-                self.new_syntax.as_ref(),
+        }
+        if self.full.is_none() {
+            let mut cursor = if needs_comparison {
+                SourceViewCursor::new(
+                    self.diff.clone(),
+                    self.comparison.clone().expect("prepared comparison"),
+                    None,
+                    options.visibility,
+                )
+                .map_err(|_| ContractError("filtered source cursor is inconsistent"))?
+            } else {
+                SourceViewCursor::full(self.diff.clone(), None, None)
+            };
+            if self.inline_replacements
+                && options.tree_sitter_diff
+                && options.visibility == DiffVisibility::All
+            {
+                cursor =
+                    cursor.without_method_moves(self.old_syntax.as_ref(), self.new_syntax.as_ref());
+            }
+            self.full = Some(SourcePage::new(cursor.with_context(
+                [self.old_syntax.clone(), self.new_syntax.clone()],
+                options.compact_context,
             )));
         }
         if options.visibility == DiffVisibility::Public
