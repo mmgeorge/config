@@ -92,6 +92,13 @@ Opening or refreshing the main Status inventory does not read file contents for 
 
 The host formats the same highlighted suffix for count pages and complete file headings. Lua fits an on-demand heading using the actual count widths and overlays it on the buffer row, replacing the trailing marker on an untracked file. On selected Visual-line rows, Lua layers the selection highlight over the heading's path and counts during redraw. A resize reflows the file headings from the retained inventory. Neither operation needs a new Git read.
 
+An unfiltered Status or BranchDiff open sends no file-matching requests.
+With a content filter active, Lua submits file handles and generations in
+batches. Rust uses known line counts where they decide membership and otherwise
+checks the selected source without publishing a body. Lua keeps exclusions only
+for the current filter and revision. It holds pending expansions until the
+result arrives and drops open requests for excluded files.
+
 Loading an editable file body delivers its header counts beside the body. This
 does not advance the inventory revision or capture a repository-wide selection
 history. The host replaces only action targets owned by the selected file. In

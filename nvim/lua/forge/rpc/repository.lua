@@ -161,6 +161,8 @@ local M = {}
 ---| {kind:"restore", target:ForgeRepoStashTarget, capture:ForgeRepoStashCapture[]}
 
 ---@alias ForgeRepoCountTarget {id:integer, generation:integer}
+---@alias ForgeRepoFileFilters {adds:boolean, deletes:boolean, modified:boolean, types:boolean, comments:boolean, imports:boolean}
+---@alias ForgeRepoFileMatch {id:integer, generation:integer, matches:boolean, diagnostic?:string}
 ---@class ForgeStatusAnchorSnapshot
 ---@field blob string
 ---@field side "old"|"new"
@@ -172,6 +174,7 @@ local M = {}
 ---| {operation:"map_discussion", source:ForgeStatusAnchorSource, blob:string, ranges:integer[][]}
 ---| {operation:"commit", document:string, message:string}
 ---| {operation:"line_counts", document:string, files:ForgeRepoCountTarget[]}
+---| {operation:"filter_files", document:string, revision:integer, files:ForgeRepoCountTarget[], filters:ForgeRepoFileFilters}
 ---| {operation:"local", document:string, filename:string}
 ---| {operation:"comparison", document:string, workspace:string, reference:string, worktree:boolean, path?:string, diff_view?:ForgeGithubDiffViewOptions}
 ---| {operation:"body_snapshot", document:string, file:integer, generation:integer}

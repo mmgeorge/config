@@ -2768,6 +2768,7 @@ fn move_collapsed_section(
         file.origin_stamp = observed.origin;
         file.projected = Some(projection.clone());
         file.source_statistics = None;
+        file.filter_counts = None;
         file.worktree_count = observed.worktree_count;
         file.context_requested = false;
         file.notice_delivered = false;
@@ -3006,6 +3007,7 @@ fn reset_body(document: &mut StatusDocument, file: &mut FileTarget) -> Result<()
     file.body = None;
     file.source_view = None;
     file.source_statistics = None;
+    file.filter_counts = None;
     file.hunk = Arc::default();
     file.published_targets.clear();
     file.group.clear();

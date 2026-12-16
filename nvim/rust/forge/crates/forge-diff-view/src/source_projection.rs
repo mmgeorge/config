@@ -1093,13 +1093,7 @@ impl SourceDiffProjection {
             SourceSide::Old => &self.old_syntax,
             SourceSide::New => &self.new_syntax,
         };
-        syntax.as_ref().is_some_and(|syntax| {
-            let outline = syntax.outline();
-            let ranges = &outline.type_declarations;
-            ranges
-                .get(ranges.partition_point(|range| range.end <= line))
-                .is_some_and(|range| range.contains(&line))
-        })
+        crate::source_filter::is_type_row(syntax.as_ref(), line)
     }
 
     fn render_page(

@@ -510,8 +510,10 @@ local function source_blocks(session, prepared)
     local first = #source.block + 1
     append(node.id, node.entry, node.entry.text)
     if node.entry.kind == "file" then
-      local body = prepared.file[node.entry.file].body
+      local model = prepared.file[node.entry.file]
+      local body = model.body
       if body and body.row_count > 0 then
+        source.block[first].metadata.complete_diff_file = not model.more
         for child = 0, body.sequence:count() - 1 do
           local item = body.sequence:at(child)
           append(item.id, item.entry, item.entry.text)
@@ -564,6 +566,7 @@ end
 
 local function file_local(session)
   return session.projection and session.status == "Applied" and not session.render_folded
+    and not require("forge.diff_filters").active(session.projection.choice)
 end
 
 -- A continuation replaces at most the preceding exclusive marker. Include the last
@@ -864,7 +867,8 @@ function M.apply_snapshot(session, snapshot, callback, candidates, origin)
       if elapsed(budget) >= 4000 then coroutine.yield() budget = vim.uv.hrtime() end
     end
     local prepared, initial
-    if snapshot.view.kind == "status" and snapshot ~= session.inventory and not session.render_folded and not candidates then
+    if snapshot.view.kind == "status" and snapshot ~= session.inventory and not session.render_folded and not candidates
+      and not (session.projection and require("forge.diff_filters").active(session.projection.choice)) then
       -- Fence the whole candidate, including the time spent choosing representatives.
       local publication = session.publication_revision
       if checkpoint then checkpoint() end
@@ -976,7 +980,7 @@ local function apply_updates(session, updates)
   local previous_file, previous_inventory = session.file, session.inventory
   local previous_snapshot, candidate_file = {}, nil
   local ok, result = pcall(function()
-    if session.status == "Applied" and session.projection
+    if session.status == "Applied" and session.projection and not require("forge.diff_filters").active(session.projection.choice)
       and session.inventory.view.kind == "status" and session.presentation_regions and session.presentation_regions.tail_count then
       local inventory = require("forge.status_inventory")
       local candidates, main, bodies = {}, {}, {}

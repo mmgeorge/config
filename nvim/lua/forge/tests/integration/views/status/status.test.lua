@@ -2682,7 +2682,7 @@ local function review_status(section, lines, comparison)
       end
       item:reply(snapshot)
     elseif params.operation == "input" or params.operation == "review" or params.operation == "refresh" or params.operation == "demand"
-      or params.operation == "expand_gap" or params.operation == "restore_branch_index" then
+      or params.operation == "expand_gap" or params.operation == "restore_branch_index" or params.operation == "filter_files" then
       pending[params.operation] = item
     elseif params.operation == "stash_list" then item:reply({})
     else item:reply(nil) end
@@ -2711,6 +2711,60 @@ local function review_status(section, lines, comparison)
     vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(state.replica.buffer, text)), column or 0 })
   end
   return state, take, go, host
+end
+
+T["filters hide the file heading when its last changed row disappears"] = function()
+  local state = review_status("unstaged", nil, true)
+  local delivery = review_body(state.document, 1, { "removed", "context", "added" })
+  for i, capture in ipairs({ "ForgeDeleteLineNr", "ForgeContextLineNr", "ForgeAddLineNr" }) do
+    delivery.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
+      chunk = { { text = "1", capture = capture } } } }
+  end
+  local replica = state.replica
+  eq(require("forge.status_render").apply_body(replica, delivery, true).kind, "Applied")
+  keymap.invoke("<leader>a")
+  eq(buffer.find_row(replica.buffer, "A.txt") ~= nil, true)
+  keymap.invoke("<leader>r")
+  eq(buffer.find_row(replica.buffer, "A.txt"), nil)
+  eq(buffer.find_row(replica.buffer, "context"), nil)
+  eq(buffer.find_row(replica.buffer, "B.txt") ~= nil, true)
+  keymap.invoke("<leader>a")
+  eq(buffer.find_row(replica.buffer, "A.txt") ~= nil, true)
+  eq(buffer.find_row(replica.buffer, "added") ~= nil, true)
+end
+
+T["Tab waits for filtered membership and never requests a nonmatching file body"] = function()
+  local state, take, go, host = review_status("unstaged", nil, true)
+  local function count(operation)
+    return #vim.tbl_filter(function(item) return item.spec.params.operation == operation end, host.requests)
+  end
+  eq(count("filter_files"), 0)
+  keymap.invoke("<leader>a")
+  local page = take("filter_files")
+  go("A.txt")
+  keymap.invoke("<Tab>")
+  eq(count("demand"), 0)
+  local function reply(item, excluded)
+    item:reply(vim.tbl_map(function(file)
+      return { id = file.id, generation = file.generation, matches = file.id ~= excluded }
+    end, item.spec.params.files))
+  end
+  reply(page, 1)
+  wait_until(function() return not buffer.find_row(state.replica.buffer, "A.txt") end, "nonmatching heading stayed visible")
+  eq(count("demand"), 0)
+  keymap.invoke("<leader>a")
+  eq(buffer.find_row(state.replica.buffer, "A.txt") ~= nil, true)
+  eq(count("filter_files"), 1)
+end
+
+T["clearing filters ignores an outstanding membership reply"] = function()
+  local state, take = review_status("unstaged", nil, true)
+  keymap.invoke("<leader>r")
+  local page = take("filter_files")
+  keymap.invoke("<leader>r")
+  page:reply({ { id = 1, generation = 1, matches = false } })
+  wait_until(function() return not state.request_active and not state.scheduled end, "filter change did not settle")
+  eq(buffer.find_row(state.replica.buffer, "A.txt") ~= nil, true)
 end
 
 local function linked_status_worktree()

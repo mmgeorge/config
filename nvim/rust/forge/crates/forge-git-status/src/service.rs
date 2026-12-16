@@ -14,11 +14,11 @@ use forge_buffer::{
     admission::DocumentAdmissionStore,
     block::TextRange,
     delivery::BodyState,
-    identity::{BlockId, DocumentId, TargetId},
+    identity::{BlockId, DocumentId, DocumentRevision, TargetId},
     patch::{BufferPatch, BufferSnapshot},
 };
 use forge_diff::engine::{DiffEngine, DiffRequest};
-use forge_diff_view::projection::optional_syntax;
+use forge_diff_view::{projection::optional_syntax, source_filter::SourceFilters};
 use forge_git::{
     snapshot::LineStats,
     store::RepositoryStore,
@@ -28,7 +28,7 @@ use forge_git::{
 };
 use forge_syntax::{
     syntax::{HighlightedSource, ParseRequest, SourceAnalysis},
-    workers::WorkPriority,
+    workers::{WorkBudget, WorkPriority},
 };
 use serde::Serialize;
 use tokio::time::timeout;
@@ -37,12 +37,14 @@ use crate::{
     StatusSection,
     document::{FileTarget, StatusDocument, label},
     protocol::{
-        StatusDelta, StatusInput, StatusLocation, StatusSelection, StatusSnapshot, file_target,
+        CountTarget, FileMatch, StatusDelta, StatusInput, StatusLocation, StatusSelection,
+        StatusSnapshot, file_target,
     },
     source::sources,
 };
 
 const OPEN_STAGE_DEADLINE: Duration = Duration::from_secs(8);
+const FILE_QUERY_PAGE_LIMIT: usize = 100;
 
 pub(crate) enum LoadedBody {
     Text(
@@ -437,7 +439,10 @@ impl StatusService {
         use crate::protocol::{FileCount, StatusStatistics};
         use forge_diff_view::file_header::line_count_suffix;
         use forge_git::snapshot::{ChangeKind, ObservedPath, WorktreeStamp};
-        ensure!(files.len() <= 100, "line count page exceeds 100 files");
+        ensure!(
+            files.len() <= FILE_QUERY_PAGE_LIMIT,
+            "line count page exceeds 100 files"
+        );
         let owner = self.get(id)?;
         let document = owner.lock().await;
         ensure!(
@@ -503,10 +508,13 @@ impl StatusService {
                 LineStats::Unknown
             };
             let (stats, suffix) = match stats {
-                LineStats::Exact { added, deleted } => (
-                    StatusStatistics::Exact { added, deleted },
-                    Some(line_count_suffix(added, deleted).into()),
-                ),
+                LineStats::Exact { added, deleted } => {
+                    file.filter_counts = Some((added, deleted));
+                    (
+                        StatusStatistics::Exact { added, deleted },
+                        Some(line_count_suffix(added, deleted).into()),
+                    )
+                }
                 LineStats::Unknown => (StatusStatistics::Unknown, None),
                 LineStats::Lfs => (
                     StatusStatistics::Lfs,
@@ -519,6 +527,213 @@ impl StatusService {
                 suffix,
             });
         }
+        Ok(result)
+    }
+
+    /// Classify current file versions without demanding or publishing bodies.
+    /// Reject obsolete documents or views and omit obsolete file handles.
+    /// Read and classification failures keep the heading and carry a diagnostic.
+    pub async fn filter_files(
+        &self,
+        id: &DocumentId,
+        revision: DocumentRevision,
+        files: Vec<CountTarget>,
+        filters: SourceFilters,
+    ) -> Result<Vec<FileMatch>> {
+        ensure!(
+            filters.active(),
+            "file filtering requires an active source filter"
+        );
+        ensure!(
+            files.len() <= FILE_QUERY_PAGE_LIMIT,
+            "file filter page exceeds 100 files"
+        );
+        let owner = self.get(id)?;
+        let document = owner.lock().await;
+        document._admission.check()?;
+        ensure!(document.revision == revision, "stale status revision");
+        let repository = Arc::clone(&document.repository);
+        let generation = repository.generation();
+        let options = document.diff_view.committed();
+        let targets = files
+            .into_iter()
+            .filter_map(|target| {
+                let file = document.file.get(&file_target(target.id))?;
+                (file.generation == target.generation).then(|| {
+                    let record = file
+                        .review
+                        .as_ref()
+                        .filter(|_| file.projected.is_none())
+                        .map_or_else(
+                            || file.record.clone(),
+                            |review| review.original_record().clone(),
+                        );
+                    let section = if file.review.is_some() && file.projected.is_none() {
+                        StatusSection::Staged
+                    } else {
+                        file.section
+                    };
+                    (
+                        target,
+                        record,
+                        section,
+                        file.stamp.clone(),
+                        file.prepared.clone(),
+                        file.projected.clone(),
+                        file.filter_counts,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(document);
+
+        let mut result = Vec::with_capacity(targets.len());
+        let mut counted = Vec::new();
+        for (target, record, section, stamp, prepared, projected, counts) in targets {
+            ensure!(
+                repository.generation() == generation,
+                "status file filtering was superseded"
+            );
+            let matched = async {
+                if projected.is_none()
+                    && section == StatusSection::Staged
+                    && let LineStats::Exact { added, deleted } = record.staged_stats
+                    && let Some(matches) = filters.full_counts(options, added, deleted)
+                {
+                    return Ok((matches, None));
+                }
+                let worktree = projected.is_none()
+                    && matches!(
+                        section,
+                        StatusSection::Unstaged | StatusSection::Untracked | StatusSection::Ignored
+                    )
+                    && stamp != forge_git::snapshot::WorktreeStamp::Unobserved;
+                if worktree {
+                    repository
+                        .verify_worktree_stamp(&self.store, record.path.clone(), stamp.clone())
+                        .await?;
+                }
+                let stats = if section == StatusSection::Staged {
+                    record.staged_stats
+                } else {
+                    record.unstaged_stats
+                };
+                let counts = counts.or(match stats {
+                    LineStats::Exact { added, deleted } if projected.is_none() => {
+                        Some((added, deleted))
+                    }
+                    _ => None,
+                });
+                if let Some(matches) =
+                    counts.and_then(|(added, deleted)| filters.full_counts(options, added, deleted))
+                {
+                    return Ok((matches, None));
+                }
+                let content = self
+                    .load_content(
+                        &repository,
+                        &record,
+                        section,
+                        prepared.as_ref(),
+                        projected.as_deref(),
+                    )
+                    .await?;
+                if worktree {
+                    repository
+                        .verify_worktree_stamp(&self.store, record.path.clone(), stamp)
+                        .await?;
+                }
+                let forge_diff::body::DiffContent::Text(source) = content else {
+                    return Ok((true, None));
+                };
+                if options.presentation == forge_diff_view::view::DiffPresentation::Full
+                    && filters.adds
+                    && filters.deletes
+                    && source.old.identity() != source.new.identity()
+                {
+                    return Ok((false, None));
+                }
+                if source.old.bytes().is_empty() || source.new.bytes().is_empty() {
+                    let counts = forge_diff::raw::compute_counts(&source);
+                    counted.push((target, counts.added, counts.deleted));
+                    if let Some(matches) =
+                        filters.full_counts(options, counts.added, counts.deleted)
+                    {
+                        return Ok((matches, None));
+                    }
+                }
+                let (old, new, diagnostic) = self.source_syntax(&record, &source).await;
+                if diagnostic.is_some() {
+                    return Ok((true, diagnostic));
+                }
+                let bytes = forge_diff::engine::reservation_bytes(&source);
+                let permit = self
+                    .diff
+                    .analysis_pool()
+                    .reserve(
+                        WorkPriority::Visible,
+                        WorkBudget::new(bytes.source + bytes.result, None),
+                    )
+                    .map_err(|error| {
+                        crate::StatusError::external("admit Status file filter", error)
+                    })?;
+                let ticket = permit.ticket();
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                permit.submit(move |budget| {
+                    let result = (|| {
+                        let analysis = forge_diff::engine::compare_transient(
+                            source,
+                            old.as_ref(),
+                            new.as_ref(),
+                            &budget,
+                        )
+                        .map_err(|error| {
+                            crate::StatusError::external("compare Status sources", error)
+                        })?;
+                        Ok::<_, crate::StatusError>((
+                            filters.matches(&analysis, old.as_ref(), new.as_ref(), options)?,
+                            analysis.line_counts(),
+                        ))
+                    })();
+                    let _ = sender.send(result);
+                });
+                let answer = receiver.await.context("status file filter worker ended");
+                ticket.completed().await;
+                let (matches, counts) = answer??;
+                counted.push((target, counts.added, counts.deleted));
+                Ok::<_, crate::StatusError>((matches, None))
+            }
+            .await;
+            let (matches, diagnostic) =
+                matched.unwrap_or_else(|error| (true, Some(format!("{error:#}"))));
+            result.push(FileMatch {
+                target,
+                matches,
+                diagnostic,
+            });
+        }
+
+        let mut document = owner.lock().await;
+        document._admission.check()?;
+        ensure!(
+            document.revision == revision
+                && document.diff_view.committed() == options
+                && repository.generation() == generation,
+            "status file filtering was superseded"
+        );
+        for (target, added, deleted) in counted {
+            if let Some(file) = document.file.get_mut(&file_target(target.id))
+                && file.generation == target.generation
+            {
+                file.filter_counts = Some((added, deleted));
+            }
+        }
+        result.retain(|entry| {
+            document
+                .file
+                .get(&file_target(entry.target.id))
+                .is_some_and(|file| file.generation == entry.target.generation)
+        });
         Ok(result)
     }
 
@@ -1776,73 +1991,25 @@ impl StatusService {
         projected: Option<&crate::mutation::ProjectedIndex>,
     ) -> Result<LoadedBody> {
         let generation = repository.generation();
-        if projected.is_some()
-            && !repository
-                .lfs_paths(&self.store, record.source_paths().cloned().collect())
-                .await?
-                .value
-                .is_empty()
-        {
-            return Err(forge_git::content::SourceUnavailable(
-                "LFS content awaits index settlement".into(),
-            )
-            .into());
-        }
-        let source = if let Some(projected) = projected {
-            projected.sources(self, repository, section).await?.0
-        } else {
-            match crate::source::body_sources(&self.store, repository, record, section, prepared)
-                .await?
-            {
-                forge_diff::body::DiffContent::Text(source) => source,
-                forge_diff::body::DiffContent::Binary { before, after } => {
-                    return Ok(LoadedBody::Summary(
-                        forge_diff_view::file_header::binary_summary(Some((before, after))),
-                    ));
-                }
-                forge_diff::body::DiffContent::MissingPayload { before, after } => {
-                    return Err(forge_git::content::SourceUnavailable(format!(
-                        "LFS content not downloaded: {}",
-                        forge_diff_view::file_header::size_change(before, after)
-                    ))
-                    .into());
-                }
+        let content = self
+            .load_content(repository, record, section, prepared, projected)
+            .await?;
+        let source = match content {
+            forge_diff::body::DiffContent::Text(source) => source,
+            forge_diff::body::DiffContent::Binary { before, after } => {
+                return Ok(LoadedBody::Summary(
+                    forge_diff_view::file_header::binary_summary(Some((before, after))),
+                ));
+            }
+            forge_diff::body::DiffContent::MissingPayload { before, after } => {
+                return Err(forge_git::content::SourceUnavailable(format!(
+                    "LFS content not downloaded: {}",
+                    forge_diff_view::file_header::size_change(before, after)
+                ))
+                .into());
             }
         };
-        let (old_syntax, new_syntax, diagnostic) =
-            if let Some(language) = crate::source::diff_language(&record.path, &source) {
-                let ((old_syntax, old_diagnostic), (new_syntax, new_diagnostic)) = tokio::join!(
-                    optional_syntax(
-                        &self.syntax,
-                        ParseRequest {
-                            source: source.old.clone(),
-                            language,
-                            priority: WorkPriority::Visible,
-                            deadline: None,
-                        },
-                    ),
-                    optional_syntax(
-                        &self.syntax,
-                        ParseRequest {
-                            source: source.new.clone(),
-                            language,
-                            priority: WorkPriority::Visible,
-                            deadline: None,
-                        },
-                    ),
-                );
-                let diagnostic = old_diagnostic
-                    .into_iter()
-                    .chain(new_diagnostic)
-                    .collect::<Vec<_>>();
-                (
-                    old_syntax,
-                    new_syntax,
-                    (!diagnostic.is_empty()).then(|| diagnostic.join("\n")),
-                )
-            } else {
-                (None, None, None)
-            };
+        let (old_syntax, new_syntax, diagnostic) = self.source_syntax(record, &source).await;
         let analysis = self
             .diff
             .compare_with_syntax(
@@ -1860,6 +2027,78 @@ impl StatusService {
         Ok(LoadedBody::Text(
             analysis, old_syntax, new_syntax, diagnostic,
         ))
+    }
+
+    async fn load_content(
+        &self,
+        repository: &Arc<forge_git::repository::RepositoryState>,
+        record: &forge_git::snapshot::PathRecord,
+        section: StatusSection,
+        prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
+        projected: Option<&crate::mutation::ProjectedIndex>,
+    ) -> Result<forge_diff::body::DiffContent> {
+        if projected.is_some()
+            && !repository
+                .lfs_paths(&self.store, record.source_paths().cloned().collect())
+                .await?
+                .value
+                .is_empty()
+        {
+            return Err(forge_git::content::SourceUnavailable(
+                "LFS content awaits index settlement".into(),
+            )
+            .into());
+        }
+        if let Some(projected) = projected {
+            Ok(forge_diff::body::DiffContent::Text(
+                projected.sources(self, repository, section).await?.0,
+            ))
+        } else {
+            crate::source::body_sources(&self.store, repository, record, section, prepared).await
+        }
+    }
+
+    async fn source_syntax(
+        &self,
+        record: &forge_git::snapshot::PathRecord,
+        source: &forge_syntax::source::SourcePair,
+    ) -> (
+        Option<HighlightedSource>,
+        Option<HighlightedSource>,
+        Option<String>,
+    ) {
+        let Some(language) = crate::source::diff_language(&record.path, source) else {
+            return (None, None, None);
+        };
+        let ((old_syntax, old_diagnostic), (new_syntax, new_diagnostic)) = tokio::join!(
+            optional_syntax(
+                &self.syntax,
+                ParseRequest {
+                    source: source.old.clone(),
+                    language,
+                    priority: WorkPriority::Visible,
+                    deadline: None,
+                },
+            ),
+            optional_syntax(
+                &self.syntax,
+                ParseRequest {
+                    source: source.new.clone(),
+                    language,
+                    priority: WorkPriority::Visible,
+                    deadline: None,
+                },
+            ),
+        );
+        let diagnostic = old_diagnostic
+            .into_iter()
+            .chain(new_diagnostic)
+            .collect::<Vec<_>>();
+        (
+            old_syntax,
+            new_syntax,
+            (!diagnostic.is_empty()).then(|| diagnostic.join("\n")),
+        )
     }
 }
 

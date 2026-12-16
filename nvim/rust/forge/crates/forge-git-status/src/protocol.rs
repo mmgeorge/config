@@ -116,6 +116,16 @@ pub struct FileCount {
     pub suffix: Option<Vec<forge_buffer::block::TextChunk>>,
 }
 
+/// Keep a heading when it has a matching edit, a notice, or indeterminate evidence.
+#[derive(Debug, Serialize)]
+pub struct FileMatch {
+    #[serde(flatten)]
+    pub target: CountTarget,
+    pub matches: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 /// Contiguous inventory change. Body revisions advance independently of this revision.
 pub struct StatusDelta {

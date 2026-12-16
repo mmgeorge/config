@@ -508,6 +508,22 @@ impl Drop for AnalysisCompletion {
     }
 }
 
+/// Compute the same exact comparison as body demand without inserting it in the diff cache.
+/// Run on an admitted analysis worker with the worker's cancellation budget.
+pub fn compare_transient(
+    source: SourcePair,
+    old: Option<&HighlightedSource>,
+    new: Option<&HighlightedSource>,
+    budget: &WorkBudget,
+) -> Result<RawDiff, EngineError> {
+    let matcher = DiffMatcher::for_source(
+        &source,
+        old.cloned().map(HighlightedSource::into_root),
+        new.cloned().map(HighlightedSource::into_root),
+    );
+    compute_comparison(source, matcher, budget)
+}
+
 pub fn reservation_bytes(source: &SourcePair) -> AnalysisBytes {
     let source_bytes = source.old.retained_bytes()
         + if source.old.shares_bytes(&source.new) {

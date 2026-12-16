@@ -260,6 +260,34 @@ impl RepositoryState {
         self.snapshot_for(store, SnapshotKind::Display).await
     }
 
+    /// Reject a worktree path whose metadata no longer identifies the captured version.
+    pub async fn verify_worktree_stamp(
+        self: &Arc<Self>,
+        store: &RepositoryStore,
+        path: crate::RepositoryPath,
+        expected: crate::snapshot::WorktreeStamp,
+    ) -> Result<()> {
+        let worker = Arc::clone(self);
+        store
+            .read(
+                Arc::clone(self),
+                path.retained_bytes(),
+                move |_, cancellation| {
+                    cancellation.check()?;
+                    let root = worker
+                        .identity
+                        .worktree_root
+                        .as_deref()
+                        .context("missing worktree")?;
+                    let stamp = crate::snapshot::read_worktree_stamp(root, &path)?;
+                    ensure!(stamp == expected, "captured worktree source changed");
+                    Ok(())
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Count only the requested changed sides on a shared blocking worker. Worktree counts
     /// carry the sampled stamp so the caller can reject a replacement since inventory.
     pub async fn count_headers(

@@ -62,19 +62,27 @@ impl SourceComparison {
         if visibility == DiffVisibility::All || !self.classified || row.is_gap() {
             return true;
         }
-        row.old_coordinate().is_some_and(|coordinate| {
-            self.before
+        row.old_coordinate()
+            .is_some_and(|coordinate| self.visible_source_line(true, coordinate.line, visibility))
+            || row.new_coordinate().is_some_and(|coordinate| {
+                self.visible_source_line(false, coordinate.line, visibility)
+            })
+    }
+
+    /// Apply Public visibility to one physical source line without allocating a row.
+    pub fn visible_source_line(
+        &self,
+        old_side: bool,
+        line: usize,
+        visibility: DiffVisibility,
+    ) -> bool {
+        visibility == DiffVisibility::All
+            || !self.classified
+            || (if old_side { &self.before } else { &self.after })
                 .public_rows
-                .get(coordinate.line)
+                .get(line)
                 .copied()
                 .unwrap_or(true)
-        }) || row.new_coordinate().is_some_and(|coordinate| {
-            self.after
-                .public_rows
-                .get(coordinate.line)
-                .copied()
-                .unwrap_or(true)
-        })
     }
 
     /// Classify source changes using previously parsed exact source versions.

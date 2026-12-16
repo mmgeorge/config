@@ -819,6 +819,11 @@ declaration, keeping enclosing headings for visible members. Full view uses each
 line's change marker: a red removal next to a green addition does not count as a
 yellow modification. Hiding comments leaves code with trailing comments visible.
 These display filters do not alter the files or Git index.
+With a change, comment, or type filter active, Status and BranchDiff check
+collapsed files for matching edits without opening them. Pressing `Tab` while
+that check is pending remembers the open request. A nonmatching heading
+disappears without displaying context or gap arrows. A read error leaves the
+file listed. Opening a view without those filters starts no file-matching pass.
 
 Configure these keys through `keymaps.diff.toggle_visibility`,
 `keymaps.diff.toggle_presentation`, and `keymaps.diff.toggle_imports`. Harness binds visibility and presentation in the transcript, leaving

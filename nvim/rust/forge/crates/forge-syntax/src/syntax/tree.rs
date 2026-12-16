@@ -81,6 +81,17 @@ impl ParsedSource {
     pub fn source(&self) -> &SourceVersion {
         &self.source
     }
+
+    /// Get one zero-based source row without its line terminator.
+    pub fn source_row(&self, row: usize) -> Option<&str> {
+        let start = *self.line.get(row)?;
+        let text = self.source.text();
+        if start >= text.len() {
+            return None;
+        }
+        let end = self.line.get(row + 1).copied().unwrap_or(text.len());
+        Some(text[start..end].trim_end_matches(['\n', '\r']))
+    }
 }
 
 pub(super) fn parse(

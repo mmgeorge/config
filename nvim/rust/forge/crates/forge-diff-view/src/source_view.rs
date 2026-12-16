@@ -364,11 +364,7 @@ impl DeclarationSignature {
         if source.bytes().get(declaration.detail_bytes.start) == Some(&b'{') {
             text.push_str(" {");
         }
-        let row_change = match (change.before, change.after) {
-            (None, Some(_)) => RowChange::Added,
-            (Some(_), None) => RowChange::Removed,
-            _ => RowChange::Modified,
-        };
+        let row_change = declaration_row_change(change);
         Ok(DeclarationSignature {
             source_identity: source.identity(),
             origin: SourceCoordinate {
@@ -391,6 +387,17 @@ impl DeclarationSignature {
             change: row_change,
             signature_changed: change.signature_changed,
         })
+    }
+}
+
+/// Classify a declaration by side presence, including detail-only modifications.
+pub(crate) fn declaration_row_change(
+    change: &forge_diff::semantic_view::DeclarationChange,
+) -> RowChange {
+    match (change.before, change.after) {
+        (None, Some(_)) => RowChange::Added,
+        (Some(_), None) => RowChange::Removed,
+        _ => RowChange::Modified,
     }
 }
 

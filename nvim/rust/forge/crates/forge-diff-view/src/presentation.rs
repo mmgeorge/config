@@ -178,6 +178,16 @@ impl RowChange {
     }
 }
 
+impl From<RowKind> for RowChange {
+    fn from(kind: RowKind) -> Self {
+        match kind {
+            RowKind::Added => Self::Added,
+            RowKind::Removed => Self::Removed,
+            RowKind::Context => Self::Context,
+        }
+    }
+}
+
 #[derive(Clone)]
 /// Shared presentation retaining only the current streamed group and layout options.
 pub struct DiffPresenter {

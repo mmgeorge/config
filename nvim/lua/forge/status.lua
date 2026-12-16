@@ -97,6 +97,7 @@ end
 ---@field awaiting_visible? table<integer, fun(at: integer)>
 ---@field diff_questions? ForgeStatusDiffQuestions
 ---@field count_pending? boolean Whether a cursor-driven count read is in flight.
+---@field filter_pass? {revision:integer, filters:ForgeRepoFileFilters, options:table, excluded:table<string, boolean>, done:boolean}
 
 ---@param message string
 local function notice(message)
@@ -620,6 +621,12 @@ function M.demand(state)
       or state.pending or state.replica.status ~= "Applied" then return end
     prune_commits(state)
     if state.request_active then return end
+    local choice = state.replica.projection and state.replica.projection.choice
+    if choice and require("forge.diff_filters").active(choice) then
+      if require("forge.views.status.filter_files").prepare(state, function(params, receive)
+        request(state, params, receive)
+      end, function() M.demand(state) end, notice) then return end
+    end
     local demand = visible_demand(state)
     if not demand then
       require("forge.views.status.line_counts").demand(state, function(params, receive)
@@ -1367,6 +1374,10 @@ function M.open(options)
   state.replica = buffer.open(document, { filetype = options.filetype or "forge", notice = notice, recover = function() recover(state) end })
   state.replica.display_cwd = vim.fs.normalize(display_cwd, { expand_env = false })
   state.replica.workspace = options.workspace
+  state.replica.filters_changed = function()
+    state.filter_pass = nil
+    M.demand(state)
+  end
   buffer.resize(state.replica, opening_window)
   state.replica.recover_body = function(file, generation)
     local model = state.replica.file[file]

@@ -1,4 +1,5 @@
 mod context;
+mod file_filter;
 mod restore_index;
 mod worktree;
 

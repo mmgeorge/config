@@ -289,6 +289,12 @@ enum StatusRequest {
         document: DocumentId,
         files: Vec<forge_git_status::protocol::CountTarget>,
     },
+    FilterFiles {
+        document: DocumentId,
+        revision: forge_buffer::identity::DocumentRevision,
+        files: Vec<forge_git_status::protocol::CountTarget>,
+        filters: forge_diff_view::source_filter::SourceFilters,
+    },
     Local {
         document: DocumentId,
         filename: PathBuf,
@@ -1050,6 +1056,18 @@ impl HostRouter {
                     StatusRequest::LineCounts { document, files } => Response::success(
                         request.id,
                         self.host.status.line_counts(&document, files).await?,
+                    )?,
+                    StatusRequest::FilterFiles {
+                        document,
+                        revision,
+                        files,
+                        filters,
+                    } => Response::success(
+                        request.id,
+                        self.host
+                            .status
+                            .filter_files(&document, revision, files, filters)
+                            .await?,
                     )?,
                     StatusRequest::Snapshot { document } => {
                         Response::success(request.id, self.host.status.snapshot(&document).await?)?

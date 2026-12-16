@@ -385,7 +385,7 @@ fn fence_info(text: &str) -> Option<&str> {
     (length >= 3).then(|| content[length..].trim())
 }
 
-fn syntax_row_range(
+pub(crate) fn syntax_row_range(
     capture: &SyntaxCapture,
     source_row: usize,
     row: usize,
@@ -489,11 +489,7 @@ pub fn append_display_row(
     change: Option<crate::presentation::RowChange>,
     indent: usize,
 ) -> Result<(), ContractError> {
-    let change = change.unwrap_or_else(|| match display.kind() {
-        RowKind::Added => crate::presentation::RowChange::Added,
-        RowKind::Removed => crate::presentation::RowChange::Removed,
-        RowKind::Context => crate::presentation::RowChange::Context,
-    });
+    let change = change.unwrap_or_else(|| crate::presentation::RowChange::from(display.kind()));
     let (_, background, number, emphasis) = change.style();
     let old = display
         .old_coordinate()

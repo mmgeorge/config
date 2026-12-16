@@ -1249,6 +1249,17 @@ function M.toggle_diff_filter(session, category)
   local previous = vim.tbl_extend("force", {}, owner.choice)
   if category == "imports" then require("forge.node_projection").toggle_imports(owner.choice)
   else owner.choice[category] = not owner.choice[category] end
+  owner.choice.excluded_files = nil
+  local applied = publish_fold_choices(session, owner, previous)
+  if applied and session.filters_changed then session.filters_changed() end
+  return applied
+end
+
+function M.set_file_exclusions(session, excluded)
+  local owner = session.projection
+  if not owner or vim.deep_equal(owner.choice.excluded_files or {}, excluded) then return end
+  local previous = vim.tbl_extend("force", {}, owner.choice)
+  owner.choice.excluded_files = excluded
   return publish_fold_choices(session, owner, previous)
 end
 
