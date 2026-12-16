@@ -189,6 +189,7 @@ async fn source_projection_visibility_is_independent_and_unknown_changes_remain_
         .reconfigure(DiffViewOptions {
             visibility: DiffVisibility::Public,
             presentation: DiffPresentation::Full,
+            ..Default::default()
         })
         .unwrap();
     public.demand(ChunkLimits::default()).unwrap();
@@ -215,6 +216,7 @@ async fn source_projection_visibility_is_independent_and_unknown_changes_remain_
             .reconfigure(DiffViewOptions {
                 visibility: DiffVisibility::Public,
                 presentation: DiffPresentation::Semantic,
+                ..Default::default()
             })
             .unwrap();
     unknown.demand(ChunkLimits::default()).unwrap();
@@ -331,6 +333,7 @@ async fn public_and_expanded_semantic_changes_retain_callback_context() {
         .reconfigure(DiffViewOptions {
             presentation,
             visibility: DiffVisibility::Public,
+            ..Default::default()
         })
         .unwrap();
         view.demand(ChunkLimits::default()).unwrap();
@@ -357,6 +360,28 @@ async fn public_and_expanded_semantic_changes_retain_callback_context() {
             text.contains("watch(async (value)") && text.contains("publish(value)"),
             "{presentation:?}: {text}"
         );
+        let wide = view.options();
+        let mut compact = view
+            .reconfigure(DiffViewOptions {
+                compact_context: true,
+                ..wide
+            })
+            .unwrap();
+        compact.demand(ChunkLimits::default()).unwrap();
+        let compact_text = source_frame(&compact)
+            .iter()
+            .flat_map(|b| b.text.wire_rows())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            compact_text.matches("prepare();").count(),
+            3,
+            "{presentation:?}: {compact_text}"
+        );
+        assert!(!compact_text.contains("watch(async") && compact_text.contains("publish(value)"));
+        let mut restored = compact.reconfigure(wide).unwrap();
+        restored.demand(ChunkLimits::default()).unwrap();
+        assert_eq!(source_frame(&restored), source_frame(&view));
     }
 }
 
@@ -854,6 +879,7 @@ async fn declaration_gap_is_scoped_to_the_open_body_and_the_exact_comparison() {
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             visibility: DiffVisibility::All,
+            ..Default::default()
         })
         .unwrap();
     semantic.demand(limits).unwrap();
@@ -942,6 +968,7 @@ async fn public_gaps_do_not_bridge_filtered_edits_or_unchanged_private_bodies() 
                 .reconfigure(DiffViewOptions {
                     presentation: DiffPresentation::Full,
                     visibility: DiffVisibility::Public,
+                    ..Default::default()
                 })
                 .unwrap();
         public.demand(ChunkLimits::default()).unwrap();

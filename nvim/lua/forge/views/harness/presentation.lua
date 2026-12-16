@@ -732,7 +732,7 @@ function M.open(options, callback)
   flush_diff = function()
     if not alive() or not owner.ready or owner.failure or active or #queued > 0 or owner.applying or owner.pending or owner.syncing or owner.selecting or owner.diff_inflight then return end
     local action
-    for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation" }) do
+    for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
       if owner.diff_toggle and owner.diff_toggle[candidate] then action = candidate break end
     end
     if not action then return end
@@ -794,7 +794,7 @@ function M.open(options, callback)
   end
 
   function owner.toggle_diff(action)
-    if action ~= "toggle_visibility" and action ~= "toggle_presentation" then return end
+    if action ~= "toggle_visibility" and action ~= "toggle_presentation" and action ~= "toggle_context" then return end
     owner.diff_toggle = owner.diff_toggle or {}
     owner.diff_toggle[action] = not owner.diff_toggle[action]
     flush_diff()

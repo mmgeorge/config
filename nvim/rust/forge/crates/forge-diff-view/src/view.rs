@@ -39,6 +39,9 @@ pub enum DiffCapabilities {
 /// Independent controls published with the corresponding buffer contents.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DiffViewOptions {
+    /// Limit unchanged source to three lines on either side of edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_context: bool,
     pub visibility: DiffVisibility,
     pub presentation: DiffPresentation,
 }
@@ -46,6 +49,7 @@ pub struct DiffViewOptions {
 /// Shared Normal-mode actions, mapped by the editor to ov and ox.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiffViewAction {
+    ToggleContext,
     ToggleVisibility,
     TogglePresentation,
 }
@@ -80,6 +84,7 @@ impl DiffViewState {
     /// Initialize source documents in Full and declaration-only documents in Semantic.
     pub fn new(capabilities: DiffCapabilities, visibility: DiffVisibility) -> Self {
         let options = DiffViewOptions {
+            compact_context: false,
             visibility,
             presentation: match capabilities {
                 DiffCapabilities::Source => DiffPresentation::Full,
@@ -113,6 +118,7 @@ impl DiffViewState {
     pub fn request(&mut self, action: DiffViewAction) -> Result<DiffViewRequest, DiffViewError> {
         let mut options = self.requested.options;
         match action {
+            DiffViewAction::ToggleContext => options.compact_context = !options.compact_context,
             DiffViewAction::ToggleVisibility => {
                 options.visibility = match options.visibility {
                     DiffVisibility::All => DiffVisibility::Public,

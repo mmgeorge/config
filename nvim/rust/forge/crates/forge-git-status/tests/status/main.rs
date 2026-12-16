@@ -1979,6 +1979,7 @@ async fn comparison_inherits_semantic_visibility_from_status() {
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let (directory, service, _, _, _) = semantic_status_fixture(false).await;
     let options = DiffViewOptions {
+        compact_context: false,
         presentation: DiffPresentation::Semantic,
         visibility: DiffVisibility::Public,
     };

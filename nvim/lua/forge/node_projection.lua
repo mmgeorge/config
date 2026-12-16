@@ -96,6 +96,7 @@ end
 local function project(owner)
   local source = owner.source
   local hidden, ranges = {}, {}
+  require("forge.diff_filters").collect(source, owner.choice, hidden)
   for id, record in pairs(source.fold.record) do
     local first, last = fold_rows(source, record)
     local state = source.block[record.owner].metadata.node
@@ -149,17 +150,34 @@ local function project(owner)
   end
   local by_id = {}
   for _, item in ipairs(visible) do by_id[item.id] = item end
-  local function anchor(source_row)
+  local function anchor(source_row, forward, column)
     local low, high, found = 1, #visible, nil
     while low <= high do
       local middle = math.floor((low + high) / 2)
       if visible[middle].first <= source_row then found, low = visible[middle], middle + 1
       else high = middle - 1 end
     end
-    if not found then return nil end
-    local mapped = mapped_row(found.spans, source_row - found.first)
-    local last = found.spans[#found.spans]
-    return { block = found.id, position = { row = mapped or last.offset + last.last - last.first, column = 0 } }
+    if found then
+      local relative = source_row - found.first
+      local previous
+      for _, span in ipairs(found.spans) do
+        if relative < span.first then
+          if forward then return { block = found.id, position = { row = span.offset, column = 0 } } end
+          break
+        elseif relative < span.last then
+          return { block = found.id, position = { row = span.offset + relative - span.first, column = column or 0 } }
+        end
+        previous = span
+      end
+      if previous and not forward then
+        return { block = found.id, position = { row = previous.offset + previous.last - previous.first - 1, column = 0 } }
+      end
+    end
+    local neighbor = forward and visible[low] or not forward and visible[high - 1]
+    if neighbor then
+      local span = neighbor.spans[#neighbor.spans]
+      return { block = neighbor.id, position = { row = forward and 0 or span.offset + span.last - span.first - 1, column = 0 } }
+    end
   end
   for _, range in pairs(ranges) do
     local record = range.record
@@ -184,7 +202,9 @@ local function project(owner)
       fold.closed = range.closed
       if fold.heading_start then
         local _, heading = source.sequence:position(fold.heading_start.block)
-        fold.heading_start = anchor(heading + fold.heading_start.position.row)
+        -- A filtered heading prefix starts at the next visible row. An exclusive
+        -- fold end instead follows the preceding visible row.
+        fold.heading_start = anchor(heading + fold.heading_start.position.row, true, fold.heading_start.position.column)
       end
       item.fold[#item.fold + 1] = fold
     end

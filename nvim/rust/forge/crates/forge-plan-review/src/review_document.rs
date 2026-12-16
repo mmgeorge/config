@@ -3041,6 +3041,7 @@ impl ReadOnlyPlanReview {
 
     fn diff_view(&self) -> DiffViewOptions {
         DiffViewOptions {
+            compact_context: false,
             presentation: DiffPresentation::Semantic,
             visibility: if self.source.filter.public_only {
                 DiffVisibility::Public

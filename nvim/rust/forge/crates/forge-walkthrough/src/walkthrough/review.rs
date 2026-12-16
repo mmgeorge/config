@@ -200,11 +200,13 @@ impl WalkthroughService {
                 None
             };
             let request = match input.action.as_str() {
-                "toggle_visibility" | "toggle_presentation" => Some(
+                "toggle_visibility" | "toggle_presentation" | "toggle_context" => Some(
                     annotation
                         .diff_view
                         .request(if input.action == "toggle_visibility" {
                             DiffViewAction::ToggleVisibility
+                        } else if input.action == "toggle_context" {
+                            DiffViewAction::ToggleContext
                         } else {
                             DiffViewAction::TogglePresentation
                         })

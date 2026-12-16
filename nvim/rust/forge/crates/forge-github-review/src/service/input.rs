@@ -72,6 +72,7 @@ impl ReviewService {
                     | "expand"
                     | "toggle_visibility"
                     | "toggle_presentation"
+                    | "toggle_context"
                     | "source_expand"
                     | "source_collapse"
                     | "lifecycle:draft"
@@ -498,12 +499,14 @@ impl ReviewDocument {
         );
         if matches!(
             input.action.as_str(),
-            "toggle_visibility" | "toggle_presentation"
+            "toggle_visibility" | "toggle_presentation" | "toggle_context"
         ) {
             self.input.insert(input.view.clone(), input.sequence);
             return Ok(ReviewTarget::DiffView {
                 action: if input.action == "toggle_visibility" {
                     forge_diff_view::view::DiffViewAction::ToggleVisibility
+                } else if input.action == "toggle_context" {
+                    forge_diff_view::view::DiffViewAction::ToggleContext
                 } else {
                     forge_diff_view::view::DiffViewAction::TogglePresentation
                 },

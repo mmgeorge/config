@@ -14,6 +14,10 @@ An external buffer wipe revokes the replica, while an ordinary close removes its
 
 ## Atomic publication
 
+When a filter hides the first row of a fold heading, the heading starts at its
+first remaining visible row. The fold ends after its last remaining visible
+row. Both positions use the same filtered projection as the displayed text.
+
 Snapshot validation borrows the incoming block sequence and checks the same
 identity, range, and fold invariants as a sequence edit. Streamed prose and tool
 output use the current steering and unfolded-response state until a timeline

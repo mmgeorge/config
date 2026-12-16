@@ -258,13 +258,15 @@ impl SourceDocumentService {
                 })
                 .cloned();
             let (request, change) = match input.action.as_str() {
-                "toggle_visibility" | "toggle_presentation" => {
+                "toggle_visibility" | "toggle_presentation" | "toggle_context" => {
                     let request = document
                         .diff_view
                         .as_mut()
                         .context("saved source controls disappeared")?
                         .request(if input.action == "toggle_visibility" {
                             DiffViewAction::ToggleVisibility
+                        } else if input.action == "toggle_context" {
+                            DiffViewAction::ToggleContext
                         } else {
                             DiffViewAction::TogglePresentation
                         })

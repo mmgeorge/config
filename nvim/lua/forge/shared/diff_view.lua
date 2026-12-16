@@ -111,7 +111,7 @@ end
 
 ---@class ForgeDiffOptions
 ---@field kind 'options'
----@field action 'toggle_visibility'|'toggle_presentation'
+---@field action 'toggle_visibility'|'toggle_presentation'|'toggle_context'
 
 ---@alias ForgeDiffCommand ForgeDiffSetOpen|ForgeDiffDemand|ForgeDiffRetry|ForgeDiffReveal|ForgeDiffOptions
 

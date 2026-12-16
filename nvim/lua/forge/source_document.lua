@@ -152,7 +152,7 @@ end
 dispatch_diff = function(state)
   if not state.diff_view or state.pending or not state.active or state.replica.status ~= "Applied" then return false end
   local action
-  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation" }) do
+  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
     if state.diff_toggle and state.diff_toggle[candidate] then action = candidate break end
   end
   if not action then return false end
@@ -365,6 +365,7 @@ function M.open(options)
           close = function() M.close(state) end,
           toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
           toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
+          toggle_context = function() M.toggle_diff(state, "toggle_context") end,
         },
       })
     end

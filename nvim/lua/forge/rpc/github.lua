@@ -380,6 +380,7 @@ local M = {}
 ---@class ForgeGithubBlockMetadata
 ---@field markdown_segment? ForgeGithubMarkdownSegment[]
 ---@field import_row? boolean
+---@field type_row? boolean
 ---@field thought? ForgeGithubTextRange[]
 ---@field change_scope? ForgeGithubChangeScope
 ---@field prompt_input_id? string
@@ -899,6 +900,7 @@ local M = {}
 ---| 'semantic'
 
 ---@class ForgeGithubDiffViewOptions
+---@field compact_context? boolean
 ---@field visibility 'all'|'public'
 ---@field presentation ForgeGithubDiffPresentation
 

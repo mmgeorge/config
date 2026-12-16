@@ -1694,6 +1694,7 @@ fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<Buf
         text: BufferText::from_rows(&rows)?,
         metadata: BlockMetadata {
             import_row: metadata.import_row,
+            type_row: metadata.type_row,
             markdown_segment: metadata
                 .markdown_segment
                 .iter()

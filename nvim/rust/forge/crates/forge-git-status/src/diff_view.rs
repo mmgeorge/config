@@ -102,6 +102,7 @@ impl StatusService {
         let action = match input.action.as_str() {
             "toggle_visibility" => DiffViewAction::ToggleVisibility,
             "toggle_presentation" => DiffViewAction::TogglePresentation,
+            "toggle_context" => DiffViewAction::ToggleContext,
             _ => crate::error::bail!("unknown diff control"),
         };
         let parent = self.get(&input.document)?;

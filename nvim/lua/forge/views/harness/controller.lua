@@ -4004,7 +4004,7 @@ function M.command_set(pane)
       jump.native_back()
     end
   end)
-  for _, action in ipairs({ "toggle_visibility", "toggle_presentation" }) do
+  for _, action in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
     command_set.register(set, action, function()
       local presentation = harness_state().presentation
       if presentation then presentation.toggle_diff(action) end
@@ -4021,7 +4021,7 @@ function M.command_set(pane)
     end
   elseif pane == "composer" then
     for _, id in ipairs({ "ask", "visual_line_with_gutter", "compact", "open_timeline", "timeline_back",
-      "toggle_visibility", "toggle_presentation" }) do
+      "toggle_visibility", "toggle_presentation", "toggle_context" }) do
       command_set.unregister(set, id)
     end
   end

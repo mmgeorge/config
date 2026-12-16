@@ -271,8 +271,12 @@ function M.attach(session, options)
       if options.changed then options.changed() end
     end,
   }, options.handler or {})
-  if handler.toggle_presentation and not handler.toggle_imports then
-    handler.toggle_imports = function() buffer.toggle_imports(session) end
+  if handler.toggle_presentation then
+    session.diff_filter_controls = true
+    for _, filter in ipairs({ "imports", "adds", "deletes", "modified", "comments", "types" }) do
+      local name = "toggle_" .. filter
+      handler[name] = handler[name] or function() buffer.toggle_diff_filter(session, filter) end
+    end
   end
   local owner = { binding = {}, mapping = {}, window = {} }
   local group = vim.api.nvim_create_augroup("ForgeDocumentCommands" .. session.buffer, { clear = true })

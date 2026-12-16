@@ -259,6 +259,9 @@ pub struct BlockMetadata {
     /// Hide this semantic source row when the document's imports are hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub import_row: bool,
+    /// Source row within a type alias or interface declaration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub type_row: bool,
     /// Markdown mappings in physical display order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markdown_segment: Vec<MarkdownSegment>,

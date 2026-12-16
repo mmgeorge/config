@@ -19,6 +19,11 @@ Neovim filters those source blocks in place according to the document's import
 visibility choice. Showing imports restores their original coordinates and edit
 targets without creating a heading or changing declaration folds.
 
+The editor applies change and comment filters to the source projection before
+mapping visible positions. Semantic declaration filters use the old and new
+source extents. Full view uses the rendered row's change marker. The host marks
+type alias and interface rows from the parsed sources in both presentations.
+
 ### Editor selection
 
 Lua identifies diff gutters from the presenter's line-number captures and hunk
@@ -31,6 +36,10 @@ and physical gutter padding from yanks and quotes. Its explicit gutter selection
 includes both, using the same layout to draw and copy them.
 
 ## Expansion and continuation
+
+Source documents switch context independently of visibility and presentation.
+Compact context uses the three-line hunk windows rather than enclosing syntax
+scopes. Changing context rebuilds the retained pages from the same raw comparison.
 
 `DisplayCursor::gap_between` checks the boundaries of an unchanged run
 against raw edits. The source projection checks visibility and declaration

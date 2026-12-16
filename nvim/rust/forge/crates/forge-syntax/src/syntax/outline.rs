@@ -11,6 +11,8 @@ pub struct SourceOutline {
     pub scope: Vec<SourceScope>,
     /// Recognized import statements, including multiline imports.
     pub import: Vec<Range<usize>>,
+    /// Outer source extents of type aliases and interfaces, excluding executable classes.
+    pub type_declarations: Vec<Range<usize>>,
 }
 
 /// A declaration's complete extent and its signature and closing-delimiter rows.
@@ -47,6 +49,24 @@ impl ParsedSource {
         let mut pending = vec![tree.root_node()];
         while let Some(node) = pending.pop() {
             let kind = node.kind();
+            if matches!(
+                kind,
+                "type_alias_declaration"
+                    | "interface_declaration"
+                    | "type_item"
+                    | "trait_item"
+                    | "interface_declaration_statement"
+            ) {
+                let mut range = extent(node);
+                range.start = declaration_prefix(node, source).start_position().row;
+                if outline
+                    .type_declarations
+                    .last()
+                    .is_none_or(|outer| outer.end <= range.start)
+                {
+                    outline.type_declarations.push(range);
+                }
+            }
             let import = matches!(
                 kind,
                 "import_statement"

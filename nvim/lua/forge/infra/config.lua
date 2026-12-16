@@ -144,8 +144,14 @@
 ---@field help ForgeKeymap
 
 ---@class ForgeDiffKeymapConfig
+---@field toggle_adds ForgeKeymap
+---@field toggle_deletes ForgeKeymap
+---@field toggle_modified ForgeKeymap
+---@field toggle_comments ForgeKeymap
+---@field toggle_types ForgeKeymap
 ---@field toggle_visibility ForgeKeymap
 ---@field toggle_presentation ForgeKeymap
+---@field toggle_context ForgeKeymap
 ---@field toggle_imports ForgeKeymap
 
 ---@class ForgePlanReviewKeymapConfig
@@ -365,7 +371,13 @@ M.defaults = {
     diff = {
       toggle_visibility = "<leader>v",
       toggle_presentation = "<leader>x",
+      toggle_context = "<leader>w",
       toggle_imports = "<leader>i",
+      toggle_adds = "<leader>a",
+      toggle_deletes = "<leader>r",
+      toggle_modified = "<leader>m",
+      toggle_comments = "<leader>c",
+      toggle_types = "<leader>t",
     },
     status = {
       close = "q",

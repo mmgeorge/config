@@ -338,6 +338,95 @@ T["semantic import toggle shows original rows without adding a heading"] = funct
   eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "method()" })
 end
 
+T["diff filters independently toggle marked rows, source comments and types"] = function()
+  local buffer = require("forge.buffer")
+  local owner = buffer.open("diff-filters")
+  vim.api.nvim_set_current_buf(owner.buffer)
+  local commands = require("forge.document_commands").attach(owner, {
+    view = "diff", winbar = false, handler = { toggle_presentation = function() end },
+  })
+  MiniTest.finally(function() pcall(commands.close) pcall(buffer.close, owner) end)
+  local blocks = {}
+  for i, sample in ipairs({ { "+", "ForgeAddLineNr", "addition" }, { "-", "ForgeDeleteLineNr", "removal" },
+    { "~", "ForgeModifyLineNr", "edited" }, { "+", "ForgeAddLineNr", "// note" }, { "+", "ForgeAddLineNr", "type T = number" } }) do
+    blocks[i] = { id = "row:" .. i, text = { sample[3] }, metadata = { target = {}, decoration = {}, editable_region = {},
+      type_row = i == 5, gutter = { { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = sample[1], capture = sample[2] } } } },
+      visible_decoration = i == 4 and { { capture = "@comment.typescript", priority = 100,
+        range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 7 } } } } or {} } }
+  end
+
+  T["semantic filters keep enclosing class for a matching method"] = function()
+    local buffer = require("forge.buffer")
+    local owner = buffer.open("semantic-filters")
+    vim.api.nvim_set_current_buf(owner.buffer)
+    local commands = require("forge.document_commands").attach(owner, {
+      view = "diff", winbar = false, handler = { toggle_presentation = function() end },
+    })
+    MiniTest.finally(function() pcall(commands.close) pcall(buffer.close, owner) end)
+    local function decl(id, last, before, after)
+      local range = { start = 0, ["end"] = 1 }
+      return { id = id, text = { id }, metadata = { target = {}, decoration = {}, editable_region = {},
+        source_anchor = { owner = "source", before = before and range or nil, after = after and range or nil },
+        section = { { id = id, open = true, more = false, revision = 0 } },
+        fold = { { id = id, start = { row = 0, column = 0 }, ["end"] = { block = last, position = { row = 1, column = 0 } }, closed = false } } } }
+    end
+    local blocks = { decl("Class", "edited", true, true), decl("added", "added", false, true),
+      decl("removed", "removed", true, false), decl("edited", "edited", true, true) }
+    eq(buffer.apply_snapshot(owner, { document = owner.document, revision = 1, block = blocks }).kind, "Applied")
+    keymap.invoke("<leader>a")
+    keymap.invoke("<leader>r")
+    eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "Class", "edited" })
+    keymap.invoke("<leader>a")
+    keymap.invoke("<leader>m")
+    eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "Class", "added" })
+  end
+  eq(buffer.apply_snapshot(owner, { document = owner.document, revision = 1, block = blocks }).kind, "Applied")
+  for _, key in ipairs({ "a", "r" }) do keymap.invoke("<leader>" .. key) end
+  local function lines() return vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false) end
+  eq(lines(), { "edited" })
+  for _, key in ipairs({ "m", "a", "c", "t" }) do keymap.invoke("<leader>" .. key) end
+  eq(lines(), { "addition" })
+  keymap.invoke("<leader>c")
+  eq(lines(), { "addition", "// note" })
+end
+
+T["hiding comments before switching to Semantic keeps the fold on its signature"] = function()
+  local buffer = require("forge.buffer")
+  local owner = buffer.open("filtered-heading")
+  vim.api.nvim_set_current_buf(owner.buffer)
+  local doc = { id = "method", text = { "/** doc */", "method()" }, metadata = {
+    target = {}, decoration = {}, editable_region = {}, visible_decoration = { { capture = "@comment.typescript",
+      priority = 100, range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 10 } } } },
+    gutter = { { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = "+", capture = "ForgeAddLineNr" } } } },
+  } }
+  local function publish(revision)
+    local import = { id = "import", text = { "import A" }, metadata = { target = {}, decoration = {},
+      editable_region = {}, import_row = revision == 2 } }
+    local result = buffer.apply_snapshot(owner, { document = owner.document, revision = revision, block = { import, doc } })
+    eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+  end
+  local commands = require("forge.document_commands").attach(owner, { view = "diff", winbar = false, handler = {
+    toggle_presentation = function()
+      doc.metadata.fold = { { id = doc.id, start = { row = 1, column = 0 }, closed = true,
+        heading_start = { block = doc.id, position = { row = 0, column = 0 } },
+        ["end"] = { block = doc.id, position = { row = 2, column = 0 } } } }
+      publish(2)
+    end,
+  } })
+  MiniTest.finally(function() pcall(commands.close) pcall(buffer.close, owner) end)
+  publish(1)
+  keymap.invoke("<leader>c")
+  keymap.invoke("<leader>x")
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "method()" })
+  eq(owner.fold.record.method.fold.heading_start.position.row, 0)
+  keymap.invoke("<leader>i")
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "import A", "method()" })
+  keymap.invoke("<leader>c")
+  eq(owner.fold.record.method.fold.start.row, 1)
+  keymap.invoke("<leader>i")
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "/** doc */", "method()" })
+end
+
 T["gap repeats follow the same interval through publication and stop on removal"] = function()
   local _, source, requests, _, publish = gap_document({ open = "gO", toggle = "gt" })
   keymap.feed("5GgOgtgO")

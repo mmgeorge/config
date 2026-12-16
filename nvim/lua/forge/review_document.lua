@@ -910,7 +910,7 @@ function M.drain_diff_controls(state)
     or state.resizing or state.refresh_pending
     or state.host_lost or state.rebinding or operation_busy(state) or not state.view_ready or not state.replica
     or not state.local_comment_view and editable.suspend_generated_text(state.replica.editable) then return false end
-  for _, action in ipairs({ "toggle_visibility", "toggle_presentation" }) do
+  for _, action in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
     if state.diff_controls[action] then
       state.diff_controls[action] = false
       if M.activate(state, action) then return true end
@@ -2183,6 +2183,7 @@ function M.open(options)
         end,
         toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
         toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
+        toggle_context = function() M.toggle_diff(state, "toggle_context") end,
         refresh = function() M.refresh(state) end,
         open = function()
           if not field_editor.pick(state) then M.activate(state, "open") end

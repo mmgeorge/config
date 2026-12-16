@@ -194,10 +194,17 @@ impl SourceViewCursor {
         self.cursor.group(index)
     }
 
-    pub(crate) fn with_syntax_context(mut self, syntax: [Option<HighlightedSource>; 2]) -> Self {
-        self.cursor = self
-            .cursor
-            .with_syntax_context(syntax[0].as_ref(), syntax[1].as_ref());
+    pub(crate) fn with_context(
+        mut self,
+        syntax: [Option<HighlightedSource>; 2],
+        compact: bool,
+    ) -> Self {
+        self.cursor = if compact {
+            self.cursor.with_line_context()
+        } else {
+            self.cursor
+                .with_syntax_context(syntax[0].as_ref(), syntax[1].as_ref())
+        };
         self.full_syntax = syntax;
         self
     }
@@ -263,6 +270,13 @@ impl SourceViewCursor {
 
     pub(crate) fn declaration(&self) -> Option<usize> {
         self.declaration
+    }
+
+    pub(crate) fn with_optional_line_context(mut self, compact: bool) -> Self {
+        if compact {
+            self.cursor = self.cursor.with_line_context();
+        }
+        self
     }
 
     fn includes(&self, row: &DisplayRow) -> bool {

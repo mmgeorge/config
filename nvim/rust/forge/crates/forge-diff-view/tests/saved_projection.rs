@@ -170,6 +170,7 @@ fn patch_only_edit_round_trips_an_unavailable_semantic_view() {
             DiffViewOptions {
                 presentation: DiffPresentation::Semantic,
                 visibility: DiffVisibility::Public,
+                ..Default::default()
             },
             ChunkLimits::default(),
         )
@@ -252,6 +253,7 @@ fn semantic_options() -> DiffViewOptions {
     DiffViewOptions {
         visibility: DiffVisibility::All,
         presentation: DiffPresentation::Semantic,
+        ..Default::default()
     }
 }
 
@@ -321,6 +323,7 @@ async fn saved_projection_retains_expansion_across_visibility_and_presentation_c
             DiffViewOptions {
                 visibility: DiffVisibility::Public,
                 presentation: DiffPresentation::Full,
+                ..Default::default()
             },
             ChunkLimits::default(),
         )

@@ -7338,6 +7338,7 @@ mod tests {
                     sequence: InputSequence(self.sequence),
                     action: match action {
                         TogglePresentation => "toggle_presentation",
+                        DiffViewAction::ToggleContext => "toggle_context",
                         ToggleVisibility => "toggle_visibility",
                     }
                     .into(),

@@ -320,6 +320,7 @@ pub(crate) async fn update(
                 let action = match input.action.as_str() {
                     "toggle_visibility" => DiffViewAction::ToggleVisibility,
                     "toggle_presentation" => DiffViewAction::TogglePresentation,
+                    "toggle_context" => DiffViewAction::ToggleContext,
                     _ => crate::error::bail!("unsupported timeline diff control"),
                 };
                 let request = open.diff.view.request(action).map_err(|failure| {

@@ -808,7 +808,17 @@ The controls apply to the owning document across its windows.
 | --- | --- | --- |
 | `<leader>v` | Declaration visibility | All / Public |
 | `<leader>x` | Diff presentation | Full / Semantic |
+| `<leader>w` | Context around source edits | Enclosing syntax (default) / three unchanged lines on each side |
 | `<leader>i` | Imports in the semantic outline | Show / Hide |
+| `<leader>a` / `<leader>r` / `<leader>m` | Additions / deletions / modifications | Show / Hide independently |
+| `<leader>c` | Source comment lines, including documentation | Show / Hide |
+| `<leader>t` | Type aliases and interfaces | Show / Hide |
+
+Change categories, comments and types start visible. Semantic view filters by
+declaration, keeping enclosing headings for visible members. Full view uses each
+line's change marker: a red removal next to a green addition does not count as a
+yellow modification. Hiding comments leaves code with trailing comments visible.
+These display filters do not alter the files or Git index.
 
 Configure these keys through `keymaps.diff.toggle_visibility`,
 `keymaps.diff.toggle_presentation`, and `keymaps.diff.toggle_imports`. Harness binds visibility and presentation in the transcript, leaving

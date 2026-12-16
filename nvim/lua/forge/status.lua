@@ -489,7 +489,7 @@ function M.flush_diff_controls(state)
   if not window then return false end
   local view = view_for(state, window)
   local action
-  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation" }) do
+  for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
     if state.diff_pending and state.diff_pending[candidate] then action = candidate state.diff_pending[candidate] = nil break end
   end
   if action then
@@ -1480,6 +1480,7 @@ function M.open(options)
     ignore = function(visual) M.action(state, "ignore", visual) end,
     toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
     toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
+    toggle_context = function() M.toggle_diff(state, "toggle_context") end,
   }
   for _, action in ipairs({ "stash_activate", "stash_save", "stash_new", "stash_apply", "stash_pop", "stash_drop", "stash_restore" }) do
     handler[action] = function(visual) M.stash_action(state, action, visual) end

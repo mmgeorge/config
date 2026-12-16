@@ -204,7 +204,7 @@ function M.open_change(state)
     local view = window and owner.annotation_view[window]
     if not view then return end
     local action, location
-    for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation" }) do
+    for _, candidate in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
       if owner.review_toggle and owner.review_toggle[candidate] then owner.review_toggle[candidate] = nil action = candidate break end
     end
     if not action then
@@ -298,7 +298,8 @@ function M.open_change(state)
         end,
         handler = { close = owner.close, open = owner.open_source,
           toggle_visibility = function() owner.toggle_review("toggle_visibility") end,
-          toggle_presentation = function() owner.toggle_review("toggle_presentation") end } })
+          toggle_presentation = function() owner.toggle_review("toggle_presentation") end,
+          toggle_context = function() owner.toggle_review("toggle_context") end } })
       vim.api.nvim_create_autocmd("BufWipeout", { group = owner.group, buffer = owner.annotation.buffer,
         callback = function() vim.schedule(owner.close) end })
       vim.api.nvim_create_autocmd({ "BufWinEnter", "BufWinLeave" }, { group = owner.group, buffer = owner.annotation.buffer,

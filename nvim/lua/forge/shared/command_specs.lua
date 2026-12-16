@@ -24,7 +24,13 @@ local effort_specs = {
 M.specs = {
   { id = "toggle_visibility", label = "visibility", desc = "Toggle All/Public diff visibility", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_presentation", label = "presentation", desc = "Toggle Full/Semantic diff presentation", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
+  { id = "toggle_context", label = "context", desc = "Toggle enclosing syntax context or three surrounding lines", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle_imports", label = "imports", desc = "Show or hide imports in the semantic diff", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
+  { id = "toggle_adds", label = "adds", desc = "Show or hide additions", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
+  { id = "toggle_deletes", label = "deletes", desc = "Show or hide deletions", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
+  { id = "toggle_modified", label = "modified", desc = "Show or hide modifications", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
+  { id = "toggle_comments", label = "comments", desc = "Show or hide source comment lines", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
+  { id = "toggle_types", label = "types", desc = "Show or hide type aliases and interfaces", modes = "n", keymap = "diff", views = { status = true, pr = true, diff = true, review = true } },
   { id = "toggle", label = "toggle", desc = "Toggle fold or reveal diff context upward", modes = "n", views = { status = true, pr = true, diff = true, review = true } },
   { id = "collapse_parent", label = "Collapse Parent", desc = "Collapse Parent", modes = "n", views = { status = true, pr = true, diff = true, review = true } },
   { id = "next_hunk", label = "next hunk", desc = "Jump to the next hunk", modes = "n", views = { status = true, diff = true } },
@@ -125,6 +131,7 @@ M.view_specs = {
   harness = {
     { id = "toggle_visibility", label = "visibility", desc = "Toggle All/Public diff visibility", modes = "n", keymap = "diff" },
     { id = "toggle_presentation", label = "presentation", desc = "Toggle Full/Semantic diff presentation", modes = "n", keymap = "diff" },
+    { id = "toggle_context", label = "context", desc = "Toggle enclosing syntax context or three surrounding lines", modes = "n", keymap = "diff" },
     { id = "visual_line_with_gutter", label = "select gutter", desc = "Start visual line selection including the diff gutter", modes = "n" },
     { id = "ask", label = "ask", desc = "Quote the timeline selection in the prompt", modes = "x", visual = true },
     { id = "submit", label = "submit", desc = "Submit the composer", modes = { "n", "i" },

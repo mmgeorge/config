@@ -1184,7 +1184,8 @@ function M.apply_snapshot(session, snapshot, render_source, mark_phase)
   if session.physical or session.source_projected and not session.render_folded then return M.apply_projected_snapshot(session, snapshot, render_source, mark_phase) end
   if editable.suspend_generated_text(session.editable) then return {kind="Deferred"} end
   local nested = session.projection ~= nil
-  for _, block in ipairs(snapshot.block) do nested = nested or block.metadata.import_row or #(block.metadata.fold or {}) > 0 end
+  for _, block in ipairs(snapshot.block) do nested = nested or block.metadata.import_row or block.metadata.type_row or #(block.metadata.fold or {}) > 0
+    or session.diff_filter_controls and #(block.metadata.gutter or {}) > 0 end
   if not nested then return M.apply_projected_snapshot(session, snapshot) end
   local ok, source = pcall(M.fragment, snapshot, true, session.projection and session.projection.source)
   if not ok then return M.fail_apply(session, source) end
@@ -1202,7 +1203,8 @@ function M.apply_patch(session, patch)
   if editable.suspend_generated_text(session.editable) then return {kind="Deferred"} end
   if not session.projection then
     local nested = false
-    for _, edit in ipairs(patch.metadata_edit or {}) do nested = nested or edit.metadata.import_row or #(edit.metadata.fold or {}) > 0 end
+    for _, edit in ipairs(patch.metadata_edit or {}) do nested = nested or edit.metadata.import_row or edit.metadata.type_row or #(edit.metadata.fold or {}) > 0
+      or session.diff_filter_controls and #(edit.metadata.gutter or {}) > 0 end
     if not nested then return M.apply_projected_patch(session, patch) end
     local snapshot = {document=session.document,revision=session.revision,block={}}
     for index=0,session.sequence:count()-1 do
@@ -1241,11 +1243,12 @@ local function publish_fold_choices(session, owner, previous)
   return true
 end
 
-function M.toggle_imports(session)
+function M.toggle_diff_filter(session, category)
   local owner = session.projection
   if not owner then return end
   local previous = vim.tbl_extend("force", {}, owner.choice)
-  require("forge.node_projection").toggle_imports(owner.choice)
+  if category == "imports" then require("forge.node_projection").toggle_imports(owner.choice)
+  else owner.choice[category] = not owner.choice[category] end
   return publish_fold_choices(session, owner, previous)
 end
 

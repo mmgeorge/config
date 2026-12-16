@@ -255,6 +255,14 @@ impl SourceDiffProjection {
             return Ok(());
         }
         let previous_visibility = self.options.visibility;
+        if options.compact_context != self.options.compact_context {
+            self.full = None;
+            self.section = Default::default();
+            self.published = 0;
+            self.fallback = None;
+            self.alternate = None;
+            self.semantic_prepared = false;
+        }
         if options.visibility != previous_visibility {
             let cached = self.alternate.take();
             self.alternate = Some(SourceVisibilityCache {
@@ -297,7 +305,10 @@ impl SourceDiffProjection {
                         options.visibility,
                     )
                     .map_err(|_| ContractError("filtered source cursor is inconsistent"))?
-                    .with_syntax_context([self.old_syntax.clone(), self.new_syntax.clone()]),
+                    .with_context(
+                        [self.old_syntax.clone(), self.new_syntax.clone()],
+                        options.compact_context,
+                    ),
                 ));
             }
             if options.presentation == DiffPresentation::Semantic && !self.semantic_prepared {
@@ -482,7 +493,11 @@ impl SourceDiffProjection {
     fn control(&self, page: &SourcePage, interval: &DisplayGap) -> (DiffGap, GapExtent) {
         let id = format!(
             "{}:{:?}:{:?}:{:?}:{:?}:{:?}",
-            self.navigation_scope(""),
+            self.navigation_scope(if self.options.compact_context {
+                "compact"
+            } else {
+                ""
+            }),
             self.options.visibility,
             self.options.presentation,
             page.cursor.declaration(),
@@ -635,7 +650,10 @@ impl SourceDiffProjection {
                             self.options.visibility,
                         )
                         .map_err(|_| ContractError("declaration source cursor is inconsistent"))?
-                        .with_syntax_context([self.old_syntax.clone(), self.new_syntax.clone()]),
+                        .with_context(
+                            [self.old_syntax.clone(), self.new_syntax.clone()],
+                            self.options.compact_context,
+                        ),
                     );
                     page.demand(limits);
                     let quota = self
@@ -668,7 +686,8 @@ impl SourceDiffProjection {
                     comparison.clone(),
                     self.options.visibility,
                 )
-                .map_err(|_| ContractError("unclassified source cursor is inconsistent"))?,
+                .map_err(|_| ContractError("unclassified source cursor is inconsistent"))?
+                .with_optional_line_context(self.options.compact_context),
             ));
         }
         self.fallback
@@ -719,7 +738,10 @@ impl SourceDiffProjection {
                         self.options.visibility,
                     )
                     .map_err(|_| ContractError("declaration source cursor is inconsistent"))?
-                    .with_syntax_context([self.old_syntax.clone(), self.new_syntax.clone()]),
+                    .with_context(
+                        [self.old_syntax.clone(), self.new_syntax.clone()],
+                        self.options.compact_context,
+                    ),
                 ));
             }
             section
@@ -848,6 +870,8 @@ impl SourceDiffProjection {
                     declaration.start_line - 1..declaration.end_line
                 }),
             });
+            heading.metadata.type_row =
+                self.is_type_row(signature.origin.side, signature.origin.line);
             let anchor = heading
                 .metadata
                 .source_anchor
@@ -1064,6 +1088,20 @@ impl SourceDiffProjection {
         Ok((usize::from(continues), blocks))
     }
 
+    fn is_type_row(&self, side: SourceSide, line: usize) -> bool {
+        let syntax = match side {
+            SourceSide::Old => &self.old_syntax,
+            SourceSide::New => &self.new_syntax,
+        };
+        syntax.as_ref().is_some_and(|syntax| {
+            let outline = syntax.outline();
+            let ranges = &outline.type_declarations;
+            ranges
+                .get(ranges.partition_point(|range| range.end <= line))
+                .is_some_and(|range| range.contains(&line))
+        })
+    }
+
     fn render_page(
         &self,
         prefix: &str,
@@ -1148,6 +1186,10 @@ impl SourceDiffProjection {
                 rendered
             };
             rendered.metadata.content_node = owner.cloned();
+            rendered.metadata.type_row = row
+                .new_coordinate()
+                .or_else(|| row.old_coordinate())
+                .is_some_and(|coordinate| self.is_type_row(coordinate.side, coordinate.line));
             decorate(SourceDiffElement::Row(row), &mut rendered)?;
             block.push(rendered);
             Ok(())

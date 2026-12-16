@@ -388,6 +388,7 @@ impl SourceDocumentService {
                 "demand"
                     | "toggle_visibility"
                     | "toggle_presentation"
+                    | "toggle_context"
                     | "source_expand"
                     | "source_collapse"
             ) || input.action.starts_with("source_gap:"),
@@ -433,6 +434,8 @@ impl SourceDocumentService {
         if input.action != "demand" {
             let result = document.change_diff_view(if input.action == "toggle_visibility" {
                 forge_diff_view::view::DiffViewAction::ToggleVisibility
+            } else if input.action == "toggle_context" {
+                forge_diff_view::view::DiffViewAction::ToggleContext
             } else {
                 forge_diff_view::view::DiffViewAction::TogglePresentation
             })?;
