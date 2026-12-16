@@ -25,6 +25,9 @@ if wezterm.target_triple:find("windows") then
   config.default_cwd = "D:/"
   -- config.default_prog = { "D:/config/windows/nudevcmd.bat" }
   config.default_prog = { "nu" }
+elseif wezterm.target_triple:find("darwin") then
+  -- The macOS xterm-256color entry omits strikethrough. Use the installed WezTerm entry.
+  config.term = "wezterm"
 end
 config.animation_fps = 30
 config.max_fps = 120
