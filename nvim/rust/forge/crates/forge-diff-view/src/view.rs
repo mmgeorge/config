@@ -6,6 +6,8 @@ pub mod action;
 pub mod anchor;
 pub mod controller;
 pub mod grouping;
+/// Render agent-authored examples without attaching repository actions.
+pub mod illustration;
 pub mod model;
 pub mod projection;
 pub mod source;

@@ -4,8 +4,57 @@ use crate::exchange::{Exchange, MessageChange, MessageUpdate};
 use crate::turn::{MessageKind, MessageState};
 
 use super::SqliteStore;
+use std::collections::BTreeMap;
+
+use forge_harness_storage::identity::row_id;
+use rusqlite::{OptionalExtension, params};
 
 impl SqliteStore {
+    /// Record resolved Git revisions alongside the completed message's native content.
+    pub(crate) fn save_diff_revisions(
+        root: &std::path::Path,
+        exchange: &str,
+        block: &str,
+        revisions: BTreeMap<String, String>,
+    ) -> Result<()> {
+        let (exchange, stream) = response_address(exchange, block)?;
+        let revisions = serde_json::to_string(&revisions)?;
+        super::writer::HistoryWriter::for_root(root)?.commit(move |connection| {
+            connection.execute(
+                "UPDATE exchange_text
+                 SET content_json = json_insert(content_json, '$.diff_revisions', json(?3))
+                 WHERE exchange_id = ?1 AND stream_id = ?2 AND body IS NOT NULL",
+                params![exchange, stream, revisions],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Read the Git revisions pinned by the response writer for this display block.
+    pub(crate) fn diff_revisions(
+        &self,
+        exchange: &str,
+        block: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        let (exchange, stream) = response_address(exchange, block)?;
+        let revisions = self
+            .connection
+            .query_row(
+                "SELECT json_extract(content_json, '$.diff_revisions') FROM exchange_text
+             WHERE exchange_id = ?1 AND stream_id = ?2 AND body IS NOT NULL",
+                params![exchange, stream],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(revisions
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
     /// Commit a correlated echo with its input, keeping ordinary stream deltas resident.
     pub(crate) fn save_message(&mut self, source: &Exchange, edit: &MessageChange) -> Result<()> {
         let update = &edit.update;
@@ -51,4 +100,17 @@ impl SqliteStore {
         // A foreign echo can acquire its first visible row after its original message admission.
         self.event_save_message(source, update)
     }
+}
+
+/// Use the body stream shared by live message nodes and indexed history.
+fn response_address(exchange: &str, block: &str) -> Result<(i64, String)> {
+    let (turn, item) = block
+        .split_once(":content:")
+        .context("invalid response address")?;
+    let stream = forge_harness_storage::message::entity::stream_id(item);
+    ensure!(
+        forge_harness_storage::message::display_address(&stream) == Some((turn, item)),
+        "response block does not address a message stream"
+    );
+    Ok((row_id(exchange)?, stream))
 }

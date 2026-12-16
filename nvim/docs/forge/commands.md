@@ -1464,6 +1464,23 @@ and shows as much as fits. Each quoted block becomes `<quote>`. A fenced block
 shows its filename, such as `<lib.rs>`, or its language, such as `<rust>`.
 An unlabeled fence shows `<code>`. Expand the prompt to read the original
 text and formatting. Response previews show up to three display lines.
+For a signed example in a `diff`, `diff:language` or `text` fence, the preview favors the first
+removed and added lines in their original order. Expand the response to read
+the surrounding context.
+
+In main chat, **Illustrative diff** labels an example written by the agent.
+Forge colors changes and emphasizes changed spans. A language such as
+`diff:typescript` also enables syntax highlighting. Valid unified hunk headers
+supply the old and new line numbers. Informal examples omit those numbers.
+
+**Linked diff** shows committed changes. An empty `diff src/provider.ts@abc123`
+fence shows that file's changes against the commit's first parent. A root commit
+compares against an empty tree. Use `diff src/provider.ts@main..feature` to compare
+two tips directly. Both endpoints accept branches or commit IDs from the local
+repository. Forge records the resolved commit IDs when the answer settles.
+Append `#L42-L48` to select complete hunks overlapping those lines in the new file.
+Use a repository-relative path with spaces and literal `@` encoded as `%20` and `%40`.
+Both forms are read-only. Use ForgeStatus to review working changes.
 
 **Sticky prompt** is on by default under `/config` → **System** → **Display**.
 Scroll past a prompt to pin its one-line preview beneath the winbar. Each

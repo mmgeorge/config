@@ -577,7 +577,7 @@ pub fn counts<'row>(rows: impl IntoIterator<Item = &'row DisplayRow>) -> (u64, u
         })
 }
 
-fn summary_columns(
+pub(crate) fn summary_columns(
     change: RowChange,
     lines: [Option<usize>; 2],
     line_width: usize,

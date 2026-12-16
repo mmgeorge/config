@@ -256,6 +256,9 @@ pub enum StatusHint {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMetadata {
+    /// Physical source rows selected for a noncontiguous fold preview before publication.
+    #[serde(skip)]
+    pub preview_rows: Vec<usize>,
     /// Hide this semantic source row when the document's imports are hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub import_row: bool,
@@ -347,7 +350,8 @@ impl BlockMetadata {
     /// Charge retained vector storage and nested strings without serializing metadata.
     fn allocated_bytes(&self) -> usize {
         use std::mem::size_of;
-        self.prompt_input_id.as_ref().map_or(0, String::capacity)
+        self.preview_rows.capacity() * size_of::<usize>()
+            + self.prompt_input_id.as_ref().map_or(0, String::capacity)
             + self.prompt_preview.as_ref().map_or(0, String::capacity)
             + self.marker_highlight.as_ref().map_or(0, String::capacity)
             + self

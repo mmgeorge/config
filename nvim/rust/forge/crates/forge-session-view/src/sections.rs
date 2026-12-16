@@ -1708,6 +1708,7 @@ fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<Buf
                 .collect(),
             prompt_input_id: metadata.prompt_input_id.clone(),
             prompt_preview: metadata.prompt_preview.clone(),
+            preview_rows: Vec::new(),
             change_scope: metadata.change_scope.clone(),
             transcript_exchange: metadata.transcript_exchange.clone(),
             exchange_opened_at_ms: metadata.exchange_opened_at_ms,

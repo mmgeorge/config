@@ -15,6 +15,135 @@ use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestProm
 use forge_test::provider::step::barrier;
 pub(super) use transcript::{Transcript, text};
 
+#[tokio::test]
+async fn linked_diff_pins_commit_and_branch_comparisons() -> Result<()> {
+    use forge_git::test_support::{
+        set_reference, stage_and_commit, write_commit, write_index_tree,
+    };
+    use forge_test::prelude::*;
+    let root = forge_test_support::git_repository();
+    std::fs::create_dir_all(root.path().join(".git/info"))?;
+    std::fs::write(
+        root.path().join(".git/info/exclude"),
+        "/data/\n/.forge.json\n",
+    )?;
+    let workspace = root.path().to_owned();
+    let file = workspace.join("sample.ts");
+    std::fs::write(&file, "const parent = 1\n")?;
+    let parent = stage_and_commit(&workspace, &["sample.ts"], "Parent version");
+    let parent_tree = write_index_tree(&workspace);
+    let first = write_commit(&workspace, parent_tree, &[], "Independent root");
+    std::fs::write(&file, "const alternate = 3\n")?;
+    stage_and_commit(&workspace, &["sample.ts"], "Alternate version");
+    let alternate_tree = write_index_tree(&workspace);
+    let alternate = write_commit(&workspace, alternate_tree, &[parent], "Alternate tip");
+    let base = write_commit(&workspace, alternate_tree, &[parent], "Separate branch tip");
+    set_reference(&workspace, "refs/heads/review-base", base);
+    std::fs::write(&file, "const new = 2\n")?;
+    stage_and_commit(&workspace, &["sample.ts"], "New version");
+    let head_tree = write_index_tree(&workspace);
+    let head = write_commit(&workspace, head_tree, &[parent, alternate], "Merge tip");
+    set_reference(&workspace, "refs/heads/review-head", head);
+    let state = TestState::from(root);
+    let mut test = Test::new().state(state.clone()).await?;
+    let transcript = Transcript::open(&test, WidthProfile::default()).await?;
+    let abbreviated = &head.to_string()[..12];
+    let answer = format!(
+        "Commit\n\n```diff\tsample.ts@{abbreviated}\n```\n\nBranches\n\n```diff\tsample.ts@review-base..review-head#L1-L1\n```\n\nMixed\n\n```diff\tsample.ts@{parent}..review-head\n```\n\nRoot\n\n```diff\tsample.ts@{first}\n```\n\nDone"
+    );
+    test.provider().respond(&answer).await?;
+    test.chat("Show the changed line").await?;
+    let single = "-const parent = 1\n+const new = 2";
+    let pair = "-const alternate = 3\n+const new = 2";
+    let live = text(&transcript.highlight().await?);
+    assert_eq!(live.matches(single).count(), 2, "{live}");
+    assert!(live.contains(pair), "{live}");
+    assert!(
+        live.contains("@@ -0,0 +1,1 @@\n+const parent = 1"),
+        "{live}"
+    );
+    let session = test.session.clone();
+    test.shutdown().await?;
+    std::fs::write(&file, "later\n")?;
+    let later = stage_and_commit(&workspace, &["sample.ts"], "Later version");
+    set_reference(&workspace, "refs/heads/review-head", later);
+    let resumed = Test::new().state(state).resume(session).await?;
+    let transcript = Transcript::open(&resumed, WidthProfile::default()).await?;
+    let saved = text(&transcript.highlight().await?);
+    assert_eq!(saved.matches(single).count(), 2, "{saved}");
+    assert!(saved.contains(pair), "{saved}");
+    assert!(!saved.contains("later"));
+    resumed.shutdown().await
+}
+
+#[tokio::test]
+async fn signed_response_preview_survives_reopening() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let transcript = Transcript::open(&test, WidthProfile::default()).await?;
+    for language in ["diff", "text"] {
+        let reply = format!(
+            "```{language}\nComparison\n\n  start\n-     _proxy.updateFileProvider\n+     this.reload\n  finish\n```"
+        );
+        test.provider().respond(&reply).await?;
+        test.chat("Compare calls").await?;
+    }
+    for reply in [
+        "Summary\n\n- first\n- second\n- third",
+        "Done",
+        "Finished",
+        "End",
+    ] {
+        test.provider().respond(reply).await?;
+        test.chat("Continue").await?;
+    }
+    let changes = ["-     _proxy.updateFileProvider", "+     this.reload"];
+    for reopened in [false, true] {
+        let frame = if reopened {
+            transcript.reopen().await?.transcript
+        } else {
+            transcript.snapshot().await?
+        };
+        assert_eq!(
+            prose(&frame, "Summary")?.text.wire_rows(),
+            ["Summary", "", "• first"]
+        );
+        let answers: Vec<_> = frame
+            .block
+            .iter()
+            .filter(|block| block.text.row(0) == Some(changes[0]))
+            .collect();
+        assert_eq!(answers.len(), 2, "{}", text(&frame));
+        for (answer, (sequence, language)) in
+            answers.iter().zip([(1, "Illustrative diff"), (2, "text")])
+        {
+            assert_eq!(answer.text.wire_rows(), changes);
+            let id = &answer.metadata.node.as_ref().context("response node")?.id;
+            transcript
+                .expand(&frame, sequence, |node| node.id == *id)
+                .await?;
+            let expanded = transcript.snapshot().await?;
+            let full = expanded
+                .block
+                .iter()
+                .find(|block| block.id == answer.id)
+                .context("expanded response")?;
+            assert_eq!(
+                full.text.wire_rows(),
+                [
+                    language,
+                    "Comparison",
+                    "",
+                    "  start",
+                    changes[0],
+                    changes[1],
+                    "  finish"
+                ]
+            );
+        }
+    }
+    test.shutdown().await
+}
+
 /// Keep live commentary visible when a usage update removes a wrapped heading row.
 #[tokio::test]
 async fn live_heading_shrinks_while_commentary_is_visible() -> Result<()> {

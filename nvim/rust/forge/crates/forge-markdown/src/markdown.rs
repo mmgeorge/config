@@ -49,6 +49,8 @@ pub struct RenderedMarkdown {
     pub math: Vec<MarkdownFormula>,
     /// Completed source-linked fences whose authored code remains in the projected text.
     pub linked_fence: Vec<LinkedCodeFence>,
+    /// Closed empty fences requesting a Git revision comparison.
+    pub linked_diff: Vec<LinkedDiffFence>,
     /// Closed fences whose info string starts with `suggestion`, in source order.
     pub suggestion_fence: Vec<crate::suggestion::SuggestionFence>,
     /// Preview installed by `suggestion::project` for a valid reply suggestion.
@@ -177,6 +179,71 @@ impl MarkdownInlineProseTail {
                 || matches!(character, ' ' | '\t' | '.' | ',' | '?' | '!' | '—')
         })
     }
+}
+
+/// A file comparison between repository revisions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LinkedDiffFence {
+    pub path: String,
+    /// Explicit base revision. When omitted, use the head's first parent.
+    pub base: Option<String>,
+    /// Commit or branch at the new side.
+    pub head: String,
+    /// Zero-based, end-exclusive lines on the new side.
+    pub lines: Option<Range<usize>>,
+    pub row: usize,
+}
+
+impl LinkedDiffFence {
+    fn parse(info: &str, row: usize) -> Option<Self> {
+        let mut fields = info.split_ascii_whitespace();
+        if fields.next()? != "diff" {
+            return None;
+        }
+        let destination = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let (address, lines) = if destination.contains('#') {
+            let (_, address, lines) = source_fence_destination(info)?;
+            (address, Some(lines))
+        } else {
+            (destination, None)
+        };
+        let (path, revisions) = address.split_once('@')?;
+        let (base, head) = if let Some((base, head)) = revisions.split_once("..") {
+            (Some(diff_revision(base)?), diff_revision(head)?)
+        } else {
+            (None, diff_revision(revisions)?)
+        };
+        let path = crate::suggestion::percent_decode(path)?;
+        if path.contains([':', '\\'])
+            || path.contains(char::is_control)
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        Some(Self {
+            path,
+            base,
+            head,
+            lines,
+            row,
+        })
+    }
+}
+
+/// Accept a branch, tag or object spelling and exclude revision operators.
+fn diff_revision(reference: &str) -> Option<String> {
+    (!reference.is_empty()
+        && !reference.starts_with(['-', '.', '/'])
+        && !reference.ends_with(['.', '/'])
+        && !reference.contains("//")
+        && !reference.contains("..")
+        && !reference
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "^~:?*[\\@#".contains(c)))
+    .then(|| reference.to_owned())
 }
 
 /// Authored code and its claimed location in a workspace file.
@@ -622,6 +689,7 @@ impl MarkdownRenderer {
         rendered.source.clear();
         rendered.code.clear();
         rendered.linked_fence.clear();
+        rendered.linked_diff.clear();
         rendered.suggestion_fence.clear();
         rendered.suggestion = None;
         rendered.math.clear();
@@ -914,7 +982,7 @@ impl MarkdownRenderer {
                 Event::Start(Tag::CodeBlock(kind)) => {
                     if labels
                         && let CodeBlockKind::Fenced(info) = kind
-                        && let Some((destination, path, source)) = source_fence_destination(&info)
+                        && let Some((destination, path, source)) = source_link(&info)
                     {
                         add_link(&range, destination.to_owned(), MarkdownLinkKind::CodeFence);
                         let opening = position_at(range.start);
@@ -1022,6 +1090,7 @@ impl MarkdownRenderer {
             code: Vec::new(),
             math: Vec::new(),
             linked_fence,
+            linked_diff: Vec::new(),
             suggestion_fence: Vec::new(),
             suggestion: None,
             tail_fence_start,
@@ -1073,6 +1142,7 @@ impl MarkdownRenderer {
                 code: Vec::new(),
                 math: Vec::new(),
                 linked_fence: Vec::new(),
+                linked_diff: Vec::new(),
                 suggestion_fence: Vec::new(),
                 suggestion: None,
                 tail_fence_start: None,
@@ -1155,6 +1225,8 @@ impl MarkdownRenderer {
         let mut linked_fence = Vec::new();
         let mut fence = None;
         let mut suggestion_fence = Vec::new();
+        let mut linked_diff = Vec::new();
+        let mut diff_open = None;
         // Info string, first code row, indent, and body of the open `suggestion` fence.
         let mut suggestion_open: Option<(String, usize, usize, String)> = None;
         let mut math = Vec::new();
@@ -1249,7 +1321,7 @@ impl MarkdownRenderer {
                             let language = match kind {
                                 CodeBlockKind::Fenced(info) => {
                                     let language = info.split_whitespace().next();
-                                    let destination = source_fence_destination(&info);
+                                    let destination = source_link(&info);
                                     if let Some((destination, _, _)) = &destination {
                                         let target = link_target(
                                             &id,
@@ -1293,6 +1365,7 @@ impl MarkdownRenderer {
                                         )?;
                                         state.capture.pop();
                                         let row = state.row.len() - 1;
+                                        diff_open = LinkedDiffFence::parse(&info, row);
                                         state.decorate_row(row, "RenderMarkdownCodeBorder", 90);
                                         let start = state.row[row].len() - header.len();
                                         state.metadata.decoration.push(Decoration {
@@ -1426,6 +1499,11 @@ impl MarkdownRenderer {
                                     && body.lines().count() == last_source - first_source - 1
                             })
                         };
+                        if let Some(address) = diff_open.take()
+                            && closes_fence("")
+                        {
+                            linked_diff.push(address);
+                        }
                         if let Some(fence) = fence.take() {
                             state.active_link.pop();
                             if closes_fence(&fence.text) {
@@ -1597,6 +1675,7 @@ impl MarkdownRenderer {
             code: state.code_block,
             math,
             linked_fence,
+            linked_diff,
             suggestion_fence,
             suggestion: None,
             tail_fence_start: None,
@@ -1999,6 +2078,14 @@ impl ReferenceDefinition {
     }
 }
 
+fn source_link(info: &str) -> Option<(&str, &str, Range<usize>)> {
+    let language = info.split_ascii_whitespace().next()?;
+    if language == "diff" || language.starts_with("diff:") {
+        return None;
+    }
+    source_fence_destination(info)
+}
+
 /// Get a workspace file destination with an inclusive, one-based source range.
 fn source_fence_destination(info: &str) -> Option<(&str, &str, Range<usize>)> {
     let mut field = info.split_ascii_whitespace();
@@ -2033,7 +2120,7 @@ pub fn linked_source_fences(source: &str) -> Vec<LinkedSourceFence> {
     for (event, _) in Parser::new_ext(source, parser_options()).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                open = source_fence_destination(&info).map(|(_, path, rows)| {
+                open = source_link(&info).map(|(_, path, rows)| {
                     let language = info.split_ascii_whitespace().next().unwrap_or_default();
                     (language.to_owned(), path.to_owned(), rows, String::new())
                 });

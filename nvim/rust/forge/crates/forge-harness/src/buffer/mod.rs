@@ -2,6 +2,7 @@ mod changes;
 pub(crate) use forge_buffer::check_display;
 mod duration;
 mod layout;
+pub(crate) mod linked_diff;
 pub(crate) use forge_transcript::message;
 pub(crate) use forge_transcript::nodes;
 pub use forge_transcript::nodes::{NodeAction, NodeRequest};

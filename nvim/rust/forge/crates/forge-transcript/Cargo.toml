@@ -10,6 +10,7 @@ thiserror = { workspace = true }
 forge-buffer = { workspace = true }
 forge-checks = { workspace = true }
 forge-diff = { workspace = true }
+forge-diff-view = { workspace = true }
 forge-exchange = { workspace = true }
 forge-markdown = { workspace = true }
 forge-provider-api = { workspace = true }

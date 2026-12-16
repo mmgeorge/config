@@ -116,6 +116,7 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 | `discussion-response.json` | `forge-harness-service` `status_request_follows_only_its_exchange_in_the_active_session` | `integration/views/status/status.test.lua` |
 | `saved-diff-controls.json` | `forge-source-view` `saved_diff_controls_preserve_unclassified_patch_and_independent_options` | `integration/buffer/buffer.test.lua` |
 | `buffer-row-append.json` | `forge-transcript` `row_append_patch_matches_editor_recording` | `integration/buffer/buffer.test.lua` |
+| `signed-response.json` | `forge-transcript` `signed_response_screen_recording` | `integration/views/harness/harness.test.lua` |
 | `issue-preview.json` | `forge-github-issues` `issue_preview_uses_cached_conversation_without_replacing_open_editor` | `integration/views/picker/picker.test.lua` |
 | `review-semantic.json` | `forge-github-review` `file_diff_controls_share_visibility_and_preserve_lazy_source_actions` | `integration/review_document/review_document.test.lua`, `integration/views/picker/picker.test.lua` |
 | `plan-review-behavior-signature.json` | `forge-harness-service` `saved_signature_retains_the_baseline_comment_anchor` | `integration/views/plan_review/plan_review.test.lua` |

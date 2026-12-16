@@ -17,6 +17,7 @@ serde = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+forge-git = { workspace = true, features = ["test-fixtures"] }
 forge-checks = { workspace = true }
 forge-harness-storage = { workspace = true }
 forge-plan = { workspace = true, features = ["test-fixtures"] }

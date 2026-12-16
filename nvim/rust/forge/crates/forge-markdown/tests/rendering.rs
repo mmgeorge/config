@@ -464,6 +464,33 @@ fn render(source: &str) -> RenderedMarkdown {
 }
 
 #[test]
+fn linked_diff_addresses_require_a_closed_empty_fence_and_relative_path() {
+    let source = "```diff src/a%20b.ts@main..feature/x#L7-L9\n```\n\n```diff file.rs@abc123\n```";
+    let rendered = render(source);
+    assert_eq!(rendered.linked_diff.len(), 2);
+    assert_eq!(rendered.linked_diff[0].path, "src/a b.ts");
+    assert_eq!(rendered.linked_diff[0].lines, Some(6..9));
+    assert_eq!(rendered.linked_diff[0].base.as_deref(), Some("main"));
+    assert_eq!(rendered.linked_diff[0].head, "feature/x");
+    assert_eq!(rendered.linked_diff[1].lines, None);
+    assert!(rendered.linked_fence.is_empty());
+    assert!(SuggestionTarget::resolve(source, None).is_none());
+    for invalid in [
+        "```diff src/a.ts@main\n",
+        "```diff src/a.ts@main\n+ forged\n```",
+        "```diff %2e%2e/other@main\n```",
+        "```diff a@main#L9-L2\n```",
+        "```diff /other@main\n```",
+        "```diff a@main#L0-L1\n```",
+        "```diff a@main...feature\n```",
+        "```diff a@HEAD~2\n```",
+        "```diff a#L1-L1\n```",
+    ] {
+        assert!(render(invalid).linked_diff.is_empty(), "{invalid}");
+    }
+}
+
+#[test]
 fn rejected_fence_keeps_code_and_adds_reason() {
     let source = "```suggestion 3-3\na\n```\n\n```suggestion 4-4\nb\n```\n";
     let mut rendered = render(source);

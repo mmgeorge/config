@@ -265,6 +265,12 @@ impl SessionDocument<'_> {
                             &self.runtime.syntax,
                             Some(&workspace),
                             self.runtime.markdown_math.as_deref(),
+                            crate::buffer::linked_diff::Reader {
+                                root: &controller.data_root,
+                                workspace: &workspace,
+                                repositories: &self.runtime.repositories,
+                                engine: &self.runtime.diff,
+                            },
                         )
                         .await?;
                     controller

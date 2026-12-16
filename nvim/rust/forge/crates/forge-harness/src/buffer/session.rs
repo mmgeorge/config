@@ -2643,7 +2643,7 @@ impl SessionPresentation {
                 exchange_speed: timeline_speed(&self.timeline, open.agent_scope.as_deref()),
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
-                syntax_pending: syntax_pending(open),
+                syntax_pending: syntax_pending(open, &self.timeline),
                 transcript: open.view.sections.document.snapshot()?,
                 startup_timing: PresentationStartupTiming::Reused {
                     reuse_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -2917,7 +2917,7 @@ impl SessionPresentation {
             exchange_speed,
             diff_view: open.diff.view.committed(),
             status: open.status.snapshot(),
-            syntax_pending: syntax_pending(open),
+            syntax_pending: syntax_pending(open, &self.timeline),
             patch,
             snapshot,
             activity_due_in_ms: open.refresh_due_in_ms(self.activity_due_ms, now_ms),
@@ -2977,8 +2977,12 @@ impl SessionPresentation {
                 })
                 .or_else(|| {
                     open.syntax.iter().find_map(|(target, job)| {
-                        eligible(target)
-                            .then(|| super::syntax::TranscriptSyntax::Markdown(job.clone()))
+                        (eligible(target) && markdown_syntax_ready(job, open, &self.timeline)).then(
+                            || super::syntax::TranscriptSyntax::Markdown {
+                                source: job.clone(),
+                                exchange: linked_diff_exchange(job, open).map(str::to_owned),
+                            },
+                        )
                     })
                 })
         };
@@ -3005,13 +3009,15 @@ impl SessionPresentation {
         };
         // A later delta may append prose or another fence while this one is being analyzed.
         // Accept each result only if the current message still contains that exact fence.
-        if let super::syntax::TranscriptSyntax::Markdown(job) = job
+        if let super::syntax::TranscriptSyntax::Markdown { source: job, .. } = job
             && open.syntax.get(&job.target) == Some(job)
         {
             open.excerpts.code.extend(highlighted.code);
         }
-        if let super::syntax::TranscriptSyntax::Markdown(job) = job
-            && (!highlighted.excerpt.is_empty() || !highlighted.math.is_empty())
+        if let super::syntax::TranscriptSyntax::Markdown { source: job, .. } = job
+            && (!highlighted.excerpt.is_empty()
+                || !highlighted.math.is_empty()
+                || !highlighted.linked_diff.is_empty())
             && let Some(current) = open.syntax.get(&job.target)
             && let Some(message) = current.message.clone()
         {
@@ -3019,6 +3025,14 @@ impl SessionPresentation {
             let indent = current.indent;
             let exact = current == job;
             let mut matched = false;
+            if exact && !highlighted.linked_diff.is_empty() {
+                open.excerpts
+                    .linked_diff
+                    .entry(job.block.clone())
+                    .or_default()
+                    .extend(highlighted.linked_diff);
+                matched = true;
+            }
             for (fence, context) in highlighted.excerpt {
                 if current.linked_fence.contains(&fence) {
                     match context {
@@ -3092,7 +3106,7 @@ impl SessionPresentation {
             super::syntax::TranscriptSyntax::Diff(job) => {
                 matches!(open.action.get(&job.target), Some(TranscriptAction::Diff { text, syntax: true, .. }) if text == &job.text)
             }
-            super::syntax::TranscriptSyntax::Markdown(job) => {
+            super::syntax::TranscriptSyntax::Markdown { source: job, .. } => {
                 open.syntax.get(&job.target) == Some(job)
             }
         };
@@ -3146,7 +3160,7 @@ impl SessionPresentation {
         }
         open.syntax_in_flight.remove(job.target());
         match job {
-            super::syntax::TranscriptSyntax::Markdown(source) => {
+            super::syntax::TranscriptSyntax::Markdown { source, .. } => {
                 // A partial suggestion still needs the authored reply to reflow the next page.
                 let partial = open.excerpts.has_suggestion(&source.block)
                     && open
@@ -3515,16 +3529,39 @@ impl SessionPresentation {
 }
 
 /// Identify unanalysed sources without inspecting their potentially large bodies.
-fn syntax_pending(open: &OpenSession) -> bool {
+fn syntax_pending(open: &OpenSession, timeline: &TimelineStream) -> bool {
     open.action.iter().any(|(target, action)| {
         matches!(action, TranscriptAction::Diff { syntax: true, .. })
             && !open.syntax_done.contains(target)
             && !open.diff.root.contains_key(target)
             && open.view.sections.expansion(&target.0) == Some(true)
-    }) || open
-        .syntax
-        .keys()
-        .any(|target| !open.syntax_done.contains(target))
+    }) || open.syntax.iter().any(|(target, job)| {
+        !open.syntax_done.contains(target) && markdown_syntax_ready(job, open, timeline)
+    })
+}
+
+fn markdown_syntax_ready(
+    job: &forge_session_view::source_excerpt::MarkdownSyntax,
+    open: &OpenSession,
+    timeline: &TimelineStream,
+) -> bool {
+    !linked_diff_exchange(job, open).is_some_and(|exchange| timeline.owns_live_exchange(exchange))
+}
+
+fn linked_diff_exchange<'a>(
+    job: &super::syntax::MarkdownSyntax,
+    open: &'a OpenSession,
+) -> Option<&'a str> {
+    if job.linked_diff.is_empty() {
+        return None;
+    }
+    open.view
+        .transcript
+        .document
+        .block(&job.block)?
+        .metadata
+        .transcript_exchange
+        .as_deref()
 }
 
 fn entry_presentation(projected: &mut ProjectedEntry) -> EntryPresentation {

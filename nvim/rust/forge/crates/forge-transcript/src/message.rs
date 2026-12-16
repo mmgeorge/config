@@ -19,6 +19,8 @@ use forge_buffer::{
 use forge_markdown::markdown::{MarkdownLink, RenderedMarkdown};
 use forge_markdown::markdown::{MarkdownRenderer, MarkdownSourceTail, MarkdownSuffixReplacement};
 
+const RESPONSE_LINES: usize = 3;
+
 /// Choose the Markdown treatment before measuring the prose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkdownRole {
@@ -623,11 +625,60 @@ fn prepare_preview(block: &mut BufferBlock, width: &WidthProfile) -> Result<Opti
     Ok(None)
 }
 
+/// Choose changes within a single parsed fence, ignoring unified diff file headers.
+pub fn signed_rows(rendered: &RenderedMarkdown, width: LayoutWidth<'_>) -> Result<Vec<usize>> {
+    for fence in &rendered.code {
+        if !matches!(fence.language.as_str(), "diff" | "text")
+            && !fence.language.starts_with("diff:")
+        {
+            continue;
+        }
+        let mut selected = Vec::new();
+        let mut remaining = RESPONSE_LINES;
+        let mut first_sign = None;
+        let mut in_hunk = false;
+        for row in &fence.row {
+            let text = if in_hunk {
+                row.text.as_str()
+            } else {
+                row.text.trim_start()
+            };
+            if text.starts_with("@@ ") {
+                in_hunk = true;
+                continue;
+            }
+            if !in_hunk && (text.starts_with("--- ") || text.starts_with("+++ ")) {
+                continue;
+            }
+            let Some(sign @ ('+' | '-')) = text.chars().next() else {
+                continue;
+            };
+            if first_sign == Some(sign) {
+                continue;
+            }
+            let index = row.position.row;
+            let measured = width.wrapped_row_preview(&rendered.block.text, index, 0, remaining)?;
+            if !measured.more {
+                selected.push(index);
+                remaining -= measured.rows;
+            }
+            if first_sign.is_some() || remaining == 0 {
+                break;
+            }
+            first_sign = Some(sign);
+        }
+        if !selected.is_empty() {
+            return Ok(selected);
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn response_boundary(
     block: &BufferBlock,
     width: &WidthProfile,
 ) -> Result<Option<(TextPosition, bool)>> {
-    let mut remaining = 3;
+    let mut remaining = RESPONSE_LINES;
     for row in 0..block.text.row_count() {
         if remaining == 0 {
             return Ok(Some((TextPosition { row, column: 0 }, true)));
@@ -730,7 +781,9 @@ pub fn project(
             fold.closed = false;
         }
     }
+    let selected = end.is_some() && !metadata.preview_rows.is_empty();
     let clip = |range: &TextRange| match end {
+        Some(_) if selected => selected_range(&metadata.preview_rows, range),
         Some(end) => {
             let clipped_end = range.end.min(end);
             (range.start < clipped_end).then_some(TextRange {
@@ -756,12 +809,23 @@ pub fn project(
         id: source.id.clone(),
         text,
         metadata: BlockMetadata {
+            preview_rows: Vec::new(),
             import_row: metadata.import_row,
             type_row: metadata.type_row,
             markdown_segment: metadata
                 .markdown_segment
                 .iter()
-                .filter_map(|item| item.clipped(end))
+                .filter_map(|item| {
+                    if selected {
+                        let display = clip(&item.display)?;
+                        Some(forge_buffer::block::MarkdownSegment {
+                            display,
+                            ..item.clone()
+                        })
+                    } else {
+                        item.clipped(end)
+                    }
+                })
                 .collect(),
             thought: metadata.thought.iter().filter_map(clip).collect(),
             prompt_input_id: metadata.prompt_input_id.clone(),
@@ -830,7 +894,33 @@ pub fn project(
     })
 }
 
+/// Match code spans to the displayed rows without carrying the fence label's
+/// icon or targets onto the first change.
+fn selected_range(rows: &[usize], range: &TextRange) -> Option<TextRange> {
+    if range.start.row != range.end.row {
+        return None;
+    }
+    let row = rows.iter().position(|&row| row == range.start.row)?;
+    Some(TextRange {
+        start: TextPosition { row, ..range.start },
+        end: TextPosition { row, ..range.end },
+    })
+}
+
 fn preview_text(source: &BufferBlock, mut end: TextPosition) -> Result<(BufferText, TextPosition)> {
+    if !source.metadata.preview_rows.is_empty() {
+        let rows = source
+            .metadata
+            .preview_rows
+            .iter()
+            .map(|&row| source.text.row(row).context("preview row outside response"))
+            .collect::<Result<Vec<_>>>()?;
+        // No prefix survives to contribute a gutter, gap or source overlay.
+        return Ok((
+            BufferText::from_rows(rows)?,
+            TextPosition { row: 0, column: 0 },
+        ));
+    }
     let mut rows = source.text.slice(0..end.row)?;
     let final_prefix = (end.column > 0)
         .then(|| {

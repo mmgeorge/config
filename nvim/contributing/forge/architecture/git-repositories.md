@@ -32,6 +32,11 @@ Stamps sample metadata, such as file kind, size, and modification time, so an ed
 
 ## Content acquisition
 
+Linked diffs in main chat resolve local revisions through `RepositoryStore` at
+settlement. File comparisons read immutable tree blobs by the recorded commit
+IDs and compare the file at each tip. A single revision selects its first parent
+or an empty base for a root commit.
+
 `RepositoryState::content` acquires a Git object, an index stage, a worktree file, or a supplied source on the shared read pool, and returns distinct ready, binary, missing, unavailable, and failed outcomes. `FileContent` wraps `forge_syntax::source::SourceVersion` with its provenance. `forge_git::content::acquire_source` maps absent sides to empty canonical source and reports unavailable content to standalone viewers and Status. Status selects the comparison sides and applies its LFS rules. No content request has a byte or line limit.
 
 Object reads check hash format, blob kind, and advertised size, disable replacement refs, and verify bytes against the requested object ID when an exact identity is required. Worktree reads check metadata before opening, after opening, after streaming, and at the path afterward, and they reject growth or shrinkage instead of returning a partial source. Leaf opens do not follow symlinks, so a symlink's content is its target text. Directories and special files return unavailable.

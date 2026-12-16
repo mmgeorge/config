@@ -271,7 +271,7 @@ pub fn project(
 }
 
 /// Splice preview text and translate the following Markdown coordinates.
-fn replace_rows(
+pub fn replace_rows(
     rendered: &mut RenderedMarkdown,
     removed: Range<usize>,
     added: Vec<String>,
@@ -342,6 +342,15 @@ fn replace_rows(
     for fence in &mut rendered.linked_fence {
         fence.first_row = map(fence.first_row);
     }
+    for fence in &mut rendered.linked_diff {
+        fence.row = map(fence.row);
+    }
+    for row in &mut metadata.preview_rows {
+        *row = map(*row);
+    }
+    for fence in &mut rendered.suggestion_fence {
+        fence.rows = map(fence.rows.start)..map(fence.rows.end);
+    }
     rendered.block.text = rows;
     Ok(())
 }
@@ -381,7 +390,7 @@ fn split_lines(text: &str) -> Vec<String> {
 
 /// Decode `%XX` escapes in a fence path. Returns `None` for malformed escapes
 /// or non-UTF-8 results.
-fn percent_decode(path: &str) -> Option<String> {
+pub(crate) fn percent_decode(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

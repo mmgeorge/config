@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
 use crate::error::{Context, Result, ensure};
@@ -17,6 +18,62 @@ pub struct PinnedBlob {
     pub id: String,
     /// Canonical Git blob bytes, including binary data.
     pub bytes: Vec<u8>,
+}
+
+/// Resolve each local revision once for a settled response.
+pub async fn resolve_commits(
+    store: &RepositoryStore,
+    repository: Arc<RepositoryState>,
+    references: Vec<String>,
+) -> Result<BTreeMap<String, String>> {
+    let bytes = references.iter().map(String::len).sum();
+    let read = store
+        .read(repository, bytes, move |local, cancellation| {
+            let mut commits = BTreeMap::new();
+            for reference in references {
+                cancellation.check()?;
+                if let Ok(commit) =
+                    local.rev_parse_single(format!("{reference}^{{commit}}").as_str())
+                {
+                    commits.insert(reference, commit.detach().to_string());
+                }
+            }
+            Ok(commits)
+        })
+        .await?;
+    Ok(read.value)
+}
+
+/// Read the same file at both endpoints. With no base, select the first parent.
+pub async fn path_comparison(
+    store: &RepositoryStore,
+    repository: Arc<RepositoryState>,
+    base: Option<String>,
+    head: String,
+    path: RepositoryPath,
+) -> Result<[Option<PinnedBlob>; 2]> {
+    let retained = base.as_ref().map_or(0, String::len) + head.len() + path.retained_bytes();
+    let path = resolve_argument(&path)?;
+    let read = store
+        .read(repository, retained, move |local, cancellation| {
+            let commit = find_commit(&local, &head)?;
+            let base = match base {
+                Some(base) => Some(base),
+                None => commit.parent_ids().next().map(|id| id.to_string()),
+            };
+            cancellation.check()?;
+            let old = base
+                .as_deref()
+                .map(|base| tree_blob(&local, base, &path))
+                .transpose()?
+                .flatten();
+            cancellation.check()?;
+            let new = tree_blob(&local, &head, &path)?;
+            cancellation.check()?;
+            Ok([old, new])
+        })
+        .await?;
+    Ok(read.value)
 }
 
 /// Get the merge base of two commits in the local object database.

@@ -921,12 +921,12 @@ impl BackgroundManager {
             .open(PathBuf::from(query.workspace))
             .await?
             .context("Background history requires a Git worktree")?;
-        let workspace = repository
+        let worktree = repository
             .identity
             .worktree_root
             .as_deref()
-            .context("Background history requires a Git worktree")?
-            .to_string_lossy();
+            .context("Background history requires a Git worktree")?;
+        let workspace = worktree.to_string_lossy();
         let sessions = store.background_catalog(&workspace)?;
         let selected = match &query.session_id {
             Some(id) => Some(
@@ -1008,6 +1008,12 @@ impl BackgroundManager {
                             &self.syntax,
                             None,
                             self.markdown_math.get().map(Arc::as_ref),
+                            crate::buffer::linked_diff::Reader {
+                                root: &query.data_root,
+                                workspace: worktree,
+                                repositories: &self.repositories,
+                                engine: &self.diff,
+                            },
                         )
                         .await?;
                     presentation

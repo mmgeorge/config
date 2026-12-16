@@ -1906,7 +1906,7 @@ impl HarnessBroker {
                 let delivery =
                     self.prepare_provider_delivery(AppliedProviderEvent::Update(*update))?;
                 Ok(ForegroundAction::Effect(
-                    ForegroundJob::FinalResponsePublication(delivery),
+                    ForegroundJob::FinalResponsePublication(delivery, None),
                 ))
             }
             AutomaticCheckAction::Finish(result) => {
@@ -1994,7 +1994,22 @@ impl HarnessBroker {
             PreparedResponse::Success(request_id, value)
         };
         self.timeline_reconciled_after_dispatch = false;
-        let patch = match self.owner_current_exchange()? {
+        let exchange = self.owner_current_exchange()?;
+        let linked_diff = match (&exchange, &self.workspace_kind, self.session.purpose) {
+            (
+                Some(exchange),
+                crate::workspace::WorkspaceKind::Git(workspace),
+                crate::session::SessionPurpose::Conversation,
+            ) if finalization.outcome.is_ok() => crate::buffer::linked_diff::Capture::prepare(
+                &self.data_root,
+                workspace,
+                &self.repositories,
+                exchange,
+            )
+            .map(Box::new),
+            _ => None,
+        };
+        let patch = match exchange {
             Some(exchange) => self.publish_retained_root_status(&exchange)?,
             None => self.publish_idle_status()?,
         };
@@ -2004,7 +2019,7 @@ impl HarnessBroker {
         finalization.prepared_response = Some(response);
         finalization.phase = FinalizationPhase::FinalPublication;
         Ok(ForegroundAction::Effect(
-            ForegroundJob::FinalResponsePublication(delivery),
+            ForegroundJob::FinalResponsePublication(delivery, linked_diff),
         ))
     }
 
@@ -2884,7 +2899,8 @@ mod cancellation_tests {
             transaction: Box::new(transaction),
             admission,
         };
-        let ForegroundAction::Effect(ForegroundJob::FinalResponsePublication(publication)) = action
+        let ForegroundAction::Effect(ForegroundJob::FinalResponsePublication(publication, _)) =
+            action
         else {
             crate::error::bail!("check interruption did not prepare final publication");
         };
@@ -3040,7 +3056,7 @@ mod cancellation_tests {
         assert!(
             matches!(
                 action,
-                ForegroundAction::Effect(ForegroundJob::FinalResponsePublication(_))
+                ForegroundAction::Effect(ForegroundJob::FinalResponsePublication(..))
             ),
             "cancelled compaction did not advance to response publication"
         );

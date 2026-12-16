@@ -265,6 +265,34 @@ T["confirmed steering replaces the status row in one publication"] = function()
   eq(observed, { { "harness:staging", true, 0 } })
 end
 
+T["signed response rows show literal signs in folded and expanded transcripts"] = function()
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local owner, window, _, take, reply = timeline_scene()
+  vim.api.nvim_set_hl(0, "ForgeDeleteBg", { bg = 0x410000 })
+  vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = 0x004100 })
+  local blocks = mock_client.recording("signed-response.json")
+  for revision, block in ipairs(blocks) do
+    if revision > 1 then owner.sync() end
+    reply(take(revision == 1 and "open" or "sync"), {
+      [revision == 1 and "transcript" or "snapshot"] = {
+        document = owner.document, revision = revision, block = { block },
+      },
+    })
+    wait_until(function() return owner.ready and not owner.syncing end, "response did not publish")
+    vim.cmd("redraw!")
+    local lines = vim.api.nvim_buf_get_lines(owner.transcript.buffer, 0, -1, false)
+    eq(lines, block.text)
+    for row, line in ipairs(lines) do
+      if line:match("^[-+]") then
+        local position = vim.fn.screenpos(window, row, 1)
+        eq(vim.fn.screenstring(position.row, position.col), line:sub(1, 1))
+        local background = vim.api.nvim__inspect_cell(1, position.row - 1, position.col + 6)[2].background
+        eq(background, line:sub(1, 1) == "-" and 0x410000 or 0x004100)
+      end
+    end
+  end
+end
+
 T["completed response anchors to the visible commentary steer and skips unconfirmed steering"] = function()
   local owner, window, input, take, reply = timeline_scene()
   local function row(id, capture, kind, parent)

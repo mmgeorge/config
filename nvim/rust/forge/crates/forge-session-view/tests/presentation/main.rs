@@ -563,6 +563,34 @@ fn grouped_diff_replacements_keep_siblings_and_rebase_the_enclosing_fold() -> Re
 }
 
 #[test]
+fn linked_diff_rows_are_literal_and_only_requested_by_responses() -> Result<()> {
+    let mut cache = ExcerptCache::default();
+    let width = WidthProfile::default();
+    let reply = "```diff a.rs@main..feature\n```\n\n```diff b.rs@feature\n```\n\nAfter";
+    let render =
+        |cache: &ExcerptCache, role| cache.render("reply", reply, role, (&width).into(), 2, None);
+    assert!(render(&cache, MarkdownRole::Commentary)?.syntax.is_none());
+    let first = render(&cache, MarkdownRole::Response)?;
+    let job = first.syntax.context("missing comparison requests")?;
+    let resolved = cache.linked_diff.entry(first.block.id).or_default();
+    resolved.insert(
+        job.linked_diff[0].clone(),
+        Ok("@@ -1 +1 @@\n-old\n+[link](file:///example)".into()),
+    );
+    resolved.insert(job.linked_diff[1].clone(), Err("missing hunk".into()));
+    let result = render(&cache, MarkdownRole::Response)?;
+    result.block.validate()?;
+    assert!(result.link.is_empty());
+    assert!(result.block.metadata.target.is_empty());
+    assert_eq!(result.block.metadata.gutter.len(), 2);
+    let rows = result.block.text.wire_rows();
+    assert!(rows.contains(&"+[link](file:///example)"));
+    assert!(rows.contains(&"Diff unavailable · missing hunk"));
+    assert_eq!(rows.last(), Some(&"After"));
+    Ok(())
+}
+
+#[test]
 fn reflow_reuses_the_settled_suggestion_target() -> Result<()> {
     let mut cache = ExcerptCache::default();
     let width = WidthProfile::default();

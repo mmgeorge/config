@@ -24,11 +24,15 @@ pub(crate) struct SavedDiffSyntax {
 /// Captured syntax work shares one asynchronous service admission path.
 pub(crate) enum TranscriptSyntax {
     Diff(SavedDiffSyntax),
-    Markdown(MarkdownSyntax),
+    Markdown {
+        source: MarkdownSyntax,
+        exchange: Option<String>,
+    },
 }
 
 #[derive(Default)]
 pub(crate) struct SyntaxAnalysis {
+    pub linked_diff: forge_session_view::source_excerpt::LinkedDiffMap,
     pub code: HashMap<MarkdownCodeSource, CodeCaptures>,
     pub block: Vec<BufferBlock>,
     pub excerpt: Vec<(
@@ -43,7 +47,7 @@ impl TranscriptSyntax {
     pub fn target(&self) -> &TargetId {
         match self {
             Self::Diff(job) => &job.target,
-            Self::Markdown(job) => &job.target,
+            Self::Markdown { source, .. } => &source.target,
         }
     }
 
@@ -53,13 +57,22 @@ impl TranscriptSyntax {
         engine: &Arc<SourceAnalysis>,
         workspace: Option<&Path>,
         convert: Option<&crate::markdown_math::MarkdownMath>,
+        reader: super::linked_diff::Reader<'_>,
     ) -> Result<SyntaxAnalysis> {
         match self {
             Self::Diff(job) => Ok(SyntaxAnalysis {
                 block: job.analyze(engine).await?,
                 ..SyntaxAnalysis::default()
             }),
-            Self::Markdown(job) => analyze_markdown(job, engine, workspace, convert).await,
+            Self::Markdown { source, exchange } => {
+                let mut analysis = analyze_markdown(source, engine, workspace, convert).await?;
+                if let Some(exchange) = exchange {
+                    analysis.linked_diff = reader
+                        .resolve(exchange, &source.block, &source.linked_diff)
+                        .await;
+                }
+                Ok(analysis)
+            }
         }
     }
 }
@@ -94,6 +107,7 @@ async fn analyze_markdown(
         block: vec![block],
         excerpt,
         math,
+        linked_diff: HashMap::new(),
     })
 }
 

@@ -1038,6 +1038,27 @@ parts. Each fenced block contributes a filename, language or generic code tag,
 and consecutive quoted lines contribute one quote tag. Expansion uses the
 original block, including its whitespace.
 
+For responses, `forge-transcript` selects signed rows from the parsed Markdown
+code blocks. The host measures them against the same three display lines as
+an ordinary preview. The closed projection maps the selected rows back to
+their authored bytes. Expansion uses the full block. Saved projections make
+the same selection within the response prefix already loaded for the page.
+
+The main chat prompt points to the short `forge-diffs` skill for showing
+examples and explaining specific changes. Review threads skip that guidance.
+Populated `diff` and `diff:language` fences use DiffView's change captures
+and intraline matcher. Typed fences send the source on each side to the
+Markdown syntax worker. Illustrative fences render exclusively from authored text.
+
+A closed empty diff fence with a repository-relative path and an explicit
+revision requests a comparison. Final response publication resolves the local
+revision names on the repository read pool and records the commit IDs with the
+owning message. The syntax worker reads that mapping for the addressed settled
+answer and compares the file's blobs at those commits. It selects complete
+hunks on the new side outside the presentation lock. The owner validates the
+message before inserting literal rows. The stored answer retains its authored
+text. Linked rows carry no mutation targets.
+
 When an opening prompt expands, the message projection also sends its folded
 row as `prompt_preview`. Live and saved transcript windows use `sticky_prompt`
 to pin the opening below the winbar. After scrolling or publication, the

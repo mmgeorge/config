@@ -356,6 +356,75 @@ fn mapped_markdown_matches_editor_recording() -> Result<()> {
 }
 
 #[test]
+fn signed_response_respects_fences_order_and_wrapping() -> Result<()> {
+    let width = WidthProfile {
+        columns: 12,
+        ..Default::default()
+    };
+    let renderer = TranscriptRenderer::new(&width)?;
+    for (language, body, expected) in [
+        (
+            "diff",
+            "--- a\n+++ b\n+ new\n+ extra\n- old",
+            &["+ new", "- old"][..],
+        ),
+        ("text", "+ only", &["+ only"][..]),
+        (
+            "diff:typescript",
+            "@@ -1 +1 @@\n - context\n- old\n+ new",
+            &["- old", "+ new"][..],
+        ),
+        ("diff", "- only", &["- only"][..]),
+        (
+            "diff",
+            "- 123456789012\n+ 123456789012",
+            &["- 123456789012"][..],
+        ),
+        ("rust", "- old\n+ new", &["rust", "Title", "Context"][..]),
+    ] {
+        let reply = format!("```{language}\nTitle\nContext\n{body}\n```");
+        let mut source = renderer.response(BlockId("answer".into()), &reply)?.block;
+        let node = NodeState::new(
+            FoldId("answer".into()),
+            NodeKind::Message,
+            NodeDisplay::Preview,
+        );
+        source.metadata.node = Some(node.clone());
+        prepare(&mut source, &width)?;
+        let preview = project(&source, &node, None)?;
+        preview.validate()?;
+        assert_eq!(preview.text.wire_rows(), expected, "{reply}");
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_response_screen_recording() -> Result<()> {
+    let width = WidthProfile::default();
+    let mut source = TranscriptRenderer::new(&width)?.response(
+        BlockId("response".into()),
+        "```diff\nComparison\n\n  start\n-     _proxy.updateFileProvider\n+     this.reload\n  finish\n```",
+    )?.block;
+    let mut node = NodeState::new(
+        FoldId("response".into()),
+        NodeKind::Message,
+        NodeDisplay::Preview,
+    );
+    node.lifecycle = NodeLifecycle::Settled;
+    source.metadata.node = Some(node.clone());
+    prepare(&mut source, &width)?;
+    let folded = project(&source, &node, Some(false))?;
+    let expanded = project(&source, &node, Some(true))?;
+    folded.validate()?;
+    expanded.validate()?;
+    forge_test_support::protocol::assert_matches_recording(
+        "signed-response.json",
+        &[folded, expanded],
+    );
+    Ok(())
+}
+
+#[test]
 fn message_preview_trims_blank_response_rows() -> Result<()> {
     let width = WidthProfile::default();
     let renderer = TranscriptRenderer::new(&width)?;

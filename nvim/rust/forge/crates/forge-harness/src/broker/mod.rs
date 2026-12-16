@@ -972,7 +972,10 @@ pub(crate) enum ForegroundJob {
     CommandEvents(Vec<SessionEvent>),
     AdmissionCleanup(execution::failure::AdmissionCleanupJob),
     AdmissionFailureCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
-    FinalResponsePublication(PendingProviderDelivery),
+    FinalResponsePublication(
+        PendingProviderDelivery,
+        Option<Box<crate::buffer::linked_diff::Capture>>,
+    ),
     ClarificationPublication(PendingProviderDelivery),
     CheckRepairPublication(PendingProviderDelivery),
     PermissionPublication(PendingProviderDelivery),
@@ -1141,7 +1144,7 @@ impl ForegroundJob {
             | Self::FailureAdmissionEvents(_)
             | Self::AdmissionEvents(_)
             | Self::CommandEvents(_)
-            | Self::FinalResponsePublication(_)
+            | Self::FinalResponsePublication(..)
             | Self::ClarificationPublication(_)
             | Self::CheckRepairPublication(_)
             | Self::PermissionPublication(_)
@@ -1181,7 +1184,7 @@ impl ForegroundJob {
                 | Self::FailureAdmissionEvents(_)
                 | Self::AdmissionEvents(_)
                 | Self::CommandEvents(_)
-                | Self::FinalResponsePublication(_)
+                | Self::FinalResponsePublication(..)
                 | Self::ClarificationPublication(_)
                 | Self::CheckRepairPublication(_)
                 | Self::PermissionPublication(_)
@@ -1280,13 +1283,19 @@ impl ForegroundJob {
                     error,
                 ))),
             },
-            Self::FinalResponsePublication(delivery) => match delivery.deliver_and_flush().await {
-                Ok(events) if !events.is_empty() => {
-                    Ok(ForegroundSignal::FinalResponseNeedsForward { events })
+            Self::FinalResponsePublication(delivery, diff) => {
+                if let Some(diff) = diff
+                    && let Err(error) = diff.run().await
+                {
+                    tracing::warn!(%error, "could not pin linked diff revisions");
                 }
-                Ok(events) => Ok(ForegroundSignal::FinalResponsePublished(Ok(events))),
-                Err(error) => Ok(ForegroundSignal::FinalResponsePublished(Err(error))),
-            },
+                match delivery.deliver_and_flush().await {
+                    Ok(events) if !events.is_empty() => {
+                        Ok(ForegroundSignal::FinalResponseNeedsForward { events })
+                    }
+                    result => Ok(ForegroundSignal::FinalResponsePublished(result)),
+                }
+            }
             Self::ClarificationPublication(delivery) => match delivery.deliver_and_flush().await {
                 Ok(events) if !events.is_empty() => {
                     Ok(ForegroundSignal::ClarificationNeedsForward { events })

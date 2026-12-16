@@ -72,6 +72,14 @@ impl Transcript {
         .into_snapshot()
     }
 
+    pub async fn highlight(&self) -> Result<BufferSnapshot> {
+        self.call(PresentationRequest::Highlight {
+            document: self.document.clone(),
+        })
+        .await?;
+        self.snapshot().await
+    }
+
     pub async fn sync(&self, revision: DocumentRevision) -> Result<PresentationSync<BufferPatch>> {
         self.call(PresentationRequest::Sync {
             document: self.document.clone(),

@@ -12,12 +12,15 @@ use forge_buffer::text::BufferText;
 use forge_buffer::width::LayoutWidth;
 use forge_diff_view::code::{CodeCaptures, MarkdownCodeSource};
 use forge_markdown::markdown::{LinkedCodeFence, MarkdownLink, MarkdownLinkKind, RenderedMarkdown};
-use forge_markdown::markdown::{MarkdownCode, MarkdownFormula};
+use forge_markdown::markdown::{LinkedDiffFence, MarkdownCode, MarkdownCodeRow, MarkdownFormula};
 use forge_markdown::suggestion::{RenderedSuggestion, SuggestionTarget};
 use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
 use forge_transcript::message::{MarkdownRole, MessageTail};
+
+/// Text selected from the owning exchange's comparison, or a local diagnostic.
+pub type LinkedDiffMap = HashMap<LinkedDiffFence, std::result::Result<String, String>>;
 
 /// Enrichment retained for each block in an open transcript.
 #[derive(Default)]
@@ -28,6 +31,7 @@ pub struct ExcerptCache {
     fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
     failure: HashMap<BlockId, HashMap<LinkedCodeFence, Arc<dyn std::error::Error + Send + Sync>>>,
     pub math: HashMap<BlockId, HashMap<String, String>>,
+    pub linked_diff: HashMap<BlockId, LinkedDiffMap>,
     /// Suggestion targets for settled response blocks, resolved from the prompt
     /// of the exchange that owns each response.
     suggestion_extent: HashMap<BlockId, usize>,
@@ -229,6 +233,9 @@ fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::erro
     for gutter in &mut block.metadata.gutter {
         gutter.position.row = original_row[gutter.position.row];
     }
+    for row in &mut block.metadata.preview_rows {
+        *row = original_row[*row];
+    }
     for fold in &mut block.metadata.fold {
         fold.start.row = original_row[fold.start.row];
         if fold.end.block == block.id {
@@ -381,6 +388,7 @@ pub struct MarkdownSyntax {
     pub text: BufferText,
     pub code: Arc<Vec<MarkdownCode>>,
     pub linked_fence: Arc<Vec<LinkedCodeFence>>,
+    pub linked_diff: Arc<Vec<LinkedDiffFence>>,
     pub message: Option<Arc<str>>,
     pub math: Arc<Vec<MarkdownFormula>>,
     pub role: MarkdownRole,
@@ -445,6 +453,13 @@ impl ExcerptCache {
         let block_id = BlockId(id.into());
         let math = self.math.get(&block_id);
         let mut rendered = forge_transcript::message::render(block_id, text, role, width, math)?;
+        if role == MarkdownRole::Response {
+            if let Some(resolved) = self.linked_diff.get(&rendered.block.id) {
+                embed_comparisons(&mut rendered, resolved, width)?;
+            }
+        } else {
+            rendered.linked_diff.clear();
+        }
         let suggestion_target = target.or_else(|| self.suggestion.get(&rendered.block.id).cloned());
         if let Some(target) = &suggestion_target {
             let key = rendered.block.id.clone();
@@ -499,6 +514,7 @@ impl ExcerptCache {
             .collect();
         let paged = rendered.suggestion.is_some() && !rendered.block.metadata.section.is_empty();
         let syntax = if paged
+            || !rendered.linked_diff.is_empty()
             || !rendered.code.is_empty()
             || !rendered.linked_fence.is_empty()
             || !math.is_empty()
@@ -510,9 +526,13 @@ impl ExcerptCache {
                 block: rendered.block.id.clone(),
                 text: rendered.block.text.clone(),
                 code: Arc::new(rendered.code),
-                message: (paged || !rendered.linked_fence.is_empty() || !math.is_empty())
-                    .then(|| Arc::from(text)),
+                message: (paged
+                    || !rendered.linked_fence.is_empty()
+                    || !rendered.linked_diff.is_empty()
+                    || !math.is_empty())
+                .then(|| Arc::from(text)),
                 linked_fence: Arc::new(rendered.linked_fence),
+                linked_diff: Arc::new(rendered.linked_diff),
                 math: Arc::new(math),
                 role,
                 indent,
@@ -530,4 +550,83 @@ impl ExcerptCache {
             target: suggestion_target,
         })
     }
+}
+
+/// Insert captured text as literal rows so repository contents cannot author Markdown.
+fn embed_comparisons(
+    rendered: &mut RenderedMarkdown,
+    resolved: &LinkedDiffMap,
+    width: LayoutWidth<'_>,
+) -> Result<()> {
+    let mut inserted = false;
+    for fence in std::mem::take(&mut rendered.linked_diff).into_iter().rev() {
+        let Some(result) = resolved.get(&fence) else {
+            rendered.linked_diff.push(fence);
+            continue;
+        };
+        let row = fence.row;
+        let mut heading = format!("Linked diff · {}@", fence.path);
+        if let Some(base) = &fence.base {
+            heading.push_str(base);
+            heading.push_str("..");
+        }
+        heading.push_str(&fence.head);
+        if let Some(lines) = &fence.lines {
+            heading.push_str(&format!("#L{}-L{}", lines.start + 1, lines.end));
+        }
+        let mut rows = vec![heading];
+        match result {
+            Ok(text) => rows.extend(text.lines().map(str::to_owned)),
+            Err(reason) => rows.push(format!("Diff unavailable · {reason}")),
+        }
+        let language = SyntaxLanguage::for_path(&fence.path).map_or_else(
+            || "diff".to_owned(),
+            |language| format!("diff:{}", language.name()),
+        );
+        let code = MarkdownCode {
+            language,
+            row: rows
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, text)| MarkdownCodeRow {
+                    position: TextPosition {
+                        row: row + index,
+                        column: 0,
+                    },
+                    text: text.clone(),
+                })
+                .collect(),
+        };
+        forge_markdown::suggestion::replace_rows(rendered, row..row + 1, rows)?;
+        rendered.block.metadata.decoration.push(Decoration {
+            range: TextRange {
+                start: TextPosition { row, column: 0 },
+                end: TextPosition {
+                    row,
+                    column: rendered
+                        .block
+                        .text
+                        .row_byte_count(row)
+                        .context("missing comparison heading")?,
+                },
+            },
+            capture: "RenderMarkdownCodeInfo".into(),
+            priority: 110,
+        });
+        if result.is_ok() {
+            forge_diff_view::view::illustration::decorate(rendered, &code)?;
+            rendered.code.push(code);
+        }
+        inserted = true;
+    }
+    rendered.linked_diff.reverse();
+    if inserted {
+        rendered
+            .code
+            .sort_by_key(|code| code.row.first().map(|row| row.position.row));
+        rendered.block.metadata.preview_rows =
+            forge_transcript::message::signed_rows(rendered, width)?;
+    }
+    Ok(())
 }

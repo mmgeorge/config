@@ -318,6 +318,9 @@ impl<'profile> TranscriptRenderer<'profile> {
 
     pub fn response(&self, id: BlockId, source: &str) -> Result<RenderedMarkdown> {
         let mut rendered = self.render_markdown(id, source.trim_end_matches(['\r', '\n']))?;
+        forge_diff_view::view::illustration::project(&mut rendered)?;
+        rendered.block.metadata.preview_rows =
+            crate::message::signed_rows(&rendered, self.profile)?;
         rendered.block.metadata.markdown = true;
         rendered.block.metadata.layout = Some(ContentLayout {
             indent: 2,

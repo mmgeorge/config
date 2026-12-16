@@ -496,6 +496,8 @@ impl SessionRuntime {
         };
         let engine = self.syntax.clone();
         let math = self.markdown_math.clone();
+        let repositories = self.repositories.clone();
+        let diff = self.diff.clone();
         let owner = Arc::downgrade(controller);
         tokio::spawn(async move {
             let Some(controller) = owner.upgrade() else {
@@ -505,6 +507,7 @@ impl SessionRuntime {
             let session = controller.observer.session_id().to_owned();
             let publications = controller.publications.clone();
             let presentation = controller.presentation.clone();
+            let data_root = controller.data_root.clone();
             drop(controller);
             let result: Result<()> = async {
                 loop {
@@ -525,7 +528,17 @@ impl SessionRuntime {
                         job
                     };
                     let analysis = job
-                        .analyze(&engine, Some(&workspace), math.as_deref())
+                        .analyze(
+                            &engine,
+                            Some(&workspace),
+                            math.as_deref(),
+                            crate::buffer::linked_diff::Reader {
+                                root: &data_root,
+                                workspace: &workspace,
+                                repositories: &repositories,
+                                engine: &diff,
+                            },
+                        )
                         .await?;
                     {
                         let mut state = presentation.lock().map_err(|_| {
