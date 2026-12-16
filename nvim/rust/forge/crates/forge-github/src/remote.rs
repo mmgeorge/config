@@ -49,6 +49,17 @@ pub struct IssueDetailRequest {
     pub number: u64,
 }
 
+/// GitHub node identities observed together for an issue or pull request conversation.
+#[derive(Debug, Serialize)]
+pub struct ConversationHead {
+    /// Node ID of the issue or pull request.
+    pub parent_node_id: String,
+    /// Last visible top-level comment's node ID, or `None` for an empty conversation.
+    pub latest_id: Option<String>,
+    /// GitHub creation timestamp of that comment, present whenever `latest_id` is set.
+    pub latest_created_at: Option<String>,
+}
+
 /// A decoded page with explicit pagination and rate-budget state.
 #[derive(Clone, Debug)]
 pub struct IssuePage {

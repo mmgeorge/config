@@ -226,6 +226,8 @@ Explicit save and submit actions call `capture_draft` for an immutable capture o
 
 The shared guard restores the accepted text when an edit crosses a header, footer, or source boundary, without sending the invalid edit to Rust. `forge/draft_comments.lua` owns local comment creation, deletion, focus, and collapse for plan and PR comments. `forge/draft_source.lua` maps generated source coordinates to physical rows for syntax, folds, navigation, and selections.
 
+By default, a fold applies to the whole thread. A view can return a stable key from `message_fold_key` for any message that folds independently. The comment box draws `...` in place of that body. Capture still reads the complete annotation, and toggling the message leaves thread subscriptions alone.
+
 The GitHub editor supplies a field policy to the native attachment. It checks inserted line breaks as well as the removed range and blocks capture during paste or repair. Unchanged rows survive generated snapshots to avoid adding redundant changes to Neovim's undo tree.
 
 ## Folds

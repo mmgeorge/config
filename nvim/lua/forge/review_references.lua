@@ -3,6 +3,16 @@ local M = {}
 local namespace = vim.api.nvim_create_namespace("ForgeReviewReferences")
 local buffers = {}
 local editable = require("forge.editable")
+local document = require("forge.buffer")
+
+local function field_at(replica, row, first, last)
+  if replica.editable.native then
+    return editable.guard_region(replica.editable, { row = row, column = first }, { row = row, column = last })
+  end
+  local location = document.locate(replica, row, first)
+  local block = location and replica.block[location.block]
+  if block then return document.target_at(block.metadata.editable_region or {}, location.position) end
+end
 
 local function visit(replica, row, callback)
   local line = vim.api.nvim_buf_get_lines(replica.buffer, row, row + 1, false)[1]
@@ -12,8 +22,7 @@ local function visit(replica, row, callback)
     local number = tonumber(digits)
     if number and number > 0 and number <= 9007199254740991
       and not before:match("[%w_./#@%-]") and not after:match("[%w_/#]") then
-      local field = editable.guard_region(replica.editable,
-        { row = row, column = start - 1 }, { row = row, column = finish - 1 })
+      local field = field_at(replica, row, start - 1, finish - 1)
       if field and field ~= "reviewers" and callback(number, start - 1, finish - 1) then return number end
     end
   end
@@ -50,7 +59,7 @@ function M.refresh(buffer)
   vim.schedule(function()
     owner.pending = nil
     local native = owner.state.replica.editable.native
-    if buffers[buffer] ~= owner or not native or native.applying then return end
+    if buffers[buffer] ~= owner or native and native.applying then return end
     vim.api.nvim_buf_clear_namespace(buffer, namespace, 0, -1)
     local active = vim.api.nvim_get_current_win()
     local cursor = vim.api.nvim_win_get_buf(active) == buffer and vim.api.nvim_win_get_cursor(active) or { 0, 0 }
@@ -67,11 +76,12 @@ function M.refresh(buffer)
   end)
 end
 
----Show cached reference titles beside their source tokens in editable PR text.
+---Show cached reference titles beside their source tokens in a PR field.
 ---@param state table
 ---@param title fun(number: integer): string?
 function M.attach(state, title)
   local buffer = state.replica.buffer
+  if buffers[buffer] then M.refresh(buffer) return end
   buffers[buffer] = { state = state, title = title }
   vim.api.nvim_create_autocmd({ "BufWinEnter", "CursorMoved", "CursorMovedI", "TextChanged", "TextChangedI", "WinEnter", "WinLeave" }, {
     buffer = buffer,

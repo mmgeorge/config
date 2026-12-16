@@ -74,7 +74,7 @@ T["open_pr"] = function()
   gh.set_provider({
     system_async = function(command, _, cb)
       local key = command_key(command)
-      if key == "gh\tpr\tview\t" .. created_pr_url .. "\t--json\tid,number,title,body,url,headRefName,headRefOid,baseRefOid,baseRefName,headRepository,headRepositoryOwner,commits,files,changedFiles,additions,deletions,reviewRequests,milestone,isDraft,state,createdAt,updatedAt,closedAt" then
+      if key == "gh\tpr\tview\t" .. created_pr_url .. "\t--json\tid,number,author,assignees,labels,title,body,url,headRefName,headRefOid,baseRefOid,baseRefName,headRepository,headRepositoryOwner,commits,files,changedFiles,additions,deletions,reviewRequests,milestone,isDraft,state,createdAt,updatedAt,closedAt" then
         cb({
           code = 0,
           stdout = vim.json.encode({

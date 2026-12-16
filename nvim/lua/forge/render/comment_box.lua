@@ -22,6 +22,7 @@ local display_text = require("forge.render.display_text")
 ---@field preview? ForgeMarkdownPreview
 ---@field reply_preview? table<integer, ForgeMarkdownPreview>
 ---@field thread? {folded: boolean, message_count: integer} Fold marker and total shown in the root header.
+---@field body_folded? boolean Keep the frame and its collapsed message row.
 ---@field standalone? boolean A conversation without an indented source anchor or fold badge.
 ---@field full_width? boolean Extend the frame to the last text column.
 
@@ -119,8 +120,8 @@ function M.margin(standalone)
   return standalone and 0 or 2
 end
 
-local function top_border(text, inner_width, style, continuation, thread, pad)
-  local marker = thread and (thread.folded and " ▸ " or " ▾ ") or ""
+local function top_border(text, inner_width, style, continuation, thread, pad, body_folded)
+  local marker = thread and ((thread.folded or body_folded) and " ▸ " or " ▾ ") or ""
   local count = thread and thread.message_count > 0 and (" " .. thread.message_count .. " ") or ""
   if #count > inner_width - 5 then count = "" end
   local label_width = inner_width - vim.fn.strdisplaywidth(marker) - #count - 3
@@ -159,16 +160,13 @@ function M.build_box_lines(desc, win_width, style)
   ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, offset?: integer, gutter_width?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]
   local content = {}
   local function append_body(lines, preview)
-    if preview and not preview.suggestion and vim.iter(preview.block.text):any(function(line)
-      return vim.fn.strdisplaywidth(line, body_column) > content_width
-    end) then
-      preview = nil
-    end
     local wrapped = M.wrap_body(lines, content_width, preview)
     local hidden_until, heading, width = 0, {}, {}
-    if preview and preview.suggestion then
-      for _, fold in ipairs(preview.block.metadata.fold or {}) do
-        heading[fold.start.row] = fold
+    if preview then
+      if preview.suggestion then
+        for _, fold in ipairs(preview.block.metadata.fold or {}) do
+          heading[fold.start.row] = fold
+        end
       end
       for _, gutter in ipairs(preview.block.metadata.gutter or {}) do
         local row = gutter.position.row
@@ -184,8 +182,7 @@ function M.build_box_lines(desc, win_width, style)
         local available = math.max(1, content_width - gutter)
         local column = body_column + gutter
         local offset = 0
-        local rows = preview and preview.suggestion and preview.suggestion.rows
-        if rows and row >= rows.start and row < rows["end"] and vim.fn.strdisplaywidth(line, column) > available then
+        if preview and vim.fn.strdisplaywidth(line, column) > available then
           -- Keep the original preview row and byte offsets for highlights and actions.
           while line ~= "" do
             local split = display_text.take_prefix(line, available, column)
@@ -204,7 +201,8 @@ function M.build_box_lines(desc, win_width, style)
       end
     end
   end
-  append_body(desc.body_lines or {}, desc.preview)
+  if desc.body_folded then append_body({ "..." })
+  else append_body(desc.body_lines or {}, desc.preview) end
   local reply_content_start
   local reply_start_list = {}
   for index, reply in ipairs(desc.replies or {}) do
@@ -233,7 +231,7 @@ function M.build_box_lines(desc, win_width, style)
   box_lines.inner_width = inner_width
   box_lines.margin = #pad
   box_lines[#box_lines + 1] = top_border(desc.heading, inner_width, style, desc.continuation,
-    not desc.standalone and desc.thread or nil, pad)
+    not desc.standalone and desc.thread or nil, pad, desc.body_folded)
   if desc.thread and desc.thread.folded then
     box_lines[#box_lines + 1] = bottom_border(inner_width, style, pad)
     return box_lines

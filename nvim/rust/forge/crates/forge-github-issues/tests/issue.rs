@@ -29,6 +29,7 @@ use std::{
 struct Remote {
     with_comment: bool,
     writes: AtomicUsize,
+    header_writes: std::sync::Mutex<Vec<HeaderEdit>>,
     reads: AtomicUsize,
     reply: Option<SaveOutcome>,
 }
@@ -138,6 +139,12 @@ impl GithubReviewWriteRemote for Remote {
         Box::pin(async move {
             assert_eq!(request.parent_node_id.as_deref(), Some("ISSUE_7"));
             self.writes.fetch_add(1, Ordering::SeqCst);
+            if let ReviewMutation::HeaderEdit { edit } = &request.mutation
+                && self.reply == Some(SaveOutcome::Confirmed)
+            {
+                self.header_writes.lock().unwrap().push(edit.clone());
+                return ReviewMutationOutcome::Confirmed(ReviewReceipt::Empty);
+            }
             if let Some(outcome) = self.reply {
                 let body = match request.mutation {
                     ReviewMutation::ConversationCreate { body } if !self.with_comment => body,
@@ -189,7 +196,7 @@ fn edit(id: &DocumentId, base: u64, sequence: u64, text: &str) -> RegionEdit {
     }
 }
 
-/// Exercise the same issue in an editor and a picker with independent layouts.
+/// A detached preview uses the editor's thread blocks without replacing the live editor.
 #[tokio::test]
 async fn issue_preview_uses_cached_conversation_without_replacing_open_editor() {
     let directory = tempfile::tempdir().unwrap();
@@ -233,6 +240,16 @@ async fn issue_preview_uses_cached_conversation_without_replacing_open_editor() 
         opened.snapshot
     );
     assert!(service.close_collected(&editor).await);
+    let cached = conversation();
+    let expected = IssueDocument::new(
+        DocumentId("issue-picker".into()),
+        GithubRepositoryId::new("github.com", "owner", "repo").unwrap(),
+        cached.node_id.clone(),
+        cached,
+        EditBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(preview, expected.snapshot());
     forge_test_support::protocol::assert_matches_recording("issue-preview.json", &preview);
 }
 
@@ -409,6 +426,76 @@ impl Conversation {
             .unwrap();
         service
     }
+}
+
+#[tokio::test]
+async fn saving_one_issue_field_leaves_a_restored_body_draft_unsent() {
+    let conversation = Conversation::new(SaveOutcome::Confirmed);
+    let id = &conversation.id;
+    let first = conversation.open().await;
+    first.edit(edit(id, 0, 1, "Unsent body")).await.unwrap();
+    assert!(first.close_collected(id).await);
+    let service = conversation.open().await;
+    let reopened = service.snapshot(id).await.unwrap();
+    let field = reopened
+        .fields
+        .iter()
+        .find(|field| field.region.0 == "title")
+        .unwrap();
+    let title = RegionEdit {
+        region: field.region.clone(),
+        ..edit(id, field.revision.0, 2, "Renamed")
+    };
+    let saved = service
+        .save_field(id, title.region.clone(), vec![title])
+        .await
+        .unwrap();
+    let mut expected = HeaderEdit::issue();
+    expected.set("title", "Original title", "Renamed").unwrap();
+    assert_eq!(
+        conversation.remote.header_writes.lock().unwrap().as_slice(),
+        &[expected]
+    );
+    let body = saved
+        .fields
+        .iter()
+        .find(|field| field.region.0 == "body")
+        .unwrap();
+    assert!(body.dirty);
+    assert!(
+        saved
+            .fields
+            .iter()
+            .any(|field| field.region.0 == "title" && field.baseline == "Renamed")
+    );
+    assert_eq!(body.baseline, detail().body);
+    assert!(service.close_collected(id).await);
+}
+
+#[tokio::test]
+async fn a_mismatched_issue_capture_cannot_change_the_draft() {
+    let conversation = Conversation::new(SaveOutcome::Confirmed);
+    let service = conversation.open().await;
+    let id = &conversation.id;
+    let result = service
+        .save_field(
+            id,
+            RegionId("title".into()),
+            vec![edit(id, 0, 1, "Unsent body")],
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(
+        service
+            .snapshot(id)
+            .await
+            .unwrap()
+            .fields
+            .iter()
+            .all(|field| !field.dirty)
+    );
+    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 0);
+    assert!(service.close_collected(id).await);
 }
 
 #[tokio::test]

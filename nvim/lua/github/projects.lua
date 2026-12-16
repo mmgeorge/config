@@ -15,12 +15,15 @@ local M = {}
 ---@field values table<string, string|string[]> An empty string or list stages a clear.
 ---@field redraw fun()
 ---@field loading? table
----@field saving? boolean
 ---@field picker? ForgeInputPicker
 ---@field failure? string
 
 ---@class GithubProjectDocument : GithubFieldDocument
 ---@field projects? GithubProjectState
+
+---@class GithubProjectSelection
+---@field field? string A single project input.
+---@field membership? table<string, boolean> Projects toggled by this picker only.
 
 local function field_id(project, field)
   return "project:" .. project.id .. ":" .. field.id
@@ -37,9 +40,10 @@ local function one_line(text)
 end
 
 -- GitHub may return selected IDs in a different order than the options.
-local function changed(field, value)
-  if field.kind ~= "multi_select" then return value ~= (field.value or "") end
-  local previous = field.value or {}
+local function changed(field, value, previous)
+  previous = previous or field.value
+  if field.kind ~= "multi_select" then return value ~= (previous or "") end
+  previous = previous or {}
   if #previous ~= #value then return true end
   local selected = {}
   for _, id in ipairs(previous) do selected[id] = true end
@@ -96,7 +100,7 @@ end
 function M.load(document, redraw)
   local state = document.projects or { list = {}, membership = {}, values = {} }
   document.projects, state.redraw = state, redraw
-  if not document.repository or not document.number or state.saving then return end
+  if not document.repository or not document.number or document.project_saving then return end
   local request = { operation = "projects", repository = document.repository, number = document.number }
   state.loading = request
   rpc.github.issue_document(request, function(result, failure)
@@ -163,16 +167,23 @@ function M.rows(document)
 end
 
 local function select_projects(state, values)
-  local selected = {}
+  local selected, toggled = {}, {}
   for _, id in ipairs(values) do selected[id] = true end
-  state.membership = {}
   for _, project in ipairs(state.list) do
     local wanted = selected[project.id] == true
-    if wanted ~= (project.item_id ~= nil) then state.membership[project.id] = wanted end
-    if not wanted then
-      for _, field in ipairs(project.fields) do state.values[field_id(project, field)] = nil end
+    if wanted ~= assigned(state, project) then
+      if wanted == (project.item_id ~= nil) then
+        state.membership[project.id] = nil
+      else
+        state.membership[project.id] = wanted
+        toggled[project.id] = true
+      end
+      if not wanted then
+        for _, field in ipairs(project.fields) do state.values[field_id(project, field)] = nil end
+      end
     end
   end
+  return toggled
 end
 
 local function field_options(field, current)
@@ -199,14 +210,11 @@ end
 ---@param document GithubProjectDocument
 ---@param id string
 ---@param position {row: integer, column: integer}
+---@param can_apply fun(): boolean
 ---@return boolean
-function M.pick(document, id, position)
+function M.pick(document, id, position, can_apply)
   local state, repository = document.projects, document.repository
   if not state or not repository or not document.active then return false end
-  if state.saving or document.project_saving or document.saving then
-    document.notice("Wait for the save to finish before editing projects.")
-    return true
-  end
   if not state.content_id and not state.loading then
     document.notice(state.failure or "Refresh to load projects.")
     return true
@@ -235,18 +243,24 @@ function M.pick(document, id, position)
     .. "/" .. id
   options.apply = function(values)
     if not document.active or document.projects ~= state then return end
-    if not state.content_id or list and state.list ~= list or state.saving or document.project_saving or document.saving
+    if not state.content_id or list and state.list ~= list
       or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_get_current_buf() ~= buffer then
       document.notice("Projects changed. Open the picker again.")
       return
     end
+    if not can_apply() then return end
+    local selection
     if field then
       local value = field.kind == "multi_select" and values or values[1]
+      if not changed(field, value, state.values[id]) then return end
       state.values[id] = changed(field, value) and value or nil
+      if state.values[id] then selection = { field = id } end
     else
-      select_projects(state, values)
+      local toggled = select_projects(state, values)
+      if next(toggled) then selection = { membership = toggled } end
     end
     state.redraw()
+    if selection then M.save(document, nil, selection) end
   end
   local picker = InputPicker.open(options)
   if options.pending then state.picker = picker end
@@ -265,39 +279,42 @@ end
 function M.discard(document)
   local state = document.projects
   if not state then return true end
-  if state.saving then return false end
+  if document.project_saving then return false end
   state.membership, state.values = {}, {}
   state.redraw()
   return true
 end
 
 ---@param document GithubProjectDocument
----@param done fun(success:boolean)
-function M.save(document, done)
+---@param done? fun(success:boolean)
+---@param selection? GithubProjectSelection Omit on explicit sync to retry every pending change.
+function M.save(document, done, selection)
+  done = done or function() end
   local state = document.projects
   if not state or not M.dirty(document) then return done(true) end
-  if state.saving or not document.active then return done(false) end
+  if document.project_saving or not document.active then return done(false) end
   if state.failure then
     document.notice(state.failure)
     return done(false)
   end
-  state.saving, state.loading = true, nil
+  document.project_saving, state.loading = true, nil
   local changes = {}
   for _, project in ipairs(state.list) do
     local wanted = state.membership[project.id]
-    if wanted ~= nil then
+    if wanted ~= nil and (not selection or selection.membership and selection.membership[project.id]) then
       changes[#changes + 1] = { project = project, action = wanted and "add" or "remove" }
     end
     for _, field in ipairs(project.fields) do
-      local value = state.values[field_id(project, field)]
-      if value then
+      local id = field_id(project, field)
+      local value = state.values[id]
+      if value and (not selection or selection.field == id) then
         changes[#changes + 1] = { project = project, field = field, action = #value == 0 and "clear" or "set",
           value = #value > 0 and value or nil }
       end
     end
   end
   local function finish(failure)
-    state.saving = nil
+    document.project_saving = nil
     if failure and failure:find("INSUFFICIENT_SCOPES", 1, true) then
       failure = "Project changes remain local. Grant project access with gh auth refresh -h "
         .. document.repository.hostname .. " -s project"
@@ -312,6 +329,9 @@ function M.save(document, done)
     local step = changes[index]
     if not step then return finish() end
     local project, field = step.project, step.field
+    if field and not project.item_id then
+      return finish("Save the document to retry adding the project before updating its fields.")
+    end
     ---@type ForgeGithubProjectChange
     local change = { action = step.action, content_id = state.content_id, project_id = project.id,
       item_id = project.item_id, field_id = field and field.id, kind = field and field.kind, value = step.value }

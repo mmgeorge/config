@@ -454,6 +454,7 @@ local M = {}
 ---@alias ForgeGithubProjectChange { action: 'add'|'remove'|'set'|'clear', content_id:string, project_id:string, item_id?:string, field_id?:string, kind?:ForgeGithubProjectKind, value?:string|string[] }
 
 ---@alias ForgeGithubIssueDocumentRequest
+---| { operation: 'conversation_head', repository: ForgeGithubRepositoryId, number: integer }
 ---| { operation: 'upload_image', repository: ForgeGithubRepositoryId, path: string, digest: string }
 ---| { operation: 'projects', repository: ForgeGithubRepositoryId, number: integer }
 ---| { operation: 'project_change', repository: ForgeGithubRepositoryId, change: ForgeGithubProjectChange }
@@ -461,7 +462,7 @@ local M = {}
 ---| { operation: 'open', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer }
 ---| { operation: 'preview', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer, updated_at?: string, width: ForgeGithubWidthProfile }
 ---| { operation: 'snapshot', document: string }
----| { operation: 'save', document: string, capture?: ForgeGithubRegionEdit[] }
+---| { operation: 'save', document: string, region?: string, capture?: ForgeGithubRegionEdit[] }
 ---| { operation: 'reply', document: string, comment_id?: integer, body: string, operation_id: string }
 ---| { operation: 'refresh', document: string }
 ---| { operation: 'view', document: string, view: string, width: ForgeGithubWidthProfile }
@@ -508,6 +509,7 @@ local M = {}
 ---@field url string
 
 ---@alias ForgeGithubIssueDocumentResult
+---| ForgeGithubConversationHead
 ---| { url: string }
 ---| { content_id: string, projects: ForgeGithubProject[] }
 ---| { item_id: string }
@@ -1238,6 +1240,7 @@ local M = {}
 
 ---@class ForgeGithubReviewDocumentParams
 ---@field document string
+---@field region? string
 ---@field capture? ForgeGithubRegionEdit[]
 
 ---@class ForgeGithubReviewSaveResult

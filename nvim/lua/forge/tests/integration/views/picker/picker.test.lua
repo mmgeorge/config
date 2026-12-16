@@ -1807,6 +1807,18 @@ local function github_picker()
   return mock_client.new(), require("forge.rpc").github, first
 end
 
+local function issue_projects()
+  return {
+    { id = "board", title = "Roadmap", item_id = "card", fields = {
+      { id = "priority", name = "Priority", kind = "single_select", value = "normal",
+        options = { { id = "normal", name = "Normal" }, { id = "urgent", name = "Urgent" } } },
+    } },
+    { id = "plan", title = "Planning", fields = {
+      { id = "points", name = "Points", kind = "number" },
+    } },
+  }
+end
+
 local function preview_buffer(text, filetype)
   for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     local candidate = vim.api.nvim_win_get_buf(window)
@@ -1821,27 +1833,49 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   local host, github = github_picker()
   local origin = vim.api.nvim_get_current_buf()
   local delivery = mock_client.recording("review-semantic.json").initial
+  stub(require("github.issue_index"), "cached_title", function(_, number)
+    if number == 4 then return "Linked issue" end
+  end)
+  delivery.snapshot.block[14].text[1] = "See issue #4"
   host:respond(github.review_document_open, { document = delivery.snapshot.document, field = delivery.field })
   host:respond(github.review_document_header_load, {})
   host:defer(github.review_document_load)
   host:defer(github.review_document_render)
   host:defer(github.review_document_close)
+  host:respond(require("forge.rpc").thread_list, {})
+  host:defer(github.issue_document)
   host:defer(require("forge.rpc").markdown_source_style)
   require("github.pickers").reviews()
   local list = vim.api.nvim_get_current_buf()
-  local header = { document = delivery.snapshot.document, revision = 0, block = { delivery.snapshot.block[1] } }
-  host:take(github.review_document_render):reply({ snapshot = header })
+  local header = { document = delivery.snapshot.document, revision = 0, block = vim.list_slice(delivery.snapshot.block, 1, 14) }
+  host:take(github.review_document_render):reply({ snapshot = header, comment = {}, inline_anchor = {} })
   local sections = host:take(github.review_document_load)
   local preview = assert(preview_buffer("Initial title"))
+  eq(host:take(require("forge.rpc").markdown_source_style).spec.params.source, "See issue #4")
+  local projects = host:take(github.issue_document)
+  eq(projects.spec.params.operation, "projects")
+  projects:reply({ content_id = "pr-7", projects = issue_projects() })
   sections:reply({})
   host:take(github.review_document_render):reply(delivery)
   host:take(github.review_document_close):reply({})
-  wait_until(function() return buffer.find_row(preview, "Initial body") end, "PR Overview did not appear")
+  wait_until(function() return buffer.find_row(preview, "Changes (1)") end, "PR sections did not appear")
+  isolation.drain_scheduled_work()
   local metadata = assert(preview_buffer("Assignees", "ForgeGithubSidebarPreview"))
   assert(metadata ~= preview)
-  eq(buffer.line(metadata, 1), "Repo")
+  eq(buffer.line(metadata, 1), "Head")
+  eq(buffer.find_row(metadata, "Repo"), nil)
+  eq(buffer.find_row(metadata, "Author"), nil)
+  eq(buffer.line(metadata, assert(buffer.find_row(metadata, "Projects")) + 1), "Roadmap")
+  eq(buffer.line(metadata, assert(buffer.find_row(metadata, "Priority")) + 1), "Normal")
   eq(vim.bo[metadata].modifiable, false)
-  eq(host:take(require("forge.rpc").markdown_source_style).spec.params.source, "Initial body")
+  local description = assert(buffer.find_row(preview, "Description:"))
+  eq(buffer.line(preview, description + 1), "See issue #4")
+  local references = assert(vim.api.nvim_get_namespaces().ForgeReviewReferences, "missing PR reference annotations")
+  local titles = vim.api.nvim_buf_get_extmarks(preview, references, { description, 0 }, { description, -1 }, { details = true })
+  eq(#titles, 1)
+  eq(titles[1][4].virt_text[1][1], " (Linked issue)")
+  eq(vim.fn.execute("messages"):find("W10:", 1, true), nil)
+  eq(vim.bo[preview].readonly, true)
   eq(vim.bo[preview].modifiable, false)
   eq(vim.api.nvim_get_current_buf(), list)
   eq(buffer.find_row(list, "alice") ~= nil, true)
@@ -1869,6 +1903,9 @@ end
 
 local function mock_issue_markdown()
   stub(require("forge.render.markdown_preview"), "request", function(id, source, _, receive)
+    if source == "See **the follow-up** for details about this change." then
+      source = "See the follow-up for details about this change."
+    end
     if source == "> See **the follow-up** for details about this change." then
       source = "│ See the follow-up for details about this change."
     end
@@ -1898,9 +1935,18 @@ T["GitHub Shift Enter preserves the picker and issue preview while opening a tab
   preview_request:reply(vim.deepcopy(snapshot))
   wait_until(function() return preview_buffer("Original title") end, "issue preview did not render")
   local window, preview = vim.api.nvim_get_current_win(), preview_buffer("Original title")
+  local projects = host:take(github.issue_document)
+  eq(projects.spec.params.operation, "projects")
+  projects:reply({ content_id = "issue-7", projects = issue_projects() })
+  isolation.drain_scheduled_work()
+  eq(vim.fn.execute("messages"):find("W10:", 1, true), nil)
   local metadata = assert(preview_buffer("Assignees", "ForgeGithubSidebarPreview"))
   assert(metadata ~= preview)
+  eq(buffer.line(metadata, 1), "Status")
+  eq(buffer.find_row(metadata, "Repo"), nil)
+  eq(buffer.find_row(metadata, "Author"), nil)
   eq(buffer.line(metadata, assert(buffer.find_row(metadata, "Labels")) + 1), "bug")
+  eq(buffer.line(metadata, assert(buffer.find_row(metadata, "Priority")) + 1), "Normal")
   local navigation = picker.capture_state()
   keymap.invoke("<S-CR>")
   local opening = host:take(github.issue_document)
@@ -1955,7 +2001,7 @@ T["GitHub delayed PR open leaves the next picker selection focused"] = function(
   eq(vim.bo[pr].buftype, "acwrite")
 end
 
-local function issue_picker_editor(handle, choices, projects, configure_snapshot)
+local function issue_picker_editor(handle, choices, projects, configure_snapshot, head)
   local host, github, item = github_picker()
   mock_issue_markdown()
   stub(require("github.repo_cache"), "contributors", function() return {} end)
@@ -1973,6 +2019,8 @@ local function issue_picker_editor(handle, choices, projects, configure_snapshot
       request:reply(params.operation == "open" and { snapshot = snapshot } or snapshot)
     elseif params.operation == "projects" then
       request:reply({ content_id = "issue-7", projects = vim.deepcopy(projects or {}) })
+    elseif params.operation == "conversation_head" then
+      if head then head(request) else request:reply({ parent_node_id = "issue-7" }) end
     elseif params.operation == "choices" and choices then
       request:reply(assert(choices[params.field]))
     elseif handle and (params.operation == "save" or params.operation == "choices" or params.operation == "snapshot"
@@ -2013,12 +2061,25 @@ local function choice_text()
   return table.concat(lines, "\n")
 end
 
+local function has_sync_marker(buf, line)
+  local row = line - 1
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, { row, 0 }, { row, -1 }, { details = true })) do
+    for _, chunk in ipairs(mark[4].virt_text or {}) do
+      if vim.trim(chunk[1]) == "*" and chunk[2] == "DiagnosticWarn" then return true end
+    end
+  end
+  return false
+end
+
 T["an empty issue milestone opens a one-line search over virtual results"] = function()
   local issue = issue_picker_editor(nil, { milestone = { "v1", "v2" } })
   isolation.drain_scheduled_work()
   vim.cmd("wincmd l")
   eq(vim.bo.filetype, "ForgeGithubSidebar")
   local side = vim.api.nvim_get_current_buf()
+  eq(buffer.line(side, 1), "Status")
+  eq(buffer.find_row(side, "Repo"), nil)
+  eq(buffer.find_row(side, "Author"), nil)
   local labels = assert(buffer.find_row(side, "Labels"))
   local first = vim.fn.screenpos(0, 1, 1)
   eq(first.row, vim.fn.screenpos(vim.fn.bufwinid(issue), 1, 1).row)
@@ -2048,19 +2109,8 @@ T["an empty issue milestone opens a one-line search over virtual results"] = fun
   eq(vim.api.nvim_get_current_buf(), side)
   eq(vim.api.nvim_win_get_cursor(0), cursor)
   eq(buffer.line(side, cursor[1] + 1), "v2")
+  eq(has_sync_marker(side, cursor[1]), true)
   eq(vim.bo[issue].modified, true)
-end
-
-local function issue_projects()
-  return {
-    { id = "board", title = "Roadmap", item_id = "card", fields = {
-      { id = "priority", name = "Priority", kind = "single_select", value = "normal",
-        options = { { id = "normal", name = "Normal" }, { id = "urgent", name = "Urgent" } } },
-    } },
-    { id = "plan", title = "Planning", fields = {
-      { id = "points", name = "Points", kind = "number" },
-    } },
-  }
 end
 
 T["wide issues put project inputs below their names in a right split and save through the issue"] = function()
@@ -2087,8 +2137,8 @@ T["wide issues put project inputs below their names in a right split and save th
   open_issue_field("Priority")
   keymap.feed("AUrgent<Esc><CR>")
   wait_until(function() return buffer.line(0, row + 1) == "Urgent" end, "new priority did not appear")
+  eq(has_sync_marker(0, row), true)
   eq(vim.bo[issue].modified, true)
-  vim.cmd.write()
   wait_until(function() return pending end, "missing project save from sidebar")
   eq(pending.spec.params.change.value, "urgent")
 end
@@ -2103,12 +2153,11 @@ T["project text fields retain multiple lines when edited"] = function()
   eq(buffer.lines(0), { "One", "Two" })
   keymap.feed("GA!<Esc><C-s>")
   assert(buffer.find_row(issue, "One Two!"))
-  vim.cmd.write()
   wait_until(function() return pending end, "project note was not submitted")
   eq(pending.spec.params.change.value, "One\nTwo!")
 end
 
-T["issue project membership and new item fields stay local until write supplies the item identity"] = function()
+T["issue project membership saves immediately and supplies the identity for the next input"] = function()
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end, nil, issue_projects())
   wait_until(function() return buffer.find_row(issue, "Priority") end, "missing assigned project field")
@@ -2119,16 +2168,15 @@ T["issue project membership and new item fields stay local until write supplies 
   eq(vim.bo.filetype, "ForgeInputPicker")
   eq(buffer.find_row(issue, "Points"), nil)
   keymap.invoke("<C-s>")
-  open_issue_field("Points")
-  keymap.feed("cc13<Esc><CR>")
   eq(vim.bo[issue].modified, true)
-  eq(#requests, 0)
-  vim.cmd.write()
   wait_until(function() return requests[1] end, "project membership was not submitted")
   local add = requests[1].spec.params.change
   eq({ add.action, add.project_id, add.content_id }, { "add", "plan", "issue-7" })
   eq(#requests, 1)
   requests[1]:reply({ item_id = "new-card" })
+  isolation.drain_scheduled_work()
+  open_issue_field("Points")
+  keymap.feed("cc13<Esc><CR>")
   wait_until(function() return requests[2] end, "field was not submitted after adding the item")
   local change = requests[2].spec.params.change
   eq({ change.action, change.item_id, change.field_id, change.kind, change.value },
@@ -2143,8 +2191,6 @@ T["failed issue project writes retain the selected option and show the error"] =
   open_issue_field("Priority")
   keymap.feed("AUrgent<Esc><CR>")
   assert(buffer.find_row(issue, "Urgent"))
-  eq(saving, nil)
-  keymap.invoke("<C-s>")
   wait_until(function() return saving end, "project option was not submitted")
   local change = saving.spec.params.change
   eq({ change.action, change.item_id, change.field_id, change.value }, { "set", "card", "priority", "urgent" })
@@ -2172,7 +2218,11 @@ T["refreshing an issue shows newly assigned project fields alongside the thread"
 end
 
 T["pinning a label keeps focus and ranks it first across filters and reopen without changing the draft"] = function()
-  local issue = issue_picker_editor(nil, { labels = { "bug", "debugging" } })
+  local issue = issue_picker_editor(function(request)
+    if request.spec.params.operation == "save" then
+      request:reply({ fields = { { region = "labels", revision = 1, dirty = false } } })
+    end
+  end, { labels = { "bug", "debugging" } })
   local row = open_issue_field("Labels:")
   keymap.feed("jp")
   assert(choice_text():match("› %[%s%]  debugging.-bug"))
@@ -2186,6 +2236,7 @@ T["pinning a label keeps focus and ranks it first across filters and reopen with
   keymap.invoke("<CR>")
   keymap.invoke("<C-s>")
   eq(buffer.line(issue, row), "Labels:      bug, debugging")
+  isolation.drain_scheduled_work()
   open_issue_field("Labels:")
   keymap.invoke("p")
   eq(choice_text():find("", 1, true), nil)
@@ -2217,14 +2268,18 @@ T["the input picker owns Insert Enter through immediate multi-select apply"] = f
   eq(buffer.line(issue, row), "Labels:      bug, documentation")
 end
 
-T["issue status navigation selects a local choice without a host request"] = function()
-  local issue = issue_picker_editor(function() error("unexpected host request") end)
+T["issue status navigation only writes the accepted choice"] = function()
+  local saves = {}
+  local issue = issue_picker_editor(function(request) saves[#saves + 1] = request end)
   local row = open_issue_field("Status:")
   keymap.feed("j")
   assert(choice_text():match("› [^\n]*Closed"))
   keymap.feed("k")
   assert(choice_text():match("› [^\n]*Open"))
+  eq(#saves, 0)
   keymap.feed("t<CR>")
+  eq(#saves, 1)
+  eq(saves[1].spec.params.region, "status")
   eq(vim.api.nvim_get_current_buf(), issue)
   eq(buffer.line(issue, row), "Status:      Closed")
   eq(vim.bo.modified, true)
@@ -2260,14 +2315,12 @@ local function open_issue_composer(key, text)
   vim.cmd("stopinsert")
 end
 
-local function stage_issue_reply(issue, text)
+local function submit_issue_reply(text)
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   open_issue_composer("A")
   buffer.set(0, text)
   keymap.invoke("<C-s>")
-  eq(vim.api.nvim_get_current_buf(), issue)
-  assert(buffer.find_row(issue, text))
-  eq(vim.bo[issue].modified, true)
+  eq(vim.bo.filetype, "ForgeReviewCommentInput")
 end
 
 local function issue_frame(issue)
@@ -2335,7 +2388,7 @@ T["issue cards start at the left edge and show only author, time and edit status
   eq(issue_frame(issue)["╭─"], root)
 end
 
-T["the issue body and posted replies fold as one thread"] = function()
+T["Tab folds the selected issue message and leaves the rest of the thread visible"] = function()
   local issue = issue_picker_editor()
   eq(buffer.find_row(issue, "Description:"), nil)
   eq(buffer.find_row(issue, "Comments"), nil)
@@ -2345,10 +2398,22 @@ T["the issue body and posted replies fold as one thread"] = function()
   assert(reply > root)
   vim.api.nvim_win_set_cursor(0, { reply, 0 })
   keymap.invoke("<Tab>")
-  eq(buffer.find_row(issue, "exact"), nil)
+  eq(vim.api.nvim_get_current_line(), "...")
+  eq(buffer.find_row(issue, "exact"), root)
   eq(buffer.find_row(issue, "See the follow-up"), nil)
+  local frame = issue_frame(issue)
+  assert(frame["├─"]:find("reviewer", 1, true))
+  keymap.invoke("z")
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_get_current_line(), "...")
+  eq(buffer.find_row(issue, "exact"), nil)
+  eq(buffer.line(issue, root + 1), "...")
+  keymap.invoke("y")
   keymap.invoke("<Tab>")
   wait_until(function() return buffer.find_row(issue, "│ See the follow-up") end, "quote did not render after expanding")
+  eq(buffer.line(issue, root), "...")
+  keymap.invoke("z")
+  keymap.invoke("<Tab>")
   eq(buffer.find_row(issue, "exact"), root)
   eq(buffer.find_row(issue, "See the follow-up"), reply)
   eq(vim.bo[issue].modified, false)
@@ -2376,103 +2441,164 @@ T["issue message navigation visits replies by other users without allowing edits
   eq(vim.bo[issue].modified, false)
 end
 
-T["E edits an owned issue comment in place and writes its GitHub identity only on document save"] = function()
+T["E immediately publishes the selected issue comment and waits for confirmation"] = function()
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
   open_issue_composer("E", "See the follow-up")
   eq(buffer.lines(0), { "> See **the follow-up** for details about this change." })
-  buffer.set(0, "Revised reply")
-  keymap.invoke("<C-s>")
-  eq(buffer.find_row(issue, "See the follow-up"), nil)
-  eq(vim.bo[issue].modified, true)
-  open_issue_composer("E", "Revised reply")
   buffer.set(0, "Final reply")
   keymap.invoke("<C-s>")
-  eq(#requests, 0)
-  vim.cmd.write()
-  wait_until(function() return requests[1] end, "comment edit was not submitted")
+  eq(vim.bo.filetype, "ForgeReviewCommentInput")
+  eq(has_sync_marker(issue, assert(buffer.find_row(issue, "Final reply"))), true)
   local params = requests[1].spec.params
   eq({ params.operation, params.comment_id, params.body }, { "reply", 42, "Final reply" })
   requests[1]:reply({ outcome = "confirmed" })
   wait_until(function() return requests[2] end, "comment edit did not trigger refresh")
   eq(requests[2].spec.params.operation, "refresh")
+  eq(vim.api.nvim_get_current_buf(), issue)
   eq(vim.bo[issue].modified, false)
   local row = assert(buffer.find_row(issue, "Final reply"))
+  eq(has_sync_marker(issue, row), false)
   eq(buffer.find_row(issue, "Final reply", { first_row = row + 1 }), nil)
 end
 
-T["discarding an issue comment edit restores the published Markdown without a write"] = function()
+T["cancelling an issue comment edit keeps the published Markdown without a write"] = function()
   local issue = issue_picker_editor(function() error("unexpected write") end)
   open_issue_composer("E", "See the follow-up")
   buffer.set(0, "Discard this change")
-  keymap.invoke("<C-s>")
-  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(issue, "Discard this change")), 0 })
-  keymap.invoke("J")
+  keymap.invoke("<Esc>")
   wait_until(function() return buffer.find_row(issue, "│ See the follow-up") end, "posted reply was not restored")
   eq(buffer.find_row(issue, "Discard this change"), nil)
   eq(vim.bo[issue].modified, false)
 end
 
-T["editing the issue root stages a multiline body until the document is written"] = function()
+T["confirming a multiline issue description publishes only its body"] = function()
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
   open_issue_composer("E", "exact")
   eq(buffer.lines(0), { "exact\r", "body", "" })
   buffer.set(0, { "New opening", "", "New ending" })
   keymap.invoke("<C-s>")
-  eq(vim.api.nvim_get_current_buf(), issue)
   assert(buffer.find_row(issue, "New opening"))
   assert(buffer.find_row(issue, "See the follow-up"))
   eq(vim.bo[issue].modified, true)
-  eq(#requests, 0)
-  vim.cmd.write()
-  wait_until(function() return requests[1] end, "body was not submitted")
   local params = requests[1].spec.params
-  eq(params.operation, "save")
+  eq({ params.operation, params.region }, { "save", "body" })
   eq(#params.capture, 1)
   eq({ params.capture[1].region, params.capture[1].text }, { "body", "New opening\n\nNew ending" })
 end
 
-T["issue replies can be edited and deleted locally without publishing"] = function()
+T["a rejected description stays open and can be corrected against the accepted draft revision"] = function()
+  notify.capture({ notifications = true })
   local requests = {}
-  local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
-  stage_issue_reply(issue, "First draft")
-  open_issue_composer("E", "First draft")
-  eq(buffer.lines(0), { "First draft" })
-  buffer.set(0, "Revised draft")
+  issue_picker_editor(function(request) requests[#requests + 1] = request end)
+  open_issue_composer("E", "exact")
+  local composer = vim.api.nvim_get_current_buf()
+  buffer.set(0, "Changed")
   keymap.invoke("<C-s>")
-  eq(buffer.find_row(issue, "First draft"), nil)
-  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(issue, "Revised draft")), 0 })
-  keymap.invoke("J")
+  requests[1]:reply({ fields = { { region = "body", revision = 3, dirty = true } }, diagnostic = "Rejected" })
   isolation.drain_scheduled_work()
-  eq(buffer.find_row(issue, "Revised draft"), nil)
-  assert(buffer.find_row(issue, "See the follow-up"))
+  eq(vim.api.nvim_get_current_buf(), composer)
+  eq(vim.bo.modifiable, true)
+  eq(#requests, 1)
+  keymap.feed("A again<Esc><C-s>")
+  local retry = requests[2].spec.params.capture[1]
+  eq({ retry.text, retry.base }, { "Changed again", 3 })
+end
+
+T["declining a new issue comment leaves the same editable composer and rechecks on approval"] = function()
+  local requests, reads = {}, {}
+  local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end, nil, nil, nil,
+    function(request) reads[#reads + 1] = request end)
+  submit_issue_reply("First draft")
+  local composer = vim.api.nvim_get_current_buf()
+  eq(#reads, 1)
+  reads[1]:reply({ parent_node_id = "issue-7" })
+  local function latest(id)
+    reads[#reads]:reply({ parent_node_id = "issue-7", latest_id = id, latest_created_at = "2026-01-01T00:00:00Z" })
+    wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing new comment warning")
+    assert(buffer.find_row(0, "A new comment"))
+    eq(#requests, 0)
+  end
+  latest("second")
+  keymap.invoke("n")
+  eq(vim.api.nvim_get_current_buf(), composer)
+  eq(vim.bo.modifiable, true)
+  eq(buffer.text(0), "First draft")
   eq(vim.bo[issue].modified, false)
+  keymap.feed("A revised<Esc><C-s>")
+  latest("second")
+  keymap.invoke("y")
+  latest("third")
+  keymap.invoke("y")
+  reads[#reads]:reply({ parent_node_id = "issue-7", latest_id = "third", latest_created_at = "2026-01-01T00:00:00Z" })
+  eq(requests[1].spec.params.body, "First draft revised")
+  eq(#requests, 1)
+end
+
+T["declining the warning in Insert mode resumes typing at the end of the same reply"] = function()
+  local reads, writes = 0, 0
+  issue_picker_editor(function() writes = writes + 1 end, nil, nil, nil, function(request)
+    reads = reads + 1
+    request:reply({ parent_node_id = "issue-7", latest_id = tostring(reads), latest_created_at = "2026-01-01T00:00:00Z" })
+  end)
+  open_issue_composer("A")
+  local composer = vim.api.nvim_get_current_buf()
+  keymap.feed("iFirst draft<C-s>")
+  eq(vim.bo.filetype, "ForgeChoicePopup")
+  keymap.feed("n!<Esc>")
+  eq(vim.api.nvim_get_current_buf(), composer)
+  eq(vim.bo.modifiable, true)
+  eq(buffer.text(0), "First draft!")
+  eq(writes, 0)
+end
+
+T["a failed preflight leaves the reply editable and sends nothing"] = function()
+  notify.capture({ notifications = true })
+  local requests, first = {}, true
+  issue_picker_editor(function(request) requests[#requests + 1] = request end, nil, nil, nil, function(request)
+    if first then request:reply({ parent_node_id = "issue-7" }) else request:fail("Failed to check comments") end
+    first = false
+  end)
+  submit_issue_reply("My reply")
+  isolation.drain_scheduled_work()
+  eq(vim.bo.modifiable, true)
+  eq(buffer.text(0), "My reply")
   eq(#requests, 0)
 end
 
-T["issue document save publishes a staged reply once and refreshes on confirmation"] = function()
+T["removing the latest comment does not warn about an older comment"] = function()
+  local requests = {}
+  local index = 2
+  issue_picker_editor(function(request) requests[#requests + 1] = request end, nil, nil, nil, function(request)
+    request:reply({ parent_node_id = "issue-7", latest_id = tostring(index),
+      latest_created_at = "2026-01-0" .. index .. "T00:00:00Z" })
+    index = index - 1
+  end)
+  submit_issue_reply("Reply")
+  eq(requests[1].spec.params.body, "Reply")
+end
+
+T["confirming a reply once waits for GitHub and refreshes on confirmation"] = function()
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
-  stage_issue_reply(issue, "Ready to post")
-  eq(#requests, 0)
-  keymap.invoke("<C-s>")
-  wait_until(function() return requests[1] end, "reply was not submitted")
+  submit_issue_reply("Ready to post")
   local params = requests[1].spec.params
   eq({ params.operation, params.body }, { "reply", "Ready to post" })
   assert(params.operation_id and params.operation_id ~= "")
-  vim.cmd.write()
+  keymap.invoke("<C-s>")
   eq(#requests, 1)
   requests[1]:reply({ outcome = "confirmed" })
   wait_until(function() return requests[2] end, "confirmed reply did not trigger a refresh")
   eq(requests[2].spec.params.operation, "refresh")
   eq(requests[2].spec.params.document, params.document)
+  eq(vim.api.nvim_get_current_buf(), issue)
   eq(vim.bo[issue].modified, false)
 end
 
 local issue_image = github_image.file
 
-local function stage_issue_image(issue, path)
+local function submit_issue_image(path)
   open_issue_composer("A")
   vim.paste({ path }, -1)
   wait_until(function() return buffer.find_row(0, "forge-image://") end, "drop did not insert image Markdown")
@@ -2481,22 +2607,23 @@ local function stage_issue_image(issue, path)
   eq(markdown:find("github-images", 1, true), nil)
   keymap.invoke("<C-s>")
   isolation.drain_scheduled_work()
-  eq(vim.api.nvim_get_current_buf(), issue)
-  assert(buffer.find_row(issue, markdown))
-  eq(buffer.find_row(issue, "github-images"), nil)
-  eq(vim.bo[issue].modified, true)
+  eq(vim.bo.filetype, "ForgeReviewCommentInput")
+  eq(buffer.text(0), markdown)
   return markdown
 end
 
 T["rendered issue cards preview dropped PNGs from Markdown link marks"] = function()
   local placed = github_image.placements()
-  local issue = issue_picker_editor()
+  local url = "https://github.com/user-attachments/assets/4e882118-01ff-4269-8de7-d49347c15e60"
+  local issue = issue_picker_editor(function(request)
+    if request.spec.params.operation == "upload_image" then request:reply({ url = url }) end
+  end)
   open_issue_composer("A")
   local path = issue_image()
   vim.paste({ vim.uri_from_fname(path) }, -1)
   local uri = assert(buffer.text(0):match("forge%-image://%x+"))
   stub(require("forge.render.markdown_preview"), "request", function(id, _, _, receive)
-    receive({ generation = 2, link = { { target = "image", destination = uri } },
+    receive({ generation = 2, link = { { target = "image", destination = url } },
       block = { id = id, text = { "capture.png" }, metadata = { target = { {
         id = "image", range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 11 } },
       } } } } })
@@ -2515,9 +2642,7 @@ T["issue save uploads a dropped image before publishing the rewritten reply"] = 
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
   local path = issue_image()
-  local markdown = stage_issue_image(issue, path)
-  eq(#requests, 0)
-  vim.cmd.write()
+  local markdown = submit_issue_image(path)
   wait_until(function() return requests[1] end, "missing image upload")
   local params = requests[1].spec.params
   eq(params.operation, "upload_image")
@@ -2537,15 +2662,14 @@ T["a failed image upload leaves the issue reply editable without posting"] = fun
   local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
-  local markdown = stage_issue_image(issue, issue_image())
-  vim.cmd.write()
+  local markdown = submit_issue_image(issue_image())
   wait_until(function() return requests[1] end, "missing image upload")
   eq(requests[1].spec.params.operation, "upload_image")
   requests[1]:fail("Image rejected")
   wait_until(function() return table.concat(errors:messages(), "\n"):find("Image rejected", 1, true) end,
     "missing upload failure diagnostic")
-  eq(vim.bo[issue].modified, true)
-  open_issue_composer("E", markdown)
+  eq(vim.bo[issue].modified, false)
+  eq(vim.bo.modifiable, true)
   eq(buffer.text(0), markdown)
   keymap.invoke("<Esc>")
   isolation.drain_scheduled_work()
@@ -2556,8 +2680,7 @@ T["typing local image Markdown in an issue reply never uploads the file"] = func
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
   local markdown = "![manual](" .. issue_image() .. ")"
-  stage_issue_reply(issue, markdown)
-  vim.cmd.write()
+  submit_issue_reply(markdown)
   wait_until(function() return requests[1] end, "missing reply")
   local params = requests[1].spec.params
   eq({ params.operation, params.body }, { "reply", markdown })
@@ -2568,15 +2691,15 @@ T["a rejected issue reply reports the failure and keeps the editable draft"] = f
   local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
-  stage_issue_reply(issue, "Keep this text")
-  vim.cmd.write()
-  wait_until(function() return requests[1] end, "write did not publish the staged reply")
+  submit_issue_reply("Keep this text")
+  wait_until(function() return requests[1] end, "missing reply request")
   eq(requests[1].spec.params.operation, "reply")
   requests[1]:reply({ outcome = "rejected", diagnostic = "Permission denied" })
   wait_until(function() return table.concat(errors:messages(), "\n"):find("Permission denied", 1, true) end,
     "missing rejection diagnostic")
-  eq(vim.bo[issue].modified, true)
-  open_issue_composer("E", "Keep this text")
+  eq(vim.bo[issue].modified, false)
+  eq(vim.bo.filetype, "ForgeReviewCommentInput")
+  eq(vim.bo.modifiable, true)
   eq(buffer.lines(0), { "Keep this text" })
   keymap.invoke("<Esc>")
   eq(#requests, 1)
@@ -2586,7 +2709,7 @@ T["an uncertain issue reply stays visible and cannot be submitted twice"] = func
   local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
-  stage_issue_reply(issue, "Check delivery")
+  submit_issue_reply("Check delivery")
   keymap.invoke("<C-s>")
   wait_until(function() return requests[1] end, "missing reply request")
   eq(requests[1].spec.params.operation, "reply")
@@ -2626,36 +2749,80 @@ T["cancelling a choice popup resumes typing after the last character"] = functio
   eq(vim.api.nvim_get_current_line(), "@sam!")
 end
 
-T["issue assignee confirmation holds the whole write until accepted"] = function()
+T["issue assignee confirmation precedes replacement and immediate publication"] = function()
   local saves = {}
   local issue = issue_picker_editor(function(request) saves[#saves + 1] = request end,
     { assignees = { "keep", "remove", "new" } })
-  open_issue_field("Title:")
-  keymap.feed("A updated<Esc><CR>")
-  local row = open_issue_field("Assignees:")
-  keymap.feed("Aremove<Esc><CR>")
-  keymap.feed("ccnew<Esc><CR>")
+  local function propose()
+    local row = open_issue_field("Assignees:")
+    keymap.feed("Aremove<Esc><CR>")
+    keymap.feed("ccnew<Esc><CR>")
+    keymap.invoke("<C-s>")
+    wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing assignment confirmation")
+    assert(buffer.find_row(0, "Assign @new"))
+    assert(buffer.find_row(0, "Unassign @remove"))
+    eq(buffer.line(issue, row), "Assignees:   @keep, @remove")
+    eq(#saves, 0)
+    return row
+  end
+  local row = propose()
+  keymap.invoke("n")
+  eq(vim.api.nvim_get_current_buf(), issue)
   eq(buffer.line(issue, row), "Assignees:   @keep, @remove")
-  keymap.invoke("<C-s>")
-  eq(vim.api.nvim_get_current_buf(), issue)
-  eq(#saves, 0)
-  keymap.invoke("<C-s>")
-  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing Ctrl-s confirmation")
-  assert(buffer.find_row(0, "Assign @new"))
-  assert(buffer.find_row(0, "Unassign @remove"))
-  keymap.invoke("q")
-  eq(#saves, 0)
-  eq(vim.api.nvim_get_current_buf(), issue)
-  eq(buffer.line(issue, row), "Assignees:   @keep, @new")
-  vim.cmd.write()
-  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing write confirmation")
+  eq(vim.bo.modified, false)
+  propose()
   keymap.invoke("y")
-  wait_until(function() return #saves == 1 end, "confirmed issue was not saved")
-  eq(#saves[1].spec.params.capture, 2)
+  wait_until(function() return #saves == 1 end, "confirmed assignment was not saved")
+  eq(buffer.line(issue, row), "Assignees:   @keep, @new")
+  eq(#saves[1].spec.params.capture, 1)
+  eq(saves[1].spec.params.region, "assignees")
+end
+
+T["sync keeps issue Markdown rendered when a code line exceeds the thread width"] = function()
+  local function updated()
+    local snapshot = mock_client.recording("issue-thread.json")
+    for _, block in ipairs(snapshot.block) do
+      if block.id == "region:body" then
+        block.text = { "# Updated", "", "code" }
+        block.metadata.editable_region[1].range["end"] = { row = 2, column = 4 }
+      end
+    end
+    return snapshot
+  end
+  local issue = issue_picker_editor(function(request)
+    local params = request.spec.params
+    if params.operation == "snapshot" then
+      local snapshot = updated()
+      snapshot.document, snapshot.revision = params.document, 1
+      request:reply({ snapshot = snapshot, fields = {} })
+    else request:reply({ fields = {} }) end
+  end)
+  stub(require("forge.render.markdown_preview"), "request", function(id, source, width, receive)
+    local wide = string.rep("x", width.columns) .. "yz"
+    local rows = source:match("^# Updated") and { "Updated", "", wide } or { "Reply" }
+    local metadata = {}
+    if #rows == 3 then
+      metadata.target = { { id = "link", range = { start = { row = 2, column = #wide - 3 },
+        ["end"] = { row = 2, column = #wide } } } }
+    end
+    receive({ generation = 2, block = { id = id, text = rows, metadata = metadata },
+      link = { { target = "link", destination = "https://example.org" } } })
+  end)
+  vim.cmd.write()
+  wait_until(function() return buffer.find_row(issue, "Updated") end, "missing sync result")
+  isolation.drain_scheduled_work()
+  eq(buffer.find_row(issue, "# Updated"), nil)
+  local last = assert(buffer.find_row(issue, "yz"))
+  eq(buffer.line(issue, last), "yz")
+  local links = {}
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(issue, -1, 0, -1, { details = true })) do
+    if mark[4].url == "https://example.org" then links[#links + 1] = mark[4].end_col - mark[3] end
+  end
+  eq(links, { 1, 2 })
 end
 
 T["issue write shows the confirmed snapshot and clears modified"] = function()
-  local confirmed = "Accepted title"
+  local confirmed = "é100%   title 123456789"
   local issue = issue_picker_editor(function(request)
     local params = request.spec.params
     local fields = { { region = "title", revision = 1, sequence = 1, baseline = confirmed, dirty = false } }
@@ -2664,7 +2831,7 @@ T["issue write shows the confirmed snapshot and clears modified"] = function()
       snapshot.document, snapshot.revision = params.document, 1
       snapshot.block[1].text[1] = "Title:       " .. confirmed
       local title = snapshot.block[1].metadata.editable_region[1]
-      title.sequence, title.revision = 1, 1
+      title.sequence, title.revision, title.range["end"].column = 1, 1, #snapshot.block[1].text[1]
       request:reply({ snapshot = snapshot, fields = fields, fresh_required = false })
     else
       request:reply({ fields = fields, fresh_required = false })
@@ -2673,34 +2840,37 @@ T["issue write shows the confirmed snapshot and clears modified"] = function()
   open_issue_field("Title:")
   keymap.feed("ccProposed title<Esc><CR>")
   eq(buffer.line(issue, 1), "Title:       Proposed title")
-  vim.cmd.write()
+  eq(has_sync_marker(issue, 1), true)
   wait_until(function() return buffer.line(issue, 1) == "Title:       " .. confirmed end, "issue did not adopt the confirmed title")
+  eq(has_sync_marker(issue, 1), false)
   eq(vim.bo[issue].modified, false)
+  isolation.drain_scheduled_work()
+  local tabs = vim.api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true, maxwidth = 200 }).str
+  assert(tabs:find(" i:é100% title 1234 ", 1, true), tabs)
 end
 
-T["issue write captures several fields and retains a newer picker selection"] = function()
-  local saving
-  local issue = issue_picker_editor(function(request) saving = request end,
+T["an immediate issue write isolates a previously rejected field"] = function()
+  local requests = {}
+  notify.capture({ notifications = true })
+  local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end,
     { labels = { "bug", "docs, examples" }, milestone = { "v2.0", "v3.0" } })
   local row = open_issue_field("Labels:")
   keymap.feed("Adocs<Esc><CR>")
   keymap.invoke("<C-s>")
   eq(vim.api.nvim_win_get_cursor(0)[1], row)
   eq(buffer.line(issue, row), 'Labels:      bug, "docs, examples"')
+  eq(requests[1].spec.params.region, "labels")
+  requests[1]:fail("Update rejected")
+  isolation.drain_scheduled_work()
   local milestone = open_issue_field("Milestone:")
   keymap.feed("Av2<Esc><CR>")
   eq(buffer.line(issue, milestone), "Milestone:   v2.0")
-  vim.cmd.write()
-  wait_until(function() return saving end, "issue write was not dispatched")
-  local fields = saving.spec.params.capture
-  eq(#fields, 2)
-  eq({ fields[1].region, fields[1].text }, { "labels", 'bug, "docs, examples"' })
-  eq({ fields[2].region, fields[2].text }, { "milestone", "v2.0" })
-  open_issue_field("Milestone:")
-  keymap.feed("Av3<Esc><CR>")
-  saving:reply({ fields = fields, fresh_required = false })
+  local fields = requests[2].spec.params.capture
+  eq(#fields, 1)
+  eq({ fields[1].region, fields[1].text }, { "milestone", "v2.0" })
+  requests[2]:reply({ fields = { { region = "milestone", revision = 1, dirty = false } }, fresh_required = false })
   isolation.drain_scheduled_work()
-  eq(buffer.line(issue, milestone), "Milestone:   v3.0")
+  eq(buffer.line(issue, row), 'Labels:      bug, "docs, examples"')
   eq(vim.bo[issue].modified, true)
 end
 
@@ -2747,8 +2917,35 @@ T["issue picker buffer round trips through the URI used by Harper"] = function()
   wait_until(function() return not vim.api.nvim_buf_is_valid(issue) end, "issue did not close")
 end
 
+T["narrow issue previews keep project fields inline above the Markdown conversation"] = function()
+  local host, github, item = github_picker()
+  mock_issue_markdown()
+  vim.o.columns = 70
+  item.kind = "issue"
+  host:defer(github.issue_document)
+  local origin = vim.api.nvim_get_current_win()
+  subject_picker(item, require("github.picker_preview").new(origin, { origin }, vim.fn.getcwd()))
+  local snapshot = mock_client.recording("issue-preview.json")
+  local request = host:take(github.issue_document)
+  snapshot.document = request.spec.params.document
+  request:reply(snapshot)
+  host:take(github.issue_document):reply({ content_id = "issue-7", projects = issue_projects() })
+  isolation.drain_scheduled_work()
+  local preview = assert(preview_buffer("Original title"))
+  eq(preview_buffer("Projects", "ForgeGithubSidebarPreview"), nil)
+  local window = vim.fn.bufwinid(preview)
+  vim.cmd.redraw()
+  eq(vim.fn.screenpos(window, assert(buffer.find_row(preview, "Status:")), 1).row,
+    vim.fn.screenpos(window, 1, 1).row + 1)
+  local row = assert(buffer.find_row(preview, "Roadmap"))
+  assert(buffer.line(preview, row + 1):find("Normal"))
+  assert(buffer.find_row(preview, "See the follow-up") > row)
+  eq(issue_frame(preview)["╭─"], " author · September 7, 2026 ")
+end
+
 T["GitHub issue picker rejects a stale document after changing selection"] = function()
   local host, github, first = github_picker()
+  mock_issue_markdown()
   local index = require("github.issue_index")
   first.kind, first.labels = "issue", { "defect" }
   local second = vim.tbl_extend("force", first, { number = 8, title = "Second issue" })
@@ -2774,10 +2971,13 @@ T["GitHub issue picker rejects a stale document after changing selection"] = fun
   earlier:fail("Stale issue document")
   wait_until(function() return preview_buffer("Original title") end, "selected issue preview did not render")
   local preview = preview_buffer("Original title")
-  eq(buffer.find_row(preview, "Comments (1):") ~= nil, true)
-  eq(buffer.find_row(preview, "reviewer September 8, 2026  See the") ~= nil, true)
-  eq(buffer.find_row(preview, "See the follow-up for details"), nil)
-  eq(host:take(require("forge.rpc").markdown_source_style).spec.params.source, "exact\r\nbody\n")
+  isolation.drain_scheduled_work()
+  local frame = issue_frame(preview)
+  eq(frame["╭─"], " author · September 7, 2026 ")
+  eq(frame["├─"], " reviewer · September 8, 2026 ")
+  eq(frame[assert(buffer.find_row(preview, "See the follow-up for details"))], "│ ")
+  eq(buffer.find_row(preview, "exact") ~= nil, true)
+  eq(vim.bo[preview].readonly, true)
   eq(vim.bo[preview].modifiable, false)
   eq(preview_buffer("Stale issue document"), nil)
 end

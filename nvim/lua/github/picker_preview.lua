@@ -1,12 +1,18 @@
 local buffer = require("forge.buffer")
 local input = require("forge.input")
-local markdown = require("forge.description_markdown")
+local field_editor = require("github.field_editor")
 local layout = require("forge.views.picker.layout")
 local sidebar = require("github.sidebar")
 
 local M = {}
 
----@alias GithubPickerPublish fun(snapshot:ForgeGithubBufferSnapshot?, failure?:string, ready?:fun())
+---@alias GithubPickerPublish fun(delivery:ForgeGithubReviewMaterialization|{snapshot:ForgeGithubBufferSnapshot}?, failure?:string, ready?:fun())
+
+---@class GithubPickerTarget
+---@field item GithubSubject
+---@field repository ForgeGithubRepositoryId
+---@field directory string
+---@field number integer
 
 ---@class GithubPickerPreview
 ---@field select fun(item:GithubSubject?, height:integer)
@@ -27,6 +33,7 @@ end
 ---@return GithubPickerPreview
 function M.new(origin, windows, cwd)
   local preview = {}
+  local issue_columns = require("github.issue_document").columns(origin)
   local window, geometry, selected, displayed, metadata
 
   local function close_metadata()
@@ -36,9 +43,12 @@ function M.new(origin, windows, cwd)
 
   local function release(request)
     if not request then return end
+    request.active = false
     if request.close then request.close() end
     if request.view then input.close(request.view) end
-    markdown.detach(request.markdown)
+    require("forge.description_markdown").detach(request.markdown)
+    if request.thread then require("github.issue_thread").detach(request) end
+    if request.local_comment_view then require("forge.review_comments").detach(request) end
     if request.replica then buffer.close(request.replica) end
   end
 
@@ -60,22 +70,24 @@ function M.new(origin, windows, cwd)
       relative = "editor", row = bounds.top, col = bounds.left, width = bounds.width - columns,
       height = height, style = "minimal", border = "none", focusable = false, mouse = false, zindex = 60,
     }
-    local resized = not geometry or geometry.width ~= next_geometry.width
     if columns == 0 then
       close_metadata()
     else
       local config = vim.tbl_extend("force", next_geometry, { width = columns, col = bounds.left + bounds.width - columns })
+      -- Match the single blank separator between the document and its split.
+      next_geometry.width = next_geometry.width - 1
+      next_geometry.border = { "", "", "", { " ", "Normal" }, "", "", "", "" }
       if metadata and vim.api.nvim_win_is_valid(metadata) then
         vim.api.nvim_win_set_config(metadata, config)
       else
         metadata = vim.api.nvim_win_call(origin, function()
           return vim.api.nvim_open_win(message_buffer(""), false, config)
         end)
-        vim.bo[vim.api.nvim_win_get_buf(metadata)].filetype = "ForgeGithubSidebarPreview"
         vim.wo[metadata].winhighlight = "NormalFloat:Normal"
-        vim.wo[metadata].wrap, vim.wo[metadata].linebreak = true, true
       end
     end
+    local resized = not geometry or geometry.width ~= next_geometry.width
+      or not vim.deep_equal(geometry.border, next_geometry.border)
     if window and vim.api.nvim_win_is_valid(window) then
       if not vim.deep_equal(geometry, next_geometry) then
         geometry = next_geometry
@@ -92,7 +104,9 @@ function M.new(origin, windows, cwd)
     end
 
     local previous = selected
-    local request = { item = item }
+    if previous then previous.active = false end
+    local request = { item = item, active = true, directory = cwd, window = window, number = item.number,
+      mode = item.kind == "pr" and "overview" or nil }
     selected = request
     if previous ~= displayed then
       release(previous)
@@ -101,6 +115,9 @@ function M.new(origin, windows, cwd)
     end
     local function current()
       return selected == request and vim.api.nvim_win_is_valid(window)
+    end
+    function request.notice(message)
+      if current() then vim.notify(message, vim.log.levels.ERROR, { title = "GitHub preview" }) end
     end
     local function fail(message)
       if not current() then return end
@@ -115,49 +132,68 @@ function M.new(origin, windows, cwd)
       displayed = request
     end
 
-    local function mount(replica)
-      if metadata then sidebar.preview(metadata, replica) end
+    local function mount(delivery)
+      local replica = request.replica
+      if not request.view then
+        vim.api.nvim_win_set_buf(window, replica.buffer)
+        release(displayed)
+        displayed = request
+        if metadata then sidebar.preview(request, metadata) end
+        if item.kind == "pr" then
+          request.view = require("forge.review_document").open_view(request)
+        else
+          request.columns = issue_columns
+          request.view = require("github.issue_document").present(request, window)
+        end
+      end
+      if item.kind == "pr" then
+        request.fields = delivery.field
+        require("forge.review_document").present(request, delivery)
+      end
+      if not request.projects then field_editor.load_projects(request) end
+      sidebar.refresh(request)
       vim.bo[replica.buffer].modifiable = false
       vim.bo[replica.buffer].readonly = true
-      if request.view then
-        markdown.refresh(request.markdown)
-        return
-      end
-      request.markdown = markdown.attach_snapshot(replica)
-      vim.api.nvim_win_set_buf(window, replica.buffer)
-      release(displayed)
-      displayed = request
-      request.view = input.open(replica, window, { margin = 0, conceal = { level = 2, cursor = "nvic" } })
-      if item.kind == "issue" then
-        vim.wo[window].breakindent = true
-        require("github.issue_gutter").refresh(replica)
+    end
+
+    local function apply(delivery, done)
+      if request.local_comment_view then
+        done(require("forge.review_comments").apply_snapshot(request, delivery))
+      else
+        request.replica.source_projected = delivery.comment ~= nil
+        buffer.apply_async(request.replica, delivery.snapshot, current, done)
       end
     end
 
     ---@type GithubPickerPublish
-    local function publish(snapshot, failure, ready)
+    local function publish(delivery, failure, ready)
       if not current() then return end
-      if not snapshot then fail(failure or "GitHub preview unavailable") return end
+      if not delivery then fail(failure or "GitHub preview unavailable") return end
       if not request.replica then
-        request.replica = buffer.open(snapshot.document, {
+        request.document = delivery.snapshot.document
+        request.replica = buffer.open(request.document, {
           filetype = item.kind == "issue" and "ForgeGithubIssuePreview" or "forge",
+          notice = request.notice,
         })
       end
-      buffer.apply_async(request.replica, snapshot, current, function(result)
+      apply(delivery, function(result)
         if not current() then return end
         if result.kind ~= "Applied" then fail(result.diagnostic or result.reason or result.kind) return end
-        mount(request.replica)
+        mount(delivery)
         if ready and current() then ready() end
       end)
     end
 
     local function load()
       if not current() then return end
+      request.repository = require("github.subject").repository(item)
+      if not request.repository then fail("GitHub repository must use owner/repo") return end
+      request.hostname = request.repository.hostname
       local width = require("forge.width").capture(window)
       if item.kind == "pr" then
-        request.close = require("forge.review_document").picker_preview(item, cwd, width, current, publish)
+        request.close = require("forge.review_document").picker_preview(request, width, current, publish)
       else
-        require("github.issue_document").picker_preview(item, width, publish)
+        require("github.issue_document").picker_preview(request, width, publish)
       end
     end
     -- Coalesce repeated movements before opening another remote document.

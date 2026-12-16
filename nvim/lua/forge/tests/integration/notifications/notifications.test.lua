@@ -27,7 +27,7 @@ local function inbox()
   host:defer(github.notification_list)
   host:defer(github.issue_document)
   host:defer(github.review_document_open)
-  host:defer(require("forge.rpc").markdown_source_style)
+  host:defer(require("forge.rpc").markdown_preview)
   host:handle(github.notification_action, function(request)
     if request.spec.params.action == "count" then request:reply({ comments = 17 }) return end
     writes[#writes + 1] = request.spec.params
@@ -89,7 +89,8 @@ T["notification tabs preview the subject without reading and route both open com
   eq(preview.spec.params.operation, "preview")
   snapshot.document = preview.spec.params.document
   preview:reply(snapshot)
-  state.host:take(require("forge.rpc").markdown_source_style)
+  eq(state.host:take(require("forge.rpc").markdown_preview).spec.params.source, "exact\r\nbody\n")
+  eq(state.host:take(state.github.issue_document).spec.params.operation, "projects")
   eq(buffer.text(state.list):match("●.-#7%s+Fix cursor position%s+Mentioned%s+17") ~= nil, true)
   eq(buffer.find_row(state.list, "Review this change"), nil)
   keymap.invoke("<S-CR>")

@@ -53,10 +53,17 @@ by URL. Each scope keeps its search and selected item as rows arrive.
 and width changes supersede pending replies. The existing document stays visible
 until the next snapshot is ready. The host's `github.issue.document` preview
 operation reads cached issue details matching the row's update time or refreshes
-them remotely. It renders a complete issue at the preview width without taking
-an editor lease or running draft recovery. PRs use the [Overview renderer](pull-request-review.md#review-documents).
+them remotely. It returns the same Markdown source blocks as an open issue
+without taking an editor lease or running draft recovery. Issue previews use
+the editor's thread renderer. PR previews pass the header and subsequent
+sections through the [Overview renderer](pull-request-review.md#review-documents).
+The picker supplies a read-only buffer and owns the two nonfocusable windows.
+Both renderers project the same fields and load projects for the selected
+subject. A new selection retires the previous project's pending updates.
 
 ## Issue details and metadata
+
+The shared comment renderer wraps individual oversized Markdown rows within the card. Each fragment retains its source byte interval so link targets and highlights remain aligned across line breaks. The field editor uses virtual asterisks for unsynced values and messages so the marker never enters the Markdown or the save capture.
 
 `forge-github-issues` owns issue edits, refresh and restoration. It schedules presentation work on the host's shared analysis pool and renders Markdown through `forge-markdown`. Issues and pull requests share the field revision, merge and save rules in `forge_buffer::edit` and the activity timestamps in `forge_buffer::presentation_time`.
 
@@ -64,15 +71,19 @@ an editor lease or running draft recovery. PRs use the [Overview renderer](pull-
 
 `github.document_window` mounts issues and PRs in a separate tab when the originating window has `winfixbuf` set. On close it releases that tab if the document still occupies its only window.
 
-The [metadata sidebar](../../../lua/github/sidebar.lua) projects the header beside the title and conversation. The document retains the canonical rows and edit anchors. Line conceal hides those rows while the split is visible. Sidebar actions use the same field pickers, staged values and save commands as the main document. Picker previews project snapshot fields into a non-focusable window and measure Markdown at the remaining width. GitHub thread cards use the full text width after gutters and indentation.
+The [metadata sidebar](../../../lua/github/sidebar.lua) projects the header beside the title and conversation. The document retains the canonical rows and edit anchors. Both layouts hide Repo and Author. The reviewer picker still reads the PR author from the source. Line conceal hides the remaining metadata rows in the main window while the split is visible. Sidebar actions use the same field pickers, staged values and save commands as the main document. Picker previews project snapshot fields into a non-focusable window and measure Markdown at the remaining width. GitHub thread cards use the full text width after gutters and indentation.
 
 The issue buffer `Issue:///<document>` uses `acwrite`, so `:write` produces an explicit field capture. Initial rendering marks the buffer modified only for dirty fields or restored edits. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
 
 After an issue save, the snapshot request returns the same envelope as opening an issue. The editor applies its nested snapshot and adopts the accompanying fields and recovery state only when the snapshot applies. In PR buffers, comment cards delegate editability and the modified flag to the document so a clean comment cannot clear a pending header edit.
 
-The issue editor projects the original Markdown through `forge.draft_comments` as one thread. The description owns the root. Published replies and draft replies share that root and use Forge Markdown previews at the card width. Before applying native updates, `github.issue_thread` restores the source rows and their original body range. Picker previews retain their independent compact layout.
+The issue editor projects the original Markdown through `forge.draft_comments` as one thread. The description owns the root. Published replies and draft replies share that root and use Forge Markdown previews at the card width. Before applying native updates, `github.issue_thread` restores the source rows and their original body range.
 
-The shared comment composer stages body edits through the document's edit sequence and holds unsent replies and edited comments in the buffer owner. Saving sends each captured comment through `github.issue.document` only after field saves succeed. Each confirmed comment leaves the local queue. Rejection keeps the draft and unknown delivery blocks automatic replay. The GitHub recovery journal records each submitted comment mutation.
+The issue editor keeps independent fold choices for the description and each reply across projection changes. Published replies use the GitHub comment ID so inserting another reply keeps the same messages folded.
+
+The issue composer submits the description as a single body edit and publishes each reply or comment edit through `github.issue.document`. It waits for confirmation before closing. Rejection leaves the draft open. An unknown delivery retains a marked card and blocks automatic replay. The GitHub recovery journal records each submitted comment mutation.
+
+For new issue and PR conversation comments, `github.conversation` reads the parent node and latest comment through `conversation_head` when the composer opens and again on confirmation. It compares comment identities and creation times so an edit or deletion exposing an older comment does not trigger a warning. Distinct IDs in the same second prompt conservatively. Declining restores editability in the original composer. Accepting checks the new baseline again, including after uploads. The last read and the GitHub write are separate requests.
 
 Issue cards use a flush-left frame and a heading with the author and relative creation time. Only GitHub's `lastEditedAt` marks a message edited. A viewer-owned comment carries its REST ID in the browse target so local edits follow the same message across refreshes. The service verifies ownership against the displayed issue and the remote adapter rechecks the parent and actor before writing.
 
@@ -84,7 +95,7 @@ Input pickers store local pin markers under `forge/input-picker` in Neovim's sta
 
 `github.field_editor` resolves a picker by the header row in issues and PR Overview. The host renders the label and padding as real text. Only the value range participates in draft capture. The native change observer accepts replacements there from the picker and draft restoration. Descriptions and comments keep their native Markdown editing guards.
 
-`github.field_picker` chooses a `text`, `single_select` or `multi_select` subtype for the shared `forge.shared.input_picker`. The picker owns a scratch search line and renders filtered choices as virtual lines. It keeps the selection independent of the filtered results. Status uses local options. Repository choices arrive through `github.issue.document`. Applying a selection checks the originating document, window and range before staging the value. The document still owns confirmation and saving.
+`github.field_picker` chooses a `text`, `single_select` or `multi_select` subtype for the shared `forge.shared.input_picker`. The picker owns a scratch search line and renders filtered choices as virtual lines. It keeps the selection independent of the filtered results. Status uses local options. Repository choices arrive through `github.issue.document`. Applying a selection checks the originating document, window and range. Assignee and reviewer changes require confirmation before replacing the value. The document immediately submits the selected region with exactly one matching capture. Omitting the region on explicit document save includes pending fields. Project pickers submit only their changed memberships or field and retain failures for explicit retry.
 
 The host checks submitted fields against a fresh GitHub observation. It merges label and assignee changes by identity, rejects conflicting scalar changes and resolves milestone and branch names before dispatch. The remote queue retains the captured baseline and desired value for reconciliation. A confirmed issue write invalidates its in-memory detail and requests a fresh repository list.
 

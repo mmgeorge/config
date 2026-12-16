@@ -59,6 +59,13 @@ pub enum ReviewMode {
     Batched,
 }
 
+/// Choose the fields that may enter a single remote mutation.
+pub(crate) enum SaveGroup {
+    Header,
+    Reviewers,
+    Field(RegionEdit),
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewVerdict {
@@ -405,7 +412,7 @@ impl ReviewDocument {
     pub(crate) fn begin_save(
         &mut self,
         operation_id: String,
-        reviewers: bool,
+        group: SaveGroup,
     ) -> Result<Option<ReviewMutation>> {
         ensure!(
             self.mode == ReviewMode::Overview,
@@ -418,7 +425,7 @@ impl ReviewDocument {
                 && self.restored_uncertain_comment.is_empty(),
             "review save outcome requires reconciliation"
         );
-        let (mutation, regions) = if reviewers {
+        let (mutation, regions) = if matches!(group, SaveGroup::Reviewers) {
             if !self.reviewers_loaded {
                 return Ok(None);
             }
@@ -435,12 +442,23 @@ impl ReviewDocument {
                 return Ok(None);
             };
             (mutation, vec![RegionId("reviewers".into())])
-        } else if self.metadata_dirty()? {
-            ensure!(self.metadata_loaded, "refresh PR metadata before saving");
+        } else if matches!(group, SaveGroup::Field(_)) || self.metadata_dirty()? {
+            let selected = if let SaveGroup::Field(edit) = group {
+                // Accept and freeze the submitted text under the same document lock.
+                let region = edit.region.clone();
+                self.capture_draft(vec![edit])?;
+                Some(region)
+            } else {
+                ensure!(self.metadata_loaded, "refresh PR metadata before saving");
+                None
+            };
             let mut edit =
                 forge_github::header::HeaderEdit::pull_request(self.target.node_id.clone());
             let mut regions = Vec::new();
             for name in ["title", "body"].into_iter().chain(METADATA) {
+                if selected.as_ref().is_some_and(|region| region.0 != name) {
+                    continue;
+                }
                 let region = RegionId(name.into());
                 let field = self.edits.snapshot(&region)?;
                 if field.dirty {

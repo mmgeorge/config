@@ -1,4 +1,5 @@
 local comments = require("forge.draft_comments")
+local document_buffer = require("forge.buffer")
 local editable = require("forge.editable")
 local field_editor = require("github.field_editor")
 local composer = require("forge.shared.comment_input")
@@ -19,14 +20,15 @@ function M.attach(state, sync)
   local buffer = replica.buffer
   local native = replica.editable.native
   local heading = replica.block["issue:body-heading"] and "issue:body-heading" or "issue:author"
-  if not replica.block[heading] or not native.anchor.body or state.thread then return end
+  if not replica.block[heading] or state.thread then return end
+  local body = native and native.anchor.body or document_buffer.region_anchor(replica, "body")
+  if not body then return end
   local _, start = replica.sequence:position("issue:body-gap")
   local source = start + 1
   local tail = vim.api.nvim_buf_get_lines(buffer, start, -1, true)
-  local body = native.anchor.body
   local function source_text(id)
     local _, row = replica.sequence:position(id)
-    row = require("forge.buffer").physical_row(replica, row)
+    row = document_buffer.physical_row(replica, row)
     return table.concat(vim.api.nvim_buf_get_lines(buffer, row, row + replica.block[id].row_count, true), "\n")
   end
   local root = message("body", source_text(heading):gsub("^@", ""), table.concat(vim.api.nvim_buf_get_text(buffer,
@@ -66,7 +68,7 @@ function M.attach(state, sync)
   end
   local thread = { root = root, source = source, tail = tail, body = body }
   state.thread = thread
-  native.anchor.body = nil
+  if native then native.anchor.body = nil end
   local function rows()
     local result = {}
     for line, text in ipairs(vim.api.nvim_buf_get_lines(buffer, 0, start, true)) do
@@ -77,18 +79,21 @@ function M.attach(state, sync)
     return result
   end
   thread.view = comments.attach(buffer, state.window, {}, messages, {
-    source_provider = rows, popup_input = true, markdown = true, folded_thread = state.thread_folds,
-    standalone = true, full_width = true,
+    source_provider = rows, popup_input = true, markdown = true, folded_message = state.message_folds,
+    message_fold_key = function(item)
+      return item.comment_id and "comment:" .. item.comment_id or item.id
+    end,
+    standalone = true, full_width = true, readonly = not native,
     before_render = function() editable.applying(replica.editable, true) end,
     after_render = function()
       editable.applying(replica.editable, false)
       replica.changedtick = vim.api.nvim_buf_get_changedtick(buffer)
       if state.staged_images then require("github.image_preview").refresh(buffer) end
     end,
-    sync_editability = function()
+    sync_editability = native and function()
       vim.bo[buffer].modifiable = false
       sync(state)
-    end,
+    end or nil,
   })
 end
 
@@ -96,11 +101,12 @@ end
 function M.detach(state)
   local thread = state.thread
   if not thread then return end
-  state.thread, state.thread_folds = nil, thread.view.folded_thread
+  state.thread, state.message_folds = nil, thread.view.folded_message
   local replica = state.replica
   local buffer = replica.buffer
   local modified = vim.bo[buffer].modified
   comments.detach(buffer, false)
+  if not replica.editable.native then return end
   editable.applying(replica.editable, true)
   vim.bo[buffer].modifiable = true
   vim.api.nvim_buf_set_lines(buffer, thread.source - 1, -1, true, thread.tail)
@@ -172,38 +178,55 @@ function M.compose(state, editing)
   local target = comments.input_target(buffer, nil, true)
   if not target then return end
   local title = item == thread.root and "Edit issue description" or item and "Edit issue reply" or "Issue reply"
+  local function valid()
+    return state.active and state.thread == thread and not state.host_lost
+  end
+  local function publish(text, _, done)
+    if not valid() or state.saving or state.refreshing or state.project_saving or state.fresh_required
+      or state.resolving or M.dirty(state) then
+      return done("Finish the pending issue update or recovery before posting.")
+    end
+    local reply = item
+    if reply then
+      reply.original_body, reply.original_heading = reply.body, reply.heading
+      reply.body = text
+    else
+      reply = message(vim.text.hexencode(assert(vim.uv.random(16))), "You · Draft", text, thread.source)
+      reply.local_reply = true
+    end
+    reply.posting = true
+    table.insert(state.replies, reply)
+    if item then comments.update(buffer, {}) else comments.add(buffer, reply, false) end
+    state.publish_reply(reply, done)
+  end
+  local confirm
+  if not item then
+    confirm = require("github.conversation").confirmation(state, publish)
+  else
+    confirm = function(draft, done)
+      if item == thread.root then
+        if item.body ~= draft.text or (state.unsynced or {}).body then
+          editable.record(state.replica.editable, "body", vim.split(draft.text, "\n", { plain = true }))
+          item.body = draft.text
+          comments.update(buffer, {})
+        end
+        state.save_field("body", done)
+      elseif item.body == draft.text then
+        done()
+      else
+        require("github.images").prepare(state, { draft.text }, function(texts, failure)
+          if not texts then return done(failure) end
+          publish(texts[1], nil, done)
+        end)
+      end
+    end
+  end
   composer.open(target, false, function() end, nil, {
     plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = title,
     source_caption = not vim.fn.mode():match("^[vV]") and title or nil,
     save_view = "github", save_action = "sync", initial_text = item and item.body,
-    is_current = function() return state.active and state.thread == thread end,
-    confirm = function(draft, done)
-      if item then
-        if item == thread.root and item.body ~= draft.text then
-          editable.record(state.replica.editable, "body", vim.split(draft.text, "\n", { plain = true }))
-        elseif item.comment_id and item.body ~= draft.text then
-          if not item.original_body then
-            item.original_body, item.original_heading = item.body, item.heading
-            item.heading = item.heading .. " · Draft"
-            table.insert(state.replies, item)
-          elseif item.original_body == draft.text then
-            M.remove(state, item)
-            done()
-            return
-          end
-        end
-        item.body = draft.text
-        comments.update(buffer, {})
-      else
-        local id = vim.text.hexencode(assert(vim.uv.random(16)))
-        local reply = message(id, "You · Draft", draft.text, thread.source)
-        reply.local_reply = true
-        table.insert(state.replies, reply)
-        comments.add(buffer, reply, false)
-      end
-      vim.bo[buffer].modified = M.dirty(state) or field_editor.dirty(state)
-      done()
-    end,
+    confirm_label = item and "Save changes to GitHub" or "Post comment to GitHub",
+    is_current = valid, confirm = confirm,
   })
 end
 

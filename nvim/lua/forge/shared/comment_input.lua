@@ -15,7 +15,8 @@ local prompt = require("forge.shared.prompt")
 ---@field discussion_quote? string[] Selected discussion text to prefill as a Markdown quote.
 ---@field discussion_sent? fun(sent?: ForgePromptDraft)
 ---@field prepare_send? fun(done: fun(failure?: string)) Capture the reviewed source before first submission.
----@field confirm? fun(draft: ForgePromptDraft, done: fun(failure?: string))
+---@field confirm? fun(draft: ForgePromptDraft, done: fun(failure?: string, keep_open?: boolean))
+---@field confirm_label? string
 ---@field plain? boolean Edit GitHub comment text without agent prompt commands.
 ---@field image_document? table Owner of dropped GitHub images.
 ---@field initial_text? string
@@ -132,11 +133,11 @@ function M.open(target, question, save, harness, options)
     if options.confirm and submit then
       confirming = true
       vim.bo[buf].modifiable = false
-      options.confirm(draft, function(failure)
+      options.confirm(draft, function(failure, keep_open)
         confirming = false
-        if failure then
+        if failure or keep_open then
           if vim.api.nvim_buf_is_valid(buf) then vim.bo[buf].modifiable = true end
-          require("forge.infra.notifications").error(failure, heading)
+          if failure then require("forge.infra.notifications").error(failure, heading) end
         elseif vim.api.nvim_win_is_valid(win) then
           popup.close(win)
         end
@@ -163,7 +164,8 @@ function M.open(target, question, save, harness, options)
   vim.bo[buf].buftype = "acwrite"
   vim.api.nvim_buf_set_name(buf, (options.session_model and "DiffQuestion://" or "PlanComment://") .. buf)
   vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = function() finish(true) end })
-  local confirm_label = options.plain and "Save GitHub review draft" or options.session_model and "Request changes" or "Save plan feedback"
+  local confirm_label = options.confirm_label or options.plain and "Save GitHub review draft"
+    or options.session_model and "Request changes" or "Save plan feedback"
   for _, key in ipairs(require("forge.shared.keymaps").view_keys_for(options.save_view or "plan_review", options.save_action or "save")) do
     vim.keymap.set({ "n", "i" }, key, function() finish(true) end, { buffer = buf,
       desc = discussion and "Send discussion prompt and close" or confirm_label })

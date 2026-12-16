@@ -6,6 +6,7 @@ local keymaps = require("forge.shared.keymaps")
 local specs = require("forge.shared.command_specs")
 local M = {}
 local namespace = vim.api.nvim_create_namespace("ForgeGithubFields")
+---@type table<integer, GithubFieldDocument>
 local editors = {}
 
 ---@class GithubFieldDocument
@@ -14,8 +15,17 @@ local editors = {}
 ---@field actor? string
 ---@field group integer
 ---@field saving? boolean|table
+---@field save_field fun(region: string, done?: fun(failure?: string)) Save one field after confirmation.
 ---@field save_pending? table
 ---@field pending_operation? table
+---@field comment_running? boolean
+---@field lifecycle_running? boolean
+---@field submission_running? boolean
+---@field save_recovering? boolean
+---@field rebinding? boolean
+---@field host_lost? boolean
+---@field refreshing? boolean
+---@field resolving? boolean
 ---@field fields? table[]
 ---@field number integer
 ---@field active boolean
@@ -41,8 +51,14 @@ function M.project_rows(document, rows, parent)
   for index, row in ipairs(rows) do
     local id = row.block or document.replica.sequence:at(index - 1).id
     header[index] = sidebar.field(id)
+    local region = header[index].region
+    if region and not document.replica.editable.native then
+      local anchor = require("forge.buffer").region_anchor(document.replica, region)
+      header[index].column = anchor and anchor.start.column
+    end
   end
-  for _, field in ipairs(projects.rows(document)) do
+  local project_fields = document.mode == "batched" and {} or projects.rows(document)
+  for _, field in ipairs(project_fields) do
     local row = #rows
     if field.column then document.project_rows[row] = field end
     local column = field.column or #field.text
@@ -74,15 +90,19 @@ function M.load_projects(document)
   end)
 end
 
+local function busy(document)
+  return document.saving or document.project_saving or document.pending_operation
+    or document.confirming or document.comment_running or document.lifecycle_running or document.submission_running
+    or document.save_recovering or document.rebinding
+end
+
 function M.save_projects(document, done)
   if not projects.dirty(document) then return false end
-  if document.saving or document.pending_operation or document.project_saving then
+  if busy(document) then
     document.notice("Wait for the current save to finish")
     return true
   end
-  document.project_saving = true
   projects.save(document, function(success)
-    document.project_saving = nil
     if document.active then done(success) end
   end)
   return true
@@ -99,6 +119,36 @@ end
 local function value(buffer, anchor)
   return vim.api.nvim_buf_get_text(buffer, anchor.start.row, anchor.start.column,
     anchor.finish.row, anchor.finish.column, {})[1]
+end
+
+---Resolve a document from either pane without registering picker previews.
+---@param buffer integer
+---@return GithubFieldDocument?
+function M.document_for(buffer)
+  if editors[buffer] then return editors[buffer] end
+  if vim.bo[buffer].filetype == "ForgeGithubSidebar" then
+    for _, document in pairs(editors) do
+      if document.sidebar and document.sidebar.buffer == buffer then return document end
+    end
+  end
+end
+
+---@param document GithubFieldDocument
+---@return string
+function M.title(document)
+  local replica = document.replica
+  local native = replica.editable.native
+  local anchor = native and native.anchor.title
+  if anchor and vim.api.nvim_buf_is_loaded(replica.buffer) then
+    local start = anchor.start
+    local row = vim.api.nvim_buf_get_lines(replica.buffer, start.row, start.row + 1, false)[1]
+    if row then return row:sub(start.column + 1) end
+  end
+  -- Review mode can show the diff without an editable title.
+  for _, field in ipairs(document.fields or {}) do
+    if field.region == "title" then return field.text or field.baseline end
+  end
+  return document.number and "#" .. document.number or "[untitled]"
 end
 
 ---Stage a picker result or restore a captured draft through the native change observer.
@@ -306,11 +356,18 @@ local function normal_keys(buffer, state, map)
   end
 end
 
+local function can_pick(document)
+  if busy(document) or document.save_pending or document.host_lost or document.refreshing or document.resolving then
+    document.notice("Wait for GitHub to finish the current operation before editing this field.")
+    return false
+  end
+  return true
+end
+
 ---Resolve the entire row, including the label and padding before an empty value.
 ---@param document GithubFieldDocument
 ---@return boolean
 function M.pick(document)
-  if document.project_saving then return true end
   local replica = document.replica
   local state = replica.editable
   if not state.native or state.fault or state.native.rejecting then return false end
@@ -327,31 +384,45 @@ function M.pick(document)
   end
   local project = document.project_rows and document.project_rows[row]
   if project then
-    projects.pick(document, project.id, position or { row = row, column = project.column })
+    if not can_pick(document) then return true end
+    projects.pick(document, project.id, position or { row = row, column = project.column }, function()
+      return document.replica == replica and can_pick(document) and M.can_save(document, project.id)
+    end)
     return true
   end
   for region, anchor in pairs(state.native.anchor) do
     if picker.supports(region) and anchor.start.row == row then
+      if not can_pick(document) then return true end
       local original = value(replica.buffer, anchor)
       local entry = state.region[region]
-      picker.open(document, region, position or anchor.start, original, function(text)
-        if text == original then return end
-        if not document.active or document.replica ~= replica or not state.native or state.fault
-          or state.native.rejecting or state.region[region] ~= entry or state.native.anchor[region] ~= anchor
+      local function current()
+        if not document.active or document.replica ~= replica or replica.editable ~= state
+          or not state.native or state.region[region] ~= entry or state.native.anchor[region] ~= anchor
           or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_get_current_buf() ~= buffer
           or value(replica.buffer, anchor) ~= original then
           warn("Field changed. Open the picker again.")
-          return
+          return false
         end
+        return can_pick(document) and M.can_save(document, region)
+      end
+      picker.open(document, region, position or anchor.start, original, function(text)
+        if text == original or not current() then return end
         if text:find("[\r\n]") or region == "title" and vim.trim(text) == "" then
           warn("Enter a valid single-line value")
           return
         end
-        local view = vim.fn.winsaveview()
-        M.replace(state, region, { text })
-        vim.fn.winrestview(view)
-        vim.bo[replica.buffer].modified = M.dirty(document) or document.replies ~= nil and #document.replies > 0
-        sidebar.schedule(document)
+        local function apply()
+          local view = vim.fn.winsaveview()
+          M.replace(state, region, { text })
+          vim.fn.winrestview(view)
+          vim.bo[replica.buffer].modified = M.dirty(document) or document.replies ~= nil and #document.replies > 0
+          sidebar.schedule(document)
+          if not state.fault and not state.native.rejecting then document.save_field(region) end
+        end
+        -- Confirm before staging so declining cannot leave a publishable draft.
+        if not M.confirm(document, function() if current() then apply() end end, { region = region, text = text }) then
+          apply()
+        end
       end)
       return true
     end
@@ -361,8 +432,9 @@ end
 
 ---Check a write against the current attachment, including queued paste and repair.
 ---@param document GithubFieldDocument
+---@param selected? string Validate only this field for a picker write.
 ---@return boolean
-function M.can_save(document)
+function M.can_save(document, selected)
   if document.project_saving then return false end
   local state = document.replica.editable
   if state.fault or not state.native or state.native.rejecting or state.policy and state.policy.pasting then
@@ -370,7 +442,7 @@ function M.can_save(document)
     return false
   end
   for region, field in pairs(state.region) do
-    if field.pending and (region == "title" or region == "status" or region == "base")
+    if (not selected or selected == region) and field.pending and (region == "title" or region == "status" or region == "base")
       and vim.trim(field.pending.text[1] or "") == "" then
       warn(region .. " cannot be blank")
       return false
@@ -394,11 +466,13 @@ local function differences(lines, action, desired, previous)
   end
 end
 
----Confirm membership changes once for the complete write, including retrying a rejected draft.
+---Confirm a proposed picker change or all pending assignments on explicit sync.
 ---@param document GithubFieldDocument
 ---@param proceed fun()
+---@param proposal? {region: string, text: string}
 ---@return boolean prompted
-function M.confirm(document, proceed)
+function M.confirm(document, proceed, proposal)
+  if proposal and proposal.region ~= "assignees" and proposal.region ~= "reviewers" then return false end
   local replica = document.replica
   local state = replica.editable
   if document.confirming then return true end
@@ -412,13 +486,14 @@ function M.confirm(document, proceed)
   end
   local changes, fields = {}, {}
   for _, field in ipairs(document.fields or {}) do fields[field.region] = field end
-  for _, region in ipairs({ "assignees", "reviewers" }) do
+  local regions = proposal and { proposal.region } or { "assignees", "reviewers" }
+  for _, region in ipairs(regions) do
     local entry, field = state.region[region], fields[region]
     local anchor = state.native.anchor[region]
-    if entry and anchor and (entry.pending or field and field.dirty) then
-      local baseline = field and field.baseline or entry.baseline or ""
+    if entry and anchor and (proposal or entry.pending or field and field.dirty) then
+      local baseline = field and field.baseline or entry.baseline or value(replica.buffer, anchor)
       local before = members(baseline)
-      local after = members(value(replica.buffer, anchor))
+      local after = members(proposal and proposal.text or value(replica.buffer, anchor))
       differences(changes, region == "assignees" and "Assign " or "Request review from ", after, before)
       differences(changes, region == "assignees" and "Unassign " or "Remove review request for ", before, after)
     end
@@ -447,9 +522,12 @@ function M.confirm(document, proceed)
       relative = "editor",
       title = ("Save %s #%d?"):format(name, document.number),
       details = changes,
-      options = { { key = "y", label = "Save all changes", value = true } },
-      cancel_keys = { "q", "n", "<Esc>" },
-      cancel_label = "Keep editing",
+      options = {
+        { key = "y", label = proposal and "Save " .. proposal.region or "Save all changes", value = true },
+        { key = "n", label = proposal and "Leave unchanged" or "Keep editing", value = false },
+      },
+      cancel_keys = { "q", "<Esc>" },
+      cancel_label = "Cancel",
       on_choice = finish,
     })
   end)
@@ -509,6 +587,8 @@ function M.attach(document)
     editors[buffer] = nil
     if pending and pending.buffer == buffer then pending = nil end
   end)
+  local refresh = require("forge.views.harness.tabline").refresh
+  listen({ "BufWinEnter", "BufWinLeave", "BufWipeout", "TextChanged" }, vim.schedule_wrap(refresh))
   listen("InsertEnter", function()
     local region = M.current(state)
     if region then policy.lock = { region = region, window = vim.api.nvim_get_current_win() } end
@@ -565,6 +645,14 @@ function M.bind(document, actions)
   return bindings
 end
 
+-- Keep sync markers outside the Markdown, picker values and saved text.
+local function mark(buffer, row, column)
+  vim.api.nvim_buf_set_extmark(buffer, namespace, row, 0, {
+    number_hl_group = "DiagnosticWarn", virt_text = { { column and "*" or " *", "DiagnosticWarn" } },
+    virt_text_win_col = column, priority = 250,
+  })
+end
+
 ---Style only the changed field.
 ---@param document GithubFieldDocument
 ---@return boolean
@@ -576,16 +664,39 @@ function M.dirty(document)
   vim.api.nvim_buf_clear_namespace(replica.buffer, namespace, 0, -1)
   local dirty = {}
   for _, field in ipairs(document.fields or {}) do
-    dirty[field.region] = field.dirty or field.uncertain
+    if field.dirty or field.uncertain then dirty[field.region] = true end
+  end
+  for region, comment in pairs(document.comment_by_region or {}) do
+    if comment.dirty or comment.uncertain then dirty[region] = true end
   end
   for region, entry in pairs(state.region) do
-    local anchor = state.native.anchor[region]
-    if entry.pending or dirty[region] then
-      modified = true
-      if anchor then
-        local row = region == "body" and math.max(0, anchor.start.row - 1) or anchor.start.row
-        vim.api.nvim_buf_set_extmark(replica.buffer, namespace, row, 0, { number_hl_group = "DiagnosticWarn" })
-      end
+    if entry.pending then dirty[region] = true end
+  end
+  if not vim.deep_equal(document.unsynced, dirty) then
+    document.unsynced = dirty
+    if document.sidebar then sidebar.schedule(document) end
+  end
+  modified = modified or next(dirty) ~= nil
+  for region, anchor in pairs(state.native.anchor) do
+    local summary = region == "review_summary" and document.draft and type(document.draft.summary) == "string"
+      and document.draft.summary ~= ""
+    if dirty[region] or summary then
+      local row = region == "body" and math.max(0, anchor.start.row - 1) or anchor.start.row
+      mark(replica.buffer, row)
+    end
+  end
+  for row, field in pairs(document.project_rows or {}) do
+    if field.dirty then mark(replica.buffer, row) end
+  end
+  for region, row in pairs(document.message_rows or {}) do
+    if dirty[region] and not state.native.anchor[region] then mark(replica.buffer, row) end
+  end
+  local view = document.thread and document.thread.view or document.local_comment_view
+  for _, range in ipairs(view and view.range_list or {}) do
+    local item = range.annotation
+    if dirty[item.id] or item.local_reply or item.original_body or item.draft then
+      -- Reuse the padding inside the left edge, including on a full first row.
+      mark(replica.buffer, range.first_row, require("forge.render.comment_box").margin(view.standalone) + 1)
     end
   end
   return modified or state.fault ~= nil or document.saving ~= nil and document.saving ~= false

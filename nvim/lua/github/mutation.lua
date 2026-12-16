@@ -117,17 +117,20 @@ function M.run(options, callback)
     end
     if require("github.repo_cache").hostname() ~= hostname then fail("GitHub hostname changed before mutation capture") return end
     capture.actor_node_id = actor.node_id
+    local function matching(record)
+      return type(record) == "table" and record.version == 1 and type(record.capture) == "table"
+        and record.capture.operation_id == capture.operation_id and record.capture.actor == capture.actor_node_id
+        and vim.deep_equal(record.resource, capture.resource) and type(record.state) == "table"
+    end
     request("github.review.mutate", { request = capture }, function(record, mutation_failure)
       if mutation_failure then
         request("github.recovery.inspect", { resource = capture.resource }, function(recovery, inspection_failure)
           fail(mutation_failure .. (inspection_failure and (". Recovery inspection failed: " .. inspection_failure)
-            or ". Inspect the durable operation before retrying."), recovery)
+            or ". Inspect the durable operation before retrying."), matching(recovery) and recovery or nil)
         end)
         return
       end
-      if type(record) ~= "table" or record.version ~= 1 or type(record.capture) ~= "table"
-        or record.capture.operation_id ~= capture.operation_id or record.capture.actor ~= capture.actor_node_id
-        or not vim.deep_equal(record.resource, capture.resource) or type(record.state) ~= "table" then
+      if not matching(record) then
         fail("Forge returned an invalid durable operation receipt. Inspect recovery before retrying.")
         return
       end

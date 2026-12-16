@@ -9,7 +9,6 @@ license.workspace = true
 forge-buffer = { workspace = true }
 forge-github = { workspace = true }
 forge-github-review = { workspace = true }
-forge-markdown = { workspace = true }
 forge-syntax = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 thiserror = { workspace = true }

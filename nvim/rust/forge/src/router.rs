@@ -5,7 +5,7 @@ use crate::rpc::{HostInitialize, InitializeSession, RevisionPage, RevisionReques
 use crate::runtime::repository_write::receipt;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_buffer::edit::RegionEdit;
-use forge_buffer::identity::DocumentId;
+use forge_buffer::identity::{DocumentId, RegionId};
 use forge_git::{completion::RevisionCandidates, repository::RepositoryState, worktree};
 use forge_github::{
     comment::{CommentOperation, CommentTarget},
@@ -91,6 +91,13 @@ struct ReviewOpenParams {
 #[serde(deny_unknown_fields)]
 struct ReviewDocumentParams {
     document: DocumentId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSaveParams {
+    document: DocumentId,
+    region: Option<RegionId>,
     #[serde(default)]
     capture: Vec<RegionEdit>,
 }
@@ -1485,13 +1492,13 @@ impl HostRouter {
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::GithubReviewDocumentSave => {
-                let params: ReviewDocumentParams = request.take_params()?;
+                let params: ReviewSaveParams = request.take_params()?;
                 send_completed_result(
                     sink,
                     request.id,
                     self.host
                         .review
-                        .save(&params.document, params.capture)
+                        .save_capture(&params.document, params.capture, params.region)
                         .await?,
                 )
                 .await?;

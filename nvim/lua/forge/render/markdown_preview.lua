@@ -31,7 +31,7 @@ function M.marks(result, source_row, row, prefix, fragment)
   add_decorations(metadata.visible_decoration)
   local continuation = fragment and fragment.offset > 0
   for _, fold in ipairs(metadata.fold or {}) do
-    if not result.suggestion and fold.heading_marker and fold.start.row == source_row then
+    if not continuation and not result.suggestion and fold.heading_marker and fold.start.row == source_row then
       marks[#marks + 1] = { column = prefix, options = { priority = 200, virt_text_pos = "inline",
         virt_text = { { fold.closed and "▸ " or "▾ ", "Normal" } } } }
     end
@@ -56,6 +56,10 @@ function M.marks(result, source_row, row, prefix, fragment)
     if url and first.row <= source_row and source_row <= last.row then
       local column = first.row == source_row and first.column or 0
       local finish = last.row == source_row and last.column or #text
+      if fragment then
+        column = math.max(0, column - fragment.offset)
+        finish = math.min(fragment.length, finish - fragment.offset)
+      end
       if column < finish then
         marks[#marks + 1] = { column = prefix + column, options = { end_col = prefix + finish, url = url } }
       end

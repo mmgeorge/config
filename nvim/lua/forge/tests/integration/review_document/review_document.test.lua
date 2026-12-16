@@ -12,7 +12,7 @@ local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["reopening a PR shows Overview and preserves the review summary"] = function()
-  vim.o.columns = 74
+  vim.o.columns = 100
   local repository_cache = require("github.repo_cache")
   stub(repository_cache, "enable_user_completion", function() end)
   stub(repository_cache, "ensure_metadata", function() end)
@@ -111,12 +111,15 @@ end
 local function open_review(presentation, configure, repository)
   stub(require("forge.text.service"), "initialize", function() end)
   local markdown = require("forge.description_markdown")
-  stub(markdown, "attach", function(options) return { options = options, active = true } end)
+  stub(markdown, "attach", function(options) return { options = options, active = true, anchor = function() end } end)
   stub(markdown, "refresh", function() end)
   stub(markdown, "detach", function(handle) if handle then handle.active = false end end)
   local state
   MiniTest.finally(function()
-    if state and state.replica then pcall(vim.api.nvim_buf_delete, state.replica.buffer, { force = true }) end
+    if state and state.replica then
+      pcall(require("github.sidebar").close, state)
+      pcall(vim.api.nvim_buf_delete, state.replica.buffer, { force = true })
+    end
     pcall(isolation.drain_scheduled_work)
   end)
   local initial = presentation()
@@ -156,6 +159,17 @@ local function open_field(label, column)
   return row
 end
 
+local function edit_description()
+  local row = assert(buffer.find_row(0, "Initial body"))
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = vim.api.nvim_get_current_buf() })
+  keymap.feed("A appended<Esc>")
+  assert(buffer.find_row(0, "Initial body appended"))
+  eq(vim.bo.modified, true)
+  keymap.feed("gg")
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = vim.api.nvim_get_current_buf() })
+end
+
 local function open_review_choices(initial, field, choices, projects)
   local cache = require("github.repo_cache")
   stub(cache, "contributors", function() return {} end)
@@ -178,6 +192,44 @@ local function open_review_choices(initial, field, choices, projects)
   end, { hostname = cache.hostname(), owner = "sample", name = "project" })
 end
 
+T["a new PR conversation comment requires confirmation and declining preserves the open composer"] = function()
+  local github = require("forge.rpc").github
+  local state, _, host = open_review_choices(mock_client.recording("review-semantic.json").initial)
+  local latest = "first"
+  host:handle(github.issue_document, function(request)
+    eq(request.spec.params.operation, "conversation_head")
+    eq(request.spec.params.number, 7)
+    request:reply({ parent_node_id = "pr", latest_id = latest, latest_created_at = "2026-01-01T00:00:00Z" })
+  end)
+  local posted
+  stub(require("github.mutation"), "run", function(options, done)
+    posted = options
+    done({ state = { phase = "confirmed" } })
+  end)
+  host:defer(github.review_document_section_get)
+  keymap.invoke("C")
+  eq(vim.bo.filetype, "ForgeReviewCommentInput")
+  vim.cmd.stopinsert()
+  local editor = vim.api.nvim_get_current_buf()
+  buffer.set(0, { "Reply", "", "**details**" })
+  latest = "second"
+  keymap.invoke("<C-s>")
+  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing new comment warning")
+  keymap.invoke("n")
+  eq(vim.api.nvim_get_current_buf(), editor)
+  eq(vim.bo.modifiable, true)
+  eq(buffer.lines(0), { "Reply", "", "**details**" })
+  eq(posted, nil)
+  keymap.invoke("<C-s>")
+  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing confirmation on retry")
+  keymap.invoke("y")
+  wait_until(function() return posted end, "PR comment not sent")
+  eq(posted.parent_node_id, "pr")
+  eq(posted.mutation, { operation = "conversation_create", body = "Reply\n\n**details**" })
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+  eq(host:take(github.review_document_section_get).spec.params.section, "conversation")
+end
+
 local function open_project_review()
   local initial = mock_client.recording("review-semantic.json").initial
   local projects = { { id = "roadmap", title = "Roadmap", item_id = "card", fields = {
@@ -189,10 +241,10 @@ local function open_project_review()
   return host, projects, errors
 end
 
-local function expect_no_project_change(host)
+local function expect_no_project_change(host, except)
   isolation.drain_scheduled_work()
   for _, request in ipairs(host.requests) do
-    MiniTest.expect.no_equality((request.spec.params or {}).operation, "project_change")
+    if request ~= except then MiniTest.expect.no_equality((request.spec.params or {}).operation, "project_change") end
   end
 end
 
@@ -216,9 +268,8 @@ T["PR project multi-select preserves filtered choices and saves their IDs togeth
   keymap.invoke("<C-s>")
   assert(buffer.find_row(0, "Frontend, Backend"))
   eq(vim.bo.modified, true)
-  expect_no_project_change(host)
-  vim.cmd.write()
   local request = host:take(require("forge.rpc").github.issue_document)
+  eq(request.spec.params.operation, "project_change")
   local change = request.spec.params.change
   eq({ change.action, change.kind, change.field_id, change.value },
     { "set", "multi_select", "areas", { "client", "server" } })
@@ -232,42 +283,42 @@ T["PR project multi-select ignores option order and clears the last selections w
   open_field("Areas:")
   keymap.invoke("<C-s>")
   eq(vim.bo.modified, false)
+  expect_no_project_change(host)
   open_field("Areas:")
   keymap.feed("<CR>j<CR>")
   keymap.invoke("<C-s>")
   eq(buffer.find_row(0, "Frontend"), nil)
   eq(buffer.find_row(0, "Backend"), nil)
   eq(vim.bo.modified, true)
-  vim.cmd.write()
   local change = host:take(require("forge.rpc").github.issue_document).spec.params.change
   eq({ change.action, change.field_id }, { "clear", "areas" })
   eq(change.value, nil)
 end
 
-T["removing a PR project hides its fields and sends only the membership change on write"] = function()
+T["removing a PR project immediately sends only the membership change"] = function()
   local github = require("forge.rpc").github
   local host, projects = open_project_review()
+  edit_description()
   open_field("Projects:")
   keymap.invoke("<CR>")
   eq(vim.bo.filetype, "ForgeInputPicker")
   keymap.invoke("<C-s>")
   eq(buffer.find_row(0, "Initial note"), nil)
   eq(vim.bo.modified, true)
-  expect_no_project_change(host)
-  vim.cmd.write()
   local request = host:take(github.issue_document)
   local change = request.spec.params.change
   eq({ change.action, change.project_id, change.item_id, change.content_id },
     { "remove", "roadmap", "card", "pr-7" })
   projects[1].item_id = nil
   request:reply({ item_id = "card" })
-  wait_until(function() return not vim.bo.modified end, "PR membership save did not settle")
+  expect_no_project_change(host, request)
   eq(buffer.find_row(0, "Initial note"), nil)
-  assert(buffer.find_row(0, "Initial body"))
+  assert(buffer.find_row(0, "Initial body appended"))
+  eq(vim.bo.modified, true)
   host:expect_no_request(github.review_document_save)
 end
 
-T["PR refresh updates the assigned project text and clearing it stages a field deletion"] = function()
+T["PR refresh updates the assigned project text and clearing it submits a field deletion"] = function()
   local github = require("forge.rpc").github
   local host, projects = open_project_review()
   projects[1].fields[1].value = "Updated note"
@@ -279,7 +330,6 @@ T["PR refresh updates the assigned project text and clearing it stages a field d
   keymap.feed("cc<Esc><CR>")
   eq(buffer.find_row(0, "Updated note"), nil)
   eq(vim.bo.modified, true)
-  keymap.invoke("<C-s>")
   local change = host:take(github.issue_document).spec.params.change
   eq({ change.action, change.item_id, change.field_id }, { "clear", "card", "note" })
   host:expect_no_request(github.review_document_save)
@@ -289,19 +339,27 @@ T["a replaced PR project item cannot receive edits made to its predecessor"] = f
   local host, projects, errors = open_project_review()
   open_field("Initial note")
   keymap.feed("ccLocal note<Esc><CR>")
+  local request = host:take(require("forge.rpc").github.issue_document)
+  eq(request.spec.params.change.item_id, "card")
+  request:fail("Project write failed")
+  wait_until(function() return #errors > 0 end, "missing project write diagnostic")
+  local failures = #errors
   projects[1].item_id = "replacement"
   keymap.invoke("R")
-  wait_until(function() return #errors > 0 end, "missing project conflict diagnostic")
+  wait_until(function() return #errors > failures end, "missing project conflict diagnostic")
   assert(errors[#errors]:find("Project", 1, true))
   isolation.drain_scheduled_work()
   assert(buffer.find_row(0, "Local note"))
-  vim.cmd.write()
-  expect_no_project_change(host)
+  expect_no_project_change(host, request)
   eq(vim.bo.modified, true)
 end
 
 local function open_comment_review(kind, authored)
   stub(require("forge.render.markdown_preview"), "request", function(id, source, _, receive)
+    if source == "## Short\n\n**Second**" then
+      receive({ generation = 1, block = { id = id, text = { "Short", "", "Second" }, metadata = {} } })
+      return
+    end
     local uri = source:match("^!%[capture%.png%]%((forge%-image://%x+)%)$")
     if uri then
       receive({ generation = 2, link = { { target = "image", destination = uri } },
@@ -318,7 +376,22 @@ local function open_comment_review(kind, authored)
     sequence = 4, viewer_did_author = authored, dirty = false }
   local block = { id = "region:" .. comment.region, text = { comment.text }, metadata = metadata }
   local span = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #comment.text } }
-  if kind == "conversation" then
+  if kind == "section" then
+    local summary = "Author  " .. comment.text
+    local heading = vim.deepcopy(metadata)
+    heading.fold[1] = { id = "review:item:section:Conversation:abc", start = span.start, closed = false,
+      ["end"] = { block = "section:Conversation:abc:body", position = { row = 1, column = 0 } } }
+    heading.decoration[1] = { capture = "ForgeStatusPath", priority = 100,
+      range = { start = span.start, ["end"] = { row = 0, column = #summary } } }
+    table.insert(initial.snapshot.block, { id = "section:Conversation:abc:summary", text = { summary }, metadata = heading })
+    block.id = "section:Conversation:abc:body"
+  elseif kind == "conversation" or kind == "loaded" then
+    if kind == "loaded" then
+      local label = vim.deepcopy(metadata)
+      label.fold[1] = { id = "review:comment:" .. comment.region, start = span.start, closed = true,
+        ["end"] = { block = block.id, position = { row = 1, column = 0 } } }
+      table.insert(initial.snapshot.block, { id = "label:" .. comment.region, text = { "Comment 7:" }, metadata = label })
+    end
     metadata.editable_region[1] = { id = comment.region, revision = 2, sequence = 4, range = span }
   else
     block.id, block.text = "diff:example", { "Example source line" }
@@ -335,58 +408,209 @@ local function open_comment_review(kind, authored)
   table.insert(initial.snapshot.block, block)
   local github = require("forge.rpc").github
   local state, errors, host = open_review(function() return initial end, function(client)
+    if kind == "section" then
+      client:respond(github.review_document_input_apply, { patch = {}, comment = comment })
+      client:defer(github.review_document_section_get)
+    end
     client:defer(github.review_document_comment)
     client:defer(github.review_document_batch_draft_apply)
     if initial.draft then
       client:respond(github.review_document_batch_begin, { mode = "batched", draft = initial.draft, viewed_file = {} })
     end
   end)
-  local row = assert(buffer.find_row(state.replica.buffer, comment.text), table.concat(errors, "\n"))
+  local row = assert(buffer.find_row(state.replica.buffer, kind == "loaded" and "Comment 7:" or comment.text), table.concat(errors, "\n"))
   vim.api.nvim_win_set_cursor(0, { row, 0 })
-  return host, comment, state
+  return host, comment, state, initial
 end
 
-T["E stages an authored inline comment until the whole PR is written from another row"] = function()
-  local operation = require("forge.rpc").github.review_document_comment
+local function confirm_comment(request, comment, text)
+  local capture = request.spec.params.capture[1]
+  request:reply({ snapshot = vim.tbl_extend("force", comment, { text = text, revision = capture.base + 1,
+    sequence = capture.sequence, dirty = false }),
+    remote = { outcome = "confirmed" } })
+  wait_until(function() return vim.bo.filetype ~= "ForgeReviewCommentInput" end, "comment composer did not close")
+end
+
+T["a folded loaded PR message keeps its placeholder out of the editable region"] = function()
+  local host, comment = open_comment_review("loaded", true)
+  keymap.feed("j")
+  eq(vim.api.nvim_get_current_line(), "...")
+  eq(vim.bo.modifiable, false)
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_get_current_line(), comment.text)
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_get_current_line(), "...")
+  eq(vim.bo.modified, false)
+  keymap.invoke("E")
+  vim.cmd.stopinsert()
+  eq(buffer.lines(0), { comment.text })
+  buffer.set(0, { "Edited text", "Last line" })
+  keymap.invoke("<C-s>")
+  local request = host:take(require("forge.rpc").github.review_document_comment)
+  eq(request.spec.params.capture[1].text, "Edited text\nLast line")
+  confirm_comment(request, comment, "Edited text\nLast line")
+  local first = assert(buffer.find_row(0, "Edited text"))
+  vim.api.nvim_win_set_cursor(0, { first + 1, 0 })
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_buf_get_lines(0, first - 1, -1, false), { "..." })
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_buf_get_lines(0, first - 1, -1, false), { "Edited text", "Last line" })
+end
+
+T["Tab replaces an inline PR comment with a placeholder without changing its body"] = function()
   local host, comment = open_comment_review("inline", true)
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_get_current_line(), "...")
+  eq(buffer.find_row(0, comment.text), nil)
+  eq(vim.bo.modified, false)
+  keymap.invoke("E")
+  vim.cmd.stopinsert()
+  eq(buffer.lines(0), { comment.text })
+  keymap.invoke("<Esc>")
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_get_current_line(), comment.text)
+  host:expect_no_request(require("forge.rpc").github.review_document_comment)
+end
+
+T["Tab on a PR conversation body folds only that message and opens it from the placeholder"] = function()
+  local _, comment = open_comment_review("section", true)
+  keymap.feed("j")
+  eq(vim.api.nvim_get_current_line(), comment.text)
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_get_current_line(), "...")
+  eq(buffer.find_row(0, comment.text), nil)
+  assert(buffer.find_row(0, "Author"))
+  keymap.invoke("<Tab>")
+  eq(vim.api.nvim_get_current_line(), comment.text)
+  eq(vim.bo.modified, false)
+end
+
+T["E publishes just the authored inline comment and leaves a pending PR description alone"] = function()
+  local github = require("forge.rpc").github
+  local host, comment = open_comment_review("inline", true)
+  edit_description()
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(0, comment.text)), 0 })
   keymap.invoke("E")
   vim.cmd.stopinsert()
   eq(vim.bo.filetype, "ForgeReviewCommentInput")
   eq(buffer.lines(0), { comment.text })
   keymap.feed("ccEdited message<Esc>")
+  host:expect_no_request(github.review_document_comment)
   keymap.invoke("<C-s>")
-  assert(buffer.find_row(0, "Edited message"))
-  eq(vim.bo.modified, true)
-  host:expect_no_request(operation)
-  keymap.feed("gg")
-  vim.cmd.write()
-  local request = host:take(operation)
+  local request = host:take(github.review_document_comment)
+  eq(vim.bo.filetype, "ForgeReviewCommentInput")
   local params = request.spec.params
   eq(params.command, { operation = "save", action = "save", comment = 7 })
+  eq(#params.capture, 1)
+  eq(params.capture[1].region, comment.region)
   eq(params.capture[1].text, "Edited message")
   eq(params.capture[1].base, 2)
-  request:reply({ snapshot = vim.tbl_extend("force", comment, { text = "Edited message", revision = 3 }),
-    remote = { outcome = "confirmed" } })
-  wait_until(function() return not vim.bo.modified end, "comment edit did not settle")
+  confirm_comment(request, comment, "Edited message")
+  assert(buffer.find_row(0, "Edited message"))
+  assert(buffer.find_row(0, "Initial body appended"))
+  eq(vim.bo.modified, true)
+  host:expect_no_request(github.review_document_save)
 end
 
-T["E reopens the staged PR conversation message and document sync publishes it"] = function()
+T["E keeps a failed PR conversation edit in the composer for an explicit retry"] = function()
   local operation = require("forge.rpc").github.review_document_comment
-  local host = open_comment_review("conversation", true)
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  local host, comment = open_comment_review("conversation", true)
   keymap.invoke("E")
   vim.cmd.stopinsert()
+  local composer = vim.api.nvim_get_current_buf()
   eq(buffer.lines(0), { "Existing message" })
   keymap.feed("ccEdited body<Esc>")
+  keymap.invoke("<CR>")
+  local request = host:take(operation)
+  eq(request.spec.params.capture[1].text, "Edited body")
+  request:fail("Comment save failed")
+  wait_until(function() return vim.bo[composer].modifiable end, "composer stayed locked")
+  assert(table.concat(errors:messages(), "\n"):find("Comment save failed", 1, true))
+  eq(vim.api.nvim_get_current_buf(), composer)
+  eq(buffer.lines(0), { "Edited body" })
+  keymap.feed("A again<Esc>")
   keymap.invoke("<C-s>")
-  host:expect_no_request(operation)
-  local row = assert(buffer.find_row(0, "Edited body"))
-  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  local retry = host:take(operation)
+  eq(retry.spec.params.capture[1].text, "Edited body again")
+  confirm_comment(retry, comment, "Edited body again")
+  assert(buffer.find_row(0, "Edited body again"))
+  eq(vim.bo.modified, false)
+end
+
+T["retrying a rejected PR edit uses the acknowledged comment revision"] = function()
+  local operation = require("forge.rpc").github.review_document_comment
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  local host, comment = open_comment_review("inline", true)
   keymap.invoke("E")
   vim.cmd.stopinsert()
-  eq(buffer.lines(0), { "Edited body" })
-  keymap.invoke("<Esc>")
+  keymap.feed("ccUpdated message<Esc>")
   keymap.invoke("<C-s>")
-  eq(host:take(operation).spec.params.capture[1].text, "Edited body")
+  local rejected = vim.tbl_extend("force", comment, { text = "Updated message", revision = 3, dirty = true })
+  host:take(operation):reply({ snapshot = rejected, remote = { outcome = "rejected", message = "Edit rejected" } })
+  wait_until(function() return #errors > 0 end, "missing comment rejection")
+  eq(vim.bo.filetype, "ForgeReviewCommentInput")
+  eq(buffer.lines(0), { "Updated message" })
+  keymap.invoke("<C-s>")
+  local retry = host:take(operation)
+  eq(retry.spec.params.capture[1].base, 3)
+  eq(retry.spec.params.capture[1].text, "Updated message")
+  confirm_comment(retry, comment, "Updated message")
+end
+
+T["E renders a shorter conversation summary and a longer Markdown body without losing source"] = function()
+  local host, comment, _, initial = open_comment_review("section", true)
+  keymap.invoke("E")
+  wait_until(function() return vim.bo.filetype == "ForgeReviewCommentInput" end, "missing composer")
+  vim.cmd.stopinsert()
+  local markdown = { "## Short", "", "**Second**" }
+  buffer.set(0, markdown)
+  keymap.invoke("<C-s>")
+  local request = host:take(require("forge.rpc").github.review_document_comment)
+  eq(request.spec.params.capture[1].text, table.concat(markdown, "\n"))
+  confirm_comment(request, comment, table.concat(markdown, "\n"))
+  local refresh = host:take(require("forge.rpc").github.review_document_section_get)
+  eq(refresh.spec.params.section, "conversation")
+  wait_until(function() return buffer.find_row(0, "Author  Short") end, "missing formatted preview")
+  initial.snapshot.revision = initial.snapshot.revision + 1
+  initial.comment[1] = vim.tbl_extend("force", comment, { text = table.concat(markdown, "\n"),
+    revision = comment.revision + 1, sequence = request.spec.params.capture[1].sequence })
+  refresh:reply({})
+  isolation.drain_scheduled_work()
+  local first = assert(buffer.find_row(0, "Author  Short"))
+  eq(vim.api.nvim_buf_get_lines(0, first, first + 3, false), { "Short", "", "Second" })
+  vim.api.nvim_win_set_cursor(0, { first + 3, 0 })
+  keymap.invoke("E")
+  vim.cmd.stopinsert()
+  eq(buffer.lines(0), markdown)
+  keymap.invoke("<Esc>")
+  wait_until(function() return not vim.bo.modified end, "conversation edit did not settle")
+  eq(vim.api.nvim_buf_get_lines(0, first, first + 3, false), { "Short", "", "Second" })
+end
+
+T["a confirmed PR conversation deletion removes the posted message and refreshes its section"] = function()
+  local host, comment, state, initial = open_comment_review("section", true)
+  local github = require("forge.rpc").github
+  keymap.invoke("E")
+  wait_until(function() return vim.bo.filetype == "ForgeReviewCommentInput" end, "missing composer")
+  vim.cmd.stopinsert()
+  keymap.invoke("<Esc>")
+  isolation.drain_scheduled_work()
+  require("forge.review_document").sync_comment_focus(state)
+  keymap.invoke("J")
+  local deletion = host:take(github.review_document_comment)
+  eq(deletion.spec.params.command.action, "delete")
+  comment.deleted = true
+  deletion:reply({ snapshot = comment, remote = { outcome = "confirmed" } })
+  local refresh = host:take(github.review_document_section_get)
+  eq(refresh.spec.params.section, "conversation")
+  table.remove(initial.snapshot.block)
+  table.remove(initial.snapshot.block)
+  initial.snapshot.revision = initial.snapshot.revision + 1
+  refresh:reply({})
+  isolation.drain_scheduled_work()
+  eq(buffer.find_row(0, comment.text), nil)
+  eq(vim.bo.modified, false)
 end
 
 T["E leaves another author's PR comment read-only"] = function()
@@ -416,7 +640,7 @@ T["E updates the selected review draft by identity without publishing it"] = fun
   assert(buffer.find_row(0, "Updated draft"))
 end
 
-T["PR comment preview shows a staged image and sync uses its GitHub URL"] = function()
+T["confirming a PR comment previews the dropped image and publishes its GitHub URL"] = function()
   local github = require("forge.rpc").github
   local placed = github_image.placements()
   local host, _, state = open_comment_review("inline", true)
@@ -429,9 +653,9 @@ T["PR comment preview shows a staged image and sync uses its GitHub URL"] = func
   keymap.invoke("<C-s>")
   wait_until(function() return placed[state.replica.buffer] end, "missing PR image preview")
   eq(placed[state.replica.buffer], { 1, 1, 1 })
-  vim.cmd.write()
   local upload = host:take(github.issue_document)
   eq(upload.spec.params.operation, "upload_image")
+  host:expect_no_request(github.review_document_comment)
   local url = "https://github.com/user-attachments/assets/abc-123"
   upload:reply({ url = url })
   local capture = host:take(github.review_document_comment).spec.params.capture
@@ -519,20 +743,46 @@ T["PR title is read-only and cancelling the prefilled editor leaves it unchanged
   eq(vim.bo.modified, false)
 end
 
+local function expect_pr_tab(title)
+  local tabs = vim.api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true, maxwidth = 200 }).str
+  assert(tabs:find(" pr:" .. title .. " ", 1, true), tabs)
+end
+
+T["narrow PRs show Head, Base and Status consecutively below the title"] = function()
+  vim.o.columns = 70
+  local initial = mock_client.recording("review-semantic.json").initial
+  local state = open_review(function() return initial end, function() end)
+  isolation.drain_scheduled_work()
+  eq(state.sidebar, nil)
+  vim.cmd.redraw()
+  local first = vim.fn.screenpos(0, 1, 1).row
+  -- Head uses a virtual label, so locate its commit in the source.
+  for offset, text in ipairs({ "bbbbbbb", "Base:", "Status:" }) do
+    local row = assert(buffer.find_row(0, text), text)
+    eq(vim.fn.screenpos(0, row, 1).row, first + offset)
+  end
+end
+
 T["wide PRs edit base from the metadata split and preserve the title cursor"] = function()
+  local previous = vim.o.tabline
   vim.o.columns = 107
   local initial = mock_client.recording("review-semantic.json").initial
   local state = open_review_choices(initial, "base", { "main", "release" })
   wait_until(function() return state.sidebar and state.sidebar.rows end, "missing PR metadata split")
   eq(vim.api.nvim_win_get_width(state.sidebar.window), 21)
+  eq(buffer.line(state.sidebar.buffer, 1), "Head")
+  eq(buffer.find_row(state.sidebar.buffer, "Repo"), nil)
+  eq(buffer.find_row(state.sidebar.buffer, "Author"), nil)
   vim.api.nvim_win_set_cursor(state.window, { 1, 14 })
   keymap.invoke("]e")
   eq(vim.bo.filetype, "ForgeGithubSidebar")
+  expect_pr_tab("Initial title")
   eq(vim.api.nvim_get_current_line(), "Base")
   local row = vim.fn.line(".")
   vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
   keymap.invoke("<CR>")
   vim.cmd.stopinsert()
+  expect_pr_tab("Initial title")
   keymap.feed("Arel<Esc><CR>")
   wait_until(function() return vim.api.nvim_get_current_line() == "release" end, "missing new base")
   eq(vim.bo[state.replica.buffer].modified, true)
@@ -542,17 +792,24 @@ T["wide PRs edit base from the metadata split and preserve the title cursor"] = 
   eq(vim.api.nvim_get_current_line(), "Title:       Initial title")
   keymap.invoke("q")
   wait_until(function() return not state.sidebar end, "sidebar stayed open after closing the PR")
+  isolation.drain_scheduled_work()
+  eq(vim.o.tabline, previous)
 end
 
-T["PR base can be selected by filtering from the value column"] = function()
+T["accepting a filtered PR base saves only that field while the description stays unsent"] = function()
   local initial = mock_client.recording("review-semantic.json").initial
-  local state = open_review_choices(initial, "base", { "main", "release" })
+  local state, _, host = open_review_choices(initial, "base", { "main", "release" })
+  edit_description()
   local row = open_field("Base:", 14)
   eq(buffer.lines(0), { "" })
   keymap.feed("Arel<Esc><CR>")
   eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
   eq(vim.api.nvim_win_get_cursor(0), { row, 14 })
   eq(buffer.line(0, row), "Base:        release")
+  local capture = host:take(require("forge.rpc").github.review_document_save).spec.params.capture
+  eq(#capture, 1)
+  eq({ capture[1].region, capture[1].text }, { "base", "release" })
+  assert(buffer.find_row(0, "Initial body appended"))
   eq(vim.bo.modified, true)
 end
 
@@ -563,9 +820,10 @@ T["saving a longer PR title preserves the cursor beyond the old title"] = functi
   open_field("Title:")
   keymap.feed("A updated<Esc><CR>")
   eq(vim.api.nvim_get_current_line(), "Title:       Initial title updated")
+  isolation.drain_scheduled_work()
+  expect_pr_tab("Initial title up")
   keymap.feed("$")
   local cursor = vim.api.nvim_win_get_cursor(0)
-  keymap.invoke("<C-s>")
   local request = host:take(save)
   local capture = request.spec.params.capture[1]
   delivery = vim.deepcopy(delivery)
@@ -584,7 +842,7 @@ T["saving a longer PR title preserves the cursor beyond the old title"] = functi
   eq(vim.api.nvim_win_get_cursor(0), cursor)
 end
 
-T["clearing the last PR assignee only stages the edit on apply"] = function()
+T["clearing the last PR assignee publishes the empty value after confirmation"] = function()
   local initial = mock_client.recording("review-semantic.json").initial
   local state, _, host = open_review_choices(initial, "assignees", { "alice" })
   local row = open_field("Assignees:")
@@ -592,10 +850,16 @@ T["clearing the last PR assignee only stages the edit on apply"] = function()
   eq(vim.bo.filetype, "ForgeInputPicker")
   eq(buffer.line(state.replica.buffer, row), "Assignees:   @alice")
   keymap.invoke("<C-s>")
+  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing unassignment confirmation")
+  assert(buffer.find_row(0, "Unassign @alice"))
+  local save = require("forge.rpc").github.review_document_save
+  host:expect_no_request(save)
+  keymap.invoke("y")
+  local capture = host:take(save).spec.params.capture
+  eq({ capture[1].region, capture[1].text }, { "assignees", "" })
   eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
   eq(vim.api.nvim_get_current_line(), "Assignees:   ")
   eq(vim.bo.modified, true)
-  host:expect_no_request(require("forge.rpc").github.review_document_save)
 end
 
 T["PR description appends on the current line"] = function()
@@ -627,44 +891,40 @@ T["PR reviewer confirmation names the removed user and requested team"] = functi
   keymap.feed("Aalice<Esc><CR>")
   keymap.feed("ccacme<Esc><CR>")
   keymap.invoke("<C-s>")
-  eq(vim.api.nvim_get_current_line(), "Reviewers:   @acme/ui")
-  keymap.invoke("<C-s>")
   wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing reviewer confirmation")
   assert(buffer.find_row(0, "Request review from @acme/ui"))
   assert(buffer.find_row(0, "Remove review request for @alice"))
   keymap.invoke("y")
   local capture = host:take(save).spec.params.capture
+  eq(vim.api.nvim_get_current_line(), "Reviewers:   @acme/ui")
   eq(capture[1].region, "reviewers")
   eq(capture[1].text, "@acme/ui")
 end
 
-T["PR assignee confirmation keeps the draft on Escape"] = function()
+T["Escape cancels the PR assignee change before staging or saving it"] = function()
   local fixture = mock_client.recording("review-semantic.json")
   local state, _, host = open_review_choices(fixture.initial, "assignees", { "alice", "sam" })
   local row = open_field("Assignees:")
   keymap.feed("Asam<Esc><CR>")
   keymap.invoke("<C-s>")
-  keymap.invoke("<C-s>")
   wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing PR confirmation")
   assert(buffer.find_row(0, "Assign @sam"))
   keymap.invoke("<Esc>")
   eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
-  eq(buffer.line(0, row), "Assignees:   @alice, @sam")
+  eq(buffer.line(0, row), "Assignees:   @alice")
   host:expect_no_request(require("forge.rpc").github.review_document_save)
-  eq(vim.bo.modified, true)
+  eq(vim.bo.modified, false)
 end
 
 T["starting Review leaves unsaved PR changes alone on cancel"] = function()
   local fixture = mock_client.recording("review-semantic.json")
   local state = open_review(function() return fixture.initial end, function() end)
-  local title = buffer.line(0, 1)
-  open_field("Title:")
-  keymap.feed("A draft<Esc><CR>")
-  keymap.invoke("<leader>r")
+  edit_description()
+  keymap.feed("or")
   keymap.invoke("c")
   isolation.drain_scheduled_work()
   eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
-  eq(buffer.line(0, 1), title .. " draft")
+  assert(buffer.find_row(0, "Initial body appended"))
   eq(vim.bo.modified, true)
   eq(state.mode, "overview")
 end
@@ -685,6 +945,8 @@ T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
     eq(vim.api.nvim_win_get_buf(window), origin)
     eq(vim.wo[window].winfixbuf, true)
     eq(#vim.api.nvim_list_tabpages(), 2)
+    isolation.drain_scheduled_work()
+    expect_pr_tab("Initial title")
   end
   expect_open()
   keymap.invoke("q", { buffer = state.replica.buffer })
@@ -697,6 +959,13 @@ T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
   eq(review.open(options), state)
   expect_open()
   wait_until(function() return state.view_ready and not state.revalidating end, "retained review did not reopen", { errors = errors })
+  keymap.invoke("q", { buffer = state.replica.buffer })
+  isolation.drain_scheduled_work()
+  options.background = true
+  eq(review.open(options), state)
+  isolation.drain_scheduled_work()
+  eq(vim.api.nvim_get_current_win(), window)
+  expect_pr_tab("Initial title")
 end
 
 T["a replaced host cannot publish a pending PR open"] = function()
@@ -828,6 +1097,7 @@ end
 
 --- Attaches a Review document with one published thread on the diff row, without a host.
 local function review_fixture(draft)
+  stub(require("forge.text.service"), "initialize", function() end)
   stub(require("forge.markdown_preview"), "request", function() end)
   local forge_buffer = require("forge.buffer")
   local comments = require("forge.review_comments")
@@ -859,7 +1129,7 @@ local function review_fixture(draft)
   return state, host, anchor
 end
 
-T["archiving a PR discussion only removes the agent card"] = function()
+local function open_agent_discussion()
   local rpc = require("forge.rpc")
   local state, host, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
   state.repository, state.number = { owner = "owner", name = "repo", hostname = "github.com" }, 7
@@ -871,6 +1141,24 @@ T["archiving a PR discussion only removes the agent card"] = function()
   local buf = state.replica.buffer
   local row = assert(buffer.find_row(buf, "pub mod assets")) + 1
   vim.api.nvim_win_set_cursor(state.window, { row, 0 })
+  return state, host, buf, row
+end
+
+T["Tab on a PR agent reply folds its whole discussion without a GitHub placeholder"] = function()
+  local state, host, buf, row = open_agent_discussion()
+  host:respond(require("forge.rpc").thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Agent reply" } })
+  local comments = require("forge.review_comments")
+  eq(comments.toggle_fold(state), true)
+  assert(buffer.find_row(buf, "Why?"))
+  vim.api.nvim_win_set_cursor(state.window, { assert(buffer.find_row(buf, "Agent reply")), 0 })
+  eq(comments.toggle_fold(state), true)
+  eq(vim.api.nvim_buf_line_count(buf), row)
+  eq(buffer.line(buf, row), "")
+end
+
+T["archiving a PR discussion only removes the agent card"] = function()
+  local rpc = require("forge.rpc")
+  local state, host, buf, row = open_agent_discussion()
   eq(state.discussion_cards.archive_at_cursor(state.window), true)
   local request = host:take(rpc.thread_archive)
   eq(request.spec.session_id, "discussion")

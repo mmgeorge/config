@@ -42,7 +42,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field kind string?
 
 ---@class ForgeDraftCommentRange
----@field folded? boolean Single summary row for the entire thread.
+---@field folded? boolean The message or its entire thread is collapsed.
 ---@field inner_width? integer Interior width of a virtually framed card.
 ---@field reply_index integer?
 ---@field reply_start_list integer[]?
@@ -80,6 +80,8 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field guard_source boolean
 ---@field reposition_input? fun()
 ---@field folded_thread table<string, boolean>
+---@field message_fold_key? fun(annotation: ForgeDraftComment): string?
+---@field folded_message table<string, boolean>
 ---@field blank_cursor? {window: integer, virtualedit: string}
 ---@field popup_input boolean
 ---@field standalone boolean
@@ -120,6 +122,8 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field after_render? fun(buf: integer, win: integer?, projection: ForgeDraftCommentProjection)
 ---@field guard_source? boolean
 ---@field folded_thread? table<string, boolean> Local fold choices keyed by root message ID.
+---@field message_fold_key? fun(annotation: ForgeDraftComment): string? Return a stable key to fold this message independently.
+---@field folded_message? table<string, boolean> Local choices for independently folded messages.
 ---@field popup_input? boolean Keep annotations boxed during navigation and composition.
 ---@field standalone? boolean Draw a conversation at the left edge with only its own message headings.
 ---@field full_width? boolean Use the entire text area for the thread frame.
@@ -336,6 +340,8 @@ local function focus_thread(state, annotation)
   state.folded_thread[tostring(root.id)] = false
   for _, candidate in ipairs(state.annotation_list) do
     candidate.focused = thread_root(state, candidate) == root
+    local key = candidate.focused and state.message_fold_key and state.message_fold_key(candidate)
+    if key then state.folded_message[key] = nil end
   end
 end
 
@@ -386,7 +392,7 @@ local function add_preview_marks(projection, row, preview, source_row, prefix, f
   fragment = fragment or { offset = 0, length = #preview.block.text[source_row + 1] }
   for _, mark in ipairs(markdown_preview.marks(preview, source_row, row, prefix, fragment)) do
     -- Separate inline marks at byte zero can put the gutter outside the card.
-    if frame and preview.suggestion and mark.column == 0 and mark.options.virt_text_pos == "inline" then
+    if frame and mark.column == 0 and mark.options.virt_text_pos == "inline" then
       vim.list_extend(frame, mark.options.virt_text)
     else
       projection.frame_mark[#projection.frame_mark + 1] = { row = row, col = mark.column, options = mark.options }
@@ -665,6 +671,8 @@ local function build_projection(state, width, window)
       local heading = annotation.heading or state.heading
       local thread_header = header[annotation]
       local folded = thread_header and thread_header.folded or false
+      local key = state.message_fold_key and state.message_fold_key(annotation)
+      local collapsed = key and state.folded_message[key] or false
       local replies = annotation.replies
       if annotation.replies_body and (annotation.replies_body ~= annotation.body
         or not vim.deep_equal(annotation.replies_attachments or {}, annotation.attachments or {})) then replies = nil end
@@ -719,6 +727,7 @@ local function build_projection(state, width, window)
           standalone = state.standalone,
           full_width = state.full_width,
           body_lines = vim.split(annotation.body, "\n", { plain = true }),
+          body_folded = collapsed,
           readonly = annotation.readonly == true,
           replies = replies,
           continuation = shared_divider,
@@ -786,7 +795,7 @@ local function build_projection(state, width, window)
         annotation = annotation,
         compact = not annotation.focused,
         inner_width = inner_width,
-        folded = folded,
+        folded = folded or collapsed,
         first_row = first_row,
         last_row = #projection.line_list - 1,
         reply_start_row = reply_start_row,
@@ -825,6 +834,16 @@ local function build_projection(state, width, window)
   return projection
 end
 
+local function replace_rows(buffer, lines, change_list)
+  for index = #change_list, 1, -1 do
+    local change = change_list[index]
+    local start = change[2] == 0 and change[1] or change[1] - 1
+    local replacement = {}
+    for row = change[3], change[3] + change[4] - 1 do replacement[#replacement + 1] = lines[row] end
+    vim.api.nvim_buf_set_lines(buffer, start, start + change[2], false, replacement)
+  end
+end
+
 ---@param state ForgeDraftCommentState
 ---@param projection ForgeDraftCommentProjection
 ---@param mark_phase? fun(field: string)
@@ -836,12 +855,14 @@ local function apply_text(state, projection, mark_phase, window)
   if mark_phase then mark_phase("text_diff_ms") end
   local cursor = window and #change_list > 0 and vim.api.nvim_win_get_cursor(window)
   local anchor = cursor and vim.api.nvim_buf_set_extmark(state.buf, namespace, cursor[1] - 1, cursor[2], { right_gravity = false })
-  for index = #change_list, 1, -1 do
-    local change = change_list[index]
-    local start = change[2] == 0 and change[1] or change[1] - 1
-    local replacement = {}
-    for row = change[3], change[3] + change[4] - 1 do replacement[#replacement + 1] = projection.line_list[row] end
-    vim.api.nvim_buf_set_lines(state.buf, start, start + change[2], false, replacement)
+  if #change_list > 0 and vim.bo[state.buf].readonly then
+    -- Only the renderer may replace rows in a read-only view.
+    vim.bo[state.buf].readonly = false
+    local ok, failure = pcall(replace_rows, state.buf, projection.line_list, change_list)
+    vim.bo[state.buf].readonly = true
+    if not ok then error(failure) end
+  else
+    replace_rows(state.buf, projection.line_list, change_list)
   end
   if anchor and window then
     local position = vim.api.nvim_buf_get_extmark_by_id(state.buf, namespace, anchor, {})
@@ -1217,6 +1238,8 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
     standalone = opts.standalone == true,
     full_width = opts.full_width == true,
     folded_thread = opts.folded_thread or {},
+    message_fold_key = opts.message_fold_key,
+    folded_message = opts.folded_message or {},
     thread_fold_changed = opts.thread_fold_changed,
     guard_source = opts.guard_source == true,
   }
@@ -1331,7 +1354,7 @@ function M.fold_all_threads(buf)
   render(state, { annotation_id = annotation and thread_root(state, annotation).id, source_line = source })
 end
 
---- Toggle the entire conversation under the cursor, including its read-only answers.
+---Fold one opted-in message or the entire conversation under the cursor.
 ---@param buf integer
 ---@param win integer
 ---@return boolean handled
@@ -1360,6 +1383,14 @@ function M.toggle_thread_fold(buf, win)
   local annotation = annotation_at_row(state, row)
   if not annotation or not state.popup_input and not annotation.transient then return false end
   sync_focused_body(state)
+  local key = state.message_fold_key and state.message_fold_key(annotation)
+  if key then
+    annotation.focused = false
+    state.folded_message[key] = not state.folded_message[key] or nil
+    state.win = win
+    render(state, { annotation_id = annotation.id })
+    return true
+  end
   local root = thread_root(state, annotation)
   local id = tostring(root.id)
   state.folded_thread[id] = not state.folded_thread[id]

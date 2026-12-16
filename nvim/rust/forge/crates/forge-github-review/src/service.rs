@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{Context, Result, ReviewDocumentError, ensure};
-use forge_buffer::identity::DocumentId;
+use forge_buffer::identity::{DocumentId, RegionId};
 use forge_github::comment::GithubCommentRemote;
 use forge_github::pull_request::{
     DesiredPullRequestState, PullRequestLifecycle, PullRequestOperation, PullRequestOutcome,
@@ -64,7 +64,7 @@ pub use walkthrough::{
 use crate::review::{
     DraftOwner, DraftWrite, OwnedDraftPatch, ReviewDocument, ReviewDraftApplyDelivery,
     ReviewDraftApplyOutcome, ReviewMode, ReviewSnapshot, ReviewSubmissionPhase,
-    ReviewSubmissionState, ReviewVerdict, draft_revision, stored_submission_operation,
+    ReviewSubmissionState, ReviewVerdict, SaveGroup, draft_revision, stored_submission_operation,
 };
 use forge_buffer::edit::{EditBudget, RegionEdit};
 
@@ -1230,10 +1230,35 @@ impl ReviewService {
         id: &DocumentId,
         capture: Vec<RegionEdit>,
     ) -> Result<ReviewSaveResult> {
+        self.save_capture(id, capture, None).await
+    }
+
+    /// Submit one captured header field when selected, or all dirty fields and reviewers.
+    /// Reject a scoped request unless its only edit matches the selected header field.
+    pub async fn save_capture(
+        &self,
+        id: &DocumentId,
+        mut capture: Vec<RegionEdit>,
+        region: Option<RegionId>,
+    ) -> Result<ReviewSaveResult> {
         ensure!(
             capture.iter().all(|edit| &edit.document == id),
             "capture belongs to another review"
         );
+        let selected = if let Some(region) = region {
+            ensure!(
+                matches!(region.0.as_str(), "title" | "body" | "reviewers")
+                    || crate::review::METADATA.contains(&region.0.as_str()),
+                "expected an editable PR header field"
+            );
+            ensure!(
+                matches!(capture.as_slice(), [edit] if edit.region == region),
+                "expected exactly one capture for the selected PR field"
+            );
+            capture.pop()
+        } else {
+            None
+        };
         let job = Arc::clone(&self.job_admission)
             .try_acquire_owned()
             .context("review job admission is full")?;
@@ -1249,23 +1274,34 @@ impl ReviewService {
                         .document
                         .lock()
                         .expect("review document poisoned");
-                    document.capture_draft(capture)?;
+                    if selected.is_none() {
+                        document.capture_draft(capture)?;
+                    }
                     document.target.repository.clone()
                 };
                 let actor = guard.owner.remote.read_actor(repository).await?;
+                if let Some(edit) = selected {
+                    return service
+                        .save_fields(&guard, SaveGroup::Field(edit), &actor)
+                        .await;
+                }
                 guard
                     .owner
                     .document
                     .lock()
                     .expect("review document poisoned")
                     .validate_reviewers(&actor.login)?;
-                let fields = service.save_fields(&guard, false, &actor).await?;
+                let fields = service
+                    .save_fields(&guard, SaveGroup::Header, &actor)
+                    .await?;
                 if fields.snapshot.uncertain
                     || fields.remote.as_ref().is_some_and(|result| !result.ok)
                 {
                     return Ok(fields);
                 }
-                let mut reviewers = service.save_fields(&guard, true, &actor).await?;
+                let mut reviewers = service
+                    .save_fields(&guard, SaveGroup::Reviewers, &actor)
+                    .await?;
                 if reviewers.remote.is_none() {
                     reviewers.remote = fields.remote;
                 }
@@ -1284,7 +1320,7 @@ impl ReviewService {
     async fn save_fields(
         &self,
         guard: &RemoteGuard,
-        reviewers: bool,
+        group: SaveGroup,
         actor: &forge_github::remote::RemoteActor,
     ) -> Result<ReviewSaveResult> {
         use forge_github::recovery::RecoveryPhase;
@@ -1296,18 +1332,28 @@ impl ReviewService {
                 .document
                 .lock()
                 .expect("review document poisoned");
-            let snapshot = document.snapshot()?;
-            if reviewers {
+            let sequence = match &group {
+                SaveGroup::Field(edit) => edit.sequence.0,
+                SaveGroup::Header | SaveGroup::Reviewers => document
+                    .snapshot()?
+                    .field
+                    .iter()
+                    .map(|field| field.sequence.0)
+                    .max()
+                    .unwrap_or(0),
+            };
+            let group = match group {
+                SaveGroup::Field(edit) if edit.region.0 == "reviewers" => {
+                    document.capture_draft(vec![edit])?;
+                    SaveGroup::Reviewers
+                }
+                SaveGroup::Header | SaveGroup::Field(_) | SaveGroup::Reviewers => group,
+            };
+            if matches!(group, SaveGroup::Reviewers) {
                 document.validate_reviewers(&actor.login)?;
             }
-            let sequence = snapshot
-                .field
-                .iter()
-                .map(|field| field.sequence.0)
-                .max()
-                .unwrap_or(0);
             document
-                .begin_save(operation_id.clone(), reviewers)?
+                .begin_save(operation_id.clone(), group)?
                 .map(|mutation| {
                     (
                         document.target.clone(),

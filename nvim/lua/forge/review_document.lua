@@ -16,6 +16,7 @@ local dispatch_lifecycle
 local load_actor
 local save_draft_from_composer
 ---@class ForgeReviewSave
+---@field region? string
 ---@field text table<string, string> Native field values accepted by the latest save action.
 ---@field capture? table[]
 ---@type table<string, table>
@@ -304,7 +305,7 @@ function M.attach_fold_window(state, window)
     state.window_view = state.window_view or { [state.view.window] = state.view }
     local view = state.window_view[window]
     if not view or not view.active then
-      view = input.open(state.replica, window, { margin = 0, virtualedit = "", conceal = { level = 2, cursor = "" } })
+      view = M.open_view(state, window)
       state.window_view[window] = view
     end
     if view ~= state.view then
@@ -348,6 +349,11 @@ end
 function M.sync_markdown(state)
   local replica = state.replica
   local native = replica and replica.editable.native
+  if state.active and replica and not native and replica.region_owner.body then
+    if state.markdown then description_markdown.refresh(state.markdown)
+    else state.markdown = description_markdown.attach_snapshot(replica) end
+    return
+  end
   if not state.active or not native or not native.anchor or not native.anchor.body then
     description_markdown.detach(state.markdown)
     state.markdown = nil
@@ -374,6 +380,16 @@ function M.sync_dirty(state)
     if comment.dirty or comment.uncertain then dirty = true break end
   end
   vim.bo[replica.buffer].modified = dirty
+end
+
+---Attach projected rows before resolving the physical description range.
+---@param state table
+---@param delivery ForgeGithubReviewMaterialization
+function M.present(state, delivery)
+  if delivery.comment and not state.local_comment_view then
+    require("forge.review_comments").attach(state, delivery)
+  end
+  M.sync_markdown(state)
 end
 
 function M.refresh(state, callback)
@@ -457,19 +473,18 @@ function M.refresh(state, callback)
       state.background = nil
       state.shown = true
       retain(state)
-      state.view = input.open(state.replica, state.window, { margin = 0, virtualedit = "", conceal = { level = 2, cursor = "" } })
+      state.view = M.open_view(state)
       M.attach_fold_window(state, state.window)
       M.resize(state)
       if state.on_open then state.on_open(state) end
     end
-    if applied.kind == "Applied" and delivery.comment and not attached then require("forge.review_comments").attach(state, delivery) end
+    if applied.kind == "Applied" then M.present(state, delivery) end
     -- A snapshot the buffer already holds applies without a render, so a walkthrough that
     -- arrived with it would otherwise stay undrawn.
     if walkthrough_changed then draw_walkthrough(state) end
 
     M.sync_editing(state)
     M.sync_dirty(state)
-    M.sync_markdown(state)
     if applied.kind == "Applied" then watch_diff_redraw(state) end
     log.write("pr.presentation.applied", { load_id = state.load_id, document = state.document,
       apply_us = math.floor((vim.uv.hrtime() - apply_started) / 1000),
@@ -954,7 +969,9 @@ dispatch_save = function(state)
   local capture = state.saving.capture
   for _, field in ipairs(capture) do field.base = state.replica.editable.region[field.region].revision end
   state.snapshot_required = true
-  publish_capture(state, rpc.github.review_document_save, { document = state.document, capture = capture }, function(result, failure)
+  publish_capture(state, rpc.github.review_document_save, {
+    document = state.document, capture = capture, region = state.saving.region,
+  }, function(result, failure)
     state.saving = nil
     state.save_generation = (state.save_generation or 0) + 1
     local snapshot = type(result) == "table" and type(result.snapshot) == "table" and result.snapshot
@@ -1060,6 +1077,18 @@ local function save_comments(state, finish)
   end
   submit(1)
   return true
+end
+
+local function save_field(state, region)
+  if state.mode ~= "overview" or publication_unavailable(state) or state.pending_operation
+    or not field_editor.can_save(state, region) then
+    state.notice("Finish the pending PR update before saving this field.")
+    return
+  end
+  local capture = editable.capture_draft(state.replica.editable, { [region] = true })
+  if #capture == 0 then return end
+  queue_operation(state, { kind = "save", region = region, capture = capture, text = { [region] = capture[1].text } })
+  dispatch_save(state)
 end
 
 --- Save PR fields in Overview. The review composer saves its own draft.
@@ -1609,15 +1638,59 @@ function M.reply_comment(state, callback)
   return started
 end
 
---- Open the shared composer on the diff selection, or on the saved draft card under the cursor.
---- Saving the composer upserts the draft locally; nothing reaches GitHub until submission.
+local function compose_conversation(state)
+  local repository = state.repository
+  if not repository or not state.number or not state.local_comment_view then return false end
+  local target = require("forge.draft_comments").input_target(state.replica.buffer, nil, true)
+  if not target then return false end
+  local confirm = require("github.conversation").confirmation(state, function(text, parent, done)
+    if publication_unavailable(state) or state.pending_operation or state.conversation_recovery or state.mode ~= "overview" then
+      return done("Finish the pending PR update or recovery before posting.")
+    end
+    if repository.hostname ~= require("github.repo_cache").hostname() then
+      return done("The GitHub host changed. Reopen this pull request.")
+    end
+    state.comment_running = true
+    require("github.mutation").run({
+      repo = repository.owner .. "/" .. repository.name, number = state.number, parent_node_id = parent,
+      mutation = { operation = "conversation_create", body = text },
+    }, function(record, failure)
+      state.comment_running = false
+      local phase = record and record.state.phase
+      if failure and record and phase ~= "rejected" then state.conversation_recovery = record end
+      if phase == "confirmed" then
+        done()
+        M.read_section(state, "conversation")
+      else
+        done(failure or "GitHub did not confirm the comment.")
+      end
+      settled(state)
+    end)
+  end)
+  require("forge.shared.comment_input").open(target, false, function() end, nil, {
+    plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = "PR comment",
+    source_caption = "Post a PR comment", save_view = "review", save_action = "sync",
+    confirm_label = "Post comment to GitHub", confirm = confirm,
+    is_current = function() return state.active and state.mode == "overview" end,
+  })
+  return true
+end
+
+---Post a conversation comment in Overview. Review comments belong to the batched draft.
 function M.add_comment(state, callback)
+  if state.active and state.replica and state.mode == "overview" then return compose_conversation(state) end
   if not state.active or not state.replica or state.mode ~= "batched" then return false end
   return require("forge.review_comments").compose(state, save_draft_from_composer(state))
 end
 
 function M.comment(state, command, callback, submitted)
   if not state.active or not state.document or not state.replica then return false end
+  if command and command.operation == "save" and (state.save_uncertain or state.host_lost
+    or state.submission_recovery or state.rebinding or state.conversation_recovery
+    or vim.iter(state.comment_by_region or {}):any(function(_, item) return item.uncertain end)) then
+    if callback then callback(nil, "Recover the pending PR update before saving a comment.") end
+    return true
+  end
   local recovering = command and command.operation == "recover"
   local pending
   if recovering then
@@ -1667,6 +1740,18 @@ function M.comment(state, command, callback, submitted)
     end
     if failure then failed(state, failure) end
     notify_operation(state, pending.callback, delivery, failure)
+    if not failure and type(delivery.remote) == "table" and delivery.remote.outcome == "confirmed" then
+      for prefix, region in pairs(state.message_regions or {}) do
+        if region == delivery.snapshot.region and prefix:match("^section:Conversation:") then
+          if delivery.snapshot.deleted then
+            state.message_regions[prefix] = nil
+            state.message_previews[region] = nil
+          end
+          M.read_section(state, "conversation")
+          break
+        end
+      end
+    end
     M.sync_editing(state)
     M.sync_dirty(state)
     M.sync_markdown(state)
@@ -1871,7 +1956,7 @@ function M.rebind(state, callback)
           state.rendering, state.snapshot_refreshing, state.revalidating, state.initial_section_loading = false, false, false, false
           state.resizing, state.resize_pending, state.refresh_pending, state.activation_pending = false, false, false, nil
           state.action_running, state.batched_running, state.initial_sections_complete = false, false, true
-          state.view = input.open(state.replica, state.window, { margin = 0, virtualedit = "" })
+          state.view = M.open_view(state)
           state.view_ready, state.snapshot_required = false, nil
           if state.bind_commands then state.bind_commands() end
           M.attach_fold_window(state, state.window)
@@ -1918,6 +2003,24 @@ local function reference_title(state, number)
   if status then return status.cached_pr_title(state.hostname, repo.owner .. "/" .. repo.name, number) end
 end
 
+---Create the window presentation shared by Overview and the GitHub picker.
+---@param state table
+---@param window? integer
+---@return ForgeInputView
+function M.open_view(state, window)
+  local repository = state.repository
+  if repository and repository.owner and repository.name and state.hostname == require("github.repo_cache").hostname() then
+    local repo = repository.owner .. "/" .. repository.name
+    local issues = require("github.issue_index")
+    require("forge.review_references").attach(state, function(number)
+      return issues.cached_title(repo, number) or reference_title(state, number)
+    end)
+  end
+  return input.open(state.replica, window or state.window, {
+    margin = 0, virtualedit = "", conceal = { level = 2, cursor = state.replica.editable.native and "" or "nvic" },
+  })
+end
+
 local function browse_reference(state)
   local destination = require("forge.draft_comments").link_at_cursor(vim.api.nvim_get_current_win())
   if destination then
@@ -1959,13 +2062,13 @@ local function open_header(state, params, ready, reject)
 end
 
 ---Load the same Overview header and sections as an editor, outside its retained document cache.
----@param item GithubSubject
----@param directory string
+---@param target GithubPickerTarget
 ---@param width ForgeGithubWidthProfile
 ---@param current fun():boolean
 ---@param publish GithubPickerPublish
 ---@return fun()
-function M.picker_preview(item, directory, width, current, publish)
+function M.picker_preview(target, width, current, publish)
+  local directory = target.directory
   local state = {
     active = true, directory = directory, explicit_repository = true, is_current = current,
     notice = function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge review preview" }) end,
@@ -1990,7 +2093,7 @@ function M.picker_preview(item, directory, width, current, publish)
         return
       end
       if not ready then close() end
-      publish(delivery.snapshot, nil, ready)
+      publish(delivery, nil, ready)
     end)
   end
   local function load_sections()
@@ -2002,14 +2105,8 @@ function M.picker_preview(item, directory, width, current, publish)
       render()
     end)
   end
-  local owner, name = item.repo:match("^([^/%s]+)/([^/%s]+)$")
-  if not owner then
-    reject("GitHub pull request repository must use owner/repo")
-    return close
-  end
   open_header(state, {
-    directory = directory, number = item.number,
-    repository = { hostname = require("github.repo_cache").hostname(), owner = owner, name = name },
+    directory = directory, number = target.number, repository = target.repository,
   }, function() render(load_sections) end, reject)
   return close
 end
@@ -2046,7 +2143,7 @@ function M.open(options)
     end
     local previous_view = cached.view or cached.closed_view
     if previous_view then input.close(previous_view) end
-    cached.view = input.open(cached.replica, window, { margin = 0, virtualedit = "", conceal = { level = 2, cursor = "" } })
+    cached.view = M.open_view(cached)
     if previous_view then cached.view.id, cached.view.sequence = previous_view.id, previous_view.sequence end
     cached.closed_view, cached.view_ready = nil, false
     M.attach_fold_window(cached, window)
@@ -2079,6 +2176,7 @@ function M.open(options)
     on_open = options.on_open,
     notice = options.on_error or function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge review" }) end,
   }
+  state.save_field = function(region) save_field(state, region) end
   log.write("pr.open", { load_id = state.load_id, elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })
   local params = options.target and { directory = state.directory, target = vim.deepcopy(options.target) }
     or { directory = state.directory, repository = vim.deepcopy(assert(options.repository)), number = assert(options.number), initial = vim.deepcopy(options.initial) }
@@ -2099,9 +2197,6 @@ function M.open(options)
         cache.ensure_metadata(state.directory, repo)
         local issues = require("github.issue_index")
         local references = require("forge.review_references")
-        references.attach(state, function(number)
-          return issues.cached_title(repo, number) or reference_title(state, number)
-        end)
         issues.ensure_repo(state.directory, repo, { manual = false, on_complete = function(result)
           if result.ok and state.active and vim.api.nvim_buf_is_valid(state.replica.buffer) then
             references.refresh(state.replica.buffer)
@@ -2157,7 +2252,7 @@ function M.open(options)
       title = function() return titled((batched and "Review #" or "PR #") .. tostring(state.number or "")) end,
       narrow_title = function() return titled("< #" .. tostring(state.number or "")) end,
       toggle_thread = function()
-        return require("forge.draft_comments").toggle_thread_fold(state.replica.buffer, state.window)
+        return require("forge.review_comments").toggle_fold(state)
       end,
       expand_gap = function(gap, block, done)
         local location = { block = block.id, position = { row = 0, column = 0 } }
@@ -2214,6 +2309,14 @@ function M.open(options)
     end
     state.bind_commands()
     local function recover()
+      if state.conversation_recovery then
+        require("github.mutation").resolve(state.conversation_recovery, nil, function(_, failure)
+          if failure then state.notice(failure) return end
+          state.conversation_recovery = nil
+          M.read_section(state, "conversation")
+        end)
+        return
+      end
       for _, region in ipairs(vim.fn.sort(vim.tbl_keys(state.comment_by_region or {}))) do
         local comment = state.comment_by_region[region]
         if comment.uncertain then pick_mutation_recovery(state, comment) return end

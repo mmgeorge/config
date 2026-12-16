@@ -4,7 +4,7 @@ use super::reply;
 use crate::error::Result;
 use forge_buffer::edit::RegionEdit;
 use forge_buffer::{
-    identity::{DocumentId, ViewId},
+    identity::{DocumentId, RegionId, ViewId},
     input::DocumentInput,
     width::WidthProfile,
 };
@@ -21,6 +21,10 @@ use crate::runtime::ForgeRuntime;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum IssueRequest {
+    ConversationHead {
+        repository: GithubRepositoryId,
+        number: u64,
+    },
     UploadImage {
         repository: GithubRepositoryId,
         path: PathBuf,
@@ -57,6 +61,7 @@ enum IssueRequest {
     },
     Save {
         document: DocumentId,
+        region: Option<RegionId>,
         #[serde(default)]
         capture: Vec<RegionEdit>,
     },
@@ -93,6 +98,12 @@ enum IssueRequest {
 
 pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Response> {
     Ok(match request.decode_params()? {
+        IssueRequest::ConversationHead { repository, number } => Response::success(
+            request.id,
+            host.github_remote
+                .conversation_head(&repository, number)
+                .await?,
+        )?,
         IssueRequest::UploadImage {
             repository,
             path,
@@ -154,8 +165,16 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
         IssueRequest::Snapshot { document } => {
             Response::success(request.id, host.issues.snapshot(&document).await?)?
         }
-        IssueRequest::Save { document, capture } => {
-            Response::success(request.id, host.issues.save(&document, capture).await?)?
+        IssueRequest::Save {
+            document,
+            capture,
+            region,
+        } => {
+            let result = match region {
+                Some(region) => host.issues.save_field(&document, region, capture).await?,
+                None => host.issues.save(&document, capture).await?,
+            };
+            Response::success(request.id, result)?
         }
         IssueRequest::Reply {
             document,

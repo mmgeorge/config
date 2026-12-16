@@ -8,6 +8,28 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["a lost response cannot adopt an earlier comment's receipt"] = function()
+  local mutation = require("github.mutation")
+  notify.capture()
+  local completed
+  mutation._set_runner_for_test(function(route, params, reply)
+    if route == "github.actor.get" then reply({ node_id = "ACTOR" })
+    elseif route == "github.review.mutate" then reply(nil, "connection lost")
+    else
+      eq(route, "github.recovery.inspect")
+      reply({ version = 1, resource = params.resource, capture = { actor = "ACTOR", operation_id = "earlier" },
+        state = { phase = "confirmed" } })
+    end
+  end)
+  mutation.run({ repo = "owner/repo", number = 7, mutation = { operation = "conversation_create", body = "Reply" } },
+    function(record, failure)
+      eq(record, nil)
+      assert(failure:find("connection lost", 1, true))
+      completed = true
+    end)
+  eq(completed, true)
+end
+
 T["mutation"] = function()
   local mutation = require("github.mutation")
   local notification = notify.capture()

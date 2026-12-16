@@ -3,7 +3,7 @@ use crate::issue::{IssueDocument, IssueEditResult, IssueFieldState};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     edit::{EditBudget, RegionEdit, SaveOutcome},
-    identity::DocumentId,
+    identity::{DocumentId, RegionId},
     patch::BufferSnapshot,
     width::WidthProfile,
 };
@@ -392,7 +392,6 @@ impl IssueDocumentService {
                 detail,
                 budget,
                 width,
-                true,
             )?;
             Ok(document.snapshot())
         })
@@ -435,7 +434,28 @@ impl IssueDocumentService {
             .await
             .context("issue edit ended without durable collection")?
     }
+
+    /// Submit all dirty issue fields, including restored drafts.
     pub async fn save(&self, id: &DocumentId, capture: Vec<RegionEdit>) -> Result<IssueSave> {
+        self.save_capture(id, capture, None).await
+    }
+
+    /// Submit only the selected issue field. Reject an empty, extra or mismatched capture.
+    pub async fn save_field(
+        &self,
+        id: &DocumentId,
+        region: RegionId,
+        capture: Vec<RegionEdit>,
+    ) -> Result<IssueSave> {
+        self.save_capture(id, capture, Some(region)).await
+    }
+
+    async fn save_capture(
+        &self,
+        id: &DocumentId,
+        capture: Vec<RegionEdit>,
+        region: Option<RegionId>,
+    ) -> Result<IssueSave> {
         ensure!(
             capture.iter().all(|field| &field.document == id),
             "capture belongs to another issue"
@@ -453,7 +473,7 @@ impl IssueDocumentService {
         let (sender, receiver) = oneshot::channel();
         self.spawn(async move {
             let _job = job;
-            let result = service.execute_save(owner, capture).await;
+            let result = service.execute_save(owner, capture, region).await;
             drop(guard);
             let _ = sender.send(result);
         })?;
@@ -587,6 +607,7 @@ impl IssueDocumentService {
         &self,
         owner: Arc<IssueOwner>,
         capture: Vec<RegionEdit>,
+        region: Option<RegionId>,
     ) -> Result<IssueSave> {
         let (mutation, operation, sequence, node_id) = {
             let mut document = owner.document.lock().await;
@@ -602,8 +623,7 @@ impl IssueDocumentService {
                         .is_none_or(|record| terminal_outcome(&record.state).is_some()),
                 "issue requires recovery or a fresh observation before saving"
             );
-            document.capture_draft(capture)?;
-            let Some(mutation) = document.begin_save()? else {
+            let Some(mutation) = document.capture_save(capture, region.as_ref())? else {
                 self.github
                     .review_draft_write(owner.resource.clone(), document.draft_payload()?)
                     .await?;

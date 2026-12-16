@@ -1724,21 +1724,30 @@ async fn uncertain_pr_capture_survives_restart_and_settles_without_reposting() {
     assert_eq!(remote.writes.lock().unwrap().len(), 1);
 }
 
-async fn change(service: &ReviewService, document: &DocumentId, region: &str, text: &str) {
+fn field_capture(
+    service: &ReviewService,
+    document: &DocumentId,
+    region: &str,
+    text: &str,
+) -> RegionEdit {
     let snapshot = service.snapshot(document).unwrap();
     let field = snapshot
         .field
         .iter()
         .find(|field| field.region.0 == region)
         .unwrap();
+    RegionEdit {
+        document: document.clone(),
+        region: RegionId(region.into()),
+        base: field.revision,
+        sequence: EditSequence(field.sequence.0 + 1),
+        text: text.into(),
+    }
+}
+
+async fn change(service: &ReviewService, document: &DocumentId, region: &str, text: &str) {
     service
-        .region_edit(RegionEdit {
-            document: document.clone(),
-            region: RegionId(region.into()),
-            base: field.revision,
-            sequence: EditSequence(field.sequence.0 + 1),
-            text: text.into(),
-        })
+        .region_edit(field_capture(service, document, region, text))
         .await
         .unwrap();
 }
@@ -1949,6 +1958,104 @@ async fn edit_comment(
         })
         .await
         .unwrap();
+}
+
+/// Build the conversation page for the editable published comment.
+fn conversation_page() -> forge_github::review_api::ReviewPage {
+    use forge_github::review_api::{Review, ReviewId, ReviewPage, ReviewUser};
+    let comment = comment_state();
+    ReviewPage {
+        records: vec![ReviewRecord::Review(Review {
+            id: ReviewId::Number(comment.database_id),
+            node_id: Some(comment.id),
+            body: Some(comment.body),
+            html_url: Some(comment.url),
+            user: Some(ReviewUser {
+                login: Some("viewer".into()),
+                node_id: None,
+            }),
+            state: None,
+            commit_id: None,
+            path: None,
+            line: None,
+            side: None,
+            in_reply_to_id: None,
+            submitted_at: None,
+            updated_at: None,
+            created_at: None,
+        })],
+        next_cursor: None,
+        complete: true,
+    }
+}
+
+/// Keep the original conversation row when a composer loads its source.
+#[tokio::test]
+async fn loading_a_conversation_comment_does_not_add_a_second_body() {
+    use forge_github_review::service::ReviewSectionKind;
+    let remote = remote();
+    remote
+        .section_page
+        .lock()
+        .unwrap()
+        .push_back(conversation_page());
+    let service = analysis_service(&remote);
+    let document = open_sections(&service, &remote, &[ReviewSectionKind::Conversation]).await;
+    let initial = review_frame(&service, &document).await;
+    assert!(
+        initial
+            .snapshot
+            .block
+            .iter()
+            .any(|block| block.id.0.starts_with("section:Conversation:")
+                && block.id.0.ends_with(":body"))
+    );
+    let loaded = service
+        .comment(&document, vec![], load_comment())
+        .await
+        .unwrap();
+    assert!(
+        loaded.patch.is_none(),
+        "import inserted a duplicate comment"
+    );
+    let frame = review_frame(&service, &document).await;
+    assert!(
+        !frame
+            .snapshot
+            .block
+            .iter()
+            .any(|block| block.id.0 == format!("region:{}", loaded.snapshot.region.0))
+    );
+}
+
+/// A confirmed delete leaves no editable change for the next save.
+#[tokio::test]
+async fn confirmed_comment_deletion_is_clean() {
+    use forge_github_review::{comments::CommentSaveAction, review::ReviewCommentCommand};
+    let remote = remote();
+    let service = ReviewService::new(github(&remote));
+    let document = service
+        .open_pr(remote.clone(), target())
+        .await
+        .unwrap()
+        .document;
+    let loaded = service
+        .comment(&document, vec![], load_comment())
+        .await
+        .unwrap();
+    let deleted = service
+        .comment(
+            &document,
+            vec![],
+            ReviewCommentCommand::Save {
+                comment: loaded.snapshot.comment,
+                action: CommentSaveAction::Delete,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deleted.snapshot.deleted);
+    assert!(!deleted.snapshot.dirty);
 }
 
 #[tokio::test]
@@ -2564,6 +2671,77 @@ async fn pr_head_opens_the_full_remote_commit_from_a_short_sha() {
         .await
         .unwrap();
     assert_eq!(action.effect.unwrap().oid, Some("b".repeat(40)));
+}
+
+#[tokio::test]
+async fn saving_the_pr_title_guards_its_baseline_and_leaves_other_drafts_alone() {
+    let remote = remote();
+    let (service, document) = reviewer_document(&remote).await;
+    change(&service, &document, "body", "Draft body").await;
+    change(&service, &document, "reviewers", "@viewer").await;
+    let title = field_capture(&service, &document, "title", "Renamed");
+    let saved = service
+        .save_capture(&document, vec![title], Some(RegionId("title".into())))
+        .await
+        .unwrap();
+    let mut expected = HeaderEdit::pull_request("PR_test");
+    expected.set("title", "Initial title", "Renamed").unwrap();
+    assert_eq!(remote.header_writes.lock().unwrap().as_slice(), &[expected]);
+    assert!(remote.reviewer_writes.lock().unwrap().is_empty());
+    let dirty = saved
+        .snapshot
+        .field
+        .iter()
+        .filter(|field| field.dirty)
+        .map(|field| field.region.0.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(dirty, ["body", "reviewers"]);
+}
+
+#[tokio::test]
+async fn accepting_reviewers_leaves_the_description_unsent() {
+    let remote = remote();
+    let (service, document) = reviewer_document(&remote).await;
+    change(&service, &document, "body", "Draft body").await;
+    let reviewers = field_capture(&service, &document, "reviewers", "@bob @owner/core");
+    let saved = service
+        .save_capture(
+            &document,
+            vec![reviewers],
+            Some(RegionId("reviewers".into())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote.reviewer_writes.lock().unwrap().len(), 1);
+    assert!(remote.header_writes.lock().unwrap().is_empty());
+    assert!(remote.writes.lock().unwrap().is_empty());
+    assert!(
+        saved
+            .snapshot
+            .field
+            .iter()
+            .any(|field| field.region.0 == "body" && field.dirty)
+    );
+}
+
+#[tokio::test]
+async fn scoped_pr_save_rejects_extra_edits_before_accepting_any() {
+    let (remote, service, document) = editable_header().await;
+    let title = field_capture(&service, &document, "title", "Renamed");
+    let body = field_capture(&service, &document, "body", "Unrelated");
+    let result = service
+        .save_capture(&document, vec![title, body], Some(RegionId("title".into())))
+        .await;
+    assert!(result.is_err());
+    assert!(
+        service
+            .snapshot(&document)
+            .unwrap()
+            .field
+            .iter()
+            .all(|field| !field.dirty)
+    );
+    assert!(remote.header_writes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

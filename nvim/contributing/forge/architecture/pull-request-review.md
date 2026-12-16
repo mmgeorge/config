@@ -51,14 +51,17 @@ After thread placement, both PR modes use the same source-row painter as Status 
 
 Commentable PR files use the line matcher. GitHub interprets inline targets against its patch for the reviewed revision. A declaration comparison could display a moved line as a removal and offer a left-side target where the remote patch treats that line as context. Changing the PR matcher would require validating the side and line of each target against that revision's remote patch.
 
-Rust validates reviewer names before any field write, so a bad reviewer request cannot cause a partial save. GitHub has no reviewer-operation identity, so recovery closes the unknown operation after observing the current reviewer set.
+The host checks that a picker save captures only the named region. A reviewer selection validates and submits only reviewer changes. Other pickers use the header mutation with the selected field's baseline. A document-wide save validates reviewers before the first field write. GitHub has no reviewer-operation identity, so recovery closes the unknown operation after observing the current reviewer set.
 
 ## Comments
 
 The PR adapter uses the same boxed thread presentation as Status and Plan Review.
 Cursor movement selects the comment for commands while keeping the card at its
-rendered width. An explicit edit opens authored buffer rows and anchors the
-comment's editable region to them. Batched draft comments use the shared composer.
+rendered width. An explicit edit opens the authored text in the shared composer.
+When a conversation already contains the GitHub node, Rust keeps the imported
+comment's editable state without inserting a second body. Lua refreshes the
+conversation after GitHub confirms an edit or deletion. A deleted comment
+retains its identity and no longer counts as an unsynced edit.
 
 `CommentStore` gives each comment or draft a stable `CommentId`, and each displayed copy a separate `CommentOccurrenceId`. Focus selects exactly one occurrence, and removing an occurrence never discards its body or reply draft.
 
@@ -84,7 +87,7 @@ The host owns the local review draft: the summary, draft inline comments, and re
 
 Every writer of `review.json` replaces only the fields it owns. The shared draft envelope owns creation, issue, and recovery data. The review editor supplies `ReviewFields` for PR data, preserving the difference between an omitted field and a null that clears an earlier value. The issue editor uses the same review schema because an issue and a PR at the same repository number share the file. Writes retain all known fields and discard unrecognized top-level keys. PR fields and published comments, the authored draft, and viewed progress each write through `DraftStore::update`, which reads, validates, and publishes under the repository lease and draft-file lock, and `native_comments` merges entry by entry so a published-comment settlement cannot erase a draft.
 
-Overview never creates comments. Its Reply action and activating an inline comment target enter Review and open the shared composer. `cc` opens the separate final comment editor. `Ctrl-S` saves the summary through the local draft operation, not a GitHub mutation. The verdict commands confirm a specific public draft before submitting it. Private discussions use a different store and never enter that capture.
+Overview posts top-level conversation comments. Its Reply action and activating an inline comment target enter Review and open the shared composer. `cc` opens the separate final comment editor. `Ctrl-S` saves the summary through the local draft operation, not a GitHub mutation. The verdict commands confirm a specific public draft before submitting it. Private discussions use a different store and never enter that capture.
 
 Submission sends the verdict, the latest summary text, and the observed revision. The host waits for earlier draft writes, builds one `ReviewSubmit` capture from the committed draft pinned to the retained PR head, and writes the capture before any GitHub call. Drafts anchored to another head block submission as `stale_anchor`; a close-unknown requires a fresh Overview read first. The capture freezes the draft through its own `submission_running` state rather than the PR field `saving` flag.
 
@@ -95,9 +98,20 @@ projection after Activity. The host owns the underlying source positions.
 These inputs share the issue editor's pickers and save by project item ID.
 
 `E` opens a prefilled composer for an authored GitHub comment in Overview or
-a saved draft in Review. Overview keeps the edited body in the local capture
-until the document is saved. Review updates the draft for later submission.
-AI discussions keep their separate input and storage.
+a saved draft in Review. Confirming in Overview submits only that comment.
+`C` in Overview creates a top-level comment through the shared conversation
+check and durable mutation queue. For a conversation or thread edit, Overview
+keeps the posted block visible until the Markdown renderer returns the new
+rows and highlights. Each preview row points back to the same comment, so
+reopening the composer or saving uses the complete authored Markdown even
+when the rendered row count changes. Review updates the draft for later submission.
+GitHub cards opt into per-message folding. For conversation and review thread
+blocks, the heading and body share the host's message fold. Lua maps the
+collapsed `...` row back to the body for navigation and excludes it from
+editable ranges. AI discussions fold as a unit and keep their separate
+input and storage.
+
+Picker previews use the Overview comment projection for both the initial header and later sections. The read-only description resolves its physical rows after the projection inserts project inputs. The reference renderer reads the projected field ranges to show cached issue and PR titles. Editing guards and draft capture belong to the opened document.
 
 ## Walkthrough
 

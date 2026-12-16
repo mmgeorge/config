@@ -118,7 +118,6 @@ impl IssueDocument {
             detail,
             budget,
             WidthProfile::default(),
-            false,
         )
     }
 
@@ -130,7 +129,6 @@ impl IssueDocument {
         detail: IssueDetail,
         budget: EditBudget,
         width: WidthProfile,
-        preview: bool,
     ) -> Result<Self> {
         validate_detail(&repository, &node_id, &detail)?;
         let mut edits = EditStore::new(
@@ -147,8 +145,7 @@ impl IssueDocument {
             .into_iter()
             .map(|name| field_block(&edits, name))
             .collect::<Result<Vec<_>>>()?;
-        let projection =
-            crate::issue_presentation::project_at_width(&detail, fields, &width, preview)?;
+        let projection = crate::issue_presentation::project(&detail, fields, &width)?;
         Ok(Self {
             repository,
             number: detail.number,
@@ -430,6 +427,31 @@ impl IssueDocument {
     }
 
     pub fn capture_draft(&mut self, capture: Vec<RegionEdit>) -> Result<()> {
+        self.capture_fields(capture, &ISSUE_FIELD)
+    }
+
+    /// Validate and submit the same fields so unrelated drafts retain their baselines.
+    pub(crate) fn capture_save(
+        &mut self,
+        capture: Vec<RegionEdit>,
+        region: Option<&RegionId>,
+    ) -> Result<Option<ReviewMutation>> {
+        let selected;
+        let fields: &[&str] = if let Some(region) = region {
+            ensure!(
+                matches!(capture.as_slice(), [edit] if &edit.region == region),
+                "expected exactly one capture for the selected issue field"
+            );
+            selected = [region.0.as_str()];
+            &selected
+        } else {
+            &ISSUE_FIELD
+        };
+        self.capture_fields(capture, fields)?;
+        self.begin_field_save(fields)
+    }
+
+    fn capture_fields(&mut self, capture: Vec<RegionEdit>, fields: &[&str]) -> Result<()> {
         for edit in &capture {
             ensure!(
                 ISSUE_FIELD.contains(&edit.region.0.as_str()),
@@ -445,7 +467,7 @@ impl IssueDocument {
         let changed: Vec<_> = capture.iter().map(|edit| edit.region.clone()).collect();
         let captured = self.edits.prepare_capture(capture, &[])?;
         let mut edit = HeaderEdit::issue();
-        for name in ISSUE_FIELD {
+        for &name in fields {
             let field = captured.snapshot(&RegionId(name.into()))?;
             ensure!(
                 field.remote.is_none(),
@@ -524,6 +546,10 @@ impl IssueDocument {
 
     /// Submit one header capture with baseline values for stale checks and membership deltas.
     pub fn begin_save(&mut self) -> Result<Option<ReviewMutation>> {
+        self.begin_field_save(&ISSUE_FIELD)
+    }
+
+    fn begin_field_save(&mut self, fields: &[&str]) -> Result<Option<ReviewMutation>> {
         ensure!(
             !self.fresh_required,
             "issue requires a fresh observation before saving"
@@ -534,7 +560,7 @@ impl IssueDocument {
         );
         let mut edit = HeaderEdit::issue();
         let mut unchanged = Vec::new();
-        for name in ISSUE_FIELD {
+        for &name in fields {
             let region = RegionId(name.into());
             let field = self.edits.snapshot(&region)?;
             ensure!(
@@ -556,7 +582,7 @@ impl IssueDocument {
         if edit.is_empty() {
             return Ok(None);
         }
-        for field in ISSUE_FIELD {
+        for &field in fields {
             match self.edits.begin_save(&RegionId(field.into())) {
                 Ok(Some(submission)) => self.pending.push(submission),
                 Ok(None) => {}

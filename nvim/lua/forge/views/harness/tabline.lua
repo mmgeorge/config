@@ -1,4 +1,4 @@
---- Tab labels for Harness views.
+--- Tab labels for Harness and GitHub views.
 ---
 --- A label is never stored: `render` resolves each tab to the Harness view whose transcript
 --- window lies in it and shows that view's transcript buffer, or failing that to the view whose
@@ -63,11 +63,18 @@ local function displayed_state(tab)
   return nil
 end
 
+---@param prefix string
+---@param name string
+---@return string
+local function short_label(prefix, name)
+  return prefix .. vim.fn.strcharpart((name:gsub("%s+", " ")), 0, name_width)
+end
+
 ---@param name? string
 ---@return string
 local function session_label(name)
   if not name or name == "" then return "ai:[new]" end
-  return "ai:" .. vim.fn.strcharpart((name:gsub("%s+", " ")), 0, name_width)
+  return short_label("ai:", name)
 end
 
 ---@param tab integer
@@ -88,6 +95,9 @@ local function label_for(tab)
       end) or window
   end
   local buffer = vim.api.nvim_win_get_buf(window)
+  local editor = package.loaded["github.field_editor"]
+  local document = editor and editor.document_for(buffer)
+  if document then return short_label(document.mode and "pr:" or "i:", editor.title(document)) end
   local name = vim.api.nvim_buf_get_name(buffer)
   return name == "" and "[No Name]" or vim.fn.fnamemodify(name, ":t")
 end
@@ -107,13 +117,25 @@ function M.render()
   return table.concat(parts)
 end
 
---- Install the Harness tabline while a Harness view is displayed outside `closing_tab`,
+---@param tab integer
+---@return boolean
+local function displays_github(tab)
+  local editor = package.loaded["github.field_editor"]
+  if not editor then return false end
+  return vim.iter(vim.api.nvim_tabpage_list_wins(tab)):any(function(window)
+    return vim.api.nvim_win_get_config(window).relative == ""
+      and editor.document_for(vim.api.nvim_win_get_buf(window)) ~= nil
+  end)
+end
+
+--- Install the Forge tabline while a supported view is displayed outside `closing_tab`,
 --- restore the user's tabline otherwise, and redraw the installed one.
 ---@param closing_tab? integer
 local function synchronize(closing_tab)
   local displayed = false
   for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
-    if tab ~= closing_tab and (displayed_state(tab) or require("forge.views.harness.saved_transcript").in_tab(tab)) then
+    if tab ~= closing_tab and (displayed_state(tab) or require("forge.views.harness.saved_transcript").in_tab(tab)
+      or displays_github(tab)) then
       displayed = true
       break
     end
@@ -133,10 +155,10 @@ local function synchronize(closing_tab)
   end
 end
 
---- Redraw labels after any session change (switch, rename, deletion), whichever view made it.
+--- Redraw labels after session or GitHub document changes.
 function M.refresh() synchronize(nil) end
 
---- Restore the user's tabline once no Harness view outside `closing_tab` remains displayed.
+--- Restore the user's tabline once no supported view outside `closing_tab` remains displayed.
 ---@param closing_tab? integer Tab whose Harness view is closing.
 function M.clear(closing_tab) synchronize(closing_tab) end
 

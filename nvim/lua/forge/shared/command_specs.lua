@@ -67,7 +67,7 @@ M.specs = {
   { id = "help", label = "help", desc = "Show help", modes = "n" },
   { id = "viewed", label = "viewed", desc = "Mark file, hunk, or selected changes as viewed", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true, diff = true } },
   { id = "unviewed", label = "unviewed", desc = "Mark file, hunk, or selected changes as unviewed", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true, diff = true } },
-  { id = "comment", label = "comment", desc = "Compose an inline comment or reply in the shared composer", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true } },
+  { id = "comment", label = "comment", desc = "Post a PR conversation comment in Overview or compose an inline review comment or reply", modes = { "n", "x" }, keymap = "review", visual = true, views = { pr = true, review = true } },
   { id = "reply", label = "reply", desc = "Reply in Review", modes = "n", views = { pr = true } },
   { id = "delete", label = "delete", desc = "Archive an agent thread or delete a published or draft comment", modes = "n", keymap = "review", views = { pr = true, review = true } },
   { id = "delete", label = "restore index", desc = "Restore the selection in the index from the comparison base, or archive a thread", modes = { "n", "x" }, visual = true, keymap = "review", views = { diff = true } },

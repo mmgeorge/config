@@ -1,11 +1,53 @@
 use crate::error::{Result, ensure};
 use serde::{Deserialize, Deserializer};
 
-use super::{ApiRequest, GithubClient, diagnostic, remote_result};
-use crate::model::{ConversationComment, IssueDetail};
-use crate::remote::{IssueDetailRequest, RemoteFailure, RemoteFailureKind};
+use super::{ApiRequest, ApiResponse, GithubClient, diagnostic, remote_result};
+use crate::model::{ConversationComment, GithubRepositoryId, IssueDetail};
+use crate::remote::{ConversationHead, IssueDetailRequest, RemoteFailure, RemoteFailureKind};
+
+const CONVERSATION_HEAD_QUERY: &str = "
+query($owner:String!, $name:String!, $number:Int!) {
+  repository(owner:$owner, name:$name) {
+    nameWithOwner
+    issueOrPullRequest(number:$number) {
+      ... on Issue { id number comments(last:1) { nodes { id createdAt } } }
+      ... on PullRequest { id number comments(last:1) { nodes { id createdAt } } }
+    }
+  }
+}";
 
 const DETAIL_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){id number title body url state createdAt updatedAt lastEditedAt author{login} milestone{title} labels(first:100){pageInfo{hasNextPage endCursor} nodes{name}} assignees(first:100){pageInfo{hasNextPage endCursor} nodes{login}} projectItems(first:100){pageInfo{hasNextPage endCursor} nodes{project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}} comments(first:100){pageInfo{hasNextPage endCursor} nodes{databaseId viewerDidAuthor body createdAt lastEditedAt url author{login}}}}}}";
+
+#[derive(Deserialize)]
+struct ConversationData {
+    repository: ConversationRepository,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationRepository {
+    name_with_owner: String,
+    issue_or_pull_request: ConversationParent,
+}
+
+#[derive(Deserialize)]
+struct ConversationParent {
+    id: String,
+    number: u64,
+    comments: LatestComment,
+}
+
+#[derive(Deserialize)]
+struct LatestComment {
+    nodes: Vec<CommentIdentity>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentIdentity {
+    id: String,
+    created_at: String,
+}
 
 #[derive(Deserialize)]
 struct IssueData {
@@ -112,6 +154,35 @@ struct ConnectionVariables<'a> {
 }
 
 impl GithubClient {
+    /// Read the latest top-level comment directly from GitHub, bypassing document caches.
+    /// Missing or inconsistent identities fail the read even if the conversation looks empty.
+    pub async fn conversation_head(
+        &self,
+        repository: &GithubRepositoryId,
+        number: u64,
+    ) -> Result<ConversationHead, RemoteFailure> {
+        if number == 0 || i32::try_from(number).is_err() {
+            return Err(invalid_response(
+                "Invalid GitHub issue or pull request number",
+            ));
+        }
+        let query = super::GraphQuery {
+            query: CONVERSATION_HEAD_QUERY,
+            variables: DetailVariables {
+                owner: repository.owner(),
+                name: repository.name(),
+                number,
+            },
+        };
+        let request = ApiRequest::graphql(repository.hostname(), &query);
+        remote_result(
+            self.send(request, |response| {
+                decode_conversation_head(response, repository, number)
+            })
+            .await,
+        )
+    }
+
     pub(super) async fn read_detail(
         &self,
         request: IssueDetailRequest,
@@ -237,6 +308,47 @@ impl GithubClient {
         }
         Ok(())
     }
+}
+
+/// Accept only a complete response for the requested conversation.
+fn decode_conversation_head(
+    response: ApiResponse,
+    repository: &GithubRepositoryId,
+    number: u64,
+) -> Result<ConversationHead, RemoteFailure> {
+    let data = response
+        .into_json::<super::GraphResponse<ConversationData>>()?
+        .data
+        .ok_or_else(|| invalid_response("GitHub omitted conversation data"))?;
+    let parent = data.repository.issue_or_pull_request;
+    let valid_id = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_graphic());
+    if !data
+        .repository
+        .name_with_owner
+        .eq_ignore_ascii_case(&repository.repository_name())
+        || parent.number != number
+        || !valid_id(&parent.id)
+    {
+        return Err(invalid_response(
+            "GitHub returned an unexpected issue or pull request",
+        ));
+    }
+    let mut nodes = parent.comments.nodes;
+    if nodes.len() > 1
+        || nodes.first().is_some_and(|node| {
+            !valid_id(&node.id) || node.id == parent.id || node.created_at.trim().is_empty()
+        })
+    {
+        return Err(invalid_response(
+            "GitHub returned an invalid latest comment",
+        ));
+    }
+    let (latest_id, latest_created_at) = nodes.pop().map(|node| (node.id, node.created_at)).unzip();
+    Ok(ConversationHead {
+        parent_node_id: parent.id,
+        latest_id,
+        latest_created_at,
+    })
 }
 
 fn decode_detail(
@@ -372,4 +484,63 @@ fn nullable_connection<'input, Node: Deserialize<'input>, Decoder: Deserializer<
             nodes: Vec::new(),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY: &str = r#"{"data":{"repository":{"nameWithOwner":"Owner/Repo",
+        "issueOrPullRequest":{"id":"parent","number":7,"comments":{"nodes":[]}}}}}"#;
+    const COMMENT: &str = r#"{"id":"IC_latest","createdAt":"2026-12-15T09:20:21Z"}"#;
+
+    // The public read requires gh credentials and HTTPS. Feed the private decoder wire
+    // bytes so missing, null and partial comment connections cannot masquerade as empty.
+    fn read(body: &str) -> Result<ConversationHead, RemoteFailure> {
+        let repository = GithubRepositoryId::new("github.com", "owner", "repo").unwrap();
+        let response = ApiResponse {
+            status: reqwest::StatusCode::OK,
+            headers: Default::default(),
+            graphql: true,
+            body: body.as_bytes().to_vec(),
+        };
+        decode_conversation_head(response, &repository, 7)
+    }
+
+    #[test]
+    fn only_an_explicit_empty_comment_list_means_no_latest_comment() {
+        let empty = read(EMPTY).unwrap();
+        assert_eq!((empty.latest_id, empty.latest_created_at), (None, None));
+        let one = EMPTY.replace("[]", &format!("[{COMMENT}]"));
+        let head = read(&one).unwrap();
+        assert_eq!(head.parent_node_id, "parent");
+        assert_eq!(head.latest_id.as_deref(), Some("IC_latest"));
+        assert_eq!(
+            head.latest_created_at.as_deref(),
+            Some("2026-12-15T09:20:21Z")
+        );
+        assert!(read(&one.replace("IC_latest", "")).is_err());
+        assert!(read(&one.replace("2026-12-15T09:20:21Z", " ")).is_err());
+        assert!(read(&EMPTY.replace("[]", &format!("[{COMMENT},{COMMENT}]"))).is_err());
+        for nodes in ["null", "[null]", r#"[{"id":"comment"}]"#] {
+            assert!(read(&EMPTY.replace("[]", nodes)).is_err());
+        }
+        assert!(read(&EMPTY.replace(r#"{"nodes":[]}"#, "null")).is_err());
+        assert!(read(&EMPTY.replace(r#""nodes":[]"#, "")).is_err());
+    }
+
+    #[test]
+    fn an_empty_list_cannot_hide_parent_mismatches_or_graphql_errors() {
+        assert!(read(&EMPTY.replace("Owner/Repo", "Other/Repo")).is_err());
+        assert!(read(&EMPTY.replace('7', "8")).is_err());
+        assert!(read(&EMPTY.replace("parent", " ")).is_err());
+        let partial = EMPTY.replace(
+            r#""data":"#,
+            r#""errors":[{"type":"RATE_LIMITED","message":"limit"}],"data":"#,
+        );
+        assert_eq!(
+            read(&partial).unwrap_err().kind,
+            RemoteFailureKind::RateLimited
+        );
+    }
 }

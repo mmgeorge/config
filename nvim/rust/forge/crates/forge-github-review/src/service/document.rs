@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::block::{
@@ -151,7 +151,15 @@ impl ReviewService {
                     text: display_text(field.text),
                 })
                 .collect();
-            for (identity, _) in document.comments.records().filter(|_| draft.is_none()) {
+            let conversation: BTreeSet<_> = conversation_nodes(&document).collect();
+            for (identity, record) in document.comments.records().filter(|_| draft.is_none()) {
+                if record
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| conversation.contains(remote.node_id.as_str()))
+                {
+                    continue;
+                }
                 let comment = document.comment_snapshot(identity)?;
                 if !comment.deleted && !document.comments.is_local_draft(identity) {
                     region.push(RegionPresentation {
@@ -914,6 +922,11 @@ impl ReviewDocument {
         &mut self,
         comment: &crate::review::ReviewCommentSnapshot,
     ) -> Result<Option<BufferPatch>> {
+        if let Some(remote) = &self.comments.record(comment.comment)?.remote
+            && conversation_nodes(self).any(|node| node == remote.node_id)
+        {
+            return Ok(None);
+        }
         let Some(projection) = self.projection.as_mut() else {
             return Ok(None);
         };
@@ -1006,6 +1019,21 @@ impl ReviewDocument {
         self.projection = projection;
         result
     }
+}
+
+/// Identify comments already presented in the conversation so importing their
+/// editable text does not insert a second body above the section.
+fn conversation_nodes(document: &ReviewDocument) -> impl Iterator<Item = &str> {
+    document
+        .section
+        .get(&super::ReviewSectionKind::Conversation)
+        .into_iter()
+        .flat_map(|section| &section.item)
+        .filter_map(|item| {
+            item.detail
+                .iter()
+                .find_map(|(key, value)| (key == "node_id").then_some(value.as_str()))
+        })
 }
 
 fn region_label(identity: &str, body: &BufferBlock) -> Result<BufferBlock> {

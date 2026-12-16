@@ -133,7 +133,13 @@ function M.attach_snapshot(replica)
   local buffer = require("forge.buffer")
   return attach({
     buffer = replica.buffer, region = "body", id = replica.document .. ":description", reveal_cursor = false,
-  }, function() return buffer.region_anchor(replica, "body") end)
+  }, function()
+    local anchor = buffer.region_anchor(replica, "body")
+    if not anchor then return end
+    anchor.start.row = buffer.physical_row(replica, anchor.start.row)
+    anchor.finish.row = buffer.physical_row(replica, anchor.finish.row)
+    return anchor
+  end)
 end
 
 ---Request a new style when the description source changed since the last request.

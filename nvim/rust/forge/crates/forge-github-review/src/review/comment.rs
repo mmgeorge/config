@@ -281,7 +281,7 @@ impl ReviewDocument {
             text: body.text.into(),
             baseline: body.baseline.into(),
             conflict: body.remote.map(str::to_owned),
-            dirty: body.dirty,
+            dirty: !record.deleted && body.dirty,
             uncertain: body.uncertain || self.restored_uncertain_comment.contains(&comment),
             saving: self.saving
                 && self

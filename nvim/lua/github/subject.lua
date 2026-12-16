@@ -10,6 +10,13 @@ local function source_window()
 end
 
 ---@param item GithubSubject
+---@return ForgeGithubRepositoryId?
+function M.repository(item)
+  local owner, name = item.repo:match("^([^/%s]+)/([^/%s]+)$")
+  if owner then return { hostname = require("github.repo_cache").hostname(), owner = owner, name = name } end
+end
+
+---@param item GithubSubject
 ---@param cwd string
 ---@param background boolean
 function M.open(item, cwd, background)
@@ -17,12 +24,11 @@ function M.open(item, cwd, background)
     require("forge").open_pr_number(item.number, { repo = item.repo, cwd = cwd })
     return
   end
-  local owner, name = item.repo:match("^([^/%s]+)/([^/%s]+)$")
-  if not owner then
+  local repository = M.repository(item)
+  if not repository then
     vim.notify("GitHub repository must use owner/repo", vim.log.levels.ERROR, { title = "GitHub" })
     return
   end
-  local repository = { hostname = require("github.repo_cache").hostname(), owner = owner, name = name }
   if item.kind == "pr" then
     require("forge.review_document").open({
       repository = repository, number = item.number, directory = cwd,

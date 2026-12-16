@@ -596,9 +596,11 @@ deleted from the worktree `Deleted`.
 
 ## GitHub pickers
 
-Each picker shows a read-only issue or PR Overview above the list. Move the
-selection to preview another document. Press `Enter` to open it or `q` to
-return to the original buffer.
+Each picker shows a read-only issue or PR Overview above the list, with the
+same Markdown, comments, and project fields as the opened view. Wide previews
+show metadata on the right. Narrow previews keep it below the title. Move
+the selection to preview another document. Press `Enter` to open it or `q`
+to return to the original buffer.
 
 | Keys | Command | Initial list |
 | --- | --- | --- |
@@ -650,19 +652,23 @@ Press `ogp` in ForgeStatus to open PR Overview. Use `<leader>r` to
 switch between Overview and Review. On a protected Overview row, `or` also starts Review.
 Use `:GithubReview` to pick a PR that requests your review. From a pinned window,
 such as the Harness composer, Forge opens PRs and issues
-in a separate tab. Closing an issue with `q` keeps unsaved edits for reopening.
-PRs and issues appear as `pr-<number>` and `Issue:///<document>` in the buffer
-list. The issue winbar shows `Issue #<number>` when there is room beside the
+in a separate tab. Issue tabs show `i:<title>` and PR tabs show `pr:<title>`.
+Like `ai:` tabs, each shows up to 16 characters after the prefix.
+Closing an issue with `q` keeps unsaved edits for reopening.
+PR Overview, Review, and issues appear as `pr-<number>`, `review-<number>`,
+and `Issue:///<document>` in the buffer list. The issue winbar shows `Issue #<number>` when there is room beside the
 command hints.
 
 Issues and PR Overview keep the title and conversation on the left. The
-borderless right pane shows each field name above its value. Use `]e` and
+borderless right pane shows each field name above its value. It starts with
+Status for issues and Head for PRs. Use `]e` and
 `[e` to move between editable fields across panes. Press Enter on a name or
 value to open its picker. Saving from either pane saves the document.
-Picker previews show the same header layout without loading project fields.
-The sidebar takes 20% of the available width up to 24 columns. The opened PR
-Overview keeps its sidebar in narrow windows. Issues and picker previews use
-inline fields when the left pane would have fewer than 60 columns.
+Picker previews show the same header layout and project fields.
+An asterisk marks fields and messages awaiting sync. It stays visible on
+unpublished review drafts and disappears when GitHub confirms the change.
+The sidebar takes 20% of the available width up to 24 columns. Fields move
+back above the conversation when the left pane would have fewer than 60 columns.
 
 Press Enter anywhere on a header row, including its name, to open the input
 picker at the value column. Title opens with the current text ready to edit.
@@ -673,32 +679,37 @@ with `q` or Escape in Normal mode. In a choice list, press `p` in Normal mode
 to pin or unpin the highlighted option. Pinned matches appear first. Forge
 remembers pins locally per repository and field, even if you cancel the picker.
 
-Enter applies a title, status, milestone or PR base branch to the document.
+Enter saves a title, status, milestone or PR base branch to GitHub immediately.
 Choose No milestone to clear it. For labels, assignees and PR reviewers,
 Enter toggles the highlighted item. Selections survive filtering. Press
-`<C-s>` in the picker to apply the checked items to the document.
+`<C-s>` in the picker to save the checked items. For assignees and reviewers,
+check the names and press `y` to confirm or `n` to leave them unchanged.
+Each picker saves only its own field.
 
 The Projects row shows assigned project names. Press Enter to toggle projects
 and `<C-s>` to apply the list. Each selected project's inputs appear below.
 Press Enter on a field to choose options or an iteration, or enter text,
 a number or a date (`YYYY-MM-DD`). Clear a value by leaving it blank or
-clearing its selection. Save the document to publish the changes. With
+clearing its selection. Confirming the input saves it to GitHub. With
 GitHub CLI, `read:project` permits viewing. Writes require `project` access.
 
-Press `E` on your GitHub message to edit it in the composer. Press `<C-s>`
-to finish the local edit. In issues, the description starts a single Markdown
-thread. Press `A` to compose a reply and `J` to discard a local reply or edit.
-Use `y` and `z` for the next and previous message and
-`Tab` to fold the thread. In the composer, `<C-s>` stages the text locally.
-Saving the issue publishes replies in order, after any field changes succeed.
-If delivery is uncertain, check GitHub before resolving it with `<leader>R`.
+Press `E` to edit your GitHub comment or the issue description. Press `A`
+in an issue or `C` in PR Overview to compose a new conversation comment.
+Press `<C-s>`, `:w` or Enter in Normal mode in the composer to publish.
+If another comment arrived while you were writing, press `y` to post anyway
+or `n` to continue editing in the same composer. Forge checks again before posting.
 
-In PR Overview, edit Description directly as Markdown. Author, Repo, Head and
+In issues, the description starts a single Markdown thread.
+Use `y` and `z` for the next and previous message. You can fold the issue
+description independently of its replies.
+If delivery is uncertain, check GitHub before resolving it with `<leader>R`.
+Use `J` to dismiss a retained local copy after checking delivery.
+
+In PR Overview, edit Description directly as Markdown. Head and
 Activity are read-only. Active Review keeps PR metadata protected.
 
-Save all staged changes to GitHub with `<C-s>` in the document or `:w`.
-For assignment and review request changes, check the names in the confirmation
-and press `y` to save everything or `q`, `n` or Escape to keep editing.
+Use `<C-s>` or `:w` in the document to save direct Markdown edits or retry
+remaining unsynced fields.
 GitHub checks permissions on write.
 
 The default leader here is Space. These commands work from a field.
@@ -718,9 +729,10 @@ The editable PR and issue descriptions render as Markdown: heading markers,
 emphasis delimiters, and fence lines are hidden. The row under the cursor shows
 its Markdown source, so edits always act on the text you see.
 
-Inline thread boxes use 90% of the narrowest split's text width, as in
-ForgeStatus. Their width does not change as the cursor moves over them.
-Press `Tab` to expand or collapse a thread. Press `Enter` on an
+GitHub comment boxes fill the available text width. Press `Tab` on an issue
+or PR comment to replace its body with `...`. The header and other comments
+stay visible. Press `Tab` on `...` to restore the body. AI discussions still
+fold as a whole. Press `Enter` on an
 editable GitHub comment to open its inline editor. In a started review, press
 `C` on a pending comment to reopen its composer.
 
@@ -740,11 +752,12 @@ the submitted GitHub review never include those discussions.
 
 Drop a PNG, JPEG, GIF or WebP file into an issue or PR description, comment editor or review summary. A terminal paste of a single absolute image path works too. Forge inserts Markdown with the filename as editable alt text. Graphics-capable terminals show a local preview. Non-PNG previews require ImageMagick or FFmpeg.
 
-Keep the file unchanged until you save the document or submit the review. Forge uploads to GitHub.com and replaces the local reference with the hosted URL. This requires [push access](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli). Remove the image tag to skip the upload. If you reopen a draft after restarting Neovim, replace any remaining `forge-image://` tags by dropping the files again.
+Keep the file unchanged until you confirm the composer, save a direct edit or submit the review. Forge uploads to GitHub.com and replaces the local reference with the hosted URL. This requires [push access](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli). Remove the image tag to skip the upload. If you reopen a draft after restarting Neovim, replace any remaining `forge-image://` tags by dropping the files again.
 
 | Key | Where | Action |
 | --- | --- | --- |
 | `C` | Review | Open the composer on the selected diff rows, a saved draft card, or a published thread. Saving stores the comment or reply as a draft. |
+| `C` | Overview | Compose a conversation comment. Confirming publishes to GitHub immediately. |
 | `J` | Review | Archive an agent-only thread or delete the selected review draft. Walkthroughs and published comments stay in place. |
 | `cc` | Review | Open the final comment editor. `Ctrl-S` saves the draft locally. `Esc` returns to the diff without submitting. |
 | `<C-s>`, `J` | Overview | Save or delete your published GitHub comment. PR title, description, and reviewers stay editable. |
