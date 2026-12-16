@@ -1773,6 +1773,39 @@ async fn visual_selection_leaves_other_group_members_in_place() {
 }
 
 #[tokio::test]
+async fn branch_inline_jump_uses_base_for_removals_and_saved_file_for_current_text() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let path = root.join("lantern.ts");
+    let original = "const light = tune(amber);\n";
+    fs::write(&path, original).unwrap();
+    stage_and_commit(root, &["lantern.ts"], "initial lantern");
+    let base = head_commit(root);
+    fs::write(&path, "const light = tune(blue);\n").unwrap();
+    stage(root, &["lantern.ts"]);
+    fs::write(&path, "const light = tune(gold);\n").unwrap();
+    let snapshot = service.open_comparison(
+        DocumentId("working-token-jump".into()), root.to_owned(),
+        forge_git::revision::comparison::ComparisonRequest { reference: base.to_string(), head: None, worktree: true, path: None },
+        forge_diff_view::view::DiffViewOptions { tree_sitter_diff: true, ..Default::default() },
+    ).await.unwrap();
+    let record = file(&snapshot, "lantern.ts", None);
+    service.demand(input(&snapshot, "lantern.ts", 1, "demand")).await.unwrap();
+    let loaded = body(&service, &snapshot, record).await;
+    let block = loaded.block.iter().find(|block| block.text.row(0) == Some("const light = tune(gold);")).unwrap();
+    let mark = block.metadata.gutter.iter().find(|g| g.chunk[0].text == "amber").unwrap();
+    let mut location = body_location(record, &loaded, block, 0);
+    let StatusLocation::Body { position, .. } = &mut location else { unreachable!() };
+    *position = mark.position;
+    let deleted = service.open_target(captured(&snapshot, location.clone(), 2, "open_removed")).await.unwrap();
+    let current = service.open_target(captured(&snapshot, location, 3, "open")).await.unwrap();
+    let blob = gix::objs::compute_hash(base.kind(), gix::objs::Kind::Blob, original.as_bytes()).unwrap();
+    assert_eq!(deleted.source_revision, Some(format!("object:{blob}")));
+    assert_eq!(current.kind, "open_file");
+    assert_eq!(std::fs::canonicalize(&current.path).unwrap(), std::fs::canonicalize(path).unwrap());
+}
+
+#[tokio::test]
 async fn branch_diff_opens_matching_checkout_only_on_the_new_side() {
     use forge_git::revision::comparison::ComparisonRequest;
     let (directory, service, _, _) = fixture().await;
@@ -1788,7 +1821,7 @@ async fn branch_diff_opens_matching_checkout_only_on_the_new_side() {
     let record = file(&snapshot, "sample.txt", None);
     service.demand(input(&snapshot, "sample.txt", 1, "demand")).await.unwrap();
     let loaded = body(&service, &snapshot, record).await;
-    for (sequence, text, kind, line) in [(2, "added", "open_file", 1), (3, "old", "open_source", 0), (4, "added", "open_source", 1)] {
+    for (sequence, text, kind, line) in [(2, "added", "open_file", 1), (3, "old", "open_source", 0), (4, "added", "open_file", 1)] {
         if sequence == 4 { fs::write(&path, "different checkout\n").unwrap(); }
         let block = loaded.block.iter().find(|block| block.text.row(0) == Some(text)).unwrap();
         let target = service.open_target(captured(&snapshot, body_location(record, &loaded, block, 0), sequence, "open")).await.unwrap();
@@ -1801,9 +1834,9 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
     use forge_git::revision::comparison::ComparisonRequest;
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
-    fs::write(root.join("sample.txt"), b"first\nold\nsecond\n").unwrap();
+    fs::write(root.join("sample.txt"), b"staged-only\n").unwrap();
     stage(root, &["sample.txt"]);
-    fs::write(root.join("sample.txt"), b"worktree-only\n").unwrap();
+    fs::write(root.join("sample.txt"), b"first\nold\nsecond\n").unwrap();
     let index = fs::read(root.join(".git/index")).unwrap();
     let request = ComparisonRequest {
         reference: head_commit(root).to_string(),
@@ -1909,14 +1942,8 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
             ))
             .await
             .unwrap();
-        let indexed = gix::objs::compute_hash(
-            gix::hash::Kind::Sha1,
-            gix::objs::Kind::Blob,
-            b"first\nold\nsecond\n",
-        )
-        .unwrap();
-        assert_eq!(target.kind, "open_source");
-        assert_eq!(target.source_revision, Some(format!("object:{indexed}")));
+        assert_eq!(target.kind, "open_file");
+        assert_eq!(target.source_revision, None);
         assert_eq!(target.row, if included == "first" { 0 } else { 2 });
         let changed_rows: Vec<_> = loaded
             .block
@@ -1947,7 +1974,7 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
 }
 
 #[tokio::test]
-async fn branch_review_counts_only_the_changes_between_base_and_index() {
+async fn branch_review_counts_net_changes_between_base_and_saved_file() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     let base = head_commit(root);
@@ -1988,7 +2015,7 @@ async fn branch_review_counts_only_the_changes_between_base_and_index() {
         &[(&base.to_string(), 'a')],
     );
     let expected = StatusStatistics::Exact {
-        added: 2,
+        added: 3,
         deleted: 1,
     };
     assert_eq!(page[0].stats, expected);
@@ -2003,6 +2030,8 @@ async fn branch_review_counts_only_the_changes_between_base_and_index() {
     let viewed = service.snapshot(&snapshot.document).await.unwrap();
     let marked = file(&viewed, "sample.txt", Some(StatusSection::Staged));
     assert_eq!(load_counts(&service, &viewed.document, marked).await, expected);
+    stage(root, &["sample.txt"]);
+    assert!(service.refresh(&viewed.document).await.unwrap().is_none(), "staging alone changed the review");
     fs::write(root.join("sample.txt"), b"").unwrap();
     stage(root, &["sample.txt"]);
     service.refresh(&snapshot.document).await.unwrap();

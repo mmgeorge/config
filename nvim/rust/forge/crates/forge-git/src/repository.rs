@@ -58,6 +58,7 @@ pub struct RepositoryState {
     generation: AtomicU64,
     observation: Mutex<ObservationState>,
     observation_collection: tokio::sync::Mutex<()>,
+    status_refresh: tokio::sync::Mutex<()>,
     pub(crate) revision: Mutex<RevisionState>,
     pub(crate) line_stats: crate::snapshot::LineStatsCache,
 }
@@ -91,6 +92,12 @@ pub struct RepositorySnapshot {
 }
 
 impl RepositoryState {
+    /// Serialize document refreshes so subscribers to one watch event cannot
+    /// invalidate each other's repository generation mid-read.
+    pub async fn begin_status_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.status_refresh.lock().await
+    }
+
     /// Returns the repository's object format without reopening configuration or reading files.
     pub fn object_hash(&self) -> gix::hash::Kind {
         self.repository
@@ -129,6 +136,7 @@ impl RepositoryState {
             generation: AtomicU64::new(0),
             observation: Mutex::new(ObservationState::default()),
             observation_collection: tokio::sync::Mutex::new(()),
+            status_refresh: tokio::sync::Mutex::new(()),
             revision: Mutex::new(RevisionState::default()),
             line_stats: crate::snapshot::LineStatsCache::default(),
         }

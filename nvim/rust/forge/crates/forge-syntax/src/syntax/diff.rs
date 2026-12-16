@@ -10,7 +10,7 @@ pub struct DiffToken<'a> {
     /// Compare these by spelling inside the already matched syntax unit.
     pub kind: Option<u16>,
     /// Keep a call's arguments inside their own initializer when its target changes.
-    pub initializer_call: Option<&'a str>,
+    pub in_initializer_call: bool,
     /// Distinguish delimiters belonging to different nested expressions.
     pub punctuation_owner: Option<&'a str>,
     pub text: &'a str,
@@ -21,6 +21,8 @@ pub struct DiffToken<'a> {
 pub struct DiffUnit<'a> {
     pub kind: u16,
     pub subject: &'a str,
+    /// Callee text segments separated by argument lists inside the receiver.
+    pub initializer_call: Option<Vec<&'a str>>,
     /// A callback's enclosing call and parameter list survive a binding rename.
     pub callback: Option<(&'a str, &'a str)>,
     /// Adjacent complete comment siblings at this unit's indentation.
@@ -372,28 +374,57 @@ impl ParsedSource {
             .then_some((end.row, owner.kind_id(), prefix))
     }
 
+    /// Visit the opposite rows of multiline delimiter pairs on this source row.
+    /// Only concrete anonymous tokens belonging to the same syntax node form a pair.
+    pub fn delimiter_partners(&self, row: usize) -> impl Iterator<Item = usize> + '_ {
+        self.source_row(row).into_iter().flat_map(move |text| {
+            text.match_indices(['(', ')', '[', ']', '{', '}']).filter_map(move |(column, _)| {
+                self.delimiter_partner(row, column).map(|p| p.0).filter(|&other| other != row)
+            })
+        })
+    }
+
+    /// Find the source position of the matching delimiter in the same syntax node.
+    pub fn delimiter_partner(&self, row: usize, column: usize) -> Option<(usize, usize)> {
+        self.source_row(row)?.as_bytes().get(column)?;
+        let offset = self.line[row] + column;
+        let token = self.root_node().descendant_for_byte_range(offset, offset + 1)?;
+        if token.is_named() || token.byte_range() != (offset..offset + 1) { return None; }
+        let owner = token.parent()?;
+        if owner.has_error() { return None; }
+        let (mate, forward) = match token.kind() {
+            "(" => (")", true), "[" => ("]", true), "{" => ("}", true),
+            ")" => ("(", false), "]" => ("[", false), "}" => ("{", false),
+            _ => return None,
+        };
+        fn sibling_of(node: Node<'_>, forward: bool) -> Option<Node<'_>> {
+            if forward { node.next_sibling() } else { node.prev_sibling() }
+        }
+        let mut depth = 0;
+        let mut sibling = sibling_of(token, forward);
+        while let Some(node) = sibling {
+            if !node.is_named() && !node.is_missing() {
+                if node.kind() == token.kind() {
+                    depth += 1;
+                } else if node.kind() == mate {
+                    if depth == 0 {
+                        let point = node.start_position();
+                        return Some((point.row, point.column));
+                    }
+                    depth -= 1;
+                }
+            }
+            sibling = sibling_of(node, forward);
+        }
+        None
+    }
+
     /// Find the actual opening token paired with the first closer on a punctuation-only row.
     pub fn matching_opener_line(&self, row: usize) -> Option<usize> {
         let line = self.source_row(row)?;
         let text = line.trim_start();
-        let opener = match text.as_bytes().first()? {
-            b'}' => b'{',
-            b')' => b'(',
-            b']' => b'[',
-            _ => return None,
-        };
-        if !delimiters_only(text) { return None; }
-        let offset = self.line[row] + line.len() - text.len();
-        let token = self.root_node().descendant_for_byte_range(offset, offset + 1)?;
-        if token.is_named() || token.byte_range() != (offset..offset + 1) { return None; }
-        let mut sibling = token.prev_sibling();
-        while let Some(node) = sibling {
-            if !node.is_named() && !node.is_missing() && self.source().bytes()[node.byte_range()] == [opener] {
-                return Some(node.start_position().row);
-            }
-            sibling = node.prev_sibling();
-        }
-        None
+        if !text.starts_with(['}', ')', ']']) || !delimiters_only(text) { return None; }
+        self.delimiter_partner(row, line.len() - text.len()).map(|p| p.0)
     }
 
     pub(super) fn statement_lines(&self, node: Node<'_>) -> Option<Range<usize>> {
@@ -478,7 +509,7 @@ impl ParsedSource {
                 .and_then(|value| {
                     Some((
                         value.byte_range(),
-                        &source[value.child_by_field_name("function")?.byte_range()],
+                        call_target(value.child_by_field_name("function")?, source),
                     ))
                 });
             let mut tokens = Vec::new();
@@ -516,9 +547,8 @@ impl ParsedSource {
                         .then(|| item.kind_id()),
                         punctuation_owner: punctuation_owner(item)
                             .map(|owner| &source[owner.byte_range()]),
-                        initializer_call: initializer.as_ref().and_then(|(range, target)| {
-                            range.contains(&item.start_byte()).then_some(*target)
-                        }),
+                        in_initializer_call: initializer.as_ref()
+                            .is_some_and(|(range, _)| range.contains(&item.start_byte())),
                         text: &source[item.byte_range()],
                         row: position.row,
                         columns: position.column..item.end_position().column,
@@ -536,6 +566,7 @@ impl ParsedSource {
             units.push(DiffUnit {
                 kind: node.kind_id(),
                 subject,
+                initializer_call: initializer.map(|(_, target)| target),
                 callback: callback(node, source),
                 leading_comments: self.leading_comments(node),
                 lines: first..end,
@@ -544,6 +575,29 @@ impl ParsedSource {
             rest = &source[node.end_byte().min(bytes.end)..bytes.end];
         }
         Some(units)
+    }
+}
+
+fn call_target<'a>(callee: Node<'_>, source: &'a str) -> Vec<&'a str> {
+    let mut segments = Vec::new();
+    let mut start = callee.start_byte();
+    let mut cursor = callee.walk();
+    loop {
+        let node = cursor.node();
+        if cursor.field_name() == Some("arguments")
+            && node.parent().is_some_and(|parent| parent.child_by_field_name("function").is_some())
+        {
+            segments.push(&source[start..node.start_byte()]);
+            start = node.end_byte();
+        } else if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                segments.push(&source[start..callee.end_byte()]);
+                return segments;
+            }
+        }
     }
 }
 

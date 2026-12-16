@@ -495,7 +495,7 @@ fn read_index_file(
     }))
 }
 
-pub(crate) fn read_worktree_stamp(root: &Path, path: &RepositoryPath) -> Result<WorktreeStamp> {
+pub fn read_worktree_stamp(root: &Path, path: &RepositoryPath) -> Result<WorktreeStamp> {
     let path = validate_path(root, path)?;
     worktree_stamp_at(&path)
 }

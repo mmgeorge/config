@@ -596,14 +596,8 @@ impl DisplayCursor {
             if !(up && down && first.raw_range.end == second.raw_range.start) {
                 return None;
             }
-        } else if !(up || down) {
-            return None;
         }
-        let boundary = if down {
-            first.raw_range.end
-        } else {
-            first.raw_range.start
-        };
+        let boundary = hunks.partition_point(|h| h.old_lines.end <= old.start && h.new_lines.end <= new.start);
         if boundary > 0
             && (hunks[boundary - 1].old_lines.end > old.start
                 || hunks[boundary - 1].new_lines.end > new.start)
@@ -621,18 +615,21 @@ impl DisplayCursor {
             upper: upper.group_index,
             lower: lower.group_index,
             up,
-            down,
+            down: down || !up,
         })
     }
 
     fn boundary(&self, row: &DisplayRow, after: bool) -> Option<(usize, usize, usize)> {
         let group = self.group(row.group_index)?;
         if let Some(identity) = row.raw_id {
-            let index = if after {
-                group.raw_range.end - 1
-            } else {
-                group.raw_range.start
+            let index = match row.source {
+                DisplaySource::Diff(RowCoordinates::Removed { old_line }) =>
+                    self.diff.hunks().partition_point(|h| h.old_lines.end <= old_line),
+                DisplaySource::Diff(RowCoordinates::Added { new_line }) =>
+                    self.diff.hunks().partition_point(|h| h.new_lines.end <= new_line),
+                _ => return None,
             };
+            if !group.raw_range.contains(&index) { return None; }
             let hunk = &self.diff.hunks()[index];
             if hunk.id != identity {
                 return None;
@@ -650,22 +647,26 @@ impl DisplayCursor {
         let old = row.old_coordinate()?.line;
         let new = row.new_coordinate()?.line;
         let context = self.structural.get(row.group_index)?;
-        let anchor = context
-            .before
-            .iter()
-            .chain(&context.after)
-            .find(|candidate| {
-                candidate.coordinates
-                    == RowCoordinates::Context {
-                        old_line: old,
-                        new_line: new,
-                    }
-            })?;
-        Some(if after {
-            (old + 1, new + 1, anchor.advance_old)
-        } else {
-            (old, new, anchor.bytes.start)
-        })
+        let step = usize::from(after);
+        for candidates in [&context.before, &context.after] {
+            let at = candidates.partition_point(|c| c.coordinates.old_line() < Some(old));
+            if let Some(anchor) = candidates.get(at).filter(|c| c.coordinates ==
+                (RowCoordinates::Context { old_line: old, new_line: new })) {
+                return Some((old + step, new + step, if after { anchor.advance_old } else { anchor.bytes.start }));
+            }
+        }
+        // Ordinary context between grouped raw edits starts at the preceding
+        // edit's end. It has no separate structural-context candidate.
+        let hunks = &self.diff.hunks()[group.raw_range.clone()];
+        let next = hunks.partition_point(|h| h.old_lines.end <= old && h.new_lines.end <= new);
+        let previous = hunks.get(next.checked_sub(1)?)?;
+        let limit = hunks.get(next)?;
+        if old >= limit.old_lines.start || new >= limit.new_lines.start { return None; }
+        let mut byte = previous.old_bytes.end;
+        for _ in previous.old_lines.end..old + step {
+            byte = line_range(self.diff.source().old.bytes(), byte).1;
+        }
+        Some((old + step, new + step, byte))
     }
 
     /// Groups nearby edits while omitting ordinary context outside each group.

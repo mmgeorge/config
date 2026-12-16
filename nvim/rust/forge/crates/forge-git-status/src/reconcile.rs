@@ -355,6 +355,9 @@ fn same_source(previous: &FileTarget, next: &FileTarget) -> bool {
     if previous.section != next.section || previous.record.path != next.record.path {
         return false;
     }
+    if previous.review.is_some() && (previous.record.state != next.record.state || previous.stamp != next.stamp) {
+        return false;
+    }
     if next.section != StatusSection::Staged
         && (previous.stamp == forge_git::snapshot::WorktreeStamp::Unobserved
             || next.stamp == forge_git::snapshot::WorktreeStamp::Unobserved)

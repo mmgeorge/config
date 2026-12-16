@@ -47,19 +47,15 @@ commit and stash views do not acquire a live worktree discussion scope.
 Worktree comparisons keep Viewed marks in `forge-branch-review` under the
 worktree's Git directory, outside the index and Harness history. Each base and
 checkout pair has a separate file. A partial mark saves the intermediate text
-between the base and index so Status can show the viewed and unviewed hunks
+between the base and saved file so Status can show the viewed and unviewed hunks
 as two ordinary file entries. Refresh restores a mark only when the file's
-indexed content identity and mode match the saved values. A branch restore is
+saved content identity and mode match the saved values. A branch restore is
 separate from a review mark. It addresses the captured comparison and modifies
-both the real index and the working file. Lua checks selected paths for unsaved
+only the working file. Lua checks selected paths for unsaved
 buffers before opening the confirmation and before sending the write. Rust
-rejects historical comparisons and overlapping unstaged edits. It prepares a
-private index for Git to check out just the selected paths, carrying disjoint
-unstaged edits forward without adding them to the real index.
-If the index contains Git's resolve-undo records, the writer applies the
-validated entries to a private index copy with `git update-index --index-info`.
-It holds the real index lock until verification succeeds, then publishes the
-copy with the saved conflict stages intact.
+rejects historical comparisons and stale saved content. Git checks out the
+selected paths through a temporary index and never publishes it to the real index.
+Live branch comparisons subscribe to the same worktree watcher as Status.
 
 When Status opens from a saved file, Lua captures the worktree line and its
 screen row before switching tabs. Rust resolves the path in the Status
@@ -94,9 +90,9 @@ Expanding a file sends its handle through `StatusInput`. Rust acquires the sourc
 
 Status, BranchDiff and BranchDiffFile defer line counts on open and refresh. Lua displays the paths first and requests counts in pages of 100 file headers. It prioritizes the cursor's page and starts prefetching another page when its first displayed header is within 100 buffer lines ahead. A jump skips intervening pages. Only one count request runs per view document, and its completion checks the file generation before painting a suffix. Count delivery does not rewrite the buffer, advance the document revision, or create a body. While building the folds, Lua records each file's last body or placeholder block and resolves fold ends directly from that index.
 
-A whole-file review move keeps the same base and index blobs. The host moves the existing file handle between sections and sends the changed heading and section edits, not a document snapshot. The editor can retain the loaded body, folds and counts because the source generation stays the same. A partial mark changes the intermediate source, so the host reconciles the touched path instead.
+Marking a whole file Viewed or Unviewed moves its existing handle between sections. The host sends the changed heading and section edits, not a document snapshot. The editor retains the loaded body, folds and counts because the source generation stays the same. A partial mark changes the intermediate source, so the host reconciles the touched path instead.
 
-Counts, filters and body reads select the same comparison sources. For whole files in either branch review section, the Git worker compares the captured base and index blobs. Restoring partial progress loads the endpoints and saved intermediate text. On count demand the diff worker compares base to intermediate for Viewed and intermediate to index for Unviewed.
+Counts, filters and body reads select the same comparison sources. For whole files in either branch review section, the Git worker compares the base blob and saved working file. For a partial review it compares base to intermediate for Viewed and intermediate to working file for Unviewed. Stage or unstage alone does not change those endpoints.
 
 The host formats the same highlighted suffix for count pages and complete file headings. Lua fits an on-demand heading using the actual count widths and overlays it on the buffer row, replacing the trailing marker on an untracked file. On selected Visual-line rows, Lua layers the selection highlight over the heading's path and counts during redraw. A resize reflows the file headings from the retained inventory. Neither operation needs a new Git read.
 

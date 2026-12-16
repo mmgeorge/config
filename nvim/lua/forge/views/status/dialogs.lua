@@ -105,7 +105,7 @@ function M.restore_index_message(replica, captured, selection)
     if count == 0 then return end
     scope = count == 1 and "this line" or ("%d lines"):format(count)
   end
-  local message = { ("Discard %s from the index and working file?"):format(scope) }
+  local message = { ("Discard %s from the working file only?"):format(scope) }
   for _, path in ipairs(vim.fn.sort(vim.tbl_keys(paths))) do message[#message + 1] = "  " .. path end
   return message, files
 end

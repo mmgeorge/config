@@ -472,6 +472,20 @@ impl DiffPresenter {
         group: &DisplayHunk,
         change: RowChange,
     ) -> Result<BufferBlock, ContractError> {
+        self.row_with_syntax(id, row, group, Some(change), None, None)
+    }
+
+    /// Render a source row with its syntax colors. An explicit category shows
+    /// the row as that side of a split instead of inferring inline emphasis.
+    pub(crate) fn row_with_syntax(
+        &self,
+        id: BlockId,
+        row: &DisplayRow,
+        group: &DisplayHunk,
+        change: Option<RowChange>,
+        old: Option<&HighlightedSource>,
+        new: Option<&HighlightedSource>,
+    ) -> Result<BufferBlock, ContractError> {
         let mut block = BufferBlock {
             id,
             text: BufferText::from_rows([&row.text])?,
@@ -485,10 +499,10 @@ impl DiffPresenter {
             group,
             crate::projection::RowSyntax {
                 hide_delimiter_changes: self.hide_delimiter_changes,
-                old: None,
-                new: None,
+                old,
+                new,
             },
-            Some(change),
+            change,
             self.options.indent,
         )?;
         Ok(block)

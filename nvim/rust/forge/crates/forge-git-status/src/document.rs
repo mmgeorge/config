@@ -152,7 +152,7 @@ impl FileTarget {
         if let Some(review) = &self.review
             && self.projected.is_none()
         {
-            return (review.original_record(), StatusSection::Staged);
+            return (review.worktree_source(), StatusSection::Unstaged);
         }
         (&self.record, self.section)
     }

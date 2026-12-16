@@ -414,10 +414,36 @@ fn read_worktree(
     identity: Option<&mut Option<SourceIdentity>>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ContentResult> {
+    let expected = request.expected;
+    match worktree_bytes(local, repository, request, check)? {
+        SavedContent::Bytes(bytes, representation, origin) =>
+            finish_bytes(bytes, representation, origin, expected, identity),
+        SavedContent::Missing => Ok(ContentResult::Missing),
+        SavedContent::Unavailable(reason) => Ok(ContentResult::Unavailable(reason)),
+    }
+}
+
+pub(crate) enum SavedContent {
+    Bytes(Vec<u8>, Representation, ContentOrigin),
+    Missing,
+    Unavailable(ContentUnavailable),
+}
+
+pub(crate) fn saved_content(local: &mut gix::Repository, repository: &RepositoryIdentity, path: &RepositoryPath,
+    check: &mut dyn FnMut() -> Result<()>) -> Result<SavedContent> {
+    worktree_bytes(local, repository, WorktreeRead {
+        path: path.clone(), conversion: WorktreeConversion::GitCanonical, expected: None, session: None,
+    }, check)
+}
+
+fn worktree_bytes(
+    local: &mut gix::Repository, repository: &RepositoryIdentity, request: WorktreeRead<'_>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<SavedContent> {
     let WorktreeRead {
         path,
         conversion,
-        expected,
+        expected: _,
         session,
     } = request;
     check()?;
@@ -434,12 +460,12 @@ fn read_worktree(
         WorktreeStamp::Unobserved => {
             crate::error::bail!("content read requires inspected metadata")
         }
-        WorktreeStamp::Missing => return Ok(ContentResult::Missing),
+        WorktreeStamp::Missing => return Ok(SavedContent::Missing),
         WorktreeStamp::Directory(_) => {
-            return Ok(ContentResult::Unavailable(ContentUnavailable::Directory));
+            return Ok(SavedContent::Unavailable(ContentUnavailable::Directory));
         }
         WorktreeStamp::Other(_) => {
-            return Ok(ContentResult::Unavailable(ContentUnavailable::SpecialFile));
+            return Ok(SavedContent::Unavailable(ContentUnavailable::SpecialFile));
         }
         WorktreeStamp::Symlink { target, .. } => {
             let bytes = target.as_os_str().as_encoded_bytes();
@@ -492,7 +518,7 @@ fn read_worktree(
                 (bytes, Representation::GitCanonical, Some(identity))
             }
             conversion::ConversionResult::Unavailable(reason) => {
-                return Ok(ContentResult::Unavailable(reason));
+                return Ok(SavedContent::Unavailable(reason));
             }
         },
     };
@@ -500,7 +526,7 @@ fn read_worktree(
     if stamp != read_worktree_stamp(root, &path)? {
         return Err(crate::GitError::WorktreeChangedDuringConversion);
     }
-    finish_bytes(
+    Ok(SavedContent::Bytes(
         bytes,
         representation,
         ContentOrigin::Worktree {
@@ -509,9 +535,7 @@ fn read_worktree(
             stamp,
             conversion,
         },
-        expected,
-        identity,
-    )
+    ))
 }
 
 fn read_exact_content(

@@ -8,11 +8,11 @@ use forge_buffer::{identity::DocumentId, text::BufferText};
 
 #[test]
 fn clip_path_tail_keeps_nearest_directories() -> Result<(), ContractError> {
-    let path = "packages/core/src/layers/ParquetLayer.spec.ts";
+    let path = "library/main/src/studio/ConcertScore.spec.ts";
     for (columns, input, expected) in [
         (60, path, path),
-        (34, path, "…/src/layers/ParquetLayer.spec.ts"),
-        (15, path, "…tLayer.spec.ts"),
+        (34, path, "…/src/studio/ConcertScore.spec.ts"),
+        (15, path, "…tScore.spec.ts"),
         (8, "src/👩‍💻界.spec", "…界.spec"),
     ] {
         let profile = WidthProfile {

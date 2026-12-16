@@ -62,7 +62,7 @@ pub struct SourceDiffProjection {
     expansion_quota: Arc<std::collections::BTreeMap<String, usize>>,
     gaps: Arc<BTreeMap<String, GapExtent>>,
     expanded_calls: Arc<BTreeSet<usize>>,
-    split_lines: Arc<BTreeSet<usize>>,
+    split_lines: Arc<BTreeMap<usize, SplitBoundaries>>,
     semantic_prepared: bool,
     alternate: Option<SourceVisibilityCache>,
 }
@@ -75,7 +75,69 @@ pub struct SourceExpansionState {
     source: Option<String>,
     gaps: Arc<BTreeMap<String, GapExtent>>,
     expanded_calls: Arc<BTreeSet<usize>>,
-    split_lines: Arc<BTreeSet<usize>>,
+    split_lines: Arc<BTreeMap<usize, SplitBoundaries>>,
+}
+
+#[derive(Clone)]
+struct SplitBoundaries {
+    original: Option<usize>,
+    before: BTreeSet<usize>,
+    after: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct SplitPart<'a> {
+    combined: &'a BlockId,
+    control: &'a BlockId,
+    strike_wrapper: bool,
+}
+
+fn removed_wrapper(
+    comparison: &LineComparison, old: &HighlightedSource, new: &HighlightedSource,
+    new_line: usize,
+) -> bool {
+    let Some(parts) = comparison.inline.as_deref() else { return false };
+    if parts.len() != 2 || !comparison.spans.is_empty() { return false; }
+    let position = |part: &forge_diff::intraline::InlineRemoval| {
+        (part.text.len() == 1).then_some((part.old_line.or(comparison.counterpart)?, part.old_column))
+    };
+    let (Some(a), Some(b)) = (position(&parts[0]), position(&parts[1])) else { return false };
+    if old.delimiter_partner(a.0, a.1) != Some(b) { return false; }
+    let (left, right) = if let Some(unit) = &comparison.structural {
+        (unit.old.clone(), unit.new.clone())
+    } else {
+        (a.0..b.0 + 1, new_line..new_line + 1)
+    };
+    // Verify the entire matched unit, not just the punctuation on its last row.
+    let original = left.flat_map(|r| old.source_row(r).into_iter().flat_map(move |text|
+        text.bytes().enumerate().filter_map(move |(col, byte)| {
+            ((r, col) != a && (r, col) != b).then_some(byte)
+        }).chain([b'\n'])));
+    let current = right.flat_map(|r| new.source_row(r).into_iter().flat_map(|text| text.bytes().chain([b'\n'])));
+    original.eq(current)
+}
+
+impl SplitBoundaries {
+    fn connected(syntax: Option<&HighlightedSource>, roots: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+        let mut visited = BTreeSet::new();
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        while let Some(row) = pending.pop() {
+            if visited.insert(row) && let Some(syntax) = syntax {
+                pending.extend(syntax.delimiter_partners(row));
+            }
+        }
+        visited
+    }
+
+    fn originals(comparison: &LineComparison) -> BTreeSet<usize> {
+        let mut rows: BTreeSet<_> = comparison.counterpart.into_iter()
+            .chain(comparison.inline.iter().flatten().filter_map(|part| part.old_line))
+            .collect();
+        if let Some(unit) = &comparison.structural && unit.new.len() == 1 {
+            rows.extend(unit.old.clone());
+        }
+        rows
+    }
 }
 
 #[derive(Clone)]
@@ -1251,22 +1313,31 @@ impl SourceDiffProjection {
 
     /// Toggle a retained combined row without advancing the source cursor.
     pub fn toggle_replacement(&mut self, line: usize) -> Result<(), ContractError> {
-        if !self.active_pages().any(|page| {
-            page.row.from(0).any(|row| {
-                row.new_coordinate().is_some_and(|c| c.line == line)
-                    && self.replacement(row).is_some()
+        let (original, comparison) = self.active_pages().find_map(|page| {
+            page.row.from(0).find_map(|row| {
+                (row.new_coordinate()?.line == line).then_some(())?;
+                Some((row.old_coordinate().map(|c| c.line), self.replacement(row)?))
             })
-        }) {
-            return Err(ContractError("replacement expired"));
-        }
-        let split = Arc::make_mut(&mut self.split_lines);
-        if !split.remove(&line) {
-            split.insert(line);
+        }).ok_or(ContractError("replacement expired"))?;
+        if self.split_lines.contains_key(&line) {
+            Arc::make_mut(&mut self.split_lines).remove(&line);
+        } else {
+            let split = SplitBoundaries {
+                original,
+                before: SplitBoundaries::connected(self.old_syntax.as_ref(), SplitBoundaries::originals(comparison)),
+                after: SplitBoundaries::connected(self.new_syntax.as_ref(), [line]),
+            };
+            Arc::make_mut(&mut self.split_lines).insert(line, split);
         }
         Ok(())
     }
 
     fn replacement<'a>(&'a self, row: &'a DisplayRow) -> Option<&'a LineComparison> {
+        self.paired_row(row).filter(|comparison| !comparison.structural.as_ref()
+            .is_some_and(|unit| unit.change == forge_diff::structural::Change::Preserved))
+    }
+
+    fn paired_row<'a>(&'a self, row: &'a DisplayRow) -> Option<&'a LineComparison> {
         use forge_diff::structural::Change;
         let line = row.new_coordinate()?.line;
         if !self.inline_replacements
@@ -1279,10 +1350,10 @@ impl SourceDiffProjection {
         comparison.inline.as_ref()?;
         match comparison.structural.as_ref().map(|unit| unit.change) {
             Some(Change::Substitution) => Some(comparison),
-            None | Some(Change::Insertion | Change::Deletion) => {
+            None | Some(Change::Insertion | Change::Deletion | Change::Preserved) => {
                 comparison.counterpart.map(|_| comparison)
             }
-            Some(Change::Added | Change::Removed | Change::Preserved) => None,
+            Some(Change::Added | Change::Removed) => None,
         }
     }
 
@@ -1330,9 +1401,34 @@ impl SourceDiffProjection {
         let mut opening = None;
         let scope = owner.map_or(prefix, |owner| owner.0.as_str());
         let links = self.links();
-        let mut append = |row: &DisplayRow,
+        // Index only the boundaries reached from explicit split requests. Unrelated
+        // rows stay shared, including nested delimiters between the two ends.
+        let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
+        for (&line, split) in self.split_lines.iter() {
+            let old = split.original.map_or_else(|| "none".into(), |old| old.to_string());
+            let target = BlockId(format!("{prefix}:source:{old}:{line}"));
+            for &row in &split.before { before.insert(row, target.clone()); }
+            for &row in &split.after { after.insert(row, target.clone()); }
+            after.insert(line, target);
+        }
+        let control = |row: &DisplayRow| {
+            row.new_coordinate().and_then(|c| after.get(&c.line))
+                .or_else(|| row.old_coordinate().and_then(|c| before.get(&c.line)))
+        };
+        // A linked delimiter can also be part of an unpaired deletion. Suppress
+        // only originals that an actual split addition will publish separately.
+        let replayed: BTreeSet<_> = if self.split_lines.is_empty() {
+            BTreeSet::new()
+        } else {
+            page.row.from(start)
+                .filter(|row| row.new_coordinate().is_some() && control(row).is_some())
+                .filter_map(|row| self.paired_row(row))
+                .flat_map(SplitBoundaries::originals)
+                .collect()
+        };
+        let mut append_side = |row: &DisplayRow,
                           gap: Option<DiffGap>,
-                          split: Option<&BlockId>|
+                          split: Option<SplitPart<'_>>|
          -> Result<(), ContractError> {
             let group = page
                 .cursor
@@ -1416,19 +1512,25 @@ impl SourceDiffProjection {
                         comparison: comparison.clone(),
                         ..row.clone()
                     });
-                let mut rendered = presenter.rows(
+                let mut rendered = presenter.row_with_syntax(
                     match split {
-                        Some(id) if line.is_some() => id.clone(),
-                        Some(id) => BlockId(format!("{}:original:{old}", id.0)),
+                        Some(part) if line.is_some() => part.combined.clone(),
+                        Some(part) => BlockId(format!("{}:original:{old}", part.combined.0)),
                         None => BlockId(format!("{prefix}:source:{old}:{new}")),
                     },
-                    std::slice::from_ref(presentation.as_ref().unwrap_or(row)),
+                    presentation.as_ref().unwrap_or(row),
                     group,
+                    split.map(|_| row.kind().into()),
                     self.old_syntax.as_ref(),
                     self.new_syntax.as_ref(),
                 )?;
+                if split.is_some_and(|part| part.strike_wrapper) {
+                    for mark in &mut rendered.metadata.visible_decoration {
+                        if mark.capture == "ForgeInlineDeleteBg" { mark.capture = "ForgeInlineRemovedText".into(); }
+                    }
+                }
                 rendered.metadata.replacement_target = split
-                    .cloned()
+                    .map(|part| part.control.clone())
                     .or_else(|| self.replacement(row).map(|_| rendered.id.clone()));
                 if let Some(link) = original {
                     rendered.metadata.extraction_target = Some(call_anchor(link));
@@ -1526,6 +1628,19 @@ impl SourceDiffProjection {
             block.push(rendered);
             Ok(())
         };
+        let mut append = |row: &DisplayRow, gap: Option<DiffGap>, split: Option<SplitPart<'_>>| {
+            if let DisplaySource::Diff(RowCoordinates::Context { old_line, new_line }) = row.source
+                && let Some(control) = control(row)
+            {
+                let id = BlockId(format!("{prefix}:source:{old_line}:{new_line}"));
+                for coordinate in [row.old_coordinate().unwrap(), row.new_coordinate().unwrap()] {
+                    let context = DisplayRow { source: DisplaySource::Context(coordinate), ..row.clone() };
+                    append_side(&context, None, Some(SplitPart { combined: &id, control, strike_wrapper: false }))?;
+                }
+                return Ok(());
+            }
+            append_side(row, gap, split)
+        };
         for (index, row) in (start..).zip(page.row.from(start)) {
             if let Some(interval) = page.gaps.get(&index) {
                 let (gap, extent) = self.control(page, interval);
@@ -1551,50 +1666,41 @@ impl SourceDiffProjection {
                     append(context, None, None)?;
                 }
             }
-            if let Some(new) = row
-                .new_coordinate()
-                .filter(|c| self.split_lines.contains(&c.line))
-                && let Some(comparison) = self.replacement(row)
+            if let Some(new) = row.new_coordinate()
+                && let Some(control) = control(row)
+                && let Some(comparison) = self.paired_row(row)
             {
                 let old = row
                     .old_coordinate()
                     .map_or_else(|| "none".into(), |c| c.line.to_string());
                 let target = BlockId(format!("{prefix}:source:{old}:{}", new.line));
-                let mut originals: BTreeSet<_> = comparison
-                    .counterpart
-                    .into_iter()
-                    .chain(
-                        comparison
-                            .inline
-                            .iter()
-                            .flatten()
-                            .filter_map(|part| part.old_line),
-                    )
-                    .collect();
-                if let Some(unit) = &comparison.structural
-                    && unit.new.len() == 1
-                {
-                    originals.extend(unit.old.clone());
-                }
-                for old_line in originals {
+                let part = SplitPart { combined: &target, control, strike_wrapper: false };
+                let strike_wrapper = !self.options.hide_delimiter_changes && self.old_syntax.as_ref().zip(self.new_syntax.as_ref())
+                    .is_some_and(|(before, after)| removed_wrapper(comparison, before, after, new.line));
+                for old_line in SplitBoundaries::originals(comparison) {
+                    let mut original = self.original_row(row.group_index, old_line)?;
+                    original.comparison.spans = comparison.inline.iter().flatten()
+                        .filter(|part| part.old_line.or(comparison.counterpart) == Some(old_line))
+                        .map(|part| part.old_column..part.old_column + part.text.len())
+                        .collect();
                     append(
-                        &self.original_row(row.group_index, old_line)?,
+                        &original,
                         None,
-                        Some(&target),
+                        Some(SplitPart { strike_wrapper, ..part }),
                     )?;
                 }
                 append(
                     &DisplayRow {
-                        comparison: Default::default(),
+                        comparison: LineComparison {
+                            spans: comparison.spans.clone(),
+                            ..Default::default()
+                        },
                         ..row.clone()
                     },
                     None,
-                    Some(&target),
+                    Some(part),
                 )?;
-            } else if !(row.new_coordinate().is_none()
-                && row.comparison.structural.as_ref().is_some_and(|unit| {
-                    unit.new.len() == 1 && self.split_lines.contains(&unit.new.start)
-                }))
+            } else if !(row.new_coordinate().is_none() && row.old_coordinate().is_some_and(|c| replayed.contains(&c.line)))
             {
                 append(row, None, None)?;
             }
@@ -1698,9 +1804,7 @@ impl SourcePage {
         let mut upper = start.checked_sub(1).and_then(|index| self.row.get(index));
         for (index, lower) in rows.iter().enumerate() {
             if let Some(previous) = upper
-                && (previous.group_index != lower.group_index
-                    || previous.raw_id.is_none()
-                    || lower.raw_id.is_none())
+                && (previous.raw_id.is_none() || previous.raw_id != lower.raw_id)
                 && let Some(gap) = self.cursor.gap_between(previous, lower)
             {
                 Arc::make_mut(&mut self.gaps).insert(start + index, gap);

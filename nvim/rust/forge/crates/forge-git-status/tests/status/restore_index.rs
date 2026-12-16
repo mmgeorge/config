@@ -14,12 +14,13 @@ use gix::{ObjectId, bstr::ByteSlice};
 use super::{body_location, captured, file, fixture, input};
 
 #[tokio::test]
-async fn committed_restore_stages_reversal_without_an_unstaged_edit() {
+async fn committed_restore_changes_only_the_saved_working_file() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     let base = head_commit(root);
     stage_and_commit(root, &["sample.txt"], "branch change");
     let branch = head_commit(root);
+    let staged = fs::read(root.join(".git/index")).unwrap();
     let review = open_review(&service, root, base, None).await;
 
     let restored = service
@@ -31,7 +32,8 @@ async fn committed_restore_stages_reversal_without_an_unstaged_edit() {
         .unwrap();
 
     assert!(restored.file.is_empty());
-    assert_eq!(indexed_sample(root), b"old\n");
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), staged);
+    assert_eq!(indexed_sample(root), b"new\n");
     assert_eq!(head_commit(root), branch);
     assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"old\n");
 }
@@ -57,7 +59,7 @@ async fn staged_restore_discards_worktree_edit_and_preserves_resolve_undo() {
         .unwrap();
 
     assert!(restored.file.is_empty());
-    assert_eq!(indexed_sample(root), b"old\n");
+    assert_ne!(indexed_sample(root), b"old\n");
     assert_eq!(git(root, &["ls-files", "--resolve-undo", "-z"]), recorded);
     assert_eq!(head_commit(root), base);
     assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"old\n");
@@ -77,7 +79,7 @@ async fn hunk_restore_refuses_overlapping_worktree_edit() {
         .await
         .unwrap_err();
 
-    assert!(format!("{error:#}").contains("unstaged changes overlap"));
+    assert!(format!("{error:#}").contains("working file changed"));
     assert_eq!(indexed_sample(root), b"new\n");
     assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"unstaged\n");
 }
@@ -87,9 +89,9 @@ async fn visual_restore_preserves_unrelated_unstaged_edits_to_the_same_file() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     stage(root, &["sample.txt"]);
+    fs::write(root.join("sample.txt"), b"new\nunstaged\n").unwrap();
     let review = open_review(&service, root, head_commit(root), None).await;
     let selected = changed_line(&service, &review, StatusSection::Unstaged, 1, "new").await;
-    fs::write(root.join("sample.txt"), b"new\nunstaged\n").unwrap();
 
     service
         .restore_branch_index(
@@ -101,7 +103,7 @@ async fn visual_restore_preserves_unrelated_unstaged_edits_to_the_same_file() {
         .await
         .unwrap();
 
-    assert_eq!(indexed_sample(root), b"");
+    assert_eq!(indexed_sample(root), b"new\n");
     assert_eq!(
         fs::read(root.join("sample.txt")).unwrap(),
         b"unstaged\n"
@@ -109,7 +111,7 @@ async fn visual_restore_preserves_unrelated_unstaged_edits_to_the_same_file() {
 }
 
 #[tokio::test]
-async fn visual_restore_of_viewed_line_targets_the_real_index() {
+async fn visual_restore_of_viewed_line_preserves_the_real_index() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     fs::write(root.join("sample.txt"), b"first\nold\nsecond\n").unwrap();
@@ -138,7 +140,7 @@ async fn visual_restore_of_viewed_line_targets_the_real_index() {
         .await
         .unwrap();
 
-    assert_eq!(indexed_sample(root), b"old\nsecond\n");
+    assert_eq!(indexed_sample(root), b"first\nold\nsecond\n");
     assert_eq!(
         fs::read(root.join("sample.txt")).unwrap(),
         b"old\nsecond\n"
@@ -162,7 +164,7 @@ async fn restore_rejects_an_index_entry_changed_after_capture() {
         .await
         .unwrap_err();
 
-    assert!(format!("{error:#}").contains("selected index entry changed"));
+    assert!(format!("{error:#}").contains("working file changed"));
     assert_eq!(indexed_sample(root), b"newer\n");
 }
 

@@ -116,6 +116,10 @@ async fn capture(
     let mut paths: HashMap<_, RestoreIndexPath> = HashMap::new();
     for (id, selected) in selected {
         let file = &document.file[&file_target(id)];
+        let root = document.repository.identity.worktree_root.as_deref().context("missing worktree")?;
+        let review = file.review.as_ref().context("branch review source expired")?;
+        ensure!(forge_git::snapshot::read_worktree_stamp(root, &file.record.path)? == *review.worktree_stamp(),
+            "working file changed, refresh branch review");
         let record = file
             .review
             .as_ref()
@@ -149,8 +153,8 @@ async fn capture(
             let (source, _) = crate::source::sources(
                 &service.store,
                 &document.repository,
-                record,
-                StatusSection::Staged,
+                file.review.as_ref().expect("verified review").worktree_source(),
+                StatusSection::Unstaged,
             )
             .await?;
             let edit = reverse_selection(file, &selected, &source)?;
@@ -164,7 +168,7 @@ async fn capture(
                 entry.insert(RestoreIndexPath {
                     path: record.path.clone(),
                     base: base.clone(),
-                    index: index.clone(),
+                    working: index.clone(),
                     change,
                 });
             }

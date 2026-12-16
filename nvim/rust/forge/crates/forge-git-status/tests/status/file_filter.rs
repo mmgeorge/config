@@ -147,13 +147,13 @@ async fn full_file_filter_hides_replacements_without_demanding_bodies() {
 }
 
 #[tokio::test]
-async fn branch_file_filter_reads_index_and_distinguishes_binary_notices() {
+async fn branch_file_filter_reads_saved_file_and_distinguishes_binary_notices() {
     let (temp, service, _, _) = fixture().await;
     let root = temp.path();
-    std::fs::write(root.join("added.txt"), "staged\n").unwrap();
+    std::fs::write(root.join("added.txt"), b"\0staged").unwrap();
     std::fs::write(root.join("opaque"), b"\0binary").unwrap();
     stage(root, &["added.txt", "opaque"]);
-    std::fs::write(root.join("added.txt"), b"\0worktree-only").unwrap();
+    std::fs::write(root.join("added.txt"), b"worktree-only\n").unwrap();
     let id = DocumentId("index-file-filter".into());
     let request = ComparisonRequest {
         reference: head_commit(root).to_string(),

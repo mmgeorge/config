@@ -670,18 +670,18 @@ T["plan discussions use source sections and file coordinates in session names"] 
     lines = { "Overview detail", "Another detail", "Flow detail", "Modified file", "First change", "Second change" },
     block_id = { "plan:metadata:overview_markdown:0", "plan:metadata:overview_markdown:1",
       "plan:metadata:flows:0", file, file .. ":hunk:0:row:0", file .. ":hunk:0:row:1" },
-    file_path = { [4] = "src/parquet.ts" },
+    file_path = { [4] = "src/lantern.ts" },
     metadata = {
-      [5] = { source_anchor = { owner = "src/parquet.ts", after = { start = 1, ["end"] = 2 } } },
-      [6] = { source_anchor = { owner = "src/parquet.ts", after = { start = 2, ["end"] = 3 } } },
+      [5] = { source_anchor = { owner = "src/lantern.ts", after = { start = 1, ["end"] = 2 } } },
+      [6] = { source_anchor = { owner = "src/lantern.ts", after = { start = 2, ["end"] = 3 } } },
     },
   })
   local review = host.open()
   for _, case in ipairs({
     { source = "Overview detail", visual = true, name = "plan@overview:1-2" },
     { source = "Flow detail", name = "plan@flow:3" },
-    { source = "Modified file", name = "plan-diff@parquet.ts" },
-    { source = "First change", visual = true, name = "plan-diff@parquet.ts:2-3" },
+    { source = "Modified file", name = "plan-diff@lantern.ts" },
+    { source = "First change", visual = true, name = "plan-diff@lantern.ts:2-3" },
   }) do
     host.discussion_submission = nil
     vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, case.source)), 0 })

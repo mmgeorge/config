@@ -307,7 +307,7 @@ local function prepare(session, snapshot, checkpoint, totals, candidates)
     for _, value in ipairs(leading) do push(value.id, value.entry) end  else
     local view, head = snapshot.view, snapshot.head
     local text
-    if view.kind == "comparison" then text = view.worktree and ("Diff:   " .. view.title .. " -> index") or ("Commit: " .. view.title)
+    if view.kind == "comparison" then text = view.worktree and ("Diff:   " .. view.title .. " -> working tree") or ("Commit: " .. view.title)
     elseif head.state == "unborn" then text = head.reference .. " (unborn)"
     elseif head.state == "attached" then text = head.reference .. " " .. head.object
     else text = "Detached " .. head.object end

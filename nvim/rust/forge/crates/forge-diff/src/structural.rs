@@ -449,7 +449,9 @@ fn mark_delimiters(
         if !unit.lines.contains(&owner.start.0) || !unit.lines.contains(&owner.end.0) {
             continue;
         }
-        let mut content = false;
+        let mut changed_content = false;
+        let mut retained_content = false;
+        let mut opener_changed = false;
         let mut delimiter_changed = false;
         for (index, token) in unit.tokens.iter().enumerate() {
             if token.row > owner.end.0 {
@@ -459,15 +461,18 @@ fn mark_delimiters(
                 continue;
             }
             if forge_syntax::syntax::delimiters_only(token.text) {
+                opener_changed |= (token.row, token.columns.start) == owner.start && changed(index as u32);
                 delimiter_changed |= token.row == line && changed(index as u32);
             } else if changed(index as u32) {
-                content = true;
+                changed_content = true;
             } else {
-                content = false;
-                break;
+                retained_content = true;
             }
         }
-        row.whole_line_change = content && delimiter_changed;
+        // A shared identifier inside a replacement does not preserve the old
+        // block when its boundaries and body changed.
+        row.whole_line_change = changed_content && delimiter_changed
+            && (!retained_content || opener_changed);
     }
 }
 
@@ -482,11 +487,12 @@ fn project<'source>(
 ) -> Option<bool> {
     let reflow = (a.lines.len() == 1) != (b.lines.len() == 1);
     let mut input = InternedInput::default();
-    let key = |token: &DiffToken<'source>| {
+    let same_call = a.initializer_call == b.initializer_call;
+    let key = |token: &DiffToken<'source>, different_call: bool| {
         (
             token.kind,
             token.text,
-            token.initializer_call,
+            token.in_initializer_call.then_some(different_call),
             if reflow {
                 token.punctuation_owner
             } else {
@@ -494,17 +500,15 @@ fn project<'source>(
             },
         )
     };
-    input.update_before(a.tokens.iter().map(key));
-    input.update_after(b.tokens.iter().map(key));
+    input.update_before(a.tokens.iter().map(|token| key(token, false)));
+    input.update_after(b.tokens.iter().map(|token| key(token, !same_call)));
     let diff = Diff::compute(Algorithm::Histogram, &input);
     mark_delimiters(before, a, old_rows, |index| diff.is_removed(index));
     mark_delimiters(after, b, rows, |index| diff.is_added(index));
     // A single source line can distribute its edits across the opposite
     // statement. Keep distinct initializer calls and two multiline bodies split.
-    let old_call = a.tokens.iter().find_map(|t| t.initializer_call);
-    let new_call = b.tokens.iter().find_map(|t| t.initializer_call);
     if (a.lines.len() > 1 || b.lines.len() > 1)
-        && (!reflow || old_call != new_call)
+        && (!reflow || !same_call)
         && diff.hunks().any(|edit| {
             !edit.before.is_empty()
                 && !edit.after.is_empty()

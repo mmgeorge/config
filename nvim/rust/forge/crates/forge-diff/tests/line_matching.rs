@@ -68,9 +68,9 @@ fn intraline_recovers_unequal_and_shifted_edits() {
 
 #[test]
 fn property_renames_do_not_steal_exact_or_ambiguous_partners() {
-    check_pairs(&["sourceChanged: handler,"], &["onSourceChanged: handler,", "sourceChanged: wrapped(handler),"], &[(0, 1)]);
-    check_pairs(&["sourceChanged: handler,"], &["aSourceChanged: handler,", "bSourceChanged: handler,"], &[]);
-    check_pairs(&["sourceChanged: load,"], &["onSourceChange: save,"], &[]);
+    check_pairs(&["tempoChanged: play,"], &["onTempoChanged: play,", "tempoChanged: repeat(play),"], &[(0, 1)]);
+    check_pairs(&["tempoChanged: play,"], &["aTempoChanged: play,", "bTempoChanged: play,"], &[]);
+    check_pairs(&["tempoChanged: start,"], &["onTempoChange: stop,"], &[]);
     check_pairs(&["enabled: false,"], &["visible: false,"], &[]);
 }
 

@@ -216,7 +216,7 @@ preview in place.
 | Command | Arguments | Behavior |
 | --- | --- | --- |
 | `:ForgeStatus` | None | Open the current repository's Git review view |
-| `:ForgeBranchDiff <revision>` | One branch or revision | Compare the Git index against that revision |
+| `:ForgeBranchDiff <revision>` | One branch or revision | Compare saved tracked files against that revision |
 | `:ForgeBranchDiffFile <file> <revision>` | File, then branch or revision | Open that comparison for one file |
 | `:ForgeFileRevision <file> <commit>` | File, then revision | Open a read-only historical file |
 
@@ -225,8 +225,8 @@ existing Status tab for the current workspace. This also works from BranchDiff
 and BranchDiffFile, leaving the comparison open. The winbar reads `Status`.
 Branch comparisons open `BranchDiff` or `BranchDiffFile` buffers.
 They show the net difference from the chosen base through the current branch's
-commits and staged edits (`git diff --cached <revision>`). Unstaged edits and
-untracked files stay out of the comparison.
+commits, staged changes and saved unstaged edits (`git diff <revision>`).
+Unwritten buffer edits and untracked files stay out of the comparison.
 Use `A` to ask about a change and `C` to request changes, as in Status.
 Both branch commands use the same saved discussions for the worktree, resolved
 base commit, and checked-out branch. A detached checkout uses its commit instead
@@ -236,15 +236,14 @@ Normal mode to mark its hunk. To mark only some lines, select them with `V`
 and press `S`. Press `U` in **Viewed Changes** to move the selection back.
 A partially viewed file appears in both sections. Reopening the same comparison
 restores its review progress, including after a Neovim restart. If a file's
-indexed contents or mode have changed, it reopens as unviewed. Changing review marks
+saved contents or mode have changed, it reopens as unviewed. Changing review marks
 does not modify the Git index.
 
 Press `J` on a file heading, a hunk, or selected changed lines to discard that
-change **from both the index and the working file**. Confirm with `y` or cancel
-with `n`. A staged-only edit disappears. A committed edit leaves a staged
-reversal, with no corresponding unstaged change. Neither action rewrites commits.
+change **from the working file only**. Confirm with `y` or cancel
+with `n`. Staged contents and commits remain unchanged.
 Forge refuses the discard if a selected file has unsaved edits in this Neovim
-instance (even in a hidden buffer), or if an unstaged edit on disk overlaps
+instance (even in a hidden buffer), or if the saved file no longer matches
 the selection. Conflicted or renamed paths cannot be discarded with `J`.
 In a commit-to-commit comparison, `J` shows an error without changing anything.
 On an AI thread, `J` archives the thread instead.
@@ -869,8 +868,10 @@ stay available even when the only change is a comma.
 
 In Status and BranchDiff, press Tab anywhere on a combined modified line (`~`)
 to show the original deletion above the addition. If the change combines several
-original lines, the split shows them in source order. Press Tab on either side
-to return to the combined line.
+original lines, the split shows them in source order. Splitting a bracket also
+separates its visible matching bracket without expanding the whole block.
+An unchanged closer keeps its context styling and shows a line number on
+each side's own row. Press Tab on either side to refold the replacement.
 
 Opening a Semantic declaration explicitly loads its body before revealing it.
 For automatically opened declarations, `Additional source rows are available` means Forge has not
@@ -942,10 +943,12 @@ function header stay below that header. For a multiline signature, Forge can
 also pair the final signature rows of the same callable when that pairing does
 not conflict with another line match.
 Enter on that text opens the old source. Enter on the current text opens the
-new source. In BranchDiff, Enter on an addition or the current text of a
-modified line opens the working file if its on-disk contents match the new
-blob. Otherwise it opens that new revision. Deleted rows and struck-through
-text always use the old side. Copies made with `v`, `V`, or `W` wrap the selected deletion in
+new source. In a working-tree diff, Enter on an addition, unchanged context,
+or the current text of a modified row opens the local working file. Enter on
+a deleted row or a removed token within a modified row opens the old source
+at its original position. In BranchDiff that old source is the comparison
+branch or revision. Historical comparisons use the corresponding revision
+on each side. Copies made with `v`, `V`, or `W` wrap the selected deletion in
 tildes, for example `~<inline>~`. A normal `yy` copies the new source.
 Visual staging selects both sides
 of the pair. The modifications filter controls the entire row.

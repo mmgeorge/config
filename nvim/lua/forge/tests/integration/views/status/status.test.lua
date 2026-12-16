@@ -541,7 +541,7 @@ T["branch review paints counts on a collapsed heading after opening"] = function
   for column = position.col, vim.api.nvim_win_get_width(0) do
     cells[#cells + 1] = vim.fn.screenstring(position.row, column)
   end
-  eq(vim.trim(table.concat(cells)), "Modified sample.txt +2 -1")
+  eq(vim.trim(table.concat(cells)), "Modified sample.txt +3 -1")
   eq(vim.api.nvim_buf_get_changedtick(state.replica.buffer), tick)
 end
 
@@ -4097,7 +4097,7 @@ T["branch restore confirms before sending captured Visual rows to the index writ
     go("third")
     keymap.invoke("J", { mode = "x" })
     eq(vim.bo.filetype, "ForgeConfirm")
-    eq(buffer.lines(0), { "Discard 2 lines from the index and working file?", "  A.txt", "", "  [y] yes    [n] no" })
+    eq(buffer.lines(0), { "Discard 2 lines from the working file only?", "  A.txt", "", "  [y] yes    [n] no" })
   end
   select_lines()
   keymap.invoke("n")

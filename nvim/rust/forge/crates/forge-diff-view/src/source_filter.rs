@@ -188,6 +188,11 @@ impl SourceFilters {
     }
 
     impl EditSelection {
+        pub(crate) fn intersects(&self, old: &std::ops::Range<usize>, new: &std::ops::Range<usize>) -> bool {
+            self.lines[0].range(old.clone()).next().is_some()
+                || self.lines[1].range(new.clone()).next().is_some()
+        }
+
         pub(crate) fn includes(&self, row: &forge_diff::display::DisplayRow) -> bool {
             row.old_coordinate().is_some_and(|c| self.admits(c.side, c.line))
                 || row.new_coordinate().is_some_and(|c| self.admits(c.side, c.line))

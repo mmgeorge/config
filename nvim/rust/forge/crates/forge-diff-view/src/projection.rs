@@ -7,7 +7,7 @@ use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::text::BufferText;
 use std::sync::Arc;
 
-use forge_diff::display::{DisplayHunk, DisplayRow, RowKind};
+use forge_diff::display::{DisplayHunk, DisplayRow};
 use forge_syntax::syntax::{
     HighlightedSource, ParseRequest, SourceAnalysis, SyntaxCapture, SyntaxFamily, SyntaxLanguage,
 };
@@ -545,14 +545,10 @@ pub fn append_display_row(
             let style = match unit.change {
                 Change::Removed => RowChange::Removed,
                 Change::Added => RowChange::Added,
-                Change::Substitution => RowChange::Modified,
-                Change::Insertion | Change::Deletion
-                    if display.old_coordinate().is_some()
-                        && display.new_coordinate().is_some() =>
-                {
+                Change::Substitution | Change::Insertion | Change::Deletion => {
                     RowChange::Modified
                 }
-                Change::Preserved | Change::Insertion | Change::Deletion => RowChange::Context,
+                Change::Preserved => RowChange::Context,
             };
             (style, RowChange::Added.style().3)
         }
@@ -656,11 +652,11 @@ pub fn append_display_row(
             priority: 100,
         });
     }
-    let (syntax, coordinate) = if display.kind() == RowKind::Removed {
-        (syntax.old, display.old_coordinate())
-    } else {
-        (syntax.new, display.new_coordinate())
-    };
+    let coordinate = display.new_coordinate().or_else(|| display.old_coordinate());
+    let syntax = coordinate.and_then(|coordinate| match coordinate.side {
+        forge_syntax::source::SourceSide::Old => syntax.old,
+        forge_syntax::source::SourceSide::New => syntax.new,
+    });
     if let (Some(syntax), Some(coordinate)) = (syntax, coordinate) {
         append_syntax_row(metadata, syntax, coordinate.line, row, &display.text)?;
     }

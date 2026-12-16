@@ -92,6 +92,20 @@ A split replacement keeps the combined block ID on the addition. Each
 displayed deletion carries its own old source coordinate and raw hunk ID.
 Both sides address the combined block for refolding. Splitting changes the
 projection of a retained row without advancing its pagination cursor.
+Both layouts use the same token comparison. Combined rows insert removed text
+at its new-side position with strikethrough. Expanded rows show the actual
+old and new text, using background highlights for changed tokens. Only a
+syntax-confirmed wrapper pair whose removal leaves the matched text unchanged
+gets strikethrough on the expanded old side. A whole removed row
+has a deletion background without inferred token marks. Splitting unchanged
+context keeps it neutral.
+
+Expansion follows paired multiline delimiters in each source tree. When the
+old and new openers appear separately, their visible closing boundary also
+appears separately, and the same rule applies from closer to opener. A shared
+context row becomes two context rows with side-specific source coordinates,
+not two Git edits. Interior rows remain merged unless they are themselves
+linked boundaries. Refolding the replacement restores its shared boundaries.
 
 Source documents switch context independently of visibility and presentation.
 Compact context uses the three-line hunk windows rather than enclosing syntax
@@ -100,6 +114,9 @@ scopes. Changing context rebuilds the retained pages from the same raw compariso
 `DisplayCursor::gap_between` checks the boundaries of an unchanged run
 against raw edits. The source projection checks visibility and declaration
 ownership, then records the interval alongside compact pages. Full view
+retains preserved signature rows as context when their matched unit contains
+a visible edit. Verified omissions between raw edits inside one display hunk
+also get expansion controls. Full view
 checks the existing syntax captures for an intervening declaration without
 requiring semantic analysis. A shared gap
 between groups sits before the lower heading. Rows revealed from its lower
@@ -170,7 +187,10 @@ boundaries keep a shared blank line from splitting a matched declaration.
 The source cursor reuses both exact Tree-sitter roots. With structural display
 enabled, it compares complete units inside each edit using a histogram diff over
 leaf kinds and text. Tokens inside a call that initializes a binding also
-carry its call target. Changing the target prevents a nested callback's
+carry its call target. For a chained call, the target retains the receiver
+and method names but excludes the arguments of calls in the receiver. An edit
+to an inner argument therefore changes its tokens, not the whole initializer.
+Changing the target prevents a nested callback's
 identifiers from matching arguments of the replacement call. A multiline
 content replacement keeps separate removed and added rows with the same
 statement selection. The presenter distributes substitutions across the new
@@ -236,7 +256,10 @@ token-only styling, even when the opener and closer fall in different hunks.
 The line number capture keeps the filter category even when
 `hide_delimiter_changes` suppresses inline emphasis and virtual deletions.
 The setting leaves hunk headings, counts and write targets intact.
-Content substitutions receive a modification marker. Raw coordinates
+Rows that mix retained code with inserted or removed content receive a modification
+marker and background even if reflow leaves them without an old line number.
+Only edits consisting entirely of delimiters and whitespace qualify for
+token-only punctuation styling. Raw coordinates
 still determine actions on every row.
 
 Semantic and Public projections check both ownership and visibility before

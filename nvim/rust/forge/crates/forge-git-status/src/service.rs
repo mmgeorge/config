@@ -904,7 +904,7 @@ impl StatusService {
         .await?
         .value;
         let title = request.reference.clone();
-        request.reference = observation.commit.to_string();
+        if !request.worktree { request.reference = observation.commit.to_string(); }
         let review = if request.worktree {
             self.project_review(&repository, &mut observation).await?
         } else {
@@ -944,6 +944,7 @@ impl StatusService {
             return Ok(None);
         }
         let repository = Arc::clone(&owner.lock().await.repository);
+        let _refresh = repository.begin_status_refresh().await;
         self.writer.reconcile(&repository).await?;
         if self.has_pending_mutation(&repository).await {
             return Ok(None);
@@ -1837,7 +1838,7 @@ impl StatusService {
             .as_ref()
             .context("source target requires a worktree")?;
         let captured = document.comparison.is_some();
-        let path = (!captured)
+        let path = (!captured || file.review.is_some())
             .then(|| forge_git::validate_path(root, &file.record.path))
             .transpose()?;
         let old = coordinate.side == forge_syntax::source::SourceSide::Old;
@@ -1845,6 +1846,7 @@ impl StatusService {
         let (kind, path, workspace, source_revision) = if let Some(path) = path
             && !old
             && path.try_exists()?
+            && (file.review.is_none() || !std::fs::symlink_metadata(&path)?.is_symlink())
         {
             (
                 "open_file",

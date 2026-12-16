@@ -59,7 +59,7 @@
       "generation": 1,
       "stats": {
         "state": "exact",
-        "added": 2,
+        "added": 3,
         "deleted": 1
       },
       "suffix": [
@@ -68,7 +68,7 @@
           "capture": "ForgeStatusPath"
         },
         {
-          "text": "+2",
+          "text": "+3",
           "capture": "ForgeAddRange"
         },
         {

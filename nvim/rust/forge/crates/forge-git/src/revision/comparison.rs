@@ -37,7 +37,7 @@ pub struct ComparisonRequest {
     pub reference: String,
     /// Pinned head for a merge-base comparison, or absent for existing comparison modes.
     pub head: Option<String>,
-    /// Compare the base with the checked-out worktree's stage-zero index.
+    /// Compare the base with tracked files saved in the checked-out worktree.
     pub worktree: bool,
     pub path: Option<RepositoryPath>,
 }
@@ -192,7 +192,7 @@ pub async fn observe(
         .diagnostic_skip_line_stats
         .load(std::sync::atomic::Ordering::Relaxed);
     store
-        .read(repository, retained, move |local, cancellation| {
+        .read(repository, retained, move |mut local, cancellation| {
             let started = Instant::now();
             let mut check = || {
                 cancellation.check()?;
@@ -202,7 +202,8 @@ pub async fn observe(
                 );
                 Ok(())
             };
-            let root = local.workdir().context("comparison requires worktree")?;
+            let root_path = local.workdir().context("comparison requires worktree")?.to_owned();
+            let root = root_path.as_path();
             let checkout = request
                 .worktree
                 .then(|| checkout_identity(&local))
@@ -241,7 +242,7 @@ pub async fn observe(
             }
             let mut command = Command::new("git");
             command
-                .args(["-c", "core.fsmonitor=false"])
+                .args(["-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"])
                 .args([
                     "--no-pager",
                     "--no-optional-locks",
@@ -252,7 +253,6 @@ pub async fn observe(
             if request.worktree {
                 command.args([
                     "diff",
-                    "--cached",
                     "--ita-invisible-in-index",
                     "--diff-filter=ACDMRT",
                     "--ignore-submodules=none",
@@ -301,7 +301,7 @@ pub async fn observe(
             );
             let records = parse(&output.stdout)?;
             let mut path = Vec::with_capacity(records.len());
-            for change in records {
+            for mut change in records {
                 check()?;
                 // Filter after rename detection so a single-file review retains both endpoints.
                 if request.worktree
@@ -314,10 +314,25 @@ pub async fn observe(
                 {
                     continue;
                 }
+                let stamp = if request.worktree {
+                    let stamp = crate::snapshot::read_worktree_stamp(root, &change.path)?;
+                    if let PathState::Tracked { index: endpoint, .. } = &mut change.state
+                        && endpoint.mode != 0 && endpoint.object.is_null()
+                        && let crate::content::SavedContent::Bytes(bytes, _, _) =
+                            crate::content::saved_content(&mut local, &worker.identity, &change.path, &mut check)?
+                    {
+                        endpoint.object = gix::objs::compute_hash(local.object_hash(), gix::objs::Kind::Blob, &bytes)?;
+                    }
+                    ensure!(stamp == crate::snapshot::read_worktree_stamp(root, &change.path)?, "working file changed during comparison");
+                    if matches!(&change.state, PathState::Tracked { head, index, relocation: None } if head == index) {
+                        continue;
+                    }
+                    stamp
+                } else { WorktreeStamp::Unobserved };
                 path.push(ObservedPath {
                     analysis: Default::default(),
                     change,
-                    worktree: WorktreeStamp::Unobserved,
+                    worktree: stamp,
                     origin: None,
                     worktree_count: None,
                 });

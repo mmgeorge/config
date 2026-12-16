@@ -170,3 +170,11 @@ fg
 cascadia
 
 unsplit
+
+crossout
+
+WGS84
+
+CRSs
+
+CRS

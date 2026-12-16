@@ -69,12 +69,32 @@ struct SavedMark {
 /// Identifies the saved progress and sources represented by one displayed path.
 pub(crate) struct ReviewFile {
     original: ObservedPath,
+    worktree_source: PathRecord,
     saved: Option<SavedMark>,
     partial: Option<Arc<ProjectedIndex>>,
 }
 
 impl ReviewFile {
-    /// Get the captured base and stage-zero index states before review projection.
+    pub(crate) fn worktree_stamp(&self) -> &forge_git::snapshot::WorktreeStamp {
+        &self.original.worktree
+    }
+
+    pub(crate) fn worktree_source(&self) -> &PathRecord {
+        &self.worktree_source
+    }
+
+    fn source_record(original: &PathRecord) -> PathRecord {
+        let mut source = original.clone();
+        if let PathState::Tracked { head, index, .. } = &mut source.state {
+            source.worktree_mode = (index.mode != 0).then_some(index.mode);
+            *index = head.clone();
+        }
+        source.unstaged = source.staged;
+        source.staged = forge_git::snapshot::ChangeKind::Unchanged;
+        source
+    }
+
+    /// Get the captured base and saved file identities before review projection.
     pub(crate) fn original_record(&self) -> &PathRecord {
         &self.original.change
     }
@@ -188,8 +208,8 @@ impl StatusService {
                 let (source, _) = crate::source::sources(
                     &self.store,
                     &repository,
-                    &original.change,
-                    StatusSection::Staged,
+                    current.worktree_source(),
+                    StatusSection::Unstaged,
                 )
                 .await?;
                 let visible_endpoint = if file.section == StatusSection::Staged {
@@ -237,6 +257,7 @@ impl StatusService {
                 }
             };
             let next = Arc::new(ReviewFile {
+                worktree_source: current.worktree_source.clone(),
                 original: original.clone(),
                 saved: mark,
                 partial,
@@ -266,7 +287,7 @@ impl StatusService {
                     touched
                         .iter()
                         .map(|(key, review)| (key.clone(), review.saved.clone())),
-                    || verify_checkout_and_index(&repository, &checkout, &touched),
+                    || verify_checkout_and_worktree(&repository, &checkout, &touched),
                 )
             })
             .await
@@ -326,8 +347,8 @@ impl StatusService {
                     let (source, _) = crate::source::sources(
                         &self.store,
                         repository,
-                        &observed.change,
-                        StatusSection::Staged,
+                        &ReviewFile::source_record(&observed.change),
+                        StatusSection::Unstaged,
                     )
                     .await?;
                     let cursor = SourceVersion::new(
@@ -346,6 +367,7 @@ impl StatusService {
                     None
                 };
             let mark = Arc::new(ReviewFile {
+                worktree_source: ReviewFile::source_record(&observed.change),
                 original: observed.clone(),
                 saved: mark.cloned(),
                 partial,
@@ -422,22 +444,18 @@ fn current_checkout(repository: &RepositoryState) -> Result<String> {
     Ok(forge_git::revision::comparison::checkout_identity(&local)?)
 }
 
-fn verify_checkout_and_index(
+fn verify_checkout_and_worktree(
     repository: &RepositoryState,
     checkout: &str,
     touched: &[(String, Arc<ReviewFile>)],
 ) -> Result<()> {
-    use gix::index::entry::{Flags, Stage};
-
     let local = gix::open(&repository.identity.git_directory)
         .map_err(|error| crate::StatusError::external("open branch review checkout", error))?;
     ensure!(
         forge_git::revision::comparison::checkout_identity(&local)? == checkout,
         "checkout changed, refresh the comparison"
     );
-    let index = local
-        .index_or_empty()
-        .map_err(|error| crate::StatusError::external("read branch review index", error))?;
+    let root = local.workdir().context("missing working tree")?;
     for (_, review) in touched {
         let record = review.original_record();
         let PathState::Tracked {
@@ -446,22 +464,10 @@ fn verify_checkout_and_index(
         else {
             bail!("branch review path has no captured index state");
         };
-        let path = gix::bstr::BStr::new(record.path.raw());
-        let entry = index
-            .entry_by_path_and_stage(path, Stage::Unconflicted)
-            .filter(|entry| !entry.flags.contains(Flags::INTENT_TO_ADD));
-        let matches = match entry {
-            Some(entry) => entry.id == captured.object && entry.mode.bits() == captured.mode,
-            None => {
-                captured.mode == 0
-                    && [Stage::Base, Stage::Ours, Stage::Theirs]
-                        .into_iter()
-                        .all(|stage| index.entry_by_path_and_stage(path, stage).is_none())
-            }
-        };
         ensure!(
-            matches,
-            "reviewed index entry changed, refresh the comparison"
+            (captured.mode == 0 || !captured.object.is_null())
+                && forge_git::snapshot::read_worktree_stamp(root, &record.path)? == review.original.worktree,
+            "reviewed working file changed or is unavailable, refresh the comparison"
         );
     }
     Ok(())

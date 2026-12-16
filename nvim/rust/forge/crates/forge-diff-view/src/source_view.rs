@@ -329,7 +329,16 @@ impl SourceViewCursor {
     fn includes(&self, row: &DisplayRow) -> bool {
         if let Some(selection) = &self.selection {
             if row.raw_id.is_some() {
-                if !selection.includes(row) { return false; }
+                if !selection.includes(row) {
+                    // Matched units may reflow an unchanged signature line onto
+                    // a new raw row. Keep its context only for a surviving edit.
+                    let Some(unit) = &row.comparison.structural else { return false };
+                    if unit.change != forge_diff::structural::Change::Preserved
+                        || !selection.intersects(&unit.old, &unit.new)
+                        || !row.new_coordinate().is_some_and(|c| selection.filters.content_visible(
+                            self.full_syntax[1].as_ref(), c.line, &row.text))
+                    { return false; }
+                }
             } else if !self.cursor.admits_context(row) || row.new_coordinate().or(row.old_coordinate()).is_none_or(|c| {
                 !selection.filters.content_visible(self.full_syntax[usize::from(c.side == SourceSide::New)].as_ref(), c.line, &row.text)
             }) {
