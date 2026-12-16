@@ -112,24 +112,56 @@ impl IntralinePolicy {
 /// Match one raw hunk without character indexing or display pagination.
 /// Apply the same byte and line limits as source rendering, including terminators.
 pub fn hunk_pairs(diff: &RawDiff, index: usize) -> Vec<LinePair> {
+    source_hunk_pairs(diff, index, None)
+}
+
+/// Get the same line partners used by the inline presenter without computing emphasis.
+pub fn source_hunk_pairs(
+    diff: &RawDiff,
+    index: usize,
+    syntax: Option<[&forge_syntax::syntax::HighlightedSource; 2]>,
+) -> Vec<LinePair> {
     let policy = IntralinePolicy::default();
     let Ok((old, new)) = hunk_lines(diff, index, policy) else {
         return Vec::new();
     };
-    match_lines(policy, &old, &new).unwrap_or_default()
+    source_pairs(policy, &diff.hunks()[index], &old, &new, syntax).unwrap_or_default()
 }
 
 /// Compare an entire source hunk once, before the cursor splits its rows across pages.
-pub(crate) fn compare_hunk(diff: &RawDiff, index: usize) -> Replacement {
+pub(crate) fn compare_hunk(diff: &RawDiff, index: usize, syntax: Option<&[forge_syntax::syntax::HighlightedSource; 2]>) -> Replacement {
     let policy = IntralinePolicy::default();
-    match hunk_lines(diff, index, policy) {
-        Ok((old, new)) => compare_replacement(policy, &old, &new),
-        Err(reason) => Replacement {
-            removal: Vec::new(),
-            pairs: Vec::new(),
-            emphasis: IntralineResult::LineStyle(reason),
-        },
+    hunk_lines(diff, index, policy)
+        .and_then(|(old, new)| {
+            let pairs = source_pairs(policy, &diff.hunks()[index], &old, &new, syntax.map(|pair| [&pair[0], &pair[1]]))?;
+            Ok(emphasized_pairs(policy, &old, &new, pairs))
+        })
+        .unwrap_or_else(|reason| Replacement {
+            removal: Vec::new(), pairs: Vec::new(), emphasis: IntralineResult::LineStyle(reason),
+        })
+}
+
+fn source_pairs(
+    policy: IntralinePolicy, hunk: &crate::raw::RawHunk, old: &[&str], new: &[&str],
+    syntax: Option<[&forge_syntax::syntax::HighlightedSource; 2]>,
+) -> Result<Vec<LinePair>, FallbackReason> {
+    let mut pairs = match_lines(policy, old, new)?;
+    if let Some([before, after]) = syntax {
+        for head in pairs.clone() {
+                    let Some((old_name, a)) = before.callable_signature_tail(hunk.old_lines.start + head.old) else { continue };
+                    let Some((new_name, b)) = after.callable_signature_tail(hunk.new_lines.start + head.new) else { continue };
+                    if old_name != new_name || !hunk.old_lines.contains(&a) || !hunk.new_lines.contains(&b) { continue; }
+                    let tail = LinePair { old: a - hunk.old_lines.start, new: b - hunk.new_lines.start };
+                    let at = pairs.partition_point(|p| p.old < tail.old);
+                    if pairs.get(at).is_none_or(|p| p.old > tail.old && p.new > tail.new)
+                        && at.checked_sub(1).is_none_or(|i| pairs[i].new < tail.new)
+                        && old[tail.old] != new[tail.new]
+                    {
+                        pairs.insert(at, tail);
+                    }
+        }
     }
+    Ok(pairs)
 }
 
 /// Compare adjacent removed/added runs in a saved hunk without pairing across context rows.
@@ -198,21 +230,19 @@ pub fn patch_emphasis(
 /// Match both sides and discard only the spans if the character diff exceeds its budget.
 pub fn compare_replacement(policy: IntralinePolicy, old: &[&str], new: &[&str]) -> Replacement {
     match match_lines(policy, old, new) {
-        Ok(pairs) => {
-            let mut removal = vec![Vec::new(); new.len()];
-            let emphasis = emphasize(policy, old, new, &pairs, &mut removal);
-            Replacement {
-                emphasis,
-                pairs,
-                removal,
-            }
-        }
+        Ok(pairs) => emphasized_pairs(policy, old, new, pairs),
         Err(reason) => Replacement {
             removal: Vec::new(),
             pairs: Vec::new(),
             emphasis: IntralineResult::LineStyle(reason),
         },
     }
+}
+
+fn emphasized_pairs(policy: IntralinePolicy, old: &[&str], new: &[&str], pairs: Vec<LinePair>) -> Replacement {
+    let mut removal = vec![Vec::new(); new.len()];
+    let emphasis = emphasize(policy, old, new, &pairs, &mut removal);
+    Replacement { emphasis, pairs, removal }
 }
 
 fn emphasize(

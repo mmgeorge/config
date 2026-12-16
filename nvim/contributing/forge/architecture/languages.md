@@ -16,6 +16,8 @@ A language feature can work in one consumer and silently fail in another, becaus
 | Native syntax rendering | `forge-syntax/src/syntax/assets.rs` and grammar dependencies | Highlight and injection captures |
 | Enclosing diff context | `query/forge/<language>/diff_context.scm` | Named scopes around changed lines, including TypeScript and TSX type aliases |
 | Diff filter classification | `query/forge/<language>/diff_filters.scm` | `@filter.import` for import statements and `@filter.type` for type declarations |
+| Diff presentation evidence | `diff_filters.scm` | `@diff.policy` declares indentation and signature-suffix behavior. `@diff.movable_method` identifies methods eligible for unchanged-move matching. |
+| Extracted helpers | `query/forge/<language>/diff_extractions.scm` | Lexical containers, callable boundaries, bindings, and call targets. A language without this query shows ordinary edits. |
 | Source declarations | `query/forge/<language>/declarations.scm` | Named declarations, signature and body ranges, nesting, and visibility |
 | Declaration planning | `query/forge/<language>/design.scm` | Body-free interfaces, imports, fields, and documentation |
 | Complete configuration planning | `ConfigurationFormat::for_path` | Validated configuration with its original text |

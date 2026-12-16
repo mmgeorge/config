@@ -26,6 +26,11 @@ For source-backed comparisons, the host selects changed old and new source
 rows before building the Full or Semantic presentation. File membership uses
 the same edit traversal. A declaration survives if its extent contains an
 admitted edit, not merely because the unfiltered declaration was modified.
+After choosing Full or a Semantic declaration, its cursor plans context from
+the selected edits. Compact and syntax context use the same cursor for bounded
+delivery. Content filters also apply to unchanged context. Unchanged
+method boundaries can frame a surviving edit without admitting a deleted
+method as a change. Context rows do not count toward file or declaration membership.
 Documents without a source comparison use the editor's block filters.
 Syntax colors and gutters use row offsets in the
 displayed block. Status translates those offsets back to the original block

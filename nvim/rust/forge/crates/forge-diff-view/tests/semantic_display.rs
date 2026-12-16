@@ -819,6 +819,77 @@ async fn folded_siblings_keep_source_spacing_before_documentation() {
 }
 
 #[tokio::test]
+async fn context_depends_on_surviving_edits_not_language_or_filter_order() {
+    use forge_diff_view::{
+        source_filter::SourceFilters,
+        source_projection::{SourceDiffElement, SourceDiffProjection},
+        view::{DiffPresentation, DiffViewOptions},
+    };
+    for (language, heading) in [
+        (SyntaxLanguage::Rust, "pub fn update() {"),
+        (SyntaxLanguage::Typescript, "export function update() {"),
+    ] {
+        let old = format!("{heading}\n  // retained explanation\n  apply(1);\n}}\n");
+        let new = old.replace("apply(1)", "apply(2)");
+        let (diff, before, after) = analysis(language, &old, &new).await;
+        for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
+            for compact_context in [false, true] {
+                for modified in [false, true] {
+                    let filters = SourceFilters {
+                        adds: true, deletes: true, comments: true, modified, ..Default::default()
+                    };
+                    let options = DiffViewOptions {
+                        presentation, compact_context, filters: Some(filters), ..Default::default()
+                    };
+                    let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+                        .reconfigure(options).unwrap();
+                    view.demand(ChunkLimits::default()).unwrap();
+                    let mut headings = Vec::new();
+                    view.render("source", |e, _| {
+                        if let SourceDiffElement::Declaration(s) = e { headings.push(s.identity.clone()); }
+                        Ok(())
+                    }).unwrap();
+                    for id in headings { view.declaration(&id, true, ChunkLimits::default()).unwrap(); }
+                    let frame = source_frame(&view);
+                    let rows: Vec<_> = frame.iter().flat_map(|b| b.text.wire_rows()).collect();
+                    assert_eq!(rows.contains(&heading), !modified, "{options:?}: {rows:?}");
+                    assert_eq!(rows.contains(&"}"), !modified, "{options:?}: {rows:?}");
+                    assert!(!rows.contains(&"  // retained explanation"));
+                    assert_eq!(filters.matches(&diff, Some(&before), Some(&after), options).unwrap(), !modified);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn hiding_removals_keeps_the_context_of_surviving_method_edits() {
+    use forge_diff_view::{source_filter::SourceFilters, source_projection::{SourceDiffElement, SourceDiffProjection}, view::{DiffPresentation, DiffViewOptions}};
+    let old = "export class Worker {\n  reload() {\n    watch(() => {\n      await this.load();\n    });\n  }\n  removed() {\n    discard();\n  }\n}\n";
+    let new = "export class Worker {\n  reload() {\n    watch(() => {\n      return this.load();\n    });\n  }\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
+        let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+            .reconfigure(DiffViewOptions { presentation, filters: Some(SourceFilters { deletes: true, ..Default::default() }), ..Default::default() }).unwrap();
+        view.demand(ChunkLimits::default()).unwrap();
+        if presentation == DiffPresentation::Semantic {
+            let mut method = String::new();
+            view.render("source", |e, _| {
+                if let SourceDiffElement::Declaration(s) = e && s.text.contains("reload()") { method.clone_from(&s.identity); }
+                Ok(())
+            }).unwrap();
+            view.declaration(&method, true, ChunkLimits::default()).unwrap();
+        }
+        let frame = source_frame(&view);
+        let rows: Vec<_> = frame.iter().flat_map(|b| b.text.wire_rows()).collect();
+        for expected in ["  reload() {", "    watch(() => {", "      return this.load();", "    });", "  }"] {
+            assert!(rows.contains(&expected), "{presentation:?} {expected}: {rows:?}");
+        }
+        assert!(!rows.contains(&"  removed() {"), "{rows:?}");
+    }
+}
+
+#[tokio::test]
 async fn public_and_expanded_semantic_changes_retain_callback_context() {
     use forge_diff::visibility::DiffVisibility;
     use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
@@ -2389,6 +2460,46 @@ async fn split_replacement_restores_original_source_lines_above_the_addition() {
     assert!(rows[4].metadata.source_anchor.as_ref().unwrap().before.is_none());
     view.toggle_replacement(0).unwrap();
     assert_eq!(source_frame(&view), combined);
+}
+
+#[tokio::test]
+async fn partial_signature_matches_keep_deletions_below_the_function_and_pair_the_return() {
+    let old = "export async function completeParquetLayerInfo(\n  metadata: ParquetMetadata | nil,\n  info: Omit<ParquetLayerInfo, \"urls\">,\n): Promise<ParquetLayerInfo> {\n  if (info.geometryType && info.fields) {\n    return info;\n  }\n  return info;\n}\n";
+    let new = "/** Hydrate the dataset. */\nexport function completeParquetLayerInfo(\n  metadata: DatasetMetadata | nil,\n  info: Pick<ParquetLayerInfo, \"data\" | \"fields\">,\n): ParquetLayerInfo {\n  for (const warning of metadata.warnings) {\n    log(warning);\n  }\n  return info;\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let rows: Vec<_> = frame.iter().filter_map(|b| b.text.row(0)).collect();
+    let pos = |text| rows.iter().position(|row| *row == text).unwrap();
+    assert!(pos("export function completeParquetLayerInfo(") < pos("  if (info.geometryType && info.fields) {"), "{rows:?}");
+    let returns = source_row(&frame, "): ParquetLayerInfo {");
+    let (removed, _) = inline_changes(returns);
+    assert_eq!(removed.concat(), "Promise<>");
+}
+
+#[tokio::test]
+async fn reindented_modified_assignment_highlights_code_not_the_old_indent() {
+    let old = "function load() {\n  if (ready) {\n    out.value = metadata.value;\n  }\n}\n";
+    let new = "function load() {\n  out.value = metadata.value ?? undefined;\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let row = source_row(&frame, "  out.value = metadata.value ?? undefined;");
+    let (removed, added) = inline_changes(row);
+    assert!(removed.iter().all(|text| !text.trim().is_empty()), "{removed:?}");
+    assert!(added.iter().any(|text| text.contains("undefined")), "{added:?}");
+    assert_eq!(row.metadata.gutter[0].chunk[4].text, "~");
+}
+
+#[tokio::test]
+async fn reindented_assignment_uses_only_the_output_indentation() {
+    let statement = "out.value = metadata.value ?? undefined;";
+    let guarded = format!("function load() {{\n  if (ready) {{\n    {statement}\n  }}\n}}\n");
+    let plain = format!("function load() {{\n  {statement}\n}}\n");
+    for (old, new, indent) in [(&guarded, &plain, "  "), (&plain, &guarded, "    ")] {
+        let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+        let row = source_row(&frame, &format!("{indent}{statement}"));
+        assert!(row.metadata.gutter.iter().flat_map(|g| &g.chunk).all(|c| {
+            c.text.trim() != "~" && c.capture != "ForgeInlineRemovedText"
+        }), "{:?}", row.metadata.gutter);
+        assert_eq!(frame.iter().filter(|b| b.text.row(0).is_some_and(|s| s.trim_start() == statement)).count(), 1);
+    }
 }
 
 #[tokio::test]

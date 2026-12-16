@@ -251,6 +251,7 @@ pub struct DisplayCursor {
     structural_rows: Option<(RawHunkId, Option<Vec<LineComparison>>)>,
     context: usize,
     structural: Arc<Vec<StructuralContext>>,
+    selected_context: Option<Arc<BTreeSet<(usize, usize)>>>,
     before_index: usize,
     after_index: usize,
     previous_group: Option<usize>,
@@ -393,12 +394,7 @@ impl DisplayCursor {
         old: Option<&HighlightedSource>,
         new: Option<&HighlightedSource>,
     ) -> Self {
-        let mut cursor = self.with_context(|side, row| match side {
-            SourceSide::Old => old?.hunk_context(row),
-            SourceSide::New => new?.hunk_context(row),
-        });
-        cursor.delimiter_syntax = [old.cloned(), new.cloned()];
-        cursor
+        self.plan_context([old, new], false, None)
     }
 
     /// Groups nearby changes and emits shared scope boundaries once per file.
@@ -412,35 +408,66 @@ impl DisplayCursor {
 
     /// Include unchanged rows inside the padded hunk ranges for a captured excerpt.
     pub fn with_line_context(self) -> Self {
-        self.with_context_plan(|diff, group| {
-            let first = &diff.hunks()[group.raw_range.start];
-            let last = &diff.hunks()[group.raw_range.end - 1];
-            // Stop at omitted edits on either side, keeping context aligned.
-            let before = (group.old_lines.start..first.old_lines.start)
-                .rev()
-                .zip((group.new_lines.start..first.new_lines.start).rev())
-                .take_while(|&(old, new)| {
-                    group.raw_range.start == 0 || {
-                        let previous = &diff.hunks()[group.raw_range.start - 1];
-                        old >= previous.old_lines.end && new >= previous.new_lines.end
+        self.plan_context([None, None], true, None)
+    }
+
+    /// Plan layout context from admitted edits only. Both sides retain original coordinates.
+    pub fn plan_context(
+        self,
+        syntax: [Option<&HighlightedSource>; 2],
+        compact: bool,
+        admit: Option<&dyn Fn(SourceSide, usize) -> bool>,
+    ) -> Self {
+        let radius = self.context;
+        let mut selected = admit.map(|_| BTreeSet::new());
+        let accepts = |side, row| admit.is_none_or(|accept| accept(side, row));
+        let mut cursor = self.with_context_plan(|diff, group| {
+            let plan = if compact {
+                let mut plan = ContextPlan::default();
+                for hunk in &diff.hunks()[group.raw_range.clone()] {
+                    for (side, lines) in [(SourceSide::Old, &hunk.old_lines), (SourceSide::New, &hunk.new_lines)] {
+                        // Only the edges of a contiguous changed run can reach unchanged context.
+                        for row in lines.clone().take(radius).chain(lines.clone().rev().take(radius)) {
+                            if accepts(side, row) {
+                                for neighbor in row.saturating_sub(radius)..=row.saturating_add(radius) {
+                                    if let Some(pair) = unchanged_coordinates(diff, side, neighbor)
+                                        && group.old_lines.contains(&pair.0) && group.new_lines.contains(&pair.1)
+                                    {
+                                        plan.selected.insert(pair);
+                                    }
+                                }
+                            }
+                        }
                     }
-                });
-            let after = (last.old_lines.end..group.old_lines.end)
-                .zip(last.new_lines.end..group.new_lines.end)
-                .take_while(|&(old, new)| {
-                    diff.hunks().get(group.raw_range.end).is_none_or(|next| {
-                        old < next.old_lines.start && new < next.new_lines.start
-                    })
-                });
-            let mut plan = ContextPlan::default();
-            plan.selected.extend(before.chain(after));
+                }
+                plan
+            } else {
+                ContextPlan::collect(diff, group, &|side, row| {
+                    if !accepts(side, row) { return None; }
+                    syntax[usize::from(side == SourceSide::New)]?.hunk_context(row)
+                })
+            };
+            if let Some(selected) = &mut selected {
+                selected.extend(&plan.selected);
+            }
             plan
+        });
+        cursor.delimiter_syntax = syntax.map(|s| s.cloned());
+        cursor.selected_context = selected.map(Arc::new);
+        cursor
+    }
+
+    /// Check whether an unchanged row belongs to the planned context of a surviving edit.
+    pub fn admits_context(&self, row: &DisplayRow) -> bool {
+        self.selected_context.as_ref().is_none_or(|selected| {
+            row.old_coordinate().zip(row.new_coordinate())
+                .is_some_and(|(old, new)| selected.contains(&(old.line, new.line)))
         })
     }
 
     fn with_context_plan(
         mut self,
-        plan_for: impl Fn(&RawDiff, &DisplayHunk) -> ContextPlan,
+        mut plan_for: impl FnMut(&RawDiff, &DisplayHunk) -> ContextPlan,
     ) -> Self {
         let old_offset = source_offsets(self.diff.source().old.bytes());
         let new_offset = source_offsets(self.diff.source().new.bytes());
@@ -681,6 +708,7 @@ impl DisplayCursor {
             structural_rows: None,
             context,
             structural: Default::default(),
+            selected_context: None,
             before_index: 0,
             after_index: 0,
             previous_group: None,
@@ -851,6 +879,36 @@ impl DisplayCursor {
             }
             let blank = candidate.raw_id.is_some() && text.trim().is_empty();
             let mut comparison = self.row_comparison(&candidate, decoration_limit);
+            if let RowCoordinates::Added { new_line } = candidate.coordinates
+                && let Some(old_line) = comparison.counterpart
+                && let Some(removals) = comparison.inline.as_mut()
+                && let Some([before, after]) = &self.syntax_pair
+                && let Some(old_text) = before.source_row(old_line)
+                && let Some(new_text) = after.source_row(new_line)
+                && let Some(old_code) = before.unindented_code(old_line)
+                && let Some(new_code) = after.unindented_code(new_line)
+            {
+                let old_indent = old_text.len() - old_code.len();
+                let new_indent = new_text.len() - new_code.len();
+                if old_text[..old_indent] != new_text[..new_indent] {
+                    removals.retain(|part| {
+                        part.old_line.is_some_and(|line| line != old_line)
+                            || part.column > new_indent
+                            || part.old_column + part.text.len() > old_indent
+                    });
+                    comparison.spans.retain_mut(|span| {
+                        span.start = span.start.max(new_indent);
+                        span.start < span.end
+                    });
+                    if old_code == new_code && removals.is_empty() && comparison.spans.is_empty() {
+                        comparison.structural = Some(crate::structural::StructuralRow {
+                            old: old_line..old_line + 1,
+                            new: new_line..new_line + 1,
+                            change: crate::structural::Change::Preserved,
+                        });
+                    }
+                }
+            }
             if candidate.raw_id.is_some() && self.closer_follows_opener(&candidate) {
                 comparison.whole_line_change = true;
             }
@@ -1151,7 +1209,7 @@ impl DisplayCursor {
             self.emphasis = None;
         }
         let (_, result, inline) = self.emphasis.get_or_insert_with(|| {
-            let result = compare_hunk(&self.diff, self.raw_index);
+            let result = compare_hunk(&self.diff, self.raw_index, self.syntax_pair.as_ref());
             // Decide once before crossing a page boundary. Never suppress an old
             // row if the combined row cannot carry all of its removed tokens.
             let inline = self.inline_replacements
@@ -1236,6 +1294,14 @@ impl DisplayCursor {
                 let hunk = &self.diff.hunks()[self.raw_index];
                 if self.old.line < hunk.old_lines.start {
                     (RowKind::Context, None)
+                } else if self.emphasis.as_ref().is_some_and(|(id, replacement, combined)| {
+                    // Publish each paired new line before any later old-side deletion.
+                    *combined && *id == hunk.id && replacement.pairs.iter().any(|pair| {
+                        hunk.old_lines.start + pair.old < self.old.line
+                            && self.new.line <= hunk.new_lines.start + pair.new
+                    })
+                }) {
+                    (RowKind::Added, Some(hunk.id))
                 } else if self.old.line < hunk.old_lines.end {
                     (RowKind::Removed, Some(hunk.id))
                 } else if self.new.line < hunk.new_lines.end {
@@ -1303,21 +1369,19 @@ fn source_offsets(source: &[u8]) -> Vec<usize> {
 }
 
 fn unchanged_coordinates(diff: &RawDiff, side: SourceSide, line: usize) -> Option<(usize, usize)> {
-    let mut offset = 0isize;
-    for hunk in diff.hunks() {
-        let (selected, other) = match side {
-            SourceSide::Old => (&hunk.old_lines, &hunk.new_lines),
-            SourceSide::New => (&hunk.new_lines, &hunk.old_lines),
-        };
-        if selected.contains(&line) {
-            return None;
-        }
-        if selected.end > line {
-            break;
-        }
-        offset += other.len() as isize - selected.len() as isize;
+    let bounds = |h: &crate::raw::RawHunk| match side {
+        SourceSide::Old => (h.old_lines.clone(), h.new_lines.end),
+        SourceSide::New => (h.new_lines.clone(), h.old_lines.end),
+    };
+    let hunks = diff.hunks();
+    let index = hunks.partition_point(|h| bounds(h).0.end <= line);
+    if hunks.get(index).is_some_and(|h| bounds(h).0.contains(&line)) {
+        return None;
     }
-    let other = line.checked_add_signed(offset)?;
+    let other = index.checked_sub(1).map_or(Some(line), |previous| {
+        let (range, end) = bounds(&hunks[previous]);
+        end.checked_add(line - range.end)
+    })?;
     Some(match side {
         SourceSide::Old => (line, other),
         SourceSide::New => (other, line),

@@ -11,6 +11,8 @@ use super::query::{CompiledQuery, has_assets, source};
 pub enum LanguageCapability {
     /// Normalize source rows for diff filters.
     DiffFilters,
+    /// Identify lexical owners, bindings, and calls eligible for extraction matching.
+    DiffExtractions,
     /// Identify declarations, signatures, and extents.
     Declarations,
     /// Extract module and import evidence.
@@ -23,8 +25,9 @@ pub enum LanguageCapability {
 
 impl LanguageCapability {
     /// Enumerate the query kinds used by the registry.
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::DiffFilters,
+        Self::DiffExtractions,
         Self::Declarations,
         Self::Imports,
         Self::References,
@@ -35,6 +38,7 @@ impl LanguageCapability {
     pub(super) fn kind(self) -> &'static str {
         match self {
             Self::DiffFilters => "diff_filters",
+            Self::DiffExtractions => "diff_extractions",
             Self::Declarations => "declarations",
             Self::Imports => "imports",
             Self::References => "references",

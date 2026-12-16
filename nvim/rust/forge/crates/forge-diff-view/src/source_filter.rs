@@ -75,6 +75,7 @@ impl SourceFilters {
             selection.lines[side].insert(line);
             false
         })?;
+        selection.filters = self;
         Ok(selection)
     }
 
@@ -109,7 +110,8 @@ impl SourceFilters {
             let pairs = if structural.is_none()
                 && (self.modified != self.adds || self.modified != self.deletes)
             {
-                forge_diff::intraline::hunk_pairs(diff, index)
+                let syntax = old.zip(new).filter(|_| options.tree_sitter_diff).map(|(a, b)| [a, b]);
+                forge_diff::intraline::source_hunk_pairs(diff, index, syntax)
             } else {
                 Vec::new()
             };
@@ -163,22 +165,18 @@ impl SourceFilters {
                             continue;
                         }
                     }
-                    if self.types && is_type_row(syntax, line) {
-                        continue;
-                    }
-                    if let Some(syntax) = syntax {
-                        if self.comments && is_comment_row(syntax, line, text) {
-                            continue;
-                        }
-                        if self.imports && is_import_row(syntax, line) {
-                            continue;
-                        }
-                    }
+                    if !self.content_visible(syntax, line, text) { continue; }
                     if stop(side, line) { return Ok(true); }
                 }
             }
         }
         Ok(false)
+    }
+
+    pub(crate) fn content_visible(self, syntax: Option<&HighlightedSource>, line: usize, text: &str) -> bool {
+        syntax.is_none_or(|s| !(self.types && is_type_row(Some(s), line)
+            || self.imports && is_import_row(s, line)
+            || self.comments && is_comment_row(s, line, text)))
     }
 }
 
@@ -186,12 +184,17 @@ impl SourceFilters {
     #[derive(Default)]
     pub(crate) struct EditSelection {
         lines: [std::collections::BTreeSet<usize>; 2],
+        pub(crate) filters: SourceFilters,
     }
 
     impl EditSelection {
         pub(crate) fn includes(&self, row: &forge_diff::display::DisplayRow) -> bool {
-            row.old_coordinate().is_some_and(|c| self.lines[0].contains(&c.line))
-                || row.new_coordinate().is_some_and(|c| self.lines[1].contains(&c.line))
+            row.old_coordinate().is_some_and(|c| self.admits(c.side, c.line))
+                || row.new_coordinate().is_some_and(|c| self.admits(c.side, c.line))
+        }
+
+        pub(crate) fn admits(&self, side: forge_syntax::source::SourceSide, line: usize) -> bool {
+            self.lines[usize::from(side == forge_syntax::source::SourceSide::New)].contains(&line)
         }
 
         pub(crate) fn touches(&self, comparison: &SourceComparison, index: usize) -> bool {

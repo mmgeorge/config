@@ -225,6 +225,16 @@ macro_rules! diff_filters {
 }
 
 pub(crate) const QUERY_ASSET: &[QueryAsset] = &[
+    QueryAsset { language: "ecma", kind: "diff_extractions", origin: "forge",
+        #[cfg(test)] path: "query/forge/ecma/diff_extractions.scm", text: include_str!("../../query/forge/ecma/diff_extractions.scm") },
+    QueryAsset { language: "javascript", kind: "diff_extractions", origin: "forge",
+        #[cfg(test)] path: "query/forge/javascript/diff_extractions.scm", text: include_str!("../../query/forge/javascript/diff_extractions.scm") },
+    QueryAsset { language: "typescript", kind: "diff_extractions", origin: "forge",
+        #[cfg(test)] path: "query/forge/typescript/diff_extractions.scm", text: include_str!("../../query/forge/typescript/diff_extractions.scm") },
+    QueryAsset { language: "tsx", kind: "diff_extractions", origin: "forge",
+        #[cfg(test)] path: "query/forge/tsx/diff_extractions.scm", text: include_str!("../../query/forge/tsx/diff_extractions.scm") },
+    QueryAsset { language: "rust", kind: "diff_extractions", origin: "forge",
+        #[cfg(test)] path: "query/forge/rust/diff_extractions.scm", text: include_str!("../../query/forge/rust/diff_extractions.scm") },
     diff_filters!("ecma"),
     diff_filters!("typescript"),
     diff_filters!("tsx"),

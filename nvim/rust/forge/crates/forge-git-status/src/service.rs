@@ -1841,6 +1841,7 @@ impl StatusService {
             .then(|| forge_git::validate_path(root, &file.record.path))
             .transpose()?;
         let old = coordinate.side == forge_syntax::source::SourceSide::Old;
+        let mut checkout = None;
         let (kind, path, workspace, source_revision) = if let Some(path) = path
             && !old
             && path.try_exists()?
@@ -1866,7 +1867,7 @@ impl StatusService {
             else {
                 crate::error::bail!("source target has no captured Git blob");
             };
-            let from_base = (file.review.is_some() || file.section == StatusSection::Staged)
+            let from_base = (captured || file.review.is_some() || file.section == StatusSection::Staged)
                 && (old || index.mode == 0);
             let (object, source_path) = if from_base {
                 (
@@ -1882,6 +1883,9 @@ impl StatusService {
                 object.mode != 0 && !object.object.is_null(),
                 "captured source blob is unavailable"
             );
+            if captured && !old && !from_base && matches!(object.mode, 0o100644 | 0o100755) {
+                checkout = Some((root.clone(), source_path.clone(), object.object));
+            }
             (
                 "open_source",
                 STANDARD.encode(source_path.raw()),
@@ -1908,7 +1912,7 @@ impl StatusService {
         } else {
             input.position().column
         };
-        Ok(StatusOpenTarget {
+        let mut target = StatusOpenTarget {
             input,
             id: document.next_id("open")?,
             kind,
@@ -1917,7 +1921,31 @@ impl StatusService {
             column,
             workspace,
             source_revision,
-        })
+        };
+        drop(document);
+        if let Some((root, path, object)) = checkout
+            && let Some(path) = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
+                let path = forge_git::validate_path(&root, &path)?;
+                let metadata = match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => metadata,
+                    Ok(_) => return Ok(None),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
+                let mut file = std::fs::File::open(&path)?;
+                let hash = gix::objs::compute_stream_hash(
+                    object.kind(), gix::objs::Kind::Blob, &mut file, metadata.len(),
+                    &mut gix::progress::Discard, &AtomicBool::new(false),
+                ).map_err(|error| crate::StatusError::external("compare checkout with reviewed blob", error))?;
+                Ok((hash == object).then_some(path))
+            }).await??
+        {
+            target.kind = "open_file";
+            target.path = path.to_str().context("source path is not UTF-8")?.replace('\\', "/");
+            target.source_revision = None;
+            target.workspace = None;
+        }
+        Ok(target)
     }
 
     pub fn close(&self, id: &DocumentId) -> bool {

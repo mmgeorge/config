@@ -34,7 +34,7 @@ pub struct DeclarationSignature {
 /// Creating a cursor formats no body rows and never reparses or reacquires sources.
 #[derive(Clone)]
 pub struct SourceViewCursor {
-    pub(crate) selection: Option<Arc<crate::source_filter::EditSelection>>,
+    selection: Option<Arc<crate::source_filter::EditSelection>>,
     cursor: DisplayCursor,
     full_syntax: [Option<HighlightedSource>; 2],
     comparison: Option<Arc<SourceComparison>>,
@@ -221,13 +221,20 @@ impl SourceViewCursor {
         mut self,
         syntax: [Option<HighlightedSource>; 2],
         compact: bool,
+        selection: Option<Arc<crate::source_filter::EditSelection>>,
     ) -> Self {
-        self.cursor = if compact {
-            self.cursor.with_line_context()
-        } else {
-            self.cursor
-                .with_syntax_context(syntax[0].as_ref(), syntax[1].as_ref())
+        let accept = |side, row| {
+            selection.as_ref().is_none_or(|edits| edits.admits(side, row))
+                && self.declaration.is_none_or(|owner| {
+                    self.comparison.as_ref().is_some_and(|comparison|
+                        comparison.row_change(side == SourceSide::Old, row) == Some(owner))
+                })
         };
+        self.cursor = self.cursor.plan_context(
+            [syntax[0].as_ref(), syntax[1].as_ref()], compact,
+            selection.as_ref().map(|_| &accept as &dyn Fn(SourceSide, usize) -> bool),
+        );
+        self.selection = selection;
         self.full_syntax = syntax;
         self
     }
@@ -246,6 +253,13 @@ impl SourceViewCursor {
             .iter()
             .zip([gap.old_lines(), gap.new_lines()])
         {
+            if let (Some(selection), Some(source)) = (&self.selection, syntax)
+                && lines.clone().any(|row| source.source_row(row).is_some_and(|text| {
+                    !selection.filters.content_visible(Some(source), row, text)
+                }))
+            {
+                return None;
+            }
             if let Some(source) = syntax
                 && source
                     .captures_intersecting_rows(lines.start, lines.end)
@@ -302,7 +316,9 @@ impl SourceViewCursor {
         mut self,
         compact: bool,
         syntax: [Option<HighlightedSource>; 2],
+        selection: Option<Arc<crate::source_filter::EditSelection>>,
     ) -> Self {
+        self.selection = selection;
         self.full_syntax = syntax;
         if compact {
             self.cursor = self.cursor.with_line_context();
@@ -311,8 +327,14 @@ impl SourceViewCursor {
     }
 
     fn includes(&self, row: &DisplayRow) -> bool {
-        if self.selection.as_ref().is_some_and(|selection| !selection.includes(row)) {
-            return false;
+        if let Some(selection) = &self.selection {
+            if row.raw_id.is_some() {
+                if !selection.includes(row) { return false; }
+            } else if !self.cursor.admits_context(row) || row.new_coordinate().or(row.old_coordinate()).is_none_or(|c| {
+                !selection.filters.content_visible(self.full_syntax[usize::from(c.side == SourceSide::New)].as_ref(), c.line, &row.text)
+            }) {
+                return false;
+            }
         }
         let Some(comparison) = &self.comparison else {
             return true;

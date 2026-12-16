@@ -1,8 +1,8 @@
 //! Syntax evidence for a newly introduced helper replacing an inline initializer.
-use super::{DiffUnit, ParsedSource, SyntaxLanguage};
+use super::{DiffUnit, ParsedSource, LanguageCapability, language::LanguageQueries};
 use crate::source::{SourceCoordinate, SourceSide};
 use std::{collections::HashMap, ops::Range};
-use tree_sitter::Node;
+use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
 pub struct ExtractionCandidate<'a> {
     pub original: DiffUnit<'a>,
@@ -17,85 +17,82 @@ pub struct ExtractionCandidate<'a> {
 type Scope<'a> = (Option<&'a str>, &'a str);
 type Bindings<'a> = HashMap<(Scope<'a>, &'a str), Option<Node<'a>>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Free,
+    Member,
+    Receiver,
+}
+
 #[derive(Default)]
 struct Index<'a> {
     functions: HashMap<Scope<'a>, Option<Node<'a>>>,
     bindings: Bindings<'a>,
+    values: HashMap<usize, Node<'a>>,
+    calls: HashMap<usize, (&'a str, CallKind)>,
+    receiver_parameters: std::collections::HashSet<usize>,
 }
 
 impl<'a> Index<'a> {
-    fn scan(source: &'a ParsedSource) -> Self {
+    fn scan(source: &'a ParsedSource) -> Option<Self> {
+        let query = LanguageQueries::of(source.language()).get(LanguageCapability::DiffExtractions)?;
         let text = source.source().text();
         let mut index = Self::default();
-        let mut stack = vec![(source.root_node(), None, None)];
-        while let Some((node, mut class, mut function)) = stack.pop() {
-            let name = || {
-                node.child_by_field_name("name")
-                    .map(|key| &text[key.byte_range()])
-            };
-            match node.kind() {
-                "impl_item" => {
-                    if node.child_by_field_name("trait").is_some() {
-                        continue;
-                    }
-                    class = node
-                        .child_by_field_name("type")
-                        .map(|name| &text[name.byte_range()]);
-                    function = None;
-                }
-                "class_declaration" | "class" => {
-                    class = name();
-                    function = None;
-                }
-                "method_definition" | "function_declaration" | "function_item" => {
-                    if function.is_some() {
-                        continue;
-                    }
-                    let Some(name) = name() else { continue };
-                    let key = (class, name);
-                    index
-                        .functions
-                        .entry(key)
-                        .and_modify(|item| *item = None)
-                        .or_insert(Some(node));
-                    function = Some(key);
-                }
-                "let_declaration" => {
-                    if let (Some(scope), Some(key)) =
-                        (function, node.child_by_field_name("pattern"))
-                        && key.kind() == "identifier"
-                    {
-                        index
-                            .bindings
-                            .entry((scope, &text[key.byte_range()]))
-                            .and_modify(|item| *item = None)
-                            .or_insert(Some(node));
+        let mut containers = HashMap::new();
+        let mut functions = HashMap::new();
+        let mut boundaries = std::collections::HashSet::new();
+        let mut bindings = Vec::new();
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query.query, source.root_node(), text.as_bytes());
+        while let Some(m) = matches.next() {
+            let capture = |name| m.captures().iter()
+                .find(|c| query.query.capture_names()[c.index as usize] == name)
+                .map(|c| c.node);
+            let name = |n| capture(n).map(|node| &text[node.byte_range()]);
+            if let Some(node) = capture("boundary") {
+                boundaries.insert(node.id());
+            } else if let (Some(node), Some(name)) = (capture("container"), name("container.name")) {
+                containers.insert(node.id(), name);
+            } else if let (Some(node), Some(name)) = (capture("function"), name("function.name")) {
+                functions.insert(node.id(), (node, name));
+            } else if let (Some(node), Some(name), Some(value)) = (capture("binding"), name("binding.name"), capture("binding.value")) {
+                bindings.push((node, name));
+                index.values.insert(node.id(), value);
+            } else if let Some(node) = capture("receiver.parameter") {
+                index.receiver_parameters.insert(node.id());
+            } else if let Some(name) = name("call.name") {
+                for (capture_name, kind) in [("call", CallKind::Free), ("call.member", CallKind::Member), ("call.receiver", CallKind::Receiver)] {
+                    if let Some(node) = capture(capture_name) {
+                        index.calls.insert(node.id(), (name, kind));
                     }
                 }
-                "lexical_declaration" | "variable_declaration" if node.named_child_count() == 1 => {
-                    if let (Some(scope), Some(key)) = (
-                        function,
-                        node.named_child(0)
-                            .and_then(|child| child.child_by_field_name("name")),
-                    ) {
-                        index
-                            .bindings
-                            .entry((scope, &text[key.byte_range()]))
-                            .and_modify(|item| *item = None)
-                            .or_insert(Some(node));
-                    }
-                }
-                "closure_expression" | "arrow_function" | "function_expression" => continue,
-                _ => {}
             }
-            let mut cursor = node.walk();
-            stack.extend(
-                node.named_children(&mut cursor)
-                    .filter(|c| c.named_child_count() > 0)
-                    .map(|child| (child, class, function)),
-            );
         }
-        index
+        let scope = |node: Node<'a>| {
+            let mut function = None;
+            let mut parent = node.parent();
+            while let Some(owner) = parent {
+                if boundaries.contains(&owner.id()) { return None; }
+                if let Some(&class) = containers.get(&owner.id()) {
+                    return Some((Some(class), function));
+                }
+                if let Some((_, name)) = functions.get(&owner.id())
+                    && function.replace(*name).is_some() { return None; }
+                parent = owner.parent();
+            }
+            Some((None, function))
+        };
+        for &(node, name) in functions.values() {
+            if let Some((class, None)) = scope(node) {
+                index.functions.entry((class, name)).and_modify(|v| *v = None).or_insert(Some(node));
+            }
+        }
+        for (node, name) in bindings {
+            if let Some((class, Some(function))) = scope(node) {
+                index.bindings.entry(((class, function), name)).and_modify(|v| *v = None).or_insert(Some(node));
+            }
+        }
+        Some(index)
     }
 }
 
@@ -149,19 +146,10 @@ impl ParsedSource {
 
     /// Ambiguous bindings, overloads and calls on unknown receivers stay ordinary edits.
     pub fn extraction_candidates<'a>(&'a self, after: &'a Self) -> Vec<ExtractionCandidate<'a>> {
-        if self.language() != after.language()
-            || !matches!(
-                self.language(),
-                SyntaxLanguage::Rust
-                    | SyntaxLanguage::Javascript
-                    | SyntaxLanguage::Typescript
-                    | SyntaxLanguage::Tsx
-            )
-        {
+        if self.language() != after.language() {
             return Vec::new();
         }
-        let old = Index::scan(self);
-        let new = Index::scan(after);
+        let (Some(old), Some(new)) = (Index::scan(self), Index::scan(after)) else { return Vec::new() };
         let text = after.source().text();
         new.bindings
             .iter()
@@ -176,15 +164,10 @@ impl ParsedSource {
                 {
                     return None;
                 }
-                let rust = self.language() == SyntaxLanguage::Rust;
-                let value = |node: Node<'a>| {
-                    let declaration = if rust { node } else { node.named_child(0)? };
-                    declaration.child_by_field_name("value")
-                };
-                let call = value(statement)?;
-                let previous = value(original)?;
-                if call.kind() != "call_expression"
-                    || previous.start_position().row != original.start_position().row
+                let call = *new.values.get(&statement.id())?;
+                let previous = *old.values.get(&original.id())?;
+                let &(name, kind) = new.calls.get(&call.id())?;
+                if previous.start_position().row != original.start_position().row
                     || previous.end_position().row != original.end_position().row
                     || self.source().text()[original.start_byte()..previous.start_byte()].trim()
                         != text[statement.start_byte()..call.start_byte()].trim()
@@ -193,17 +176,8 @@ impl ParsedSource {
                 {
                     return None;
                 }
-                let target = call.child_by_field_name("function")?;
-                let name = &text[target.byte_range()];
-                let helper = match scope.0 {
-                    Some(class) if rust => (
-                        Some(class),
-                        name.strip_prefix("self.")
-                            .or_else(|| name.strip_prefix("Self::"))?,
-                    ),
-                    Some(class) => (Some(class), name.strip_prefix("this.")?),
-                    None => (None, name),
-                };
+                if scope.0.is_none() != (kind == CallKind::Free) { return None; }
+                let helper = (scope.0, name);
                 if old.functions.contains_key(&helper) {
                     return None;
                 }
@@ -233,8 +207,8 @@ impl ParsedSource {
                 let args = call.child_by_field_name("arguments")?;
                 let receiver = parameters
                     .named_child(0)
-                    .is_some_and(|p| p.kind() == "self_parameter");
-                if receiver != name.starts_with("self.")
+                    .is_some_and(|p| new.receiver_parameters.contains(&p.id()));
+                if receiver != (kind == CallKind::Receiver)
                     || parameters.named_child_count()
                         != args.named_child_count() + usize::from(receiver)
                 {

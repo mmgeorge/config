@@ -1773,6 +1773,30 @@ async fn visual_selection_leaves_other_group_members_in_place() {
 }
 
 #[tokio::test]
+async fn branch_diff_opens_matching_checkout_only_on_the_new_side() {
+    use forge_git::revision::comparison::ComparisonRequest;
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let path = root.join("sample.txt");
+    fs::write(&path, "replacement\nadded\n").unwrap();
+    stage(root, &["sample.txt"]);
+    let snapshot = service.open_comparison(
+        DocumentId("branch-jump".into()), root.to_owned(),
+        ComparisonRequest { reference: head_commit(root).to_string(), head: None, worktree: true, path: None },
+        Default::default(),
+    ).await.unwrap();
+    let record = file(&snapshot, "sample.txt", None);
+    service.demand(input(&snapshot, "sample.txt", 1, "demand")).await.unwrap();
+    let loaded = body(&service, &snapshot, record).await;
+    for (sequence, text, kind, line) in [(2, "added", "open_file", 1), (3, "old", "open_source", 0), (4, "added", "open_source", 1)] {
+        if sequence == 4 { fs::write(&path, "different checkout\n").unwrap(); }
+        let block = loaded.block.iter().find(|block| block.text.row(0) == Some(text)).unwrap();
+        let target = service.open_target(captured(&snapshot, body_location(record, &loaded, block, 0), sequence, "open")).await.unwrap();
+        assert_eq!((target.kind, target.row), (kind, line));
+    }
+}
+
+#[tokio::test]
 async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
     use forge_git::revision::comparison::ComparisonRequest;
     let (directory, service, _, _) = fixture().await;

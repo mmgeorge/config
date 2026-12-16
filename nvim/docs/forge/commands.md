@@ -920,7 +920,13 @@ content such as a property or operator gets `+`. **Selecting a row in a reflowed
 statement for a Visual write selects the whole matched statement**, including
 its original lines. Switch to line matching for finer raw selections.
 
-When disabled, for formatting-only edits, or when syntax matching cannot
+In syntax-aware inline diffs, a paired Rust, JavaScript, TypeScript, or TSX
+code line that only changes indentation appears once at its **new indentation**.
+Forge does not insert the old spaces as struck-through text.
+If the code changes too, the row keeps its modification marker and token
+highlights at the new indentation.
+
+When disabled, for other formatting-only edits, or when syntax matching cannot
 establish a correspondence, Forge highlights changed text in lines that share
 a recognizable name or enough words in order. An extra insertion or deletion
 can shift the matching line. Ambiguous matches keep just their line backgrounds.
@@ -929,8 +935,15 @@ the new line's position. Content edits, including token insertions and deletions
 use a yellow `~` row with both line numbers. Red struck-through text shows what
 disappeared and green marks added text.
 In Status and BranchDiff, search and selection include the struck-through text.
+Inline pairs appear in source order. Unmatched deletions following a paired
+function header stay below that header. For a multiline signature, Forge can
+also pair the final signature rows of the same callable when that pairing does
+not conflict with another line match.
 Enter on that text opens the old source. Enter on the current text opens the
-new source. Copies made with `v`, `V`, or `W` wrap the selected deletion in
+new source. In BranchDiff, Enter on an addition or the current text of a
+modified line opens the working file if its on-disk contents match the new
+blob. Otherwise it opens that new revision. Deleted rows and struck-through
+text always use the old side. Copies made with `v`, `V`, or `W` wrap the selected deletion in
 tildes, for example `~<inline>~`. A normal `yy` copies the new source.
 Visual staging selects both sides
 of the pair. The modifications filter controls the entire row.

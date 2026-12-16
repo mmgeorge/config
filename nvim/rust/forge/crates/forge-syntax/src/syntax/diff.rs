@@ -1,5 +1,5 @@
 //! Statement alignment and whole syntax units for source comparisons. All coordinates are source-relative.
-use super::{ParsedSource, SyntaxLanguage};
+use super::ParsedSource;
 use crate::workers::WorkBudget;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -68,6 +68,33 @@ fn children<'tree, 'source>(
 }
 
 impl ParsedSource {
+    /// Get the name and final signature row of an unambiguous multiline callable starting here.
+    pub fn callable_signature_tail(&self, row: usize) -> Option<(String, usize)> {
+        let declarations = self.declarations();
+        let first = declarations.partition_point(|entry| entry.range_start_line <= row);
+        let mut candidates = declarations[first..].iter()
+            .take_while(|entry| entry.range_start_line == row + 1)
+            .filter(|entry| entry.callable && entry.syntax_valid);
+        let entry = candidates.next()?;
+        if candidates.next().is_some() { return None; }
+        let body = entry.body_bytes.as_ref()?;
+        let last = self.line.partition_point(|offset| *offset <= body.start) - 1;
+        (last > row).then(|| (entry.name.clone(), last))
+    }
+
+    /// Identify a line whose leading whitespace is outside its first syntax token.
+    pub fn unindented_code(&self, row: usize) -> Option<&str> {
+        if !self.outline().indentation_trivia {
+            return None;
+        }
+        let line = self.source_row(row)?;
+        let code = line.trim_start_matches([' ', '\t']);
+        if code.is_empty() { return None; }
+        let start = self.line[row] + line.len() - code.len();
+        let token = self.root_node().descendant_for_byte_range(start, start + 1)?;
+        (token.start_byte() == start && !token.is_error() && !token.has_error()).then_some(code)
+    }
+
     /// Byte columns of the wording in a standalone, single-line comment.
     pub fn comment_body(&self, row: usize) -> Option<Range<usize>> {
         let line = self.source_row(row)?;
@@ -168,16 +195,13 @@ impl ParsedSource {
     /// Include the full attached comment so a documentation edit stays visible.
     pub fn unchanged_methods(&self, after: &Self) -> Result<Vec<StatementPair>, super::SyntaxError> {
         let mut pairs = Vec::new();
-        if !matches!(
-            self.language(),
-            SyntaxLanguage::Typescript | SyntaxLanguage::Tsx | SyntaxLanguage::Javascript
-        ) {
+        let outline = self.outline();
+        if outline.movable_methods.is_empty() {
             return Ok(pairs);
         }
         self.visit_pairs(after, &super::tree::budget(), |a, b, unchanged| {
             if !unchanged
-                || a.kind() != "method_definition"
-                || !a.parent().is_some_and(|parent| parent.kind() == "class_body")
+                || !outline.movable_methods.contains(&a.id())
             {
                 return;
             }

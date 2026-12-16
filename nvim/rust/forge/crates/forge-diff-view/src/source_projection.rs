@@ -29,7 +29,7 @@ use forge_diff::intraline::LineComparison;
 use forge_diff::semantic_view::{SourceComparison, SourceDeclarationNode};
 use forge_diff::visibility::DiffVisibility;
 use forge_syntax::source::SourceSide;
-use forge_syntax::syntax::{HighlightedSource, SyntaxLanguage};
+use forge_syntax::syntax::HighlightedSource;
 
 /// Consumers attach their own actions to exact source rows and semantic headings.
 pub enum SourceDiffElement<'source> {
@@ -373,6 +373,7 @@ impl SourceDiffProjection {
             self.full = Some(SourcePage::new(cursor.with_context(
                 [self.old_syntax.clone(), self.new_syntax.clone()],
                 options.compact_context,
+                self.selection.clone(),
             )));
         }
         if options.visibility == DiffVisibility::Public
@@ -671,7 +672,6 @@ impl SourceDiffProjection {
                     page.cursor.hide_rename_references(self.renames.clone());
                 }
             }
-            page.cursor.selection = self.selection.clone();
             page.demand(limits);
             return Ok(());
         }
@@ -717,13 +717,13 @@ impl SourceDiffProjection {
                         .with_context(
                             [self.old_syntax.clone(), self.new_syntax.clone()],
                             signature.field_comment_changed || self.options.compact_context,
+                            self.selection.clone(),
                         ),
                     );
                     if self.inline_replacements {
                         page.cursor
                             .enable_inline_replacements(self.options.tree_sitter_diff);
                     }
-                    page.cursor.selection = self.selection.clone();
                     page.demand(limits);
                     let quota = self
                         .expansion_quota
@@ -759,11 +759,11 @@ impl SourceDiffProjection {
                 .with_optional_line_context(
                     self.options.compact_context,
                     [self.old_syntax.clone(), self.new_syntax.clone()],
+                    self.selection.clone(),
                 ),
             ));
         }
         let page = self.fallback.as_mut().expect("initialized fallback");
-        page.cursor.selection = self.selection.clone();
         if self.inline_replacements {
             page.cursor
                 .enable_inline_replacements(self.options.tree_sitter_diff);
@@ -819,11 +819,11 @@ impl SourceDiffProjection {
                     .with_context(
                         [self.old_syntax.clone(), self.new_syntax.clone()],
                         self.options.compact_context,
+                        self.selection.clone(),
                     ),
                 ));
             }
             let page = section.page.as_mut().expect("initialized declaration body");
-            page.cursor.selection = self.selection.clone();
             if self.inline_replacements {
                 page.cursor
                     .enable_inline_replacements(self.options.tree_sitter_diff);
@@ -915,15 +915,9 @@ impl SourceDiffProjection {
                     SourceSide::Old => self.old_syntax.as_ref(),
                     SourceSide::New => self.new_syntax.as_ref(),
                 };
-                collapsed.text = if syntax.is_some_and(|s| {
-                    matches!(
-                        s.language(),
-                        SyntaxLanguage::Javascript
-                            | SyntaxLanguage::Typescript
-                            | SyntaxLanguage::Tsx
-                    )
-                }) {
-                    format!("{};", text.trim_end_matches(';'))
+                let outline = syntax.map(|s| s.outline());
+                collapsed.text = if let Some(suffix) = outline.as_ref().and_then(|o| o.signature_suffix.as_deref()) {
+                    format!("{}{suffix}", text.trim_end_matches(suffix))
                 } else {
                     text.to_owned()
                 };

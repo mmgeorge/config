@@ -7,6 +7,11 @@ use tree_sitter::{Node, QueryCursor, StreamingIterator};
 /// Source-line regions used to select excerpts from an exact parsed source.
 #[derive(Clone, Debug, Default)]
 pub struct SourceOutline {
+    /// Whitespace before a complete token does not establish a lexical scope.
+    pub(crate) indentation_trivia: bool,
+    /// Optional terminator for a body-free declaration signature.
+    pub signature_suffix: Option<Box<str>>,
+    pub(super) movable_methods: std::collections::HashSet<usize>,
     /// Nested declaration scopes in source order. Ranges are zero-based and end-exclusive.
     pub scope: Vec<SourceScope>,
     /// Recognized import statements, including multiline imports.
@@ -117,6 +122,20 @@ impl ParsedSource {
             for capture in found.captures() {
                 let node = capture.node;
                 let import = match query.query.capture_names()[capture.index as usize] {
+                    "diff.policy" => {
+                        for property in query.query.property_settings(found.pattern_index) {
+                            match property.key.as_ref() {
+                                "diff.indentation.trivia" => outline.indentation_trivia = true,
+                                "diff.signature.suffix" => outline.signature_suffix = property.value.clone(),
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    "diff.movable_method" => {
+                        outline.movable_methods.insert(node.id());
+                        continue;
+                    }
                     "filter.type" => {
                         let start = declaration_prefix(declaration_owner(node), source).start_position().row;
                         if let Some(last) = outline.type_declarations.last_mut()
