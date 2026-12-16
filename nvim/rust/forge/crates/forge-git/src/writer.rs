@@ -31,8 +31,10 @@ use crate::{
 mod compound;
 mod config;
 mod precondition;
+mod restore_index;
 use precondition::WritePrecondition;
 pub(crate) use precondition::fingerprint;
+pub use restore_index::{RestoreBranchIndex, RestoreIndexChange, RestoreIndexPath};
 
 const RECEIPT_RESERVATION: usize = 1024 * 1024;
 
@@ -82,6 +84,7 @@ enum SingleWrite<'action> {
     RemoveWorktree(&'action crate::worktree::Remove),
     CopyWorktreePaths(&'action crate::worktree::CopyPaths),
     Stash(&'action crate::stash::StashWrite),
+    RestoreBranchIndex(&'action RestoreBranchIndex),
     DiscardStaged(&'action PatchTarget),
     DiscardCombined {
         staged: &'action PatchTarget,
@@ -117,6 +120,7 @@ impl SingleWrite<'_> {
             }
             Self::UpdateRepositoryConfig { .. } => Some(RepositoryPath::project_config()),
             Self::CreateBranch { .. }
+            | Self::RestoreBranchIndex(_)
             | Self::CreateWorktree(_)
             | Self::RemoveWorktree(_)
             | Self::CopyWorktreePaths(_)
@@ -216,6 +220,8 @@ pub enum GitWriteAction {
     CopyWorktreePaths(Box<crate::worktree::CopyPaths>),
     /// A stash operation with explicit source and stack identities.
     Stash(Box<crate::stash::StashWrite>),
+    /// Restore captured branch changes in one index-only transaction.
+    RestoreBranchIndex(Box<RestoreBranchIndex>),
     Batch {
         action: Vec<GitWriteAction>,
     },
@@ -800,6 +806,7 @@ impl GitWriteAction {
             Self::StageAll { .. } => "stage_all",
             Self::UnstageAll { .. } => "unstage_all",
             Self::Stash(_) => "stash",
+            Self::RestoreBranchIndex(_) => "restore_branch_index",
             Self::Unstage { .. } => "unstage",
             Self::Discard { .. } => "discard",
             Self::Patch { .. } => "patch",
@@ -827,6 +834,9 @@ impl GitWriteAction {
             | Self::UnstageAll { path }
             | Self::Discard { path, .. } => std::borrow::Cow::Borrowed(path),
             Self::Stash(action) => std::borrow::Cow::Owned(action.paths()),
+            Self::RestoreBranchIndex(action) => {
+                std::borrow::Cow::Owned(action.paths().cloned().collect())
+            }
             Self::Batch { action } => {
                 std::borrow::Cow::Owned(action.iter().flat_map(Self::paths).collect())
             }
@@ -862,6 +872,7 @@ impl GitWriteAction {
                 Self::RemoveWorktree(remove) => SingleWrite::RemoveWorktree(remove),
                 Self::CopyWorktreePaths(copy) => SingleWrite::CopyWorktreePaths(copy),
                 Self::Stash(action) => SingleWrite::Stash(action),
+                Self::RestoreBranchIndex(action) => SingleWrite::RestoreBranchIndex(action),
                 Self::Batch { action } => {
                     pending.extend(action.iter().rev());
                     continue;
@@ -974,6 +985,9 @@ impl GitWriteAction {
             }
         }
         let paths = self.path_slice();
+        if let Self::RestoreBranchIndex(_) = self {
+            ensure!(!paths.is_empty(), "restore requires explicit targets");
+        }
         if matches!(
             self,
             Self::Stage { .. }
@@ -1073,6 +1087,7 @@ impl GitWriteAction {
             Self::RemoveWorktree(remove) => remove.retained_bytes(),
             Self::CopyWorktreePaths(copy) => copy.retained_bytes(),
             Self::Stash(action) => action.retained_bytes(),
+            Self::RestoreBranchIndex(action) => action.retained_bytes(),
             Self::PublishBranch {
                 name,
                 expected_head,
@@ -1252,6 +1267,9 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                 .iter()
                 .map(|target| Some(target.target.path.clone()))
                 .collect(),
+            WriteGroup::Single(SingleWrite::RestoreBranchIndex(action)) => {
+                action.paths().cloned().map(Some).collect()
+            }
             WriteGroup::Single(action) => vec![action.target()],
         };
         if stopped {
@@ -1649,6 +1667,19 @@ fn run_single_write(
     let mut command = git_command(&intent.repository)?;
     let mut input = None;
     match action {
+        SingleWrite::RestoreBranchIndex(action) => {
+            restore_index::run(
+                &intent.repository,
+                action,
+                |local, check| {
+                    intent
+                        .precondition()
+                        .validate(local, &intent.repository, &intent.action, check)
+                },
+                check,
+            )?;
+            return Ok(completed_without_command());
+        }
         SingleWrite::Stash(action) => {
             let paths = action.paths();
             intent.store.writes.command_started(intent.operation());

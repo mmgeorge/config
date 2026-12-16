@@ -15,6 +15,12 @@ admission. The host opens standalone source and saved diff documents through
 `forge-source-view`. Each service tracks its own document admissions, revisions
 and pending deliveries. Closing a standalone document leaves Status open.
 
+The shared semantic projection interleaves source rows and declaration folds.
+It uses the raw diff to place deleted declarations relative to surviving ones,
+while keeping removed rows in their original coordinates for actions. A row
+inside a fold keeps its own raw edit identity regardless of
+where it is displayed. Whole-hunk headers belong to the Full presentation.
+
 Both services read repository versions through `forge_git::content::acquire_source`,
 use `forge-diff-view` for projections and report `forge_buffer::delivery::BodyState`.
 A missing side supplies empty canonical bytes. An unavailable source carries a
@@ -41,9 +47,15 @@ commit and stash views do not acquire a live worktree discussion scope.
 Worktree comparisons keep Viewed marks in `forge-branch-review` under the
 worktree's Git directory, outside the index and Harness history. Each base and
 checkout pair has a separate file. A partial mark saves the intermediate text
-between the base and worktree so Status can show the viewed and unviewed hunks
+between the base and index so Status can show the viewed and unviewed hunks
 as two ordinary file entries. Refresh restores a mark only when the file's
-worktree content identity and mode match the saved values.
+indexed content identity and mode match the saved values. A branch restore is
+separate from a review mark. It addresses the captured comparison and modifies
+the real index without writing the working file.
+If the index contains Git's resolve-undo records, the writer applies the
+validated entries to a private index copy with `git update-index --index-info`.
+It holds the real index lock until verification succeeds, then publishes the
+copy with the saved conflict stages intact.
 
 When Status opens from a saved file, Lua captures the worktree line and its
 screen row before switching tabs. Rust resolves the path in the Status

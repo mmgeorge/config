@@ -25,6 +25,8 @@ pub struct DeclarationSignature {
     pub new_line: Option<usize>,
     pub change: RowChange,
     pub signature_changed: bool,
+    /// Use the language's open-fold default until the reader chooses otherwise.
+    pub initially_open: bool,
     pub detail_changes: usize,
 }
 
@@ -329,7 +331,19 @@ impl DeclarationSignature {
             return Err(SourceError::InconsistentMetadata);
         };
         let declaration = &inventory.declaration[position];
-        let mut text = source.text()[declaration.signature_bytes.clone()]
+        let token = declaration.signature_bytes.start;
+        let line_start = source.text()[..token]
+            .rfind('\n')
+            .map_or(0, |column| column + 1);
+        let start = if source.text()[line_start..token]
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            line_start
+        } else {
+            token
+        };
+        let mut text = source.text()[start..declaration.signature_bytes.end]
             .trim_end()
             .to_owned();
         if source.bytes().get(declaration.detail_bytes.start) == Some(&b'{') {
@@ -349,10 +363,7 @@ impl DeclarationSignature {
                     SourceSide::Old
                 },
                 line: declaration.start_line - 1,
-                byte_column: declaration.signature_bytes.start
-                    - source.text()[..declaration.signature_bytes.start]
-                        .rfind('\n')
-                        .map_or(0, |column| column + 1),
+                byte_column: start - line_start,
             },
             identity: inventory.identity[position].clone(),
             text,
@@ -364,6 +375,7 @@ impl DeclarationSignature {
                 .map(|index| comparison.after.declaration[index].line),
             change: row_change,
             signature_changed: change.signature_changed,
+            initially_open: declaration.fold_closed == Some(false),
             detail_changes: change.detail_region.len(),
         })
     }

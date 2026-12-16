@@ -265,6 +265,10 @@ struct ReviewCommentParams {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusRequest {
+    RestoreBranchIndex {
+        input: forge_git_status::StatusInput,
+        selection: Option<forge_git_status::StatusSelection>,
+    },
     Review {
         input: forge_git_status::StatusInput,
         selection: Option<forge_git_status::StatusSelection>,
@@ -1021,6 +1025,13 @@ impl HostRouter {
                         )?))?;
                         result
                     }
+                    StatusRequest::RestoreBranchIndex { input, selection } => Response::success(
+                        request.id,
+                        self.host
+                            .status
+                            .restore_branch_index(input, selection)
+                            .await?,
+                    )?,
                     StatusRequest::Review { input, selection } => Response::success(
                         request.id,
                         self.host.status.review(input, selection).await?,

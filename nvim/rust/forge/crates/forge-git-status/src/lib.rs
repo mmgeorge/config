@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod context;
 mod document;
 mod reconcile;
+mod restore_index;
 mod review;
 mod selection;
 mod service;

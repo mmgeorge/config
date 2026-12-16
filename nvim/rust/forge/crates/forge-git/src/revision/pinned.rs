@@ -111,7 +111,7 @@ pub async fn commit_changes(
             let bytes = diff_output(&mut command, &mut || cancellation.check())?;
             Ok(CommitChanges {
                 parent: Some(parent),
-                paths: super::comparison::parse(&bytes, false)?,
+                paths: super::comparison::parse(&bytes)?,
             })
         })
         .await?;

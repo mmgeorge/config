@@ -9,10 +9,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_diff::{edit::EditDirection, visibility::DiffVisibility};
 use forge_git::{
     RepositoryPath,
-    content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion},
     repository::RepositoryState,
     revision::comparison::ComparisonObservation,
-    snapshot::{ChangeKind, ObservedPath, PathState},
+    snapshot::{ObservedPath, PathRecord, PathState},
 };
 use forge_syntax::source::SourceVersion;
 use serde::{Deserialize, Serialize};
@@ -24,57 +23,75 @@ use crate::{
     error::{Context, Result, bail, ensure},
     mutation::{ProjectedIndex, SelectionUnit, SelectionVersion},
     protocol::file_target,
-    selection::observed,
     service::resolve_position,
 };
 
 type ReviewPaths = HashMap<RepositoryPath, Arc<ReviewFile>>;
+type SavedMarks = BTreeMap<String, SavedMark>;
 
-#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
-enum WorktreeIdentity {
-    Bytes([u8; 32]),
-    Missing,
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+struct ReviewIdentity {
+    base: String,
+    base_mode: u32,
+    index: String,
+    index_mode: u32,
+    origin: Option<String>,
+}
+
+impl ReviewIdentity {
+    fn new(record: &PathRecord) -> Result<Self> {
+        let PathState::Tracked {
+            head,
+            index,
+            relocation,
+        } = &record.state
+        else {
+            bail!("branch review path has no captured index state");
+        };
+        Ok(Self {
+            base: head.object.to_string(),
+            base_mode: head.mode,
+            index: index.object.to_string(),
+            index_mode: index.mode,
+            origin: relocation
+                .as_ref()
+                .map(|relocation| STANDARD.encode(relocation.origin.raw())),
+        })
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 struct SavedMark {
-    worktree: WorktreeIdentity,
-    mode: Option<u32>,
+    identity: ReviewIdentity,
     intermediate: Option<Arc<str>>,
 }
-
-type SavedMarks = BTreeMap<String, SavedMark>;
 
 /// Identifies the saved progress and sources represented by one displayed path.
 pub(crate) struct ReviewFile {
     original: ObservedPath,
-    saved: SavedMark,
+    saved: Option<SavedMark>,
     partial: Option<Arc<ProjectedIndex>>,
 }
 
 impl ReviewFile {
-    /// Get the original comparison record when the entire path is viewed.
-    pub(crate) fn whole_record(&self) -> Option<&forge_git::snapshot::PathRecord> {
-        self.partial.is_none().then_some(&self.original.change)
+    /// Get the captured base and stage-zero index states before review projection.
+    pub(crate) fn original_record(&self) -> &PathRecord {
+        &self.original.change
     }
 
-    fn project(&self, hash: gix::hash::Kind, original: &ObservedPath) -> Result<ObservedPath> {
+    fn project(&self, hash: gix::hash::Kind) -> Result<ObservedPath> {
         if let Some(partial) = &self.partial {
             return partial.record(hash);
         }
-        let mut projected = original.clone();
-        projected.change.staged = projected.change.unstaged;
-        projected.change.staged_stats = projected.change.unstaged_stats;
-        projected.change.unstaged = ChangeKind::Unchanged;
-        projected.analysis = Default::default();
-        if let PathState::Tracked { index, .. } = &mut projected.change.state {
-            index.mode = projected.change.worktree_mode.unwrap_or(0);
-            index.object = match self.saved.worktree {
-                WorktreeIdentity::Bytes(identity) => {
-                    gix::objs::compute_hash(hash, gix::objs::Kind::Blob, &identity)?
-                }
-                WorktreeIdentity::Missing => gix::ObjectId::null(hash),
-            };
+        let mut projected = self.original.clone();
+        if self.saved.is_none() {
+            // Move the heading to Unviewed without substituting a worktree source.
+            std::mem::swap(&mut projected.change.staged, &mut projected.change.unstaged);
+            std::mem::swap(
+                &mut projected.change.staged_stats,
+                &mut projected.change.unstaged_stats,
+            );
+            projected.analysis.swap(0, 1);
         }
         Ok(projected)
     }
@@ -104,7 +121,7 @@ impl StatusService {
                 .comparison
                 .as_ref()
                 .is_some_and(|view| view.worktree),
-            "viewed state requires a worktree comparison"
+            "viewed state requires a branch index comparison"
         );
         resolve_position(&document, &input)?;
         let forge_git::snapshot::HeadState::Detached { target: base } = &document.observed_head
@@ -141,33 +158,25 @@ impl StatusService {
             }
             let path = &file.record.path;
             let key = STANDARD.encode(path.raw());
-            let current = file.review.as_ref();
-            let original = current.map_or_else(|| observed(file), |mark| mark.original.clone());
-            let worktree = self.review_worktree_identity(&repository, path).await?;
+            let current = file
+                .review
+                .as_ref()
+                .context("missing captured review file")?;
+            let original = &current.original;
+            let identity = ReviewIdentity::new(&original.change)?;
+            let persisted = saved.get(&key).filter(|mark| mark.identity == identity);
             ensure!(
-                current.is_none_or(|mark| mark.saved.worktree == worktree),
-                "reviewed file changed; refresh the comparison"
-            );
-            let persisted = saved.get(&key).filter(|mark| {
-                mark.worktree == worktree && mark.mode == original.change.worktree_mode
-            });
-            ensure!(
-                persisted == current.map(|mark| &mark.saved),
+                persisted == current.saved.as_ref(),
                 "branch review changed in another view; refresh the comparison"
             );
-            let mode = original.change.worktree_mode;
-            let mark = if selected.whole {
-                (destination == StatusSection::Staged).then(|| {
-                    Arc::new(ReviewFile {
-                        original: original.clone(),
-                        saved: SavedMark {
-                            worktree,
-                            mode,
-                            intermediate: None,
-                        },
-                        partial: None,
-                    })
-                })
+            let (mark, partial) = if selected.whole {
+                (
+                    (destination == StatusSection::Staged).then_some(SavedMark {
+                        identity,
+                        intermediate: None,
+                    }),
+                    None,
+                )
             } else {
                 // Apply the existing status selection to the virtual index, not the Git index.
                 let analysis = file
@@ -178,7 +187,7 @@ impl StatusService {
                     &self.store,
                     &repository,
                     &original.change,
-                    StatusSection::Unstaged,
+                    StatusSection::Staged,
                 )
                 .await?;
                 let visible_endpoint = if file.section == StatusSection::Staged {
@@ -209,29 +218,29 @@ impl StatusService {
                 }
                 let cursor = edit.apply()?.after().clone();
                 if cursor.identity() == source.old.identity() {
-                    None
+                    (None, None)
                 } else {
                     let intermediate = (cursor.identity() != source.new.identity())
                         .then(|| Arc::from(cursor.text()));
                     let partial = intermediate.is_some().then(|| {
                         Arc::new(ProjectedIndex::review(original.clone(), source, cursor))
                     });
-                    Some(Arc::new(ReviewFile {
-                        original: original.clone(),
-                        saved: SavedMark {
-                            worktree,
-                            mode,
+                    (
+                        Some(SavedMark {
+                            identity,
                             intermediate,
-                        },
+                        }),
                         partial,
-                    }))
+                    )
                 }
             };
-            let projected = match &mark {
-                Some(mark) => mark.project(repository.object_hash(), &original)?,
-                None => original,
-            };
-            changes.insert(path.clone(), (mark, projected));
+            let next = Arc::new(ReviewFile {
+                original: original.clone(),
+                saved: mark,
+                partial,
+            });
+            let projected = next.project(repository.object_hash())?;
+            changes.insert(path.clone(), (next, projected));
         }
 
         // Publish only after all source reads and projections succeed.
@@ -242,24 +251,20 @@ impl StatusService {
         );
         if !changes.is_empty() {
             let revision = document.revision.next()?;
-            let updated: Vec<_> = changes
+            let touched: Vec<_> = changes
                 .iter()
-                .map(|(path, (mark, _))| {
-                    (
-                        STANDARD.encode(path.raw()),
-                        mark.as_ref().map(|mark| mark.saved.clone()),
-                    )
-                })
+                .map(|(path, (review, _))| (STANDARD.encode(path.raw()), Arc::clone(review)))
                 .collect();
             let checkout = checkout.to_owned();
             tokio::task::spawn_blocking(move || {
-                save(&destination_file, &saved, updated, || {
-                    ensure!(
-                        current_checkout(&repository)? == checkout,
-                        "checkout changed; refresh the comparison"
-                    );
-                    Ok(())
-                })
+                save(
+                    &destination_file,
+                    &saved,
+                    touched
+                        .iter()
+                        .map(|(key, review)| (key.clone(), review.saved.clone())),
+                    || verify_checkout_and_index(&repository, &checkout, &touched),
+                )
             })
             .await
             .map_err(|error| {
@@ -277,8 +282,9 @@ impl StatusService {
                     .file
                     .get_mut(&target)
                     .expect("reconciled review target");
-                file.review = changes[&file.record.path].0.clone();
-                file.projected = file.review.as_ref().and_then(|mark| mark.partial.clone());
+                let review = &changes[&file.record.path].0;
+                file.review = Some(Arc::clone(review));
+                file.projected = review.partial.clone();
             }
             document.revision = revision;
         }
@@ -300,76 +306,45 @@ impl StatusService {
         let mut published = HashMap::new();
         for observed in &mut observation.path {
             let path = observed.change.path.clone();
-            let Some(mark) = marks.get(&STANDARD.encode(path.raw())) else {
-                continue;
-            };
-            if mark.mode != observed.change.worktree_mode
-                || mark.worktree != self.review_worktree_identity(repository, &path).await?
+            let mut mark = marks.get(&STANDARD.encode(path.raw()));
+            if let Some(saved) = mark
+                && saved.identity != ReviewIdentity::new(&observed.change)?
             {
-                continue;
+                mark = None;
             }
-            let partial = if let Some(intermediate) = &mark.intermediate {
-                let (source, _) = crate::source::sources(
-                    &self.store,
-                    repository,
-                    &observed.change,
-                    StatusSection::Unstaged,
-                )
-                .await?;
-                let cursor = SourceVersion::new(
-                    intermediate.as_bytes().to_vec(),
-                    source.old.identity().representation,
-                )
-                .map_err(|error| {
-                    crate::StatusError::external("load branch review source", error)
-                })?;
-                Some(Arc::new(ProjectedIndex::review(
-                    observed.clone(),
-                    source,
-                    cursor,
-                )))
-            } else {
-                None
-            };
+            let partial =
+                if let Some(intermediate) = mark.and_then(|mark| mark.intermediate.as_ref()) {
+                    let (source, _) = crate::source::sources(
+                        &self.store,
+                        repository,
+                        &observed.change,
+                        StatusSection::Staged,
+                    )
+                    .await?;
+                    let cursor = SourceVersion::new(
+                        intermediate.as_bytes().to_vec(),
+                        source.old.identity().representation,
+                    )
+                    .map_err(|error| {
+                        crate::StatusError::external("load branch review source", error)
+                    })?;
+                    Some(Arc::new(ProjectedIndex::review(
+                        observed.clone(),
+                        source,
+                        cursor,
+                    )))
+                } else {
+                    None
+                };
             let mark = Arc::new(ReviewFile {
                 original: observed.clone(),
-                saved: mark.clone(),
+                saved: mark.cloned(),
                 partial,
             });
-            *observed = mark.project(repository.object_hash(), observed)?;
+            *observed = mark.project(repository.object_hash())?;
             published.insert(path, mark);
         }
         Ok(published)
-    }
-
-    async fn review_worktree_identity(
-        &self,
-        repository: &Arc<RepositoryState>,
-        path: &RepositoryPath,
-    ) -> Result<WorktreeIdentity> {
-        let acquired = repository
-            .content_with_identity(
-                &self.store,
-                ContentRequest {
-                    source: ContentSource::Worktree {
-                        path: path.clone(),
-                        conversion: WorktreeConversion::Raw,
-                    },
-                    expected: None,
-                },
-            )
-            .await?
-            .value;
-        if let Some(identity) = acquired.identity {
-            return Ok(WorktreeIdentity::Bytes(identity.content_hash));
-        }
-        if matches!(acquired.content, ContentResult::Missing) {
-            return Ok(WorktreeIdentity::Missing);
-        }
-        if let ContentResult::Failed(error) = acquired.content {
-            return Err(error.into());
-        }
-        bail!("reviewed file has no verifiable worktree bytes")
     }
 }
 
@@ -387,13 +362,58 @@ fn storage_path(repository: &RepositoryState, base: gix::ObjectId, checkout: &st
         .identity
         .git_directory
         .join("forge-branch-review")
-        .join(format!("{base}-{checkout:x}.json"))
+        .join(format!("{base}-{checkout:x}-index.json"))
 }
 
 fn current_checkout(repository: &RepositoryState) -> Result<String> {
     let local = gix::open(&repository.identity.git_directory)
         .map_err(|error| crate::StatusError::external("open branch review checkout", error))?;
     Ok(forge_git::revision::comparison::checkout_identity(&local)?)
+}
+
+fn verify_checkout_and_index(
+    repository: &RepositoryState,
+    checkout: &str,
+    touched: &[(String, Arc<ReviewFile>)],
+) -> Result<()> {
+    use gix::index::entry::{Flags, Stage};
+
+    let local = gix::open(&repository.identity.git_directory)
+        .map_err(|error| crate::StatusError::external("open branch review checkout", error))?;
+    ensure!(
+        forge_git::revision::comparison::checkout_identity(&local)? == checkout,
+        "checkout changed, refresh the comparison"
+    );
+    let index = local
+        .index_or_empty()
+        .map_err(|error| crate::StatusError::external("read branch review index", error))?;
+    for (_, review) in touched {
+        let record = review.original_record();
+        let PathState::Tracked {
+            index: captured, ..
+        } = &record.state
+        else {
+            bail!("branch review path has no captured index state");
+        };
+        let path = gix::bstr::BStr::new(record.path.raw());
+        let entry = index
+            .entry_by_path_and_stage(path, Stage::Unconflicted)
+            .filter(|entry| !entry.flags.contains(Flags::INTENT_TO_ADD));
+        let matches = match entry {
+            Some(entry) => entry.id == captured.object && entry.mode.bits() == captured.mode,
+            None => {
+                captured.mode == 0
+                    && [Stage::Base, Stage::Ours, Stage::Theirs]
+                        .into_iter()
+                        .all(|stage| index.entry_by_path_and_stage(path, stage).is_none())
+            }
+        };
+        ensure!(
+            matches,
+            "reviewed index entry changed, refresh the comparison"
+        );
+    }
+    Ok(())
 }
 
 fn load(path: &Path) -> Result<SavedMarks> {

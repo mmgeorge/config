@@ -1,4 +1,5 @@
 mod context;
+mod restore_index;
 mod worktree;
 
 use std::{fs, sync::Arc, time::Duration};
@@ -1196,6 +1197,8 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
     fs::write(root.join("sample.txt"), b"first\nold\nsecond\n").unwrap();
+    stage(root, &["sample.txt"]);
+    fs::write(root.join("sample.txt"), b"worktree-only\n").unwrap();
     let index = fs::read(root.join(".git/index")).unwrap();
     let request = ComparisonRequest {
         reference: head_commit(root).to_string(),
@@ -1258,7 +1261,7 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
         .unwrap();
     for (sequence, section, included, excluded) in [
         (1, StatusSection::Staged, "first", "second"),
-        (2, StatusSection::Unstaged, "second", "first"),
+        (3, StatusSection::Unstaged, "second", "first"),
     ] {
         let file = file(&filtered, "sample.txt", Some(section));
         let loaded = service
@@ -1272,6 +1275,36 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
             .unwrap()
             .snapshot
             .unwrap();
+        let (block, row) = loaded
+            .block
+            .iter()
+            .find_map(|block| {
+                let row = block
+                    .text
+                    .wire_rows()
+                    .iter()
+                    .position(|row| row.ends_with(included))?;
+                Some((block, row))
+            })
+            .unwrap();
+        let target = service
+            .open_target(captured(
+                &filtered,
+                body_location(file, &loaded, block, row),
+                sequence + 1,
+                "open",
+            ))
+            .await
+            .unwrap();
+        let indexed = gix::objs::compute_hash(
+            gix::hash::Kind::Sha1,
+            gix::objs::Kind::Blob,
+            b"first\nold\nsecond\n",
+        )
+        .unwrap();
+        assert_eq!(target.kind, "open_source");
+        assert_eq!(target.source_revision, Some(format!("object:{indexed}")));
+        assert_eq!(target.row, if included == "first" { 0 } else { 2 });
         let changed_rows: Vec<_> = loaded
             .block
             .iter()
@@ -1301,6 +1334,40 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
 }
 
 #[tokio::test]
+async fn branch_review_counts_only_the_changes_between_base_and_index() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let base = head_commit(root);
+    stage_and_commit(root, &["sample.txt"], "branch change");
+    fs::write(root.join("sample.txt"), b"new\nstaged\n").unwrap();
+    stage(root, &["sample.txt"]);
+    fs::write(root.join("sample.txt"), b"new\nstaged\nunstaged\n").unwrap();
+    fs::write(root.join("untracked.txt"), b"untracked\n").unwrap();
+    let snapshot = service
+        .open_comparison(
+            DocumentId("branch-index-counts".into()),
+            root.to_owned(),
+            forge_git::revision::comparison::ComparisonRequest {
+                reference: base.to_string(),
+                head: None,
+                worktree: true,
+                path: None,
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.file.len(), 1);
+    assert_eq!(
+        file(&snapshot, "sample.txt", Some(StatusSection::Unstaged)).stats,
+        StatusStatistics::Exact {
+            added: 2,
+            deleted: 1
+        }
+    );
+}
+
+#[tokio::test]
 async fn branch_review_refresh_uses_current_checkout_scope() {
     use forge_git::{
         revision::comparison::ComparisonRequest,
@@ -1308,6 +1375,7 @@ async fn branch_review_refresh_uses_current_checkout_scope() {
     };
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
+    stage(root, &["sample.txt"]);
     create_branch(root, "other-review-branch");
     let initial = service
         .open_comparison(

@@ -364,6 +364,28 @@ impl EditSelection {
         self.replacement.is_empty()
     }
 
+    /// Check whether two edits over the same source touch a shared range or insertion point.
+    pub fn overlaps(&self, other: &Self) -> Result<bool, EditError> {
+        if self.before.identity() != other.before.identity() {
+            return Err(EditError::DifferentSource);
+        }
+        let mut left = self.replacement.iter().peekable();
+        let mut right = other.replacement.iter().peekable();
+        while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+            if a.range.start == b.range.start {
+                return Ok(true);
+            }
+            if a.range.end <= b.range.start {
+                left.next();
+            } else if b.range.end <= a.range.start {
+                right.next();
+            } else {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn retained_bytes(&self) -> usize {
         let mut source = HashSet::from([self.before.identity()]);
         self.before.bytes().len()

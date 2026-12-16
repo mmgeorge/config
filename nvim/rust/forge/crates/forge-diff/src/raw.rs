@@ -70,6 +70,29 @@ impl fmt::Display for PatchError {
 impl std::error::Error for PatchError {}
 
 impl RawDiff {
+    /// Locate a source boundary on the other side, using the start of an edit for interior lines.
+    pub fn opposite_line(&self, line: usize, side: forge_syntax::source::SourceSide) -> usize {
+        let ranges = |hunk: &RawHunk| match side {
+            forge_syntax::source::SourceSide::Old => {
+                (hunk.old_lines.clone(), hunk.new_lines.clone())
+            }
+            forge_syntax::source::SourceSide::New => {
+                (hunk.new_lines.clone(), hunk.old_lines.clone())
+            }
+        };
+        let hunks = self.hunks();
+        let next = hunks.partition_point(|hunk| ranges(hunk).0.end <= line);
+        if let Some((source, other)) = hunks.get(next).map(ranges)
+            && source.contains(&line)
+        {
+            return other.start;
+        }
+        next.checked_sub(1).map_or(line, |index| {
+            let (source, other) = ranges(&hunks[index]);
+            other.end + (line - source.end)
+        })
+    }
+
     pub fn line_counts(&self) -> LineCounts {
         LineCounts {
             added: self

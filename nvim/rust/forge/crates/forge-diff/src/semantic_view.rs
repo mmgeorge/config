@@ -12,6 +12,7 @@ use std::ops::Range;
 
 /// One changed declaration's old/new inventory indices and independent change evidence.
 pub struct DeclarationChange {
+    outline_line: usize,
     pub before: Option<usize>,
     pub after: Option<usize>,
     pub signature_changed: bool,
@@ -253,6 +254,8 @@ impl SourceComparison {
             entry.after.map_or_else(
                 || {
                     (
+                        entry.outline_line,
+                        false,
                         self.before.declaration[entry.before.unwrap()].start_line,
                         self.before.declaration[entry.before.unwrap()].depth,
                         *index,
@@ -260,6 +263,8 @@ impl SourceComparison {
                 },
                 |position| {
                     (
+                        entry.outline_line,
+                        true,
                         self.after.declaration[position].start_line,
                         self.after.declaration[position].depth,
                         *index,
@@ -494,6 +499,15 @@ fn classify(
         }
     }
     DeclarationChange {
+        outline_line: new.map_or_else(
+            || {
+                diff.opposite_line(
+                    old.expect("change has a side").start_line - 1,
+                    forge_syntax::source::SourceSide::Old,
+                )
+            },
+            |entry| entry.start_line - 1,
+        ),
         before: before.map(|(_, index)| index),
         after: after.map(|(_, index)| index),
         signature_changed,

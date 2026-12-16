@@ -233,6 +233,147 @@ async fn source_projection_visibility_is_independent_and_unknown_changes_remain_
 }
 
 #[tokio::test]
+async fn semantic_class_opens_with_indented_folded_methods() {
+    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let source = "export class Store {\n  load() {\n    run();\n  }\n  /** Stop. */\n  close() {\n    stop();\n  }\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, "", source).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let mut headings = Vec::new();
+    let mut class = String::new();
+    view.render("file", |element, block| {
+        if let SourceDiffElement::Declaration(signature) = element {
+            if headings.is_empty() {
+                class.clone_from(&signature.identity);
+            }
+            headings.push((
+                block.text.wire_rows().join("\n"),
+                block.metadata.section[0].open,
+            ));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        headings,
+        [
+            ("export class Store {".into(), true),
+            ("  load() {".into(), false),
+            ("  /** Stop. */\n  close() {".into(), false)
+        ]
+    );
+    view.declaration(&class, false, ChunkLimits::default())
+        .unwrap();
+    assert!(source_frame(&view)[0].metadata.fold[0].closed);
+}
+
+#[tokio::test]
+async fn expanded_method_shows_each_signature_once() {
+    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old =
+        "export class Store {\n  load(): Promise<number> {\n    return this.fetch();\n  }\n}\n";
+    let new = old.replace("Promise<number>", "Promise<StreamId>");
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let mut method = String::new();
+    view.render("source", |element, _| {
+        if let SourceDiffElement::Declaration(signature) = element
+            && signature.text.contains("load()")
+        {
+            method.clone_from(&signature.identity);
+        }
+        Ok(())
+    })
+    .unwrap();
+    view.declaration(&method, true, ChunkLimits::default())
+        .unwrap();
+    let frame = source_frame(&view);
+    let signatures: Vec<_> = frame
+        .iter()
+        .flat_map(|b| b.text.wire_rows())
+        .filter(|row| row.contains("load()"))
+        .collect();
+    assert_eq!(
+        signatures,
+        [
+            "  load(): Promise<number> {",
+            "  load(): Promise<StreamId> {"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn deleted_declarations_precede_the_surviving_code_below_them() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old = "// imports\nexport interface Removed {\n  present: boolean;\n  optimization: string;\n}\n\nexport interface Other {\n  name: string;\n}\n\nexport function keep() {\n  return 1;\n}\n";
+    let new = "// imports\nexport function keep() {\n  return 2;\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&view);
+    let text = frame
+        .iter()
+        .flat_map(|b| b.text.wire_rows())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.find("interface Other").unwrap() < text.find("function keep").unwrap(),
+        "{text}"
+    );
+    assert_eq!(text.matches("name: string").count(), 1, "{text}");
+    assert!(
+        text.find("interface Other").unwrap() < text.find("name: string").unwrap(),
+        "{text}"
+    );
+    assert!(!text.contains("\n…\n\n…"), "{text}");
+}
+
+#[tokio::test]
+async fn semantic_outline_keeps_module_code_between_declarations() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let source = "// dependencies\nimport { run } from './run';\n\n/** Start work. */\nexport function first() {\n  run(1);\n}\n\nrun(2);\n\nexport function last() {\n  run(3);\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, "", source).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let text = source_frame(&view)
+        .iter()
+        .flat_map(|b| b.text.wire_rows())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let locate = |needle| text.find(needle).unwrap();
+    assert!(locate("// dependencies") < locate("/** Start work. */"));
+    assert!(
+        locate("function first") < locate("run(2)") && locate("run(2)") < locate("function last")
+    );
+    assert!(!text.contains("run(1)") && !text.contains("Unclassified") && !text.contains("@@"));
+}
+
+#[tokio::test]
 async fn continuation_visits_only_appended_source_rows_and_preserves_folds() {
     use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
     let source = "call();\n".repeat(321);

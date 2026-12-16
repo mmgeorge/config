@@ -1084,7 +1084,8 @@ function M.action(state, action, visual)
   local view = view_for(state, window)
   local selection
   local review = action == "viewed" or action == "unviewed"
-  local moves_changes = review or action == "stage" or action == "unstage"
+  local restore_index = action == "restore_branch_index"
+  local moves_changes = restore_index or review or action == "stage" or action == "unstage"
   if visual then
     local first, last = require("forge.document_commands").visual_row_range(window)
     if first == last and moves_changes then
@@ -1151,30 +1152,43 @@ function M.action(state, action, visual)
     if not submit then return end
   end
   position.begin(state.replica, window, captured, selection)
-  if review then
+  if review or restore_index then
     local record = captured.location.kind == "file" and state.replica.file[captured.location.id]
-    request(state, { operation = "review", input = captured, selection = selection }, function(snapshot, err)
-      if err or not snapshot then
-        if release_file then release_file() end
-        local advance = state.replica.advance[window]
-        if advance and advance.sequence == captured.sequence then state.replica.advance[window] = nil end
-        notice(err or "Missing branch review result")
-        return
-      end
-      publish_snapshot(state, snapshot, function(applied)
-        if release_file then release_file() end
-        if applied.kind == "Applied" or applied.kind == "Superseded" then M.demand(state) end
-      end, captured)
-      vim.api.nvim_exec_autocmds("User", { pattern = "ForgeBranchReviewChanged",
-        data = { document = state.document, workspace = state.replica.workspace, base = snapshot.head.object,
-          checkout = snapshot.head.checkout } })
-    end, nil, function()
-      local current = record and state.replica.file[captured.location.id]
-      if current and not selection and current.record.path == record.record.path
-        and current.record.section == record.record.section and current.record.generation == record.record.generation then
-        captured.revision = state.replica.revision
-      end
-    end)
+    local function submit_review()
+      local params = { operation = restore_index and "restore_branch_index" or "review", input = captured, selection = selection }
+      request(state, params, function(snapshot, err)
+        if err or not snapshot then
+          if release_file then release_file() end
+          local advance = state.replica.advance[window]
+          if advance and advance.sequence == captured.sequence then state.replica.advance[window] = nil end
+          notice(err or "Missing branch review result")
+          return
+        end
+        publish_snapshot(state, snapshot, function(applied)
+          if release_file then release_file() end
+          if applied.kind == "Applied" or applied.kind == "Superseded" then M.demand(state) end
+        end, captured)
+        vim.api.nvim_exec_autocmds("User", { pattern = "ForgeBranchReviewChanged",
+          data = { document = state.document, workspace = state.replica.workspace, base = snapshot.head.object,
+            checkout = snapshot.head.checkout } })
+      end, nil, function()
+        local current = record and state.replica.file[captured.location.id]
+        if not restore_index and current and not selection and current.record.path == record.record.path
+          and current.record.section == record.record.section and current.record.generation == record.record.generation then
+          captured.revision = state.replica.revision
+        end
+      end)
+    end
+    if restore_index then
+      local replica = state.replica
+      local message = require("forge.views.status.dialogs").restore_index_message(replica, captured, selection)
+      if not message then notice("Select a file, hunk, or changed lines") return end
+      require("forge.infra.confirm").open(message, function()
+        if not state.active or not host_current(state) or not view.active or state.view[window] ~= view
+          or replica.revision ~= captured.revision then notice("Branch comparison changed. Select the change again.") return end
+        submit_review()
+      end)
+    else submit_review() end
     return
   end
   local function submit()
@@ -1483,8 +1497,11 @@ function M.open(options)
             M.refresh(state)
           end
         end })
-      handler.delete = function()
-        if state.diff_questions then state.diff_questions.archive_at_cursor(vim.api.nvim_get_current_win()) end
+      handler.delete = function(visual)
+        local window = vim.api.nvim_get_current_win()
+        if not visual and state.diff_questions and state.diff_questions.archive_at_cursor(window) then return end
+        if require("forge.draft_comments").annotation_at_cursor(window) then return end
+        M.action(state, "restore_branch_index", visual)
       end
     else
       handler.ask, handler.request_changes = nil, nil

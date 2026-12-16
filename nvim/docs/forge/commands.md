@@ -216,13 +216,16 @@ preview in place.
 | Command | Arguments | Behavior |
 | --- | --- | --- |
 | `:ForgeStatus` | None | Open the current repository's Git review view |
-| `:ForgeBranchDiff <revision>` | One branch or revision | Compare the working tree against that revision |
+| `:ForgeBranchDiff <revision>` | One branch or revision | Compare the Git index against that revision |
 | `:ForgeBranchDiffFile <file> <revision>` | File, then branch or revision | Open that comparison for one file |
 | `:ForgeFileRevision <file> <commit>` | File, then revision | Open a read-only historical file |
 
 Press `ok` or run `:ForgeStatus` to open the `Status` buffer in a new tab,
 preserving the invoking window and its buffer. The winbar reads `Status`.
 Branch comparisons open `BranchDiff` or `BranchDiffFile` buffers.
+They show the net difference from the chosen base through the current branch's
+commits and staged edits (`git diff --cached <revision>`). Unstaged edits and
+untracked files stay out of the comparison.
 Use `A` to ask about a change and `C` to request changes, as in Status.
 Both branch commands use the same saved discussions for the worktree, resolved
 base commit, and checked-out branch. A detached checkout uses its commit instead
@@ -232,8 +235,18 @@ Normal mode to mark its hunk. To mark only some lines, select them with `V`
 and press `S`. Press `U` in **Viewed Changes** to move the selection back.
 A partially viewed file appears in both sections. Reopening the same comparison
 restores its review progress, including after a Neovim restart. If a file's
-contents or mode have changed, it reopens as unviewed. Changing review marks
+indexed contents or mode have changed, it reopens as unviewed. Changing review marks
 does not modify the Git index.
+
+Press `J` on a file heading, a hunk, or selected changed lines to restore that
+selection **in the index** from the base. Confirm with `y` or cancel with `n`.
+Working files and commits stay untouched. For a staged-only edit this unstages
+the selection. For a committed edit it stages a reversal and leaves the original
+working-file content as an unstaged edit. Forge refuses an overlapping unstaged
+edit rather than assuming the working file still contains the selected version.
+Conflicted or renamed paths cannot be restored with `J`.
+On an AI thread, `J` archives the thread instead.
+
 In a new Status tab, the cursor starts on the first Unstaged or Staged heading
 in display order, or on the first row if neither is present.
 It lists changed paths without waiting for line counts. The `+/-` suffixes fill in
@@ -822,13 +835,18 @@ arrows cannot expand.
 Semantic presentation shows declaration signatures. A `~` marker also identifies
 body-only edits when the signature remains unchanged. A collapsed body shows its
 change count, such as `pub fn update() { … 2 changes }`. Unfold the declaration to
-read its source diff. PlanReview starts with All declarations and hides tests and imports.
+read its source diff. TypeScript classes start open, with method headings at
+their source indentation. When the diff starts at a declaration's signature,
+the first source row doubles as the expanded heading. Imports, grouping comments, and module-level statements
+appear between declarations in source order. The outline shows nearby source
+context and marks omitted spans rather than repeating a whole-file hunk count.
+PlanReview starts with All declarations and hides tests and imports.
 It supports Semantic presentation only. Its unfolded declarations contain
 the saved Change or Algorithm. Plans store no Calls, Constructs, or Accesses, so
 unchanged functions show only their signatures.
 
-Public visibility preserves unclassified source changes under an explicit fallback
-label. Unsupported syntax or unavailable historical source cannot silently remove
+Public visibility retains unclassified source changes. If there are no declaration
+headings, a fallback label identifies those rows. Unsupported syntax or unavailable historical source cannot silently remove
 those changes. Saved timeline diffs use captured checkpoint sources, and opening
 their source view preserves that historical comparison after worktree edits.
 

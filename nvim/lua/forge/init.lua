@@ -1,6 +1,6 @@
 --- Forge — a self-contained, in-editor Git review UI.
 ---
---- Renders staged/unstaged changes, single-file diffs, working-tree-vs-branch diffs,
+--- Renders staged/unstaged changes, single-file diffs, index-vs-branch diffs,
 --- historical file revisions, GitHub pull requests, a batched PR review mode, and an
 --- LLM-authored guided walkthrough — all as native Neovim buffers with tree-sitter
 --- syntax, intraline highlights, gutter line numbers, and folding. No external diff
@@ -16,7 +16,7 @@
 ---       has a GitHub PR — the PR row. Stage/unstage/discard hunks or files,
 ---       fold, jump into the file, and launch the PR/review flows from here.
 ---   :ForgeBranchDiff <rev>
----       Diff the whole working tree against a branch or revision.
+---       Diff the Git index against a branch or revision.
 ---   :ForgeBranchDiffFile <file> <rev>
 ---       Diff a single file against a branch or revision.
 ---   :ForgeFileRevision <file> <rev>

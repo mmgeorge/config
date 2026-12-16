@@ -37,6 +37,7 @@ pub struct ComparisonRequest {
     pub reference: String,
     /// Pinned head for a merge-base comparison, or absent for existing comparison modes.
     pub head: Option<String>,
+    /// Compare the base with the checked-out worktree's stage-zero index.
     pub worktree: bool,
     pub path: Option<RepositoryPath>,
 }
@@ -126,7 +127,7 @@ pub async fn observe_stash(
                     "stash comparison failed: {}",
                     String::from_utf8_lossy(&output.stderr)
                 );
-                let mut path = parse(&output.stdout, false)?
+                let mut path = parse(&output.stdout)?
                     .into_iter()
                     .map(|change| ObservedPath {
                         change,
@@ -249,7 +250,13 @@ pub async fn observe(
                 ])
                 .arg(root);
             if request.worktree {
-                command.arg("diff");
+                command.args([
+                    "diff",
+                    "--cached",
+                    "--ita-invisible-in-index",
+                    "--diff-filter=ACDMRT",
+                    "--ignore-submodules=none",
+                ]);
             } else {
                 command.args([
                     "diff-tree",
@@ -274,7 +281,9 @@ pub async fn observe(
                 command.arg(head.to_string());
             }
             command.arg("--");
-            if let Some(path) = path {
+            if !request.worktree
+                && let Some(path) = path
+            {
                 command.arg(path);
             }
             let output = read_command(
@@ -290,22 +299,26 @@ pub async fn observe(
                 "comparison enumeration failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let records = parse(&output.stdout, request.worktree)?;
+            let records = parse(&output.stdout)?;
             let mut path = Vec::with_capacity(records.len());
             for change in records {
                 check()?;
-                let origin = match &change.state {
-                    PathState::Tracked {
-                        relocation: Some(_),
-                        ..
-                    } if request.worktree => Some(WorktreeStamp::Unobserved),
-                    _ => None,
-                };
+                // Filter after rename detection so a single-file review retains both endpoints.
+                if request.worktree
+                    && request.path.as_ref().is_some_and(|path| {
+                        path != &change.path
+                            && !matches!(&change.state, PathState::Tracked {
+                                relocation: Some(relocation), ..
+                            } if path == &relocation.origin)
+                    })
+                {
+                    continue;
+                }
                 path.push(ObservedPath {
                     analysis: Default::default(),
                     change,
                     worktree: WorktreeStamp::Unobserved,
-                    origin,
+                    origin: None,
                     worktree_count: None,
                 });
             }
@@ -443,7 +456,8 @@ fn ensure_mergeable(
     }
 }
 
-pub(super) fn parse(bytes: &[u8], worktree: bool) -> Result<Vec<PathRecord>> {
+/// Decode raw tree or cached-index comparison records with captured endpoints.
+pub(super) fn parse(bytes: &[u8]) -> Result<Vec<PathRecord>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -505,21 +519,13 @@ pub(super) fn parse(bytes: &[u8], worktree: bool) -> Result<Vec<PathRecord>> {
         ensure!(seen.insert(path.clone()), "duplicate comparison path");
         records.push(PathRecord {
             path,
-            staged: if worktree {
-                ChangeKind::Unchanged
-            } else {
-                kind
-            },
-            unstaged: if worktree {
-                kind
-            } else {
-                ChangeKind::Unchanged
-            },
-            worktree_mode: worktree.then_some(new.mode),
+            staged: kind,
+            unstaged: ChangeKind::Unchanged,
+            worktree_mode: None,
             submodule: None,
             state: PathState::Tracked {
-                head: old.clone(),
-                index: if worktree { old } else { new },
+                head: old,
+                index: new,
                 relocation,
             },
             staged_stats: LineStats::Unknown,

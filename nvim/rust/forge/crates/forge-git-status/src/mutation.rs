@@ -187,16 +187,18 @@ pub(crate) struct ProjectedIndex {
 impl ProjectedIndex {
     /// Project a partial review as if the intermediate source were the index.
     pub(crate) fn review(
-        original: ObservedPath,
+        mut original: ObservedPath,
         source: SourcePair,
         cursor: SourceVersion,
     ) -> Self {
-        let (base, _) = object_state(&original.change);
-        let mode = original
-            .change
-            .worktree_mode
-            .filter(|mode| *mode != 0)
-            .unwrap_or(base.mode);
+        let (base, index) = object_state(&original.change);
+        let mode = if index.mode == 0 {
+            base.mode
+        } else {
+            index.mode
+        };
+        // Feed the captured endpoint to the upper side of the virtual index.
+        original.change.worktree_mode = (index.mode != 0).then_some(index.mode);
         Self {
             original,
             index: IndexSource::Captured(cursor),
@@ -206,7 +208,7 @@ impl ProjectedIndex {
         }
     }
 
-    /// Translate an intermediate-side row to an actual base or worktree row.
+    /// Translate an intermediate-side row to an actual base or captured index row.
     pub(crate) fn review_line(
         &self,
         section: StatusSection,

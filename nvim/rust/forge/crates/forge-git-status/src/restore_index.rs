@@ -1,0 +1,240 @@
+use std::{collections::HashMap, sync::Arc};
+
+use forge_diff::{
+    edit::{EditDirection, EditSelection},
+    raw::compute_hunks,
+    visibility::DiffVisibility,
+};
+use forge_git::{
+    snapshot::{HeadState, PathState},
+    writer::{
+        GitWriteAction, RestoreBranchIndex, RestoreIndexChange, RestoreIndexPath, TargetCompletion,
+    },
+};
+use forge_syntax::source::{Representation, SourcePair};
+
+use crate::{
+    StatusInput, StatusLocation, StatusSection, StatusSelection, StatusService, StatusSnapshot,
+    document::{FileTarget, StatusDocument},
+    error::{Context, Result, bail, ensure},
+    mutation::{SelectionUnit, SelectionVersion},
+    protocol::file_target,
+    selection::ChangeSelection,
+    service::resolve_position,
+};
+
+/// Validate the confirmed document selection, apply it through the Git writer, and publish its result.
+pub(super) async fn restore(
+    service: &StatusService,
+    input: StatusInput,
+    selection: Option<StatusSelection>,
+) -> Result<StatusSnapshot> {
+    let owner = service.get(&input.document)?;
+    let mut document = owner.lock().await;
+    let comparison = document
+        .comparison
+        .as_ref()
+        .filter(|view| view.worktree)
+        .context("index restore requires a branch comparison")?;
+    let checkout = document
+        .comparison_checkout
+        .clone()
+        .context("comparison has no checkout")?;
+    let HeadState::Detached { target: base } = document.observed_head else {
+        bail!("comparison has no resolved base");
+    };
+    resolve_position(&document, &input)?;
+    let paths = capture(service, &document, &input, selection.as_ref()).await?;
+    let action = GitWriteAction::RestoreBranchIndex(Box::new(RestoreBranchIndex {
+        reference: comparison.reference.clone(),
+        base,
+        checkout,
+        paths,
+    }));
+
+    // Keep this document from admitting another input while its confirmed selection settles.
+    let intent = service
+        .writer
+        .prepare(Arc::clone(&document.repository), action)
+        .await?;
+    document._admission.check()?;
+    let outcome = service.writer.submit(intent)?.finish().await?;
+    service.writer.acknowledge(outcome.operation);
+    if let Some(target) = outcome
+        .target
+        .iter()
+        .find(|target| target.completion != TargetCompletion::Completed)
+    {
+        if let Some((primary, secondary)) = outcome.failures.split_first() {
+            return Err(crate::StatusError::WriteFailure {
+                primary: Arc::clone(primary),
+                secondary: secondary.to_vec(),
+            });
+        }
+        bail!(
+            "{}",
+            target
+                .diagnostic
+                .as_deref()
+                .unwrap_or("branch index restore did not complete")
+        );
+    }
+    document.input.insert(input.view, input.sequence);
+    drop(document);
+    service.refresh(&input.document).await.map_err(|error| {
+        crate::error::rejected!("index restored, but branch review refresh failed: {error:#}")
+    })?;
+    service.snapshot(&input.document).await
+}
+
+async fn capture(
+    service: &StatusService,
+    document: &StatusDocument,
+    input: &StatusInput,
+    selection: Option<&StatusSelection>,
+) -> Result<Vec<RestoreIndexPath>> {
+    let version = SelectionVersion::for_input(document, input, selection);
+    let mut selected = HashMap::new();
+    if let Some(selection) = selection {
+        for location in &selection.target {
+            ensure!(
+                matches!(location, StatusLocation::Body { .. }),
+                "select changed diff lines to restore"
+            );
+            version.select(location, SelectionUnit::Line, &mut selected)?;
+        }
+    } else {
+        ensure!(
+            matches!(
+                input.location,
+                StatusLocation::File { .. } | StatusLocation::Body { .. }
+            ),
+            "select a file or hunk to restore"
+        );
+        version.select(&input.location, SelectionUnit::DisplayedHunk, &mut selected)?;
+    }
+    let mut paths: HashMap<_, RestoreIndexPath> = HashMap::new();
+    for (id, selected) in selected {
+        let file = &document.file[&file_target(id)];
+        let record = file
+            .review
+            .as_ref()
+            .context("branch review source expired")?
+            .original_record();
+        let PathState::Tracked {
+            head: base,
+            index,
+            relocation: None,
+        } = &record.state
+        else {
+            bail!("branch restore does not support conflicts or relocated paths");
+        };
+        ensure!(
+            [base.mode, index.mode]
+                .iter()
+                .all(|mode| matches!(mode, 0 | 0o100644 | 0o100755 | 0o120000)),
+            "unsupported branch entry mode"
+        );
+        let change = if selected.whole {
+            RestoreIndexChange::Whole
+        } else {
+            ensure!(
+                base.mode != 0o120000 && index.mode != 0o120000,
+                "select the whole file to restore a symbolic link"
+            );
+            let (source, _) = crate::source::sources(
+                &service.store,
+                &document.repository,
+                record,
+                StatusSection::Staged,
+            )
+            .await?;
+            let edit = reverse_selection(file, &selected, &source)?;
+            if edit.is_empty() {
+                continue;
+            }
+            RestoreIndexChange::Text(Box::new(edit))
+        };
+        match paths.entry(record.path.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(RestoreIndexPath {
+                    path: record.path.clone(),
+                    base: base.clone(),
+                    index: index.clone(),
+                    change,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let target = entry.get_mut();
+                target.change = match (
+                    std::mem::replace(&mut target.change, RestoreIndexChange::Whole),
+                    change,
+                ) {
+                    (RestoreIndexChange::Text(left), RestoreIndexChange::Text(right)) => {
+                        RestoreIndexChange::Text(Box::new(left.combine(*right)?))
+                    }
+                    (RestoreIndexChange::Whole, _) | (_, RestoreIndexChange::Whole) => {
+                        RestoreIndexChange::Whole
+                    }
+                };
+            }
+        }
+    }
+    ensure!(
+        !paths.is_empty(),
+        "selection contains no restorable branch changes"
+    );
+    let mut paths: Vec<_> = paths.into_values().collect();
+    paths.sort_by(|left, right| left.path.raw().cmp(right.path.raw()));
+    Ok(paths)
+}
+
+fn reverse_selection(
+    file: &FileTarget,
+    selected: &ChangeSelection,
+    source: &SourcePair,
+) -> Result<EditSelection> {
+    let analysis = file
+        .projection
+        .analysis()
+        .context("selected diff is no longer loaded")?;
+    ensure!(
+        !analysis.source().display_only(),
+        "select the whole file to restore display-only content"
+    );
+    let comparison = file.source_view.as_ref().and_then(|view| view.comparison());
+    let edit = selected
+        .capture(
+            analysis,
+            comparison.map(Arc::as_ref),
+            DiffVisibility::All,
+            EditDirection::Reverse,
+        )?
+        .context("selected diff contains no text edits")?;
+    if edit.before().identity() == source.new.identity() {
+        return Ok(edit);
+    }
+    ensure!(
+        file.section == StatusSection::Staged
+            && analysis.source().old.identity() == source.old.identity()
+            && edit.before().identity().representation == Representation::GitCanonical,
+        "selected diff is not a canonical index source"
+    );
+
+    // Translate Viewed coordinates through the unviewed edge without broadening the edit.
+    let remainder = compute_hunks(SourcePair {
+        old: edit.before().clone(),
+        new: source.new.clone(),
+    });
+    let raw = remainder
+        .hunks()
+        .iter()
+        .map(|hunk| hunk.id)
+        .collect::<Vec<_>>();
+    let forward = EditSelection::capture(&remainder, &raw, EditDirection::Forward)?;
+    ensure!(
+        !edit.overlaps(&forward)?,
+        "selected viewed change cannot be isolated from the unviewed changes"
+    );
+    Ok(edit.rebase_over(&forward.apply()?)?)
+}

@@ -78,4 +78,34 @@ function M.discard_message(replica, captured, selection)
   return { ("Discard changes in %d file(s)?"):format(vim.tbl_count(path)) }
 end
 
+---@param replica ForgeStatusReplica
+---@param captured ForgeStatusInput
+---@param selection? {target: table[]}
+---@return string[]?
+function M.restore_index_message(replica, captured, selection)
+  local paths, count = {}, 0
+  for _, location in ipairs(selection and selection.target or { captured.location }) do
+    local model = replica.file[location.kind == "file" and location.id or location.file]
+    if not model then return end
+    if selection then
+      if location.kind ~= "body" then return end
+      local entry = replica.source_entry[location.block]
+      local row = location.position.row
+      if entry and not (entry.hunk_header and entry.hunk_header[row]) and not (entry.hunk_gap and entry.hunk_gap[row]) then
+        local before, after = require("forge.shared.diff_selection").coordinates(entry.metadata, row)
+        if (before ~= nil) ~= (after ~= nil) then count = count + 1 end
+      end
+    end
+    paths[model.display_path or model.record.path] = true
+  end
+  local scope = captured.location.kind == "file" and "the entire file" or "this hunk"
+  if selection then
+    if count == 0 then return end
+    scope = count == 1 and "this line" or ("%d lines"):format(count)
+  end
+  local message = { ("Restore %s from %s (index only)?"):format(scope, replica.inventory.view.title) }
+  for _, path in ipairs(vim.fn.sort(vim.tbl_keys(paths))) do message[#message + 1] = "  " .. path end
+  return message
+end
+
 return M

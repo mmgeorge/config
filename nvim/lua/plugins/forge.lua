@@ -208,7 +208,7 @@ return {
       end, {
         nargs = 1,
         complete = complete_branches,
-        desc = "Diff the working tree against a branch or revision",
+        desc = "Diff the index against a branch or revision",
       })
       vim.api.nvim_create_user_command("ForgeBranchDiffFile", function(command)
         local file, branch = command.fargs[1], command.fargs[2]
@@ -227,7 +227,7 @@ return {
           end
           return complete_branches(arglead)
         end,
-        desc = "Diff one file in the working tree against a branch or revision",
+        desc = "Diff one indexed path against a branch or revision",
       })
       vim.api.nvim_create_user_command("ForgeFileRevision", function(command)
         local file, rev = command.fargs[1], command.fargs[2]

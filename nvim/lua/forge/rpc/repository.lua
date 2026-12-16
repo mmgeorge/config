@@ -185,6 +185,7 @@ local M = {}
 ---| {operation:"reveal_line", input:ForgeRepoStatusInput, filename:string, line:integer}
 ---| {operation:"input", input:ForgeRepoStatusInput, selection?:ForgeRepoSelection, accepted_via_event?:boolean}
 ---| {operation:"review", input:ForgeRepoStatusInput, selection?:ForgeRepoSelection}
+---| {operation:"restore_branch_index", input:ForgeRepoStatusInput, selection?:ForgeRepoSelection}
 ---| {operation:"close_view", document:string, view:string}
 
 ---@alias ForgeRepoStatusView {kind:"status"}|{kind:"local", path:string}|{kind:"comparison", title:string, path?:string, worktree:boolean}

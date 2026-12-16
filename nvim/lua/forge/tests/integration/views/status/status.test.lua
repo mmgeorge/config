@@ -2682,7 +2682,7 @@ local function review_status(section, lines, comparison)
       end
       item:reply(snapshot)
     elseif params.operation == "input" or params.operation == "review" or params.operation == "refresh" or params.operation == "demand"
-      or params.operation == "expand_gap" then
+      or params.operation == "expand_gap" or params.operation == "restore_branch_index" then
       pending[params.operation] = item
     elseif params.operation == "stash_list" then item:reply({})
     else item:reply(nil) end
@@ -3515,6 +3515,25 @@ end
 
 T["branch review marks just the Visual selection unviewed"] = function()
   mark_selected_lines("staged", "U", "Viewed Changes", "unviewed")
+end
+
+T["branch restore confirms before sending captured Visual rows to the index writer"] = function()
+  local state, take, go = review_status("unstaged", { "@@ group", "first", "second", "third" }, true)
+  local function select_lines()
+    go("second")
+    vim.cmd("normal! V")
+    go("third")
+    keymap.invoke("J", { mode = "x" })
+    eq(vim.bo.filetype, "ForgeConfirm")
+    eq(buffer.lines(0), { "Restore 2 lines from topic (index only)?", "  A.txt", "", "  [y] yes    [n] no" })
+  end
+  select_lines()
+  keymap.invoke("n")
+  eq(state.request_active, false)
+  select_lines()
+  keymap.invoke("y")
+  local request = take("restore_branch_index").spec.params
+  eq(vim.tbl_map(function(location) return location.block end, request.selection.target), { "row:1:3", "row:1:4" })
 end
 
 T["a rejected prediction restores the file without dragging the reader back"] = function()

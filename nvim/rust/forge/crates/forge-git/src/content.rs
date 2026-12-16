@@ -291,7 +291,8 @@ pub(crate) fn acquire(
     acquire_with_identity(local, repository, request, None, check)
 }
 
-fn acquire_with_identity(
+/// Acquire a source and optionally retain its identity even when it is not renderable text.
+pub(crate) fn acquire_with_identity(
     local: &mut gix::Repository,
     repository: &RepositoryState,
     request: ContentRequest,

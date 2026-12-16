@@ -1,7 +1,7 @@
 //! Retained source presentations publish headings before demand-loaded implementation rows.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
@@ -26,6 +26,7 @@ use forge_diff::display::{
 };
 use forge_diff::semantic_view::{SourceComparison, SourceDeclarationNode};
 use forge_diff::visibility::DiffVisibility;
+use forge_syntax::source::SourceSide;
 use forge_syntax::syntax::{HighlightedSource, SyntaxLanguage};
 
 /// Consumers attach their own actions to exact source rows and semantic headings.
@@ -50,6 +51,7 @@ pub struct SourceDiffProjection {
     published: usize,
     fallback: Option<SourcePage>,
     expanded: Arc<BTreeSet<String>>,
+    collapsed: Arc<BTreeSet<String>>,
     expansion_quota: Arc<std::collections::BTreeMap<String, usize>>,
     gaps: Arc<BTreeMap<String, GapExtent>>,
     semantic_prepared: bool,
@@ -59,6 +61,7 @@ pub struct SourceDiffProjection {
 /// Named expansion intent and previously delivered body rows, independent of source ownership.
 #[derive(Clone, Default)]
 pub struct SourceExpansionState {
+    collapsed: Arc<BTreeSet<String>>,
     declaration: Arc<std::collections::BTreeMap<String, usize>>,
     source: Option<String>,
     gaps: Arc<BTreeMap<String, GapExtent>>,
@@ -69,6 +72,109 @@ struct SourceSection {
     node: SourceDeclarationNode,
     signature: Option<Arc<DeclarationSignature>>,
     page: Option<SourcePage>,
+}
+
+// Rows not owned by a changed declaration retain their own source anchors and action
+// targets even when their position places them inside a declaration fold.
+#[derive(Default)]
+struct OutlineRows {
+    before: VecDeque<(usize, BufferBlock)>,
+    after: VecDeque<(usize, BufferBlock)>,
+}
+
+impl OutlineRows {
+    fn new(rows: Vec<BufferBlock>) -> Self {
+        let mut positioned = Self::default();
+        let mut next = (false, usize::MAX);
+        for row in rows.into_iter().rev() {
+            if let Some(anchor) = &row.metadata.source_anchor {
+                if let Some(range) = &anchor.after {
+                    next = (false, range.start);
+                } else if let Some(range) = &anchor.before {
+                    next = (true, range.start);
+                }
+            }
+            let queue = if next.0 {
+                &mut positioned.before
+            } else {
+                &mut positioned.after
+            };
+            queue.push_front((next.1, row));
+        }
+        positioned
+    }
+
+    fn take(&mut self, old: usize, new: usize) -> Self {
+        fn take(
+            queue: &mut VecDeque<(usize, BufferBlock)>,
+            end: usize,
+        ) -> VecDeque<(usize, BufferBlock)> {
+            let split = queue.partition_point(|(line, _)| *line < end);
+            queue.drain(..split).collect()
+        }
+        Self {
+            before: take(&mut self.before, old),
+            after: take(&mut self.after, new),
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (queue, more) in [
+            (&mut self.before, other.before),
+            (&mut self.after, other.after),
+        ] {
+            if !more.is_empty() {
+                queue.extend(more);
+                queue.make_contiguous().sort_by_key(|(line, _)| *line);
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        blocks: &mut Vec<BufferBlock>,
+        diff: &forge_diff::raw::RawDiff,
+    ) -> Result<(), ContractError> {
+        while !self.before.is_empty() || !self.after.is_empty() {
+            let take_old = match (self.before.front(), self.after.front()) {
+                (Some((old, _)), Some((new, _))) => {
+                    diff.opposite_line(*old, SourceSide::Old) <= *new
+                }
+                (old, _) => old.is_some(),
+            };
+            let row = if take_old {
+                self.before.pop_front()
+            } else {
+                self.after.pop_front()
+            }
+            .expect("nonempty outline")
+            .1;
+            if let Some(prior) = blocks
+                .last()
+                .filter(|block| block.metadata.section.is_empty())
+                .and_then(|block| block.metadata.source_anchor.as_ref())
+                && let Some(next) = &row.metadata.source_anchor
+                && [(&prior.before, &next.before), (&prior.after, &next.after)]
+                    .into_iter()
+                    .any(|(a, b)| {
+                        a.as_ref()
+                            .zip(b.as_ref())
+                            .is_some_and(|(a, b)| a.end < b.start)
+                    })
+            {
+                blocks.push(BufferBlock {
+                    id: BlockId(format!("{}:omission", row.id.0)),
+                    text: BufferText::from_rows(["…"])?,
+                    metadata: BlockMetadata {
+                        content_node: row.metadata.content_node.clone(),
+                        ..Default::default()
+                    },
+                });
+            }
+            blocks.push(row);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -122,6 +228,7 @@ impl SourceDiffProjection {
             published: 0,
             fallback: None,
             expanded: Default::default(),
+            collapsed: Default::default(),
             expansion_quota: Default::default(),
             gaps: Default::default(),
             semantic_prepared: false,
@@ -316,6 +423,7 @@ impl SourceDiffProjection {
             }
         }
         SourceExpansionState {
+            collapsed: self.collapsed.clone(),
             declaration: Arc::new(declaration),
             source: (!self.gaps.is_empty()).then(|| self.navigation_scope("")),
             gaps: self.gaps.clone(),
@@ -324,6 +432,7 @@ impl SourceDiffProjection {
 
     /// Restore named intent and demand each retained body quota when its signature is published.
     pub fn restore_expansion(&mut self, state: SourceExpansionState) {
+        self.collapsed = state.collapsed;
         self.expanded = Arc::new(state.declaration.keys().cloned().collect());
         self.expansion_quota = state.declaration;
         self.gaps = if state
@@ -513,6 +622,9 @@ impl SourceDiffProjection {
                 }
                 rows += count;
                 bytes += signature.text.len();
+                if signature.initially_open && !self.collapsed.contains(&signature.identity) {
+                    Arc::make_mut(&mut self.expanded).insert(signature.identity.clone());
+                }
                 if self.expanded.contains(&signature.identity) && section.page.is_none() {
                     let mut page = SourcePage::new(
                         SourceViewCursor::new(
@@ -589,6 +701,7 @@ impl SourceDiffProjection {
             })
             .ok_or(ContractError("semantic declaration is no longer published"))?;
         if !expanded {
+            Arc::make_mut(&mut self.collapsed).insert(identity.to_owned());
             Arc::make_mut(&mut self.expanded).remove(identity);
             return Ok(());
         }
@@ -613,6 +726,7 @@ impl SourceDiffProjection {
                 .demand(limits);
         }
         if !continuing {
+            Arc::make_mut(&mut self.collapsed).remove(identity);
             Arc::make_mut(&mut self.expanded).insert(identity.to_owned());
         }
         Ok(())
@@ -646,10 +760,30 @@ impl SourceDiffProjection {
         let presenter = DiffPresenter::new(self.presentation.as_ref().clone());
         let mut block = Vec::new();
         let mut open = Vec::<(usize, usize, FoldId)>::new();
+        let fallback = self
+            .fallback
+            .as_ref()
+            .map(|page| self.render_page(prefix, page, 0, None, &mut decorate))
+            .transpose()?
+            .unwrap_or_default();
+        if self.section.is_empty()
+            && !fallback.is_empty()
+            && self.options.visibility == DiffVisibility::Public
+        {
+            block.push(BufferBlock {
+                id: BlockId(format!("{prefix}:unclassified")),
+                text: BufferText::from_rows(["Unclassified source changes"])?,
+                metadata: BlockMetadata::default(),
+            });
+        }
+        let mut rows = vec![OutlineRows::new(fallback)];
         for (index, section) in self.section[..self.published].iter().enumerate() {
             while open.last().is_some_and(|(index, _, _)| {
                 Some(self.section[*index].node.change) != section.node.parent
             }) {
+                rows.pop()
+                    .expect("open declaration rows")
+                    .finish(&mut block, &self.diff)?;
                 self.close_section(&mut block, open.pop().expect("open declaration"))?;
             }
             let signature = section.signature.as_ref().expect("published signature");
@@ -680,6 +814,28 @@ impl SourceDiffProjection {
                     declaration.start_line - 1..declaration.end_line
                 }),
             });
+            let anchor = heading
+                .metadata
+                .source_anchor
+                .as_ref()
+                .expect("declaration extent");
+            let (old, new) = match (&anchor.before, &anchor.after) {
+                (Some(old), Some(new)) => (old.clone(), new.clone()),
+                (None, Some(new)) => {
+                    let old = self.diff.opposite_line(new.start, SourceSide::New);
+                    (old..old, new.clone())
+                }
+                (Some(old), None) => {
+                    let new = self.diff.opposite_line(old.start, SourceSide::Old);
+                    (old.clone(), new..new)
+                }
+                (None, None) => return Err(ContractError("declaration has no source extent")),
+            };
+            let surrounding = rows.last_mut().expect("outline scope");
+            surrounding
+                .take(old.start, new.start)
+                .finish(&mut block, &self.diff)?;
+            let inherited = surrounding.take(old.end, new.end);
             heading.metadata.section.push(DeferredSection {
                 id: id.clone(),
                 revision: 0,
@@ -689,10 +845,39 @@ impl SourceDiffProjection {
             decorate(SourceDiffElement::Declaration(signature), &mut heading)?;
             let opening = block.len();
             block.push(heading);
+            let mut body = OutlineRows::default();
             if self.expanded.contains(&signature.identity)
                 && let Some(page) = &section.page
             {
-                block.extend(self.render_page(prefix, page, 0, Some(&id), &mut decorate)?);
+                // When the source page starts with the declaration itself, its first
+                // real diff row owns the fold. A synthetic signature would repeat it.
+                let mut first = true;
+                let mut source_heading = false;
+                let mut rendered =
+                    self.render_page(prefix, page, 0, Some(&id), &mut |element, row| {
+                        if first {
+                            first = false;
+                            if let Some(anchor) = &row.metadata.source_anchor {
+                                source_heading = anchor.before.as_ref().is_some_and(|range| {
+                                    change.before.is_some() && range.start == old.start
+                                }) || anchor.after.as_ref().is_some_and(|range| {
+                                    change.after.is_some() && range.start == new.start
+                                });
+                            }
+                            if source_heading {
+                                row.id = BlockId(id.0.clone());
+                                row.metadata
+                                    .section
+                                    .clone_from(&block[opening].metadata.section);
+                            }
+                        }
+                        decorate(element, row)
+                    })?;
+                if source_heading {
+                    block[opening] = rendered.remove(0);
+                }
+                body = OutlineRows::new(rendered);
+                body.merge(inherited);
                 if page.more {
                     let mut continuation = BufferBlock {
                         id: BlockId(format!("{}:more", id.0)),
@@ -703,24 +888,21 @@ impl SourceDiffProjection {
                         },
                     };
                     decorate(SourceDiffElement::Declaration(signature), &mut continuation)?;
-                    block.push(continuation);
+                    body.after.push_back((usize::MAX, continuation));
                 }
             }
+            rows.push(body);
             open.push((index, opening, id));
         }
         while let Some(section) = open.pop() {
+            rows.pop()
+                .expect("open declaration rows")
+                .finish(&mut block, &self.diff)?;
             self.close_section(&mut block, section)?;
         }
-        if let Some(page) = &self.fallback
-            && (!page.row.is_empty() || page.more)
-        {
-            block.push(BufferBlock {
-                id: BlockId(format!("{prefix}:unclassified")),
-                text: BufferText::from_rows(["Unclassified source changes"])?,
-                metadata: BlockMetadata::default(),
-            });
-            block.extend(self.render_page(prefix, page, 0, None, &mut decorate)?);
-        }
+        rows.pop()
+            .expect("file outline rows")
+            .finish(&mut block, &self.diff)?;
         if block.is_empty() && !self.more() {
             block.push(BufferBlock {
                 id: BlockId(format!("{prefix}:empty")),
@@ -796,11 +978,13 @@ impl SourceDiffProjection {
                 if let Some(previous) = opening.take() {
                     close_source_hunk(&mut block, previous);
                 }
-            } else if let Some(mut heading) = presenter.begin_hunk(
-                row.group_index,
-                BlockId(format!("{scope}:group:{}", row.group_index)),
-                group,
-            )? {
+            } else if self.options.presentation == DiffPresentation::Full
+                && let Some(mut heading) = presenter.begin_hunk(
+                    row.group_index,
+                    BlockId(format!("{scope}:group:{}", row.group_index)),
+                    group,
+                )?
+            {
                 if let Some(previous) = opening.take() {
                     close_source_hunk(&mut block, previous);
                 }
@@ -1030,10 +1214,6 @@ struct RetainedRows {
 impl RetainedRows {
     fn len(&self) -> usize {
         self.count
-    }
-
-    fn is_empty(&self) -> bool {
-        self.count == 0
     }
 
     fn push(&mut self, rows: Vec<DisplayRow>) {

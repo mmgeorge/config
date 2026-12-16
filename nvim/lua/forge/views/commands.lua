@@ -142,7 +142,7 @@ end
 ---@field cwd? string
 ---@field file? string limit the diff to one repo-relative file
 
---- Opens a read-only diff comparison view between a branch and the working tree.
+--- Compare a base revision with the current worktree's Git index.
 ---@param branch string Comparison branch name or revision string.
 ---@param opts? ForgeBranchDiffOptions Options table with optional cwd or file filter.
 function M.open_branch_diff(branch, opts)

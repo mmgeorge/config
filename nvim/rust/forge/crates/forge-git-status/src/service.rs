@@ -665,6 +665,20 @@ impl StatusService {
         self.register_document(document).await
     }
 
+    /// Restore confirmed branch-review selections in the index without touching HEAD or the worktree.
+    ///
+    /// Whole-file targets restore the base entry. Normal body targets restore their
+    /// raw hunks, and Visual targets restore only the selected changed lines.
+    /// Reject stale captures, unsupported entries, and overlapping unstaged changes.
+    /// Once the index is committed, a later refresh failure is reported separately.
+    pub async fn restore_branch_index(
+        &self,
+        input: StatusInput,
+        selection: Option<StatusSelection>,
+    ) -> Result<StatusSnapshot> {
+        crate::restore_index::restore(self, input, selection).await
+    }
+
     /// Reconciles changed file ranges while preserving unchanged body blocks and their identities.
     pub async fn refresh(&self, id: &DocumentId) -> Result<Option<StatusDelta>> {
         let owner = self.get(id)?;
@@ -980,14 +994,11 @@ impl StatusService {
                     captured
                         .5
                         .as_ref()
-                        .and_then(|mark| mark.whole_record())
+                        .filter(|_| captured.4.is_none())
+                        .map(|review| review.original_record())
                         .unwrap_or(&captured.0),
-                    if captured
-                        .5
-                        .as_ref()
-                        .is_some_and(|mark| mark.whole_record().is_some())
-                    {
-                        StatusSection::Unstaged
+                    if captured.5.is_some() && captured.4.is_none() {
+                        StatusSection::Staged
                     } else {
                         captured.2
                     },
@@ -1562,41 +1573,15 @@ impl StatusService {
             .worktree_root
             .as_ref()
             .context("source target requires a worktree")?;
-        let path = forge_git::validate_path(root, &file.record.path)?;
-        let historical = document
-            .comparison
-            .as_ref()
-            .is_some_and(|comparison| !comparison.worktree);
+        let captured = document.comparison.is_some();
+        let path = (!captured)
+            .then(|| forge_git::validate_path(root, &file.record.path))
+            .transpose()?;
         let old = coordinate.side == forge_syntax::source::SourceSide::Old;
-        let (kind, path, workspace, source_revision) = if historical || old || !path.try_exists()? {
-            let object = match &file.record.state {
-                forge_git::snapshot::PathState::Tracked { head, .. } if file.review.is_some() => {
-                    head
-                }
-                forge_git::snapshot::PathState::Tracked { head, index, .. } => {
-                    if file.section == StatusSection::Staged {
-                        if old || index.mode == 0 { head } else { index }
-                    } else {
-                        index
-                    }
-                }
-                _ => crate::error::bail!("source target has no captured Git blob"),
-            };
-            ensure!(
-                object.mode != 0 && !object.object.is_null(),
-                "captured source blob is unavailable"
-            );
-            (
-                "open_source",
-                STANDARD.encode(file.record.path.raw()),
-                Some(
-                    root.to_str()
-                        .context("source workspace is not UTF-8")?
-                        .replace('\\', "/"),
-                ),
-                Some(format!("object:{}", object.object)),
-            )
-        } else {
+        let (kind, path, workspace, source_revision) = if let Some(path) = path
+            && !old
+            && path.try_exists()?
+        {
             (
                 "open_file",
                 path.to_str()
@@ -1604,6 +1589,45 @@ impl StatusService {
                     .replace('\\', "/"),
                 None,
                 None,
+            )
+        } else {
+            let record = file
+                .review
+                .as_ref()
+                .map_or(&file.record, |review| review.original_record());
+            let forge_git::snapshot::PathState::Tracked {
+                head,
+                index,
+                relocation,
+            } = &record.state
+            else {
+                crate::error::bail!("source target has no captured Git blob");
+            };
+            let from_base = (file.review.is_some() || file.section == StatusSection::Staged)
+                && (old || index.mode == 0);
+            let (object, source_path) = if from_base {
+                (
+                    head,
+                    relocation
+                        .as_ref()
+                        .map_or(&record.path, |move_| &move_.origin),
+                )
+            } else {
+                (index, &record.path)
+            };
+            ensure!(
+                object.mode != 0 && !object.object.is_null(),
+                "captured source blob is unavailable"
+            );
+            (
+                "open_source",
+                STANDARD.encode(source_path.raw()),
+                Some(
+                    root.to_str()
+                        .context("source workspace is not UTF-8")?
+                        .replace('\\', "/"),
+                ),
+                Some(format!("object:{}", object.object)),
             )
         };
         let row = if file.review.is_some() && matches!(&input.location, StatusLocation::Body { .. })
