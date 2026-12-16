@@ -292,6 +292,9 @@ pub struct BlockMetadata {
     /// Navigation evidence independent of executable targets and current display rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_anchor: Option<SourceAnchor>,
+    /// Jump between an extracted call and its helper, independent of edit targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_target: Option<BlockAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusPresentation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

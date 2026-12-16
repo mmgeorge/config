@@ -117,7 +117,27 @@ leaf kinds and text. Tokens inside a call that initializes a binding also
 carry its call target. Changing the target prevents a nested callback's
 identifiers from matching arguments of the replacement call. A multiline
 content replacement keeps separate removed and added rows with the same
-statement selection. Only single-line substitutions merge into a `~` row.
+statement selection. The presenter distributes substitutions across the new
+rows when either statement occupies one line and initializer calls agree.
+Exact binding names take priority. When a callback expands or contracts,
+a unique match on the callee and callback parameters can pair renamed
+bindings. The presenter preserves shared camelCase and snake_case suffixes
+and compares punctuation with its enclosing call or field.
+
+In Full / All, `forge-syntax` finds a multiline binding replaced by a call
+to a new sibling helper. `forge-diff` requires two exclusive edits and
+aligns syntax leaves after mapping simple parameters to arguments. Most
+content leaves must survive, with complete matching nodes on two distinct
+lines on both sides. Ambiguity preserves the ordinary display.
+`SourceDiffProjection` retains the result across pages. It substitutes a
+virtual `<inline>` at the call and compares moved lines at the helper.
+The extraction label occupies its own unnumbered text block before the
+first documentation line or signature. It has a navigation link and no Git
+target. Blank runs in a helper retain their addition background only between
+two rows that still display as additions after matching. The presenter keeps
+the original source coordinates for actions. Expansion
+belongs to the exact source pair and leaves the helper comparison intact.
+
 The renderer maps leaves back to byte columns in the new
 layout. Unchanged tokens can cross line breaks. Comments and string contents
 remain significant. Added punctuation receives inline emphasis. Whitespace-only

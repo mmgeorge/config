@@ -2687,7 +2687,7 @@ local function review_status(section, lines, comparison)
       end
       item:reply(snapshot)
     elseif params.operation == "input" or params.operation == "review" or params.operation == "refresh" or params.operation == "demand"
-      or params.operation == "expand_gap" or params.operation == "restore_branch_index" or params.operation == "filter_files"
+      or params.operation == "source_section" or params.operation == "expand_gap" or params.operation == "restore_branch_index" or params.operation == "filter_files"
       or params.operation == "diff_view" then
       pending[params.operation] = item
     elseif params.operation == "stash_list" then item:reply({})
@@ -2719,13 +2719,90 @@ local function review_status(section, lines, comparison)
   return state, take, go, host
 end
 
+local function deferred_helper()
+  local state, take, go = review_status("unstaged", nil, true)
+  local first = review_body(state.document, 1, { "let value = prepare()", "consume(value)" })
+  first.snapshot.block[1].metadata.extraction_target = { block = "row:1:3", position = { row = 0, column = 0 } }
+  first.more, first.state = true, { state = "partial" }
+  eq(require("forge.status_render").apply_body(state.replica, first, true).kind, "Applied")
+  state.done[1] = false
+  go("let value")
+  keymap.invoke("gd")
+  local request = take("demand")
+  eq(request.spec.params.input.location.id, 1)
+  local full = review_body(state.document, 1, { "let value = prepare()", "consume(value)", "fn prepare() {" })
+  full.snapshot.block[1].metadata.extraction_target = { block = "row:1:3", position = { row = 0, column = 0 } }
+  full.snapshot.revision = 2
+  return go, function()
+    request:reply(full)
+    wait_until(function() return state.done[1] and not state.pending and not state.scheduled end, "helper load")
+  end
+end
+
+T["gd loads the helper when its page is missing"] = function()
+  local _, deliver = deferred_helper()
+  deliver()
+  eq(vim.api.nvim_get_current_line(), "fn prepare() {")
+end
+
+T["an extraction jump cannot override subsequent cursor movement"] = function()
+  local go, deliver = deferred_helper()
+  go("consume(value)")
+  deliver()
+  eq(vim.api.nvim_get_current_line(), "consume(value)")
+end
+
+T["Enter expands an extraction and gd visits the helper"] = function()
+  local state, take, go = review_status("unstaged", nil, true)
+  local delivery = review_body(state.document, 1, { "const handoffs = this.prepare()", "private prepare() {" })
+  delivery.snapshot.block[1].metadata.extraction_target = { block = delivery.snapshot.block[2].id, position = { row = 0, column = 0 } }
+  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  go("const handoffs")
+  keymap.invoke("gd")
+  wait_until(function() return vim.api.nvim_get_current_line() == "private prepare() {" end, "helper jump")
+  go("const handoffs")
+  keymap.invoke("<CR>")
+  local input = take("source_section").spec.params.input
+  eq(input.action, "toggle_extraction")
+  eq(input.location.block, delivery.snapshot.block[1].id)
+end
+
+T["Enter and dot follow selectable extraction labels without staging them"] = function()
+  local state, _, go = review_status("unstaged", nil, true)
+  local render = require("forge.status_render")
+  local caption = "↳ extracted from L144–153"
+  local call = "const handoffs = this.prepare()"
+  local original = "const handoffs = waiting.map(item => {"
+  for revision, key in ipairs({ "<CR>", "." }) do
+    local target = revision == 1 and call or original
+    local column = revision == 1 and #"const handoffs = " or 0
+    local delivery = review_body(state.document, 1, { target, caption, "/** Doc */", "private prepare() {" })
+    delivery.snapshot.revision = revision
+    local label = delivery.snapshot.block[2].metadata
+    label.target, label.source_anchor = {}, nil
+    label.extraction_target = { block = delivery.snapshot.block[1].id, position = { row = 0, column = column } }
+    eq(render.apply_body(state.replica, delivery, true).kind, "Applied")
+    go("extracted from", #"↳ extracted from ")
+    eq(vim.api.nvim_get_current_line(), caption)
+    local row = vim.fn.line(".") - 1
+    local selected = render.selection(state.replica, row, row + 1, "stage")
+    eq(#selected.target, 1)
+    eq(selected.target[1].block, delivery.snapshot.block[3].id)
+    keymap.invoke(key)
+    eq(vim.api.nvim_get_current_line(), target)
+    eq(vim.api.nvim_win_get_cursor(0)[2], column)
+  end
+end
+
 T["Status requests neutral delimiters independently of Tree-sitter"] = function()
   local preferences = require("forge.shared.diff_preferences")
   stub(preferences, "structural", function() return false end)
   stub(preferences, "delimiters", function() return false end)
+  stub(preferences, "extractions", function() return false end)
   local _, _, _, host = review_status("unstaged", nil, true)
   local opening = vim.tbl_filter(function(item) return item.spec.params.operation == "comparison" end, host.requests)[1]
   eq((opening.spec.params.diff_view or {}).hide_delimiter_changes, true)
+  eq(opening.spec.params.diff_view.disable_extractions, true)
 end
 
 T["Tree-sitter binding changes only the active Status view"] = function()

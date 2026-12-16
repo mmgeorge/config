@@ -1475,7 +1475,7 @@ function M.reveal_line(session, window, location, screen_row)
   if not session.sequence.node[location.block] then return end
   local _, start = session.sequence:position(location.block)
   local row = buffer.physical_row(session, start + location.position.row) + 1
-  vim.api.nvim_win_set_cursor(window, { row, 0 })
+  vim.api.nvim_win_set_cursor(window, { row, location.position.column or 0 })
   if screen_row <= 0 then return end
 
   vim.api.nvim_win_call(window, function()

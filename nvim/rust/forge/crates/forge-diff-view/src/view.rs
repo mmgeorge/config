@@ -48,6 +48,9 @@ pub struct DiffViewOptions {
     /// Suppress delimiter-only emphasis without changing hunk membership.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_delimiter_changes: bool,
+    /// Keep separate source edits even for high-confidence extractions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_extractions: bool,
     pub visibility: DiffVisibility,
     pub presentation: DiffPresentation,
 }
@@ -93,6 +96,7 @@ impl DiffViewState {
             compact_context: false,
             tree_sitter_diff: false,
             hide_delimiter_changes: false,
+            disable_extractions: false,
             visibility,
             presentation: match capabilities {
                 DiffCapabilities::Source => DiffPresentation::Full,

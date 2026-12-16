@@ -1,6 +1,151 @@
 use std::sync::Arc;
 
 #[tokio::test]
+async fn extracted_blank_runs_follow_the_presented_neighbors() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let old = "function run(data) {\n  const values = data.map(item => {\n    if (!item.ready) {\n      throw new Error('not ready')\n    }\n    const price = item.price * item.count\n    return format(price, item.id)\n  })\n  consume(values)\n}\n";
+    let new = "function run(data) {\n  const values = prepare(data)\n  consume(values)\n}\nfunction prepare(data) {\n  if (!data) {\n    throw new Error('missing data')\n  }\n\n  const result = []\n  for (const item of data) {\n    if (!item.ready) {\n      throw new Error('not ready')\n    }\n\n   \n    const price = item.price * item.amount\n\n    result.push(format(price, item.id))\n  }\n  return result\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Javascript, old, new).await;
+    let diff = forge_diff::engine::DiffEngine::new(Default::default(), 2)
+        .compare_with_syntax(
+            diff.source().clone(),
+            Some(before.clone()),
+            Some(after.clone()),
+            WorkPriority::Foreground,
+        )
+        .await
+        .unwrap();
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements()
+        .reconfigure(DiffViewOptions {
+            tree_sitter_diff: true,
+            ..Default::default()
+        })
+        .unwrap();
+    while view.more() {
+        view.demand(ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let frame = source_frame(&view);
+        let blanks = frame
+            .iter()
+            .filter(|block| {
+                block.metadata.source_anchor.is_some()
+                    && block.text.row(0).is_some_and(|s| s.trim().is_empty())
+            })
+            .map(|block| block.metadata.gutter[0].chunk[4].text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(blanks, ["+", " ", " ", " "]);
+        view.toggle_extraction(1).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn extraction_is_optional_reversible_and_page_independent() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let before_text = "function run(input) {\n  const résumé = input.map(row => {\n    const label = row.label.trim()\n    return format(label, row.id)\n  })\n  consume(résumé)\n}\n";
+    let after_text = "function run(input) {\n  const résumé = prepare(input)\n  consume(résumé)\n}\n\n/** Prepare labels. */\nfunction prepare(input) {\n  const label = row.label.trim()\n  return format(label, row.id)\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Javascript, before_text, after_text).await;
+    let projection = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements();
+    let options = DiffViewOptions {
+        tree_sitter_diff: true,
+        ..Default::default()
+    };
+    let mut view = projection.reconfigure(options).unwrap();
+    let mut pages = Vec::new();
+    while view.more() {
+        let start = view.retained_source_rows();
+        view.demand(ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let (overlap, blocks) = view.render_from("source", start, |_, _| Ok(())).unwrap();
+        pages.truncate(pages.len() - overlap);
+        pages.extend(blocks);
+    }
+    let frame = source_frame(&view);
+    assert_eq!(
+        pages.iter().map(|b| &b.id).collect::<Vec<_>>(),
+        frame.iter().map(|b| &b.id).collect::<Vec<_>>()
+    );
+    let call = frame
+        .iter()
+        .find(|b| b.metadata.extraction_target.is_some())
+        .unwrap();
+    let marker = call
+        .metadata
+        .gutter
+        .iter()
+        .find(|g| g.chunk[0].text == "<inline>")
+        .unwrap();
+    let group = frame
+        .windows(3)
+        .find(|blocks| blocks[1].text.row(0) == Some("/** Prepare labels. */"))
+        .unwrap();
+    assert_eq!(group[0].text.row(0), Some("↳ extracted from L2–5"));
+    assert_eq!(group[2].text.row(0), Some("function prepare(input) {"));
+    assert_eq!(
+        call.metadata.extraction_target.as_ref().unwrap().block,
+        group[2].id
+    );
+    let origin = group[0].metadata.extraction_target.as_ref().unwrap();
+    assert_eq!(origin.block, call.id);
+    assert_eq!(origin.position, marker.position);
+    assert_eq!(marker.position.column, "  const résumé = ".len());
+    assert_eq!(call.text.row(0), after_text.lines().nth(1));
+    let contains_original = |view: &SourceDiffProjection| {
+        source_frame(view)
+            .iter()
+            .any(|b| b.text.row(0) == before_text.lines().nth(1))
+    };
+    assert!(!contains_original(&view));
+    assert!(view.toggle_extraction(2).is_err());
+    view.toggle_extraction(1).unwrap();
+    assert!(contains_original(&view));
+    let mut restored = projection.reconfigure(options).unwrap();
+    restored.restore_expansion(view.expansion_state());
+    while restored.more() {
+        restored.demand(Default::default()).unwrap();
+    }
+    assert!(contains_original(&restored));
+    view.toggle_extraction(1).unwrap();
+    for options in [
+        DiffViewOptions {
+            disable_extractions: true,
+            ..options
+        },
+        DiffViewOptions::default(),
+    ] {
+        let mut off = view.reconfigure(options).unwrap();
+        while off.more() {
+            off.demand(Default::default()).unwrap();
+        }
+        if options.tree_sitter_diff {
+            assert!(contains_original(&off));
+        } else {
+            // Line matching may already coalesce the two declaration lines.
+            let mut ordinary = projection.reconfigure(options).unwrap();
+            while ordinary.more() {
+                ordinary.demand(Default::default()).unwrap();
+            }
+            assert_eq!(source_frame(&off), source_frame(&ordinary));
+        }
+        assert!(off.toggle_extraction(1).is_err());
+        assert!(
+            source_frame(&off)
+                .iter()
+                .all(|b| b.metadata.extraction_target.is_none())
+        );
+    }
+}
+
+#[tokio::test]
 async fn structural_collapse_separates_deleted_properties_from_the_separator() {
     use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
     let old = "events.push({\n  id,\n  name,\n  trackingNumber,\n})\n";
@@ -61,6 +206,7 @@ async fn structural_details_survive_semantic_visibility_and_context_changes() {
                         compact_context,
                         tree_sitter_diff: true,
                         hide_delimiter_changes: false,
+                        disable_extractions: false,
                     })
                     .unwrap();
                 view.demand(ChunkLimits::default()).unwrap();
@@ -1304,9 +1450,16 @@ async fn structural_destructuring_preserves_identifiers_in_the_result() {
         .as_ref()
         .unwrap()
         .iter()
-        .map(|part| part.text.as_str())
+        .map(|part| (part.text.as_str(), part.column))
         .collect();
-    assert_eq!(deleted, ["entry", "entry.", "entry."]);
+    assert_eq!(
+        deleted,
+        [
+            ("entry", new.find('{').unwrap()),
+            ("entry.", new.rfind("warehouse").unwrap()),
+            ("entry.", new.rfind("trackingNumber").unwrap()),
+        ]
+    );
     let added: Vec<_> = rows[1]
         .spans
         .iter()
@@ -1351,6 +1504,141 @@ async fn delimiter_substitutions_are_quiet_but_operator_substitutions_are_modifi
         row("const ready = count < 1").metadata.gutter[0].chunk[4].text,
         "~"
     );
+}
+
+#[tokio::test]
+async fn rust_closure_reflow_preserves_a_unicode_binding_suffix() {
+    let short = "let précédent_pickup = slots.fold(now, |latest, slot| latest.max(slot.date));\n";
+    let long = "let final_pickup = slots.fold(now, |latest, slot| {\n    let pickup = calendar.lookup(slot);\n    latest.max(pickup.cutoff)\n});\n";
+    let frame = inline_frame(SyntaxLanguage::Rust, short, long).await;
+    let first = frame
+        .iter()
+        .find(|b| b.text.row(0) == long.lines().next())
+        .unwrap();
+    assert_eq!(first.metadata.gutter[0].chunk[4].text, "~");
+    assert_eq!(first.metadata.gutter[1].chunk[0].text, "précédent");
+    assert_eq!(first.metadata.gutter[1].position.column, 4);
+    assert!(
+        first
+            .metadata
+            .visible_decoration
+            .iter()
+            .any(|mark| mark.capture == "ForgeInlineAddBg"
+                && mark.range.start.column == 4
+                && mark.range.end.column == 9)
+    );
+    assert!(!frame.iter().any(|b| b.text.row(0) == short.lines().next()));
+}
+
+#[tokio::test]
+async fn multiline_substitutions_and_ambiguous_callback_renames_keep_both_sources() {
+    let long =
+        "const finalPickup = slots.reduce((a, b) => {\n  return Math.max(a, b.cutoff)\n}, now)\n";
+    for old in [
+        "const finalPickup = slots.reduce((x, y) => {\n  return Math.max(x, y.date)\n}, yesterday)\n",
+        "const lastPickup = slots.reduce((a, b) => Math.max(a, b.date), now)\nconst firstPickup = slots.reduce((a, b) => Math.min(a, b.date), now)\n",
+        "const lastPickup = slots.reduce((x, y) => Math.max(x, y.date), now)\n",
+    ] {
+        let frame = inline_frame(SyntaxLanguage::Typescript, old, long).await;
+        assert!(
+            frame
+                .iter()
+                .any(|block| block.text.row(0) == old.lines().next()),
+            "{old}"
+        );
+        assert!(
+            frame
+                .iter()
+                .any(|block| block.text.row(0) == long.lines().next())
+        );
+    }
+}
+
+#[tokio::test]
+async fn renamed_reducer_distributes_single_line_changes_across_new_rows() {
+    let short = "const lastPickup = plan.slots.reduce((latest, slot) => Math.max(latest, Date.parse(slot.date)), now)\n";
+    let long = "const finalPickup = plan.slots.reduce((latest, slot) => {\n  const pickup = CarrierCalendar.pickup(slot.date, slot.cutoffHour, request.service)\n  return Math.max(latest, pickup.cutoff)\n}, now)\n";
+    for (old, new) in [(short, long), (long, short)] {
+        let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+        let mut actual = Vec::new();
+        for block in &frame {
+            let Some(text) = block.text.row(0) else {
+                continue;
+            };
+            let Some(gutter) = block.metadata.gutter.first() else {
+                continue;
+            };
+            let removed = block
+                .metadata
+                .gutter
+                .iter()
+                .filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
+                .map(|g| g.chunk[0].text.as_str())
+                .collect::<Vec<_>>();
+            let added = block
+                .metadata
+                .visible_decoration
+                .iter()
+                .filter(|m| m.capture == "ForgeInlineAddBg")
+                .map(|m| &text[m.range.start.column..m.range.end.column])
+                .collect::<Vec<_>>();
+            actual.push((text, gutter.chunk[4].text.as_str(), removed, added));
+        }
+        let parts = long.lines().collect::<Vec<_>>();
+        if old == short {
+            assert_eq!(
+                actual,
+                vec![
+                    (parts[0], "~", vec!["last"], vec!["final", "{"]),
+                    (parts[1], "+", vec![], vec![]),
+                    (
+                        parts[2],
+                        "~",
+                        vec!["Date.parse(slot.date)"],
+                        vec!["return", "pickup.cutoff"]
+                    ),
+                    (parts[3], " ", vec![], vec!["}"]),
+                ]
+            );
+        } else {
+            assert_eq!(
+                actual,
+                vec![
+                    (parts[1], "-", vec![], vec![]),
+                    (
+                        short.trim(),
+                        "~",
+                        vec!["final", "{", "return", "pickup.cutoff", "}"],
+                        vec!["last", "Date.parse(slot.date)"]
+                    ),
+                ]
+            );
+        }
+    }
+}
+
+async fn inline_frame(
+    language: SyntaxLanguage,
+    old: &str,
+    new: &str,
+) -> Vec<forge_buffer::block::BufferBlock> {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let (diff, before, after) = analysis(language, old, new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements()
+        .reconfigure(DiffViewOptions {
+            tree_sitter_diff: true,
+            ..Default::default()
+        })
+        .unwrap();
+    while view.more() {
+        view.demand(ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    source_frame(&view)
 }
 
 #[tokio::test]

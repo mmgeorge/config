@@ -71,6 +71,32 @@ impl ChangeSelection {
         }
     }
 
+    /// Resolve collapsed extractions only for staging, after validating the
+    /// displayed selection. Both edits were proved exclusive to the link.
+    pub fn include_extractions(&mut self, source: &SelectedSource) {
+        if self.whole || source.extractions.is_empty() {
+            return;
+        }
+        let Some(analysis) = source.analysis.as_ref() else {
+            return;
+        };
+        for edits in &source.extractions {
+            if edits.iter().any(|id| self.hunk.contains_key(id)) {
+                self.include(edits, None);
+            } else if edits.iter().any(|id| self.line.contains_key(id)) {
+                for hunk in analysis.hunks().iter().filter(|h| edits.contains(&h.id)) {
+                    let selected = self.line.entry(hunk.id).or_default();
+                    for line in hunk.old_lines.clone() {
+                        selected.include(forge_syntax::source::SourceSide::Old, line);
+                    }
+                    for line in hunk.new_lines.clone() {
+                        selected.include(forge_syntax::source::SourceSide::New, line);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn requires_comparison(&self, visibility: DiffVisibility) -> bool {
         if self.whole {
             return visibility == DiffVisibility::Public;
@@ -138,6 +164,7 @@ impl ChangeSelection {
 
 #[derive(Clone)]
 pub(crate) struct SelectedSource {
+    extractions: Vec<[RawHunkId; 2]>,
     pub(crate) observed: ObservedPath,
     pub(crate) section: StatusSection,
     pub(crate) analysis: Option<AnalysisHandle>,
@@ -285,6 +312,11 @@ impl SelectedSource {
                         .collect()
                 })
                 .unwrap_or_default(),
+            extractions: file
+                .source_view
+                .iter()
+                .flat_map(|view| view.collapsed_extractions().map(|link| link.edits))
+                .collect(),
             changed_row: Arc::clone(&file.changed_row),
             row_group: Arc::clone(&file.row_group),
             hunk: Arc::clone(&file.hunk),

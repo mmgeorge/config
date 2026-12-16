@@ -15,6 +15,266 @@ use forge_syntax::workers::WorkBudget;
 use forge_syntax::workers::WorkPriority;
 use std::collections::HashMap;
 
+async fn extraction_links(
+    language: SyntaxLanguage,
+    old: &str,
+    new: &str,
+) -> Vec<forge_diff::extraction::Extraction> {
+    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    let source = sources(old, new);
+    let (before, after) = syntax(&engine.source_analysis(), &source, language).await;
+    let diff = engine
+        .compare_with_syntax(
+            source,
+            Some(before.clone()),
+            Some(after.clone()),
+            WorkPriority::Visible,
+        )
+        .await
+        .unwrap();
+    forge_diff::extraction::detect(&diff, &before, &after)
+}
+
+#[tokio::test]
+async fn rust_extractions_resolve_receivers_and_reject_lookalikes() {
+    let old = r#"fn dispatch(current: &Order) {
+    let total = {
+        let count = current.items.len();
+        let limit = current.capacity();
+        count > limit
+    };
+    use_value(total);
+}
+"#;
+    let new = r#"fn dispatch(current: &Order) {
+    let total = calculate(current);
+    use_value(total);
+}
+
+fn calculate(order: &Order) -> bool {
+    let count = order.items.len();
+    let limit = order.capacity();
+    count >= limit
+}
+"#;
+    let wrap = |text: &str| {
+        format!(
+            "impl Service {{\n{}}}\n",
+            text.replace("dispatch(", "dispatch(&self, ")
+                .replace("fn calculate(", "fn calculate(&self, ")
+                .replace("= calculate(", "= self.calculate(")
+        )
+    };
+    for (left, right) in [
+        (old.to_string(), new.to_string()),
+        (wrap(old), wrap(new)),
+        (
+            wrap(old),
+            wrap(new)
+                .replace("self.calculate", "Self::calculate")
+                .replace("fn calculate(&self, ", "fn calculate("),
+        ),
+        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n")),
+    ] {
+        let links = extraction_links(SyntaxLanguage::Rust, &left, &right).await;
+        assert_eq!(links.len(), 1, "{right}");
+        let link = &links[0];
+        let renamed = &link.moved[&(link.destination.start + 1)];
+        assert_eq!(renamed.inline.as_ref().unwrap()[0].text, "current");
+        assert!(
+            !link.moved[&(link.destination.start + 3)].spans.is_empty(),
+            "operator edit must remain visible"
+        );
+    }
+    for right in [
+        wrap(new).replace("self.calculate", "other.calculate"),
+        wrap(new).replace("fn calculate", "}\nimpl Other {\nfn calculate"),
+        wrap(new).replace("let total =", "let mut total ="),
+        wrap(new).replace("self.calculate(current)", "self.calculate()"),
+        wrap(new).replace("fn calculate", "fn unrelated() {}\nfn calculate"),
+    ] {
+        assert!(
+            extraction_links(SyntaxLanguage::Rust, &wrap(old), &right)
+                .await
+                .is_empty(),
+            "{right}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn extraction_rejects_shared_names_without_matching_operations() {
+    let old = "function run(data) {\n  const output = data.map(item => {\n    const price = item.price + item.fee\n    return normalize(price, item.currency)\n  })\n  use(output)\n}\n";
+    let new = "function run(data) {\n  const output = convert(data)\n  use(output)\n}\nfunction convert(data) {\n  const price = item(price, item, fee)\n  return [normalize, price, item, currency]\n}\n";
+    assert!(
+        extraction_links(SyntaxLanguage::Javascript, old, new)
+            .await
+            .is_empty()
+    );
+    let original = "function run(data) {\n  const output = data.map(item => {\n    const price = item.cost()\n    const tax = item.tax()\n    return price + tax\n  })\n  use(output)\n}\n";
+    let replacement = "function run(data) {\n  const output = convert(data)\n  use(output)\n}\nfunction convert(data) {\n  const price = item.reset()\n  const tax = item.remove()\n  return price * tax\n}\n";
+    assert!(
+        extraction_links(SyntaxLanguage::Javascript, original, replacement)
+            .await
+            .is_empty(),
+        "shared declaration prefixes are insufficient"
+    );
+    let shadow = "function run(data) {\n  const convert = factory()\n  const output = convert(data)\n  use(output)\n}\nfunction convert(data) {\n  const price = item.cost()\n  const tax = item.tax()\n  return price + tax\n}\n";
+    assert!(
+        extraction_links(SyntaxLanguage::Javascript, original, shadow)
+            .await
+            .is_empty(),
+        "local binding shadows the helper"
+    );
+}
+
+#[tokio::test]
+async fn extraction_requires_a_unique_new_helper_and_shared_body() {
+    let old = r#"export class Service {
+  dispatch() {
+    if (!ready) return current
+
+    // Validate the request.
+    const values = waiting.map((item) => {
+      const slot = current.slots.find(entry => entry.id === item.id)
+      if (!slot) throw new Error("Missing slot")
+      if (slot.date > clock.today(now)) {
+        throw new Error("Too early")
+      }
+      return { orderId: id, warehouse: item.warehouse, date: slot.date }
+    })
+    consume(values)
+  }
+}
+"#;
+    let new = r#"export class Service {
+  dispatch() {
+    if (!ready) {
+      return current
+    }
+
+    const values = this.prepare(current, waiting, now)
+
+    consume(values)
+  }
+
+  /** Validate the slots. */
+  private prepare(order: Order, waiting: Item[], now: number) {
+    const result = []
+    const today = clock.today(now)
+    for (const item of waiting) {
+      const slot = order.slots.find(entry => entry.id === item.id)
+      if (!slot) {
+        throw new Error("Missing slot")
+      }
+      if (slot.date > today) {
+        throw new Error("Too early")
+      }
+      result.push({
+        orderId: order.id,
+        warehouse: item.warehouse,
+        date: slot.date,
+      })
+    }
+    return result
+  }
+}
+"#;
+    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    for (before_text, after_text, expected) in [
+        (old.to_owned(), new.to_owned(), true),
+        (
+            old.to_owned(),
+            new.replace("this.prepare(", "external.prepare("),
+            false,
+        ),
+        (
+            old.to_owned(),
+            new.replace(
+                "  private prepare",
+                "  private prepare() {}\n  private prepare",
+            ),
+            false,
+        ),
+        (
+            old.replace("  dispatch()", "  private prepare() {}\n  dispatch()"),
+            new.to_owned(),
+            false,
+        ),
+        (
+            old.to_owned(),
+            format!(
+                "{}    return calculate(order, waiting)\n  }}\n}}\n",
+                new.split("    const result").next().unwrap()
+            ),
+            false,
+        ),
+    ] {
+        let source = sources(&before_text, &after_text);
+        let (before, after) = syntax(
+            &engine.source_analysis(),
+            &source,
+            SyntaxLanguage::Typescript,
+        )
+        .await;
+        let diff = engine
+            .compare_with_syntax(
+                source,
+                Some(before.clone()),
+                Some(after.clone()),
+                WorkPriority::Visible,
+            )
+            .await
+            .unwrap();
+        let links = forge_diff::extraction::detect(&diff, &before, &after);
+        assert_eq!(
+            links.len(),
+            usize::from(expected),
+            "{:?}",
+            diff.hunks()
+                .iter()
+                .map(|h| (&h.old_lines, &h.new_lines))
+                .collect::<Vec<_>>()
+        );
+        if expected {
+            let link = &links[0];
+            assert_eq!(link.original, 5..13);
+            assert_eq!(link.call, 6);
+            assert_eq!(link.destination, 12..31);
+            assert_eq!(link.moved[&16].inline.as_ref().unwrap()[0].text, "current");
+            assert_eq!(
+                link.moved[&18].structural.as_ref().unwrap().change,
+                forge_diff::structural::Change::Preserved
+            );
+            assert_eq!(
+                link.moved[&19],
+                forge_diff::intraline::LineComparison::default(),
+                "new brace around preserved throw uses ordinary delimiter emphasis"
+            );
+            assert_eq!(
+                link.moved[&22].counterpart,
+                Some(10),
+                "preserved closing brace follows its original guard"
+            );
+            assert!(
+                !link.moved.contains_key(&27),
+                "new push owns its closing delimiters"
+            );
+            assert!(!link.moved.contains_key(&13));
+            assert!(
+                link.moved[&24].inline.as_ref().unwrap().is_empty(),
+                "do not repeat the old object on a new property"
+            );
+            assert!(!link.moved[&24].spans.is_empty(), "order.id is qualified");
+            assert_eq!(
+                link.moved[&25].counterpart, None,
+                "print an old line once even when split"
+            );
+            assert!(link.moved[&25].inline.as_ref().unwrap().is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn syntax_alignment_precedes_blank_lines_and_round_trips_both_sources() {
     let old = "function dispatch() {\r\n  if (!ready) return current\r\n\r\n  // validate\r\n  const handoffs = waiting.map((shipment) => {\r\n    return shipment.id\r\n  })\r\n  use(handoffs)\r\n}\r\n";

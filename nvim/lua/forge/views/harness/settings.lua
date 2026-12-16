@@ -64,6 +64,7 @@ local configuration_field_description = {
   ["exchange-timestamps"] = "Show when each exchange started above its prompt.",
   ["sticky-prompt"] = "Keep the opening prompt visible when you scroll past it.",
   ["tree-sitter-diff"] = "Default for new Status views. Match syntax across lines in Full and Semantic bodies. Disable to review formatting line by line.",
+  ["diff-extractions"] = "Compare extracted code at its new helper in new Tree-sitter Status views. Expand the call to see the original.",
   ["diff-delimiters"] = "Highlight delimiter-only changes in new Status views. Turning this off keeps the rows and staging targets.",
   ["logging"] = "Select None, Error, Warn, Info, or Trace. Info records major operations without verbose instrumentation.",
 }
@@ -674,6 +675,9 @@ function M.open(state, host, resume_state, defaults)
       elseif id == "diff-delimiters" then
         local preferences = require("forge.shared.diff_preferences")
         if preferences.set_delimiters(not preferences.delimiters()) then picker.update(build_spec()) end
+      elseif id == "diff-extractions" then
+        local preferences = require("forge.shared.diff_preferences")
+        if preferences.set_extractions(not preferences.extractions()) then picker.update(build_spec()) end
       elseif id == "logging" then
         return_state = picker.capture_state()
         select_log_level(session_id, status, host, reopen)
@@ -974,6 +978,9 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("system", "diff-delimiters", "Display", "Highlight diff delimiters", {
               field("diff-delimiters", "toggle", require("forge.shared.diff_preferences").delimiters(), "Enabled"),
+            }),
+            row("system", "diff-extractions", "Display", "Detect extractions", {
+              field("diff-extractions", "toggle", require("forge.shared.diff_preferences").extractions(), "Enabled"),
             }),
             row("system", "logging", "Debug", "Logging", {
               field("logging", "action", status.level, "Level"),

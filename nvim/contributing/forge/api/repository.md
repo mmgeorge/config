@@ -120,11 +120,20 @@ Open or operate on a native repository-status document.
 
 `open`, `local` and `comparison` accept an optional `diff_view` containing
 `presentation`, `visibility` and optional booleans `compact_context`,
-`tree_sitter_diff` and `hide_delimiter_changes`. Missing booleans default
+`tree_sitter_diff`, `hide_delimiter_changes` and `disable_extractions`. Missing booleans default
 to false. The editor supplies its display preferences at open. Hiding
 delimiter emphasis preserves hunk and row identities. The `diff_view` operation accepts
 `toggle_tree_sitter_diff` as an input action and publishes the resulting
 options and refreshed bodies for the owner and linked comparisons.
+
+In Full / All, `metadata.extraction_target` holds a block ID and text position
+in the same file generation. The call links to the helper signature. The label
+links back to the call expression or the first expanded source line.
+The destination may arrive on a later page.
+Send `source_section` with action `toggle_extraction` and the captured call
+position to expand or collapse the original. The host checks the body revision
+and returns a body delivery. Stage and unstage expand a collapsed link to both
+raw edits. Expanding the original restores independent selection.
 
 Use [expand_gap](operation-schemas.md#repositorystatusdocument--statusrequest--expand_gap)
 to reveal context in a loaded file without issuing a repository write.

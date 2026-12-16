@@ -1212,6 +1212,11 @@ impl StatusService {
         } else if ordered.is_none() {
             version.select(&input.location, SelectionUnit::DisplayedHunk, &mut selected)?;
         }
+        if matches!(input.action.as_str(), "stage" | "unstage") {
+            for (id, selection) in &mut selected {
+                selection.include_extractions(&version.file[id]);
+            }
+        }
         // Collapsed whole-file actions need only a Git pathspec. Check attributes
         // when an action would capture, classify or reuse content for prediction.
         let paths: Vec<_> = selected

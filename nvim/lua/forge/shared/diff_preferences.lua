@@ -7,6 +7,17 @@ local function path()
 end
 
 ---@return boolean
+function M.extractions()
+  return vim.uv.fs_stat(markers.path("display", "diff-extractions") .. ".disabled") == nil
+end
+
+---@param enabled boolean
+---@return boolean
+function M.set_extractions(enabled)
+  return markers.set(markers.path("display", "diff-extractions"), "disabled", not enabled)
+end
+
+---@return boolean
 function M.structural()
   return vim.uv.fs_stat(path() .. ".disabled") == nil
 end

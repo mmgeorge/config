@@ -412,6 +412,15 @@ use normal reconciliation. None of these display shortcuts authorize a write.
 
 Staging an already-staged selection, or unstaging an already-unstaged selection, completes without a write or an error. Inventory refreshes retain bounded selection history. Queued whole-file Ignore and Unignore actions can cross an unrelated revision change only after validating every original file's identity, section, source generation, and observed source. Section selections retain their original membership; newly appearing files are not added. Hunk selections and Discard keep their stricter revision checks.
 
+The editor reads the default-on **Detect extractions** preference when
+opening Status and BranchDiff. Enter toggles the original block on a linked
+call. Enter or `.` on the extraction label follows its return link.
+Navigation requests missing pages while the same origin, generation,
+window and cursor remain current. A selection snapshot retains the raw hunk
+pairs for collapsed calls. After validating the selected rows, stage and
+unstage include both raw edits for each touched pair. Expanding the call
+removes this coupling. Other actions retain ordinary selection rules.
+
 For Visual stage and unstage, Lua submits each selected visible body row. The
 captured body maps changed rows to a raw hunk and a line on its old or new side.
 

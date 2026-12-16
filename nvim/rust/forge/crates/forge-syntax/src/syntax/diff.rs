@@ -11,6 +11,8 @@ pub struct DiffToken<'a> {
     pub kind: Option<u16>,
     /// Keep a call's arguments inside their own initializer when its target changes.
     pub initializer_call: Option<&'a str>,
+    /// Distinguish delimiters belonging to different nested expressions.
+    pub punctuation_owner: Option<&'a str>,
     pub text: &'a str,
     pub row: usize,
     pub columns: Range<usize>,
@@ -19,6 +21,8 @@ pub struct DiffToken<'a> {
 pub struct DiffUnit<'a> {
     pub kind: u16,
     pub subject: &'a str,
+    /// A callback's enclosing call and parameter list survive a binding rename.
+    pub callback: Option<(&'a str, &'a str)>,
     pub lines: Range<usize>,
     pub tokens: Vec<DiffToken<'a>>,
 }
@@ -125,7 +129,7 @@ impl ParsedSource {
             .then_some((start.row, start.column)..(end.row, end.column))
     }
 
-    fn statement_lines(&self, node: Node<'_>) -> Option<Range<usize>> {
+    pub(super) fn statement_lines(&self, node: Node<'_>) -> Option<Range<usize>> {
         let first = node.start_position();
         let last = node.end_position();
         (!node.has_error()
@@ -217,6 +221,8 @@ impl ParsedSource {
                                 | "shorthand_property_identifier_pattern"
                         ))
                         .then(|| item.kind_id()),
+                        punctuation_owner: punctuation_owner(item)
+                            .map(|owner| &source[owner.byte_range()]),
                         initializer_call: initializer.as_ref().and_then(|(range, target)| {
                             range.contains(&item.start_byte()).then_some(*target)
                         }),
@@ -237,6 +243,7 @@ impl ParsedSource {
             units.push(DiffUnit {
                 kind: node.kind_id(),
                 subject,
+                callback: callback(node, source),
                 lines: first..end,
                 tokens,
             });
@@ -244,6 +251,48 @@ impl ParsedSource {
         }
         Some(units)
     }
+}
+
+fn punctuation_owner(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "." => node
+            .parent()?
+            .child_by_field_name("property")
+            .or_else(|| node.parent()?.child_by_field_name("field")),
+        "(" | ")" if node.parent()?.kind() == "arguments" => {
+            node.parent()?.parent()?.child_by_field_name("function")
+        }
+        _ => None,
+    }
+}
+
+fn callback<'a>(node: Node<'_>, source: &'a str) -> Option<(&'a str, &'a str)> {
+    let declaration = binding(node)?;
+    let name = subject(declaration)?;
+    if name.kind() != "identifier" {
+        return None;
+    }
+    let call = declaration.child_by_field_name("value")?;
+    let function = call.child_by_field_name("function")?;
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let mut callbacks = arguments.named_children(&mut cursor).filter(|child| {
+        matches!(
+            child.kind(),
+            "arrow_function" | "closure_expression" | "function_expression"
+        )
+    });
+    let callback = callbacks.next()?;
+    if callbacks.next().is_some() {
+        return None;
+    }
+    let parameters = callback
+        .child_by_field_name("parameters")
+        .or_else(|| callback.child_by_field_name("parameter"))?;
+    Some((
+        &source[function.byte_range()],
+        &source[parameters.byte_range()],
+    ))
 }
 
 fn binding(mut node: Node<'_>) -> Option<Node<'_>> {

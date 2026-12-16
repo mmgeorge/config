@@ -388,6 +388,7 @@ local M = {}
 ---@field transcript_exchange? string
 ---@field diff_question_anchor? string
 ---@field diff_question_file? string
+---@field extraction_target? ForgeGithubBlockAnchor
 ---@field source_anchor? ForgeGithubSourceAnchor
 ---@field status? ForgeGithubStatusPresentation
 ---@field node? ForgeGithubNodeState
@@ -904,6 +905,7 @@ local M = {}
 ---@class ForgeGithubDiffViewOptions
 ---@field compact_context? boolean
 ---@field tree_sitter_diff? boolean
+---@field disable_extractions? boolean
 ---@field hide_delimiter_changes? boolean
 ---@field visibility 'all'|'public'
 ---@field presentation ForgeGithubDiffPresentation

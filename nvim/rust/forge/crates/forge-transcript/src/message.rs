@@ -772,6 +772,7 @@ pub fn project(
             diff_question_anchor: metadata.diff_question_anchor.clone(),
             diff_question_file: metadata.diff_question_file.clone(),
             source_anchor: metadata.source_anchor.clone(),
+            extraction_target: metadata.extraction_target.clone(),
             status: metadata.status.clone(),
             node: Some(node),
             content_node: metadata.content_node.clone(),

@@ -9,7 +9,7 @@ use forge_buffer::{
     ContractError,
     block::{
         BlockAnchor, BlockMetadata, BufferBlock, DeferredSection, DiffGap, FoldRange, GapExpansion,
-        SourceAnchor, TextPosition,
+        SourceAnchor, TextChunk, TextPosition,
     },
     identity::{BlockId, FoldId},
     text::BufferText,
@@ -24,6 +24,7 @@ use forge_diff::cache::AnalysisHandle;
 use forge_diff::display::{
     ChunkLimits, DisplayGap, DisplayHunk, DisplayRow, DisplaySource, DisplayState,
 };
+use forge_diff::extraction::{Extraction, detect};
 use forge_diff::semantic_view::{SourceComparison, SourceDeclarationNode};
 use forge_diff::visibility::DiffVisibility;
 use forge_syntax::source::SourceSide;
@@ -42,6 +43,7 @@ pub enum SourceDiffElement<'source> {
 pub struct SourceDiffProjection {
     diff: AnalysisHandle,
     inline_replacements: bool,
+    extractions: Arc<std::sync::OnceLock<Vec<Extraction>>>,
     old_syntax: Option<HighlightedSource>,
     new_syntax: Option<HighlightedSource>,
     comparison: Option<Arc<SourceComparison>>,
@@ -55,6 +57,7 @@ pub struct SourceDiffProjection {
     collapsed: Arc<BTreeSet<String>>,
     expansion_quota: Arc<std::collections::BTreeMap<String, usize>>,
     gaps: Arc<BTreeMap<String, GapExtent>>,
+    expanded_calls: Arc<BTreeSet<usize>>,
     semantic_prepared: bool,
     alternate: Option<SourceVisibilityCache>,
 }
@@ -66,6 +69,7 @@ pub struct SourceExpansionState {
     declaration: Arc<std::collections::BTreeMap<String, usize>>,
     source: Option<String>,
     gaps: Arc<BTreeMap<String, GapExtent>>,
+    expanded_calls: Arc<BTreeSet<usize>>,
 }
 
 #[derive(Clone)]
@@ -221,6 +225,8 @@ impl SourceDiffProjection {
             ))),
             diff,
             inline_replacements: false,
+            extractions: Default::default(),
+            expanded_calls: Default::default(),
             old_syntax,
             new_syntax,
             comparison: None,
@@ -453,7 +459,9 @@ impl SourceDiffProjection {
         SourceExpansionState {
             collapsed: self.collapsed.clone(),
             declaration: Arc::new(declaration),
-            source: (!self.gaps.is_empty()).then(|| self.navigation_scope("")),
+            expanded_calls: self.expanded_calls.clone(),
+            source: (!self.gaps.is_empty() || !self.expanded_calls.is_empty())
+                .then(|| self.navigation_scope("")),
             gaps: self.gaps.clone(),
         }
     }
@@ -467,6 +475,7 @@ impl SourceDiffProjection {
             .source
             .is_some_and(|source| source == self.navigation_scope(""))
         {
+            self.expanded_calls = state.expanded_calls;
             state.gaps
         } else {
             Default::default()
@@ -1126,6 +1135,39 @@ impl SourceDiffProjection {
         crate::source_filter::is_type_row(syntax.as_ref(), line)
     }
 
+    fn links(&self) -> &[Extraction] {
+        if !self.inline_replacements
+            || self.options.presentation != DiffPresentation::Full
+            || self.options.visibility != DiffVisibility::All
+            || !self.options.tree_sitter_diff
+            || self.options.disable_extractions
+        {
+            return &[];
+        }
+        self.extractions
+            .get_or_init(|| match (&self.old_syntax, &self.new_syntax) {
+                (Some(old), Some(new)) => detect(&self.diff, old, new),
+                _ => Vec::new(),
+            })
+    }
+
+    pub fn toggle_extraction(&mut self, line: usize) -> Result<(), ContractError> {
+        if !self.links().iter().any(|link| link.call == line) {
+            return Err(ContractError("extraction expired"));
+        }
+        let expanded = Arc::make_mut(&mut self.expanded_calls);
+        if !expanded.remove(&line) {
+            expanded.insert(line);
+        }
+        Ok(())
+    }
+
+    pub fn collapsed_extractions(&self) -> impl Iterator<Item = &Extraction> {
+        self.links()
+            .iter()
+            .filter(|link| !self.expanded_calls.contains(&link.call))
+    }
+
     fn render_page(
         &self,
         prefix: &str,
@@ -1140,6 +1182,7 @@ impl SourceDiffProjection {
         let mut block = Vec::new();
         let mut opening = None;
         let scope = owner.map_or(prefix, |owner| owner.0.as_str());
+        let links = self.links();
         let mut append = |row: &DisplayRow, gap: Option<DiffGap>| -> Result<(), ContractError> {
             let group = page
                 .cursor
@@ -1178,7 +1221,7 @@ impl SourceDiffProjection {
                 if self.presentation.indent > 0 {
                     bar.metadata.gutter[0].chunk.insert(
                         0,
-                        forge_buffer::block::TextChunk {
+                        TextChunk {
                             text: " ".repeat(self.presentation.indent),
                             capture: "ForgeDiffGap".into(),
                         },
@@ -1192,13 +1235,73 @@ impl SourceDiffProjection {
                 let new = row
                     .new_coordinate()
                     .map_or_else(|| "none".into(), |coordinate| coordinate.line.to_string());
+                if row.new_coordinate().is_none()
+                    && row.old_coordinate().is_some_and(|c| {
+                        links.iter().any(|link| {
+                            link.original.contains(&c.line)
+                                && !self.expanded_calls.contains(&link.call)
+                        })
+                    })
+                {
+                    return Ok(());
+                }
+                let line = row.new_coordinate().map(|c| c.line);
+                let call = links.iter().find(|link| Some(link.call) == line);
+                let helper = line
+                    .and_then(|line| links.iter().find(|link| link.destination.contains(&line)));
+                let comparison = call
+                    .filter(|link| !self.expanded_calls.contains(&link.call))
+                    .map(|link| &link.replacement)
+                    .or_else(|| helper?.moved.get(&line?));
+                // Keep the original coordinates for navigation, selection and writes.
+                let presentation = comparison.map(|comparison| DisplayRow {
+                    comparison: comparison.clone(),
+                    ..row.clone()
+                });
                 let mut rendered = presenter.rows(
                     BlockId(format!("{prefix}:source:{old}:{new}")),
-                    std::slice::from_ref(row),
+                    std::slice::from_ref(presentation.as_ref().unwrap_or(row)),
                     group,
                     self.old_syntax.as_ref(),
                     self.new_syntax.as_ref(),
                 )?;
+                if let Some(link) = call {
+                    rendered.metadata.extraction_target = Some(BlockAnchor {
+                        block: BlockId(format!("{prefix}:source:none:{}", link.destination.start)),
+                        position: TextPosition { row: 0, column: 0 },
+                    });
+                }
+                if let Some(link) = links.iter().find(|link| Some(link.heading) == line) {
+                    // The caption is searchable buffer text, with no Git target or source line.
+                    let mut label = crate::projection::header(
+                        BlockId(format!("{prefix}:extraction:{}", link.call)),
+                        vec![TextChunk {
+                            text: format!(
+                                "↳ extracted from L{}–{}",
+                                link.original.start + 1,
+                                link.original.end
+                            ),
+                            capture: "ForgeDiffExtraction".into(),
+                        }],
+                        self.presentation.indent + number_width(group) + 2,
+                    )?;
+                    label.metadata.layout = self.presentation.layout.clone();
+                    label.metadata.content_node = owner.cloned();
+                    label.metadata.decoration[0].range.end = TextPosition { row: 1, column: 0 };
+                    let (target, column) = if self.expanded_calls.contains(&link.call) {
+                        (format!("{prefix}:source:{}:none", link.original.start), 0)
+                    } else {
+                        (
+                            format!("{prefix}:source:none:{}", link.call),
+                            link.replacement.spans[0].start,
+                        )
+                    };
+                    label.metadata.extraction_target = Some(BlockAnchor {
+                        block: BlockId(target),
+                        position: TextPosition { row: 0, column },
+                    });
+                    block.push(label);
+                }
                 rendered.metadata.source_anchor = Some(SourceAnchor {
                     owner: navigation_scope.clone(),
                     before: row

@@ -61,6 +61,7 @@ end
 ---@field active boolean
 ---@field pending boolean
 ---@field pending_file? table<integer, boolean> Source headings with an outstanding file move.
+---@field extraction_jump? { window: integer, location: table, destination: ForgeGithubBlockAnchor, cursor: integer[] }
 ---@field pending_expansion? table<integer|string, integer>
 ---@field replacement? table
 ---@field deferred_updates? table[]
@@ -522,6 +523,18 @@ function M.flush_diff_controls(state)
 end
 
 ---@param state ForgeNativeStatus
+---@param window integer
+---@param location table
+---@param destination ForgeGithubBlockAnchor
+---@param revision integer
+local function reveal_extraction(state, window, location, destination, revision)
+  vim.cmd("normal! m'")
+  buffer.reveal_line(state.replica, window, vim.tbl_extend("force", location, {
+    block = destination.block, revision = revision, position = destination.position,
+  }), 0)
+end
+
+---@param state ForgeNativeStatus
 ---@return ForgeStatusInput|{commit: string, stash?: ForgeStashTarget, side?: string}|nil
 local function visible_demand(state)
   for window, view in pairs(state.view) do
@@ -535,6 +548,22 @@ local function visible_demand(state)
       view.sequence = view.sequence + 1
       return history.input(state.replica, { document = state.document, revision = state.replica.revision,
         view = view.id, sequence = view.sequence, action = "demand", location = { kind = "file", id = id } })
+    end
+    local jump = state.extraction_jump
+    if jump and jump.window == window then
+      local location = jump.location
+      local file = state.replica.file[location.file]
+      local origin = file and file.body and file.body.block[location.block]
+      state.extraction_jump = nil
+      if origin and vim.deep_equal(origin.metadata.extraction_target, jump.destination) and file.record.generation == location.generation
+        and window == vim.api.nvim_get_current_win() and vim.deep_equal(jump.cursor, vim.api.nvim_win_get_cursor(window)) then
+        if file.body.block[jump.destination.block] then
+          reveal_extraction(state, window, location, jump.destination, file.body.revision)
+        elseif not state.done[location.file] then
+          state.extraction_jump = jump
+          return file_demand(location.file)
+        end
+      end
     end
     for id, generation in pairs(state.pending_expansion or {}) do
       local model = state.replica.file[id]
@@ -1062,6 +1091,7 @@ function M.action(state, action, visual)
     input_to_handler_us = input_at and math.floor((action_started - input_at) / 1000) }, action_started)
   if not host_current(state) then notice(host_unavailable_message) return end
   state.navigation = nil
+  state.extraction_jump = nil
   if action == "ask" or action == "request_changes" then
     state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
     state.diff_questions.open(visual, action)
@@ -1069,9 +1099,29 @@ function M.action(state, action, visual)
   end
   local window = vim.api.nvim_get_current_win()
   if action == "discard" and drop_stashes(state, window, visual, true) then return end
-  if action == "open" and not visual then
+  if (action == "open" or action == "goto_extraction") and not visual then
     local cursor = vim.api.nvim_win_get_cursor(window)
     local located = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
+    local location = located and located.location
+    local file = location and location.kind == "body" and state.replica.file[location.file]
+    local origin = file and file.body and file.body.block[location.block]
+    local link = origin and origin.metadata.extraction_target
+    if type(link) == "table" then
+      if action == "goto_extraction" or not origin.metadata.source_anchor then
+        if file.body.block[link.block] then
+          reveal_extraction(state, window, location, link, file.body.revision)
+        else
+          state.extraction_jump = { window = window, location = location, destination = link, cursor = cursor }
+          M.demand(state)
+        end
+      else
+        source_control(state, view_for(state, window), location.block, "toggle_extraction")
+      end
+      return
+    elseif action == "goto_extraction" then
+      notice("No extracted helper on this line")
+      return
+    end
     if located and located.location and located.location.kind == "stash" then
       M.stash_action(state, "stash_activate", false)
       return
@@ -1492,6 +1542,7 @@ function M.open(options)
     toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
     toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
     toggle_context = function() M.toggle_diff(state, "toggle_context") end,
+    goto_extraction = function() M.action(state, "goto_extraction") end,
     toggle_tree_sitter_diff = function() M.toggle_diff(state, "toggle_tree_sitter_diff") end,
   }
   for _, action in ipairs({ "stash_activate", "stash_save", "stash_new", "stash_apply", "stash_pop", "stash_drop", "stash_restore" }) do
@@ -1615,9 +1666,10 @@ function M.open(options)
   local opening = { operation = "open", document = document, workspace = options.workspace or vim.fn.getcwd() }
   local preferences = require("forge.shared.diff_preferences")
   local structural, delimiters = preferences.structural(), preferences.delimiters()
-  if structural or not delimiters then
+  local extractions = preferences.extractions()
+  if structural or not delimiters or not extractions then
     opening.diff_view = { presentation = "full", visibility = "all", tree_sitter_diff = structural,
-      hide_delimiter_changes = not delimiters or nil }
+      hide_delimiter_changes = not delimiters or nil, disable_extractions = not extractions or nil }
   end
   if options.comparison then
     opening.operation = "comparison"

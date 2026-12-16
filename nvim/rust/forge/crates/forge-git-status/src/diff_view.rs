@@ -77,6 +77,7 @@ pub(crate) enum SourceViewChange {
     },
     Demand,
     Gap(GapExpansion),
+    Extraction(usize),
     Declaration {
         identity: String,
         expanded: bool,
@@ -338,6 +339,51 @@ impl StatusService {
 
     /// Resolve expansion from the captured native declaration target.
     pub async fn source_section(&self, input: StatusInput) -> Result<BodyDelivery> {
+        if input.action == "toggle_extraction" {
+            let crate::StatusLocation::Body { file, block, .. } = &input.location else {
+                crate::error::bail!("expected a call site in a file body");
+            };
+            let owner = self.get(&input.document)?;
+            let (work, line) = {
+                let mut document = owner.lock().await;
+                crate::service::resolve_position(&document, &input)?
+                    .context("call site target is missing")?;
+                let target = crate::protocol::file_target(*file);
+                let file = document
+                    .file
+                    .get(&target)
+                    .context("source file disappeared")?;
+                let row = file
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.block(block))
+                    .context("call site disappeared")?;
+                ensure!(
+                    row.metadata.extraction_target.is_some(),
+                    "expected an extracted call"
+                );
+                let line = row
+                    .metadata
+                    .source_anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.after.as_ref())
+                    .context("missing call site")?
+                    .start;
+                let work = SourcePreparation::capture(&document, target, file)?;
+                document.input.insert(input.view, input.sequence);
+                (work, line)
+            };
+            let prepared = self
+                .prepare_source_view(&input.document, work, SourceViewChange::Extraction(line))
+                .await?;
+            let mut document = owner.lock().await;
+            document._admission.check()?;
+            ensure!(
+                document.revision == input.revision && prepared.current(&document),
+                "extraction expansion was superseded"
+            );
+            return Ok(prepared.adopt(&mut document));
+        }
         let expanded = match input.action.as_str() {
             "source_expand" => true,
             "source_collapse" => false,
@@ -561,6 +607,7 @@ impl SourcePreparation {
                 projection.declaration(&identity, expanded, limits)?
             }
             SourceViewChange::Gap(gap) => projection.expand_gap(&gap)?,
+            SourceViewChange::Extraction(line) => projection.toggle_extraction(line)?,
         }
         while projection.options().presentation == DiffPresentation::Full
             && projection.retained_source_rows() < restored_rows

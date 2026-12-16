@@ -56,10 +56,26 @@ pub fn compare(
         if left.iter().filter(|b| same(b)).count() != 1 {
             continue;
         }
-        let mut candidates = right.iter().enumerate().filter(|(_, b)| same(b));
+        let renamed = !right.iter().any(same) && a.callback.is_some();
+        let same_call = |b: &DiffUnit<'_>| a.kind == b.kind && a.callback == b.callback;
+        if renamed && left.iter().filter(|b| same_call(b)).count() != 1 {
+            continue;
+        }
+        let mut candidates = right
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| if renamed { same_call(b) } else { same(b) });
         let Some((position, b)) = candidates.next() else {
             continue;
         };
+        if renamed
+            && ((a.lines.len() == 1) == (b.lines.len() == 1)
+                || left
+                    .iter()
+                    .any(|other| other.kind == b.kind && other.subject == b.subject))
+        {
+            continue;
+        }
         if candidates.next().is_some() || position < next {
             return None;
         }
@@ -135,32 +151,40 @@ fn mark_delimiters(
     }
 }
 
-fn project(
+fn project<'source>(
     before: &HighlightedSource,
     after: &HighlightedSource,
-    a: &DiffUnit<'_>,
-    b: &DiffUnit<'_>,
+    a: &DiffUnit<'source>,
+    b: &DiffUnit<'source>,
     old_rows: &mut [LineComparison],
     rows: &mut [LineComparison],
     remaining: &mut usize,
 ) -> Option<bool> {
+    let reflow = (a.lines.len() == 1) != (b.lines.len() == 1);
     let mut input = InternedInput::default();
-    input.update_before(
-        a.tokens
-            .iter()
-            .map(|token| (token.kind, token.text, token.initializer_call)),
-    );
-    input.update_after(
-        b.tokens
-            .iter()
-            .map(|token| (token.kind, token.text, token.initializer_call)),
-    );
+    let key = |token: &DiffToken<'source>| {
+        (
+            token.kind,
+            token.text,
+            token.initializer_call,
+            if reflow {
+                token.punctuation_owner
+            } else {
+                None
+            },
+        )
+    };
+    input.update_before(a.tokens.iter().map(key));
+    input.update_after(b.tokens.iter().map(key));
     let diff = Diff::compute(Algorithm::Histogram, &input);
     mark_delimiters(before, a, old_rows, |index| diff.is_removed(index));
     mark_delimiters(after, b, rows, |index| diff.is_added(index));
-    // Matching a statement determines its write range. It does not make a
-    // multiline replacement readable as a single row of virtual text.
+    // A single source line can distribute its edits across the opposite
+    // statement. Keep distinct initializer calls and two multiline bodies split.
+    let old_call = a.tokens.iter().find_map(|t| t.initializer_call);
+    let new_call = b.tokens.iter().find_map(|t| t.initializer_call);
     if (a.lines.len() > 1 || b.lines.len() > 1)
+        && (!reflow || old_call != new_call)
         && diff.hunks().any(|edit| {
             !edit.before.is_empty()
                 && !edit.after.is_empty()
@@ -200,6 +224,24 @@ fn project(
         mark(&b.tokens[previous..start]);
         previous = end;
         let deleted = &a.tokens[edit.before.start as usize..edit.before.end as usize];
+        if let ([old], [new]) = (deleted, &b.tokens[start..end])
+            && a.subject != b.subject
+            && old.text == a.subject
+            && new.text == b.subject
+            && old.kind.is_none()
+            && new.kind.is_none()
+            && let Some((removed, added)) = renamed_prefix(old.text, new.text)
+        {
+            *remaining = remaining.checked_sub(2)?;
+            let row = &mut rows[new.row - b.lines.start];
+            row.inline.get_or_insert_default().push(InlineRemoval {
+                column: new.columns.start,
+                text: removed.to_owned(),
+            });
+            row.spans
+                .push(new.columns.start..new.columns.start + added.len());
+            continue;
+        }
         for group in deleted.chunk_by(|left, right| left.row == right.row) {
             let first = group.first()?;
             let last = group.last()?;
@@ -215,7 +257,13 @@ fn project(
                 });
                 continue;
             }
+            // A removed prefix belongs after the separator's whitespace.
+            let prefix = a
+                .tokens
+                .get(edit.before.end as usize)
+                .is_some_and(|next| next.row == last.row && next.columns.start == last.columns.end);
             let (row, column) = if start == end
+                && !prefix
                 && start > 0
                 && edit.before.start > 0
                 && a.tokens[edit.before.start as usize - 1].row == first.row
@@ -270,4 +318,19 @@ fn project(
         });
     }
     Some(changed)
+}
+
+// Preserve a common identifier suffix only at a word boundary, never
+// an incidental shared last letter. Columns are UTF-8 byte offsets.
+fn renamed_prefix<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
+    let suffix = old
+        .char_indices()
+        .rev()
+        .zip(new.chars().rev())
+        .take_while(|((_, a), b)| a == b)
+        .filter(|((_, c), _)| c.is_uppercase() || *c == '_')
+        .map(|((index, _), _)| old.len() - index)
+        .last()?;
+    (suffix < old.len() && suffix < new.len())
+        .then(|| (&old[..old.len() - suffix], &new[..new.len() - suffix]))
 }

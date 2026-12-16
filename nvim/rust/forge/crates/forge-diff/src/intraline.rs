@@ -281,7 +281,7 @@ pub(crate) fn hunk_lines(
     ))
 }
 
-fn compare_tokens(
+pub(crate) fn compare_tokens(
     old: &str,
     new: &str,
     remaining_spans: &mut usize,

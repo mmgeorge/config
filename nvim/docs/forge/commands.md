@@ -845,11 +845,29 @@ Turn it off to hide emphasis on delimiter-only changes in new Status and
 BranchDiff views. The lines, hunk headings, counts and staging targets
 stay available even when the only change is a comma.
 
+**Detect extractions** starts on in the same settings. In Full / All with
+Tree-sitter enabled, Status and BranchDiff can recognize a multiline initializer
+that moved into a new helper in the same Rust, TypeScript, TSX or JavaScript file.
+A struck-through `<inline>` marks the old expression. Press `gd` on the call to
+jump to the helper. Forge compares the moved body there and highlights new
+statements as additions. A selectable label such as `↳ extracted from L144–153`
+appears above the helper and its documentation. Press `.` or Enter on the label
+to return to the call or the first line of the expanded original.
+
+**Stage and unstage include both edits while the call is collapsed**, even
+when you select a single line in the helper. Press Enter on the call to show the
+original above it and select the edits independently. Press Enter again on the
+call to collapse it. Turn off **Detect extractions** to open new views with the
+ordinary diff.
+
 Forge matches statements across line breaks and intervening blank lines.
 For example, when a return value changes from a call to a variable,
 Tree-sitter keeps `return` visible once and highlights the two values.
-Only single-line substitutions merge into a `~` row. Replacing a multiline
-callback with a call shows the old block and the new line separately. A reformatted
+When either version of a matched statement fits on one line, Forge can show
+edits inline across the new layout. For example, expanding a reducer can
+show the rename on the first row and the changed calculation on its own
+`~` row. Replacing a multiline
+callback with an unmatched call shows the old block and the new line separately. A reformatted
 call keeps its new layout, with green highlights on new tokens such as a
 trailing comma. Blank lines between additions or between deletions share
 their background. Other blank lines stay neutral. Braces around preserved code get
@@ -2546,7 +2564,7 @@ Both timeout settings show one value, such as `10m`. Enter opens an
 inline editor: Up/Down adjust the duration, Enter saves, and Esc cancels. Values
 step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
 The endpoints do not wrap.
-**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, Sticky prompt, Tree-sitter diff and Highlight diff delimiters under Display and Logging under Debug.
+**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, Sticky prompt, Tree-sitter diff, Highlight diff delimiters and Detect extractions under Display and Logging under Debug.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default. It records rate-limited slow UI and queue-edit diagnostics
 locally in `stdpath("cache")/forge/harness-perf.log`. Trace enables detailed

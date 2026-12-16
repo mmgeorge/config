@@ -4,6 +4,242 @@ mod restore_index;
 mod worktree;
 
 #[tokio::test]
+async fn rust_extraction_round_trips_both_hunks_and_rejects_stale_toggles() {
+    use forge_git::test_support::{git, stage_and_commit};
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let gap = "    keep();\n".repeat(16);
+    let old = format!(
+        "fn dispatch(order: &Order) {{\n    let total = {{\n        let count = order.items.len();\n        count > order.limit\n    }};\n    use_value(total);\n{gap}}}\n"
+    );
+    let only_call=old.replace("    let total = {\n        let count = order.items.len();\n        count > order.limit\n    };","    let total = calculate(order);");
+    let new = format!(
+        "{only_call}\nfn calculate(order: &Order) -> bool {{\n    let count = order.items.len();\n    count > order.limit\n}}\n"
+    );
+    fs::write(root.join("dispatch.rs"), &old).unwrap();
+    stage_and_commit(root, &["dispatch.rs"], "before");
+    fs::write(root.join("dispatch.rs"), &new).unwrap();
+    let id = DocumentId("rust-extraction".into());
+    service
+        .open_with_view(
+            id.clone(),
+            root.to_owned(),
+            forge_diff_view::view::DiffViewOptions {
+                tree_sitter_diff: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut sequence = 0;
+    for (action, expected) in [("stage", &new), ("unstage", &old), ("stage", &only_call)] {
+        let snapshot = service.snapshot(&id).await.unwrap();
+        let record = file(&snapshot, "dispatch.rs", None);
+        sequence += 1;
+        service
+            .demand(input(&snapshot, "dispatch.rs", sequence, "demand"))
+            .await
+            .unwrap();
+        let loaded = body(&service, &snapshot, record).await;
+        let call = loaded
+            .block
+            .iter()
+            .find(|b| b.metadata.extraction_target.is_some())
+            .expect("linked call");
+        let mut location = body_location(record, &loaded, call, 0);
+        if action == "unstage" {
+            let helper = loaded
+                .block
+                .iter()
+                .find(|b| {
+                    Some(&b.id)
+                        == call
+                            .metadata
+                            .extraction_target
+                            .as_ref()
+                            .map(|anchor| &anchor.block)
+                })
+                .unwrap();
+            location = body_location(record, &loaded, helper, 0);
+        }
+        if expected == &only_call {
+            sequence += 1;
+            service
+                .source_section(captured(
+                    &snapshot,
+                    location.clone(),
+                    sequence,
+                    "toggle_extraction",
+                ))
+                .await
+                .unwrap();
+            sequence += 1;
+            assert!(
+                service
+                    .source_section(captured(&snapshot, location, sequence, "toggle_extraction"))
+                    .await
+                    .is_err()
+            );
+            let expanded = body(&service, &snapshot, record).await;
+            let expanded_call = expanded.block.iter().find(|b| b.id == call.id).unwrap();
+            assert!(rows(&expanded).contains(&"    let total = {"));
+            location = body_location(record, &expanded, expanded_call, 0);
+        }
+        sequence += 1;
+        let forge_git_status::StatusAction::Accepted(_, ticket) = service
+            .act(captured(&snapshot, location, sequence, action), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected {action}")
+        };
+        ticket.finish().await.unwrap();
+        assert_eq!(git(root, &["show", ":dispatch.rs"]), expected.as_bytes());
+        assert_eq!(fs::read_to_string(root.join("dispatch.rs")).unwrap(), new);
+    }
+}
+const INLINE: &str = "class Service {\n  dispatch(current: Order, waiting: Item[]) {\n    const handoffs = waiting.map((shipment) => {\n      const slot = current.slots.find(entry => entry.id === shipment.id)\n      if (!slot) throw new Error('missing slot')\n      return shipment.id\n    })\n    return handoffs\n  }\n}\n";
+const EXTRACTED: &str = "class Service {\n  dispatch(current: Order, waiting: Item[]) {\n    const handoffs = this.prepareHandoffs(current, waiting)\n    return handoffs\n  }\n  private prepareHandoffs(order: Order, waiting: Item[]) {\n    const result = []\n    for (const shipment of waiting) {\n      const slot = order.slots.find(entry => entry.id === shipment.id)\n      if (!slot) throw new Error('missing slot')\n      result.push(shipment.id)\n    }\n    return result\n  }\n}\n";
+
+#[tokio::test]
+async fn extraction_expands_in_place_and_keeps_the_destination_comparison() {
+    use forge_git::test_support::stage_and_commit;
+    let (directory, service, _, _) = fixture().await;
+    let path = directory.path().join("order.ts");
+    fs::write(&path, INLINE).unwrap();
+    stage_and_commit(directory.path(), &["order.ts"], "inline");
+    fs::write(&path, format!("{EXTRACTED}const unrelated = 1\n")).unwrap();
+    let (snapshot, _) = service
+        .open_with_view(
+            DocumentId("extraction".into()),
+            directory.path().to_owned(),
+            forge_diff_view::view::DiffViewOptions {
+                tree_sitter_diff: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let record = file(&snapshot, "order.ts", None);
+    service
+        .demand(input(&snapshot, "order.ts", 1, "demand"))
+        .await
+        .unwrap();
+    for (sequence, expanded) in [(2, false), (3, true), (4, false)] {
+        let loaded = body(&service, &snapshot, record).await;
+        let call = loaded
+            .block
+            .iter()
+            .find(|b| b.text.row(0) == EXTRACTED.lines().nth(2))
+            .unwrap();
+        assert_eq!(
+            call.metadata
+                .gutter
+                .iter()
+                .any(|mark| mark.chunk[0].text == "<inline>"),
+            !expanded
+        );
+        assert_eq!(
+            rows(&loaded).contains(&INLINE.lines().nth(2).unwrap()),
+            expanded
+        );
+        let moved = loaded
+            .block
+            .iter()
+            .find(|b| b.text.row(0) == EXTRACTED.lines().nth(8))
+            .unwrap();
+        assert!(
+            moved
+                .metadata
+                .gutter
+                .iter()
+                .any(|mark| mark.chunk[0].text == "current")
+        );
+        assert_eq!(
+            call.metadata.gutter[0].chunk[4].text,
+            if expanded { "+" } else { "~" }
+        );
+        assert_eq!(moved.metadata.gutter[0].chunk[4].text, "~");
+        let pair = loaded
+            .block
+            .windows(2)
+            .find(|pair| {
+                Some(&pair[1].id)
+                    == call
+                        .metadata
+                        .extraction_target
+                        .as_ref()
+                        .map(|anchor| &anchor.block)
+            })
+            .unwrap();
+        let (label, helper) = (&pair[0], &pair[1]);
+        assert_eq!(helper.text.row(0), EXTRACTED.lines().nth(5));
+        assert_eq!(helper.metadata.gutter[0].chunk[4].text, "+");
+        assert_eq!(helper.metadata.gutter[0].chunk.len(), 6);
+        assert_eq!(label.text.row(0), Some("↳ extracted from L3–7"));
+        assert!(label.metadata.source_anchor.is_none());
+        assert!(label.metadata.target.is_empty());
+        assert!(
+            label
+                .metadata
+                .gutter
+                .iter()
+                .flat_map(|gutter| &gutter.chunk)
+                .all(|chunk| chunk.text.trim().is_empty())
+        );
+        let target = label.metadata.extraction_target.as_ref().unwrap();
+        let origin = loaded.block.iter().find(|b| b.id == target.block).unwrap();
+        assert_eq!(
+            origin.text.row(0),
+            if expanded {
+                INLINE.lines().nth(2)
+            } else {
+                EXTRACTED.lines().nth(2)
+            }
+        );
+        assert_eq!(
+            target.position.column,
+            if expanded {
+                0
+            } else {
+                "    const handoffs = ".len()
+            }
+        );
+        if sequence < 4 {
+            service
+                .source_section(captured(
+                    &snapshot,
+                    body_location(record, &loaded, call, 0),
+                    sequence,
+                    "toggle_extraction",
+                ))
+                .await
+                .unwrap();
+        } else {
+            let location = body_location(record, &loaded, call, 0);
+            let command = captured(&snapshot, location.clone(), sequence, "stage");
+            let forge_git_status::StatusAction::Accepted(_, ticket) = service
+                .act(
+                    command,
+                    Some(forge_git_status::StatusSelection {
+                        target: vec![location],
+                    }),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected stage")
+            };
+            ticket.finish().await.unwrap();
+            assert_eq!(
+                forge_git::test_support::git(directory.path(), &["show", ":order.ts"]),
+                EXTRACTED.as_bytes()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn delimiter_only_hunk_stages_with_emphasis_disabled() {
     use forge_git::test_support::{git, stage_and_commit};
     let (directory, service, _, _) = fixture().await;
@@ -56,6 +292,64 @@ async fn delimiter_only_hunk_stages_with_emphasis_disabled() {
     };
     ticket.finish().await.unwrap();
     assert_eq!(git(root, &["show", ":send.ts"]), b"send(item,)\n");
+}
+
+#[tokio::test]
+async fn staging_a_new_callback_line_includes_the_renamed_statement_only() {
+    use forge_git::test_support::{git, stage_and_commit};
+    use forge_git_status::StatusSelection;
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let path = root.join("order.ts");
+    fs::write(
+        &path,
+        "const lastPickup = slots.reduce((a, b) => Math.max(a, b.date), now)\nconst other = 1\n",
+    )
+    .unwrap();
+    stage_and_commit(root, &["order.ts"], "before");
+    let statement = "const finalPickup = slots.reduce((a, b) => {\n  const pickup = calendar.lookup(b)\n  return Math.max(a, pickup.cutoff)\n}, now)\n";
+    fs::write(path, format!("{statement}const other = 2\n")).unwrap();
+    let (snapshot, _) = service
+        .open_with_view(
+            DocumentId("callback".into()),
+            root.to_owned(),
+            forge_diff_view::view::DiffViewOptions {
+                tree_sitter_diff: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let loaded = service
+        .demand(input(&snapshot, "order.ts", 1, "demand"))
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let row = loaded
+        .block
+        .iter()
+        .find(|block| block.text.row(0) == Some("  const pickup = calendar.lookup(b)"))
+        .unwrap();
+    let target = body_location(file(&snapshot, "order.ts", None), &loaded, row, 0);
+    let command = captured(&snapshot, target.clone(), 2, "stage");
+    let forge_git_status::StatusAction::Accepted(_, ticket) = service
+        .act(
+            command,
+            Some(StatusSelection {
+                target: vec![target],
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected stage")
+    };
+    ticket.finish().await.unwrap();
+    assert_eq!(
+        git(root, &["show", ":order.ts"]),
+        format!("{statement}const other = 1\n").as_bytes()
+    );
 }
 
 #[tokio::test]
@@ -2180,6 +2474,7 @@ async fn comparison_inherits_semantic_visibility_from_status() {
         compact_context: false,
         tree_sitter_diff: false,
         hide_delimiter_changes: false,
+        disable_extractions: false,
         presentation: DiffPresentation::Semantic,
         visibility: DiffVisibility::Public,
     };

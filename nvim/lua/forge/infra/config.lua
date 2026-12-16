@@ -152,6 +152,7 @@
 ---@field toggle_visibility ForgeKeymap
 ---@field toggle_presentation ForgeKeymap
 ---@field toggle_context ForgeKeymap
+---@field goto_extraction ForgeKeymap
 ---@field toggle_tree_sitter_diff ForgeKeymap
 ---@field toggle_imports ForgeKeymap
 
@@ -373,6 +374,7 @@ M.defaults = {
       toggle_visibility = "<leader>v",
       toggle_presentation = "<leader>x",
       toggle_context = "<leader>w",
+      goto_extraction = "gd",
       toggle_tree_sitter_diff = "<leader>u",
       toggle_imports = "<leader>i",
       toggle_adds = "<leader>a",

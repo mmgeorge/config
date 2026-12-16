@@ -58,6 +58,9 @@ function M.owner(session, document)
 end
 
 local function metadata(owner, value)
+  if type(value.extraction_target) == "table" then
+    value.extraction_target.block = owner.prefix .. value.extraction_target.block
+  end
   if type(value.content_node) == "string" then value.content_node = owner.prefix .. value.content_node end
   for _, section in ipairs(value.section or {}) do section.id = owner.prefix .. section.id end
   for _, target in ipairs(value.target or {}) do target.id = owner.prefix .. target.id end

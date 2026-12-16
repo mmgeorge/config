@@ -3044,6 +3044,7 @@ impl ReadOnlyPlanReview {
             compact_context: false,
             tree_sitter_diff: false,
             hide_delimiter_changes: false,
+            disable_extractions: false,
             presentation: DiffPresentation::Semantic,
             visibility: if self.source.filter.public_only {
                 DiffVisibility::Public

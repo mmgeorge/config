@@ -6,6 +6,7 @@ pub mod declaration_change;
 pub mod display;
 pub mod edit;
 pub mod engine;
+pub mod extraction;
 pub mod intraline;
 pub mod line_mapping;
 pub mod line_matching;
