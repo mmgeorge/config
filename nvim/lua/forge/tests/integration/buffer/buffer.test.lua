@@ -307,9 +307,35 @@ T["gap keys prefer opposite edges and preserve other open bindings"] = function(
       eq({ sent.block, sent.request.remaining, sent.request.direction }, { "source", 19, expected[key] })
       sent.done(false)
     end
+
   end
   keymap.feed("o.gg<CR><Tab>")
   eq(ordinary, { "open", "open", "open", "toggle" })
+end
+
+T["semantic import toggle shows original rows without adding a heading"] = function()
+  local buffer = require("forge.buffer")
+  local owner = buffer.open("semantic-imports")
+  vim.api.nvim_set_current_buf(owner.buffer)
+  local commands = require("forge.document_commands").attach(owner, {
+    view = "diff", winbar = false, handler = { toggle_presentation = function() end },
+  })
+  MiniTest.finally(function() pcall(commands.close) pcall(buffer.close, owner) end)
+  local function row(id, text, import)
+    return { id = id, text = { text }, metadata = { import_row = import, target = {}, decoration = {}, editable_region = {} } }
+  end
+  local blocks = { row("a", "import A", true), row("method", "method()") }
+  local function publish(revision)
+    eq(buffer.apply_snapshot(owner, { document = owner.document, revision = revision, block = blocks }).kind, "Applied")
+  end
+  publish(1)
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "method()" })
+  keymap.invoke("<leader>i")
+  blocks[3] = row("b", "import B", true)
+  publish(2)
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "import A", "method()", "import B" })
+  keymap.invoke("<leader>i")
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "method()" })
 end
 
 T["gap repeats follow the same interval through publication and stop on removal"] = function()

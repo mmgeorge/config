@@ -1184,7 +1184,7 @@ function M.apply_snapshot(session, snapshot, render_source, mark_phase)
   if session.physical or session.source_projected and not session.render_folded then return M.apply_projected_snapshot(session, snapshot, render_source, mark_phase) end
   if editable.suspend_generated_text(session.editable) then return {kind="Deferred"} end
   local nested = session.projection ~= nil
-  for _, block in ipairs(snapshot.block) do nested = nested or #(block.metadata.fold or {}) > 0 end
+  for _, block in ipairs(snapshot.block) do nested = nested or block.metadata.import_row or #(block.metadata.fold or {}) > 0 end
   if not nested then return M.apply_projected_snapshot(session, snapshot) end
   local ok, source = pcall(M.fragment, snapshot, true, session.projection and session.projection.source)
   if not ok then return M.fail_apply(session, source) end
@@ -1202,7 +1202,7 @@ function M.apply_patch(session, patch)
   if editable.suspend_generated_text(session.editable) then return {kind="Deferred"} end
   if not session.projection then
     local nested = false
-    for _, edit in ipairs(patch.metadata_edit or {}) do nested = nested or #(edit.metadata.fold or {}) > 0 end
+    for _, edit in ipairs(patch.metadata_edit or {}) do nested = nested or edit.metadata.import_row or #(edit.metadata.fold or {}) > 0 end
     if not nested then return M.apply_projected_patch(session, patch) end
     local snapshot = {document=session.document,revision=session.revision,block={}}
     for index=0,session.sequence:count()-1 do
@@ -1226,6 +1226,27 @@ function M.apply_patch(session, patch)
   local applied, result = pcall(publish_projection, session)
   if not applied then session.next_projection_mapping = nil return M.fail_apply(session, result) end
   return result
+end
+
+local function publish_fold_choices(session, owner, previous)
+  local preserve_view = session.preserve_view
+  session.preserve_view = true
+  local ok, result = pcall(function()
+    if session.project_source then return session.project_source() end
+    return publish_projection(session)
+  end)
+  session.preserve_view = preserve_view
+  if not ok then result = M.fail_apply(session, result) end
+  if result ~= true and (type(result) ~= "table" or result.kind ~= "Applied") then owner.choice = previous return false end
+  return true
+end
+
+function M.toggle_imports(session)
+  local owner = session.projection
+  if not owner then return end
+  local previous = vim.tbl_extend("force", {}, owner.choice)
+  require("forge.node_projection").toggle_imports(owner.choice)
+  return publish_fold_choices(session, owner, previous)
 end
 
 function M.set_expansion(session, id, expanded)
@@ -1252,16 +1273,7 @@ function M.set_expansion(session, id, expanded)
       if child_id ~= id and first > start and last <= finish then owner.choice[child_id] = not expanded end
     end
   end
-  local preserve_view = session.preserve_view
-  session.preserve_view = true
-  local ok, result = pcall(function()
-    if session.project_source then return session.project_source() end
-    return publish_projection(session)
-  end)
-  session.preserve_view = preserve_view
-  if not ok then result = M.fail_apply(session, result) end
-  if result ~= true and (type(result) ~= "table" or result.kind ~= "Applied") then owner.choice = previous return false end
-  return true
+  return publish_fold_choices(session, owner, previous)
 end
 
 ---@param fragment ForgeBufferFragment

@@ -256,6 +256,9 @@ pub enum StatusHint {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMetadata {
+    /// Hide this semantic source row when the document's imports are hidden.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub import_row: bool,
     /// Markdown mappings in physical display order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markdown_segment: Vec<MarkdownSegment>,

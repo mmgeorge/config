@@ -14,6 +14,11 @@ Plan Review and PR Review fit file headings to the width of the owning view. The
 
 Removed rows use the old source's highlights. Added and context rows use the new source's highlights. The presenter preserves each capture's language and query priority and restores Tree-sitter's capture order after looking up a row. At equal priority, nested tokens can therefore supply their own foreground inside a highlighted declaration.
 
+Semantic projections mark import rows and their group comments with `import_row`.
+Neovim filters those source blocks in place according to the document's import
+visibility choice. Showing imports restores their original coordinates and edit
+targets without creating a heading or changing declaration folds.
+
 ### Editor selection
 
 Lua identifies diff gutters from the presenter's line-number captures and hunk

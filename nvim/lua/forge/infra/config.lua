@@ -146,6 +146,7 @@
 ---@class ForgeDiffKeymapConfig
 ---@field toggle_visibility ForgeKeymap
 ---@field toggle_presentation ForgeKeymap
+---@field toggle_imports ForgeKeymap
 
 ---@class ForgePlanReviewKeymapConfig
 ---@field checks ForgeKeymap
@@ -364,6 +365,7 @@ M.defaults = {
     diff = {
       toggle_visibility = "<leader>v",
       toggle_presentation = "<leader>x",
+      toggle_imports = "<leader>i",
     },
     status = {
       close = "q",
@@ -465,7 +467,7 @@ M.defaults = {
       walkthrough_next = { "z", "]w" },
       walkthrough_previous = { "y", "[w" },
       toggle_tests = "ot",
-      toggle_imports = "oi",
+      toggle_imports = { "oi", "<leader>i" },
       delete_tests = "j",
       references = { "or", "of" },
       visual_line_with_gutter = "W",

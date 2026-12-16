@@ -379,6 +379,7 @@ local M = {}
 
 ---@class ForgeGithubBlockMetadata
 ---@field markdown_segment? ForgeGithubMarkdownSegment[]
+---@field import_row? boolean
 ---@field thought? ForgeGithubTextRange[]
 ---@field change_scope? ForgeGithubChangeScope
 ---@field prompt_input_id? string

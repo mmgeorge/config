@@ -2,6 +2,7 @@
 
 pub mod code;
 pub mod file_header;
+mod outline_groups;
 pub mod presentation;
 pub mod projection;
 pub mod saved_projection;

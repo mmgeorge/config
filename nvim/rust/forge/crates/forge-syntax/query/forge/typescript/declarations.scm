@@ -19,7 +19,7 @@
 (abstract_method_signature name: (_) @declaration.name
   (#set! role "method") (#set! callable) (#set! review)) @declaration
 
-(public_field_definition name: (_) @declaration.name
+(public_field_definition name: (_) @declaration.name value: (_)? @declaration.value
   (#set! role "field")) @declaration
 
 (public_field_definition

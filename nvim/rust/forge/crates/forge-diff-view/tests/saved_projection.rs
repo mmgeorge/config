@@ -272,16 +272,10 @@ async fn expanding_saved_declaration_keeps_the_full_view_unchanged() {
     let heading = frame
         .block
         .iter()
-        .find(|block| block.text.row(0) == Some("pub fn visible() {"))
+        .find(|block| block.text.row(0) == Some("pub fn visible()"))
         .unwrap();
     assert!(heading.metadata.fold[0].closed);
-    assert!(
-        heading.metadata.fold[0]
-            .collapsed_suffix
-            .as_ref()
-            .unwrap()
-            .contains("1 change")
-    );
+    assert!(heading.metadata.fold[0].collapsed_suffix.is_none());
     let target = frame
         .target
         .get(&heading.metadata.target[0].id)

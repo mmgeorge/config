@@ -16,7 +16,7 @@ use forge_buffer::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::presentation::{DiffPresenter, PresentationOptions, declaration_body_summary};
+use crate::presentation::{DiffPresenter, PresentationOptions};
 use crate::projection::{GapExtent, gap_block, number_width};
 use crate::source_view::{DeclarationSignature, SourceViewCursor};
 use crate::view::{DiffPresentation, DiffViewOptions};
@@ -297,7 +297,7 @@ impl SourceDiffProjection {
                         options.visibility,
                     )
                     .map_err(|_| ContractError("filtered source cursor is inconsistent"))?
-                    .with_full_syntax([self.old_syntax.clone(), self.new_syntax.clone()]),
+                    .with_syntax_context([self.old_syntax.clone(), self.new_syntax.clone()]),
                 ));
             }
             if options.presentation == DiffPresentation::Semantic && !self.semantic_prepared {
@@ -606,13 +606,8 @@ impl SourceDiffProjection {
             let mut bytes = 0;
             while self.published < sections.len() {
                 let section = &mut sections[self.published];
-                let mut signature = DeclarationSignature::new(comparison, section.node.change)
+                let signature = DeclarationSignature::new(comparison, section.node.change)
                     .map_err(|_| ContractError("semantic declaration is missing"))?;
-                if self.options.visibility == DiffVisibility::Public {
-                    signature.detail_changes = comparison.change[section.node.change]
-                        .public_detail_region
-                        .len();
-                }
                 let count = signature.text.lines().count();
                 if rows > 0
                     && (rows + count > limits.rows
@@ -622,7 +617,13 @@ impl SourceDiffProjection {
                 }
                 rows += count;
                 bytes += signature.text.len();
-                if signature.initially_open && !self.collapsed.contains(&signature.identity) {
+                if comparison.change[section.node.change]
+                    .after
+                    .is_some_and(|next| {
+                        comparison.after.declaration[next].fold_closed == Some(false)
+                    })
+                    && !self.collapsed.contains(&signature.identity)
+                {
                     Arc::make_mut(&mut self.expanded).insert(signature.identity.clone());
                 }
                 if self.expanded.contains(&signature.identity) && section.page.is_none() {
@@ -633,7 +634,8 @@ impl SourceDiffProjection {
                             Some(section.node.change),
                             self.options.visibility,
                         )
-                        .map_err(|_| ContractError("declaration source cursor is inconsistent"))?,
+                        .map_err(|_| ContractError("declaration source cursor is inconsistent"))?
+                        .with_syntax_context([self.old_syntax.clone(), self.new_syntax.clone()]),
                     );
                     page.demand(limits);
                     let quota = self
@@ -716,7 +718,8 @@ impl SourceDiffProjection {
                         Some(section.node.change),
                         self.options.visibility,
                     )
-                    .map_err(|_| ContractError("declaration source cursor is inconsistent"))?,
+                    .map_err(|_| ContractError("declaration source cursor is inconsistent"))?
+                    .with_syntax_context([self.old_syntax.clone(), self.new_syntax.clone()]),
                 ));
             }
             section
@@ -784,16 +787,47 @@ impl SourceDiffProjection {
                 rows.pop()
                     .expect("open declaration rows")
                     .finish(&mut block, &self.diff)?;
-                self.close_section(&mut block, open.pop().expect("open declaration"))?;
+                let closed = open.pop().expect("open declaration");
+                self.close_section(&mut block, closed)?;
             }
             let signature = section.signature.as_ref().expect("published signature");
             let id = FoldId(format!(
                 "{prefix}:declaration:{:x}",
                 Sha256::digest(signature.identity.as_bytes())
             ));
+            let mut collapsed;
+            let signature = if self.expanded.contains(&signature.identity) {
+                signature.as_ref()
+            } else {
+                collapsed = signature.as_ref().clone();
+                let text = collapsed
+                    .text
+                    .trim_end_matches('{')
+                    .trim_end()
+                    .trim_end_matches('=')
+                    .trim_end();
+                let syntax = match collapsed.origin.side {
+                    SourceSide::Old => self.old_syntax.as_ref(),
+                    SourceSide::New => self.new_syntax.as_ref(),
+                };
+                collapsed.text = if syntax.is_some_and(|s| {
+                    matches!(
+                        s.language(),
+                        SyntaxLanguage::Javascript
+                            | SyntaxLanguage::Typescript
+                            | SyntaxLanguage::Tsx
+                    )
+                }) {
+                    format!("{};", text.trim_end_matches(';'))
+                } else {
+                    text.to_owned()
+                };
+                &collapsed
+            };
             let mut heading = presenter.declaration_signature(
                 BlockId(id.0.clone()),
                 signature,
+                &self.diff,
                 self.old_syntax.as_ref(),
                 self.new_syntax.as_ref(),
             )?;
@@ -835,6 +869,61 @@ impl SourceDiffProjection {
             surrounding
                 .take(old.start, new.start)
                 .finish(&mut block, &self.diff)?;
+            // A real blank source line can also supply the separator. Keep its
+            // coordinates and edit identity, but don't paint the outline's padding.
+            if let Some(last) = block.last_mut()
+                && last.text.row_count() == 1
+                && last.text.row(0).is_some_and(|text| text.trim().is_empty())
+                && last.metadata.source_anchor.as_ref().is_some_and(|anchor| {
+                    anchor
+                        .after
+                        .as_ref()
+                        .is_some_and(|range| range.end == new.start)
+                        || anchor
+                            .before
+                            .as_ref()
+                            .is_some_and(|range| range.end == old.start)
+                })
+            {
+                last.metadata.gutter.clear();
+                last.metadata.visible_decoration.clear();
+                last.metadata.decoration.clear();
+            }
+            let (source, token) = if let Some(next) = change.after {
+                (
+                    &comparison.source.new,
+                    comparison.after.declaration[next].source_bytes.start,
+                )
+            } else {
+                (
+                    &comparison.source.old,
+                    comparison.before.declaration[change.before.expect("old declaration")]
+                        .source_bytes
+                        .start,
+                )
+            };
+            if block.last().is_some_and(|last| {
+                last.id.0.ends_with(":end")
+                    || last
+                        .text
+                        .wire_rows()
+                        .last()
+                        .is_some_and(|line| !line.trim().is_empty())
+            }) && source.text()[..token]
+                .rsplit_once('\n')
+                .is_some_and(|(preceding, _)| {
+                    preceding
+                        .rsplit('\n')
+                        .next()
+                        .is_some_and(|line| line.trim().is_empty())
+                })
+            {
+                block.push(BufferBlock {
+                    id: BlockId(format!("{}:spacing", id.0)),
+                    text: BufferText::from_rows([""])?,
+                    metadata: Default::default(),
+                });
+            }
             let inherited = surrounding.take(old.end, new.end);
             heading.metadata.section.push(DeferredSection {
                 id: id.clone(),
@@ -875,6 +964,22 @@ impl SourceDiffProjection {
                     })?;
                 if source_heading {
                     block[opening] = rendered.remove(0);
+                } else {
+                    // A context row already printed in the multiline heading must not
+                    // repeat as the first line of the expanded class or method body.
+                    let start = signature.origin.line;
+                    let end = start + signature.text.lines().count();
+                    rendered.retain(|row| {
+                        !row.metadata.source_anchor.as_ref().is_some_and(|anchor| {
+                            anchor.before.is_some()
+                                && anchor.after.as_ref().is_some_and(|range| {
+                                    signature.origin.side == SourceSide::New
+                                        && (start..end).contains(&range.start)
+                                        && signature.text.lines().nth(range.start - start)
+                                            == row.text.row(0)
+                                })
+                        })
+                    });
                 }
                 body = OutlineRows::new(rendered);
                 body.merge(inherited);
@@ -903,6 +1008,11 @@ impl SourceDiffProjection {
         rows.pop()
             .expect("file outline rows")
             .finish(&mut block, &self.diff)?;
+        block = crate::outline_groups::compact(
+            block,
+            self.old_syntax.as_ref(),
+            self.new_syntax.as_ref(),
+        );
         if block.is_empty() && !self.more() {
             block.push(BufferBlock {
                 id: BlockId(format!("{prefix}:empty")),
@@ -1093,17 +1203,6 @@ impl SourceDiffProjection {
                 ..Default::default()
             },
         });
-        let closing = if signature.text.ends_with('{') {
-            "}"
-        } else if [self.old_syntax.as_ref(), self.new_syntax.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|syntax| syntax.language() == SyntaxLanguage::Lua)
-        {
-            "end"
-        } else {
-            ""
-        };
         let start = TextPosition {
             row: block[opening].text.row_count() - 1,
             column: 0,
@@ -1120,7 +1219,7 @@ impl SourceDiffProjection {
                 block: end,
                 position: TextPosition { row: 1, column: 0 },
             },
-            collapsed_suffix: Some(declaration_body_summary(signature.detail_changes, closing)),
+            collapsed_suffix: None,
             closed: !self.expanded.contains(&signature.identity),
             collapse_children: false,
             expand_children: false,

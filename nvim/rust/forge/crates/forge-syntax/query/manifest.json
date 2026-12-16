@@ -343,7 +343,7 @@
     {
       "path": "query/forge/typescript/declarations.scm",
       "origin": "Forge",
-      "sha256": "2c4571526764d8c7370840006bd6f4823a29c5f63bb8455edc7a476240861f08"
+      "sha256": "67f73d5cb4d3de9d1a54b5e31ca8bc9588c9bd5ad60ec8f87bedc983dc588b8f"
     },
     {
       "path": "query/forge/tsx/declarations.scm",

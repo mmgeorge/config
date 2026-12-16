@@ -233,7 +233,7 @@ async fn source_projection_visibility_is_independent_and_unknown_changes_remain_
 }
 
 #[tokio::test]
-async fn semantic_class_opens_with_indented_folded_methods() {
+async fn semantic_class_opens_with_its_methods_collapsed() {
     use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let source = "export class Store {\n  load() {\n    run();\n  }\n  /** Stop. */\n  close() {\n    stop();\n  }\n}\n";
@@ -264,13 +264,187 @@ async fn semantic_class_opens_with_indented_folded_methods() {
         headings,
         [
             ("export class Store {".into(), true),
-            ("  load() {".into(), false),
-            ("  /** Stop. */\n  close() {".into(), false)
+            ("  load();".into(), false),
+            ("  /** Stop. */\n  close();".into(), false)
         ]
     );
+    assert!(!source_frame(&view)[0].metadata.fold[0].closed);
     view.declaration(&class, false, ChunkLimits::default())
         .unwrap();
+    let intent = view.expansion_state();
+    view.restore_expansion(intent);
+    view.demand(ChunkLimits::default()).unwrap();
     assert!(source_frame(&view)[0].metadata.fold[0].closed);
+}
+
+#[tokio::test]
+async fn folded_siblings_keep_source_spacing_before_documentation() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old = "export class Store {\n  first() {\n    old();\n  }\n\n  /** Second. */\n  second() {\n    old();\n  }\n  third() {\n    old();\n  }\n}\n";
+    let (diff, before, after) = analysis(
+        SyntaxLanguage::Typescript,
+        old,
+        &old.replace("old();", "run();"),
+    )
+    .await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let blocks = source_frame(&view);
+    for (heading, spaced) in [("/** Second. */", true), ("third()", false)] {
+        let start = blocks
+            .iter()
+            .position(|b| b.text.row(0).is_some_and(|s| s.contains(heading)))
+            .unwrap();
+        let prior = &blocks[start - 1];
+        assert_eq!(
+            prior.text.row(0) == Some("") && !prior.id.0.ends_with(":end"),
+            spaced
+        );
+    }
+}
+
+#[tokio::test]
+async fn public_and_expanded_semantic_changes_retain_callback_context() {
+    use forge_diff::visibility::DiffVisibility;
+    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old = "export class Store {\n  load() {\n    watch(async (value) => {\n      prepare();\n      prepare();\n      prepare();\n      prepare();\n      consume(value);\n    });\n  }\n}\n";
+    let (diff, before, after) = analysis(
+        SyntaxLanguage::Typescript,
+        old,
+        &old.replace("consume(value)", "publish(value)"),
+    )
+    .await;
+    for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
+        let mut view = SourceDiffProjection::new(
+            diff.clone(),
+            Some(before.clone()),
+            Some(after.clone()),
+            Default::default(),
+        )
+        .reconfigure(DiffViewOptions {
+            presentation,
+            visibility: DiffVisibility::Public,
+        })
+        .unwrap();
+        view.demand(ChunkLimits::default()).unwrap();
+        if presentation == DiffPresentation::Semantic {
+            let mut method = String::new();
+            view.render("file", |element, _| {
+                if let SourceDiffElement::Declaration(signature) = element
+                    && signature.text.contains("load()")
+                {
+                    method.clone_from(&signature.identity);
+                }
+                Ok(())
+            })
+            .unwrap();
+            view.declaration(&method, true, ChunkLimits::default())
+                .unwrap();
+        }
+        let text = source_frame(&view)
+            .iter()
+            .flat_map(|b| b.text.wire_rows())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("watch(async (value)") && text.contains("publish(value)"),
+            "{presentation:?}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn semantic_decorated_class_preserves_spacing_and_each_heading_rows_change() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old = "import { x } from './old';\n\n@model()\nexport class Store {\n  load() {\n    old();\n  }\n}\n";
+    let new = old
+        .replace("./old", "./new")
+        .replace("old();", "run();")
+        .replace(
+            "\n}\n",
+            "\n\n  /** Close it. */\n  close() { stop(); }\n}\n",
+        );
+    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&view);
+    let (class, _) = frame
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.text.row(0) == Some("@model()"))
+        .unwrap();
+    assert_eq!(frame[class - 1].text.row(0), Some(""));
+    assert_eq!(
+        frame
+            .iter()
+            .flat_map(|b| b.text.wire_rows())
+            .filter(|row| row.contains("export class Store"))
+            .count(),
+        1
+    );
+    let doc_index = frame
+        .iter()
+        .position(|b| b.text.row(0) == Some("  /** Close it. */"))
+        .unwrap();
+    let doc = &frame[doc_index];
+    let spacer = &frame[doc_index - 1];
+    assert_eq!(spacer.text.row(0), Some(""));
+    assert!(spacer.metadata.gutter.is_empty() && spacer.metadata.decoration.is_empty());
+    assert!(
+        doc.metadata.gutter[0]
+            .chunk
+            .iter()
+            .any(|chunk| chunk.text == "+" && chunk.capture == "ForgeAddLineNr")
+    );
+    assert!(
+        !frame[class].metadata.gutter[0]
+            .chunk
+            .iter()
+            .any(|chunk| chunk.text == "+")
+    );
+}
+
+#[tokio::test]
+async fn semantic_new_file_tags_import_rows_and_hides_banners_and_field_initializers() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let source = "// dependencies\nimport { run } from './run';\n\nexport class Store {\n  //----------\n  //\n  // Properties\n  //\n  //----------\n  readonly callbacks: Callbacks = {\n    run: run.bind(this),\n  };\n}\n";
+    let (diff, old, new) = analysis(SyntaxLanguage::Typescript, "", source).await;
+    let mut view = SourceDiffProjection::new(diff, Some(old), Some(new), Default::default())
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&view);
+    assert!(!frame.iter().any(|b| b.text.row(0) == Some("Imports")));
+    assert!(frame.iter().any(|b| b.metadata.import_row
+        && b.metadata.fold.is_empty()
+        && b.text.row(0) == Some("import { run } from './run';")));
+    let text = frame
+        .iter()
+        .flat_map(|b| b.text.wire_rows())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("readonly callbacks: Callbacks;"), "{text}");
+    assert!(
+        !text.contains("run.bind") && !text.contains("Properties") && !text.contains("------"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -339,6 +513,15 @@ async fn deleted_declarations_precede_the_surviving_code_below_them() {
         text.find("interface Other").unwrap() < text.find("function keep").unwrap(),
         "{text}"
     );
+    for name in ["Removed", "Other"] {
+        let expected = format!("export interface {name};");
+        let heading = frame
+            .iter()
+            .find(|b| b.text.row(0) == Some(expected.as_str()))
+            .unwrap();
+        let fold = &heading.metadata.fold[0];
+        assert!(fold.closed && fold.collapsed_suffix.is_none());
+    }
     assert_eq!(text.matches("name: string").count(), 1, "{text}");
     assert!(
         text.find("interface Other").unwrap() < text.find("name: string").unwrap(),
@@ -690,13 +873,14 @@ async fn declaration_gap_is_scoped_to_the_open_body_and_the_exact_comparison() {
             .is_err()
     );
     let gap = controls(&source_frame(&semantic)).remove(0);
-    assert_eq!(gap.remaining, 20);
+    // Both views show three unchanged context lines on each side of the gap.
+    assert_eq!(gap.remaining, 14);
     semantic
         .expand_gap(&reveal(&gap, GapDirection::Up))
         .unwrap();
     let partial = source_frame(&semantic);
     let gap = controls(&partial).remove(0);
-    assert_eq!(gap.remaining, 10);
+    assert_eq!(gap.remaining, 4);
     semantic.declaration(&identity, false, limits).unwrap();
     assert!(
         semantic

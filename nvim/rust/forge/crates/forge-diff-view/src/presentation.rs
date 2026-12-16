@@ -138,19 +138,6 @@ pub struct DeclarationFoldLayout {
     pub summary: String,
 }
 
-/// Format a collapsed implementation marker from distinct raw edit regions.
-/// A signature-only change keeps the body marker without a zero-change label.
-pub fn declaration_body_summary(changes: usize, closing: &str) -> String {
-    if changes == 0 {
-        format!(" … {closing}")
-    } else {
-        format!(
-            " … {changes} change{} {closing}",
-            if changes == 1 { "" } else { "s" }
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Change styling shared by source rows and semantic diff summaries.
 pub enum RowChange {
@@ -325,6 +312,7 @@ impl DiffPresenter {
         &self,
         id: BlockId,
         signature: &crate::source_view::DeclarationSignature,
+        diff: &forge_diff::raw::RawDiff,
         old: Option<&HighlightedSource>,
         new: Option<&HighlightedSource>,
     ) -> Result<BufferBlock, ContractError> {
@@ -350,15 +338,42 @@ impl DiffPresenter {
         for (row, text) in signature.text.lines().enumerate() {
             let source_line = signature.origin.line + row;
             let marker = name_line == Some(source_line + 1);
+            let old_side = signature.origin.side == forge_syntax::source::SourceSide::Old;
+            let range = |h: &forge_diff::raw::RawHunk| {
+                if old_side {
+                    h.old_lines.clone()
+                } else {
+                    h.new_lines.clone()
+                }
+            };
+            let changed = diff
+                .hunks()
+                .get(
+                    diff.hunks()
+                        .partition_point(|h| range(h).end <= source_line),
+                )
+                .is_some_and(|h| range(h).contains(&source_line));
             let change = if marker {
                 signature.change
+            } else if changed && old_side {
+                RowChange::Removed
+            } else if changed {
+                RowChange::Added
             } else {
                 RowChange::Context
             };
             let lines = if marker {
                 [signature.old_line, signature.new_line]
+            } else if old_side {
+                [
+                    Some(source_line + 1),
+                    (!changed).then(|| diff.opposite_line(source_line, signature.origin.side) + 1),
+                ]
             } else {
-                [None, None]
+                [
+                    (!changed).then(|| diff.opposite_line(source_line, signature.origin.side) + 1),
+                    Some(source_line + 1),
+                ]
             };
             crate::projection::append_change_row(
                 &mut block.metadata,

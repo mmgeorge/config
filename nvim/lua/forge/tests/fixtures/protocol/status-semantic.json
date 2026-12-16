@@ -2340,9 +2340,9 @@
                 "start_row": 0,
                 "removed_rows": 5,
                 "text": [
-                  "pub fn visible() {",
+                  "pub fn visible()",
                   "",
-                  "fn hidden() {",
+                  "fn hidden()",
                   ""
                 ]
               }
@@ -2502,26 +2502,11 @@
                       },
                       "capture": "@punctuation.bracket.rust",
                       "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 17
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 18
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
                     }
                   ],
                   "editable_region": [],
                   "fold": [
                     {
-                      "collapsed_suffix": " … 1 change }",
                       "heading_start": {
                         "block": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                         "position": {
@@ -2733,26 +2718,11 @@
                       },
                       "capture": "@punctuation.bracket.rust",
                       "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 12
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 13
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
                     }
                   ],
                   "editable_region": [],
                   "fold": [
                     {
-                      "collapsed_suffix": " … 1 change }",
                       "heading_start": {
                         "block": "status:1:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf",
                         "position": {
@@ -2892,9 +2862,9 @@
                 "start_row": 0,
                 "removed_rows": 3,
                 "text": [
-                  "pub fn visible() {",
+                  "pub fn visible()",
                   "",
-                  "fn hidden() {",
+                  "fn hidden()",
                   ""
                 ]
               }
@@ -3051,26 +3021,11 @@
                       },
                       "capture": "@punctuation.bracket.rust",
                       "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 17
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 18
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
                     }
                   ],
                   "editable_region": [],
                   "fold": [
                     {
-                      "collapsed_suffix": " … 1 change }",
                       "heading_start": {
                         "block": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                         "position": {
@@ -3279,26 +3234,11 @@
                       },
                       "capture": "@punctuation.bracket.rust",
                       "priority": 100
-                    },
-                    {
-                      "range": {
-                        "start": {
-                          "row": 0,
-                          "column": 12
-                        },
-                        "end": {
-                          "row": 0,
-                          "column": 13
-                        }
-                      },
-                      "capture": "@punctuation.bracket.rust",
-                      "priority": 100
                     }
                   ],
                   "editable_region": [],
                   "fold": [
                     {
-                      "collapsed_suffix": " … 1 change }",
                       "heading_start": {
                         "block": "status:1:declaration:b6ad7229c5415dd50c3ad5bc7c836d01176f4a7f7788cc4c2185e77819ea39cf",
                         "position": {
@@ -3710,7 +3650,6 @@
             "editable_region": [],
             "fold": [
               {
-                "collapsed_suffix": " … 1 change }",
                 "heading_start": {
                   "block": "status:1:declaration:66c862e08f0fbed2ea2e5d48bf6fcbe1cbb31605c440df6e8aaeab9c24036bef",
                   "position": {

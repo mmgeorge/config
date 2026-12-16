@@ -1,6 +1,12 @@
 local M = {}
 local cooperative = require("forge.cooperative")
 
+-- Visibility travels with document choices through incremental file projections.
+local show_imports = "forge:show-imports"
+function M.toggle_imports(choice)
+  choice[show_imports] = not choice[show_imports]
+end
+
 -- Source blocks remain outside Neovim. Only this projection contributes buffer rows.
 local function clipped(values, mapping, editable)
   local result = {}
@@ -130,7 +136,7 @@ local function project(owner)
       cursor = math.max(cursor, hidden_range.last)
       current = current + 1
     end
-    if #spans > 0 then
+    if #spans > 0 and (not entry.metadata.import_row or owner.choice[show_imports]) then
       mapping[node.id] = spans
       visible[#visible + 1] = { id = node.id, entry = entry, spans = spans, first = first, fold = {} }
     end

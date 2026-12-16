@@ -808,9 +808,10 @@ The controls apply to the owning document across its windows.
 | --- | --- | --- |
 | `<leader>v` | Declaration visibility | All / Public |
 | `<leader>x` | Diff presentation | Full / Semantic |
+| `<leader>i` | Imports in the semantic outline | Show / Hide |
 
-Configure these keys through `keymaps.diff.toggle_visibility` and
-`keymaps.diff.toggle_presentation`. Harness binds them in the transcript, leaving
+Configure these keys through `keymaps.diff.toggle_visibility`,
+`keymaps.diff.toggle_presentation`, and `keymaps.diff.toggle_imports`. Harness binds visibility and presentation in the transcript, leaving
 the composer available for editing.
 
 ### Reveal unchanged lines
@@ -833,8 +834,17 @@ arrows cannot expand.
 ### Declaration visibility and presentation
 
 Semantic presentation shows declaration signatures. A `~` marker also identifies
-body-only edits when the signature remains unchanged. A collapsed body shows its
-change count, such as `pub fn update() { … 2 changes }`. Unfold the declaration to
+body-only edits. Folded sibling declarations keep a blank line when the source
+separates them. This spacing stays neutral even when the blank line was added
+or removed. Full view still shows the underlying edit. Attached documentation and decorators stay in the declaration
+heading, with line numbers and diff colors for their own source rows. Full/Public and expanded Semantic hunks show enclosing context
+for visible edits, such as the callback containing a changed statement.
+Classes and implementation blocks open by default so their changed members
+are visible. Methods, field initializers, and deleted declarations start
+collapsed. A collapsed heading shows its signature without a body or change count.
+Semantic view hides imports by default and omits decorative section banners.
+Press `<leader>i` to see import lines in their source positions, without an extra heading.
+Unfold the declaration to
 read its source diff. TypeScript classes start open, with method headings at
 their source indentation. When the diff starts at a declaration's signature,
 the first source row doubles as the expanded heading. Imports, grouping comments, and module-level statements

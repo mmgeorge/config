@@ -16,6 +16,7 @@ use forge_syntax::source::{SourceCoordinate, SourceError, SourceIdentity, Source
 use forge_syntax::syntax::{HighlightedSource, SyntaxFamily};
 
 /// Signature text and change evidence supplied to the common declaration renderer.
+#[derive(Clone)]
 pub struct DeclarationSignature {
     pub origin: SourceCoordinate,
     pub source_identity: SourceIdentity,
@@ -25,9 +26,6 @@ pub struct DeclarationSignature {
     pub new_line: Option<usize>,
     pub change: RowChange,
     pub signature_changed: bool,
-    /// Use the language's open-fold default until the reader chooses otherwise.
-    pub initially_open: bool,
-    pub detail_changes: usize,
 }
 
 /// Bounded detail delivery for an entire comparison or one selected semantic declaration.
@@ -196,7 +194,10 @@ impl SourceViewCursor {
         self.cursor.group(index)
     }
 
-    pub(crate) fn with_full_syntax(mut self, syntax: [Option<HighlightedSource>; 2]) -> Self {
+    pub(crate) fn with_syntax_context(mut self, syntax: [Option<HighlightedSource>; 2]) -> Self {
+        self.cursor = self
+            .cursor
+            .with_syntax_context(syntax[0].as_ref(), syntax[1].as_ref());
         self.full_syntax = syntax;
         self
     }
@@ -375,8 +376,6 @@ impl DeclarationSignature {
                 .map(|index| comparison.after.declaration[index].line),
             change: row_change,
             signature_changed: change.signature_changed,
-            initially_open: declaration.fold_closed == Some(false),
-            detail_changes: change.detail_region.len(),
         })
     }
 }

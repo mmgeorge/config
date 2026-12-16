@@ -271,6 +271,9 @@ function M.attach(session, options)
       if options.changed then options.changed() end
     end,
   }, options.handler or {})
+  if handler.toggle_presentation and not handler.toggle_imports then
+    handler.toggle_imports = function() buffer.toggle_imports(session) end
+  end
   local owner = { binding = {}, mapping = {}, window = {} }
   local group = vim.api.nvim_create_augroup("ForgeDocumentCommands" .. session.buffer, { clear = true })
   local function resolve_gap(id, gap_id)
