@@ -34,7 +34,19 @@ struct QueryData {
 #[serde(rename_all = "camelCase")]
 struct Repository {
     name_with_owner: String,
+    viewer_permission: Option<RepositoryPermission>,
     document: Header,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum RepositoryPermission {
+    Admin,
+    Maintain,
+    Write,
+    Triage,
+    #[serde(other)]
+    Other,
 }
 
 /// Retain selected node IDs for set updates, including unrelated concurrent additions.
@@ -51,7 +63,7 @@ pub(super) struct Header {
     labels: Connection<Member>,
     assignees: Connection<Member>,
     milestone: Option<Milestone>,
-    viewer_can_assign: bool,
+    viewer_can_assign: Option<bool>,
     viewer_can_label: bool,
     viewer_can_update: bool,
     viewer_can_close: bool,
@@ -99,7 +111,7 @@ impl Header {
     fn authorize(&self, field: Field, text: &str) -> Result<(), RemoteFailure> {
         let allowed = match field {
             Field::Title | Field::Body => self.viewer_can_update,
-            Field::Assignees => self.viewer_can_assign,
+            Field::Assignees => self.viewer_can_assign == Some(true),
             Field::Labels => self.viewer_can_label,
             Field::Milestone => self
                 .viewer_can_set_milestone
@@ -216,11 +228,11 @@ impl GithubClient {
         let (object, field, extra) = if node_id.is_some() {
             ("PullRequest", "pullRequest", "isDraft baseRefName")
         } else {
-            ("Issue", "issue", "viewerCanSetMilestone")
+            ("Issue", "issue", "viewerCanAssign viewerCanSetMilestone")
         };
         let query = format!("query($owner:String!,$name:String!,$number:Int!){{
-            repository(owner:$owner,name:$name){{nameWithOwner document:{field}(number:$number){{
-                id number title body state {extra} viewerCanUpdate viewerCanLabel viewerCanAssign viewerCanClose viewerCanReopen
+            repository(owner:$owner,name:$name){{nameWithOwner viewerPermission document:{field}(number:$number){{
+                id number title body state {extra} viewerCanUpdate viewerCanLabel viewerCanClose viewerCanReopen
                 milestone{{title}} labels(first:100){{nodes{{id name}} pageInfo{{hasNextPage endCursor}}}}
                 assignees(first:100){{nodes{{id name:login}} pageInfo{{hasNextPage endCursor}}}}
             }}}}}}");
@@ -244,6 +256,18 @@ impl GithubClient {
             .ok_or_else(|| invalid("missing GitHub header"))?
             .repository;
         let mut header = source.document;
+        if node_id.is_some() {
+            // Some Enterprise schemas expose viewerCanAssign only on Issue.
+            header.viewer_can_assign = Some(matches!(
+                source.viewer_permission,
+                Some(
+                    RepositoryPermission::Admin
+                        | RepositoryPermission::Maintain
+                        | RepositoryPermission::Write
+                        | RepositoryPermission::Triage
+                )
+            ));
+        }
         if !source
             .name_with_owner
             .eq_ignore_ascii_case(&repository.repository_name())

@@ -169,8 +169,7 @@ return {
           if not client then return end
           client.server_capabilities.semanticTokensProvider = nil
           if client:supports_method("textDocument/codeAction", ev.buf) then
-            vim.keymap.set({ "n", "x" }, action_key, vim.lsp.buf.code_action,
-              { buffer = ev.buf, silent = true, desc = "Code actions" })
+            require("cursor_picker").bind_code_actions(ev.buf, action_key)
           end
         end,
       })

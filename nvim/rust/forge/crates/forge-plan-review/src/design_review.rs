@@ -1071,13 +1071,7 @@ fn rows(
             let hunk_start = block.len();
             let hunk_id = format!("{id}:hunk:{hunk_index}");
             let counts = forge_diff_view::presentation::counts(&hunk.row);
-            use forge_diff_view::presentation::HunkHeading;
-            let (added, removed) = (counts.0 as usize, counts.1 as usize);
-            block.push(presenter.hunk(
-                BlockId(hunk_id.clone()),
-                &hunk.group,
-                HunkHeading::Counts { added, removed },
-            )?);
+            block.push(presenter.hunk(BlockId(hunk_id.clone()), counts)?);
             block[hunk_start].metadata.change_scope =
                 scope(diff.changes.group(&hunk.group.raw_ids));
             let mut canonical = 0;

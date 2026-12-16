@@ -633,12 +633,12 @@ watch settings may still generate notifications.
 
 ## Editing GitHub issues and pull requests
 
-Press `ogp` in ForgeStatus to open PR Overview. Use `<leader>gv` to
+Press `ogp` in ForgeStatus to open PR Overview. Use `<leader>r` to
 switch between Overview and Review. On a protected Overview row, `or` also starts Review.
 Use `:GithubReview` to pick a PR that requests your review. From a pinned window,
 such as the Harness composer, Forge opens PRs and issues
 in a separate tab. Closing an issue with `q` keeps unsaved edits for reopening.
-PRs and issues appear as `PR://<document>` and `Issue:///<document>` in the buffer
+PRs and issues appear as `pr-<number>` and `Issue:///<document>` in the buffer
 list. The issue winbar shows `Issue #<number>` when there is room beside the
 command hints.
 
@@ -647,8 +647,9 @@ borderless right pane shows each field name above its value. Use `]e` and
 `[e` to move between editable fields across panes. Press Enter on a name or
 value to open its picker. Saving from either pane saves the document.
 Picker previews show the same header layout without loading project fields.
-The sidebar takes 20% of the available width up to 24 columns. Fields move
-back above the conversation when the left pane would have fewer than 60 columns.
+The sidebar takes 20% of the available width up to 24 columns. The opened PR
+Overview keeps its sidebar in narrow windows. Issues and picker previews use
+inline fields when the left pane would have fewer than 60 columns.
 
 Press Enter anywhere on a header row, including its name, to open the input
 picker at the value column. Title opens with the current text ready to edit.
@@ -677,7 +678,7 @@ thread. Press `A` to compose a reply and `J` to discard a local reply or edit.
 Use `y` and `z` for the next and previous message and
 `Tab` to fold the thread. In the composer, `<C-s>` stages the text locally.
 Saving the issue publishes replies in order, after any field changes succeed.
-If delivery is uncertain, check GitHub before resolving it with `<leader>r`.
+If delivery is uncertain, check GitHub before resolving it with `<leader>R`.
 
 In PR Overview, edit Description directly as Markdown. Author, Repo, Head and
 Activity are read-only. Active Review keeps PR metadata protected.
@@ -695,8 +696,8 @@ The default leader here is Space. These commands work from a field.
 | `b` | Browse on GitHub |
 | `<leader>gp` | Preview the issue description |
 | `R` | Refresh the document |
-| `<leader>r` | Resolve an uncertain write |
-| `<leader>gv` | Change PR view |
+| `<leader>R` | Resolve an uncertain write |
+| `<leader>r` | Change PR view |
 | `?` | Show commands |
 | `q` | Close the document |
 
@@ -716,7 +717,13 @@ one edit.
 
 ## Pull request review
 
-Review drafts stay local until you submit. Nothing reaches GitHub while you write a summary, inline comment, or reply.
+Selecting a PR from `onr` always opens PR Overview (`pr-<number>`), even if
+you previously reviewed that PR. Start Review (`<leader>r`) switches it to the
+diff and renames it `review-<number>`. The header shows the PR,
+base and head revisions, and the number of GitHub draft comments and replies.
+Use `S` and `U` on a file, hunk, or Visual selection to move changes between
+Unviewed and Viewed. `A` opens a private AI discussion. The draft count and
+the submitted GitHub review never include those discussions.
 
 Drop a PNG, JPEG, GIF or WebP file into an issue or PR description, comment editor or review summary. A terminal paste of a single absolute image path works too. Forge inserts Markdown with the filename as editable alt text. Graphics-capable terminals show a local preview. Non-PNG previews require ImageMagick or FFmpeg.
 
@@ -726,13 +733,13 @@ Keep the file unchanged until you save the document or submit the review. Forge 
 | --- | --- | --- |
 | `C` | Review | Open the composer on the selected diff rows, a saved draft card, or a published thread. Saving stores the comment or reply as a draft. |
 | `J` | Review | Archive an agent-only thread or delete the selected review draft. Walkthroughs and published comments stay in place. |
-| `<C-s>`, `:w` | Review | Save the review summary locally. |
+| `cc` | Review | Open the final comment editor. `Ctrl-S` saves the draft locally. `Esc` returns to the diff without submitting. |
 | `<C-s>`, `J` | Overview | Save or delete your published GitHub comment. PR title, description, and reviewers stay editable. |
 | `<leader>gc` | Overview | Switch to Review and open the composer at the published thread. |
-| `cc` | Review | Choose a verdict and submit the summary and every saved draft comment and reply as one GitHub review. |
+| `oY`, `oN`, `oC` | Review | Approve, request changes, or comment. Confirm with `y` to send the saved final comment and inline drafts. `n` keeps the draft. |
 | `gB` | Any | Resolve a submission whose outcome is unknown. |
 
-After you choose a verdict, Forge records the submission before it contacts GitHub. A confirmed review clears the summary and draft cards. A rejected review unlocks the intact draft and shows the reason. An unknown outcome keeps the draft frozen until `gB` resolves it, including after Forge restarts. Other pull requests stay editable.
+After you confirm a verdict, Forge records the submission before it contacts GitHub. A confirmed review clears the summary and draft cards. A rejected review unlocks the intact draft and shows the reason. An unknown outcome keeps the draft frozen until `gB` resolves it, including after Forge restarts. Other pull requests stay editable.
 
 ## Pull request walkthrough
 
@@ -776,6 +783,9 @@ declaration's rows, and a jump to such a comment reports that it has no row in t
 displayed diff.
 
 ## Diff controls
+
+Rendered hunk headings show `@@ +added -removed`. Counts exclude unchanged
+context, including folded lines. Raw Git patch text keeps its original ranges.
 
 Status, branch comparisons, PR and commit reviews, walkthrough review excerpts,
 and saved timeline diffs start with **Full** presentation and **All** visibility.

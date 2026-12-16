@@ -1137,7 +1137,7 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 15,
+                    "column": 8,
                     "row": 0
                   },
                   "start": {
@@ -1147,11 +1147,11 @@
                 }
               },
               {
-                "capture": "ForgeDeleteRange",
+                "capture": "ForgeAddRange",
                 "priority": 110,
                 "range": {
                   "end": {
-                    "column": 7,
+                    "column": 5,
                     "row": 0
                   },
                   "start": {
@@ -1161,15 +1161,15 @@
                 }
               },
               {
-                "capture": "ForgeAddRange",
+                "capture": "ForgeDeleteRange",
                 "priority": 110,
                 "range": {
                   "end": {
-                    "column": 12,
+                    "column": 8,
                     "row": 0
                   },
                   "start": {
-                    "column": 8,
+                    "column": 6,
                     "row": 0
                   }
                 }
@@ -1209,7 +1209,7 @@
             "target": []
           },
           "text": [
-            "@@ -1,6 +1,6 @@"
+            "@@ +2 -2"
           ]
         },
         {
@@ -2621,7 +2621,7 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 15,
+                    "column": 8,
                     "row": 0
                   },
                   "start": {
@@ -2631,11 +2631,11 @@
                 }
               },
               {
-                "capture": "ForgeDeleteRange",
+                "capture": "ForgeAddRange",
                 "priority": 110,
                 "range": {
                   "end": {
-                    "column": 7,
+                    "column": 5,
                     "row": 0
                   },
                   "start": {
@@ -2645,15 +2645,15 @@
                 }
               },
               {
-                "capture": "ForgeAddRange",
+                "capture": "ForgeDeleteRange",
                 "priority": 110,
                 "range": {
                   "end": {
-                    "column": 12,
+                    "column": 8,
                     "row": 0
                   },
                   "start": {
-                    "column": 8,
+                    "column": 6,
                     "row": 0
                   }
                 }
@@ -2698,7 +2698,7 @@
             "target": []
           },
           "text": [
-            "@@ -1,6 +1,6 @@"
+            "@@ +2 -2"
           ]
         },
         {
@@ -3988,7 +3988,7 @@
                 "priority": 100,
                 "range": {
                   "end": {
-                    "column": 15,
+                    "column": 8,
                     "row": 0
                   },
                   "start": {
@@ -3998,11 +3998,11 @@
                 }
               },
               {
-                "capture": "ForgeDeleteRange",
+                "capture": "ForgeAddRange",
                 "priority": 110,
                 "range": {
                   "end": {
-                    "column": 7,
+                    "column": 5,
                     "row": 0
                   },
                   "start": {
@@ -4012,15 +4012,15 @@
                 }
               },
               {
-                "capture": "ForgeAddRange",
+                "capture": "ForgeDeleteRange",
                 "priority": 110,
                 "range": {
                   "end": {
-                    "column": 12,
+                    "column": 8,
                     "row": 0
                   },
                   "start": {
-                    "column": 8,
+                    "column": 6,
                     "row": 0
                   }
                 }
@@ -4065,7 +4065,7 @@
             "target": []
           },
           "text": [
-            "@@ -1,6 +1,6 @@"
+            "@@ +2 -2"
           ]
         },
         {
@@ -10137,7 +10137,7 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 15,
+                          "column": 8,
                           "row": 0
                         },
                         "start": {
@@ -10147,11 +10147,11 @@
                       }
                     },
                     {
-                      "capture": "ForgeDeleteRange",
+                      "capture": "ForgeAddRange",
                       "priority": 110,
                       "range": {
                         "end": {
-                          "column": 7,
+                          "column": 5,
                           "row": 0
                         },
                         "start": {
@@ -10161,15 +10161,15 @@
                       }
                     },
                     {
-                      "capture": "ForgeAddRange",
+                      "capture": "ForgeDeleteRange",
                       "priority": 110,
                       "range": {
                         "end": {
-                          "column": 12,
+                          "column": 8,
                           "row": 0
                         },
                         "start": {
-                          "column": 8,
+                          "column": 6,
                           "row": 0
                         }
                       }
@@ -10680,7 +10680,7 @@
                 "removed_rows": 0,
                 "start_row": 39,
                 "text": [
-                  "@@ -1,6 +1,6 @@",
+                  "@@ +2 -2",
                   "    previous();",
                   "    first_commit();",
                   "}"
@@ -13342,7 +13342,7 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
@@ -13352,11 +13352,11 @@
                     }
                   },
                   {
-                    "capture": "ForgeDeleteRange",
+                    "capture": "ForgeAddRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 7,
+                        "column": 5,
                         "row": 0
                       },
                       "start": {
@@ -13366,15 +13366,15 @@
                     }
                   },
                   {
-                    "capture": "ForgeAddRange",
+                    "capture": "ForgeDeleteRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 12,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
-                        "column": 8,
+                        "column": 6,
                         "row": 0
                       }
                     }
@@ -13419,7 +13419,7 @@
                 "target": []
               },
               "text": [
-                "@@ -1,6 +1,6 @@"
+                "@@ +2 -2"
               ]
             },
             {
@@ -16470,7 +16470,7 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
@@ -16480,11 +16480,11 @@
                     }
                   },
                   {
-                    "capture": "ForgeDeleteRange",
+                    "capture": "ForgeAddRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 7,
+                        "column": 5,
                         "row": 0
                       },
                       "start": {
@@ -16494,15 +16494,15 @@
                     }
                   },
                   {
-                    "capture": "ForgeAddRange",
+                    "capture": "ForgeDeleteRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 12,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
-                        "column": 8,
+                        "column": 6,
                         "row": 0
                       }
                     }
@@ -16547,7 +16547,7 @@
                 "target": []
               },
               "text": [
-                "@@ -1,6 +1,6 @@"
+                "@@ +2 -2"
               ]
             },
             {
@@ -17095,7 +17095,7 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 15,
+                          "column": 8,
                           "row": 0
                         },
                         "start": {
@@ -17105,11 +17105,11 @@
                       }
                     },
                     {
-                      "capture": "ForgeDeleteRange",
+                      "capture": "ForgeAddRange",
                       "priority": 110,
                       "range": {
                         "end": {
-                          "column": 7,
+                          "column": 5,
                           "row": 0
                         },
                         "start": {
@@ -17119,15 +17119,15 @@
                       }
                     },
                     {
-                      "capture": "ForgeAddRange",
+                      "capture": "ForgeDeleteRange",
                       "priority": 110,
                       "range": {
                         "end": {
-                          "column": 12,
+                          "column": 8,
                           "row": 0
                         },
                         "start": {
-                          "column": 8,
+                          "column": 6,
                           "row": 0
                         }
                       }
@@ -17627,7 +17627,7 @@
                 "removed_rows": 2,
                 "start_row": 23,
                 "text": [
-                  "@@ -1,6 +1,6 @@",
+                  "@@ +2 -2",
                   "    previous();",
                   "    pr_current();",
                   "}"
@@ -17663,7 +17663,7 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 15,
+                          "column": 8,
                           "row": 0
                         },
                         "start": {
@@ -17673,11 +17673,11 @@
                       }
                     },
                     {
-                      "capture": "ForgeDeleteRange",
+                      "capture": "ForgeAddRange",
                       "priority": 110,
                       "range": {
                         "end": {
-                          "column": 7,
+                          "column": 5,
                           "row": 0
                         },
                         "start": {
@@ -17687,15 +17687,15 @@
                       }
                     },
                     {
-                      "capture": "ForgeAddRange",
+                      "capture": "ForgeDeleteRange",
                       "priority": 110,
                       "range": {
                         "end": {
-                          "column": 12,
+                          "column": 8,
                           "row": 0
                         },
                         "start": {
-                          "column": 8,
+                          "column": 6,
                           "row": 0
                         }
                       }
@@ -18251,7 +18251,7 @@
                 "removed_rows": 6,
                 "start_row": 36,
                 "text": [
-                  "@@ -1,6 +1,6 @@",
+                  "@@ +2 -2",
                   "    previous();",
                   "    first_commit();",
                   "}"
@@ -18287,7 +18287,7 @@
                       "priority": 100,
                       "range": {
                         "end": {
-                          "column": 15,
+                          "column": 8,
                           "row": 0
                         },
                         "start": {
@@ -18297,11 +18297,11 @@
                       }
                     },
                     {
-                      "capture": "ForgeDeleteRange",
+                      "capture": "ForgeAddRange",
                       "priority": 110,
                       "range": {
                         "end": {
-                          "column": 7,
+                          "column": 5,
                           "row": 0
                         },
                         "start": {
@@ -18311,15 +18311,15 @@
                       }
                     },
                     {
-                      "capture": "ForgeAddRange",
+                      "capture": "ForgeDeleteRange",
                       "priority": 110,
                       "range": {
                         "end": {
-                          "column": 12,
+                          "column": 8,
                           "row": 0
                         },
                         "start": {
-                          "column": 8,
+                          "column": 6,
                           "row": 0
                         }
                       }
@@ -18788,7 +18788,7 @@
                 "removed_rows": 2,
                 "start_row": 32,
                 "text": [
-                  "@@ -1,6 +1,6 @@",
+                  "@@ +2 -2",
                   "    previous();",
                   "    second_commit();",
                   "}"
@@ -19923,7 +19923,7 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
@@ -19933,11 +19933,11 @@
                     }
                   },
                   {
-                    "capture": "ForgeDeleteRange",
+                    "capture": "ForgeAddRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 7,
+                        "column": 5,
                         "row": 0
                       },
                       "start": {
@@ -19947,15 +19947,15 @@
                     }
                   },
                   {
-                    "capture": "ForgeAddRange",
+                    "capture": "ForgeDeleteRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 12,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
-                        "column": 8,
+                        "column": 6,
                         "row": 0
                       }
                     }
@@ -19995,7 +19995,7 @@
                 "target": []
               },
               "text": [
-                "@@ -1,6 +1,6 @@"
+                "@@ +2 -2"
               ]
             },
             {
@@ -20663,7 +20663,7 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
@@ -20673,11 +20673,11 @@
                     }
                   },
                   {
-                    "capture": "ForgeDeleteRange",
+                    "capture": "ForgeAddRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 7,
+                        "column": 5,
                         "row": 0
                       },
                       "start": {
@@ -20687,15 +20687,15 @@
                     }
                   },
                   {
-                    "capture": "ForgeAddRange",
+                    "capture": "ForgeDeleteRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 12,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
-                        "column": 8,
+                        "column": 6,
                         "row": 0
                       }
                     }
@@ -20740,7 +20740,7 @@
                 "target": []
               },
               "text": [
-                "@@ -1,6 +1,6 @@"
+                "@@ +2 -2"
               ]
             },
             {
@@ -21275,7 +21275,7 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
@@ -21285,11 +21285,11 @@
                     }
                   },
                   {
-                    "capture": "ForgeDeleteRange",
+                    "capture": "ForgeAddRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 7,
+                        "column": 5,
                         "row": 0
                       },
                       "start": {
@@ -21299,15 +21299,15 @@
                     }
                   },
                   {
-                    "capture": "ForgeAddRange",
+                    "capture": "ForgeDeleteRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 12,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
-                        "column": 8,
+                        "column": 6,
                         "row": 0
                       }
                     }
@@ -21352,7 +21352,7 @@
                 "target": []
               },
               "text": [
-                "@@ -1,6 +1,6 @@"
+                "@@ +2 -2"
               ]
             },
             {
@@ -25353,7 +25353,7 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
@@ -25363,11 +25363,11 @@
                     }
                   },
                   {
-                    "capture": "ForgeDeleteRange",
+                    "capture": "ForgeAddRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 7,
+                        "column": 5,
                         "row": 0
                       },
                       "start": {
@@ -25377,15 +25377,15 @@
                     }
                   },
                   {
-                    "capture": "ForgeAddRange",
+                    "capture": "ForgeDeleteRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 12,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
-                        "column": 8,
+                        "column": 6,
                         "row": 0
                       }
                     }
@@ -25425,7 +25425,7 @@
                 "target": []
               },
               "text": [
-                "@@ -1,6 +1,6 @@"
+                "@@ +2 -2"
               ]
             },
             {
@@ -26837,7 +26837,7 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
@@ -26847,11 +26847,11 @@
                     }
                   },
                   {
-                    "capture": "ForgeDeleteRange",
+                    "capture": "ForgeAddRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 7,
+                        "column": 5,
                         "row": 0
                       },
                       "start": {
@@ -26861,15 +26861,15 @@
                     }
                   },
                   {
-                    "capture": "ForgeAddRange",
+                    "capture": "ForgeDeleteRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 12,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
-                        "column": 8,
+                        "column": 6,
                         "row": 0
                       }
                     }
@@ -26914,7 +26914,7 @@
                 "target": []
               },
               "text": [
-                "@@ -1,6 +1,6 @@"
+                "@@ +2 -2"
               ]
             },
             {
@@ -28204,7 +28204,7 @@
                     "priority": 100,
                     "range": {
                       "end": {
-                        "column": 15,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
@@ -28214,11 +28214,11 @@
                     }
                   },
                   {
-                    "capture": "ForgeDeleteRange",
+                    "capture": "ForgeAddRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 7,
+                        "column": 5,
                         "row": 0
                       },
                       "start": {
@@ -28228,15 +28228,15 @@
                     }
                   },
                   {
-                    "capture": "ForgeAddRange",
+                    "capture": "ForgeDeleteRange",
                     "priority": 110,
                     "range": {
                       "end": {
-                        "column": 12,
+                        "column": 8,
                         "row": 0
                       },
                       "start": {
-                        "column": 8,
+                        "column": 6,
                         "row": 0
                       }
                     }
@@ -28281,7 +28281,7 @@
                 "target": []
               },
               "text": [
-                "@@ -1,6 +1,6 @@"
+                "@@ +2 -2"
               ]
             },
             {

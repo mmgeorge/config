@@ -75,10 +75,10 @@ async fn patch_only_edit_loads_and_caches_only_demanded_hunks() {
     model.highlight_demanded_hunks(&syntax).await;
     assert_eq!(syntax.usage().cached_entries, 2);
     let first = rows(&model);
-    assert!(first.contains("@@ -10,2 +20,2 @@"));
+    assert!(first.contains("@@ +1 -1"));
     assert!(first.contains("Old title"));
     assert!(!first.contains("New title"));
-    assert!(!first.contains("@@ -40 +50 @@"));
+    assert_eq!(first.matches("@@").count(), 1);
     assert!(!first.contains("diff --git"));
     assert!(model.more());
 
@@ -164,7 +164,7 @@ fn patch_only_edit_round_trips_an_unavailable_semantic_view() {
     };
     assert!(model.expand_gap(&file, &invalid).is_err());
     let formatted = rows(&model);
-    assert!(formatted.contains("@@ -40 +50 @@\n    \"enabled\": true\n    \"enabled\": false"));
+    assert!(formatted.contains("@@ +1 -1\n    \"enabled\": true\n    \"enabled\": false"));
     model = model
         .reconfigure(
             DiffViewOptions {

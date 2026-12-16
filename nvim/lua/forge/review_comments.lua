@@ -1,4 +1,5 @@
 local M = {}
+local markdown = require("github.markdown_text")
 local comments = require("forge.draft_comments")
 local editable = require("forge.editable")
 local source_mapping = require("forge.draft_source")
@@ -50,7 +51,6 @@ end
 ---@field discussion_cards? ForgeDiscussionCards
 ---@field discussion_projection? fun()
 ---@field overview_requested? boolean
----@field parked_review_summary? { revision: integer, text: string[] }
 
 ---@class ForgeReviewCommentPresentation
 ---@field snapshot table
@@ -78,7 +78,7 @@ end
 
 local function draft_card(card, row)
   return { id = draft_card_id(card), draft = card, source_line = row.source_line, end_source_line = row.source_line,
-    body = card.text, readonly = true, heading = card.reply_to and "GitHub reply" or "GitHub comment" }
+    body = markdown.display(card.text), readonly = true, heading = card.reply_to and "GitHub draft reply" or "GitHub draft comment" }
 end
 
 ---@return ForgeReviewDraftComment?
@@ -232,7 +232,7 @@ function M.attach(state, delivery, recovery)
       if anchor and anchor.revision == comment.anchor.revision and anchor.path == comment.anchor.path
         and anchor.side == comment.anchor.side and anchor.last_line == comment.anchor.last_line then
         annotation[#annotation + 1] = { id = region, source_line = row.source_line,
-          end_source_line = row.source_line, body = comment.text,
+          end_source_line = row.source_line, body = markdown.display(comment.text),
           readonly = not comment.viewer_did_author }
         break
       end
@@ -273,7 +273,6 @@ function M.attach(state, delivery, recovery)
     state.project_rows = {}
     state.header = nil
     require("github.sidebar").schedule(state)
-    if state.mode ~= "overview" then return end
     for index, row in ipairs(source) do
       if row.block == "overview:Activity" and not row.hidden then
         local tail = vim.list_slice(source, index + 1)
@@ -362,7 +361,7 @@ function M.attach(state, delivery, recovery)
         local field = replica.editable.region[region]
         local current = state.comment_by_region[region]
         local body = field and field.pending and field.pending.text
-          or current and vim.split(current.text, "\n", { plain = true })
+          or current and vim.split(markdown.display(current.text), "\n", { plain = true })
         if body and row.block:match(":summary$") then
           row.display_text = (row.text:match("^(.-  )") or "") .. body[1]
         elseif body then
@@ -542,7 +541,7 @@ function M.attach(state, delivery, recovery)
           if not annotated[comment.region] and inline_region[comment.region] then
             local_state.annotation_list[#local_state.annotation_list + 1] = {
               id = comment.region, source_line = 0, end_source_line = 0,
-              body = comment.text, readonly = not comment.viewer_did_author,
+              body = markdown.display(comment.text), readonly = not comment.viewer_did_author,
             }
           end
           if not (replica.editable.region[comment.region] or {}).pending then
@@ -665,17 +664,13 @@ function M.apply_snapshot(state, delivery)
     local before = replica.projection.source
     local next_source = buffer.fragment(delivery.snapshot, true, before)
     local prepared = { block = next_source.block, position = {}, changed = {}, retired = {} }
-    local parked = state.parked_review_summary
     for id in pairs(before.block) do
       if not next_source.block[id] then prepared.retired[id] = true end
     end
     for region, owner in pairs(before.region_owner) do
       local field = replica.editable.region[region]
       if field and field.pending and next_source.region_owner[region] ~= owner then
-        if region ~= "review_summary" or not state.overview_requested or next_source.region_owner[region] then
-          return { kind = "Deferred" }
-        end
-        parked = { revision = field.revision, text = vim.deepcopy(field.pending.text) }
+        return { kind = "Deferred" }
       end
     end
     for id in pairs(next_source.block) do
@@ -684,22 +679,6 @@ function M.apply_snapshot(state, delivery)
     end
     state.comparison = delivery.comparison
     local applied = publish_source(state, next_source, prepared, delivery.inline_anchor or {}, delivery.comment or {})
-    state.parked_review_summary = parked
-    local anchor = replica.editable.native.anchor.review_summary
-    if parked and anchor then
-      if replica.editable.region.review_summary.revision == parked.revision then
-        local buf = replica.buffer
-        local modifiable = vim.bo[buf].modifiable
-        vim.bo[buf].modifiable = true
-        local restored, failure = pcall(vim.api.nvim_buf_set_text, buf, anchor.start.row, anchor.start.column,
-          anchor.finish.row, anchor.finish.column, parked.text)
-        vim.bo[buf].modifiable = modifiable
-        if not restored then error(failure) end
-        state.parked_review_summary = nil
-      elseif not before.region_owner.review_summary then
-        state.notice("The review summary changed while hidden. The unsaved text is retained in this buffer.")
-      end
-    end
     if state.discussion_projection then state.discussion_projection() end
     return applied
   end)
@@ -757,7 +736,7 @@ function M.edit_published(state, comment)
   local edit, region = replica.editable, comment.region
   local entry = edit.region[region]
   local pending = entry and entry.pending
-  local initial = pending and table.concat(pending.text, "\n") or comment.text
+  local initial = pending and table.concat(pending.text, "\n") or markdown.display(comment.text)
   require("forge.shared.comment_input").open(target, false, function() end, nil, {
     plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = "GitHub comment", source_caption = "Edit comment",
     save_view = "review", save_action = "sync", initial_text = initial,
@@ -938,7 +917,7 @@ function M.compose(state, save)
   local heading = reply_to and "GitHub reply" or "GitHub comment"
   require("forge.shared.comment_input").open(target, false, function() end, nil, {
     plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = heading, source_caption = heading,
-    save_view = "review", save_action = "sync", initial_text = existing and existing.text or nil,
+    save_view = "review", save_action = "sync", initial_text = existing and markdown.display(existing.text) or nil,
     is_current = function() return state.active and state.local_comment_view == view end,
     confirm = function(draft, done)
       if not vim.deep_equal(comparison, state.comparison) then
@@ -946,7 +925,7 @@ function M.compose(state, save)
         return
       end
       -- The save adopts the committed draft, which redraws the card; the composer closes after that.
-      save(definition, draft.text, done)
+      save(definition, existing and markdown.authored(existing.text, draft.text) or draft.text, done)
     end,
   })
   return true

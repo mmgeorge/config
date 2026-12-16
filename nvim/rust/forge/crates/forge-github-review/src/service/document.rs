@@ -107,6 +107,8 @@ impl ReviewService {
             repository,
             mode,
             viewed_file,
+            review_header,
+            draft,
         ) = {
             let document = owner.document.lock().expect("review document poisoned");
             let owner_width = document.views.profile().cloned();
@@ -116,37 +118,47 @@ impl ReviewService {
             );
             let captured = document.capture_draft_state()?;
             let snapshot = document.snapshot()?;
+            let draft = document.draft_state_cached()?;
+            let review_header = draft
+                .as_ref()
+                .map(|draft| {
+                    let title = snapshot
+                        .field
+                        .iter()
+                        .find(|field| field.region.0 == "title")
+                        .map_or("", |field| field.baseline.as_str());
+                    let base_name = snapshot
+                        .field
+                        .iter()
+                        .find(|field| field.region.0 == "base")
+                        .map(|field| field.baseline.as_str())
+                        .filter(|name| !name.is_empty());
+                    review_header(&document, title, base_name, draft)
+                })
+                .transpose()?;
             let merged = snapshot.field.iter().any(|field| {
                 field.region.0 == "status" && field.baseline.eq_ignore_ascii_case("merged")
             });
             let mut region: Vec<_> = snapshot
                 .field
                 .into_iter()
+                .filter(|_| draft.is_none())
                 .map(|field| RegionPresentation {
                     editable: document.header_editable(&field.region.0, merged),
                     region: field.region,
                     revision: field.revision,
                     sequence: field.sequence,
-                    text: field.text,
+                    text: display_text(field.text),
                 })
                 .collect();
-            if let Some(summary) = snapshot.summary {
-                region.push(RegionPresentation {
-                    region: summary.region,
-                    revision: summary.revision,
-                    sequence: summary.sequence,
-                    text: summary.text,
-                    editable: true,
-                });
-            }
-            for (identity, _) in document.comments.records() {
+            for (identity, _) in document.comments.records().filter(|_| draft.is_none()) {
                 let comment = document.comment_snapshot(identity)?;
                 if !comment.deleted && !document.comments.is_local_draft(identity) {
                     region.push(RegionPresentation {
                         region: comment.region,
                         revision: comment.revision,
                         sequence: comment.sequence,
-                        text: comment.text,
+                        text: display_text(comment.text),
                         editable: document.mode == crate::review::ReviewMode::Overview
                             && comment.viewer_did_author,
                     });
@@ -214,6 +226,8 @@ impl ReviewService {
                     .projected_viewed_progress()
                     .cloned()
                     .unwrap_or_default(),
+                review_header,
+                draft,
             )
         };
         for kind in [
@@ -225,6 +239,9 @@ impl ReviewService {
             super::ReviewSectionKind::Commits,
         ] {
             section.entry(kind).or_default();
+        }
+        if review_header.is_some() {
+            section.retain(|kind, _| *kind == super::ReviewSectionKind::Files);
         }
         let syntax_started = std::time::Instant::now();
         let body_syntax = if let (Some(engine), Some(body)) = (
@@ -272,7 +289,7 @@ impl ReviewService {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         permit.submit(move |_| {
             let result = (|| {
-                let mut block = Vec::with_capacity(region.len() * 2);
+                let mut block = review_header.unwrap_or_else(|| Vec::with_capacity(region.len() * 2));
                 let mut description = Vec::new();
                 let mut authored = Vec::new();
                 let mut header = BTreeMap::new();
@@ -835,7 +852,7 @@ impl ReviewService {
                 .filter(|(identity, _)| !document.comments.is_local_draft(*identity))
                 .map(|(identity, _)| document.comment_snapshot(identity))
                 .collect::<Result<Vec<_>>>()?,
-            draft: document.draft_state_cached()?,
+            draft,
             timing: ReviewMaterializationTiming {
                 capture_us: syntax_started.duration_since(started).as_micros() as u64,
                 syntax_us,
@@ -924,7 +941,7 @@ impl ReviewDocument {
                     region: comment.region.clone(),
                     revision: comment.revision,
                     sequence: comment.sequence,
-                    text: comment.text.clone(),
+                    text: display_text(comment.text.clone()),
                     editable: self.mode == crate::review::ReviewMode::Overview
                         && comment.viewer_did_author,
                 },
@@ -947,7 +964,7 @@ impl ReviewDocument {
                 region: comment.region.clone(),
                 revision: comment.revision,
                 sequence: comment.sequence,
-                text: comment.text.clone(),
+                text: display_text(comment.text.clone()),
                 editable: self.mode == crate::review::ReviewMode::Overview
                     && comment.viewer_did_author,
             },
@@ -969,7 +986,7 @@ impl ReviewDocument {
                     region: edit.region.clone(),
                     base: edit.base,
                     sequence: edit.sequence,
-                    text: BufferText::from_rows(edit.text.split('\n'))?,
+                    text: BufferText::from_rows(edit.text.replace("\r\n", "\n").split('\n'))?,
                 })? {
                     LocalEditPreparation::Prepared(prepared) => Some(prepared),
                     LocalEditPreparation::Rejected(result) => {
@@ -1011,6 +1028,14 @@ fn region_label(identity: &str, body: &BufferBlock) -> Result<BufferBlock> {
         attach_fold(&mut block, format!("review:comment:{identity}"), body, true);
     }
     Ok(block)
+}
+
+fn display_text(source: String) -> String {
+    if source.contains("\r\n") {
+        source.replace("\r\n", "\n")
+    } else {
+        source
+    }
 }
 
 fn region_block(
@@ -1732,8 +1757,82 @@ fn header_row(name: &str, value: &str, capture: &str) -> Result<BufferBlock> {
             priority: 100,
         });
     }
+
     crate::header::label(&mut row, name);
     Ok(row)
+}
+
+fn review_header(
+    document: &ReviewDocument,
+    title: &str,
+    base_name: Option<&str>,
+    draft: &crate::review::ReviewDraftState,
+) -> Result<Vec<BufferBlock>> {
+    let overview = document.section.get(&super::ReviewSectionKind::Overview);
+    let detail = |label| {
+        overview
+            .and_then(|section| section.item.first())
+            .and_then(|item| item.detail.iter().find(|(name, _)| name == label))
+            .map(|(_, value)| value.as_str())
+    };
+    let reference = |name: Option<&str>, commit| match (name, detail(commit)) {
+        (Some(name), Some(sha)) => format!("{name}  {}", sha.get(..7).unwrap_or(sha)),
+        (Some(name), None) => name.to_owned(),
+        (_, Some(sha)) => sha.to_owned(),
+        _ => "Unavailable".to_owned(),
+    };
+    let replies = draft
+        .comment
+        .iter()
+        .filter(|comment| comment.reply_to.is_some())
+        .count();
+    let inline = draft.comment.len() - replies;
+    let summary = if draft.summary.trim().is_empty() {
+        "no final comment"
+    } else {
+        "final comment saved"
+    };
+    let mut rows = vec![
+        header_row(
+            "PR",
+            &format!(
+                "{}#{} · {title}",
+                document.target.repository.repository_name(),
+                document.target.number
+            ),
+            "ForgeStatusPR",
+        )?,
+        header_row(
+            "Base",
+            &reference(detail("Base").or(base_name), "Base commit"),
+            "ForgeStatusBranch",
+        )?,
+        header_row(
+            "Head",
+            &reference(detail("Head"), "Head commit"),
+            "ForgeStatusBranch",
+        )?,
+        header_row(
+            "GitHub draft",
+            &format!(
+                "{inline} inline {}, {replies} {}, {summary}",
+                if inline == 1 { "comment" } else { "comments" },
+                if replies == 1 { "reply" } else { "replies" }
+            ),
+            "ForgeStatusPR",
+        )?,
+    ];
+    if let Some(diagnostic) = overview.and_then(|section| section.diagnostic.as_deref()) {
+        rows.push(header_row("Overview", diagnostic, "WarningMsg")?);
+    }
+    if draft.comment.iter().any(|comment| comment.stale) {
+        rows.push(header_row(
+            "Warning",
+            "The PR head changed. Re-anchor stale comments before submitting.",
+            "WarningMsg",
+        )?);
+    }
+    Ok(rows)
 }
 
 /// Use complete metadata for edits, retaining the read-only overview while fields load.
@@ -1923,8 +2022,11 @@ fn render_markdown(
     width: &WidthProfile,
     link: &mut std::collections::BTreeMap<BlockId, Vec<forge_markdown::markdown::MarkdownLink>>,
 ) -> Result<BufferBlock> {
-    let rendered =
-        forge_markdown::markdown::MarkdownRenderer::render(identity.clone(), source, width)?;
+    let rendered = forge_markdown::markdown::MarkdownRenderer::render(
+        identity.clone(),
+        &source.replace("\r\n", "\n"),
+        width,
+    )?;
     link.insert(identity, rendered.link);
     Ok(rendered.block)
 }

@@ -2,7 +2,7 @@
 use forge_buffer::{ContractError, block::BufferBlock, identity::BlockId};
 
 use crate::file_header::FileChange;
-use crate::presentation::{DiffPresenter, HunkHeading};
+use crate::presentation::DiffPresenter;
 use forge_diff::cache::{AnalysisBytes, AnalysisCache, AnalysisKey, MatcherKey};
 use forge_diff::display::{
     DisplayCursor, DisplayHunk, DisplaySource, DisplayState, RowCoordinates,
@@ -266,7 +266,6 @@ impl PageCursor for ComparisonProjection {
                 index,
                 BlockId(format!("{}:hunk:{index}", self.identity.0)),
                 &group,
-                HunkHeading::Ranges,
             )? {
                 blocks.push(header);
             }

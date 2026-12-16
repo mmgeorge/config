@@ -637,11 +637,7 @@ fn diff_blocks(commit: &str, path: &str, patch: &str) -> Result<Vec<BufferBlock>
     let mut blocks = Vec::new();
     for (index, hunk) in patch.file[0].hunk.iter().enumerate() {
         let (group, rows) = forge_diff_view::presentation::patch_rows(hunk);
-        blocks.push(presenter.hunk(
-            BlockId(format!("{prefix}:hunk:{index}")),
-            &group,
-            forge_diff_view::presentation::HunkHeading::Saved(&hunk.header),
-        )?);
+        blocks.push(presenter.hunk(BlockId(format!("{prefix}:hunk:{index}")), group.counts)?);
         for (batch, rows) in rows.chunks(128).enumerate() {
             blocks.push(presenter.rows(
                 BlockId(format!("{prefix}:hunk:{index}:rows:{batch}")),

@@ -325,7 +325,8 @@ impl ReviewDocument {
     }
 
     /// Retains native text without requiring a layout acknowledgement. Title shape is checked at save.
-    pub fn region_edit(&mut self, edit: RegionEdit) -> Result<EditAcknowledgement> {
+    pub fn region_edit(&mut self, mut edit: RegionEdit) -> Result<EditAcknowledgement> {
+        self.restore_line_endings(&mut edit)?;
         if self.comments.contains_region(&edit.region) {
             return self.comments.accept(&mut self.edits, edit);
         }
@@ -364,8 +365,9 @@ impl ReviewDocument {
 
     /// Captures PR fields and published comment edits without projecting typing-time document
     /// patches. Draft comments and the review summary are saved only through draft operations.
-    pub fn capture_draft(&mut self, capture: Vec<RegionEdit>) -> Result<()> {
-        for edit in &capture {
+    pub fn capture_draft(&mut self, mut capture: Vec<RegionEdit>) -> Result<()> {
+        for edit in &mut capture {
+            self.restore_line_endings(edit)?;
             if self.comments.contains_region(&edit.region) {
                 self.comments.validate_capture(&self.edits, &edit.region)?;
             }
@@ -378,6 +380,24 @@ impl ReviewDocument {
             }
         }
         self.comments.accept_capture(&mut self.edits, capture)?;
+        Ok(())
+    }
+
+    fn restore_line_endings(&self, edit: &mut RegionEdit) -> Result<()> {
+        if !edit.text.contains('\n') || edit.text.contains("\r\n") {
+            return Ok(());
+        }
+        let previous = self.edits.snapshot(&edit.region)?.text;
+        if previous.contains("\r\n") {
+            let logical = previous.replace("\r\n", "\n");
+            if edit.text == logical {
+                edit.text = previous.to_owned();
+            } else if previous.matches("\r\n").count()
+                == previous.bytes().filter(|&b| b == b'\n').count()
+            {
+                edit.text = edit.text.replace('\n', "\r\n");
+            }
+        }
         Ok(())
     }
 

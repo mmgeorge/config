@@ -564,12 +564,6 @@ impl SourcePreparation {
             .parse::<u64>()?;
         let mut hunk = HashMap::new();
         let mut raw_target = self.raw_target;
-        let raw_counts = projection
-            .analysis()
-            .hunks()
-            .iter()
-            .map(|hunk| (hunk.id, (hunk.new_lines.len(), hunk.old_lines.len())))
-            .collect::<HashMap<_, _>>();
         let mut projected_group = HashMap::new();
         let analysis = projection.analysis();
         let mut fingerprints = HashMap::new();
@@ -630,13 +624,6 @@ impl SourcePreparation {
                     {
                         group_index = group_index.saturating_sub(1);
                     }
-                    let (added, removed) = display
-                        .raw_ids
-                        .iter()
-                        .filter_map(|identity| raw_counts.get(identity))
-                        .fold((0, 0), |(added, removed), (next_added, next_removed)| {
-                            (added + next_added, removed + next_removed)
-                        });
                     if owner.is_none() {
                         block.id = match self.group_target.get(&display.raw_ids) {
                             Some(previous) => previous.header.clone(),
@@ -650,16 +637,6 @@ impl SourcePreparation {
                             )),
                         };
                     }
-                    let content_node = block.metadata.content_node.clone();
-                    let source_anchor = block.metadata.source_anchor.clone();
-                    *block = forge_diff_view::presentation::DiffPresenter::new(Default::default())
-                        .hunk(
-                            block.id.clone(),
-                            display,
-                            forge_diff_view::presentation::HunkHeading::Counts { added, removed },
-                        )?;
-                    block.metadata.content_node = content_node;
-                    block.metadata.source_anchor = source_anchor;
                     group = display.raw_ids.clone();
                     let coordinate = if display.new_lines.is_empty() {
                         SourceCoordinate {

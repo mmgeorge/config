@@ -12,7 +12,6 @@ local document_window = require("github.document_window")
 local runner_for_test
 local finish_close
 local dispatch_save
-local dispatch_submission
 local dispatch_lifecycle
 local load_actor
 local save_draft_from_composer
@@ -202,11 +201,14 @@ local function load_initial_sections(state)
 end
 
 finish_close = function(state, dispose)
+  if state.final_comment_window then
+    require("forge.infra.popup_window").close(state.final_comment_window, false)
+  end
   if not dispose and state.replica and vim.api.nvim_buf_is_loaded(state.replica.buffer)
     and (state.cache_key and retained[state.cache_key] == state
       or vim.bo[state.replica.buffer].modified or editable.suspend_generated_text(state.replica.editable)
       or state.saving or state.pending_operation or state.comment_running
-      or state.submission_running or state.lifecycle_running
+      or state.draft_running or state.submission_running or state.lifecycle_running
       or state.save_recovering) then
     state.closing, state.hidden = false, true
     if state.view then state.closed_view = state.view input.close(state.view) state.view = nil end
@@ -257,7 +259,6 @@ end
 
 local function settled(state)
   if M.drain_diff_controls(state) then return end
-  if state.pending_submission and dispatch_submission(state) then return end
   if publication_unavailable(state) then return end
   local pending = state.pending_operation
   if pending then
@@ -368,7 +369,7 @@ end
 function M.sync_dirty(state)
   local replica = state.replica
   if not replica or not replica.editable.native or not state.fields then return end
-  local dirty = field_editor.dirty(state) or state.parked_review_summary ~= nil
+  local dirty = field_editor.dirty(state)
   for _, comment in pairs(state.comment_by_region or {}) do
     if comment.dirty or comment.uncertain then dirty = true break end
   end
@@ -436,10 +437,11 @@ function M.refresh(state, callback)
       end
       defer_projection(state)
     end
-    if applied.kind == "Applied" and overview then
-      state.overview_requested = nil
-      if state.mode ~= "overview" then
-        state.mode = "overview"
+    if applied.kind == "Applied" and delivery.snapshot.revision == state.replica.revision then
+      if overview then state.overview_requested = nil end
+      local displayed = type(delivery.draft) == "table" and "batched" or "overview"
+      if state.mode ~= displayed then
+        state.mode = displayed
         if state.bind_commands then state.bind_commands() end
       end
     end
@@ -1060,11 +1062,11 @@ local function save_comments(state, finish)
   return true
 end
 
---- Save PR fields in Overview, or the review summary locally in Review.
+--- Save PR fields in Overview. The review composer saves its own draft.
 ---@param state table
 ---@param confirmed? boolean
 function M.save(state, confirmed)
-  if state.mode == "batched" then return M.save_summary(state) end
+  if state.mode == "batched" then return end
   if not state.active or not state.replica or not state.replica.editable.native then return end
   for _, field in ipairs(state.fields or {}) do
     if field.uncertain then state.save_uncertain = true end
@@ -1194,11 +1196,15 @@ function M.begin_batched(state, callback)
       if state.overview_requested then M.refresh(state) end
       return
     end
-    state.mode, state.viewed_file = delivery.mode, delivery.viewed_file or {}
+    state.viewed_file = delivery.viewed_file or {}
     adopt_draft(state, delivery.draft)
-    if state.bind_commands then state.bind_commands() end
-    M.refresh(state, open_pending_compose(state))
-    if callback then callback(delivery) end
+    local compose = open_pending_compose(state)
+    M.refresh(state, function(applied)
+      if applied and state.mode == "batched" then
+        if compose then compose() end
+        if callback then callback(delivery) end
+      elseif callback then callback(nil, state.failure or "Review has not been displayed") end
+    end)
   end)
   return true
 end
@@ -1215,7 +1221,7 @@ local function submit_viewed(state, params, viewed, callback)
       if state.overview_requested then M.refresh(state) end
       return
     end
-    state.mode, state.viewed_file = delivery.mode, delivery.viewed_file or {}
+    state.viewed_file = delivery.viewed_file or {}
     M.refresh(state)
     if callback then callback(delivery) end
   end)
@@ -1233,43 +1239,18 @@ function M.set_viewed_active(state, viewed, visual)
   return submit_viewed(state, { selected_blocks = blocks, revision = state.replica.revision, visual = visual == true }, viewed)
 end
 
-local function pick_verdict(state, callback)
-  if state.verdict_provider then return state.verdict_provider(callback) end
-  require("forge.infra.choice_popup").open({
-    title = "Submit review",
-    options = {
-      { key = "c", value = "comment", label = "Comment (no verdict)" },
-      { key = "a", value = "approve", label = "Approve" },
-      { key = "r", value = "request_changes", label = "Request changes" },
-    },
-    on_choice = callback,
-  })
-end
-
---- Review summary text in the editor, including text parked while Overview hides it.
----@param state table
----@return string?
-local function summary_text(state)
-  local replica = state.replica
-  local anchor = replica and replica.editable.native and replica.editable.native.anchor.review_summary
-  if anchor then
-    return table.concat(vim.api.nvim_buf_get_text(replica.buffer, anchor.start.row, anchor.start.column,
-      anchor.finish.row, anchor.finish.column, {}), "\n")
-  end
-  return state.parked_review_summary and table.concat(state.parked_review_summary.text, "\n") or nil
-end
-
 --- Send one local draft operation with the last observed draft revision and adopt the committed result.
 --- Draft operations run one at a time and never wait for a GitHub write. A conflict adopts the stored
 --- draft and reports failure so the composer or summary keeps its text. A frozen draft reports the retained submission.
 ---@param state table
----@param operation table `summary`, `upsert`, or `delete` operation.
----@param callback? fun(delivery: table?, failure: string?)
+---@param operation ForgeGithubReviewDraftOperation
+---@param callback? fun(delivery: ForgeGithubReviewDraftApplyDelivery?, failure: string?)
+---@param revision? string Revision observed when opening a longer-lived editor.
 ---@return boolean started
-function M.apply_draft(state, operation, callback)
+function M.apply_draft(state, operation, callback, revision)
   if not state.active or not state.document or not state.draft or state.draft_running then return false end
   state.draft_running = true
-  local params = { document = state.document, revision = state.draft.revision, draft = operation }
+  local params = { document = state.document, revision = revision or state.draft.revision, draft = operation }
   request(state, rpc.github.review_document_batch_draft_apply, params, function(delivery, failure)
     state.draft_running = false
     if failure or type(delivery) ~= "table" or type(delivery.draft) ~= "table" then
@@ -1288,19 +1269,68 @@ function M.apply_draft(state, operation, callback)
     end
     if message then failed(state, message) end
     notify_operation(state, callback, delivery, message)
+    if not state.submission_running then M.refresh(state) end
     settled(state)
   end)
   return true
 end
 
---- Save the review summary to the local draft. Typing never sends a request; this runs on `<C-s>` and `:w`.
+--- Edit a local final comment without changing the diff buffer or publishing the review.
 ---@param state table
----@param callback? fun(delivery: table?, failure: string?)
----@return boolean started
-function M.save_summary(state, callback)
-  local text = summary_text(state)
-  if not text then return false end
-  return M.apply_draft(state, { operation = "summary", text = text }, callback)
+function M.open_final_comment(state)
+  if not state.active or state.mode ~= "batched" or not state.document or not state.draft then return end
+  if state.final_comment_window and vim.api.nvim_win_is_valid(state.final_comment_window) then
+    vim.api.nvim_set_current_win(state.final_comment_window)
+    return
+  end
+  local document, revision = state.document, state.draft.revision
+  local popup = require("forge.infra.popup_window")
+  local buf, win = popup.open({
+    origin = popup.capture_origin(),
+    parent_win = state.window,
+    title = "Final review comment (local draft)",
+    width = math.max(1, math.min(72, vim.api.nvim_win_get_width(state.window) - 4)),
+    height = math.max(1, math.min(6, vim.api.nvim_win_get_height(state.window) - 4)),
+    filetype = "ForgeReviewFinalComment",
+    wrap = true,
+    linebreak = true,
+  })
+  state.final_comment_window = win
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win), once = true, callback = function() state.final_comment_window = nil end,
+  })
+  vim.bo[buf].buftype = "acwrite"
+  vim.api.nvim_buf_set_name(buf, "ForgeReviewFinalComment://" .. buf)
+  local markdown = require("github.markdown_text")
+  local baseline = state.draft.summary
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(markdown.display(baseline), "\n", { plain = true }))
+  vim.bo[buf].modified = false
+  require("github.images").attach(buf, state)
+  local function save()
+    if not state.active or state.mode ~= "batched" or state.document ~= document or state.host_lost or state.rebinding then
+      return failed(state, "The review changed. Reopen the final comment before saving.")
+    end
+    if state.submission_running or state.draft_running then
+      return failed(state, "The review draft is busy. Try saving again.")
+    end
+    local tick = vim.api.nvim_buf_get_changedtick(buf)
+    local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    if not M.apply_draft(state, { operation = "summary", text = markdown.authored(baseline, text) }, function(delivery, failure)
+      if delivery then revision = delivery.draft.revision end
+      if delivery and not failure then baseline = delivery.draft.summary end
+      if not failure and vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_get_changedtick(buf) == tick then
+        vim.bo[buf].modified = false
+      end
+    end, revision) then failed(state, "The review draft is unavailable. Reopen the final comment before saving.") end
+  end
+  for _, key in ipairs(require("forge.shared.keymaps").view_keys_for("review", "sync")) do
+    vim.keymap.set({ "n", "i" }, key, save, { buffer = buf, desc = "Save final review comment locally" })
+  end
+  vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = save })
+  vim.keymap.set({ "n", "i" }, "<Esc>", function()
+    vim.cmd("stopinsert")
+    popup.close(win)
+  end, { buffer = buf, desc = "Close final review comment" })
 end
 
 --- Remove the draft card under the cursor from the local draft.
@@ -1333,9 +1363,8 @@ end
 --- A confirmed outcome clears the submitted cards. A rejected outcome keeps the intact draft. An unknown or
 --- failed-settlement outcome keeps the draft frozen with `gB` available.
 ---@param state table
----@param pending table
 ---@return fun(delivery: table?, failure: string?)
-local function finish_submission(state, pending)
+local function finish_submission(state)
   return function(delivery, failure)
     state.submission_running = false
     if type(delivery) == "table" and type(delivery.draft) == "table" then adopt_draft(state, delivery.draft) end
@@ -1358,26 +1387,24 @@ local function finish_submission(state, pending)
       elseif block.reason == "fresh_observation_required" then
         failed(state, "Review outcome was closed as unknown. Refresh before submitting again.")
       else
-        failed(state, "Save at least one inline comment or reply before submitting.")
+        failed(state, "This review has no saved content to submit.")
       end
     end
     M.refresh(state)
-    notify_operation(state, pending.callback, delivery, failure)
     settled(state)
   end
 end
 
---- Send the chosen verdict with the summary and the observed draft revision. The host captures the saved
---- draft comments itself, so Lua sends no comment capture.
-dispatch_submission = function(state)
-  local pending = state.pending_submission
-  if not pending or not state.active or not state.draft or state.submission_running or state.draft_running
-    or state.rebinding or state.host_lost then return false end
-  state.pending_submission, state.submission_running = nil, true
-  local document, draft = state.document, state.draft
-  local texts = { pending.summary }
+---@param state table
+---@param document string
+---@param draft ForgeGithubReviewDraftState
+---@param comparison ForgeGithubReviewComparisonIdentity?
+---@param verdict ForgeGithubReviewVerdict
+local function dispatch_submission(state, document, draft, comparison, verdict)
+  state.submission_running = true
+  local texts = { draft.summary }
   for _, card in ipairs(draft.comment or {}) do table.insert(texts, card.text) end
-  local finish = finish_submission(state, pending)
+  local finish = finish_submission(state)
   require("github.images").prepare(state, texts, function(prepared, failure)
     if not state.active then return end
     if not prepared then return finish(nil, failure) end
@@ -1385,42 +1412,71 @@ dispatch_submission = function(state)
     -- cards, advancing the revision once per successful local write.
     local function advance(index, expected)
       if not state.active then return end
-      if state.host_lost or state.document ~= document or not state.draft or state.draft.revision ~= expected then
+      if state.host_lost or state.rebinding or state.mode ~= "batched" or state.document ~= document or not state.draft
+        or state.draft.revision ~= expected or not vim.deep_equal(state.comparison, comparison) then
         return finish(nil, "The review changed during upload. Check the draft before submitting.")
       end
       while index < #texts and texts[index + 1] == prepared[index + 1] do index = index + 1 end
       if index == #texts then
-        local params = { document = document, verdict = pending.verdict, revision = expected, summary = prepared[1] }
+        local params = { document = document, verdict = verdict, revision = expected, summary = prepared[1] }
         request(state, rpc.github.review_document_batch_submit, params, finish)
         return
       end
       local edit = { operation = "upsert", comment = draft.comment[index].comment, text = prepared[index + 1] }
       if not M.apply_draft(state, edit, function(delivery, problem)
-        if problem then finish(nil, problem) else advance(index + 1, delivery.draft.revision) end
+        if problem or not delivery then finish(nil, problem) else advance(index + 1, delivery.draft.revision) end
       end) then finish(nil, "The review draft is busy. Try submitting again.") end
     end
     advance(1, draft.revision)
   end)
-  return true
 end
 
---- Return the callback that starts a verdict's submission once the picker has chosen it.
+local verdict_label = { approve = "Approve", request_changes = "Request changes", comment = "Comment only" }
+
+--- Confirm one verdict for the displayed PR comparison and saved draft revision.
 ---@param state table
----@param callback? fun(delivery: table?, failure: string?)
-local function submit_with_verdict(state, callback)
-  return function(verdict)
-    if not verdict or not state.active or not state.draft then return end
-    -- The summary is read after the verdict is chosen, so text typed while the picker is open is included.
-    state.pending_submission = { verdict = verdict, summary = summary_text(state) or "", callback = callback }
-    dispatch_submission(state)
+---@param verdict ForgeGithubReviewVerdict
+---@return boolean opened
+function M.submit_batched(state, verdict)
+  if not state.active or state.mode ~= "batched" or not state.document or not state.draft or not verdict_label[verdict] then
+    return false
   end
-end
-
---- Choose a verdict and submit. The summary is captured after the verdict is chosen, so text typed
---- while the picker is open is included.
-function M.submit_batched(state, callback)
-  if not state.active or not state.document or not state.draft or state.draft.submission then return false end
-  pick_verdict(state, submit_with_verdict(state, callback))
+  if state.draft.submission then
+    failed(state, "The review has an unresolved submission. Recover it with gB.")
+    return false
+  end
+  if state.submission_running or state.draft_running or state.rebinding or state.host_lost then
+    failed(state, "The review draft is busy. Try again after it settles.")
+    return false
+  end
+  local document, draft, comparison = state.document, state.draft, vim.deepcopy(state.comparison)
+  local repository = state.repository
+  local name = repository and (repository.owner .. "/" .. repository.name) or "PR"
+  local comments, replies = 0, 0
+  for _, card in ipairs(draft.comment or {}) do
+    if card.reply_to then replies = replies + 1 else comments = comments + 1 end
+  end
+  require("forge.infra.choice_popup").open({
+    title = "Submit GitHub review",
+    relative = "editor",
+    details = {
+      ("%s#%s: %s"):format(name, tostring(state.number), verdict_label[verdict]),
+      ("%d inline comments, %d replies"):format(comments, replies),
+      vim.trim(draft.summary) ~= "" and "Final comment: saved" or "Final comment: none",
+    },
+    options = { { key = "y", value = true, label = "Send to GitHub" } },
+    cancel_keys = { "n", "<Esc>", "q" },
+    cancel_label = "Keep draft",
+    on_choice = function(confirmed)
+      if not confirmed then return end
+      if not state.active or state.mode ~= "batched" or state.document ~= document or not state.draft
+        or state.draft.submission or state.draft.revision ~= draft.revision or state.draft_running
+        or state.submission_running or state.host_lost or state.rebinding or not vim.deep_equal(state.comparison, comparison) then
+        return failed(state, "The review changed while confirming. Check the draft before submitting.")
+      end
+      dispatch_submission(state, document, draft, comparison, verdict)
+    end,
+  })
   return true
 end
 
@@ -1686,7 +1742,8 @@ end
 function M.rebind(state, callback)
   if not state.active or state.rebinding or not state.replica then return false end
   if not state.host_lost and state.generation == require("forge.client").host_get_generation()
-    and (state.saving or state.comment_running or state.submission_running or state.lifecycle_running or state.save_recovering) then
+    and (state.saving or state.comment_running or state.draft_running or state.submission_running
+      or state.lifecycle_running or state.save_recovering) then
     return false
   end
   state.rebinding = true
@@ -2033,7 +2090,6 @@ function M.open(options)
     })
     vim.bo[state.replica.buffer].buftype = "acwrite"
     vim.bo[state.replica.buffer].buflisted = true
-    vim.api.nvim_buf_set_name(state.replica.buffer, "PR://" .. state.document)
     if state.repository then load_actor(state) end
     if repository and repository.owner and repository.name then
       local repo = repository.owner .. "/" .. repository.name
@@ -2081,6 +2137,15 @@ function M.open(options)
     state.bind_commands = function()
     if state.commands then state.commands.close() end
     local batched = state.mode == "batched"
+    local label = (batched and "review-" or "pr-") .. tostring(state.number)
+    local name = vim.fs.joinpath(state.directory, label)
+    local existing = vim.fn.bufnr("^" .. vim.fn.escape(name, [[\.^$~[]]) .. "$")
+    if vim.uv.fs_stat(name) or (existing >= 0 and existing ~= state.replica.buffer and vim.api.nvim_buf_is_loaded(existing)) then
+      name = "forge://" .. state.document .. "/" .. label
+    end
+    if vim.api.nvim_buf_get_name(state.replica.buffer) ~= name then
+      vim.api.nvim_buf_set_name(state.replica.buffer, name)
+    end
     state.diff_controller = state.diff_controller or diff_view.attach()
     local function titled(title)
       local status = require("forge.review_walkthrough").status(state)
@@ -2136,7 +2201,10 @@ function M.open(options)
         end,
         viewed = function(visual) M.set_viewed_active(state, true, visual) end,
         unviewed = function(visual) M.set_viewed_active(state, false, visual) end,
-        submit = function() M.submit_batched(state) end,
+        final_comment = function() M.open_final_comment(state) end,
+        approve_review = function() M.submit_batched(state, "approve") end,
+        request_review_changes = function() M.submit_batched(state, "request_changes") end,
+        comment_review = function() M.submit_batched(state, "comment") end,
         walkthrough_generate = function() M.generate_walkthrough(state) end,
         walkthrough_next = function() M.step_walkthrough(state, true) end,
         walkthrough_previous = function() M.step_walkthrough(state, false) end,

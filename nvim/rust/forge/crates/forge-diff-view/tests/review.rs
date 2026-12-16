@@ -333,7 +333,7 @@ fn suggestion_comment_preserves_context_and_original_target() {
     let rows: Vec<_> = rendered.block.text.rows().collect();
     let first = preview.rows.start;
     assert!(rows[first].ends_with("nvim/init.lua +1 -0"));
-    assert_eq!(rows[first + 1], "@@ -5,1 +5,2 @@");
+    assert_eq!(rows[first + 1], "@@ +1 -0");
     assert_eq!(
         &rows[first + 2..preview.rows.end],
         &["-- comment", "call()"]
@@ -344,7 +344,7 @@ fn suggestion_comment_preserves_context_and_original_target() {
             .any(|row| row.contains("After."))
     );
     let metadata = rendered.block.metadata;
-    for (capture, expected) in [("ForgeDeleteRange", "-5,1"), ("ForgeAddRange", "+5,2")] {
+    for (capture, expected) in [("ForgeDeleteRange", "-0"), ("ForgeAddRange", "+1")] {
         let span = metadata
             .decoration
             .iter()
@@ -392,13 +392,7 @@ fn suggestion_empty_body_deletes_one_line() {
     let preview = rendered.suggestion.unwrap();
     assert!(preview.edit.replacement.is_empty());
     assert!(rendered.block.text.rows().any(|row| row.ends_with("+0 -1")));
-    assert!(
-        rendered
-            .block
-            .text
-            .rows()
-            .any(|row| row == "@@ -5,1 +4,0 @@")
-    );
+    assert!(rendered.block.text.rows().any(|row| row == "@@ +0 -1"));
     assert!(
         rendered
             .block

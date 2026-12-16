@@ -16,9 +16,7 @@ use forge_buffer::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::presentation::{
-    DiffPresenter, HunkHeading, PresentationOptions, declaration_body_summary,
-};
+use crate::presentation::{DiffPresenter, PresentationOptions, declaration_body_summary};
 use crate::projection::{GapExtent, gap_block, number_width};
 use crate::source_view::{DeclarationSignature, SourceViewCursor};
 use crate::view::{DiffPresentation, DiffViewOptions};
@@ -802,7 +800,6 @@ impl SourceDiffProjection {
                 row.group_index,
                 BlockId(format!("{scope}:group:{}", row.group_index)),
                 group,
-                HunkHeading::Ranges,
             )? {
                 if let Some(previous) = opening.take() {
                     close_source_hunk(&mut block, previous);

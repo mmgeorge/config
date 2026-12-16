@@ -493,11 +493,7 @@ impl WalkthroughService {
                 .navigation_scope("walkthrough:review");
             let mut cursor = DisplayCursor::at_source_line(analysis, 3, side, change.row);
             if let Some(group) = cursor.group(0) {
-                let mut heading = presenter.hunk(
-                    BlockId("review:hunk".into()),
-                    group,
-                    forge_diff_view::presentation::HunkHeading::Ranges,
-                )?;
+                let mut heading = presenter.hunk(BlockId("review:hunk".into()), group.counts)?;
                 heading.metadata.source_anchor = Some(SourceAnchor {
                     owner: navigation_scope.clone(),
                     before: (!group.old_lines.is_empty()).then(|| group.old_lines.clone()),

@@ -18,6 +18,10 @@ Title and body edits are optional fields of the same route. Omitted fields stay 
 
 ## Review documents
 
+The applied presentation determines the editor mode, buffer name, and bindings.
+Acknowledging Start Review opens the local draft but does not rename the Overview
+buffer before the diff arrives. A failed render leaves the visible mode unchanged.
+
 Overview shares the [GitHub field editor](github-and-review.md#issue-details-and-metadata) with issues. The PR adds requested reviewers and the target branch. Head uses the same commit summary formatter as Status and keeps the full commit identity. The active review protects remote metadata and saves the local summary independently. Starting a review with unsaved fields offers save, discard and cancel.
 
 The GitHub review and PR pickers open a temporary review document for the selected row.
@@ -33,7 +37,7 @@ control. Expanding the remaining controls only updates the local projection.
 
 `forge-github-review` owns PR drafts, comments, threads, diffs and review submission. Its `ReviewService` holds at most 64 open PR documents and admits at most 32 asynchronous jobs, using the `GithubService` queue for every remote operation. Each `ReviewDocument` owns a `forge_buffer::edit::EditStore` of accepted field text and saved baselines. A region edit carries document, region, revision, and sequence identities, and a stale edit leaves the field unchanged. Document identities include a service UUID, so a request from an old host cannot reach a replacement host's document.
 
-Typing sends no request. `<C-s>` or `:w` captures the exact native field text as an immutable save, including CR characters and trailing empty rows. Confirmation advances only the submitted baseline, so text typed after the capture stays dirty. An unknown outcome holds later publication until `github.review.document.reconcile` reads remote truth, and a failed observation keeps the capture and offers retry through `gR`. Lua runs one active publication and keeps at most one queued explicit action.
+Typing sends no request. PR Markdown presents CRLF and LF as logical line breaks regardless of the editor OS. Reading a field preserves its original text. When saving an edit, Forge retains a uniform CRLF style and trailing empty rows. Edited mixed-ending fields use the editor's LF separators. Confirmation advances only the submitted baseline, so text typed after the capture stays dirty. An unknown outcome holds later publication until `github.review.document.reconcile` reads remote truth, and a failed observation keeps the capture and offers retry through `gR`. Lua runs one active publication and keeps at most one queued explicit action.
 
 Rust uses the shared Markdown renderer for read-only descriptions, conversation bodies, review summaries, and threads. Thread bodies use the transcript's soft-wrap projection. Their visible link labels carry target ranges that the review document resolves using the captured destination. Editable description and comment fields keep their authored rows, so a styled preview leaves the save capture's delimiters and URLs intact. The description block carries only tree-sitter highlights. `forge.description_markdown` draws it as rendered Markdown from fresh `markdown.source_style` results, so the rendering follows local typing, and the cursor row shows its source.
 
@@ -68,7 +72,7 @@ Browser actions resolve an explicit comment occurrence or source anchor, so adja
 
 ## Batched review
 
-A `ReviewDocument` displays `Overview` or `Batched` mode in one buffer. The PR entry point switches to Overview. Batched mode exposes the editable summary and viewed progress from the durable draft. The host keeps the draft across view changes. The editor also retains a locally edited summary while its field is hidden. Progress applies to one base and head commit pair. Marking changes reviewed updates the local draft, not GitHub.
+A `ReviewDocument` displays Overview or the files under review. Start Review replaces the Overview rows with a PR, Base, Head, and GitHub draft header above the Viewed and Unviewed changes. The draft row counts only GitHub-bound comments and replies. The shared diff commands, source-row painter, folds, and private discussion cards work against the PR document's pinned base and head rather than local worktree sources. Viewed marks update the local draft, not GitHub.
 
 The Start Review mapping stays active in editable Overview fields. The host returns the current summary and viewed progress if it has already restored the review. Entering Batched mode switches to the review command set.
 
@@ -80,7 +84,7 @@ The host owns the local review draft: the summary, draft inline comments, and re
 
 Every writer of `review.json` replaces only the fields it owns. The shared draft envelope owns creation, issue, and recovery data. The review editor supplies `ReviewFields` for PR data, preserving the difference between an omitted field and a null that clears an earlier value. The issue editor uses the same review schema because an issue and a PR at the same repository number share the file. Writes retain all known fields and discard unrecognized top-level keys. PR fields and published comments, the authored draft, and viewed progress each write through `DraftStore::update`, which reads, validates, and publishes under the repository lease and draft-file lock, and `native_comments` merges entry by entry so a published-comment settlement cannot erase a draft.
 
-Overview never creates comments. Its Reply action, and activating an inline comment target, enter Review and open the shared composer. `<C-s>` and `:w` save the summary in Review and PR fields in Overview.
+Overview never creates comments. Its Reply action and activating an inline comment target enter Review and open the shared composer. `cc` opens the separate final comment editor. `Ctrl-S` saves the summary through the local draft operation, not a GitHub mutation. The verdict commands confirm a specific public draft before submitting it. Private discussions use a different store and never enter that capture.
 
 Submission sends the verdict, the latest summary text, and the observed revision. The host waits for earlier draft writes, builds one `ReviewSubmit` capture from the committed draft pinned to the retained PR head, and writes the capture before any GitHub call. Drafts anchored to another head block submission as `stale_anchor`; a close-unknown requires a fresh Overview read first. The capture freezes the draft through its own `submission_running` state rather than the PR field `saving` flag.
 

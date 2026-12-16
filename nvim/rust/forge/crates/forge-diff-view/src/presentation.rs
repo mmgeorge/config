@@ -1,8 +1,6 @@
 pub mod file_review;
 pub mod patch_syntax;
 
-use std::ops::Range;
-
 use forge_buffer::ContractError;
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, ContentLayout, Decoration, FoldRange, TextChunk,
@@ -108,16 +106,6 @@ pub fn title_block(identity: String, title: &str) -> Result<BufferBlock, Contrac
             ..BlockMetadata::default()
         },
     })
-}
-
-/// Hunk heading content, independent of the consumer's navigation actions.
-pub enum HunkHeading<'source> {
-    /// Added and removed row counts used by interactive status views.
-    Counts { added: usize, removed: usize },
-    /// Canonical old and new source ranges.
-    Ranges,
-    /// Exact saved heading, including an optional declaration suffix.
-    Saved(&'source str),
 }
 
 #[derive(Clone, Default)]
@@ -274,12 +262,11 @@ impl DiffPresenter {
         index: usize,
         id: BlockId,
         group: &DisplayHunk,
-        heading: HunkHeading<'_>,
     ) -> Result<Option<BufferBlock>, ContractError> {
         if self.current_group == Some(index) {
             return Ok(None);
         }
-        let block = self.hunk(id, group, heading)?;
+        let block = self.hunk(id, group.counts)?;
         self.current_group = Some(index);
         Ok(Some(block))
     }
@@ -400,47 +387,18 @@ impl DiffPresenter {
         Ok(block)
     }
 
-    /// Formats a hunk heading while retaining saved heading text when requested.
+    /// Format a rendered hunk heading from changed lines only.
     pub fn hunk(
         &self,
         id: BlockId,
-        group: &DisplayHunk,
-        heading: HunkHeading<'_>,
+        (added, removed): (u64, u64),
     ) -> Result<BufferBlock, ContractError> {
-        let (first, second, suffix) = match heading {
-            HunkHeading::Counts { added, removed } => (
-                (format!("+{added}"), "ForgeAddRange"),
-                (format!("-{removed}"), "ForgeDeleteRange"),
-                "",
-            ),
-            HunkHeading::Ranges => {
-                let range = |lines: &Range<usize>| {
-                    format!(
-                        "{},{}",
-                        lines.start + usize::from(!lines.is_empty()),
-                        lines.len()
-                    )
-                };
-                (
-                    (format!("-{}", range(&group.old_lines)), "ForgeDeleteRange"),
-                    (format!("+{}", range(&group.new_lines)), "ForgeAddRange"),
-                    " @@",
-                )
-            }
-            HunkHeading::Saved(text) => {
-                return self.heading(
-                    id,
-                    vec![TextChunk {
-                        text: text.to_owned(),
-                        capture: "ForgeHunkHeader".into(),
-                    }],
-                );
-            }
-        };
+        let first = (format!("+{added}"), "ForgeAddRange");
+        let second = (format!("-{removed}"), "ForgeDeleteRange");
         let mut block = self.heading(
             id,
             vec![TextChunk {
-                text: format!("@@ {} {}{suffix}", first.0, second.0),
+                text: format!("@@ {} {}", first.0, second.0),
                 capture: "ForgeHunkHeader".into(),
             }],
         )?;
@@ -567,11 +525,10 @@ pub fn patch_rows(hunk: &PatchHunk<'_>) -> (DisplayHunk, Vec<DisplayRow>) {
             emphasis,
             emphasis_fallback: None,
         })
-        .collect();
-    (
-        DisplayHunk::context(hunk.old_lines.clone(), hunk.new_lines.clone()),
-        rows,
-    )
+        .collect::<Vec<_>>();
+    let mut group = DisplayHunk::context(hunk.old_lines.clone(), hunk.new_lines.clone());
+    group.counts = counts(&rows);
+    (group, rows)
 }
 
 /// Counts changed rows without counting unchanged context or structural omissions.

@@ -247,7 +247,7 @@ function M.attach_selection(session, options)
 end
 
 function M.attach(session, options)
-  local normalize_gutter = options.view == "diff" or options.view == "status"
+  local normalize_gutter = options.view == "diff" or options.view == "status" or options.view == "review"
   local handler = vim.tbl_extend("force", {
     toggle = function()
       if options.toggle_thread and options.toggle_thread() then return end

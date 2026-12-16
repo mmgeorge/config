@@ -1,5 +1,19 @@
 local M = {}
 
+---Install code actions only in modes where the buffer has not claimed the key.
+---@param buffer integer
+---@param key string
+function M.bind_code_actions(buffer, key)
+  vim.api.nvim_buf_call(buffer, function()
+    for _, mode in ipairs({ "n", "x" }) do
+      if vim.fn.maparg(key, mode, false, true).buffer ~= 1 then
+        vim.keymap.set(mode, key, vim.lsp.buf.code_action,
+          { buffer = buffer, silent = true, desc = "Code actions" })
+      end
+    end
+  end)
+end
+
 local defaults = {
   width = 56, -- columns including both borders
   shortcuts = "rhneai",

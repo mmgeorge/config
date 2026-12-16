@@ -2474,6 +2474,7 @@ async fn pr_metadata_projection_keeps_labels_outside_values_and_protects_batched
         assert_eq!(row.metadata.decoration[0].range.end, range.start);
         assert_eq!(&row.metadata.decoration[1].range, range);
     }
+
     service.begin_batched(&document).await.unwrap();
     let review = review_frame(&service, &document).await;
     let editable = review
@@ -2483,8 +2484,51 @@ async fn pr_metadata_projection_keeps_labels_outside_values_and_protects_batched
         .flat_map(|row| &row.metadata.editable_region)
         .map(|field| field.id.0.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(editable, ["review_summary"]);
+    assert!(editable.is_empty());
+    let rows = &review.snapshot.block;
+    assert!(rows[0].text.wire_rows()[0].contains("owner/repo#7 · Initial title"));
+    assert!(rows[1].text.wire_rows()[0].contains("main"));
+    assert_eq!(rows[2].id.0, "overview:Head");
+    assert!(rows[3].text.wire_rows()[0].contains("0 inline comments, 0 replies, no final comment"));
+    assert!(
+        rows.iter()
+            .any(|row| row.text.wire_rows()[0].starts_with("Unviewed Changes"))
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.id.0.starts_with("section:Checks"))
+    );
     assert!(service.save(&document, vec![]).await.is_err());
+}
+
+#[tokio::test]
+async fn pr_description_displays_logical_lines_without_rewriting_source() {
+    let remote = remote();
+    let source = "alpha\r\n\r\nbeta\nend\rhere\r\n";
+    remote.state.lock().unwrap().body = Some(source.into());
+    let service = analysis_service(&remote);
+    let opened = service.open_pr(remote.clone(), target()).await.unwrap();
+    let frame = review_frame(&service, &opened.document).await;
+    let body = frame
+        .snapshot
+        .block
+        .iter()
+        .find(|row| row.id.0 == "region:body")
+        .unwrap();
+    assert_eq!(
+        body.text.wire_rows(),
+        ["alpha", "", "beta", "end\rhere", ""]
+    );
+    assert_eq!(
+        frame
+            .field
+            .iter()
+            .find(|field| field.region.0 == "body")
+            .unwrap()
+            .baseline,
+        source
+    );
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@
 
 use crate::file_header::FileChange;
 use crate::presentation::{
-    DiffPresenter, FoldPolicy, HunkHeading, PresentationOptions, patch_rows,
+    DiffPresenter, FoldPolicy, PresentationOptions, patch_rows,
     patch_syntax::{PatchHunkSource, PatchHunkSyntax},
 };
 use crate::source_projection::{SourceDiffElement, SourceDiffProjection, SourceExpansionState};
@@ -132,7 +132,6 @@ struct SavedPatchHunk {
 }
 
 struct SavedPatchHunkDisplay {
-    header: String,
     group: DisplayHunk,
     rows: Vec<DisplayRow>,
 }
@@ -1045,11 +1044,7 @@ impl SavedPatchBody {
                     .and_then(|language| PatchHunkSource::capture(&hunk, language).ok())
                     .map_or(SavedPatchSyntax::Unavailable, SavedPatchSyntax::Pending);
                 self.hunk.push(SavedPatchHunk {
-                    display: Arc::new(SavedPatchHunkDisplay {
-                        header: hunk.header.into_owned(),
-                        group,
-                        rows,
-                    }),
+                    display: Arc::new(SavedPatchHunkDisplay { group, rows }),
                     visible_rows: 0,
                     formatted: Default::default(),
                     syntax,
@@ -1090,11 +1085,7 @@ impl SavedPatchBody {
                 break;
             }
             let id = format!("{prefix}:hunk:{index}");
-            block.push(presenter.hunk(
-                BlockId(id.clone()),
-                &hunk.display.group,
-                HunkHeading::Saved(&hunk.display.header),
-            )?);
+            block.push(presenter.hunk(BlockId(id.clone()), hunk.display.group.counts)?);
             let mut formatted = hunk.formatted.lock().unwrap();
             for (index, rows) in hunk.display.rows[..hunk.visible_rows]
                 .chunks(128)

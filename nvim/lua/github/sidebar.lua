@@ -67,7 +67,7 @@ local function open(document, width)
     choose = function() require("github.field_editor").pick(document) end,
     next_field = actions.next_field, previous_field = actions.previous_field,
     sync = not document.mode and save or nil, refresh = in_main(actions.refresh), close = in_main(actions.close),
-    browse = in_main(actions.browse), help = actions.help,
+    browse = in_main(actions.browse), review = actions.review and in_main(actions.review), help = actions.help,
   })
   if document.mode then
     keymaps.bind_commands(buffer, "review", specs.specs, { sync = save }, { view = "pr" })
@@ -161,7 +161,7 @@ function M.refresh(document)
   end
   local width = vim.api.nvim_win_get_width(main) + (side and vim.api.nvim_win_get_width(side.window) + 1 or 0)
   -- Smaller windows keep the fields inline so the thread stays readable.
-  local target = M.width(width)
+  local target = document.mode == "overview" and math.max(1, math.min(24, math.floor(width / 5))) or M.width(width)
   if target == 0 then return M.close(document) end
   side = side or open(document, target)
   vim.wo[side.window].winbar = vim.wo[main].winbar ~= "" and "%#Normal# " or ""

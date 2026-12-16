@@ -33,7 +33,8 @@ function M.open(opts)
   for _, option in ipairs(opts.options or {}) do
     lines[#lines + 1] = ("  [%s]  %s"):format(option.key, option.label)
   end
-  lines[#lines + 1] = ("  [q]  %s"):format(opts.cancel_label or "cancel")
+  local cancel_keys = opts.cancel_keys or { "q", "<Esc>" }
+  lines[#lines + 1] = ("  [%s]  %s"):format(cancel_keys[1] or "Esc", opts.cancel_label or "cancel")
   lines[#lines + 1] = ""
 
   local width = tonumber(opts.min_width) or 0
@@ -77,7 +78,7 @@ function M.open(opts)
       desc = option.desc or option.label,
     })
   end
-  for _, key in ipairs(opts.cancel_keys or { "q", "<Esc>" }) do
+  for _, key in ipairs(cancel_keys) do
     vim.keymap.set("n", key, function() choose(nil) end, {
       buffer = buf,
       nowait = true,

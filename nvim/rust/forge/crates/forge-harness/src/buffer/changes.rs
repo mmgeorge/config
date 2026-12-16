@@ -270,11 +270,8 @@ impl ChangeTree {
                 let hunk_start = tree.block.len();
                 let hunk_id = format!("{file_id}:hunk:{hunk_index}");
                 let (group, rows) = forge_diff_view::presentation::patch_rows(hunk);
-                tree.block.push(presenter.hunk(
-                    BlockId(hunk_id.clone()),
-                    &group,
-                    forge_diff_view::presentation::HunkHeading::Saved(&hunk.header),
-                )?);
+                tree.block
+                    .push(presenter.hunk(BlockId(hunk_id.clone()), group.counts)?);
                 for (batch_index, rows) in rows.chunks(128).enumerate() {
                     let mut block = presenter.rows(
                         BlockId(format!("{hunk_id}:rows:{batch_index}")),

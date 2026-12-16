@@ -14,6 +14,8 @@ use forge_syntax::syntax::{HighlightedSource, HunkContext, SyntaxRange};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisplayHunk {
+    /// Added and removed lines across the grouped raw edits, excluding context.
+    pub counts: (u64, u64),
     pub raw_ids: Vec<RawHunkId>,
     pub old_lines: Range<usize>,
     pub new_lines: Range<usize>,
@@ -25,6 +27,7 @@ impl DisplayHunk {
     pub fn context(old_lines: Range<usize>, new_lines: Range<usize>) -> Self {
         Self {
             raw_ids: Vec::new(),
+            counts: (0, 0),
             old_lines,
             new_lines,
             raw_range: 0..0,
@@ -416,6 +419,8 @@ impl DisplayCursor {
                 previous.old_lines.end = previous.old_lines.end.max(next.old_lines.end);
                 previous.new_lines.end = previous.new_lines.end.max(next.new_lines.end);
                 previous.raw_range.end = next.raw_range.end;
+                previous.counts.0 += next.counts.0;
+                previous.counts.1 += next.counts.1;
                 previous.raw_ids.extend(next.raw_ids);
                 previous_context.extend(context);
             } else {
@@ -607,8 +612,12 @@ impl DisplayCursor {
             let last = group.last().expect("multiple groups");
             let (old_end, new_end, raw_end) =
                 (last.old_lines.end, last.new_lines.end, last.raw_range.end);
+            let counts = group
+                .iter()
+                .fold((0, 0), |(a, r), h| (a + h.counts.0, r + h.counts.1));
             group.truncate(1);
             let first = &mut group[0];
+            first.counts = counts;
             first.old_lines.end = old_end;
             first.new_lines.end = new_end;
             first.raw_range.end = raw_end;
@@ -1046,9 +1055,12 @@ pub fn group_hunks(diff: &RawDiff, context: usize) -> Vec<DisplayHunk> {
             previous.old_lines.end = previous.old_lines.end.max(old_lines.end);
             previous.new_lines.end = previous.new_lines.end.max(new_lines.end);
             previous.raw_range.end = index + 1;
+            previous.counts.0 += hunk.new_lines.len() as u64;
+            previous.counts.1 += hunk.old_lines.len() as u64;
             previous.raw_ids.push(hunk.id);
         } else {
             group.push(DisplayHunk {
+                counts: (hunk.new_lines.len() as u64, hunk.old_lines.len() as u64),
                 raw_ids: vec![hunk.id],
                 old_lines,
                 new_lines,

@@ -65,6 +65,7 @@ T["a cold host can open a pull request as its first document"] = function()
   local document = presentation.snapshot.document
   local replies = {
     [rpc.method_name(github.review_document_open)] = { document = document, field = presentation.field },
+    [rpc.method_name(github.issue_document)] = { content_id = "pr-7", projects = {} },
     [rpc.method_name(github.review_document_header_load)] = { ready = true },
     [rpc.method_name(github.review_document_render)] = presentation,
     [rpc.method_name(github.review_document_load)] = {},
@@ -83,7 +84,7 @@ T["a cold host can open a pull request as its first document"] = function()
   require("forge.review_document").open({ directory = vim.fn.getcwd(), number = 7,
     repository = { hostname = "github.example", owner = "owner", name = "project" } })
   wait_until(function()
-    return vim.api.nvim_buf_get_name(0) == "PR://" .. document
+    return vim.fn.expand("%:t") == "pr-7"
   end, "PR did not open on the newly started host", { errors = errors })
 end
 

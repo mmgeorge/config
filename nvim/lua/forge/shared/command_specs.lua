@@ -68,8 +68,11 @@ M.specs = {
   { id = "walkthrough_generate", label = "walkthrough", desc = "Ask the active session to write a review walkthrough", modes = "n", keymap = "review", views = { pr = true, review = true } },
   { id = "walkthrough_next", label = "next walkthrough", desc = "Jump to the next walkthrough comment", modes = "n", keymap = "review", views = { pr = true, review = true } },
   { id = "walkthrough_previous", label = "previous walkthrough", desc = "Jump to the previous walkthrough comment", modes = "n", keymap = "review", views = { pr = true, review = true } },
-  { id = "sync", label = "sync", desc = "Save PR fields, summary or comment", modes = { "n", "i" }, keymap = "review", views = { pr = true, review = true } },
-  { id = "submit", label = "submit", desc = "Submit review to GitHub", modes = "n", keymap = "review", views = { review = true } },
+  { id = "sync", label = "sync", desc = "Save PR fields or comment draft", modes = { "n", "i" }, keymap = "review", views = { pr = true, review = true } },
+  { id = "final_comment", label = "final comment", desc = "Edit the local final review comment", modes = "n", keymap = "review", views = { review = true } },
+  { id = "approve_review", label = "approve", desc = "Confirm and submit an approval to GitHub", modes = "n", keymap = "review", views = { review = true } },
+  { id = "request_review_changes", label = "request changes", desc = "Confirm and submit a request for changes to GitHub", modes = "n", keymap = "review", views = { review = true } },
+  { id = "comment_review", label = "comment", desc = "Confirm and submit a comment-only review to GitHub", modes = "n", keymap = "review", views = { review = true } },
 }
 
 local toggle_pin = { id = "toggle_pin", label = "pin", desc = "Pin or unpin selected entry", modes = "n" }

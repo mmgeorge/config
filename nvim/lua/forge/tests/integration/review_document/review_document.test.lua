@@ -12,14 +12,17 @@ local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["reopening a PR shows Overview and preserves the review summary"] = function()
+  vim.o.columns = 74
   local repository_cache = require("github.repo_cache")
   stub(repository_cache, "enable_user_completion", function() end)
   stub(repository_cache, "ensure_metadata", function() end)
   stub(require("github.issue_index"), "ensure_repo", function() end)
   stub(require("forge.text"), "attach", function() end)
   local document = "review-mode-fixture"
-  local summary = "Saved finding"
+  local summary = "Earlier\r\nfinding"
+  local draft_revision = "r1"
   local batched, revision = true, 0
+  local hold_review, publish_review
   local metadata = { target = {}, decoration = {}, gutter = {}, fold = {}, editable_region = {} }
   local github = require("forge.rpc").github
   local host = mock_client.new()
@@ -30,25 +33,28 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
   host:respond(github.review_document_load, {})
   host:respond(github.review_document_view_set, vim.NIL)
   host:respond(github.review_document_close, {})
+  host:defer(github.review_document_batch_draft_apply)
   host:handle(github.review_document_batch_begin, function(request)
     batched = true
     request:reply({ mode = "batched", viewed_file = { "file.lua" },
-      draft = { revision = "r1", summary = summary, comment = {} } })
+      draft = { revision = draft_revision, summary = summary, comment = {} } })
   end)
   host:handle(github.review_document_render, function(request)
     if request.spec.params.overview then batched = false end
     revision = revision + 1
     local blocks = { { id = "title", text = { "Pull request" }, metadata = metadata } }
-    local fields = {}
     if batched then
-      local summary_metadata = vim.deepcopy(metadata)
-      summary_metadata.editable_region = { { id = "review_summary", revision = 1, sequence = 1,
-        range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #summary } } } }
-      blocks[#blocks + 1] = { id = "summary", text = { summary }, metadata = summary_metadata }
-      fields[1] = { region = "review_summary", baseline = summary }
+      local status = summary == "" and "none" or "saved"
+      blocks[#blocks + 1] = { id = "draft", text = { "GitHub draft: " .. status }, metadata = metadata }
+    else
+      blocks[#blocks + 1] = { id = "overview:Activity", text = { "Last month" }, metadata = metadata }
     end
-    request:reply({ snapshot = { document = document, revision = revision, block = blocks },
-      field = fields, comment = {}, inline_anchor = {} })
+    local function publish()
+      request:reply({ snapshot = { document = document, revision = revision, block = blocks },
+        field = {}, comment = {}, inline_anchor = {}, draft = batched and
+          { revision = draft_revision, summary = summary, comment = {} } or nil })
+    end
+    if batched and hold_review then publish_review = publish else publish() end
   end)
   local commands = require("forge.views.commands")
   local review = require("forge.review_document")
@@ -60,24 +66,45 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
   end
   wait_until(ready, "PR Overview did not open")
   local buf = state.replica.buffer
-  MiniTest.expect.equality(buffer.lines(buf), { "Pull request" })
-  keymap.feed("or")
+  eq(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t"), "pr-9")
+  wait_until(function() return state.sidebar and state.sidebar.rows end, "Overview sidebar did not open")
+  require("cursor_picker").bind_code_actions(buf, "<leader>r")
+  hold_review = true
+  keymap.invoke("<leader>r")
+  wait_until(function() return publish_review end, "review render not requested")
+  eq(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t"), "pr-9")
+  hold_review = false
+  publish_review()
   wait_until(function() return state.mode == "batched" and ready() end, "PR Review did not open")
-  local anchor = assert(state.replica.editable.native.anchor.review_summary)
-  vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_text(buf, anchor.start.row, anchor.start.column, anchor.finish.row, anchor.finish.column,
-    { "Unsaved finding", "Follow-up" })
+  eq(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t"), "review-9")
+  wait_until(function() return not state.sidebar end, "Review retained the Overview sidebar")
+  keymap.invoke("cc")
+  eq(vim.bo.filetype, "ForgeReviewFinalComment")
+  eq(buffer.lines(0), { "Earlier", "finding" })
+  buffer.set(0, { "New finding", "Follow-up" })
+  keymap.invoke("<C-s>")
+  local save = host:take(github.review_document_batch_draft_apply)
+  eq(save.spec.params.revision, "r1")
+  summary = "New finding\r\nFollow-up"
+  draft_revision = "r2"
+  eq(save.spec.params.draft, { operation = "summary", text = summary })
+  save:reply({ outcome = "saved", draft = { revision = draft_revision, summary = summary, comment = {} } })
+  wait_until(function() return ready() and buffer.find_row(buf, "GitHub draft: saved") end, "draft header did not refresh")
+  host:expect_no_request(github.review_document_batch_submit)
+  buffer.set(0, { "Discarded edit" })
+  keymap.invoke("<Esc>")
   review.close(state)
   MiniTest.expect.equality(commands.open_pr(pr) == state, true)
   wait_until(function() return ready() and not state.overview_requested end, "PR did not return to Overview")
+  eq(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t"), "pr-9")
   MiniTest.expect.equality(state.mode, "overview")
-  MiniTest.expect.equality(buffer.lines(buf), { "Pull request" })
+  wait_until(function() return state.sidebar and state.sidebar.rows end, "Overview sidebar did not return")
   keymap.feed("or")
   wait_until(function() return state.mode == "batched" and ready() end, "PR Review did not resume")
-  local draft = require("forge.editable").capture_draft(state.replica.editable, { review_summary = true })
-  MiniTest.expect.equality(draft[1] and draft[1].text, "Unsaved finding\nFollow-up")
-  MiniTest.expect.equality(state.viewed_file, { "file.lua" })
-  MiniTest.expect.equality(state.draft.summary, summary)
+  keymap.invoke("cc")
+  eq(buffer.lines(0), { "New finding", "Follow-up" })
+  keymap.invoke("<Esc>")
+  eq(state.viewed_file, { "file.lua" })
 end
 
 --- Opens a PR from a fixture and leaves its normal buffer mappings active.
@@ -310,6 +337,9 @@ local function open_comment_review(kind, authored)
   local state, errors, host = open_review(function() return initial end, function(client)
     client:defer(github.review_document_comment)
     client:defer(github.review_document_batch_draft_apply)
+    if initial.draft then
+      client:respond(github.review_document_batch_begin, { mode = "batched", draft = initial.draft, viewed_file = {} })
+    end
   end)
   local row = assert(buffer.find_row(state.replica.buffer, comment.text), table.concat(errors, "\n"))
   vim.api.nvim_win_set_cursor(0, { row, 0 })
@@ -411,16 +441,15 @@ end
 T["review submission replaces local images once and submits the rewritten draft revision"] = function()
   local github = require("forge.rpc").github
   local host, card, state = open_comment_review("draft", true)
-  state.mode = "batched"
   state.repository = { hostname = "github.com", owner = "sample", name = "project" }
-  state.verdict_provider = function(choose) choose("comment") end
   local uri = "forge-image://abcdef"
   state.staged_images = { [uri] = { uri = uri, path = "screen.png", digest = "0123" } }
   local markdown = "![screen](" .. uri .. ")"
   state.draft.comment[1].text = markdown .. "\n" .. markdown
   host:defer(github.issue_document)
   host:defer(github.review_document_batch_submit)
-  require("forge.review_document").submit_batched(state)
+  keymap.invoke("oC")
+  keymap.invoke("y")
   local upload = host:take(github.issue_document)
   eq(upload.spec.params.operation, "upload_image")
   host:expect_no_request(github.review_document_batch_submit)
@@ -432,6 +461,27 @@ T["review submission replaces local images once and submits the rewritten draft 
   card.text = rewrite.spec.params.draft.text
   rewrite:reply({ outcome = "saved", draft = { revision = "r2", summary = "", comment = { card } } })
   eq(host:take(github.review_document_batch_submit).spec.params.revision, "r2")
+end
+
+T["review verdict cancellation keeps the draft and only confirmation submits"] = function()
+  local github = require("forge.rpc").github
+  local host, _, state = open_comment_review("draft", true)
+  state.repository = { hostname = "github.com", owner = "sample", name = "project" }
+  host:defer(github.review_document_batch_submit)
+  keymap.invoke("oY")
+  eq(vim.bo.filetype, "ForgeChoicePopup")
+  assert(buffer.find_row(0, "sample/project#7: Approve"))
+  assert(buffer.find_row(0, "1 inline comments, 0 replies"))
+  keymap.invoke("n")
+  host:expect_no_request(github.review_document_batch_submit)
+  eq(state.draft.revision, "r1")
+  keymap.invoke("oN")
+  assert(buffer.find_row(0, "sample/project#7: Request changes"))
+  host:expect_no_request(github.review_document_batch_submit)
+  keymap.invoke("y")
+  local request = host:take(github.review_document_batch_submit)
+  eq(request.spec.params.verdict, "request_changes")
+  eq(request.spec.params.revision, "r1")
 end
 
 T["PR picker anchors to the value even when opened from the label and survives help"] = function()
@@ -610,7 +660,7 @@ T["starting Review leaves unsaved PR changes alone on cancel"] = function()
   local title = buffer.line(0, 1)
   open_field("Title:")
   keymap.feed("A draft<Esc><CR>")
-  keymap.invoke("<leader>gv")
+  keymap.invoke("<leader>r")
   keymap.invoke("c")
   isolation.drain_scheduled_work()
   eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
@@ -834,6 +884,7 @@ T["review_comments"] = function()
   local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
   local operation = require("forge.rpc").github.review_document_batch_draft_apply
   local state, host, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
+  host:defer(require("forge.rpc").github.review_document_render)
   vim.api.nvim_win_set_cursor(state.window, { 2, 0 })
   assert(review.add_comment(state), "C must open the shared composer")
   local composer = vim.api.nvim_get_current_buf()
@@ -862,15 +913,23 @@ T["review_comments"] = function()
   assert(buffer.find_row(state.replica.buffer, "Draft finding"), "the saved draft must draw as a card")
 end
 
-T["review_save_keys_save_the_summary_locally"] = function()
-  local review = require("forge.review_document")
-  local operation = require("forge.rpc").github.review_document_batch_draft_apply
-  local state, host = review_fixture({ revision = "r1", summary = "", comment = {} })
-  state.parked_review_summary = { revision = 0, text = { "Local summary" } }
-  assert(review.save(state))
-  local request = host:take(operation)
-  MiniTest.expect.equality(#host.requests, 1)
-  MiniTest.expect.equality(request.spec.params.draft, { operation = "summary", text = "Local summary" })
+T["a conflicting final comment save keeps the editor text"] = function()
+  local github = require("forge.rpc").github
+  local host, _, state = open_comment_review("draft", true)
+  keymap.invoke("cc")
+  buffer.set(0, { "My comment" })
+  keymap.invoke("<C-s>")
+  host:take(github.review_document_batch_draft_apply):reply({
+    outcome = "conflict", draft = { revision = "r2", summary = "Other comment", comment = {} },
+  })
+  wait_until(function() return not state.draft_running end, "save did not settle")
+  eq(buffer.lines(0), { "My comment" })
+  eq(vim.bo.modified, true)
+  host:expect_no_request(github.review_document_batch_submit)
+  keymap.invoke("<Esc>")
+  keymap.invoke("cc")
+  eq(buffer.lines(0), { "Other comment" })
+  keymap.invoke("<Esc>")
 end
 
 T["submitted_cards_disappear_after_confirmation"] = function()
