@@ -10,18 +10,6 @@ local command_specs = require("forge.shared.command_specs")
 ---@type { text: string, group: string }
 M.winbar_separator = { text = " · ", group = "ForgeStatusHint" }
 
----@param key string
----@param bindings string[]
----@return boolean
-function M.is_prefix(key, bindings)
-  local prefix = vim.api.nvim_replace_termcodes(key, true, true, true)
-  for _, binding in ipairs(bindings) do
-    local candidate = vim.api.nvim_replace_termcodes(binding, true, true, true)
-    if #candidate > #prefix and candidate:sub(1, #prefix) == prefix then return true end
-  end
-  return false
-end
-
 ---@param group string
 ---@param command_id string
 ---@param overrides? table<string, string|string[]|boolean>
@@ -64,7 +52,6 @@ end
 ---@field command string
 ---@field active boolean
 ---@field desc string
----@field nowait boolean
 
 ---@class ForgeCommandBindings
 ---@field binding ForgeCommandBinding[]
@@ -80,16 +67,11 @@ end
 function M.bind_commands(buf, group, specs, handlers, options)
   options = options or {}
   local owner = { binding = {}, mapping = {} }
-  local normal_keys = {}
   for _, spec in ipairs(specs) do
     if handlers[spec.id] and (not options.view or not spec.views or spec.views[options.view]) then
       local keys = M.view_keys_for(spec.keymap or group, spec.id, options.keymaps)
       if #keys > 0 then
         owner.binding[#owner.binding + 1] = { spec = spec, keys = keys }
-        local modes = spec.modes
-        if type(modes) == "string" then modes = { modes } end
-        modes = modes or { "n" }
-        if vim.tbl_contains(modes, "n") then vim.list_extend(normal_keys, keys) end
       end
     end
   end
@@ -101,10 +83,10 @@ function M.bind_commands(buf, group, specs, handlers, options)
         local prior = vim.api.nvim_buf_call(buf, function() return vim.fn.maparg(key, mode, false, true) end)
         local handle = handlers[spec.id]
         local mapping = { key = key, mode = mode, callback = options.pass_key and function() handle(key) end or handle, prior = prior,
-          command = spec.id, active = true, desc = spec.desc, nowait = mode == "n" and not M.is_prefix(key, normal_keys) }
+          command = spec.id, active = true, desc = spec.desc }
         owner.mapping[#owner.mapping + 1] = mapping
         vim.keymap.set(mode, key, mapping.callback, { buffer = buf, silent = true,
-          nowait = mapping.nowait, desc = spec.desc })
+          desc = spec.desc })
       end
     end
   end

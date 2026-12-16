@@ -2717,7 +2717,9 @@ local function review_status(section, lines, comparison)
     local params = item.spec.params
     if params.operation == "open" or params.operation == "comparison" then
       local snapshot = fixture.snapshot(params.document)
-      if comparison then snapshot.view = { kind = "comparison", worktree = comparison == true, title = "topic" } end
+      if params.operation == "comparison" then
+        snapshot.view = { kind = "comparison", worktree = params.worktree, title = "topic" }
+      end
       snapshot.section = { { kind = section, file = { 1, 2, 3, 4 } } }
       for i, path in ipairs({ "A.txt", "B.txt", "C.txt", "D.txt" }) do
         snapshot.file[i] = fixture.file(path, i)
@@ -2755,6 +2757,40 @@ local function review_status(section, lines, comparison)
     vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(state.replica.buffer, text)), column or 0 })
   end
   return state, take, go, host
+end
+
+T["ok opens Status from BranchDiff and returns to the same Status tab"] = function()
+  stub(package.loaded, "lazy", { load = function() end })
+  local plugin = require("plugins.forge")[1]
+  plugin.init()
+  local mapping = assert(vim.iter(plugin.keys):find(function(key) return key[1] == "ok" end))
+  vim.keymap.set("n", mapping[1], mapping[2])
+  local _, _, go = review_status("unstaged", nil, true)
+  local branch_tab = vim.api.nvim_get_current_tabpage()
+  local branch_buffer = vim.api.nvim_get_current_buf()
+  go("A.txt")
+  eq(keymap.get("o").nowait, 0, { fail_reason = "o must allow the next key of the global ok mapping" })
+  keymap.feed("ok")
+  local status_tab = vim.api.nvim_get_current_tabpage()
+  MiniTest.expect.no_equality(status_tab, branch_tab)
+  wait_until(function() return vim.bo.filetype == "ForgeStatus" end, "Status did not open")
+  local tab_count = #vim.api.nvim_list_tabpages()
+  vim.api.nvim_set_current_tabpage(branch_tab)
+  eq(vim.api.nvim_get_current_buf(), branch_buffer)
+  keymap.feed("ok")
+  eq(vim.api.nvim_get_current_tabpage(), status_tab)
+  eq(#vim.api.nvim_list_tabpages(), tab_count)
+end
+
+T["a global shortcut installed after BranchDiff opens can share its local prefix"] = function()
+  local state, _, go = review_status("unstaged", nil, true)
+  require("plugins.github")[1].init()
+  local opened_from
+  stub(package.loaded, "github.pickers", { reviews = function() opened_from = vim.api.nvim_get_current_buf() end })
+  go("A.txt")
+  eq(keymap.get("o").nowait, 0)
+  keymap.feed("onr")
+  eq(opened_from, state.replica.buffer)
 end
 
 local function deferred_helper()
@@ -4028,6 +4064,25 @@ end
 
 T["branch review marks just the Visual selection viewed"] = function()
   mark_selected_lines("unstaged", "S", "Unviewed Changes", "viewed")
+end
+
+T["moving an expanded branch file retains its body and advances to the next file"] = function()
+  local state, take, go = review_status("unstaged", { "@@ group", "retained line" }, true)
+  local replica = state.replica
+  local body = replica.file[1].body
+  go("A.txt")
+  keymap.invoke("S")
+  local item = take("review")
+  local moved = vim.tbl_extend("force", replica.file[1].record, { section = "staged" })
+  item:reply({ document = state.document, base = replica.revision, next = replica.revision + 1,
+    file = { moved }, removed = {}, section = {}, pending = {}, section_edit = {
+      { kind = "unstaged", start = 0, removed = 1, file = {} },
+      { kind = "staged", start = 0, removed = 0, file = { 1 } },
+    } })
+  wait_until(function() return replica.file[1].record.section == "staged" end, "review move did not publish")
+  eq(replica.file[1].body == body, true)
+  eq(buffer.find_row(replica.buffer, "Unviewed Changes (3):") ~= nil, true)
+  eq(vim.api.nvim_get_current_line(), "Modified B.txt")
 end
 
 T["branch review marks just the Visual selection unviewed"] = function()

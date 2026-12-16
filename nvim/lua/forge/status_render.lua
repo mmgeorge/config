@@ -368,7 +368,7 @@ local function prepare(session, snapshot, checkpoint, totals, candidates)
       if snapshot.view.worktree then
         label = section.kind == "staged" and "Viewed Changes" or "Unviewed Changes"
       end
-      text = label .. " (" .. #section.file .. "):"
+      text = label .. " (" .. (totals and totals[section.kind] or #section.file) .. "):"
     end
     local section_node = push("section:" .. section.kind, entry({ "", text }, { {}, { { text, "ForgeStatusHeader" } } },
       { kind = "section", section = section.kind }, "section"))
@@ -983,7 +983,9 @@ local function apply_updates(session, updates)
   local previous_snapshot, candidate_file = {}, nil
   local ok, result = pcall(function()
     if session.status == "Applied" and session.projection and not require("forge.diff_filters").active(session.projection.choice)
-      and session.inventory.view.kind == "status" and session.presentation_regions and session.presentation_regions.tail_count then
+      and (session.inventory.view.kind == "status" or (#updates == 1 and updates[1].origin
+        and (updates[1].origin.action == "viewed" or updates[1].origin.action == "unviewed")))
+      and session.presentation_regions and session.presentation_regions.tail_count then
       local inventory = require("forge.status_inventory")
       local candidates, main, bodies = {}, {}, {}
       local function receive(delivery, value)

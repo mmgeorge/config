@@ -1992,10 +1992,15 @@ async fn branch_review_counts_only_the_changes_between_base_and_index() {
         deleted: 1,
     };
     assert_eq!(page[0].stats, expected);
-    let viewed = service
+    let movement = service
         .review(input(&snapshot, "sample.txt", 1, "viewed"), None)
         .await
         .unwrap();
+    assert!(movement.removed.is_empty());
+    assert_eq!(movement.file.len(), 1);
+    assert_eq!(movement.file[0].id, file(&snapshot, "sample.txt", None).id);
+    assert_eq!(movement.section_edit.len(), 2);
+    let viewed = service.snapshot(&snapshot.document).await.unwrap();
     let marked = file(&viewed, "sample.txt", Some(StatusSection::Staged));
     assert_eq!(load_counts(&service, &viewed.document, marked).await, expected);
     fs::write(root.join("sample.txt"), b"").unwrap();
@@ -2055,6 +2060,7 @@ async fn branch_review_refresh_uses_current_checkout_scope() {
         .await
         .unwrap();
     assert_eq!(viewed.file[0].section, StatusSection::Staged);
+    let viewed = service.snapshot(&initial.document).await.unwrap();
     set_head_branch(root, "other-review-branch");
     assert!(
         service

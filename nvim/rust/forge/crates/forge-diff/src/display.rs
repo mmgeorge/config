@@ -1111,13 +1111,8 @@ impl DisplayCursor {
                 return false;
             }
             !forge_syntax::syntax::delimiters_only(text)
-                || self
-                    .syntax_pair
-                    .as_ref()
-                    .and_then(|pair| pair[syntax].delimiter_owner(index))
-                    .is_some_and(|owner| {
-                        lines.contains(&owner.start.0) && lines.contains(&owner.end.0)
-                    })
+                || self.syntax_pair.as_ref().is_some_and(|pair|
+                    whole_delimiter_owner(&pair[syntax], index, hunk, syntax))
         };
         let filled = before.is_some_and(|text| full(line - 1, text))
             && next.is_some_and(|(_, text)| full(end, text));
@@ -1131,33 +1126,42 @@ impl DisplayCursor {
             RowCoordinates::Added { new_line } => (1, new_line),
             RowCoordinates::Context { .. } => return false,
         };
-        let Some(open) = self.delimiter_syntax[side].as_ref().and_then(|s| s.matching_opener_line(line)) else {
+        let Some(syntax) = self.delimiter_syntax[side].as_ref() else { return false };
+        let Some(open) = syntax.matching_opener_line(line) else {
             return false;
         };
-        let hunk = &self.diff.hunks()[self.raw_index];
+        let punctuation = syntax.source_row(open).is_some_and(forge_syntax::syntax::delimiters_only);
+        let hunks = self.diff.hunks();
+        let index = hunks.partition_point(|h| if side == 0 { h.old_lines.end } else { h.new_lines.end } <= open);
+        let Some(hunk) = hunks.get(index) else { return false };
         let lines = if side == 0 { &hunk.old_lines } else { &hunk.new_lines };
-        if !lines.contains(&open) {
-            let hunks = self.diff.hunks();
-            let index = hunks.partition_point(|h| if side == 0 { h.old_lines.end } else { h.new_lines.end } <= open);
-            let Some(other) = hunks.get(index) else { return false; };
-            let range = if side == 0 { &other.old_lines } else { &other.new_lines };
-            if !range.contains(&open) { return false; }
-            let offset = open - range.start;
-            if let Some([before, after]) = &self.syntax_pair
-                && let Some(rows) = crate::structural::compare(&self.diff, index, before, after, self.syntax_scope.as_deref())
-            {
-                return whole_opener(&rows[offset + if side == 0 { 0 } else { other.old_lines.len() }]);
-            }
-            return !crate::intraline::hunk_pairs(&self.diff, index).iter()
-                .any(|pair| if side == 0 { pair.old == offset } else { pair.new == offset });
-        }
+        if !lines.contains(&open) { return false; }
         let offset = open - lines.start;
-        if let Some((id, Some(rows))) = &self.structural_rows && *id == hunk.id {
-            let row = &rows[offset + if side == 0 { 0 } else { hunk.old_lines.len() }];
-            return whole_opener(row);
+        let resolved;
+        let rows = match &self.structural_rows {
+            Some((id, rows)) if *id == hunk.id => rows.as_deref(),
+            _ => {
+                resolved = self.syntax_pair.as_ref().and_then(|[before, after]|
+                    crate::structural::compare(&self.diff, index, before, after, self.syntax_scope.as_deref()));
+                resolved.as_deref()
+            }
+        };
+        if let Some(rows) = rows {
+            return whole_opener(&rows[offset + side * hunk.old_lines.len()], punctuation);
         }
-        self.emphasis.as_ref().is_some_and(|(id, result, _)| *id == hunk.id &&
-            !result.pairs.iter().any(|pair| if side == 0 { pair.old == offset } else { pair.new == offset }))
+        if punctuation {
+            return whole_delimiter_owner(syntax, open, hunk, side);
+        }
+        let pairs;
+        let matched = match &self.emphasis {
+            Some((id, result, _)) if *id == hunk.id => &result.pairs,
+            _ => {
+                pairs = crate::intraline::source_hunk_pairs(&self.diff, index,
+                    self.syntax_pair.as_ref().map(|s| [&s[0], &s[1]]));
+                &pairs
+            }
+        };
+        !matched.iter().any(|pair| if side == 0 { pair.old == offset } else { pair.new == offset })
     }
 
     fn row_comparison(&mut self, candidate: &Candidate, decoration_limit: usize) -> LineComparison {
@@ -1248,18 +1252,10 @@ impl DisplayCursor {
                 result.removal[offset].clone()
             }
         });
-        let whole_line_change = self.syntax_pair.as_ref().is_some_and(|[before, after]| {
-            let (syntax, lines, opposite) = if removed {
-                (before, &hunk.old_lines, &hunk.new_lines)
-            } else {
-                (after, &hunk.new_lines, &hunk.old_lines)
-            };
-            opposite.is_empty()
-                && syntax
-                    .delimiter_owner(lines.start + offset)
-                    .is_some_and(|owner| {
-                        lines.contains(&owner.start.0) && lines.contains(&owner.end.0)
-                    })
+        let whole_line_change = self.syntax_pair.as_ref().is_some_and(|syntax| {
+            let (side, line) = if removed { (0, hunk.old_lines.start + offset) }
+                else { (1, hunk.new_lines.start + offset) };
+            whole_delimiter_owner(&syntax[side], line, hunk, side)
         });
         LineComparison {
             whole_line_change,
@@ -1402,7 +1398,26 @@ pub fn group_hunks(diff: &RawDiff, context: usize) -> Vec<DisplayHunk> {
     visible_groups(diff, context, &BTreeSet::new())
 }
 
-fn whole_opener(row: &LineComparison) -> bool {
+fn whole_delimiter_owner(
+    syntax: &HighlightedSource,
+    line: usize,
+    hunk: &crate::raw::RawHunk,
+    side: usize,
+) -> bool {
+    let (own, opposite) = if side == 0 {
+        (&hunk.old_lines, &hunk.new_lines)
+    } else {
+        (&hunk.new_lines, &hunk.old_lines)
+    };
+    opposite.is_empty() && syntax.delimiter_owner(line).is_some_and(|owner| {
+        own.contains(&owner.start.0) && own.contains(&owner.end.0)
+    })
+}
+
+fn whole_opener(row: &LineComparison, punctuation: bool) -> bool {
+    if punctuation {
+        return row.whole_line_change;
+    }
     row.structural.as_ref().map_or(
         row.inline.is_none() && row.counterpart.is_none(),
         |unit| matches!(unit.change, crate::structural::Change::Added | crate::structural::Change::Removed),

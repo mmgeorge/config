@@ -82,6 +82,37 @@ impl ParsedSource {
         (last > row).then(|| (entry.name.clone(), last))
     }
 
+    /// Locate a named field's value starting on the same row as its key.
+    pub fn field_value_start(&self, row: usize) -> Option<(usize, u16, usize)> {
+        let line = self.source_row(row)?;
+        let start = self.line[row] + line.len() - line.trim_start().len();
+        let mut node = self.root_node().descendant_for_byte_range(start, start + 1)?;
+        while node.start_byte() == start {
+            if let Some(value) = node.child_by_field_name("value")
+                && let Some(key) = node.child_by_field_name("key").or_else(|| node.child_by_field_name("field"))
+                && key.start_byte() == start && value.start_position().row == row
+                && self.source().text().get(key.end_byte()..value.start_byte())?.trim() == ":"
+                && !value.has_error() && !value.is_missing()
+            {
+                return Some((value.start_position().column, value.kind_id(), value.end_position().row));
+            }
+            node = node.parent()?;
+        }
+        None
+    }
+
+    /// Find a value of the specified syntax kind at the first token of a bare row.
+    pub fn bare_value_end(&self, row: usize, kind: u16) -> Option<usize> {
+        let line = self.source_row(row)?;
+        let start = self.line[row] + line.len() - line.trim_start().len();
+        let mut node = self.root_node().descendant_for_byte_range(start, start + 1)?;
+        while node.start_byte() == start {
+            if node.kind_id() == kind && !node.has_error() { return Some(node.end_position().row); }
+            node = node.parent()?;
+        }
+        None
+    }
+
     /// Identify a line whose leading whitespace is outside its first syntax token.
     pub fn unindented_code(&self, row: usize) -> Option<&str> {
         if !self.outline().indentation_trivia {
@@ -93,6 +124,25 @@ impl ParsedSource {
         let start = self.line[row] + line.len() - code.len();
         let token = self.root_node().descendant_for_byte_range(start, start + 1)?;
         (token.start_byte() == start && !token.is_error() && !token.has_error()).then_some(code)
+    }
+
+    /// Get the row extent and opening indentation of a standalone multiline comment.
+    pub fn block_comment_layout(&self, row: usize) -> Option<(Range<usize>, &str)> {
+        let line = self.source_row(row)?;
+        let offset = self.line[row] + line.len() - line.trim_start_matches([' ', '\t']).len();
+        let mut node = self.root_node().descendant_for_byte_range(offset, offset + 1)?;
+        while !matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
+            node = node.parent()?;
+        }
+        let start = node.start_position();
+        let end = node.end_position();
+        if start.row == end.row || end.column == 0 || node.has_error() {
+            return None;
+        }
+        let indent = self.source_row(start.row)?.get(..start.column)?;
+        let tail = self.source_row(end.row)?.get(end.column..)?;
+        (indent.trim_matches([' ', '\t']).is_empty() && tail.trim().is_empty())
+            .then_some((start.row..end.row + 1, indent))
     }
 
     /// Byte columns of the wording in a standalone, single-line comment.
@@ -299,6 +349,29 @@ impl ParsedSource {
             .then_some((start.row, start.column)..(end.row, end.column))
     }
 
+    /// Identify the outermost list closed on a delimiter row by its opener's row,
+    /// grammar kind and source prefix. Bare openers do not identify a construct.
+    pub fn closing_list_anchor(&self, row: usize) -> Option<(usize, u16, &str)> {
+        let line = self.source_row(row)?;
+        if !delimiters_only(line) { return None; }
+        let column = line.rfind([')', ']', '}'])?;
+        let offset = self.line[row] + column;
+        let token = self.root_node().descendant_for_byte_range(offset, offset + 1)?;
+        let owner = token.parent()?;
+        let open = owner.child(0)?;
+        if token.is_named() || open.is_named() || owner.has_error()
+            || token.byte_range() != (offset..offset + 1)
+            || owner.end_byte() != token.end_byte() || open.start_position().row >= row
+            || !matches!((open.kind(), token.kind()), ("(", ")") | ("[", "]") | ("{", "}"))
+        {
+            return None;
+        }
+        let end = open.end_position();
+        let prefix = self.source_row(end.row)?.get(..end.column)?.trim_start();
+        prefix.chars().any(|c| c.is_alphanumeric() || c == '_')
+            .then_some((end.row, owner.kind_id(), prefix))
+    }
+
     /// Find the actual opening token paired with the first closer on a punctuation-only row.
     pub fn matching_opener_line(&self, row: usize) -> Option<usize> {
         let line = self.source_row(row)?;
@@ -343,13 +416,38 @@ impl ParsedSource {
     /// Visit only complete nodes in the requested byte interval. Reject partial
     /// statements, recovery nodes and multiline literals rather than losing text.
     pub fn diff_units(&self, bytes: Range<usize>) -> Option<Vec<DiffUnit<'_>>> {
+        self.collect_diff_units(bytes, false)
+    }
+
+    /// Get the complete signature through its body opener, without consuming a body statement.
+    pub fn signature_unit(&self, row: usize, limit: usize) -> Option<DiffUnit<'_>> {
+        let declarations = self.declarations();
+        let first = declarations.partition_point(|entry| entry.range_start_line <= row);
+        let mut candidates = declarations[first..].iter()
+            .take_while(|entry| entry.range_start_line == row + 1)
+            .filter(|entry| entry.callable && entry.syntax_valid);
+        let declaration = candidates.next()?;
+        if candidates.next().is_some() { return None; }
+        let start = *self.line.get(row)?;
+        let body = declaration.body_bytes.as_ref()?.start;
+        if body >= limit { return None; }
+        let opener = self.root_node().descendant_for_byte_range(body, body + 1)?;
+        if opener.is_named() || opener.is_missing() || opener.start_byte() != body { return None; }
+        let end = opener.end_position();
+        if !self.source_row(end.row)?.get(end.column..)?.trim().is_empty() { return None; }
+        let mut units = self.collect_diff_units(start..opener.end_byte(), true)?;
+        let unit = units.pop()?;
+        (units.is_empty() && unit.subject == declaration.name).then_some(unit)
+    }
+
+    fn collect_diff_units(&self, bytes: Range<usize>, signature: bool) -> Option<Vec<DiffUnit<'_>>> {
         let source = self.source().text();
         let mut rest = source.get(bytes.clone())?;
         let mut units = Vec::new();
         let root = self.root_node();
         while !rest.trim_start().is_empty() {
             let start = bytes.end - rest.trim_start().len();
-            let mut node = root.descendant_for_byte_range(start, start + 1)?;
+            let mut node = root.descendant_for_byte_range(start, if signature { bytes.end } else { start + 1 })?;
             while let Some(parent) = node.parent() {
                 if parent == root || parent.start_byte() != start || parent.end_byte() > bytes.end {
                     break;
@@ -359,13 +457,13 @@ impl ParsedSource {
             if !node.is_named()
                 || node.has_error()
                 || node.start_byte() != start
-                || node.end_byte() > bytes.end
+                || !signature && node.end_byte() > bytes.end
                 || node.end_byte() <= start
             {
                 return None;
             }
             let first = node.start_position().row;
-            let end = node.end_position().row + 1;
+            let end = if signature { self.line.partition_point(|offset| *offset < bytes.end) } else { node.end_position().row + 1 };
             if units
                 .last()
                 .is_some_and(|unit: &DiffUnit<'_>| unit.lines.end > first)
@@ -387,6 +485,7 @@ impl ParsedSource {
             let mut cursor = node.walk();
             loop {
                 let item = cursor.node();
+                if item.start_byte() >= bytes.end { break; }
                 let literal = matches!(
                     item.kind(),
                     "string"
@@ -442,7 +541,7 @@ impl ParsedSource {
                 lines: first..end,
                 tokens,
             });
-            rest = &source[node.end_byte()..bytes.end];
+            rest = &source[node.end_byte().min(bytes.end)..bytes.end];
         }
         Some(units)
     }

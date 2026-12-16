@@ -125,7 +125,7 @@ pub fn source_hunk_pairs(
     let Ok((old, new)) = hunk_lines(diff, index, policy) else {
         return Vec::new();
     };
-    source_pairs(policy, &diff.hunks()[index], &old, &new, syntax).unwrap_or_default()
+    source_pairs(policy, diff, index, &old, &new, syntax).unwrap_or_default()
 }
 
 /// Compare an entire source hunk once, before the cursor splits its rows across pages.
@@ -133,7 +133,7 @@ pub(crate) fn compare_hunk(diff: &RawDiff, index: usize, syntax: Option<&[forge_
     let policy = IntralinePolicy::default();
     hunk_lines(diff, index, policy)
         .and_then(|(old, new)| {
-            let pairs = source_pairs(policy, &diff.hunks()[index], &old, &new, syntax.map(|pair| [&pair[0], &pair[1]]))?;
+            let pairs = source_pairs(policy, diff, index, &old, &new, syntax.map(|pair| [&pair[0], &pair[1]]))?;
             Ok(emphasized_pairs(policy, &old, &new, pairs))
         })
         .unwrap_or_else(|reason| Replacement {
@@ -142,26 +142,84 @@ pub(crate) fn compare_hunk(diff: &RawDiff, index: usize, syntax: Option<&[forge_
 }
 
 fn source_pairs(
-    policy: IntralinePolicy, hunk: &crate::raw::RawHunk, old: &[&str], new: &[&str],
+    policy: IntralinePolicy, diff: &RawDiff, index: usize, old: &[&str], new: &[&str],
     syntax: Option<[&forge_syntax::syntax::HighlightedSource; 2]>,
 ) -> Result<Vec<LinePair>, FallbackReason> {
+    let hunk = &diff.hunks()[index];
     let mut pairs = match_lines(policy, old, new)?;
     if let Some([before, after]) = syntax {
+        let mut candidates = Vec::new();
+        for (reverse, named, bare, fields, values, names, originals) in [
+            (false, after, before, &hunk.new_lines, &hunk.old_lines, new, old),
+            (true, before, after, &hunk.old_lines, &hunk.new_lines, old, new),
+        ] {
+            for (field, row) in fields.clone().enumerate() {
+                let Some((column, kind, end)) = named.field_value_start(row) else { continue };
+                let suffix = &names[field][column..];
+                for (value, other) in values.clone().enumerate() {
+                    if originals[value].trim_start() != suffix { continue; }
+                    let Some(other_end) = bare.bare_value_end(other, kind) else { continue };
+                    // A bare opening brace identifies no particular object.
+                    // Require its closing row to survive at the corresponding location.
+                    if end != row || other_end != other {
+                        let (a, b) = if reverse { (end, other_end) } else { (other_end, end) };
+                        let next = diff.hunks().partition_point(|h| h.old_lines.end <= a);
+                        if diff.hunks().get(next).is_some_and(|h| h.old_lines.contains(&a))
+                            || diff.opposite_line(a, forge_syntax::source::SourceSide::Old) != b { continue; }
+                    }
+                    candidates.push(if reverse { LinePair { old: field, new: value } }
+                        else { LinePair { old: value, new: field } });
+                }
+            }
+        }
+        for &candidate in &candidates {
+            if candidates.iter().filter(|p| p.old == candidate.old || p.new == candidate.new).count() == 1 {
+                insert_ordered(&mut pairs, candidate);
+            }
+        }
+        let new_closers: Vec<_> = hunk.new_lines.clone().enumerate().filter_map(|(offset, row)| {
+            Some((offset, after.closing_list_anchor(row)?))
+        }).collect();
+        let mut opener_pairs = std::collections::HashMap::new();
+        for (old_offset, row) in hunk.old_lines.clone().enumerate() {
+            if new_closers.is_empty() { break; }
+            let Some((open, kind, prefix)) = before.closing_list_anchor(row) else { continue };
+            let open_index = diff.hunks().partition_point(|h| h.old_lines.end <= open);
+            let partner = if let Some(h) = diff.hunks().get(open_index).filter(|h| h.old_lines.contains(&open)) {
+                // Openers can belong to a different raw hunk. Only use its text
+                // alignment here, never recursively infer another closer.
+                let matched = opener_pairs.entry(open_index).or_insert_with(|| hunk_pairs(diff, open_index));
+                matched.iter().find(|p| p.old == open - h.old_lines.start).map(|p| h.new_lines.start + p.new)
+            } else {
+                Some(diff.opposite_line(open, forge_syntax::source::SourceSide::Old))
+            };
+            let Some(&(new_offset, _)) = new_closers.iter().find(|(_, (line, k, text))| {
+                Some(*line) == partner && *k == kind && *text == prefix
+            }) else { continue };
+            if old[old_offset] != new[new_offset] {
+                insert_ordered(&mut pairs, LinePair { old: old_offset, new: new_offset });
+            }
+        }
         for head in pairs.clone() {
                     let Some((old_name, a)) = before.callable_signature_tail(hunk.old_lines.start + head.old) else { continue };
                     let Some((new_name, b)) = after.callable_signature_tail(hunk.new_lines.start + head.new) else { continue };
                     if old_name != new_name || !hunk.old_lines.contains(&a) || !hunk.new_lines.contains(&b) { continue; }
                     let tail = LinePair { old: a - hunk.old_lines.start, new: b - hunk.new_lines.start };
-                    let at = pairs.partition_point(|p| p.old < tail.old);
-                    if pairs.get(at).is_none_or(|p| p.old > tail.old && p.new > tail.new)
-                        && at.checked_sub(1).is_none_or(|i| pairs[i].new < tail.new)
-                        && old[tail.old] != new[tail.new]
-                    {
-                        pairs.insert(at, tail);
+                    if old[tail.old] != new[tail.new] {
+                        insert_ordered(&mut pairs, tail);
                     }
         }
     }
     Ok(pairs)
+}
+
+fn insert_ordered(pairs: &mut Vec<LinePair>, candidate: LinePair) {
+    let at = pairs.partition_point(|p| p.old < candidate.old);
+    if pairs.get(at).is_none_or(|p| p.old > candidate.old && p.new > candidate.new)
+        && at.checked_sub(1).is_none_or(|i| pairs[i].new < candidate.new)
+    {
+        pairs.insert(at, candidate);
+    }
 }
 
 /// Compare adjacent removed/added runs in a saved hunk without pairing across context rows.

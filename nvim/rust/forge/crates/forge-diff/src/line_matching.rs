@@ -23,6 +23,7 @@ enum Subject<'a> {
 }
 
 struct Line<'a> {
+    content: &'a str,
     subject: Option<Subject<'a>>,
     words: Vec<usize>,
     occurrences: Vec<Occurrence>,
@@ -58,7 +59,9 @@ impl<'a> Line<'a> {
             previous.last = previous.last.max(next.last);
             true
         });
+        let content = text.trim_start_matches([' ', '\t']);
         Self {
+            content,
             subject: subject(text.trim_start()),
             words,
             occurrences,
@@ -70,6 +73,11 @@ impl<'a> Line<'a> {
     }
 
     fn score(&self, other: &Self) -> usize {
+        // Literal agreement after indentation is stronger than token overlap.
+        // Delimiter-only rows still need structural evidence.
+        if !self.words.is_empty() && self.content == other.content {
+            return 10_000;
+        }
         // A unique explicit declaration survives even if its initializer is rewritten.
         let declaration =
             matches!(self.subject, Some(Subject::Declaration(_))) && self.subject == other.subject;
@@ -168,15 +176,6 @@ pub fn match_lines(
 /// Align admitted lines, including those equal after reference normalization.
 pub(crate) fn align_lines(old: &[&str], new: &[&str]) -> Vec<LinePair> {
     let mut dictionary = HashMap::new();
-    if old.len() == 1 && new.len() == 1 {
-        let matched =
-            Line::parse(old[0], &mut dictionary).score(&Line::parse(new[0], &mut dictionary)) > 0;
-        return if matched {
-            vec![LinePair { old: 0, new: 0 }]
-        } else {
-            Vec::new()
-        };
-    }
     let mut before: Vec<_> = old
         .iter()
         .map(|line| Line::parse(line, &mut dictionary))
@@ -188,10 +187,85 @@ pub(crate) fn align_lines(old: &[&str], new: &[&str]) -> Vec<LinePair> {
     recognize_records(old, new, &mut before, &mut after);
     demote_repeated_declarations(&mut before);
     demote_repeated_declarations(&mut after);
-    let scores = candidate_scores(&before, &after, dictionary.len());
+    let mut scores = candidate_scores(&before, &after, dictionary.len());
+    score_property_renames(&before, &after, &mut scores);
     let mut pairs = align(&scores, before.len(), after.len());
     pairs.retain(|pair| unique(&before, pair.old) && unique(&after, pair.new));
     pairs
+}
+
+fn score_property_renames(old: &[Line<'_>], new: &[Line<'_>], scores: &mut [usize]) {
+    fn keys<'a>(lines: &[Line<'a>]) -> HashSet<&'a str> {
+        lines.iter().filter_map(|line| match line.subject {
+            Some(Subject::Key(key)) => Some(key),
+            _ => None,
+        }).collect()
+    }
+    let old_keys = keys(old);
+    if old_keys.is_empty() { return; }
+    let new_keys = keys(new);
+    let mut dictionary = HashMap::new();
+    let mut candidates = Vec::new();
+    let mut left_best = vec![(0, 0); old.len()];
+    let mut right_best = vec![(0, 0); new.len()];
+    let observe = |index: usize, score: usize, best: &mut [(usize, usize)]| {
+        let entry = &mut best[index];
+        if score > entry.0 { *entry = (score, 1); }
+        else if score == entry.0 { entry.1 += 1; }
+    };
+    let left = unmatched_properties(old, &new_keys, &mut dictionary);
+    let right = unmatched_properties(new, &old_keys, &mut dictionary);
+    for (row, key, value) in &left {
+        for (column, other_key, other_value) in &right {
+            let name = key_similarity(key, other_key);
+            if name == 0 { continue; }
+            let rhs = value.score(other_value);
+            if rhs == 0 { continue; }
+            let score = (name + rhs) / 2;
+            observe(*row, score, &mut left_best);
+            observe(*column, score, &mut right_best);
+            candidates.push((*row, *column, score));
+        }
+    }
+    // Order can break alignment ties, but cannot establish a rename on its own.
+    for (row, column, score) in candidates {
+        if left_best[row] == (score, 1) && right_best[column] == (score, 1) {
+            scores[row * new.len() + column] = score;
+        }
+    }
+}
+
+fn unmatched_properties<'a>(
+    lines: &[Line<'a>], reserved: &HashSet<&str>, dictionary: &mut HashMap<&'a str, usize>,
+) -> Vec<(usize, Vec<[char; 3]>, Line<'a>)> {
+    lines.iter().enumerate().filter_map(|(index, line)| {
+        let Some(Subject::Key(key)) = line.subject else { return None };
+        if reserved.contains(key) { return None; }
+        let tail = if let Some(quoted) = line.content.strip_prefix('"') {
+            quoted.strip_prefix(key)?.strip_prefix('"')?
+        } else {
+            line.content.strip_prefix(key)?
+        };
+        let value = tail.trim_start().strip_prefix(':')?.trim().trim_end_matches(',').trim_end();
+        if matches!(value, "" | "true" | "false" | "null") { return None; }
+        let letters: Vec<_> = key.chars().flat_map(char::to_lowercase).collect();
+        let mut grams: Vec<_> = letters.array_windows::<3>().copied().collect();
+        grams.sort_unstable();
+        Some((index, grams, Line::parse(value, dictionary)))
+    }).collect()
+}
+
+fn key_similarity(left: &[[char; 3]], right: &[[char; 3]]) -> usize {
+    let (mut a, mut b, mut shared) = (0, 0, 0);
+    while a < left.len() && b < right.len() {
+        match left[a].cmp(&right[b]) {
+            std::cmp::Ordering::Less => a += 1,
+            std::cmp::Ordering::Greater => b += 1,
+            std::cmp::Ordering::Equal => { a += 1; b += 1; shared += 1; }
+        }
+    }
+    let total = left.len() + right.len();
+    if shared == 0 || 4 * shared < total { 0 } else { 20_000 * shared / total }
 }
 
 fn demote_repeated_declarations(lines: &mut [Line<'_>]) {

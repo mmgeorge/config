@@ -41,6 +41,12 @@ pub fn compare(
     let (old, new) = hunk_lines(diff, index, policy).ok()?;
     policy.validate(&old, &new).ok()?;
     let hunk = &diff.hunks()[index];
+    if let Some(rows) = reflowed_signatures(diff, index, before, after, scope, &old, &new) {
+        return Some(rows);
+    }
+    if let Some(rows) = reindented_comment(before, after, hunk, &old, &new) {
+        return Some(rows);
+    }
     let mut remaining = policy.output_spans;
     if scope.is_none()
         && old.len() == 1
@@ -99,6 +105,17 @@ pub fn compare(
             return None;
         }
         next = position + 1;
+        // Flattened leaf alignment can transfer an inner list's closing brace
+        // to the end of an outer call. Keep the two owners distinct by using
+        // the opener-aware line matcher when the unit's closing row changes.
+        let last_old = a.lines.end - 1;
+        let last_new = b.lines.end - 1;
+        if before.source_row(last_old)?.trim() != after.source_row(last_new)?.trim()
+            && before.closing_list_anchor(last_old).is_some()
+            && after.closing_list_anchor(last_new).is_some()
+        {
+            return None;
+        }
         if let Some(scope) = scope {
             // A combined row must stay in the same declaration and visibility
             // class on both sides, including after a cached Public projection.
@@ -154,6 +171,109 @@ pub fn compare(
         }
     }
     matched.then_some(rows)
+}
+
+fn reindented_comment(
+    before: &HighlightedSource,
+    after: &HighlightedSource,
+    hunk: &crate::raw::RawHunk,
+    old: &[&str],
+    new: &[&str],
+) -> Option<Vec<LineComparison>> {
+    let (left, old_indent) = before.block_comment_layout(hunk.old_lines.start)?;
+    let (right, new_indent) = after.block_comment_layout(hunk.new_lines.start)?;
+    if old_indent == new_indent || left.len() != right.len() || old.len() != new.len()
+        || hunk.old_lines.end > left.end || hunk.new_lines.end > right.end
+        || hunk.old_lines.start - left.start != hunk.new_lines.start - right.start
+    {
+        return None;
+    }
+
+    let mut rows = vec![LineComparison::default(); old.len() + new.len()];
+    for (offset, (original, current)) in old.iter().zip(new).enumerate() {
+        if original.strip_prefix(old_indent)? != current.strip_prefix(new_indent)? {
+            return None;
+        }
+        let old_line = hunk.old_lines.start + offset;
+        let new_line = hunk.new_lines.start + offset;
+        let comparison = LineComparison {
+            inline: Some(Vec::new()),
+            structural: Some(StructuralRow {
+                old: old_line..old_line + 1,
+                new: new_line..new_line + 1,
+                change: Change::Preserved,
+            }),
+            ..Default::default()
+        };
+        rows[offset] = LineComparison { counterpart: Some(new_line), ..comparison.clone() };
+        rows[old.len() + offset] = LineComparison { counterpart: Some(old_line), ..comparison };
+    }
+    Some(rows)
+}
+
+fn reflowed_signatures(
+        diff: &RawDiff,
+        index: usize,
+        before: &HighlightedSource,
+        after: &HighlightedSource,
+        scope: Option<&crate::semantic_view::SourceComparison>,
+        old: &[&str],
+        new: &[&str],
+    ) -> Option<Vec<LineComparison>> {
+        let hunk = &diff.hunks()[index];
+        fn signatures(source: &HighlightedSource, lines: Range<usize>, end: usize) -> Vec<DiffUnit<'_>> {
+            lines.filter_map(|row| source.signature_unit(row, end)).collect::<Vec<_>>()
+        }
+        let left = signatures(before, hunk.old_lines.clone(), hunk.old_bytes.end);
+        if left.is_empty() { return None; }
+        let right = signatures(after, hunk.new_lines.clone(), hunk.new_bytes.end);
+        let mut matched = Vec::new();
+        for a in &left {
+            let same = |unit: &DiffUnit<'_>| unit.kind == a.kind && unit.subject == a.subject;
+            if left.iter().filter(|unit| same(unit)).count() != 1 { continue; }
+            let mut partners = right.iter().filter(|unit| same(unit));
+            let Some(b) = partners.next() else { continue };
+            if partners.next().is_some() || (a.lines.len() == 1) == (b.lines.len() == 1) { continue; }
+            if let Some(scope) = scope {
+                let class = |old, row| (scope.row_change(old, row),
+                    scope.visible_source_line(old, row, crate::visibility::DiffVisibility::Public));
+                let owner = class(true, a.lines.start);
+                if !a.lines.clone().all(|row| class(true, row) == owner)
+                    || !b.lines.clone().all(|row| class(false, row) == owner) { continue; }
+            }
+            matched.push((a, b));
+        }
+        if matched.is_empty() { return None; }
+        let mut output = vec![LineComparison::default(); old.len() + new.len()];
+        let (removed, added) = output.split_at_mut(old.len());
+        let mut consumed = (0, 0);
+        let mut remaining = IntralinePolicy::default().output_spans;
+        // Partition both sources before matching. No row in a claimed signature
+        // is eligible for a second match in an adjacent gap.
+        for pair in matched.into_iter().map(Some).chain([None]) {
+            let (end_old, end_new) = pair.map_or((old.len(), new.len()), |(a, b)|
+                (a.lines.start - hunk.old_lines.start, b.lines.start - hunk.new_lines.start));
+            let old_gap = old.get(consumed.0..end_old)?;
+            let new_gap = new.get(consumed.1..end_new)?;
+            if !old_gap.is_empty() && !new_gap.is_empty() {
+                for matched in crate::line_matching::match_lines(Default::default(), old_gap, new_gap).ok()? {
+                    let i = consumed.0 + matched.old;
+                    let j = consumed.1 + matched.new;
+                    added[j] = compare_fragments((old[i], 0), (new[j], 0), hunk.old_lines.start + i, hunk.new_lines.start + j, &mut remaining)?;
+                    removed[i].inline = Some(Vec::new());
+                }
+            }
+            let Some((a, b)) = pair else { break };
+            consumed = (end_old + a.lines.len(), end_new + b.lines.len());
+            let left = &mut removed[end_old..consumed.0];
+            let right = &mut added[end_new..consumed.1];
+            project(before, after, a, b, left, right, &mut remaining)?;
+            for row in left.iter_mut().filter(|row| row.structural.is_none()) {
+                row.inline = Some(Vec::new());
+            }
+            right[0].counterpart = Some(a.lines.start);
+        }
+    Some(output)
 }
 
 /// Compare comments at a moved owner's destination. Both original edits remain

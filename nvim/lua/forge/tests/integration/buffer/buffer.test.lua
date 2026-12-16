@@ -416,7 +416,6 @@ T["diff filters independently toggle marked rows, source comments and types"] = 
   local function lines() return vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false) end
   eq(lines(), { "edited" })
   for _, key in ipairs({ "m", "a", "c" }) do keymap.invoke("<leader>" .. key) end
-  eq(vim.fn.maparg("<leader>t", "n", false, true).nowait, 1)
   keymap.feed("<leader>t")
   eq(lines(), { "addition" })
   keymap.invoke("<leader>c")

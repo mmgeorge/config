@@ -220,8 +220,9 @@ preview in place.
 | `:ForgeBranchDiffFile <file> <revision>` | File, then branch or revision | Open that comparison for one file |
 | `:ForgeFileRevision <file> <commit>` | File, then revision | Open a read-only historical file |
 
-Press `ok` or run `:ForgeStatus` to open the `Status` buffer in a new tab,
-preserving the invoking window and its buffer. The winbar reads `Status`.
+Press `ok` or run `:ForgeStatus` to open Status in a new tab or focus the
+existing Status tab for the current workspace. This also works from BranchDiff
+and BranchDiffFile, leaving the comparison open. The winbar reads `Status`.
 Branch comparisons open `BranchDiff` or `BranchDiffFile` buffers.
 They show the net difference from the chosen base through the current branch's
 commits and staged edits (`git diff --cached <revision>`). Unstaged edits and

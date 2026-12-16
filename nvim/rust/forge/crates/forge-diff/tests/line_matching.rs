@@ -67,6 +67,14 @@ fn intraline_recovers_unequal_and_shifted_edits() {
 }
 
 #[test]
+fn property_renames_do_not_steal_exact_or_ambiguous_partners() {
+    check_pairs(&["sourceChanged: handler,"], &["onSourceChanged: handler,", "sourceChanged: wrapped(handler),"], &[(0, 1)]);
+    check_pairs(&["sourceChanged: handler,"], &["aSourceChanged: handler,", "bSourceChanged: handler,"], &[]);
+    check_pairs(&["sourceChanged: load,"], &["onSourceChange: save,"], &[]);
+    check_pairs(&["enabled: false,"], &["visible: false,"], &[]);
+}
+
+#[test]
 fn intraline_prefers_stronger_later_evidence_and_keeps_common_pairs() {
     check_pairs(&["emit(x, 1)", "emit(x, 2, z)"], &["emit(x, 2)"], &[(1, 0)]);
     check_pairs(

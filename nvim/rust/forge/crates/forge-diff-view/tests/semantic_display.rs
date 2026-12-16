@@ -2463,6 +2463,28 @@ async fn split_replacement_restores_original_source_lines_above_the_addition() {
 }
 
 #[tokio::test]
+async fn reflowed_signatures_publish_each_preserved_return_once() {
+    let rust_multi = "impl ParquetDataset {\n  pub async fn open(\n    config: DatasetSourceConfig,\n    callbacks: RangeProviderCallbacks,\n  ) -> Result<ParquetDataset> {\n    prepare(config);\n    finish()\n  }\n}\n";
+    let rust_single = "impl ParquetDataset {\n  pub async fn open(options: DatasetOpenOptions) -> Result<ParquetDataset> {\n    prepare(options);\n    finish()\n  }\n}\n";
+    let ts_multi = "function open(\n  config: SourceConfig,\n  callbacks: Callbacks,\n): Result<ParquetDataset> {\n  prepare(config);\n  return finish();\n}\n";
+    let ts_single = "function open(options: OpenOptions): Result<ParquetDataset> {\n  prepare(options);\n  return finish();\n}\n";
+    for (language, multi, single) in [(SyntaxLanguage::Rust, rust_multi, rust_single), (SyntaxLanguage::Typescript, ts_multi, ts_single)] {
+        for (old, new) in [(multi, single), (single, multi)] {
+            let frame = inline_frame(language, old, new).await;
+            let mut occurrences = 0;
+            for block in &frame {
+                let Some(text) = block.text.row(0) else { continue };
+                let (removed, added) = inline_changes(block);
+                occurrences += text.matches("Result<ParquetDataset>").count();
+                occurrences += removed.concat().matches("Result<ParquetDataset>").count();
+                assert!(!added.concat().contains("Result<ParquetDataset>"));
+            }
+            assert_eq!(occurrences, 1, "{language:?}: {old}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn partial_signature_matches_keep_deletions_below_the_function_and_pair_the_return() {
     let old = "export async function completeParquetLayerInfo(\n  metadata: ParquetMetadata | nil,\n  info: Omit<ParquetLayerInfo, \"urls\">,\n): Promise<ParquetLayerInfo> {\n  if (info.geometryType && info.fields) {\n    return info;\n  }\n  return info;\n}\n";
     let new = "/** Hydrate the dataset. */\nexport function completeParquetLayerInfo(\n  metadata: DatasetMetadata | nil,\n  info: Pick<ParquetLayerInfo, \"data\" | \"fields\">,\n): ParquetLayerInfo {\n  for (const warning of metadata.warnings) {\n    log(warning);\n  }\n  return info;\n}\n";
@@ -2485,6 +2507,103 @@ async fn reindented_modified_assignment_highlights_code_not_the_old_indent() {
     assert!(removed.iter().all(|text| !text.trim().is_empty()), "{removed:?}");
     assert!(added.iter().any(|text| text.contains("undefined")), "{added:?}");
     assert_eq!(row.metadata.gutter[0].chunk[4].text, "~");
+}
+
+#[tokio::test]
+async fn reindented_block_comments_keep_their_relative_layout() {
+    let comment = "/**\n * Returns the encodings.\n *\n *     read();\n */";
+    let source = |indent: &str| format!("class Column {{\n{}\n  encodings(): number;\n}}\n",
+        comment.lines().map(|line| format!("{indent}{line}")).collect::<Vec<_>>().join("\n"));
+    let old = source("  ");
+    let new = source("    ");
+    let frame = inline_frame(SyntaxLanguage::Typescript, &old, &new).await;
+    for line in comment.lines() {
+        let rows: Vec<_> = frame.iter().filter(|row| row.text.row(0)
+            .is_some_and(|text| text.trim_start() == line.trim_start())).collect();
+        assert_eq!(rows.len(), 1, "{line}");
+        assert_eq!(rows[0].text.row(0).unwrap(), format!("    {line}"));
+        assert_eq!(rows[0].metadata.gutter[0].chunk[4].text.trim(), "");
+    }
+    let edited = new.replace("*     read", "*   read");
+    let frame = inline_frame(SyntaxLanguage::Typescript, &old, &edited).await;
+    assert!(frame.iter().filter(|row| row.text.row(0).is_some_and(|s| s.contains("read();")))
+        .any(|row| !row.metadata.gutter[0].chunk[4].text.trim().is_empty()));
+}
+
+#[tokio::test]
+async fn rust_struct_field_rename_keeps_the_value_inline() {
+    let before = "fn options() -> Options {\n    Options {\n        source_changed: handle_source,\n        timeout: 10,\n    }\n}\n";
+    let after = before.replace("source_changed:", "on_source_change:");
+    let frame = inline_frame(SyntaxLanguage::Rust, before, &after).await;
+    let row = source_row(&frame, "        on_source_change: handle_source,");
+    assert_eq!(inline_changes(row), (vec!["source_changed"], vec!["on_source_change"]));
+}
+
+#[tokio::test]
+async fn renamed_callback_properties_emphasize_only_the_keys() {
+    let before = "const options = {\n  ...provider.callbacks,\n  normalizeInferredWkid: normalizeParquetWkid,\n  sourceChanged: (url, modified) => this._onSourceChange(schema, url, modified),\n};\n";
+    let after = before.replace("normalizeInferredWkid:", "getNormalizedWkid:")
+        .replace("sourceChanged:", "onSourceChange:");
+    let frame = inline_frame(SyntaxLanguage::Typescript, before, &after).await;
+    for (old, new) in [("normalizeInferredWkid", "getNormalizedWkid"), ("sourceChanged", "onSourceChange")] {
+        let line = after.lines().find(|line| line.trim_start().starts_with(new)).unwrap();
+        assert_eq!(inline_changes(source_row(&frame, line)), (vec![old], vec![new]));
+    }
+}
+
+#[tokio::test]
+async fn call_closer_follows_the_matched_call_not_the_removed_argument() {
+    let old = "function load() {\n  return dataset.open(\n    config,\n    {\n      geometryType,\n    },\n  );\n}\n";
+    let new = "function load() {\n  return dataset.open({\n    source: config,\n    geometryType,\n  });\n}\n";
+    for (callee, matched) in [("dataset.open", true), ("dataset.close", false)] {
+        let frame = inline_frame(SyntaxLanguage::Typescript, old, &new.replace("dataset.open", callee)).await;
+        let closing = source_row(&frame, "  });");
+        assert_eq!(frame.iter().any(|b| b.text.row(0) == Some("  );")), !matched);
+        if matched {
+            assert_eq!(inline_changes(closing), (vec![], vec!["}"]));
+            let closer = source_row(&frame, "    },");
+            assert_eq!(closer.metadata.gutter[0].chunk[4].text.trim(), "");
+            assert!(closer.metadata.visible_decoration.iter().any(|mark|
+                mark.capture == "ForgeInlineRemovedText"
+                    && mark.range.start.column == 4 && mark.range.end.column == 6));
+        }
+    }
+}
+
+#[tokio::test]
+async fn callbacks_brace_is_not_duplicated_when_the_previous_argument_has_no_match() {
+    let old = "function load() {\n  return open(\n    datasetSourceConfig(schema),\n    {\n      ...provider.callbacks,\n    },\n    mode,\n  );\n}\n";
+    let new = "function load() {\n  return open({\n    source: foobar(baz),\n    callbacks: {\n      ...provider.callbacks,\n    },\n    mode,\n  });\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+
+    for (line, marker) in [("    datasetSourceConfig(schema),", "-"), ("    source: foobar(baz),", "+")] {
+        assert_eq!(source_row(&frame, line).metadata.gutter[0].chunk[4].text, marker);
+    }
+    assert_eq!(inline_changes(source_row(&frame, "  return open({")), (vec![], vec!["{"]));
+    assert_eq!(inline_changes(source_row(&frame, "    callbacks: {")), (vec![], vec!["callbacks: "]));
+    assert!(!frame.iter().any(|block| block.text.row(0) == Some("    {")));
+    assert_eq!(frame.iter().filter(|block| block.text.row(0) == Some("    },")).count(), 1);
+}
+
+#[tokio::test]
+async fn reindented_shorthand_fields_render_once_after_unwrapping_an_argument() {
+    let old = "function load() {\n  return open(\n    config(schema),\n    {\n      ...callbacks,\n      oldName: normalize,\n    },\n    {\n      geometryType,\n      spatialReference: wkid == null ? undefined : { wkid },\n      geometryEncoding,\n      displayOptimization,\n    },\n  );\n}\n";
+    let new = "function load() {\n  return open({\n    source: config(schema),\n    callbacks: {\n      ...callbacks,\n      newName: normalize,\n    },\n    geometryType,\n    spatialReference: wkid == null ? undefined : { wkid },\n    geometryEncoding,\n    displayOptimization,\n  });\n}\n";
+    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    for field in ["geometryType,", "geometryEncoding,"] {
+        let rows: Vec<_> = frame.iter()
+            .filter(|row| row.text.row(0).is_some_and(|text| text.trim_start() == field))
+            .collect();
+        assert_eq!(rows.len(), 1, "{field}");
+        assert_eq!(rows[0].text.row(0).unwrap(), format!("    {field}"));
+        assert!(rows[0].metadata.gutter.iter().flat_map(|g| &g.chunk)
+            .all(|chunk| !matches!(chunk.text.trim(), "-" | "+" | "~")));
+    }
+    for (line, prefix) in [("    source: config(schema),", "source: "), ("    callbacks: {", "callbacks: ")] {
+        assert_eq!(inline_changes(source_row(&frame, line)), (vec![], vec![prefix]));
+    }
+    let reversed = inline_frame(SyntaxLanguage::Typescript, new, old).await;
+    assert_eq!(inline_changes(source_row(&reversed, "    config(schema),")), (vec!["source: "], vec![]));
 }
 
 #[tokio::test]

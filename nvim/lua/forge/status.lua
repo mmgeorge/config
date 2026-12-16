@@ -1251,21 +1251,28 @@ function M.action(state, action, visual)
     local discard_error
     local function submit_review()
       local params = { operation = restore_index and "restore_branch_index" or "review", input = captured, selection = selection }
-      request(state, params, function(snapshot, err)
-        if err or not snapshot then
+      request(state, params, function(result, err)
+        if err or not result then
           if release_file then release_file() end
           local advance = state.replica.advance[window]
           if advance and advance.sequence == captured.sequence then state.replica.advance[window] = nil end
           notice(err or "Missing branch review result")
           return
         end
-        publish_snapshot(state, snapshot, function(applied)
+        if restore_index then
+          publish_snapshot(state, result, function(applied)
+            if release_file then release_file() end
+            if applied.kind == "Applied" or applied.kind == "Superseded" then M.demand(state) end
+          end, captured)
+        else
           if release_file then release_file() end
-          if applied.kind == "Applied" or applied.kind == "Superseded" then M.demand(state) end
-        end, captured)
+          if result.next == result.base then return end
+          apply_diff_updates(state, { { document = result.document, delta = result, body = {}, origin = captured } })
+        end
+        local head = state.replica.inventory.head
         vim.api.nvim_exec_autocmds("User", { pattern = "ForgeBranchReviewChanged",
-          data = { document = state.document, workspace = state.replica.workspace, base = snapshot.head.object,
-            checkout = snapshot.head.checkout } })
+          data = { document = state.document, workspace = state.replica.workspace, base = head.object,
+            checkout = head.checkout } })
       end, nil, function()
         if discard_error then
           local failure = discard_error()
@@ -1606,7 +1613,10 @@ function M.open(options)
           if state.ready and state.active and current and event.data.document ~= state.document
             and event.data.workspace == state.replica.workspace and event.data.base == current.head.object
             and event.data.checkout == current.head.checkout then
-            M.refresh(state)
+            -- Hidden comparisons have their own handles. Coalesce invalidations
+            -- until the user returns rather than refreshing on every mark.
+            if vim.fn.bufwinid(state.replica.buffer) ~= -1 then M.refresh(state)
+            else state.worktree_changed = true end
           end
         end })
       handler.delete = function(visual)
@@ -1717,7 +1727,7 @@ function M.open(options)
     state.fold_open = state.fold_open or { window = {}, command = "zR" }
     state.fold_open.window[vim.api.nvim_get_current_win()] = true
     M.demand(state)
-  end, { buffer = state.replica.buffer, nowait = true, desc = "Open loaded Forge Status folds" })
+  end, { buffer = state.replica.buffer, desc = "Open loaded Forge Status folds" })
   end
   bind_commands()
   require("forge.startup_log").write("status.buffer.prepared", { document = document,

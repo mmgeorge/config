@@ -116,7 +116,7 @@ async fn visual_restore_of_viewed_line_targets_the_real_index() {
     stage(root, &["sample.txt"]);
     let review = open_review(&service, root, head_commit(root), None).await;
     let first = changed_line(&service, &review, StatusSection::Unstaged, 1, "first").await;
-    let reviewed = service
+    service
         .review(
             captured(&review, first.clone(), 2, "viewed"),
             Some(StatusSelection {
@@ -125,6 +125,7 @@ async fn visual_restore_of_viewed_line_targets_the_real_index() {
         )
         .await
         .unwrap();
+    let reviewed = service.snapshot(&review.document).await.unwrap();
     let viewed = changed_line(&service, &reviewed, StatusSection::Staged, 3, "first").await;
 
     service

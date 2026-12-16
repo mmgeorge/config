@@ -14,6 +14,39 @@ Plan Review and PR Review fit file headings to the width of the owning view. The
 
 Removed rows use the old source's highlights. Added and context rows use the new source's highlights. The presenter preserves each capture's language and query priority and restores Tree-sitter's capture order after looking up a row. At equal priority, nested tokens can therefore supply their own foreground inside a highlighted declaration.
 
+Within a replacement, a line containing a word can match on exact text after
+leading spaces and tabs, even if it contains only one identifier. The matcher
+still requires an unambiguous partner in source order. The inline view shows
+the new indentation, while the raw diff keeps both sides for actions.
+
+For a replacement inside a standalone multiline comment, the two opening
+indents establish the margins. When corresponding rows match byte for byte
+after removing those margins, the inline view shows them once without change
+markers. Whitespace relative to the margin still counts as comment content.
+
+When a callable signature expands from one line to several or contracts back
+to one line, the structural matcher claims the complete signature on each
+side, through the opening body delimiter. It compares tokens within those
+ranges and matches surrounding lines only in the gaps. A preserved return
+type therefore has one display owner without suppressing the same type at a
+different source location.
+
+The shared line matcher reserves exact property names first. For remaining
+`key: value` rows, it compares overlapping three-character sequences in the
+names without regard to case and scores the values separately. It pairs a
+rename only when both sides prefer each other without a tie and source order
+permits the match. The rule does not depend on a particular grammar.
+
+When a bare value gains or loses a field name, Forge can pair the rows if the
+value text and syntax kind match. For a multiline value, its unchanged closing
+row must also correspond. This distinguishes a surviving object that gains a
+name from a new enclosing object whose first token is also `{`.
+
+On a punctuation-only closing row, Tree-sitter identifies the outermost list
+that ends there. Forge pairs the rows when the opening lines correspond and
+the list kind and text through the opening delimiter agree. An inner object's
+brace can then appear as an inline addition without pairing unrelated closers.
+
 Full and Semantic projections mark syntax-derived import groups with `import_row`.
 The syntax outline uses the same leading-comment rule as statement alignment:
 only contiguous, standalone comment siblings at the import's indentation attach.
@@ -198,6 +231,8 @@ whole-line color of a wholly added or removed matching opener, even in a
 mixed replacement or when the opener is in another hunk. Standalone delimiters inherit the row background when
 their enclosing syntax node is wholly added or removed. When the node retains
 content or ownership is unknown, only the changed delimiters get emphasis.
+A standalone opener shown struck through gives its matching closer the same
+token-only styling, even when the opener and closer fall in different hunks.
 The line number capture keeps the filter category even when
 `hide_delimiter_changes` suppresses inline emphasis and virtual deletions.
 The setting leaves hunk headings, counts and write targets intact.

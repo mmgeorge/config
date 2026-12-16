@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    StatusInput, StatusSection, StatusSelection, StatusService, StatusSnapshot,
+    StatusDelta, StatusInput, StatusSection, StatusSelection, StatusService,
     document::StatusDocument,
     error::{Context, Result, bail, ensure},
     mutation::{ProjectedIndex, SelectionUnit, SelectionVersion},
-    protocol::file_target,
+    protocol::{SectionEdit, file_target},
     service::resolve_position,
 };
 
@@ -108,7 +108,7 @@ impl StatusService {
         &self,
         input: StatusInput,
         selection: Option<StatusSelection>,
-    ) -> Result<StatusSnapshot> {
+    ) -> Result<StatusDelta> {
         let destination = match input.action.as_str() {
             "viewed" => StatusSection::Staged,
             "unviewed" => StatusSection::Unstaged,
@@ -139,18 +139,24 @@ impl StatusService {
             current_checkout(&repository)? == checkout,
             "checkout changed; refresh the comparison"
         );
-        let version = SelectionVersion::for_input(&document, &input, selection.as_ref());
-        let mut selected = HashMap::new();
-        if let Some(selection) = &selection {
-            for location in &selection.target {
-                version.select(location, SelectionUnit::Line, &mut selected)?;
-            }
+        let mut selected = HashMap::<_, crate::selection::ChangeSelection>::new();
+        if let (crate::StatusLocation::File { id }, None) = (&input.location, &selection) {
+            // A file heading doesn't need a copy of the loaded body's row and hunk targets.
+            ensure!(document.file.contains_key(&file_target(*id)), "selected file expired");
+            selected.entry(*id).or_default().whole = true;
         } else {
-            version.select(&input.location, SelectionUnit::DisplayedHunk, &mut selected)?;
+            let version = SelectionVersion::for_input(&document, &input, selection.as_ref());
+            if let Some(selection) = &selection {
+                for location in &selection.target {
+                    version.select(location, SelectionUnit::Line, &mut selected)?;
+                }
+            } else {
+                version.select(&input.location, SelectionUnit::DisplayedHunk, &mut selected)?;
+            }
         }
 
-        let saved = load(&destination_file)?;
         let mut changes = HashMap::new();
+        let mut expected = BTreeMap::new();
         for (id, selected) in selected {
             let file = &document.file[&file_target(id)];
             if file.section == destination {
@@ -164,11 +170,7 @@ impl StatusService {
                 .context("missing captured review file")?;
             let original = &current.original;
             let identity = ReviewIdentity::new(&original.change)?;
-            let persisted = saved.get(&key).filter(|mark| mark.identity == identity);
-            ensure!(
-                persisted == current.saved.as_ref(),
-                "branch review changed in another view; refresh the comparison"
-            );
+            expected.insert(key, (identity.clone(), current.saved.clone()));
             let (mark, partial) = if selected.whole {
                 (
                     (destination == StatusSection::Staged).then_some(SavedMark {
@@ -249,6 +251,7 @@ impl StatusService {
             repository.generation() == generation,
             "review source was invalidated"
         );
+        let mut delta = document.empty_delta();
         if !changes.is_empty() {
             let revision = document.revision.next()?;
             let touched: Vec<_> = changes
@@ -259,7 +262,7 @@ impl StatusService {
             tokio::task::spawn_blocking(move || {
                 save(
                     &destination_file,
-                    &saved,
+                    &expected,
                     touched
                         .iter()
                         .map(|(key, review)| (key.clone(), review.saved.clone())),
@@ -272,24 +275,30 @@ impl StatusService {
             })??;
             let paths = changes.keys().collect::<std::collections::HashSet<_>>();
             let previous = document.affected_targets(&paths);
-            let observation = changes
-                .values()
-                .map(|(_, path)| path.clone())
-                .collect::<Vec<_>>();
-            let (_, targets) = crate::reconcile::paths(&mut document, &previous, &observation)?;
-            for target in targets {
-                let file = document
-                    .file
-                    .get_mut(&target)
-                    .expect("reconciled review target");
-                let review = &changes[&file.record.path].0;
-                file.review = Some(Arc::clone(review));
-                file.projected = review.partial.clone();
+            if previous.len() == changes.len() && previous.iter().all(|id| {
+                let f = &document.file[id];
+                f.projected.is_none() && changes[&f.record.path].0.partial.is_none()
+            }) {
+                move_complete(&mut document, &previous, &changes, destination, &mut delta);
+            } else {
+                let observation = changes.values().map(|(_, path)| path.clone()).collect::<Vec<_>>();
+                let old_ids: Vec<_> = previous.iter().map(|id| document.file[id].id).collect();
+                let (edits, targets) = crate::reconcile::paths(&mut document, &previous, &observation)?;
+                delta.section_edit = edits;
+                delta.removed = old_ids.into_iter().filter(|id| !document.file.contains_key(&file_target(*id))).collect();
+                for target in targets {
+                    let file = document.file.get_mut(&target).expect("reconciled review target");
+                    let review = &changes[&file.record.path].0;
+                    file.review = Some(Arc::clone(review));
+                    file.projected = review.partial.clone();
+                    delta.file.push(file.semantic());
+                }
             }
             document.revision = revision;
+            delta.next = revision;
         }
         document.input.insert(input.view, input.sequence);
-        Ok(document.snapshot())
+        Ok(delta)
     }
 
     /// Restore saved progress for paths whose content still matches the comparison.
@@ -353,6 +362,48 @@ pub(crate) fn attach(document: &mut StatusDocument, mark: &ReviewPaths) {
     for file in document.file.values_mut() {
         file.review = mark.get(&file.record.path).cloned();
         file.projected = file.review.as_ref().and_then(|mark| mark.partial.clone());
+    }
+}
+
+fn move_complete(
+    doc: &mut StatusDocument,
+    previous: &[forge_buffer::identity::TargetId],
+    changes: &HashMap<RepositoryPath, (Arc<ReviewFile>, ObservedPath)>,
+    destination: StatusSection,
+    delta: &mut StatusDelta,
+) {
+    // Splice coordinates refer to the caller's base revision, not the partially moved list.
+    let mut edits = Vec::new();
+    for id in previous {
+        let file = &doc.file[id];
+        let from = doc.path_position(file.section, &file.record.path).expect("ordered review file");
+        let to = doc.path_position(destination, &file.record.path).expect_err("single review section");
+        edits.push((from, to, id.clone()));
+        delta.section_edit.push(SectionEdit {
+            kind: file.section, start: from - doc.section_start(file.section), removed: 1, file: vec![],
+        });
+    }
+    edits.sort_by_key(|(from, _, _)| *from);
+    for (_, to, id) in &edits {
+        delta.section_edit.push(SectionEdit {
+            kind: destination, start: *to - doc.section_start(destination), removed: 0, file: vec![doc.file[id].id],
+        });
+    }
+    delta.section_edit.sort_by_key(|edit| (crate::document::section_rank(edit.kind), edit.start));
+    for (from, _, _) in edits.iter().rev() {
+        doc.order.remove(*from);
+    }
+    for (_, _, id) in edits {
+        let path = &doc.file[&id].record.path;
+        let insert = doc.path_position(destination, path).expect_err("vacant review destination");
+        let (review, observed) = &changes[path];
+        let file = doc.file.get_mut(&id).expect("review file");
+        file.section = destination;
+        file.record = observed.change.clone();
+        file.review = Some(Arc::clone(review));
+        if let Some(stats) = file.source_statistics { file.retain_statistics(stats); }
+        delta.file.push(file.semantic());
+        doc.order.insert(insert, id);
     }
 }
 
@@ -431,7 +482,7 @@ fn load(path: &Path) -> Result<SavedMarks> {
 
 fn save(
     path: &Path,
-    expected: &SavedMarks,
+    expected: &BTreeMap<String, (ReviewIdentity, Option<SavedMark>)>,
     updates: impl IntoIterator<Item = (String, Option<SavedMark>)>,
     verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -449,8 +500,9 @@ fn save(
         .context("another owner is updating branch review progress")?;
     let mut marks = load(path)?;
     for (key, mark) in updates {
+        let (identity, prior) = &expected[&key];
         ensure!(
-            marks.get(&key) == expected.get(&key),
+            marks.get(&key).filter(|saved| &saved.identity == identity) == prior.as_ref(),
             "branch review changed in another view; refresh the comparison"
         );
         if let Some(mark) = mark {

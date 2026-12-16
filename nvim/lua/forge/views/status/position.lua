@@ -181,7 +181,8 @@ function M.prepare(session, change)
         local section = file.section == "untracked" and "unstaged" or file.section
         cache.paths[section .. "\0" .. file.path] = file.id
       end
-      if update.phase == "accepted" then accept(update.origin) end
+      if update.phase == "accepted" or (update.origin and
+        (update.origin.action == "viewed" or update.origin.action == "unviewed")) then accept(update.origin) end
     end
   end
   return cache
