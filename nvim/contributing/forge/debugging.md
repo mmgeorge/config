@@ -41,6 +41,8 @@ aggregate file starts over at its 100 MiB threshold.
 
 `/log open` and `:ForgeHarnessLog` show the current session file in a read-only tab, which opens in Normal mode even though `/log open` is typed in an Insert-mode composer. `/log clear` empties only that file and its segments. `/log none|error|warn|info|trace` sets the level directly. The saved setting takes precedence over the Lua `log_level` default. Legacy `enabled: true` and `false` settings migrate to Trace and None respectively; malformed or unsupported settings fail explicitly without replacing the file.
 
+For the warning “reviewed working file changed or is unavailable,” search the aggregate `harness-trace.jsonl` for `status.review.worktree_rejected`. Forge emits one Error event per rejected review request, naming the first failing path and the Viewed or Unviewed action. `missing_object_id` means the comparison lacked a Git object ID for a present file and Forge did not recheck its metadata. `worktree_stamp_mismatch` includes the captured and observed filesystem metadata so you can tell what changed.
+
 ## Startup log
 
 `:ForgeStartupLog` opens `stdpath("cache")/rust-sidecar/forge/startup-<pid>.jsonl`, and `:ForgeStartupLog harness` opens `harness-startup-<pid>.jsonl`. They record executable selection, host spawn, request dispatch, snapshot application, and the first redraw. Entries use monotonic microsecond timestamps and exclude prompts and source content. Queue waits overlap across frames, so do not add them together. The per-request events `host.request.send`, `host.response.received`, and `host.result.decoded` are written only at the Trace logging level, because a streaming session issues several requests per rendered frame; lifecycle events are written at every level.

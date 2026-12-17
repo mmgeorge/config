@@ -61,6 +61,7 @@ buffers before opening the confirmation and before sending the write. Rust
 rejects historical comparisons and stale saved content. Git checks out the
 selected paths through a temporary index and never publishes it to the real index.
 Live branch comparisons subscribe to the same worktree watcher as Status.
+For an unstaged LFS file, the comparison identifies the saved payload by its Git pointer blob. Forge can therefore persist a whole-file Viewed mark without staging the payload, and a later content change returns the file to Unviewed.
 
 When Status opens from a saved file, Lua captures the worktree line and its
 screen row before switching tabs. Rust resolves the path in the Status

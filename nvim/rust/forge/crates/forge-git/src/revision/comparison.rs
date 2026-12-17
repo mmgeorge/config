@@ -318,10 +318,11 @@ pub async fn observe(
                     let stamp = crate::snapshot::read_worktree_stamp(root, &change.path)?;
                     if let PathState::Tracked { index: endpoint, .. } = &mut change.state
                         && endpoint.mode != 0 && endpoint.object.is_null()
-                        && let crate::content::SavedContent::Bytes(bytes, _, _) =
-                            crate::content::saved_content(&mut local, &worker.identity, &change.path, &mut check)?
+                        && let Some(object) = crate::content::comparison_worktree_object(
+                            &mut local, &worker.identity, &change.path, &stamp, &mut check,
+                        )?
                     {
-                        endpoint.object = gix::objs::compute_hash(local.object_hash(), gix::objs::Kind::Blob, &bytes)?;
+                        endpoint.object = object;
                     }
                     ensure!(stamp == crate::snapshot::read_worktree_stamp(root, &change.path)?, "working file changed during comparison");
                     if matches!(&change.state, PathState::Tracked { head, index, relocation: None } if head == index) {

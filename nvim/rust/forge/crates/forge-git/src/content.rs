@@ -20,6 +20,7 @@ mod batch;
 pub(crate) mod conversion;
 mod diff;
 pub(crate) use batch::ContentBatch;
+pub(crate) use diff::comparison_worktree_object;
 pub use conversion::ConversionIdentity;
 pub use forge_diff::body::DiffContent;
 

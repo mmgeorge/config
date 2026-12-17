@@ -279,6 +279,43 @@ impl RepositoryState {
     }
 }
 
+/// Identify the saved side of a branch comparison without executing clean filters.
+pub(crate) fn comparison_worktree_object(
+    local: &mut gix::Repository,
+    repository: &crate::RepositoryIdentity,
+    path: &RepositoryPath,
+    stamp: &crate::snapshot::WorktreeStamp,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<gix::ObjectId>> {
+    let mut session = ConversionSession::new(local, repository, check)?;
+    let lfs = matches!(stamp, crate::snapshot::WorktreeStamp::File(_))
+        && session.is_lfs(local, repository, path, check)?;
+    let content = super::worktree_bytes(local, repository, super::WorktreeRead {
+        path: path.clone(),
+        conversion: if lfs { WorktreeConversion::Raw } else { WorktreeConversion::GitCanonical },
+        expected: None,
+        session: Some(&mut session),
+    }, check)?;
+    session.verify(local, repository, check)?;
+    let super::SavedContent::Bytes(mut bytes, _, _) = content else {
+        return Ok(None);
+    };
+    // Git stores an empty LFS file as an empty blob and an existing pointer as a pointer.
+    if lfs && !bytes.is_empty() {
+        let pointer = if bytes.starts_with(b"version ") {
+            std::str::from_utf8(&bytes).ok().map(LfsPointer::parse).transpose()?.flatten()
+        } else {
+            None
+        };
+        if pointer.is_none() {
+            let digest = SourceIdentity::from_bytes(&bytes, Representation::Raw).content_hash;
+            let object = gix::ObjectId::Sha256(digest);
+            bytes = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{object}\nsize {}\n", bytes.len()).into_bytes();
+        }
+    }
+    Ok(Some(gix::objs::compute_hash(local.object_hash(), gix::objs::Kind::Blob, &bytes)?))
+}
+
 /// Read a selected side without clean filters and expand a pointer only inside an LFS-marked file.
 fn read_side(
     local: &mut gix::Repository,

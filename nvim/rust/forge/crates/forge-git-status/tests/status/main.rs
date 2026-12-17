@@ -1974,6 +1974,36 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
 }
 
 #[tokio::test]
+async fn branch_review_marks_unstaged_lfs_payload_without_staging_it() {
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let (pointer, _) = lfs_pointer(&root.join(".git/lfs"), b"original payload");
+    fs::write(root.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+    fs::write(root.join("tile.bin"), pointer).unwrap();
+    let base = stage_and_commit(root, &[".gitattributes", "tile.bin"], "asset baseline");
+    set_config(root, "filter \"lfs\"", "process", "");
+    set_config(root, "filter \"lfs\"", "clean", "");
+    set_config(root, "filter \"lfs\"", "required", "false");
+    fs::write(root.join("tile.bin"), b"\0updated payload").unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let request = forge_git::revision::comparison::ComparisonRequest {
+        reference: base.to_string(), head: None, worktree: true, path: None,
+    };
+    let snapshot = service.open_comparison(
+        DocumentId("lfs-review".into()), root.into(), request.clone(), Default::default(),
+    ).await.unwrap();
+    service.review(input(&snapshot, "tile.bin", 1, "viewed"), None).await.unwrap();
+    let reopened = service.open_comparison(
+        DocumentId("lfs-review-reopened".into()), root.into(), request, Default::default(),
+    ).await.unwrap();
+    file(&reopened, "tile.bin", Some(StatusSection::Staged));
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    fs::write(root.join("tile.bin"), b"\0another payload").unwrap();
+    service.refresh(&reopened.document).await.unwrap();
+    file(&service.snapshot(&reopened.document).await.unwrap(), "tile.bin", Some(StatusSection::Unstaged));
+}
+
+#[tokio::test]
 async fn branch_review_counts_net_changes_between_base_and_saved_file() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();

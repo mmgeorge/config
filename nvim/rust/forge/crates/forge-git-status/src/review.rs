@@ -287,7 +287,7 @@ impl StatusService {
                     touched
                         .iter()
                         .map(|(key, review)| (key.clone(), review.saved.clone())),
-                    || verify_checkout_and_worktree(&repository, &checkout, &touched),
+                    || verify_checkout_and_worktree(&repository, &checkout, &touched, &input.action),
                 )
             })
             .await
@@ -448,6 +448,7 @@ fn verify_checkout_and_worktree(
     repository: &RepositoryState,
     checkout: &str,
     touched: &[(String, Arc<ReviewFile>)],
+    action: &str,
 ) -> Result<()> {
     let local = gix::open(&repository.identity.git_directory)
         .map_err(|error| crate::StatusError::external("open branch review checkout", error))?;
@@ -464,11 +465,24 @@ fn verify_checkout_and_worktree(
         else {
             bail!("branch review path has no captured index state");
         };
-        ensure!(
-            (captured.mode == 0 || !captured.object.is_null())
-                && forge_git::snapshot::read_worktree_stamp(root, &record.path)? == review.original.worktree,
-            "reviewed working file changed or is unavailable, refresh the comparison"
+        let (reason, observed) = if captured.mode != 0 && captured.object.is_null() {
+            ("missing_object_id", None)
+        } else {
+            let stamp = forge_git::snapshot::read_worktree_stamp(root, &record.path)?;
+            if stamp == review.original.worktree {
+                continue;
+            }
+            ("worktree_stamp_mismatch", Some(stamp))
+        };
+        tracing::error!(
+            target: "forge::record",
+            event_name = "status.review.worktree_rejected",
+            operation = action,
+            error_code = reason,
+            "path={:?} checkout={checkout:?} mode={:o} object={} captured={:?} observed={observed:?}",
+            record.path.display_label(), captured.mode, captured.object, review.original.worktree,
         );
+        bail!("reviewed working file changed or is unavailable, refresh the comparison");
     }
     Ok(())
 }
