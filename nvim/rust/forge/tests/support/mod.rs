@@ -12,6 +12,11 @@ use forge_protocol::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::Path;
 
+/// Launch the host packaged with the current test run, including relocated archives.
+pub fn executable() -> std::ffi::OsString {
+    std::env::var_os("NEXTEST_BIN_EXE_forge").expect("nextest supplies the Forge executable")
+}
+
 /// Route a request to its session without adding that identity to the parameters.
 #[derive(Serialize)]
 pub struct Envelope<'session> {

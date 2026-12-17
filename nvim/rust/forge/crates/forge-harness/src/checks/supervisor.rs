@@ -40,6 +40,7 @@ pub struct CheckSupervisorContext {
 
 #[derive(Clone, Copy)]
 struct CheckExecutionContext<'target> {
+    ticket: Option<&'target super::serial_group::Ticket>,
     sink: Option<&'target SessionUpdateSink>,
     deadline: Option<CheckDeadline>,
     planned_inputs: Option<&'target super::discovery::DiscoveryInputs>,
@@ -177,10 +178,49 @@ struct AdmittedCheckRun {
 pub(super) struct CheckCancellation {
     requested: Arc<AtomicBool>,
     retired: AtomicBool,
+    replacement: OnceLock<Option<String>>,
     changed: tokio::sync::Notify,
 }
 
 impl CheckCancellation {
+    /// Claim cancellation only before collection fixes the terminal outcome.
+    pub(super) fn supersede(&self, replacement: &str) -> bool {
+        if self.requested.load(Ordering::Acquire)
+            || self.replacement.set(Some(replacement.to_owned())).is_err()
+        {
+            return false;
+        }
+        self.cancel();
+        true
+    }
+
+    /// Close the replacement window before publishing any findings for the command.
+    fn finish_execution(&self) -> Option<&str> {
+        self.replacement.get_or_init(|| None).as_deref()
+    }
+
+    /// Include the replacement in both the timeline and the original caller's result.
+    fn collect(&self, mut run: CheckRun) -> CheckRun {
+        let Some(replacement) = self.finish_execution() else {
+            return run;
+        };
+        let reason =
+            format!("Cancelled because a newer identical check was requested ({replacement})");
+        run.state = CheckState::Interrupted;
+        for command in run.commands.iter_mut().filter(|command| command.selected) {
+            command.state = CheckState::Interrupted;
+            command.error = Some(reason.clone());
+        }
+        if let Some(event) = run.lifecycle.last_mut()
+            && matches!(event.kind, CheckEventKind::Interrupted)
+        {
+            event.text = reason;
+        } else {
+            run.record(CheckEventKind::Interrupted, None, reason);
+        }
+        run
+    }
+
     fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.cancel();
@@ -1183,7 +1223,11 @@ impl CheckSupervisor {
     }
 
     /// Retain an accepted tool check before its workspace reservation can be acquired.
-    pub(super) fn queue_tool(&self, run: &PreparedCheckRun, receipt: &[u8]) -> Result<()> {
+    pub(super) fn queue_tool(
+        &self,
+        run: &PreparedCheckRun,
+        receipt: &[u8],
+    ) -> Result<Arc<CheckCancellation>> {
         let resident = self.validate_owner(&run.owner)?;
         let mut pending = run.clone().into_record();
         pending.state = CheckState::Pending;
@@ -1217,16 +1261,17 @@ impl CheckSupervisor {
                 .push(pending.id.clone());
         }
         state.record(Arc::new(pending));
+        let cancellation = Arc::default();
         state.active.insert(
             run.id.clone(),
             ActiveCheck {
-                cancellation: Arc::default(),
+                cancellation: Arc::clone(&cancellation),
                 tool_admitted: true,
             },
         );
         drop(state);
         self.changed.notify_waiters();
-        Ok(())
+        Ok(cancellation)
     }
 
     /// Get whether an owned queued run must settle without launching.
@@ -1295,6 +1340,7 @@ impl CheckSupervisor {
                 });
             }
         };
+        let mut run = cancellation.collect(run);
         let saved = self.persist_collected_run(
             &self.root.join(&run.id).join("record.json"),
             &run,
@@ -1455,6 +1501,7 @@ impl CheckSupervisor {
     async fn run_admitted(
         self: &Arc<Self>,
         admitted: AdmittedCheckRun,
+        ticket: Option<&super::serial_group::Ticket>,
         sink: Option<SessionUpdateSink>,
         external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<CheckRun> {
@@ -1474,6 +1521,7 @@ impl CheckSupervisor {
         let result = std::panic::AssertUnwindSafe(self.run_inner(
             &mut run,
             CheckExecutionContext {
+                ticket,
                 sink: sink.as_ref(),
                 deadline,
                 planned_inputs: planned_inputs.as_ref(),
@@ -1549,7 +1597,7 @@ impl CheckSupervisor {
         run.completed_at_ms = Some(now_ms());
         // Save before publishing the terminal state, so the editor sees one terminal outcome
         // instead of a result that a failed save later replaces.
-        let mut terminal = Arc::new(run.into_record());
+        let mut terminal = Arc::new(cancelled.collect(run.into_record()));
         let supervisor = Arc::clone(self);
         let collected = Arc::clone(&terminal);
         let saved = tokio::task::spawn_blocking(move || {
@@ -1654,6 +1702,7 @@ impl CheckSupervisor {
         tool_admitted: bool,
     ) -> Result<()> {
         let CheckExecutionContext {
+            ticket: _,
             sink,
             deadline,
             planned_inputs,
@@ -1827,6 +1876,11 @@ impl CheckSupervisor {
                 run.commands[index].error = Some(format!("{error:#}"));
             }
             let command = &mut run.commands[index];
+            // A tool invocation selects exactly one command. Freeze its outcome before
+            // a failure can reach the caller while the final record is still saving.
+            if tool_admitted && cancelled.finish_execution().is_some() {
+                command.state = CheckState::Interrupted;
+            }
             command.output_bytes = command.live_output.len();
             command.completed_at_ms = Some(now_ms());
             if tool_admitted
@@ -1976,6 +2030,7 @@ impl CheckSupervisor {
         external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<()> {
         let CheckExecutionContext {
+            ticket: _,
             sink,
             deadline,
             planned_inputs: _,
@@ -2176,13 +2231,13 @@ impl CheckSupervisor {
         external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<()> {
         use super::adapter::{
-            AdapterContext, AdapterError, AdapterProcesses, AdapterResult, RustNextestAdapter,
+            AdapterContext, AdapterError, AdapterProcesses, AdapterResult, CategoryAdapter, RustNextestAdapter,
             RustNextestOptions, VitestAdapter,
         };
         use super::explicit::Builtin;
         use super::explicit::execute::{
             BuiltinAdapter, BuiltinRunner, CheckAdapter, CommandAdapter, DiagnosticCheck,
-            ExecutionContext, Outcome, execute_with_before,
+            ExecutionContext, FormatCheck, Outcome, execute_with_before,
         };
         let CheckSelection::Explicit { invocation } = &command.selection else {
             crate::error::bail!("explicit execution requires an explicit invocation");
@@ -2215,17 +2270,13 @@ impl CheckSupervisor {
                     definition,
                     BuiltinRunner::Vitest(VitestAdapter),
                 )),
-                Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy => {
+                Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustFormat => {
                     let config = definition.cargo_config(&invocation.select)?;
-                    let forge_check_adapters::CategoryAdapter::Diagnostics(adapter) =
-                        forge_check_adapters::build(&config, command.category)?
-                    else {
-                        crate::error::bail!(
-                            "expected a diagnostic adapter for {}",
-                            definition.name()
-                        );
-                    };
-                    Box::new(DiagnosticCheck(definition, adapter))
+                    match forge_check_adapters::build(&config, command.category)? {
+                        CategoryAdapter::Diagnostics(adapter) => Box::new(DiagnosticCheck(definition, adapter)),
+                        CategoryAdapter::Format(adapter) => Box::new(FormatCheck(definition, adapter)),
+                        CategoryAdapter::Test(_) => crate::error::bail!("unexpected test adapter for {}", definition.name()),
+                    }
                 }
             },
         };
@@ -2243,6 +2294,8 @@ impl CheckSupervisor {
             .owner_bind(Some(target.process_owner.clone()));
         let workspace = dunce::canonicalize(&run.workspace)?;
         let context = ExecutionContext {
+            ticket: target.ticket,
+            deadline: deadline.instant(),
             executor: self.executor.as_ref(),
             adapter: AdapterContext {
                 workspace: &workspace,
@@ -2337,6 +2390,10 @@ impl CheckSupervisor {
                         .protocol_error
                         .clone()
                         .or_else(|| report.error.clone());
+                }
+                if let Some(AdapterResult::Format(report)) = &result.report {
+                    check.state = report.state();
+                    check.error = report.protocol_error.clone().or_else(|| report.error.clone());
                 }
                 if let Some(AdapterResult::Tests(report)) = &result.report {
                     check.state = report.state();
@@ -2979,7 +3036,7 @@ impl CheckSupervisor {
         state.task.retain(|_, task| !task.is_finished());
         let work = async move {
             let mut result = supervisor
-                .run_admitted(admitted, sink, external_cancelled)
+                .run_admitted(admitted, ticket.as_ref(), sink, external_cancelled)
                 .await;
             drop(ticket);
             match supervisor.state.lock() {
@@ -3164,15 +3221,7 @@ pub(crate) mod test_support {
         )?;
         run.id = run_id.to_owned();
         let receipt = super::super::owner::admitted_receipt(scope, run_id)?;
-        runner.queue_tool(&run, &receipt)?;
-        let cancellation = runner
-            .state
-            .lock()
-            .expect("check fixture state lock")
-            .active
-            .get(run_id)
-            .map(|active| Arc::clone(&active.cancellation))
-            .context("missing fixture check")?;
+        let cancellation = runner.queue_tool(&run, &receipt)?;
         Ok(move || {
             let mut result = run.into_record();
             result.state = CheckState::Passed;

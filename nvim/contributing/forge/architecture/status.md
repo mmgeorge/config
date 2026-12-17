@@ -222,44 +222,27 @@ Status routes the shared Harness effort commands to the session activated for
 editor actions, not the last timeline viewed. The active-session statusline
 shows the preview while Harness debounces and applies the selection.
 
-Status captures the selected anchor and any active Harness chat when `A`
-opens the discussion composer. The first send reserves a read-only discussion
-session and delivers the original diff excerpt once. Without a chat, the
-shared prompt reads the workspace model catalog and previews the selection
-from the same settings rules as `/new`. The prompt uses the timeline model
-display, provider picker and jumplist. A provider choice applies at
-`thread.open`. Explicit model changes travel with the queued input.
-Follow-ups go to the same
-discussion regardless of the currently active session. `C` captures the editor's
-in-memory active session when opening the change-request composer. From a
-discussion card, it includes the discussion through the selected message. When
-there is no active session, it targets the discussion itself and uses the
-ordinary permission command to enable workspace writes on send. The command keeps
-approval mode unchanged. The originating chat is not a fallback.
-When reopened, the card reads the original selected diff excerpt from the
-fork's opening input at confirmation.
+Status captures the selected anchor when `A` opens the discussion composer.
+Questions and edit requests share that composer. The active session receives
+the authored prompt and source context with its current permissions. A later
+reply can use another active session.
 
-The input journal keeps confirmed change requests in `pending_messages` while
-they wait for their own exchange. Admission moves the link into the exchange's
-opening metadata in the same transaction. Status finds queued and admitted
-requests by worktree and base and attaches them to the matching anchor. Enter
-on an admitted request opens that exchange in the receiving session.
+The review thread stores entries in submission order. Each entry names its
+receiving session and input. The reader links the exchange ID after admission
+and reads only the addressed exchange. A restored card starts collapsed.
+Expansion starts an independent reader for each entry. Readers fill their
+original slots even when results arrive out of order. Folding or retiring the
+card stops the readers.
 
-Ask and Request Changes use the same source placement, basename and one-based
-range in their composers and cards. The full source path stays in the request
-context. An expanded card observes its discussion fork and each admitted
-handoff to another session. A request within the fork already appears in its
-conversation. Standalone changes use the same reader with `change_input_id`
-to isolate the receiving session's exchange. Folding or retiring the card
-stops its readers. The shared presenter matches live status and answer text
-by exchange ID. The first nonblank answer replaces that exchange's progress
-in the same redraw. The saved stream then replaces the live answer.
+Live answers replace progress only for the matching exchange. If live status
+names a different exchange, the reader checks the saved answer for its own
+entry. When that read still shows an active exchange, the next status tick or
+notification resumes observation without an immediate retry loop. Enter on
+a message opens its stream in the receiving session.
 
-Status queries discussion links by worktree and base when either changes. The
-shared comment projection starts restored cards collapsed and loads saved
-exchange messages only on expansion. Card rows carry no Git target. Source
-selections use the old and new line coordinates from published diff anchors,
-and keep the selected text independently of display gutters.
+Card rows carry no Git target. Source selections use the old and new line
+coordinates from published diff anchors and keep selected text independently
+of display gutters.
 
 The discussion context adds a `Selected source:` linked fence after the diff
 excerpt when every selected new-side row is contiguous in one live file. The
@@ -274,8 +257,7 @@ Cards render answers through `markdown.preview`. An answer that contains a
 and, when known, the discussion's opening context, so the host can resolve the
 target and return a preview. When the first read already contains a suggestion,
 the card requests its opening context before rendering the answer. Ask gets
-that context from the original prompt and Request Changes from the saved
-source excerpt. The linked fence supplies the preview language. The shared
+that context from the original prompt. The linked fence supplies the preview language. The shared
 diff renderer highlights the old and new hunk ranges with the same groups
 as deletion and addition counts.
 Suggestion file and hunk headings omit fold arrows like the surrounding Status diff.
@@ -299,7 +281,7 @@ requests another page near its last visible row and releases its preview
 generation when invalidated. The preview stays available after a refused
 apply.
 
-Status scopes Ask and Request Changes to the worktree and base commit. On
+Status scopes worktree discussions to the worktree and base commit. On
 first send the host captures the entire reviewed side from the loaded file
 generation. The private checkpoint repository retains one Git blob per
 distinct content under `refs/forge/status/<id>`. Threads share identical

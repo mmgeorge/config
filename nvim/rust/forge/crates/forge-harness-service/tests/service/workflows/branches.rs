@@ -186,10 +186,6 @@ async fn standalone_provider_matches_new_chat_and_cannot_change_on_retry() -> Re
         .rpc(None, opening.clone())
         .await?
         .fork_session_id;
-    let saved = test
-        .store
-        .load_session(&id)?
-        .context("missing discussion")?;
     let new = test
         .client
         .rpc(
@@ -201,7 +197,17 @@ async fn standalone_provider_matches_new_chat_and_cannot_change_on_retry() -> Re
         )
         .await?
         .session;
+    // Both opens can return before discovery. Compare their committed selections.
+    for (session, input) in [(&id, "standalone-opening"), (&new.id, "chat-opening")] {
+        test.client
+            .submit(session, input, "Explain the line")
+            .await?;
+        settled(&test.store, session, 1).await?;
+    }
+    let saved = test.store.load_session(&id)?.context("missing discussion")?;
+    let new = test.store.load_session(&new.id)?.context("missing chat")?;
     assert_eq!(saved.provider, "claude");
+    assert_eq!(saved.model, "alternate-model");
     assert_eq!(saved.provider, new.provider);
     assert_eq!(saved.model, new.model);
     assert_eq!(saved.effort, new.effort);
@@ -572,6 +578,7 @@ async fn thread_archive_stops_only_the_validated_status_input() -> Result<()> {
         test.store.list_exchange(&test.session)?[0].state(),
         ExchangeState::Cancelled
     );
+    test.wait_idle().await?;
     test.shutdown().await
 }
 

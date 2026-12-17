@@ -89,6 +89,7 @@ async fn pending_steers_stay_in_status() -> Result<()> {
     );
     test.client.stop(&test.session, "stop").await?;
     test.settled(&opening).await?;
+    test.wait_idle().await?;
     test.shutdown().await
 }
 

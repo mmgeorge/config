@@ -139,8 +139,9 @@ Report creation uses the exact-proposal review path. The approved scope is one
 new Markdown file under the configured Forge report directory. The editor
 renders the proposed text and closes the review on a decision. Closing the
 window without a decision cancels that proposal. A new invocation creates a
-fresh review. The host checks write-off and saved denials before showing the
-proposal and again before creating the file. The decision grants no reusable
+fresh review. The host checks protected paths and saved denials before showing
+the proposal and again before creating the file. The user's review authorizes
+this host operation even when agent writes are off. The decision grants no reusable
 permissions and approval mode cannot substitute for review.
 
 ## Check editing

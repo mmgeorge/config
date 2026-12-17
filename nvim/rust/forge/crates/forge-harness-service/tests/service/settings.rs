@@ -9,7 +9,7 @@ use forge_harness::protocol::settings::{
 use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_harness::{
     protocol::session::{ListSessions, NewSessionRequest, ResumeSession},
-    session::{ApprovalMode, WriteScope},
+    session::{ApprovalMode, SessionStore, WriteScope},
 };
 use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
 use std::num::NonZeroUsize;
@@ -102,6 +102,42 @@ async fn set_defaults(
         .rpc(None, UpdateSettings::provider("mock", revision, provider))
         .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn routing_only_catalog_reports_no_concrete_model() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let (peer, _) = forge_test::provider::recording_provider(crate::descriptor());
+    providers.session(peer.with_models(vec![forge_test::model("auto"), forge_test::model("default")]));
+    let root = tempfile::tempdir()?;
+    let host = crate::service_with(&providers);
+    host.initialize_services(1, initialize(&root)?).await?;
+    let mut client = Client::new(&host);
+    let error = client.rpc(None, mock_models()).await.expect_err("accepted a routing-only catalog");
+    assert!(format!("{error:#}").contains("no concrete model"), "{error:#}");
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn default_commands_save_concrete_provider_and_workspace_choices() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let revision = test.client.rpc(None, mock_defaults()).await?.settings()?.revision;
+    let patch = ProviderDefaults {
+        model: Some("default".into()),
+        effort: Some("default".into()),
+        ..ProviderDefaults::default()
+    };
+    test.client.rpc(None, UpdateSettings::provider("mock", revision, patch)).await?;
+    let saved = test.client.rpc(None, mock_defaults()).await?.settings()?.provider.context("missing defaults")?;
+    assert_eq!(saved.model.as_deref(), Some("mock-model"));
+    assert_eq!(saved.effort.as_deref(), Some("medium"));
+    let change = ConfigureSession::default().model("default")?.effort("default")?;
+    test.client.rpc(Some(&test.session), change).await?;
+    let session = test.store.load_session(&test.session)?.context("missing session")?;
+    let choice = test.store.load_preference(&session.workspace, "mock")?.context("missing workspace choice")?;
+    assert_eq!(choice.model, "mock-model");
+    assert_eq!(choice.effort, "medium");
+    test.shutdown().await
 }
 
 #[tokio::test]

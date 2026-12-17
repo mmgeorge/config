@@ -12,6 +12,7 @@ use super::{
 
 /// Keep the session lease alive until all shutdown effects and terminal state settle.
 pub(super) struct OwnerShutdown {
+    pub(super) last_failure: Option<String>,
     state: ShutdownState,
     attempt_count: u8,
     signals: std::collections::VecDeque<crate::broker::ForegroundSignal>,
@@ -23,6 +24,7 @@ impl OwnerShutdown {
         Self {
             state: ShutdownState::Collecting(ExchangeStop::for_shutdown(services)),
             attempt_count: 1,
+            last_failure: None,
             signals: Default::default(),
         }
     }

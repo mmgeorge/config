@@ -187,7 +187,8 @@ async fn exhaust_revision(test: &mut forge_test::Test, plan: &PlanRecord) -> Res
         {
             return Ok(current);
         }
-        tokio::task::yield_now().await;
+        // Drain session publications while the revision consumes its continuation budget.
+        test.client.state(&test.session).await?;
     }
 }
 
@@ -225,9 +226,16 @@ async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Re
         )
         .await?;
     assert_eq!(rows[0].task_command, Some(format!("/plan {PLAN_REQUEST}")));
-    test.provider().respond("No changes needed.").await?;
-    let previous = test.chat("Explain the proposed callable.").await?;
-    exhaust_revision(&mut test, &plan).await?;
+    use tokio::time::{Duration, timeout};
+    let guard = Duration::from_secs(2);
+    test.provider().respond("The callable rounds the total.").await?;
+    let previous = timeout(guard, test.chat("Explain the proposed callable."))
+        .await
+        .context("discussion did not settle")??;
+    assert_eq!(previous.state(), ExchangeState::Complete);
+    timeout(guard, exhaust_revision(&mut test, &plan))
+        .await
+        .context("revision did not return to review")??;
     let exchanges = test.store.list_exchange(&test.session)?;
     let reloaded = exchanges
         .iter()

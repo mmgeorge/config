@@ -14,13 +14,18 @@ use super::{
     workspace::{self, Case, WorkspaceModel},
 };
 use forge_checks::adapter::RustNextestOptions;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+    path::Path,
+};
 
 const OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 
 /// Retain every planned case while separating ambiguous native binary names for execution.
 struct ExactPlan {
     items: Vec<super::super::TestItem>,
+    binaries: String,
     groups: Vec<ExecutionGroup>,
 }
 
@@ -73,7 +78,7 @@ impl RustNextestAdapter {
         NextestVersion::parse(&stdout)
     }
 
-    /// Apply the same package, target and profile selection to list and run.
+    /// Apply the same package, target and profile selection to every build.
     fn arguments(&self, operation: &str, filter: &str, scope: &CargoScope) -> Vec<String> {
         let mut args = self.nextest_command(operation);
         match scope {
@@ -213,7 +218,13 @@ impl RustNextestAdapter {
                 suites.insert(binary, suite);
             }
         }
+        filters.verify_matches(&selected)?;
         let locations = static_locations(workspace, |binary| selected.contains_key(binary))?;
+        let binaries = selected
+            .keys()
+            .map(|binary| filter::binary_expression(binary))
+            .collect::<Vec<_>>()
+            .join(" | ");
         let mut cases = Vec::new();
         let mut groups = Vec::new();
         let mut wire_names = BTreeSet::new();
@@ -290,6 +301,7 @@ impl RustNextestAdapter {
         }
         Ok(ExactPlan {
             items: workspace.tree(cases)?,
+            binaries,
             groups,
         })
     }
@@ -371,6 +383,54 @@ impl RustNextestAdapter {
         selector: Option<&forge_checks::explicit::Selector>,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
+        let run = self.prepare(context, selection, selector, events).await?;
+        self.execute(context, run, None, events).await
+    }
+
+    /// Release the build slot through `ready` once the selected executables are archived.
+    ///
+    /// Supply the planned case count once and use the granted workers across all groups.
+    /// Empty plans, failed discovery and failed archives leave the build slot with the caller.
+    pub async fn run_scheduled<'pool, F>(
+        &self,
+        context: &AdapterContext<'_>,
+        selection: &TestSelection,
+        selector: Option<&forge_checks::explicit::Selector>,
+        events: &mut TestEventSink,
+        ready: impl FnOnce(usize) -> F + Send,
+    ) -> Result<RunExit, AdapterError>
+    where
+        F: Future<Output = Result<tokio::sync::SemaphorePermit<'pool>, AdapterError>> + Send,
+    {
+        let run = self.prepare(context, selection, selector, events).await?;
+        if run.case_count == 0 {
+            events.accept(TestEvent::Complete)?;
+            return Ok(RunExit {
+                code: Some(0),
+                success: true,
+            });
+        }
+        let archive = self.archive(context, &run, events).await?;
+        let reservation = ready(run.case_count).await?;
+        let workers = NonZeroUsize::new(reservation.num_permits()).ok_or_else(|| {
+            AdapterError::Protocol("nextest requires at least one worker".into())
+        })?;
+        events.accept(TestEvent::Phase {
+            name: TestPhase::Run,
+            message: None,
+        })?;
+        self.execute(context, run, Some((&archive, workers)), events)
+            .await
+    }
+
+    /// Validate case eligibility before scheduling any executable.
+    async fn prepare(
+        &self,
+        context: &AdapterContext<'_>,
+        selection: &TestSelection,
+        selector: Option<&forge_checks::explicit::Selector>,
+        events: &mut TestEventSink,
+    ) -> Result<PreparedRun, AdapterError> {
         use forge_checks::explicit::{CaseAddress, Selector};
         // Publish the exact case set before starting any test execution.
         events.accept(TestEvent::Phase {
@@ -379,11 +439,15 @@ impl RustNextestAdapter {
         })?;
         let workspace = self.workspace(context).await?;
         let version = self.installed_version(context).await?;
-        let filter = match selector {
-            Some(Selector::Filter { filter }) => filter::name_substring(filter),
-            _ => filter::compile(selection, &workspace, context.workspace)?,
+        let filter = match selector.and_then(Selector::filters) {
+            Some(terms) => filter::name_substrings(terms),
+            None => filter::compile(selection, &workspace, context.workspace)?,
         };
-        let ExactPlan { items, groups } = self
+        let ExactPlan {
+            items,
+            binaries,
+            groups,
+        } = self
             .exact(context, &version, &workspace, &filter, Some(events))
             .await?;
         if let Some(Selector::Case(CaseAddress::Ids { ids })) = selector {
@@ -398,22 +462,76 @@ impl RustNextestAdapter {
                 )));
             }
         }
-        if let Some(Selector::Filter { filter }) = selector
-            && !items.iter().any(|item| item.case)
-        {
-            return Err(AdapterError::Selection(format!(
-                "no nextest cases match filter {filter:?}"
-            )));
-        }
+        let cases: Vec<_> = items
+            .iter()
+            .filter(|item| item.case)
+            .map(|item| item.id.clone())
+            .collect();
+        let case_count = cases.len();
         events.accept(TestEvent::Plan {
-            cases: items
-                .iter()
-                .filter(|item| item.case)
-                .map(|item| item.id.clone())
-                .collect(),
+            cases,
             items,
             widened: filter.widened,
         })?;
+        Ok(PreparedRun {
+            workspace,
+            version,
+            scope: filter.scope,
+            binaries,
+            groups,
+            case_count,
+        })
+    }
+
+    /// Collect nextest's archive process before letting another build replace Cargo outputs.
+    async fn archive(
+        &self,
+        context: &AdapterContext<'_>,
+        run: &PreparedRun,
+        events: &mut TestEventSink,
+    ) -> Result<TestArchive, AdapterError> {
+        let archive = TestArchive::new()?;
+        events.accept(TestEvent::Phase {
+            name: TestPhase::Build,
+            message: Some("Archiving test binaries".into()),
+        })?;
+        let mut args = self.arguments("archive", &run.binaries, &run.scope);
+        args.extend([
+            "--archive-file".into(),
+            archive.file.clone(),
+            "--zstd-level=1".into(),
+        ]);
+        let reader = build::BuildReader {
+            workspace: &run.workspace,
+            repository: context.workspace,
+            directory: context.directory,
+            next_phase: TestPhase::Build,
+        };
+        let (_, result) = capture_filtered(context, &args, |line| {
+            reader.consume(line, Some(events))
+        })
+        .await?;
+        if !result.exit.success {
+            return Err(command_failure(run.version.operation("archive"), &result));
+        }
+        Ok(archive)
+    }
+
+    /// Collect every execution group using the same build and worker allocation.
+    async fn execute(
+        &self,
+        context: &AdapterContext<'_>,
+        run: PreparedRun,
+        scheduled: Option<(&TestArchive, NonZeroUsize)>,
+        events: &mut TestEventSink,
+    ) -> Result<RunExit, AdapterError> {
+        let PreparedRun {
+            workspace,
+            version,
+            scope,
+            groups,
+            ..
+        } = run;
         let mut result = RunExit {
             code: Some(0),
             success: true,
@@ -428,7 +546,13 @@ impl RustNextestAdapter {
             if plan.names.is_empty() {
                 continue;
             }
-            let mut args = self.arguments("run", &expression, &filter.scope);
+            let (mut args, _extraction) = match scheduled {
+                Some((archive, workers)) => {
+                    let (args, directory) = archive.arguments(self, &expression, workers)?;
+                    (args, Some(directory))
+                }
+                None => (self.arguments("run", &expression, &scope), None),
+            };
             args.extend([
                 "--message-format".into(),
                 MESSAGE_FORMAT.into(),
@@ -518,6 +642,64 @@ impl RustNextestAdapter {
         events.accept(TestEvent::Complete)?;
         Ok(result)
     }
+}
+
+/// Bind the selected binaries and case groups to the discovery that produced them.
+struct PreparedRun {
+    workspace: WorkspaceModel,
+    version: NextestVersion,
+    scope: CargoScope,
+    binaries: String,
+    groups: Vec<ExecutionGroup>,
+    case_count: usize,
+}
+
+/// Keep the archived binaries available across all execution groups.
+struct TestArchive {
+    directory: tempfile::TempDir,
+    file: String,
+}
+
+impl TestArchive {
+    /// Keep extracted executable paths short on Windows.
+    fn new() -> Result<Self, AdapterError> {
+        let directory = tempfile::tempdir().map_err(AdapterError::Storage)?;
+        let file = path_argument(&directory.path().join("tests.tar.zst"))?;
+        Ok(Self { directory, file })
+    }
+
+    /// Run solely from a private extraction without passing Cargo build options.
+    fn arguments(
+        &self,
+        adapter: &RustNextestAdapter,
+        expression: &str,
+        workers: NonZeroUsize,
+    ) -> Result<(Vec<String>, tempfile::TempDir), AdapterError> {
+        // Nextest canonicalizes an existing directory and refuses a preexisting target inside it.
+        let directory =
+            tempfile::tempdir_in(self.directory.path()).map_err(AdapterError::Storage)?;
+        let mut args = adapter.nextest_command("run");
+        args.extend([
+            "--archive-file".into(),
+            self.file.clone(),
+            "--extract-to".into(),
+            path_argument(directory.path())?,
+            "--profile".into(),
+            adapter.options.nextest_profile.clone(),
+            "--test-threads".into(),
+            workers.to_string(),
+            "-E".into(),
+            expression.into(),
+        ]);
+        Ok((args, directory))
+    }
+}
+
+/// Reject paths that cannot round-trip through the process argument contract.
+fn path_argument(path: &Path) -> Result<String, AdapterError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| AdapterError::Protocol("nextest archive path is not UTF-8".into()))
 }
 
 /// Capture one bounded document while retaining all native output in the command log.
@@ -674,7 +856,7 @@ mod tests {
         assert!(!cases.matches("core", "broker::one_more"));
         assert!(!cases.matches("core", "queue_more::two"));
         assert!(!cases.matches("other", "broker::one"));
-        for operation in ["list", "run"] {
+        for operation in ["list", "archive", "run"] {
             let args = adapter.arguments(operation, expression, &library.scope);
             assert_eq!(
                 &args[3..8],
@@ -707,7 +889,35 @@ mod tests {
         );
     }
 
-    /// Route version, list, and run through exactly the configured argument prefix.
+    /// Keep colliding groups isolated after releasing Cargo. The public adapter launches real
+    /// processes and its case reports cannot reveal a rebuild against the shared target.
+    #[test]
+    fn scheduled_groups_share_only_the_archive() -> Result<(), AdapterError> {
+        let mut options = RustNextestOptions::default();
+        options.cargo_args.push("--target-dir=shared".into());
+        let adapter = RustNextestAdapter::new(options)?;
+        let archive = TestArchive::new()?;
+        let workers = NonZeroUsize::new(3).unwrap();
+        let (first, directory) = archive.arguments(&adapter, "binary_id(=core)", workers)?;
+        let (second, other) = archive.arguments(&adapter, "binary_id(=other)", workers)?;
+        assert!(directory.path().is_dir() && other.path().is_dir());
+        assert_ne!(directory.path(), other.path());
+        for (args, destination) in [(first, directory), (second, other)] {
+            assert_eq!(&args[..4], ["cargo", "nextest", "run", "--archive-file"]);
+            assert_eq!(args[4], archive.file);
+            assert_eq!(args[5], "--extract-to");
+            assert_eq!(Path::new(&args[6]), destination.path());
+            assert!(args.windows(2).any(|pair| pair == ["--test-threads", "3"]));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg == "--target-dir" || arg == "--workspace")
+            );
+        }
+        Ok(())
+    }
+
+    /// Route version, list, archive, and run through exactly the configured argument prefix.
     #[test]
     fn nextest_launcher_preserves_literal_arguments() {
         let options = |parts: &[&str]| RustNextestOptions {
@@ -723,7 +933,7 @@ mod tests {
             adapter.nextest_command("--version"),
             [prefix.as_slice(), &["--version"]].concat()
         );
-        for operation in ["list", "run"] {
+        for operation in ["list", "archive", "run"] {
             let command = adapter.arguments(operation, "all()", &CargoScope::Workspace);
             assert_eq!(&command[..3], prefix);
             assert_eq!(command[3], operation);

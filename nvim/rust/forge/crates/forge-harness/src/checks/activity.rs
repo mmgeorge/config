@@ -120,14 +120,17 @@ fn command_activity<'command, Context: 'command>(
                         super::CheckSelection::Tests { .. } => context.name.clone(),
                         super::CheckSelection::Explicit { invocation } => {
                             match &invocation.select {
-                                Selector::File { .. } => format!("{} · {FILE_LABEL}", context.name),
+                                Selector::File(files) => match files.values() {
+                                    [_] => format!("{} · {FILE_LABEL}", context.name),
+                                    paths => format!("{} · {} files", context.name, paths.len()),
+                                },
                                 Selector::Case(CaseAddress::Ids { ids }) => {
                                     format!("{} · case · {}", context.name, ids.len())
                                 }
                                 Selector::Case(CaseAddress::InFile { .. }) => {
                                     format!("{} · case · 1", context.name)
                                 }
-                                Selector::Filter { .. } => context.name.clone(),
+                                Selector::Filter(_) => context.name.clone(),
                                 Selector::All | Selector::Package { .. } => context.label(),
                             }
                         }
@@ -138,10 +141,7 @@ fn command_activity<'command, Context: 'command>(
                     let super::CheckSelection::Explicit { invocation } = &context.selection else {
                         return None;
                     };
-                    let Selector::Filter { filter } = &invocation.select else {
-                        return None;
-                    };
-                    Some(filter.clone())
+                    invocation.select.filters().map(|filters| filters.join(", "))
                 }),
                 selection: context.and_then(|context| {
                     let super::CheckSelection::Tests { tests } = &context.selection else {
@@ -152,7 +152,7 @@ fn command_activity<'command, Context: 'command>(
                 }),
                 file: context.and_then(|context| {
                     if let super::CheckSelection::Explicit { invocation } = &context.selection
-                        && let Selector::File { path } = &invocation.select
+                        && let Some([path]) = invocation.select.paths()
                     {
                         Some(path.clone())
                     } else {

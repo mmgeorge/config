@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CheckCategory, CheckOperation,
-    adapter::{AdapterConfig, AdapterError, CargoOptions, RustNextestOptions},
+    adapter::{AdapterConfig, AdapterError, CargoOptions, CargoTarget, RustFormatOptions, RustNextestOptions},
 };
 
-pub use forge_protocol::checks::{CaseAddress, Invocation, Operation, Selector};
+pub use forge_protocol::checks::{CaseAddress, FileSelection, FilterSelection, Invocation, Operation, Selector};
 
 /// Identify supported selector shapes without requiring the caller to supply values.
 #[derive(
@@ -38,6 +38,17 @@ pub struct SelectorCapability<'a> {
 }
 
 impl<'a> SelectorCapability<'a> {
+    /// Describe literal test-name matching for both builtin test runners.
+    fn test_filter(field: &'a str) -> Self {
+        Self {
+            selector: SelectorType::Filter,
+            fields: vec![field],
+            description: Some(
+                "Match fully qualified test names by case-sensitive literal substring. Run the union once. Every filter must match an eligible test. Does not match file paths.",
+            ),
+        }
+    }
+
     fn new(selector: SelectorType, fields: Vec<&'a str>) -> Self {
         Self {
             selector,
@@ -84,7 +95,8 @@ enum Backend {
 #[serde(deny_unknown_fields)]
 struct RawDefinition {
     name: String,
-    /// Run one check at a time within this workspace group. Defaults to `cargo` for Rust builtins.
+    /// Serialize a group through collection. Rust builds, checks, Clippy and nextest
+    /// default to the Cargo target queue during compilation.
     serial_group: Option<String>,
     directory: Option<String>,
     #[serde(default)]
@@ -107,6 +119,15 @@ struct SavedCargoOptions {
     locked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     package: Option<String>,
+    /// Fixed workspace member names, including for rust-format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packages: Option<Vec<String>>,
+    /// Workspace members to omit from Cargo compilation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude: Vec<String>,
+    /// Target groups instead of bin or all_targets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets: Option<Vec<CargoTarget>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,41 +153,47 @@ pub enum Builtin {
     RustBuild,
     RustCheck,
     RustClippy,
+    RustFormat,
     RustNextest,
     Vitest,
 }
 
 impl Builtin {
     /// Get the builtins available in the saved check schema.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::RustBuild,
         Self::RustCheck,
         Self::RustClippy,
+        Self::RustFormat,
         Self::RustNextest,
         Self::Vitest,
     ];
 
     /// Get the adapter configuration retained in check evidence.
     fn adapter_config(self, saved: Option<SavedCargoOptions>) -> AdapterConfig {
-        let options = || {
-            let saved = saved.unwrap_or_default();
+        let saved = saved.unwrap_or_default();
+        let options = |saved: SavedCargoOptions| {
             let defaults = CargoOptions::default();
             CargoOptions {
                 cargo_profile: saved.cargo_profile.unwrap_or(defaults.cargo_profile),
                 locked: saved.locked.unwrap_or(defaults.locked),
                 workspace: saved
                     .workspace
-                    .unwrap_or(self != Self::RustBuild && saved.package.is_none()),
+                    .unwrap_or(self != Self::RustBuild && saved.package.is_none() && saved.packages.is_none()),
                 package: saved.package,
+                packages: saved.packages,
+                exclude: saved.exclude,
+                targets: saved.targets,
                 bin: saved.bin,
                 all_targets: saved.all_targets,
                 deny_warnings: saved.deny_warnings,
             }
         };
         match self {
-            Self::RustBuild => AdapterConfig::RustBuild(options()),
-            Self::RustCheck => AdapterConfig::RustCheck(options()),
-            Self::RustClippy => AdapterConfig::RustClippy(options()),
+            Self::RustBuild => AdapterConfig::RustBuild(options(saved)),
+            Self::RustCheck => AdapterConfig::RustCheck(options(saved)),
+            Self::RustClippy => AdapterConfig::RustClippy(options(saved)),
+            Self::RustFormat => AdapterConfig::RustFormat(RustFormatOptions::new(saved.packages)),
             Self::RustNextest => AdapterConfig::RustNextest(RustNextestOptions {
                 locked: true,
                 ..RustNextestOptions::default()
@@ -275,10 +302,19 @@ impl TryFrom<RawDefinition> for Definition {
             cargo.is_none()
                 || matches!(
                     builtin,
-                    Some(Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy)
+                    Some(Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustFormat)
                 ),
-            "{name}: cargo options require rust-build, rust-check or rust-clippy"
+            "{name}: cargo options require rust-build, rust-check, rust-clippy or rust-format"
         );
+        if builtin == Some(Builtin::RustFormat) && let Some(options) = &cargo {
+            ensure!(
+                options.cargo_profile.is_none() && options.locked.is_none()
+                    && options.workspace.is_none() && options.package.is_none()
+                    && options.bin.is_none() && options.exclude.is_empty()
+                    && options.targets.is_none() && !options.all_targets && !options.deny_warnings,
+                "{name}: rust-format accepts only cargo.packages"
+            );
+        }
         let definition = Self {
             name,
             serial_group,
@@ -344,10 +380,10 @@ impl ScopeBinding for Selector {
     fn selector_type(&self) -> SelectorType {
         match self {
             Self::All => SelectorType::All,
-            Self::File { .. } => SelectorType::File,
+            Self::File(_) => SelectorType::File,
             Self::Package { .. } => SelectorType::Package,
             Self::Case(_) => SelectorType::Case,
-            Self::Filter { .. } => SelectorType::Filter,
+            Self::Filter(_) => SelectorType::Filter,
         }
     }
 
@@ -355,9 +391,20 @@ impl ScopeBinding for Selector {
     fn validate(&self) -> Result<()> {
         match self {
             Self::All => Ok(()),
-            Self::File { path } => super::config::relative_path(path).map(drop),
+            Self::File(files) => {
+                ensure!(!files.values().is_empty(), "paths must not be empty");
+                let mut seen = BTreeSet::new();
+                for path in files.values() {
+                    let relative = super::config::relative_path(path)?;
+                    ensure!(seen.insert(relative), "duplicate path: {path}");
+                }
+                Ok(())
+            }
             Self::Package { package } => nonblank(package, "package"),
-            Self::Filter { filter } => nonblank(filter, "filter"),
+            Self::Filter(filters) => {
+                ensure!(!filters.values().is_empty(), "filters must not be empty");
+                filters.values().iter().try_for_each(|value| nonblank(value, "filter"))
+            }
             Self::Case(CaseAddress::Ids { ids }) => {
                 ensure!(!ids.is_empty(), "case ids must not be empty");
                 ids.iter().try_for_each(|id| nonblank(id, "case id"))
@@ -372,9 +419,19 @@ impl ScopeBinding for Selector {
     fn bindings(&self) -> BTreeMap<&'static str, Vec<&str>> {
         match self {
             Self::All => BTreeMap::new(),
-            Self::File { path } => BTreeMap::from([("{path}", vec![path.as_str()])]),
+            Self::File(FileSelection::Single { path }) => {
+                BTreeMap::from([("{path}", vec![path.as_str()])])
+            }
+            Self::File(FileSelection::Multiple { paths }) => {
+                BTreeMap::from([("{paths}", paths.iter().map(String::as_str).collect())])
+            }
             Self::Package { package } => BTreeMap::from([("{package}", vec![package.as_str()])]),
-            Self::Filter { filter } => BTreeMap::from([("{filter}", vec![filter.as_str()])]),
+            Self::Filter(FilterSelection::Single { filter }) => {
+                BTreeMap::from([("{filter}", vec![filter.as_str()])])
+            }
+            Self::Filter(FilterSelection::Multiple { filters }) => {
+                BTreeMap::from([("{filters}", filters.iter().map(String::as_str).collect())])
+            }
             Self::Case(CaseAddress::Ids { ids }) => {
                 BTreeMap::from([("{ids}", ids.iter().map(String::as_str).collect())])
             }
@@ -411,7 +468,7 @@ impl ScopeBinding for Selector {
                     affected: Vec::new(),
                 });
             }
-            Self::Filter { .. } | Self::File { .. } | Self::Case(CaseAddress::InFile { .. }) => {
+            Self::Filter(_) | Self::File(_) | Self::Case(CaseAddress::InFile { .. }) => {
                 return Err(AdapterError::Selection(
                     "nextest does not support this selector".into(),
                 ));
@@ -482,9 +539,16 @@ impl Definition {
     /// Get the configured group or the builtin's default for scheduling and discovery.
     pub fn serial_group(&self) -> Option<&str> {
         self.serial_group.as_deref().or(match self.builtin() {
-            Some(Builtin::Vitest) | None => None,
-            Some(_) => Some("cargo"),
+            Some(Builtin::Vitest | Builtin::RustFormat) | None => None,
+            Some(
+                Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustNextest,
+            ) => Some("cargo"),
         })
+    }
+
+    /// Identify a nextest run whose default Cargo reservation ends after compilation.
+    pub fn shares_test_workers(&self) -> bool {
+        self.serial_group.is_none() && self.builtin() == Some(Builtin::RustNextest)
     }
 
     /// Show the exact configured template without resolving paths or starting an executable.
@@ -505,6 +569,11 @@ impl Definition {
                 let config = self.cargo_config(&invocation.select)?;
                 if let AdapterConfig::RustClippy(options) = &config {
                     return Ok(options.display("clippy", invocation.operation));
+                }
+                if let (AdapterConfig::RustFormat(_), Selector::File(files)) = (&config, &invocation.select) {
+                    let mut args = vec!["--skip-children".into()];
+                    args.extend_from_slice(files.values());
+                    return Ok(super::invocation::display("rustfmt", &args));
                 }
                 Ok(config.display())
             }
@@ -537,6 +606,7 @@ impl Definition {
                 Builtin::RustBuild => CheckCategory::Build,
                 Builtin::RustCheck => CheckCategory::TypeCheck,
                 Builtin::RustClippy => CheckCategory::Lint,
+                Builtin::RustFormat => CheckCategory::Format,
                 Builtin::RustNextest | Builtin::Vitest => CheckCategory::Test,
             },
         }
@@ -599,13 +669,15 @@ impl Definition {
         self.cargo.as_ref().map_or(workspace_default, |options| {
             options.workspace.unwrap_or(workspace_default)
                 && options.package.is_none()
+                && options.packages.is_none()
+                && options.exclude.is_empty()
                 && options.bin.is_none()
         })
     }
 
     /// Bind the selected package without widening a fixed target or retaining workspace mode.
     pub fn cargo_config(&self, select: &Selector) -> Result<AdapterConfig, AdapterError> {
-        let Some(builtin @ (Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy)) =
+        let Some(builtin @ (Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustFormat)) =
             self.builtin()
         else {
             return Err(AdapterError::Unsupported("expected a Cargo builtin".into()));
@@ -613,6 +685,9 @@ impl Definition {
         let mut saved = self.cargo.clone().unwrap_or_default();
         match select {
             Selector::All => {}
+            Selector::File(files) if builtin == Builtin::RustFormat
+                && !files.values().is_empty()
+                && files.values().iter().all(|path| path.ends_with(".rs")) => {}
             Selector::Package { package } if self.accepts_package() => {
                 saved.workspace = Some(false);
                 saved.package = Some(package.clone());
@@ -639,7 +714,7 @@ impl Definition {
                 let expected = invocation.select.bindings();
                 ensure!(
                     mapping.placeholders() == expected.keys().copied().collect(),
-                    "{}: this case selector must use the configured address fields",
+                    "{}: this selector must use the configured address fields",
                     self.name
                 );
             }
@@ -650,12 +725,12 @@ impl Definition {
                     invocation.operation == Operation::Run
                         && !matches!(
                             invocation.select,
-                            Selector::File { .. } | Selector::Case(CaseAddress::InFile { .. })
+                            Selector::File(_) | Selector::Case(CaseAddress::InFile { .. })
                         ),
                     "{}: rust-nextest supports run.all, run.package, run.filter, and run.case by exact IDs",
                     self.name
                 );
-                if !matches!(invocation.select, Selector::Filter { .. }) {
+                if !matches!(invocation.select, Selector::Filter(_)) {
                     invocation.select.nextest_selection()?;
                 }
             }
@@ -667,12 +742,12 @@ impl Definition {
                     "vitest requires run"
                 );
                 match &invocation.select {
-                    Selector::All | Selector::File { .. } => {}
+                    Selector::All | Selector::File(_) | Selector::Filter(_) => {}
                     Selector::Case(CaseAddress::Ids { ids }) => {
                         super::adapter::vitest_cases(ids)?;
                     }
                     _ => {
-                        crate::error::bail!("vitest supports run.all, run.file and exact case IDs")
+                        crate::error::bail!("vitest supports run.all, run.file, run.filter and exact case IDs")
                     }
                 }
             }
@@ -725,7 +800,7 @@ impl Definition {
 
     /// Get the supported operations and scopes without starting a process.
     pub fn capabilities(&self) -> BTreeMap<Operation, Vec<SelectorCapability<'_>>> {
-        use SelectorType::{All, Case, File, Filter, Package};
+        use SelectorType::{All, Case, File, Package};
         let options = match &self.backend {
             Backend::Command { command } => {
                 return command
@@ -749,25 +824,30 @@ impl Definition {
                     .collect();
             }
             Backend::Builtin {
+                builtin: Builtin::RustFormat,
+            } => vec![
+                SelectorCapability::new(All, vec![]),
+                SelectorCapability::new(File, vec!["path"]),
+                SelectorCapability::new(File, vec!["paths"]),
+            ],
+            Backend::Builtin {
                 builtin: Builtin::RustNextest,
             } => vec![
                 SelectorCapability::new(All, vec![]),
                 SelectorCapability::new(Package, vec!["package"]),
                 SelectorCapability::new(Case, vec!["ids"]),
-                SelectorCapability {
-                    selector: Filter,
-                    fields: vec!["filter"],
-                    description: Some(
-                        "Match fully qualified Rust test names by case-sensitive literal substring across test binaries. Example: checks::owner::. Does not match file paths.",
-                    ),
-                },
+                SelectorCapability::test_filter("filter"),
+                SelectorCapability::test_filter("filters"),
             ],
             Backend::Builtin {
                 builtin: Builtin::Vitest,
             } => vec![
                 SelectorCapability::new(All, vec![]),
                 SelectorCapability::new(File, vec!["path"]),
+                SelectorCapability::new(File, vec!["paths"]),
                 SelectorCapability::new(Case, vec!["ids"]),
+                SelectorCapability::test_filter("filter"),
+                SelectorCapability::test_filter("filters"),
             ],
             Backend::Builtin { .. } => {
                 let mut options = vec![SelectorCapability::new(All, vec![])];
@@ -778,7 +858,7 @@ impl Definition {
             }
         };
         let mut operations = BTreeMap::new();
-        if self.builtin() == Some(Builtin::RustClippy) {
+        if matches!(self.builtin(), Some(Builtin::RustClippy | Builtin::RustFormat)) {
             operations.insert(Operation::Fix, options.clone());
         }
         operations.insert(self.default_operation(), options);

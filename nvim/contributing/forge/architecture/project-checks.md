@@ -74,7 +74,8 @@ with the run. `forge-transcript` composes the heading and case rows from the
 same measurements for live and reopened details.
 
 The check definition resolves its serial group for both scheduling and
-`check_definition_list`. The Rust builtins share the `cargo` queue by default.
+`check_definition_list`. Rust builds, checks, Clippy and nextest share the
+`cargo` queue by default. Formatting has no implicit group.
 An explicit group takes precedence. Saved definitions retain the authored fields.
 
 An explicit agent invocation can select another workspace without opening a
@@ -92,8 +93,14 @@ check, operation, and selector. The timeline groups attempts by workspace
 before resolving source links so relative paths use the run that produced them.
 
 The session owner registers each accepted tool run against the serial groups
-in its frozen definitions. The host keeps FIFO tickets keyed by workspace and
-group name. A batch registers all its groups under one lock. Session queues
+in its frozen definitions. A newly admitted tool call supersedes a matching
+queued or running request in that session by workspace and normalized request.
+The owner keeps the old run until collection and blocks matching replacements
+even for ungrouped commands. Retries resolve their receipt before this step.
+The host keeps FIFO tickets keyed by workspace and group name, using the Cargo
+target directory for the `cargo` group. The key accounts for member manifests,
+target directory environment overrides and local Cargo configuration.
+A batch registers all its groups under one lock. Session queues
 retain the requests and publish waiting status. A blocked verifier can yield
 to unrelated verifiers, while a source preparation remains a barrier.
 
@@ -102,6 +109,14 @@ the ticket into the worker before running setup and releases it after process
 collection and result publication. Dropping a queued ticket or failing to
 launch also releases the place and wakes the next session. Group admission
 precedes repository access so waiting checks hold no source reservation.
+
+A standalone nextest invocation with the implicit group releases its ticket
+after the archive process completes. It retains the source reservation and
+executes each filter group from a private extraction. Runs on the same target
+share a semaphore sized from the default nextest profile or CPU parallelism.
+One run reserves at most half the workers rounded up, bounded by its case
+count. Cancellation and the execution deadline still apply while waiting.
+An explicit serial group or a batch keeps its ticket through collection.
 
 `check_definition_edit` resolves the top-level `.forge` directory before write
 authorization and shows the shared target in review. Publication rechecks the
@@ -195,6 +210,20 @@ identifies the latest completed package. Fresh artifacts can supply a binary
 path without suggesting new compilation. The process owner retains raw output
 separately from the phase and package displayed in status.
 
+The saved Cargo options supply the same package and target arguments to
+previews and execution. Fixed package lists and workspace exclusions disable
+the package selector so a request cannot override them. The explicit formatter
+passes file selections to the existing format adapter and retains its file
+statuses. A successful rustfmt process can still report unformatted files
+and fail verification.
+
+For package-scoped formatting, the adapter resolves member manifests and
+editions through offline Cargo metadata. Cargo can follow module paths into
+another crate, so the adapter first asks Cargo to list differences without
+writing source. It verifies every path against its nearest manifest before
+applying any changes. Single-file requests skip Cargo target discovery.
+Both paths apply changes through rustfmt with child traversal disabled.
+
 Category sinks share diagnostic validation, counting and retention. Each
 finding owns its related locations, notes and grouped edits. These details
 do not increase the finding count. Completion selects distinct findings for
@@ -202,6 +231,12 @@ the agent summary, showing errors before warnings and including warnings
 on success. Structured detail pages preserve retained occurrences.
 Nextest keeps compiler diagnostics alongside case results so discovery can
 fail before any case runs.
+
+File and filter selectors each accept one of two field shapes. The catalog
+advertises plural fields separately for nextest and Vitest name filters and
+for Vitest and rustfmt paths. Command mappings only bind singular fields.
+The builtin test adapters match case-sensitive literal substrings against
+full test names and check every term before running the union once.
 
 Test command definitions advertise their own filter semantics. The nextest builtin
 lists eligible cases by binary and matches exact IDs, module prefixes and
@@ -224,11 +259,11 @@ supplies a bundled JavaScript reporter and creates an endpoint for each run,
 using a private Unix socket or a local Windows named pipe. The reporter
 authenticates with a per-run token and sends JSON Lines independently of
 stdout and stderr. The host drains both channels while the CLI runs. The
-reporter verifies the resolved file selection before tests run because Vitest's
-positional filter matches substrings.
+reporter matches confined absolute paths to configured test specifications
+before execution. All projects for each exact file remain selected.
 
 Exact Vitest requests use a bundled Node entry point in the same package
-context. It collects test modules, validates every requested reporter ID,
+context. It collects test modules, validates every requested reporter ID or name filter,
 and creates one specification per selected module with Vitest's `testIds`.
 The reporter reuses that collection and publishes only selected cases.
 

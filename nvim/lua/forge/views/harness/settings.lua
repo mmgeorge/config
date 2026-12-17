@@ -459,6 +459,9 @@ function M.open(state, host, resume_state, defaults)
     end
     ---@type ForgeAskModel
     local ask = vim.deepcopy(state.ask_model or {})
+    local function model_descriptor(selection)
+      return model_options.preselect(main_catalog.model_list, selection.model)
+    end
     local access = require("forge.views.harness.access")
     local function configure(params, completed)
       if not current() then if completed then completed(false) end return end
@@ -553,30 +556,30 @@ function M.open(state, host, resume_state, defaults)
       local id = context.option.id
       if id == "ask-override" then
         if ask.model then configure_ask(vim.empty_dict()) return end
-        local models = main_catalog.model_list or {}
-        local model = require("forge.views.harness.model_options").find(models, active.resolved_model or active.model)
+        local model = model_descriptor(active)
         if not model then notifications.error("The main model is not available in the provider model list", "Ask model") return end
-        local speeds = require("forge.views.harness.model_options").speeds(model, state.capability or {})
+        local speeds = model_options.speeds(model, state.capability or {})
         configure_ask({ model = model.id,
-          effort = vim.tbl_contains(model.reasoning or {}, active.effort) and active.effort or model.default_reasoning,
+          effort = model_options.thinking(model, active.effort),
           service_tier = vim.tbl_contains(speeds, active.service_tier or "default") and (active.service_tier or "default") or "default" })
         return
       end
       if id == "ask-model" or id == "ask-thinking" or id == "ask-speed" then
         if not ask.model then return end
         local models = main_catalog.model_list or {}
-        local model_options = require("forge.views.harness.model_options")
-        local model = model_options.find(models, ask.model)
+        local model = model_descriptor(ask)
+        if not model then return end
         local selection = vim.deepcopy(ask)
+        selection.model, selection.effort = model.id, model_options.thinking(model, ask.effort)
         if id == "ask-model" then
           local model_ids = vim.tbl_map(function(candidate) return candidate.id end, models)
-          selection.model = cycle(model_ids, ask.model, direction)
+          selection.model = cycle(model_ids, model.id, direction)
           model = model_options.find(models, selection.model)
-          selection.effort = model and (model.default_reasoning or (model.reasoning or {})[1]) or nil
+          selection.effort = model_options.thinking(model, model and model.selected_reasoning)
           local speeds = model_options.speeds(model, state.capability or {})
           if not vim.tbl_contains(speeds, selection.service_tier or "default") then selection.service_tier = "default" end
         elseif id == "ask-thinking" then
-          selection.effort = cycle(model and model.reasoning or {}, ask.effort, direction)
+          selection.effort = cycle(model_options.reasoning_choices(model), selection.effort, direction)
         else
           selection.service_tier = cycle(model_options.speeds(model, state.capability or {}), ask.service_tier or "default", direction)
         end
@@ -695,35 +698,35 @@ function M.open(state, host, resume_state, defaults)
     local provider_features = require("forge.views.harness.provider_features").new(current, function()
       if picker.is_open("harness-config") then picker.update(build_spec()) end
     end)
-    local function model_descriptor()
-      local model = active.model == "default" and active.resolved_model or active.model
-      return model_options.find(main_catalog.model_list, model)
-    end
     local function change_main(id, direction)
       if id == "main-model" then
         local models = main_catalog.model_list or {}
         local values = vim.tbl_map(function(model) return model.id end, models)
-        local selected = cycle(values, active.model, direction)
+        local current_model = model_descriptor(active)
+        local selected = cycle(values, current_model and current_model.id, direction)
         for _, model in ipairs(models) do
           if model.id == selected then
             local speeds = model_options.speeds(model, state.capability or {})
-            configure({ model = selected, effort = model.default_reasoning or (model.reasoning or {})[1] or "default",
+            configure({ model = selected, effort = model_options.thinking(model, model.selected_reasoning),
               context_window = model_options.context_id(model) or vim.NIL,
               service_tier = vim.tbl_contains(speeds, active.service_tier or "default") and active.service_tier or "default" })
             return
           end
         end
       elseif id == "main-thinking" then
-        local choices = require("forge.views.harness.model_options").reasoning_choices(model_descriptor())
-        configure({ effort = cycle(choices, active.effort, direction) })
+        local model = model_descriptor(active)
+        local choices = model_options.reasoning_choices(model)
+        if not model or #choices == 0 then return end
+        configure({ model = defaults and model.id or nil,
+          effort = cycle(choices, model_options.thinking(model, active.effort or model.selected_reasoning), direction) })
       elseif id == "main-context" then
-        local model = model_descriptor()
+        local model = model_descriptor(active)
         local choices = model_options.context_ids(model)
         if #choices < 2 then return end
         local selected = model_options.context_id(model, active.context_window)
         configure({ context_window = model_options.cycle(choices, selected, direction) })
       elseif id == "main-speed" then
-        local values = require("forge.views.harness.model_options").speeds(model_descriptor(), state.capability or {})
+        local values = model_options.speeds(model_descriptor(active), state.capability or {})
         configure({ service_tier = cycle(values, active.service_tier or "default", direction) })
       end
     end
@@ -735,7 +738,7 @@ function M.open(state, host, resume_state, defaults)
           host = host, provider = active.provider, model_list = main_catalog.model_list or {},
           capability = state.capability, current_speed = active.service_tier,
           current_context = active.context_window,
-          current_model = active.resolved_model or active.model, is_current = current, on_close = reopen,
+          current_model = active.model, is_current = current, on_close = reopen,
           on_select = function(entry)
             local model = model_options.find(main_catalog.model_list, entry.model)
             configure({
@@ -763,13 +766,9 @@ function M.open(state, host, resume_state, defaults)
       if commit_config and id:match("^commit%-") and commit_config:open(id) then return end
       if background_config and id:match("^background%-") and background_config:open(id) then return end
       if id == "ask-model" then
-        local models = vim.deepcopy(main_catalog.model_list or {})
-        for _, model in ipairs(models) do
-          if model.id == ask.model then model.selected_reasoning = ask.effort end
-        end
         picker.close(false)
-        require("forge.views.harness.model_picker").open({ host = host, model_list = models,
-          provider = active.provider, current_model = ask.model or active.model, is_current = current,
+        require("forge.views.harness.model_picker").open({ host = host, model_list = main_catalog.model_list or {},
+          provider = active.provider, selection = ask, is_current = current,
           capability = state.capability, current_speed = ask.service_tier,
           hide_context = true, on_close = reopen,
           on_confirm = function(value)
@@ -780,16 +779,9 @@ function M.open(state, host, resume_state, defaults)
         return
       end
       if id == "main-model" then
-        local models = vim.deepcopy(main_catalog.model_list or {})
-        for _, model in ipairs(models) do
-          if model.id == active.model or active.model == "default" and model.is_default then
-            model.selected_reasoning = active.effort
-            model.selected_context_window = model_options.context_id(model, active.context_window)
-          end
-        end
         picker.close(false)
-        require("forge.views.harness.model_picker").open({ host = host, model_list = models,
-          provider = active.provider, current_model = active.model, is_current = current,
+        require("forge.views.harness.model_picker").open({ host = host, model_list = main_catalog.model_list or {},
+          provider = active.provider, selection = active, is_current = current,
           capability = state.capability, current_speed = active.service_tier,
           on_close = reopen,
           on_confirm = function(value)
@@ -829,22 +821,27 @@ function M.open(state, host, resume_state, defaults)
           input = kind == "input" and { kind = "choice", values = duration.choices(), initial = duration.selection(active[id]) } or nil }
       end
       local catalog_disabled = not main_catalog.model_list and (main_catalog.failure or "Loading models")
-        or #main_catalog.model_list == 0 and "The provider advertised no models." or nil
-      local function thinking_disabled(model)
-        if catalog_disabled then return catalog_disabled end
-        if not capability.effort_selection then return "Reasoning effort selection is unavailable for this provider" end
-        if not model or #(model.reasoning or {}) == 0 then return "This model advertises no reasoning choices." end
+        or #main_catalog.model_list == 0 and "The provider advertised no concrete models." or nil
+      local function selection_fields(prefix, selection, disabled)
+        local model = model_descriptor(selection)
+        local id = model and model.id or (main_catalog.model_list and "default" or selection.model)
+        local fields = {
+          field(prefix .. "-model", "choice", model_options.label(main_catalog.model_list, id), nil,
+            disabled or not capability.model_selection and "Model selection is unavailable for this provider" or nil),
+        }
+        local effort = model and model_options.thinking(model, selection.effort or model.selected_reasoning)
+        if capability.effort_selection and effort and #model_options.reasoning_choices(model) > 0 then
+          fields[#fields + 1] = field(prefix .. "-thinking", "choice", effort, "Thinking", disabled)
+        end
+        return fields
       end
       local ask_disabled = not ask.model and "Enable Override to change Ask settings." or catalog_disabled
-      local model_id = active.model == "default" and active.resolved_model or active.model
-      local main = {
-        field("main-provider", "action", cli or "Unknown", "Provider"),
-        field("main-model", "choice", model_id and model_options.label(main_catalog.model_list, model_id) or "Default", nil,
-          not capability.model_selection and "Model selection is unavailable for this provider" or catalog_disabled),
-        field("main-thinking", "choice", active.effort or "Default", "Thinking",
-          thinking_disabled(model_descriptor())),
-      }
-      local main_model = model_descriptor()
+      local ask_selection = ask.model and ask or active
+      local ask_fields = selection_fields("ask", ask_selection, ask_disabled)
+      ask_fields[#ask_fields + 1] = field("ask-speed", "choice", ask_selection.service_tier or "default", "Speed", ask_disabled)
+      local main = selection_fields("main", active, catalog_disabled)
+      table.insert(main, 1, field("main-provider", "action", cli or "Unknown", "Provider"))
+      local main_model = model_descriptor(active)
       local speeds = model_options.speeds(main_model, capability)
       main[#main + 1] = field("main-speed", "choice", active.service_tier or "default", "Speed",
         catalog_disabled or (#speeds == 1 and (active.service_tier or "default") == "default"
@@ -908,16 +905,7 @@ function M.open(state, host, resume_state, defaults)
               field("ask-override", "toggle", ask.model ~= nil, "Enabled",
                 not ask.model and (not capability.model_selection and "Model selection is unavailable for this provider" or catalog_disabled) or nil),
             }),
-            row("models", "ask-model", "Ask model", "Model", {
-              field("ask-model", "choice", (ask.model or active.resolved_model or active.model)
-                 and model_options.label(main_catalog.model_list,
-                  ask.model or active.resolved_model or active.model) or "Default", nil,
-                ask_disabled or not capability.model_selection and "Model selection is unavailable for this provider" or nil),
-              field("ask-thinking", "choice", ask.model and (ask.effort or "Default") or (active.effort or "Default"), "Thinking",
-                ask_disabled or thinking_disabled(model_options.find(main_catalog.model_list, ask.model))),
-              field("ask-speed", "choice", ask.model and (ask.service_tier or "default") or (active.service_tier or "default"), "Speed",
-                ask_disabled),
-            }),
+            row("models", "ask-model", "Ask model", "Model", ask_fields),
             row("models", "commit-model", "Utility model", "Model", commit_fields),
             row("models", "background-model", "Background model", "Model", background_fields),
             row("workflow", "check-execution", "Checks", "Execution", {
@@ -1032,7 +1020,7 @@ function M.open(state, host, resume_state, defaults)
     do
       local function receive_models(model_list, failure)
         if not current() then return end
-        main_catalog.model_list, main_catalog.failure = model_list, failure
+        main_catalog.model_list, main_catalog.failure = model_list and model_options.choices(model_list), failure
         if failure then notifications.error(failure, "Harness models") end
         if picker.is_open("harness-config") then picker.update(build_spec()) end
       end

@@ -39,7 +39,7 @@ struct BrokerProcess {
 
 impl BrokerProcess {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_forge"))
+        let mut child = Command::new(support::executable())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

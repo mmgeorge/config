@@ -11,11 +11,6 @@ export default class ForgeVitestReporter {
   #vitest
   #planned = false
   #workspace = process.env.FORGE_VITEST_WORKSPACE
-  #file = process.env.FORGE_VITEST_FILE
-
-  constructor(ids) {
-    this.#ids = ids instanceof Set ? ids : undefined
-  }
 
   async onInit(vitest) {
     this.#vitest = vitest
@@ -34,8 +29,53 @@ export default class ForgeVitestReporter {
     await this.#end()
   }
 
-  selectModules(modules) {
+  async select({ type, values }) {
+    if (!values.length || values.some(value => !value.trim())) {
+      throw new Error("Vitest requires nonempty selection values")
+    }
+    const specifications = await this.#vitest.globTestSpecifications()
+    if (type === "files") return selectFiles(specifications, values)
+    if (type !== "cases" && type !== "filters") throw new Error("Unsupported Vitest selection")
+
+    const testModules = await this.#collect(specifications)
+    const requested = new Set(values)
+    const missing = new Set(requested)
+    const ids = new Set()
+    const modules = []
+    const selected = []
+    for (const module of testModules) {
+      const testIds = []
+      for (const test of module.children.allTests()) {
+        const id = `case:${test.id}`
+        if (type === "cases") {
+          if (!requested.has(id)) continue
+          missing.delete(id)
+        } else if (!matchesName(test.fullName, requested, missing)) {
+          continue
+        }
+        if (ids.has(id)) throw new Error(`Ambiguous Vitest case ID: ${id}`)
+        ids.add(id)
+        testIds.push(test.id)
+      }
+      if (testIds.length) {
+        modules.push(module)
+        selected.push(module.project.createSpecification(module.moduleId, { testIds }))
+      }
+    }
+    if (missing.size) {
+      const reason = type === "cases" ? "Unknown Vitest case IDs" : "Unmatched Vitest filters"
+      throw new Error(`${reason}: ${[...missing].join(", ")}`)
+    }
+    this.#ids = ids
     this.#selectedModules = modules
+    return selected
+  }
+
+  async #collect(specifications) {
+    const { testModules, unhandledErrors } = await this.#vitest.collectTests(specifications)
+    const errors = [...unhandledErrors, ...testModules.flatMap(module => module.errors())]
+    if (errors.length) throw new Error(errors.map(error => error.message ?? String(error)).join("\n"))
+    return testModules
   }
 
   async onTestRunStart(specifications) {
@@ -43,13 +83,6 @@ export default class ForgeVitestReporter {
       for (const module of this.#selectedModules) await this.#announceModule(module)
       await this.#beginExecution()
       return
-    }
-    // Vitest's CLI treats file arguments as substrings. Reject any widened selection before it runs.
-    if (this.#file && specifications.some((spec) => resolve(spec.moduleId) !== this.#file)) {
-      const message = `Vitest's file filter selected files other than ${this.#file}`
-      await this.#send({ event: "error", message })
-      await this.#end()
-      throw new Error(message)
     }
     if (specifications.length === 0) {
       await this.#send({ event: "error", message: "The selection matched no Vitest files" })
@@ -59,14 +92,10 @@ export default class ForgeVitestReporter {
     if (specifications.length === 1) return
 
     // Runtime collection includes generated and skipped cases. Static parsing does not.
-    const { testModules, unhandledErrors } = await this.#vitest.collectTests(specifications)
-    const errors = [...unhandledErrors, ...testModules.flatMap(module => module.errors())]
-    if (errors.length !== 0) {
-      const message = errors.map(error => error.message ?? String(error)).join("\n")
-      await this.#send({ event: "error", message })
-      await this.#end()
-      throw new Error(message)
-    }
+    const testModules = await this.#collect(specifications).catch(async error => {
+      await this.selectionFailed(error)
+      throw error
+    })
     for (const module of testModules) await this.#announceModule(module)
     await this.#beginExecution()
   }
@@ -176,4 +205,28 @@ export default class ForgeVitestReporter {
     await this.#send({ event: "complete" })
     this.#socket.end()
   }
+}
+
+// Retain all configured projects for an exact path, without CLI substring expansion.
+function selectFiles(specifications, files) {
+  const requested = new Set(files.map(file => resolve(file)))
+  const missing = new Set(requested)
+  const selected = specifications.filter(spec => {
+    const path = resolve(spec.moduleId)
+    missing.delete(path)
+    return requested.has(path)
+  })
+  if (missing.size) throw new Error(`Unknown Vitest files: ${[...missing].join(", ")}`)
+  return selected
+}
+
+// Every overlapping term must count as a hit even though the test runs only once.
+function matchesName(name, requested, missing) {
+  let matched = false
+  for (const term of requested) {
+    if (!name.includes(term)) continue
+    missing.delete(term)
+    matched = true
+  }
+  return matched
 }

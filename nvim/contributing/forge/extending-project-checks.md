@@ -6,7 +6,12 @@ command checks, the check runner owns the child process, log, exit status, and
 cancellation. No stdin or JSONL adapter protocol is required.
 
 Set `serial_group` on definitions that share an exclusive resource. The
-Rust builtins already use `cargo` unless the definition overrides it.
+Rust builds, checks, Clippy and nextest already use `cargo` for compilation.
+Leave formatting ungrouped unless a project requires an exclusive resource.
+Use the runtime `NEXTEST_BIN_EXE_<name>` path in tests that launch binaries
+so the executable comes from the same archive as the test.
+Verify that a duplicate invocation replaces its predecessor and that a
+retry of the original tool call replays the original run ID.
 Verify that a second request waits and an unrelated verifier can still start.
 Exercise cancellation both before launch and during process collection.
 
@@ -26,8 +31,13 @@ See the [Rust checks acceptance criteria](rust-checks.md#rollout-and-acceptance)
 ### Single-file commands
 
 A file mapping must consume `{path}` and must not run or modify the rest of the
-project. For Rust formatting, full scope uses `cargo fmt --all`. File scope
-uses the pinned nightly `rustfmt --skip-children` with an explicit edition.
+project. The `rust-format` builtin uses `cargo fmt --all` for the workspace
+and repeated `--package` flags for selected members. File scope and
+package-scoped fixes use nightly `rustfmt --skip-children` with an explicit edition.
+Advertise `paths` only when every path can be validated before execution.
+The Vitest and rustfmt builtins support this form. Verify that a missing
+path fails the whole request. For test names, verify that overlapping
+`filters` run each case once and that unmatched terms prevent execution.
 Verify both scopes separately. Put a second unformatted file beside the
 selected file and ensure that a scoped `fix` leaves it unchanged.
 

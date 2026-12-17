@@ -88,6 +88,7 @@ function BackgroundConfiguration:load_models(on_loaded)
         self.failure = failure
         notifications.error(failure, (self.label .. " models"))
       else
+        catalog.models = model_options.choices(catalog.models)
         self.failure, self.catalog = nil, catalog
         if on_loaded then on_loaded(catalog) end
       end
@@ -103,7 +104,12 @@ end
 ---@return ForgeBackgroundModel?
 function BackgroundConfiguration:model()
   local provider = self:provider()
-  return provider and self.snapshot.settings.models[provider] or nil
+  local selected = provider and self.snapshot.settings.models[provider] or nil
+  local model = model_options.preselect(self:model_list(), selected and selected.model)
+  if not model then return selected end
+  local effort = selected and selected.model == model.id and selected.thinking or model.selected_reasoning
+  return { model = model.id, thinking = model_options.thinking(model, effort),
+    service_tier = selected and selected.service_tier }
 end
 
 function BackgroundConfiguration:descriptor()
@@ -121,14 +127,14 @@ function BackgroundConfiguration:fields()
   local provider = self:provider()
   local disabled = self.pending and ("Saving " .. self.label .. " settings") or not self.snapshot and (self.failure or ("Loading " .. self.label .. " settings")) or nil
   local catalog_disabled = disabled or not self.catalog and (self.failure or ("Loading " .. self.label .. " models")) or nil
+  if self.catalog and #self.catalog.models == 0 then catalog_disabled = "The provider advertised no concrete models." end
   local policy = self.snapshot and self.snapshot.settings.auto_compaction
   local fields = {
     provider = { id = "background-provider", kind = "choice", label = "Provider",
       value = provider and model_options.provider_label(provider) or "Loading…", disabled_reason = disabled },
     model = { id = "background-model", kind = "choice",
-      value = selected and model_options.label(self:model_list(), selected.model) or (self.snapshot and "Choose a model" or "Loading…"),
-      disabled_reason = catalog_disabled },
-    thinking = { id = "background-thinking", kind = "choice", label = "Thinking", value = selected and selected.thinking or "Default",
+      value = self.catalog and #self.catalog.models == 0 and "No concrete model"
+        or model_options.label(self:model_list(), selected and selected.model),
       disabled_reason = catalog_disabled },
     compact = { id = "background-compact", kind = "toggle", label = "Compact", value = policy and policy.enabled == true,
       disabled_reason = disabled },
@@ -136,6 +142,11 @@ function BackgroundConfiguration:fields()
       disabled_reason = disabled, muted = not (policy and policy.enabled) },
   }
   local capability = self.catalog and self.catalog.capability or {}
+  if selected and selected.thinking and capability.effort_selection ~= false
+    and #model_options.reasoning_choices(self:descriptor()) > 0 then
+    fields.thinking = { id = "background-thinking", kind = "choice", label = "Thinking",
+      value = selected.thinking, disabled_reason = catalog_disabled }
+  end
   if self.options.purpose == "commit" or #self:speed_values() > 1 or (capability.fast_mode or capability.ultrafast_mode)
     and selected and selected.service_tier and selected.service_tier ~= "default" then
     local tier = selected and selected.service_tier or "default"
@@ -206,7 +217,10 @@ end
 
 ---@return ForgeBackgroundPreferences
 function BackgroundConfiguration:preferences()
-  return vim.deepcopy(self.snapshot.settings)
+  local preferences = vim.deepcopy(self.snapshot.settings)
+  local provider = self:provider()
+  if provider and self:descriptor() then preferences.models[provider] = self:model() end
+  return preferences
 end
 
 --- Save one model choice for `provider`, keeping only a speed the chosen model supports.
@@ -250,21 +264,22 @@ function BackgroundConfiguration:change_provider(direction)
   if not provider or provider == current then return end
   local preferences = self:preferences()
   preferences.provider = provider
-  if preferences.models[provider] then self:save(preferences) return end
   self.pending = true
   self.options.changed()
   request_models(self.options.session_id, provider,
     function(catalog, failure)
       if not self.options.current() then return end
       self.pending = false
+      local saved = preferences.models[provider]
       local model = not failure and type(catalog) == "table"
-        and (model_options.find(catalog.models, "default") or (catalog.models or {})[1]) or nil
+        and model_options.preselect(catalog.models, saved and saved.model) or nil
       if not model then
-        notifications.error(failure or ("No models available for " .. provider), (self.label .. " models"))
+        notifications.error(failure or ("No concrete models available for " .. provider), (self.label .. " models"))
         self.options.changed()
         return
       end
-      self:save(with_model(preferences, provider, catalog, model.id, model.default_reasoning or (model.reasoning or {})[1]))
+      local effort = saved and saved.model == model.id and saved.thinking or model.selected_reasoning
+      self:save(with_model(preferences, provider, catalog, model.id, model_options.thinking(model, effort)))
     end)
 end
 
@@ -290,10 +305,10 @@ function BackgroundConfiguration:change(id, direction)
     local selected = self:model()
     local ids = vim.tbl_map(function(model) return model.id end, model_list)
     local model = model_options.find(model_list, model_options.cycle(ids, selected and selected.model, direction))
-    self:select_model(model.id, model.default_reasoning or model.reasoning and model.reasoning[1])
+    self:select_model(model.id, model_options.thinking(model, model.selected_reasoning))
   elseif id == "background-thinking" then
     local model = self:descriptor()
-    local values = model and model.reasoning or {}
+    local values = model_options.reasoning_choices(model)
     if #values == 0 then return true end
     self:select_model(model.id, model_options.cycle(values, self:model().thinking, direction))
   elseif id == "background-speed" then
@@ -321,7 +336,7 @@ function BackgroundConfiguration:open(id)
     local models = vim.deepcopy(model_list)
     for _, model in ipairs(models) do
       model.context_window = {}
-      if selected and model.id == selected.model then model.selected_reasoning = tostring(selected.thinking) end
+      if selected and model.id == selected.model then model.selected_reasoning = selected.thinking end
     end
     picker.close(false)
     require("forge.views.harness.model_picker").open({ host = self.options.host, model_list = models,
@@ -348,7 +363,7 @@ function BackgroundConfiguration:open(id)
   local options = {}
   local model = self:descriptor()
   local selected = self:model()
-  for _, value in ipairs(model and model.reasoning or {}) do options[#options + 1] = { id = value, label = value } end
+  for _, value in ipairs(model_options.reasoning_choices(model)) do options[#options + 1] = { id = value, label = value } end
   if #options == 0 then return true end
   local selected_index = 1
   for index, option in ipairs(options) do if selected and option.id == tostring(selected.thinking) then selected_index = index end end

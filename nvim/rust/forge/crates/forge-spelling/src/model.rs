@@ -17,7 +17,7 @@ const HARPER_VOCABULARY: &str = include_str!("../assets/harper-3.2.0.txt");
 const UNIGRAM_CHECKSUM: &str = "5eb7d9ca29ba3aee23d11b8b3d3aa048d7e94538b468eeffd9e07f76de7d5125";
 const BIGRAM_CHECKSUM: &str = "c7775c2d4d25930146ae07de85c228330f9b8b6a81c3cc8f6fa52e10246e3de8";
 const HARPER_CHECKSUM: &str = "74ea4c41b0279cb3d59a5d7279b8d458eb4dc0984971cdc4fdd2f9aae301efdd";
-pub(crate) const MODEL_REVISION: &str = "en-US-bigram-5";
+pub(crate) const MODEL_REVISION: &str = "en-US-bigram-6";
 
 /// Own the validated immutable lexical and contextual base shared by terminology profiles.
 pub(crate) struct Model {
@@ -179,28 +179,24 @@ impl Model {
             return Ok(CorrectionDecision::Unchanged { identity });
         }
         let normalized = original.to_lowercase();
-        let canonical = normalized.replace('\u{2019}', "'");
-        let protected_word = self.unigram.contains_key(&canonical)
-            || self.recognized.contains(canonical.as_str())
-            || terminology.contains(&normalized);
-        let mut candidates = self.candidates.get(&normalized).unwrap_or_else(|| {
-            let candidates =
-                self.dictionary
-                    .lookup(&normalized, Verbosity::All, 2, &None, None, false);
-            self.candidates
-                .insert(normalized.clone(), candidates.clone());
-            candidates
-        });
-        if let Some(overlay) = overlay {
-            for candidate in overlay.lookup(&normalized, Verbosity::All, 2, &None, None, false) {
-                if !candidates
-                    .iter()
-                    .any(|existing| existing.term == candidate.term)
-                {
-                    candidates.push(candidate);
-                }
+        let protected_word = self.recognizes(&normalized, terminology);
+        if original.starts_with(|letter: char| letter.is_ascii_lowercase())
+            && original.bytes().any(|letter| letter.is_ascii_uppercase())
+            && original.bytes().all(|letter| letter.is_ascii_alphabetic())
+        {
+            if !protected_word
+                && let Some(replacement) = self.correct_identifier(original, terminology, overlay)
+            {
+                return Ok(CorrectionDecision::Replace {
+                    identity,
+                    original: original.into(),
+                    replacement,
+                    reasons: vec![CorrectionReason::Spelling],
+                });
             }
+            return Ok(CorrectionDecision::Unchanged { identity });
         }
+        let mut candidates = self.suggestions(&normalized, overlay);
         if !candidates
             .iter()
             .any(|candidate| candidate.term == normalized)
@@ -329,6 +325,85 @@ impl Model {
         })
     }
 
+    /// Protect both complete words and identifier parts before ranking suggestions.
+    fn recognizes(&self, normalized: &str, terminology: &HashSet<String>) -> bool {
+        let canonical = normalized.replace('\u{2019}', "'");
+        self.unigram.contains_key(&canonical)
+            || self.recognized.contains(canonical.as_str())
+            || terminology.contains(normalized)
+    }
+
+    /// Replace one unknown part while preserving all other bytes of a lower camel case word.
+    fn correct_identifier(
+        &self,
+        original: &str,
+        terminology: &HashSet<String>,
+        overlay: Option<&SymSpell>,
+    ) -> Option<String> {
+        let mut unknown = None;
+        let mut start = 0;
+        for end in original
+            .match_indices(|letter: char| letter.is_ascii_uppercase())
+            .map(|(offset, _)| offset)
+            .chain([original.len()])
+        {
+            let part = &original[start..end];
+            let normalized = part.to_ascii_lowercase();
+            if !self.recognizes(&normalized, terminology) {
+                if unknown.is_some() || part.len() == 1 {
+                    return None;
+                }
+                unknown = Some((start..end, normalized));
+            }
+            start = end;
+        }
+        let (range, spelling) = unknown?;
+        let mut candidates = self.suggestions(&spelling, overlay);
+        candidates.retain(|candidate| {
+            candidate.distance == 1 && candidate.term.bytes().all(|byte| byte.is_ascii_lowercase())
+        });
+        let selected = candidates.iter().max_by_key(|candidate| candidate.count)?;
+        if candidates.len() > 1
+            && (!removes_duplicate(&spelling, &selected.term)
+                || candidates.iter().any(|other| {
+                    other.term != selected.term && other.count == selected.count
+                }))
+        {
+            return None;
+        }
+        let mut replacement = original.to_owned();
+        let corrected = token::preserve_case(&original[range.clone()], &selected.term);
+        replacement.replace_range(range, &corrected);
+        Some(replacement)
+    }
+
+    /// Merge profile suggestions without caching them across profiles.
+    fn suggestions(
+        &self,
+        normalized: &str,
+        overlay: Option<&SymSpell>,
+    ) -> Vec<symspell_rs::Suggestion> {
+        let mut candidates = self.candidates.get(normalized).unwrap_or_else(|| {
+            let candidates =
+                self.dictionary
+                    .lookup(normalized, Verbosity::All, 2, &None, None, false);
+            self.candidates
+                .insert(normalized.to_owned(), candidates.clone());
+            candidates
+        });
+        if let Some(overlay) = overlay {
+            for candidate in overlay.lookup(normalized, Verbosity::All, 2, &None, None, false) {
+                if !candidates
+                    .iter()
+                    .any(|existing| existing.term == candidate.term)
+                {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        candidates
+    }
+
     /// Smooth unseen words without excluding the user's original spelling.
     fn probability(&self, word: &str) -> f64 {
         (self.unigram.get(word).copied().unwrap_or(1.0) + 1.0) / self.total
@@ -378,6 +453,19 @@ impl Model {
         };
         channel + distance.saturating_sub(1) as f64 * 5.0
     }
+}
+
+/// Distinguish a repeated keystroke from competing one-edit matches such as tesst → tests.
+fn removes_duplicate(spelling: &str, candidate: &str) -> bool {
+    if spelling.len() != candidate.len() + 1 {
+        return false;
+    }
+    let deleted = spelling
+        .bytes()
+        .zip(candidate.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    deleted > 0 && spelling.as_bytes()[deleted] == spelling.as_bytes()[deleted - 1]
 }
 
 #[cfg(test)]

@@ -37,9 +37,9 @@ fn cargo_checks_admit_package_scope_without_widening_file_requests() -> Result<(
             CheckSelection::Explicit { invocation } if invocation.select == package
         ));
         assert!(
-            select(Selector::File {
+            select(Selector::File(forge_checks::explicit::FileSelection::Single {
                 path: "src/lib.rs".into()
-            })
+            }))
             .is_err()
         );
     }
@@ -54,9 +54,9 @@ fn exclusions_change_selection_without_changing_the_authored_digest() -> Result<
     let invocation = Invocation {
         check: "web".into(),
         operation: Operation::Run,
-        select: Selector::File {
+        select: Selector::File(forge_checks::explicit::FileSelection::Single {
             path: "src/app.test.ts".into(),
-        },
+        }),
     };
     let request = RunRequest::from(invocation.clone());
     let enabled = catalog().build()?;

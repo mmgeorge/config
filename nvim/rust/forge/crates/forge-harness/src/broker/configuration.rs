@@ -1,22 +1,7 @@
 use super::*;
 use crate::exchange::command::{ConfigurationRejection, SelectionChange, SettingsFields};
 use crate::session::ShellCommand;
-
-/// Capture the effective session and the compact access label displayed by the editor.
-#[derive(Serialize)]
-struct SessionConfigured<'a> {
-    session: &'a HarnessSession,
-    access_abbreviation: &'static str,
-}
-
-impl<'a> SessionConfigured<'a> {
-    fn new(session: &'a HarnessSession) -> Self {
-        Self {
-            session,
-            access_abbreviation: session.access.abbreviation(),
-        }
-    }
-}
+use crate::provider::ProviderModel;
 
 /// Select affected execution from the effective candidate, never request labels or provider names.
 ///
@@ -154,18 +139,22 @@ pub(crate) struct InheritedModelCatalog {
     inherited: InheritedModelSettings,
 }
 
+/// Pair discovery with the selection it observed so late replies cannot replace edits.
+pub(crate) struct ModelCatalogResult {
+    pub(crate) inherited: InheritedModelSettings,
+    pub(crate) models: Option<Vec<ProviderModel>>,
+}
+
 impl InheritedModelCatalog {
-    /// Read the open binding's catalog or discover models for a failed open. Unsupported
-    /// discovery yields an empty catalog and leaves the inherited settings as saved.
-    pub(crate) async fn run(
-        self,
-    ) -> Result<(InheritedModelSettings, Vec<crate::provider::ProviderModel>)> {
+    /// Distinguish unsupported discovery from an advertised catalog with no concrete models.
+    pub(crate) async fn run(self) -> Result<ModelCatalogResult> {
         let context = self.provider.query_context(&self.request).await?;
-        match self.provider.model_list(context).await {
-            Ok(models) => Ok((self.inherited, models)),
-            Err(crate::provider::ProviderError::Unsupported(_)) => Ok((self.inherited, Vec::new())),
-            Err(error) => Err(error.into()),
-        }
+        let models = match self.provider.model_list(context).await {
+            Ok(models) => Some(models),
+            Err(crate::provider::ProviderError::Unsupported(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(ModelCatalogResult { inherited: self.inherited, models })
     }
 }
 
@@ -325,6 +314,7 @@ impl ConfigurationCandidate {
         let mut rebased = current.clone();
         let selected = self.configured.as_ref();
         rebased.model = selected.model.clone();
+        rebased.model_label = selected.model_label.clone();
         rebased.resolved_model = if selected.model == self.authority.session.model {
             current.resolved_model.clone()
         } else {
@@ -376,11 +366,6 @@ fn configuration_effect(
     } else {
         ConfigurationEffect::Settled
     }
-}
-
-pub(crate) struct ConfigurationCommit {
-    pub(crate) value: HarnessSession,
-    pub(crate) events: Vec<SessionEvent>,
 }
 
 pub(crate) struct ConfigurationMcpNotices {
@@ -579,11 +564,16 @@ impl HarnessBroker {
         if self.new_session_model_verified {
             return Ok(None);
         }
-        Ok(Some(InheritedModelCatalog {
+        self.prepare_model_catalog().map(Some)
+    }
+
+    /// Capture a model catalog read for foreground admission or startup.
+    pub(super) fn prepare_model_catalog(&self) -> Result<InheritedModelCatalog> {
+        Ok(InheritedModelCatalog {
             provider: Arc::clone(&self.provider),
             request: self.provider_catalog_request()?,
             inherited: InheritedModelSettings::of(&self.session),
-        }))
+        })
     }
 
     /// Correct inherited tuning that `models` does not offer, unless a configuration has replaced
@@ -592,32 +582,27 @@ impl HarnessBroker {
     pub(crate) fn apply_inherited_model_settings(
         &mut self,
         inherited: &InheritedModelSettings,
-        models: &[crate::provider::ProviderModel],
+        models: Option<&[ProviderModel]>,
     ) -> Result<Option<SessionEvent>> {
-        // ACP agents negotiate their model catalog per binding, and an agent without model
-        // selection advertises no catalog at all. The binding validates the inherited settings
-        // when it opens, so an empty workspace catalog leaves them unchanged.
-        if models.is_empty() || InheritedModelSettings::of(&self.session) != *inherited {
+        if self.new_session_model_verified || InheritedModelSettings::of(&self.session) != *inherited {
             return Ok(None);
         }
-        let model = models
-            .iter()
-            .find(|model| {
-                if self.session.model == "default" {
-                    model.is_default
-                } else {
-                    model.id == self.session.model
-                }
-            })
-            .context(ConfigurationRejection::ModelUnavailable)?;
+        let Some(models) = models else {
+            self.new_session_model_verified = true;
+            return Ok(None);
+        };
+        let model = ProviderModel::resolve_model(models, &self.session.model)
+            .or_else(|| ProviderModel::default_model(models))
+            .context("provider offers no concrete model")?;
         let mut selected = self.session.clone();
-        if selected.effort != "default" && !model.reasoning.contains(&selected.effort) {
-            selected.effort = model
-                .default_reasoning
-                .as_ref()
-                .filter(|choice| model.reasoning.contains(choice))
-                .cloned()
-                .unwrap_or_else(|| "default".into());
+        if selected.model != model.id {
+            selected.select_model(model.id.clone(), model.label.clone());
+            selected.context_usage = None;
+        } else {
+            selected.refresh_model_label(models);
+        }
+        if selected.effort == "default" || !model.reasoning.contains(&selected.effort) {
+            selected.effort = model.default_effort().unwrap_or("default").to_owned();
         }
         if selected.context_window.as_ref().is_some_and(|choice| {
             !model
@@ -641,23 +626,50 @@ impl HarnessBroker {
         {
             selected.service_tier = crate::provider::ServiceTier::Standard;
         }
-        if selected.effort == self.session.effort
+        if selected.model == self.session.model
+            && selected.model_label == self.session.model_label
+            && selected.effort == self.session.effort
             && selected.context_window == self.session.context_window
             && selected.service_tier == self.session.service_tier
         {
+            self.new_session_model_verified = true;
             return Ok(None);
         }
         if selected.context_window != self.session.context_window {
             selected.context_usage = None;
         }
+        // Only correct an unchanged workspace mirror. A newer edit or a different saved
+        // session's choice must never become this workspace's default on resume.
+        if !selected.background
+            && selected.purpose == crate::session::SessionPurpose::Conversation
+            && (selected.model != inherited.model || selected.effort != inherited.effort)
+            && let Some(mut preference) = self.store.load_preference(&selected.workspace, &selected.provider)?
+            && preference.model == inherited.model
+            && preference.effort == inherited.effort
+        {
+            preference.model.clone_from(&selected.model);
+            preference.effort.clone_from(&selected.effort);
+            let setting = preference.model_setting.entry(selected.model.clone()).or_default();
+            setting.reasoning = (selected.effort != "default").then(|| selected.effort.clone());
+            setting.label.clone_from(&selected.model_label);
+            self.store.save_preference(&selected.workspace, &selected.provider, &preference)?;
+        }
         self.store.save_owned_session(&selected, &self.client_id)?;
+        self.new_session_model_verified = true;
         self.session = selected;
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
-        Ok(Some(self.event(
-            forge_protocol::contract::SessionEventName::SessionConfigured,
-            SessionConfigured::new(&self.session_view()?),
-        )?))
+        self.configuration_event(self.observer.publish_resident(self)?).map(Some)
+    }
+
+    /// Encode the committed snapshot through the same contract as owner configuration.
+    pub(super) fn configuration_event(&self, snapshot: BrokerSnapshot) -> Result<SessionEvent> {
+        let update = SessionUpdate::Configuration {
+            snapshot: Box::new(snapshot),
+            operation_id: None,
+            catalog: Box::new(self.provider_catalog_request()?),
+        };
+        Ok(publication::encode_session_event(&self.session.id, &update)?)
     }
 
     /// Complete a durable configuration before replacing a fenced provider generation.
@@ -944,22 +956,7 @@ impl HarnessBroker {
                     ConfigurationRejection::PlanExecutorUnavailable
                 );
                 if plan_executor.model.is_none() {
-                    let active_model = self
-                        .session
-                        .resolved_model
-                        .clone()
-                        .unwrap_or_else(|| self.session.model.clone());
-                    let selected_model = if active_model == "default" {
-                        models
-                            .iter()
-                            .find(|candidate| candidate.is_default)
-                            .context(ConfigurationRejection::ModelUnavailable)?
-                            .id
-                            .clone()
-                    } else {
-                        active_model
-                    };
-                    plan_executor.model = Some(selected_model);
+                    plan_executor.model = Some(self.session.model.clone());
                     plan_executor.effort = Some(self.session.effort.clone());
                 }
             }
@@ -991,7 +988,7 @@ impl HarnessBroker {
             || params.plan_executor_effort.is_some()
             || params.plan_executor_enabled == Some(true)
         {
-            self.validate_configuration_executor(&plan_executor, models)?;
+            self.validate_configuration_executor(&mut plan_executor, models)?;
         }
         let mut selected_tier = requested_service_tier.unwrap_or(self.session.service_tier);
         let validate_tier = selected_tier != crate::provider::ServiceTier::Standard
@@ -1001,34 +998,19 @@ impl HarnessBroker {
             || requested_effort.is_some()
             || requested_context_window.is_some()
         {
-            let model_list = models;
-            let selected_model = requested_model.unwrap_or_else(|| {
-                self.session
-                    .resolved_model
-                    .as_deref()
-                    .unwrap_or(&self.session.model)
-            });
-            let target_model = model_list.iter().find(|candidate| {
-                if selected_model == "default" {
-                    candidate.is_default
-                } else {
-                    candidate.id == selected_model
-                }
-            });
-            if let Some(model) = requested_model {
-                crate::error::ensure!(
-                    target_model
-                        .is_some_and(|candidate| model == "default" || candidate.id == model),
-                    ConfigurationRejection::ModelUnavailable
-                );
-            }
-            if requested_model.is_some_and(|model| model != self.session.model) {
-                let model = target_model.context(ConfigurationRejection::ModelUnavailable)?;
+            let selected_model = requested_model.unwrap_or(&self.session.model);
+            let model = ProviderModel::resolve_model(models, selected_model)
+                .context(ConfigurationRejection::ModelUnavailable)?;
+            if model.id != configured.model {
+                configured.select_model(model.id.clone(), model.label.clone());
                 if requested_effort.is_none() {
-                    configured.effort = model
-                        .default_reasoning
-                        .clone()
-                        .unwrap_or_else(|| "default".into());
+                    let preference = self.store.load_preference(&self.session.workspace, &self.session.provider)?;
+                    configured.effort = preference.as_ref()
+                        .and_then(|saved| saved.model_setting.get(&model.id))
+                        .and_then(|setting| setting.reasoning.as_ref())
+                        .filter(|level| level.as_str() != "default" && model.reasoning.contains(level))
+                        .cloned()
+                        .unwrap_or_else(|| model.default_effort().unwrap_or("default").to_owned());
                 }
                 if !context_changed {
                     configured.context_window = model.default_context_window.clone();
@@ -1041,19 +1023,21 @@ impl HarnessBroker {
             }
             if validate_tier {
                 selected_tier
-                    .validate_model(target_model.context(ConfigurationRejection::ModelUnavailable)?)
+                    .validate_model(model)
                     .context(ConfigurationRejection::ServiceTierUnavailable)?;
             }
             if let Some(effort) = requested_effort {
-                let model = target_model.context(ConfigurationRejection::ModelUnavailable)?;
                 crate::error::ensure!(
-                    effort == "default"
-                        || model.reasoning.iter().any(|candidate| candidate == effort),
+                    effort == "default" || model.reasoning.iter().any(|candidate| candidate == effort),
                     ConfigurationRejection::EffortUnavailable
                 );
+                configured.effort = if effort == "default" {
+                    model.default_effort().unwrap_or("default").to_owned()
+                } else {
+                    effort.to_owned()
+                };
             }
             if let Some(context_window) = requested_context_window {
-                let model = target_model.context(ConfigurationRejection::ModelUnavailable)?;
                 crate::error::ensure!(
                     model
                         .context_window
@@ -1063,21 +1047,7 @@ impl HarnessBroker {
                 );
             }
         }
-        if let Some(model) = requested_model {
-            crate::error::ensure!(!model.trim().is_empty(), "model cannot be empty");
-            if model != configured.model {
-                configured.select_model(
-                    model.to_owned(),
-                    crate::session::catalog_model_label(models, model),
-                );
-            }
-        }
-        // An alias such as `opus` can name a newer model than the saved label describes.
         configured.refresh_model_label(models);
-        if let Some(effort) = requested_effort {
-            crate::error::ensure!(!effort.trim().is_empty(), "effort cannot be empty");
-            configured.effort = effort.to_owned();
-        }
         if context_changed {
             configured.context_window = requested_context_window.map(str::to_owned);
         }
@@ -1086,19 +1056,19 @@ impl HarnessBroker {
         }
         configured.plan_executor = plan_executor;
         configured.plan_compact = plan_compact;
-        let question_model = match &params.ask_model {
+        let mut question_model = match &params.ask_model {
             SelectionChange::Keep => None,
             SelectionChange::Clear => Some(crate::settings::AskModel::default()),
             SelectionChange::Set(selection) => Some(selection.to_legacy()),
         };
-        if let Some(selection) = &question_model {
+        if let Some(selection) = &mut question_model {
             if selection.model.is_some() {
                 crate::error::ensure!(
                     self.capability.model_selection,
                     ConfigurationRejection::ModelUnavailable
                 );
             }
-            selection
+            let resolved = selection
                 .resolve(&configured, models)
                 .map_err(|error| match error {
                     crate::settings::AskModelError::ModelRequired
@@ -1112,6 +1082,9 @@ impl HarnessBroker {
                         ConfigurationRejection::ServiceTierUnavailable
                     }
                 })?;
+            if selection.model.is_some() {
+                *selection = resolved;
+            }
         }
         let subagent_tools = params.subagent_tools;
         let subagent_limit = params.subagent_limit;
@@ -1267,7 +1240,7 @@ impl HarnessBroker {
     pub(crate) fn commit_configuration_candidate(
         &mut self,
         mut candidate: Box<ConfigurationCandidate>,
-    ) -> Result<ConfigurationCommit> {
+    ) -> Result<HarnessSession> {
         crate::error::ensure!(
             candidate.reconciled.load(Ordering::Acquire),
             "configuration provider reconciliation has not completed"
@@ -1551,16 +1524,11 @@ impl HarnessBroker {
                             .status_thoughts
                             .store(enabled, Ordering::Relaxed);
                     }
-                    let session = self.session_view()?;
-                    let event = self.event(
-                        forge_protocol::contract::SessionEventName::SessionConfigured,
-                        SessionConfigured::new(&session),
-                    )?;
-                    Ok((session, vec![event]))
+                    self.session_view()
                 },
             )
         });
-        let (value, events) = match committed {
+        let value = match committed {
             Ok(value) => value,
             Err(error) => {
                 if self
@@ -1625,12 +1593,12 @@ impl HarnessBroker {
         }
         self.permission_coordinator
             .apply_write_scope(&session_id, self.session.access.write_access);
-        Ok(ConfigurationCommit { value, events })
+        Ok(value)
     }
 
     fn validate_configuration_executor(
         &self,
-        executor: &PlanExecutor,
+        executor: &mut PlanExecutor,
         model_list: &[crate::provider::ProviderModel],
     ) -> Result<()> {
         crate::error::ensure!(
@@ -1645,18 +1613,16 @@ impl HarnessBroker {
             .effort
             .as_deref()
             .context(ConfigurationRejection::PlanExecutorUnavailable)?;
-        let selected = model_list
-            .iter()
-            .find(|candidate| candidate.id == model)
+        let selected = ProviderModel::resolve_model(model_list, model)
             .context(ConfigurationRejection::PlanExecutorUnavailable)?;
         crate::error::ensure!(
-            effort == "default"
-                || selected
-                    .reasoning
-                    .iter()
-                    .any(|candidate| candidate == effort),
+            effort == "default" || selected.reasoning.iter().any(|candidate| candidate == effort),
             ConfigurationRejection::PlanExecutorUnavailable
         );
+        if effort == "default" {
+            executor.effort = Some(selected.default_effort().unwrap_or("default").to_owned());
+        }
+        executor.model = Some(selected.id.clone());
         Ok(())
     }
 }
@@ -2133,9 +2099,9 @@ mod owned_tests {
 
     /// Offer the session's model with two reasoning levels, so an effort change reaches the
     /// provider. Toolset toggles are Harness-owned and commit without native reconciliation.
-    fn effort_catalog(broker: &HarnessBroker) -> Vec<crate::provider::ProviderModel> {
+    fn effort_catalog() -> Vec<crate::provider::ProviderModel> {
         vec![crate::provider::ProviderModel {
-            id: broker.session.model.clone(),
+            id: "mock-model".into(),
             label: None,
             service_tiers: vec![crate::provider::ServiceTier::Standard],
             reasoning: vec!["low".into(), "high".into()],
@@ -2204,7 +2170,7 @@ mod owned_tests {
                 broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
             )
             .await?;
-        let models = effort_catalog(&broker);
+        let models = effort_catalog();
         let preparation = broker.prepare_configuration(
             crate::protocol::configuration::ConfigureSession::default()
                 .effort("high")?

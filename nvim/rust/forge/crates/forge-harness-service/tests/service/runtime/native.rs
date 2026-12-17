@@ -738,7 +738,7 @@ async fn plan_capture_authorizes_the_source_and_keeps_the_edited_proposal() -> R
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
-/// Close one exact proposal, then approve a revised draft with the same name.
+/// Review reports with writes off and keep workspace writes disabled after approval.
 #[tokio::test]
 async fn report_create_waits_for_exact_review_and_preserves_existing_reports() -> Result<()> {
     use forge_harness::protocol::approval::{ApprovalAnswer, PermissionApprovalRequest, Resolve};
@@ -763,12 +763,14 @@ async fn report_create_waits_for_exact_review_and_preserves_existing_reports() -
     let mut client = Client::new(&host);
     let mut options = initialize(&root)?;
     options.config_dir = Some(config.path().display().to_string());
-    let (session, _) = client.open_with(options).await?;
+    let (session, store) = client.open_with(options).await?;
+    let mut access = store
+        .load_session(&session)?
+        .context("missing session")?
+        .access;
+    access.write_access = forge_provider_api::access::WriteScope::Off;
     client
-        .rpc(
-            Some(&session),
-            PermissionCommand::new(PermissionChange::EnableWorkspaceWrites),
-        )
+        .rpc(Some(&session), ConfigureSession::default().access(access))
         .await?;
     client
         .rpc(
@@ -842,6 +844,17 @@ async fn report_create_waits_for_exact_review_and_preserves_existing_reports() -
         assert!(duplicate.is_failure());
         assert_eq!(std::fs::read_to_string(destination)?, "# Reviewed\n");
     }
+    let decision = authorize(
+        &turn,
+        PermissionTarget::Write {
+            path: "notes.txt".into(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(decision, PermissionResponse::Deny { .. }),
+        "{decision:?}"
+    );
     drop(release);
     host.sessions.shutdown(Duration::from_secs(5)).await
 }

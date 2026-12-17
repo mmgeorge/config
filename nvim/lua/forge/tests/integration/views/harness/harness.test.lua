@@ -1894,13 +1894,14 @@ end
 T["runtime_model_prefers_live_catalog_over_saved_alias"] = function()
   local state, controller, mock = harness_controller.open()
   state.session.model, state.session.resolved_model = "default", nil
+  mock.model_source = { { id = "auto", is_default = true } }
   mock.host:publish("provider_event", { kind = "runtime_resolved", data = {
     session_id = "native-controller", provider = "Mock CLI", model = vim.NIL,
   } }, "native-controller")
   assert(state.session.resolved_model == nil, "nullable native model became a truthy Lua sentinel")
   local title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar, { use_winbar = true, maxwidth = 200 }).str
-  assert(title:find("default", 1, true) and not title:find("unconfirmed", 1, true) and not title:find("vim.NIL", 1, true),
-    "an unresolved session did not display its configured model")
+  assert(title:find("No concrete model", 1, true) and not title:find("default", 1, true) and not title:find("vim.NIL", 1, true),
+    "a routing-only catalog displayed a guessed model")
   state.session.model, state.session.model_label = "saved-alias", "Saved Alias 5"
   controller.refresh_winbar()
   title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar, { use_winbar = true, maxwidth = 200 }).str
@@ -1915,6 +1916,10 @@ T["runtime_model_prefers_live_catalog_over_saved_alias"] = function()
   title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
     { use_winbar = true, maxwidth = 200 }).str
   MiniTest.expect.equality(title:find("Live Model high", 1, true) ~= nil, true, { fail_reason = title })
+  state.session.model, state.session.model_label = "requested", "Requested Model"
+  controller.refresh_winbar()
+  title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar, { use_winbar = true, maxwidth = 200 }).str
+  eq(title:find("Requested Model", 1, true) ~= nil, true, { fail_reason = title })
   mock.host:publish("provider_event", { kind = "runtime_resolved", data = {
     session_id = "other-session", model = "wrong-model",
   } }, "native-controller")

@@ -31,7 +31,11 @@ Start one invocation with:
 {"check":"rust-format","operation":"check","select":{"type":"file","path":"nvim/rust/forge/src/lib.rs"}}
 ```
 
-`all`, `file`, `package`, `case`, and `filter` are separate selectors. Before
+`all`, `file`, `package`, `case`, and `filter` are separate selectors.
+When the catalog lists the same selector twice, each entry describes an
+alternative. Supply either `path` or `paths` for files and either `filter`
+or `filters` for names. Lists must contain at least one value. Custom
+commands retain their single `{path}` and `{filter}` arguments. Before
 using `filter`, look up the check with `check_definition_list` or
 `check_definition_details` and read its `operations.run` filter description.
 One check might match paths while another matches test names. Forge rejects an
@@ -74,7 +78,14 @@ the run, `check_cancel` to cancel it while it is queued or running, and
 `check_detail` to inspect the collected result. The five-minute inactivity timer
 starts at execution, after the queue wait.
 A returned test report describes observed cases.
-Every invocation executes independently. Forge does not snapshot the checkout
+If you submit the same workspace, check, operation and selector again in the
+same session, Forge cancels the earlier queued or running request. The new
+receipt identifies the superseded run. The earlier result names its replacement.
+Forge waits for the earlier process tree to exit before starting the replacement.
+Retries of a single tool call keep its original ID. Other sessions, different
+selectors and completed results are independent.
+
+Forge does not snapshot the checkout
 or inspect changed files before or after a check. A runner such as Cargo or
 Turbo can still use its own build cache.
 When no case report is available, a command's exit code reports only the
@@ -105,7 +116,7 @@ in `.forge/checks.json`.
 
 ## Checks during Implement
 
-Plan review lists automated checks by **Stage**, **Name**, and **Select**. A file selector lists its path as a bullet below **File**. Run the relevant checks with `check_run` and record which passed, failed, or were skipped. The plan can also include manual actions. `plan_complete` compares implemented declarations and configuration with the accepted revision. Check outcomes and manual observations remain available as separate evidence.
+Plan review lists automated checks by **Stage**, **Name**, and **Select**. A file selector lists each path as a bullet below **File**. Run the relevant checks with `check_run` and record which passed, failed, or were skipped. The plan can also include manual actions. `plan_complete` compares implemented declarations and configuration with the accepted revision. Check outcomes and manual observations remain available as separate evidence.
 
 The live row shows the requested scope while the adapter builds or discovers tests. A full invocation shows `all`. A case invocation shows `case · N` and the individual case IDs remain in the run details.
 
@@ -114,13 +125,22 @@ The live row shows the requested scope while the adapter builds or discovers tes
 The `checks` list preserves definition order. Each name is unique. Set
 `directory` relative to the repository root or omit it to use the root.
 
-The Rust builtins use the `cargo` serial group by default. Set
+Rust build, check, Clippy and nextest use the `cargo` queue for the Cargo
+target directory by default. Formatting has no default group. Set
 `"serial_group": "cargo"` on Cargo build and check commands to have them
 wait in the same queue. An explicit group on a Rust builtin overrides its
 default. Commands and Vitest have no default group.
 
-The group covers the entire run, including setup and test execution. Use a
+An explicit group covers the entire run, including setup and test execution. Use a
 nonempty name without surrounding whitespace. Names are case-sensitive.
+
+With the default group, nextest releases the build queue after it archives
+the selected binaries. Another build can start while the tests execute from
+a private extraction. Runs sharing that target split the default nextest
+profile's test threads. Each run takes up to half the budget, rounded up,
+and uses fewer workers for smaller selections. Set `"serial_group": "cargo"`
+explicitly to keep the queue through test execution for suites that read
+build outputs directly.
 
 Within one Forge host, sessions sharing a workspace run each group in request
 order. A waiting check shows `queued`. Other groups and ungrouped checks can
@@ -217,6 +237,50 @@ operation reports suggestions and leaves warnings as warnings. Its
 applies Clippy fixes even with dirty or staged files, and reports remaining
 warnings without promoting them to errors.
 
+Use `cargo.exclude` with workspace scope to omit members and `cargo.targets`
+to select target groups. For example, these checks lint libraries and binaries
+outside the parser package and format two named members.
+
+```json
+{
+  "checks": [
+    {
+      "name": "notes-lint",
+      "builtin": "rust-clippy",
+      "cargo": {
+        "workspace": true,
+        "exclude": ["vendor-parser"],
+        "targets": ["lib", "bins"]
+      }
+    },
+    {
+      "name": "notes-format",
+      "builtin": "rust-format",
+      "cargo": { "packages": ["notes-core", "notes-cli"] }
+    }
+  ]
+}
+```
+
+Build, check and Clippy also accept a nonempty `packages` list in place of
+`workspace` or `package`. Use exact names in `packages` and `exclude`. Either
+list fixes the package scope, so the check accepts only `all`. Cargo may still
+build excluded members as dependencies. Choose one or more of `lib`, `bins`,
+`tests`, `examples` and `benches` for `targets`. Omit `bin` and `all_targets`
+when setting `targets`.
+
+The `rust-format` builtin accepts only `cargo.packages`. Omit it for the
+whole Cargo workspace. Both `check` and `fix` support `all` and `file`.
+`check` lists differences without writing source. To format one file, run
+`notes-format` with `fix` and
+`{"type":"file","path":"notes-core/src/lib.rs"}`. The path starts at the
+repository root. For multiple files, use
+`{"type":"file","paths":["notes-core/src/lib.rs","notes-cli/src/main.rs"]}`.
+Forge requires each path to name a regular Rust source file under the check
+directory. With a package list, the file's nearest Cargo manifest must belong
+to a selected member. Single-file runs and package-scoped fixes require nightly
+rustfmt for `--skip-children`.
+
 The initial result includes individual warnings even on success. Errors
 appear first. Repeated findings appear once and still count toward totals.
 Open `check_detail` with
@@ -227,6 +291,8 @@ The `rust-nextest` builtin supports `all`, `package`, exact case IDs, and
 case-sensitive literal substrings of fully qualified Rust test names. Its filter
 does not match source paths or interpret the string as a regex. Missing exact
 IDs or a filter matching no eligible cases fail before tests start.
+Both nextest and Vitest accept `filters` to run tests matching any listed
+substring. Every term must match. Overlapping matches run once.
 
 By default, Cargo builds workspace tests for every selection. To build just
 the owning package for a package or exact case selection, add the following
@@ -250,6 +316,10 @@ package-scoped-nextest = true
 {"check":"rust-test","operation":"run","select":{"type":"filter","filter":"checks::owner::"}}
 ```
 
+```json
+{"check":"rust-test","operation":"run","select":{"type":"filter","filters":["checks::owner::","serial_group"]}}
+```
+
 The `vitest` builtin runs the package's installed Vitest 5 through `pnpm exec`.
 Set `directory` to the pnpm package containing the Vitest configuration. For
 example, add this definition to WebGIS's shared `.forge/checks.json`:
@@ -258,7 +328,11 @@ example, add this definition to WebGIS's shared `.forge/checks.json`:
 {"name":"core-vitest","directory":"packages/core-packages/core","builtin":"vitest"}
 ```
 
-The builtin supports `run` with `all`, `file`, or `case`. Supply one or more
+The builtin supports `run` with `all`, `file`, `filter`, or `case`. Use
+`{"type":"filter","filters":["login","logout"]}` for case-sensitive literal
+matches against full test names. To select exact files, use a single `path`
+or a list such as `{"type":"file","paths":["src/a.test.ts","src/b.test.ts"]}`.
+Each path must match a configured test file. For specific cases, supply one or more
 exact IDs from a previous case report in `{"type":"case","ids":["case:…","case:…"]}`.
 Forge uses Vitest's Node API to collect the configured suite and resolve the
 IDs before executing the selected cases. Unknown or ambiguous IDs fail the

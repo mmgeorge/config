@@ -71,10 +71,13 @@ impl<'request> From<&'request super::ProviderRequest> for ResourceCatalogScope<'
 
 /// Applies saved model controls while retaining provider defaults for unset values.
 pub(crate) fn select_model_settings(
-    model_list: &mut [super::ProviderModel],
+    model_list: &mut Vec<super::ProviderModel>,
     preference: Option<&crate::session::HarnessPreference>,
 ) {
+    model_list.retain(super::ProviderModel::is_concrete);
     for model in model_list {
+        model.reasoning.retain(|level| level != "default" && !level.trim().is_empty());
+        model.default_reasoning = model.default_effort().map(str::to_owned);
         let setting = preference.and_then(|preference| preference.model_setting.get(&model.id));
         model.selected_reasoning = setting
             .and_then(|setting| setting.reasoning.clone())

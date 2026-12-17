@@ -67,7 +67,8 @@ enum ToolResult<'a> {
         checks_executed: bool,
     },
     Started {
-        run_id: String,
+        #[serde(flatten)]
+        admission: super::owner::ToolCheckAdmission,
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace: Option<&'a Path>,
     },
@@ -621,7 +622,7 @@ impl CheckToolScope {
                     "an agent started during check resolution"
                 );
                 return self.respond(ToolResult::Started {
-                    run_id: self
+                    admission: self
                         .runner
                         .owner_sender()?
                         .start(

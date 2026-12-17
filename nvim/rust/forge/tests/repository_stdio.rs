@@ -75,7 +75,7 @@ struct Host {
 
 impl Host {
     async fn start() -> Self {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"));
+        let mut command = tokio::process::Command::new(support::executable());
         let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

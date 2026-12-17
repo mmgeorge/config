@@ -665,14 +665,11 @@ async fn resolve_model(
         ),
     )
     .await?;
-    let selected = models.iter().find(|model| {
-        requested
-            .model
-            .as_ref()
-            .map_or(model.is_default, |id| model.id == *id)
-    });
-    let selected = selected
-        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
+    let selected = api::ProviderModel::resolve_model(
+        &models,
+        requested.model.as_deref().unwrap_or("default"),
+    )
+    .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
     requested
         .service_tier
         .validate_model(selected)
@@ -682,7 +679,10 @@ async fn resolve_model(
             )
         })?;
     let reasoning = match requested.reasoning {
-        api::ReasoningSelection::Default => api::ReasoningSelection::Default,
+        api::ReasoningSelection::Default => selected.default_effort().map_or(
+            api::ReasoningSelection::Default,
+            |level| api::ReasoningSelection::Level(level.to_owned()),
+        ),
         api::ReasoningSelection::Lowest => api::generation::lowest_effort(selected)?.map_or(
             api::ReasoningSelection::Default,
             api::ReasoningSelection::Level,

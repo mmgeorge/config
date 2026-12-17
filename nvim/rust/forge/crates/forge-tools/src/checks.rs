@@ -128,7 +128,9 @@ fn run() -> ControlToolDefinition {
         name: RUN,
         description: "Start one saved check with one operation and one selector. Checks cannot start while delegated \
                 agents are active. Active checks hold new launches. Discover supported \
-                combinations with check_definition_list. Before using select:{type:\"filter\",filter:\"...\"}, \
+                combinations with check_definition_list. When advertised, batch names with \
+                select:{type:\"filter\",filters:[\"first\",\"second\"]} or files with \
+                select:{type:\"file\",paths:[\"a.rs\",\"b.rs\"]}. Use one field per selector. Before filtering, \
                 consult check_definition_list or check_definition_details for this check's filter description. \
                 What a filter matches varies by check. Never assume it matches names, paths, or regex. \
                 Use select:{type:\"case\",ids:[...]} for one or more exact IDs when advertised. For example, \
@@ -136,7 +138,9 @@ fn run() -> ControlToolDefinition {
                 Selector paths are relative to the selected workspace. Pass workspace to target another \
                 workspace in ordinary chat. Cross-workspace execution requires write authorization and is \
                 reviewed in Ask mode. Forge rejects unsupported scopes without widening. \
-                Returns run_id after queue acceptance. Harness delivers check_result after collection.",
+                Repeating the same workspace, check, operation and selector in this session cancels \
+                the queued or running original. Returns run_id and, on replacement, superseded_run_id. \
+                Harness delivers check_result after collection.",
         input_schema: schemars::schema_for!(forge_checks::request::RunToolRequest),
     }
 }

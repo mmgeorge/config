@@ -9,7 +9,7 @@ use forge_checks::explicit::{
 };
 use forge_checks::{
     CheckCategory,
-    adapter::{AdapterConfig, CargoOptions, RustNextestOptions, ScriptAdapterConfig},
+    adapter::{AdapterConfig, CargoOptions, CargoTarget, RustNextestOptions, ScriptAdapterConfig},
 };
 use std::path::Path;
 
@@ -69,6 +69,8 @@ fn serial_group_overrides_the_builtin_default() -> Result<()> {
             Some("cargo"),
         ),
         (Definition::for_builtin("tests", Builtin::Vitest)?, None),
+        (Definition::for_builtin("format", Builtin::RustFormat)?, None),
+        (Definition::for_builtin("build", Builtin::RustBuild)?, Some("cargo")),
         (
             Definition::build("build", vec!["cargo".into(), "build".into()])?,
             None,
@@ -82,6 +84,8 @@ fn serial_group_overrides_the_builtin_default() -> Result<()> {
             })
         };
         assert_eq!(grouped("custom")?.serial_group(), Some("custom"));
+        assert!(!grouped("cargo")?.shares_test_workers());
+        assert_eq!(check.shares_test_workers(), check.builtin() == Some(Builtin::RustNextest));
         assert!(grouped(" ").is_err());
     }
     Ok(())
@@ -130,9 +134,9 @@ fn cargo_checks_narrow_the_workspace_only_for_package_selection() -> Result<()> 
             assert!(definition.validate_invocation(&invocation).is_err());
         }
         invocation.operation = Operation::Check;
-        invocation.select = Selector::File {
+        invocation.select = Selector::File(forge_checks::explicit::FileSelection::Single {
             path: "src/lib.rs".into(),
-        };
+        });
         assert!(definition.validate_invocation(&invocation).is_err());
         invocation.select = Selector::Package {
             package: "forge-*".into(),
@@ -143,10 +147,77 @@ fn cargo_checks_narrow_the_workspace_only_for_package_selection() -> Result<()> 
 }
 
 #[derive(Serialize)]
-struct CargoCheck {
+struct CargoCheck<T = CargoOptions> {
     name: &'static str,
     builtin: Builtin,
-    cargo: CargoOptions,
+    cargo: T,
+}
+
+/// Keep the saved exclusion and target groups in both Clippy operations.
+#[test]
+fn scoped_clippy_never_replaces_exclusions_with_a_package() -> Result<()> {
+    let definition = configuration::read_definition(CargoCheck {
+        name: "lint",
+        builtin: Builtin::RustClippy,
+        cargo: CargoOptions {
+            workspace: true,
+            exclude: vec!["vendor-parser".into()],
+            targets: Some(vec![CargoTarget::Lib, CargoTarget::Bins]),
+            ..Default::default()
+        },
+    })?;
+    for operation in [Operation::Check, Operation::Fix] {
+        let request = Invocation {
+            check: "lint".into(),
+            operation,
+            select: Selector::All,
+        };
+        assert!(definition.template(&request)?.contains("--workspace --exclude vendor-parser --lib --bins"));
+        assert_eq!(definition.capabilities()[&operation].len(), 1);
+    }
+    assert!(definition.cargo_config(&Selector::Package { package: "vendor-parser".into() }).is_err());
+    Ok(())
+}
+
+/// Reject configuration mistakes that could cause Cargo to expand the intended scope.
+#[test]
+fn scoped_clippy_requires_unambiguous_targets_and_packages() {
+    for cargo in [
+        CargoOptions { exclude: vec!["vendor".into()], ..Default::default() },
+        CargoOptions { packages: Some(vec![]), ..Default::default() },
+        CargoOptions { targets: Some(vec![]), ..Default::default() },
+        CargoOptions { targets: Some(vec![CargoTarget::Lib]), all_targets: true, ..Default::default() },
+        CargoOptions { workspace: true, exclude: vec!["vendor*".into()], ..Default::default() },
+    ] {
+        assert!(configuration::read_definition(CargoCheck {
+            name: "lint", builtin: Builtin::RustClippy, cargo,
+        }).is_err());
+    }
+}
+
+/// Keep package scope in the default operation and offer single-file checks and fixes.
+#[test]
+fn scoped_formatter_supports_only_all_and_file() -> Result<()> {
+    #[derive(Serialize)]
+    struct FormatScope {
+        packages: Vec<&'static str>,
+    }
+    let definition = configuration::read_definition(CargoCheck {
+        name: "fmt",
+        builtin: Builtin::RustFormat,
+        cargo: FormatScope { packages: vec!["notes-core", "notes-cli"] },
+    })?;
+    for operation in [Operation::Check, Operation::Fix] {
+        let mut request = Invocation { check: "fmt".into(), operation, select: Selector::All };
+        assert_eq!(definition.template(&request)?, "cargo fmt --package notes-core --package notes-cli");
+        request.select = Selector::File(forge_checks::explicit::FileSelection::Single {
+            path: "notes-core/src/lib.rs".into(),
+        });
+        assert_eq!(definition.template(&request)?, "rustfmt --skip-children notes-core/src/lib.rs");
+        request.select = Selector::Package { package: "vendor-parser".into() };
+        assert!(definition.validate_invocation(&request).is_err());
+    }
+    Ok(())
 }
 
 #[test]
@@ -263,16 +334,16 @@ fn cargo_options_must_match_the_builtin_and_target() -> Result<()> {
         definition.template(&request)?,
         "cargo clippy --profile dev --locked --all-targets --package forge-checks --fix --allow-staged --allow-dirty"
     );
-    request.select = Selector::File {
+    request.select = Selector::File(forge_checks::explicit::FileSelection::Single {
         path: "src/lib.rs".into(),
-    };
+    });
     assert!(definition.validate_invocation(&request).is_err());
     Ok(())
 }
 
 /// Advertise only selectors the Vitest builtin will admit.
 #[test]
-fn vitest_accepts_all_file_and_exact_case_runs() -> Result<()> {
+fn vitest_accepts_all_files_filters_and_exact_case_runs() -> Result<()> {
     let definition = Definition::for_builtin("core-vitest", Builtin::Vitest)?;
     let mut request = Invocation {
         check: "core-vitest".into(),
@@ -280,13 +351,17 @@ fn vitest_accepts_all_file_and_exact_case_runs() -> Result<()> {
         select: Selector::All,
     };
     assert!(definition.validate_invocation(&request).is_ok());
-    request.select = Selector::File {
+    request.select = Selector::File(forge_checks::explicit::FileSelection::Single {
         path: "packages/core/two words.spec.ts".into(),
-    };
+    });
     assert!(definition.validate_invocation(&request).is_ok());
-    request.select = Selector::Filter {
+    request.select = Selector::Filter(forge_checks::explicit::FilterSelection::Single {
         filter: "case name".into(),
-    };
+    });
+    assert!(definition.validate_invocation(&request).is_ok());
+    request.select = Selector::Filter(forge_checks::explicit::FilterSelection::Multiple {
+        filters: vec!["case name".into(), "  ".into()],
+    });
     assert!(definition.validate_invocation(&request).is_err());
     request.select = Selector::Case(CaseAddress::Ids {
         ids: vec!["case:one".into(), "case:two".into()],
@@ -296,10 +371,68 @@ fn vitest_accepts_all_file_and_exact_case_runs() -> Result<()> {
     assert_eq!(
         capabilities[&Operation::Run]
             .iter()
-            .map(|option| option.selector)
+            .map(|option| (option.selector, option.fields.as_slice()))
             .collect::<Vec<_>>(),
-        [SelectorType::All, SelectorType::File, SelectorType::Case]
+        [
+            (SelectorType::All, &[][..]),
+            (SelectorType::File, &["path"][..]),
+            (SelectorType::File, &["paths"][..]),
+            (SelectorType::Case, &["ids"][..]),
+            (SelectorType::Filter, &["filter"][..]),
+            (SelectorType::Filter, &["filters"][..]),
+        ]
     );
+    Ok(())
+}
+
+/// Exercise both saved and tool selector shapes without widening unsupported requests.
+#[test]
+fn multi_selectors_preserve_scope_and_reject_mixed_fields() -> Result<()> {
+    let nextest = Definition::for_builtin("tests", Builtin::RustNextest)?;
+    let vitest = Definition::for_builtin("tests", Builtin::Vitest)?;
+    let format = Definition::for_builtin("tests", Builtin::RustFormat)?;
+    let custom = tests(vec![
+        mapping(SelectorType::All, &["tool"]),
+        mapping(SelectorType::File, &["tool", "{path}"]),
+        Mapping {
+            description: Some("Match test names.".into()),
+            ..mapping(SelectorType::Filter, &["tool", "{filter}"])
+        },
+    ])?;
+    let request = |source: &str| Invocation {
+        check: "tests".into(),
+        operation: Operation::Run,
+        select: serde_json::from_str(source).unwrap(),
+    };
+    for source in [
+        r#"{"type":"filter","filters":["owner","queue"]}"#,
+        r#"{"type":"file","paths":["src/a.rs","src/b.rs"]}"#,
+    ] {
+        let mut invocation = request(source);
+        assert_eq!(serde_json::to_string(&invocation.select).unwrap(), source);
+        vitest.validate_invocation(&invocation)?;
+        assert!(custom.validate_invocation(&invocation).is_err());
+        if invocation.select.filters().is_some() {
+            nextest.validate_invocation(&invocation)?;
+        } else {
+            assert!(nextest.validate_invocation(&invocation).is_err());
+            invocation.operation = Operation::Fix;
+            assert_eq!(format.template(&invocation)?, "rustfmt --skip-children src/a.rs src/b.rs");
+        }
+    }
+    for source in [
+        r#"{"type":"filter","filters":[]}"#,
+        r#"{"type":"file","paths":[]}"#,
+        r#"{"type":"file","paths":["a.rs","../b.rs"]}"#,
+    ] {
+        assert!(vitest.validate_invocation(&request(source)).is_err());
+    }
+    for source in [
+        r#"{"type":"file","path":"a","paths":["b"]}"#,
+        r#"{"type":"filter","filter":"a","filters":["b"]}"#,
+    ] {
+        assert!(serde_json::from_str::<Selector>(source).is_err());
+    }
     Ok(())
 }
 
@@ -360,9 +493,9 @@ fn checks_capabilities_and_keeps_paths_as_one_argument() -> Result<()> {
     let mut request = Invocation {
         check: "tests".into(),
         operation: Operation::Run,
-        select: Selector::File {
+        select: Selector::File(forge_checks::explicit::FileSelection::Single {
             path: "two words".into(),
-        },
+        }),
     };
     let operation = definition.bind(root.path(), &request)?.unwrap();
     let args = operation.args.unwrap();
@@ -403,9 +536,9 @@ fn case_ids_and_check_specific_filters_bind_literal_arguments() -> Result<()> {
             .unwrap())
     };
     let cases = |ids| Selector::Case(CaseAddress::Ids { ids });
-    let filter = |text: &str| Selector::Filter {
+    let filter = |text: &str| Selector::Filter(forge_checks::explicit::FilterSelection::Single {
         filter: text.into(),
-    };
+    });
     assert_eq!(
         args(cases(vec!["a test".into(), "b".into()]))?,
         ["a test", "b"]

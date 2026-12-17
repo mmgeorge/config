@@ -84,7 +84,7 @@ local function effort_completion_list(row, start_character, end_character, allow
   return result
 end
 
----@param callback fun(model_list: table[])
+---@param callback fun(model_list: table[], catalog?: table[])
 ---@param editor? ForgePrompt
 function CommandSource:request_model_list(callback, editor)
   if editor then
@@ -96,7 +96,7 @@ function CommandSource:request_model_list(callback, editor)
       local provider = editor.target.provider or (selected and selected.provider)
       if not provider then callback(models or {}) return end
       local function ordered(pins)
-        callback(current() and model_order.order(models or {}, pins) or {})
+        if current() then callback(model_order.order(models or {}, pins), models) else callback({}) end
       end
       local pins = model_pins.get(provider)
       if pins then ordered(pins) else model_pins.refresh(provider, ordered) end
@@ -116,7 +116,7 @@ function CommandSource:request_model_list(callback, editor)
       end
       if session.harness ~= state or not state.session or state.session.id ~= session_id
         or state.session.provider ~= provider then callback({}) return end
-      callback(model_order.order(model_list, pinned_id_set))
+      callback(model_order.order(model_list, pinned_id_set), model_list)
     end
     local pinned_id_set = model_pins.get(provider)
     if pinned_id_set then ordered(pinned_id_set) else model_pins.refresh(provider, ordered) end
@@ -263,14 +263,8 @@ function CommandSource:get_completions(context, callback)
   end
   local model_name, model_effort_start = prefix:match("^%s*/model%s+(%S+)%s+()([^%s]*)$")
   if model_name and model_effort_start then
-    self:request_model_list(function(model_list)
-      local allowed_effort_list = {}
-      for _, model in ipairs(model_list or {}) do
-        if model.id == model_name and #(model.reasoning or {}) > 0 then
-          allowed_effort_list = model.reasoning
-          break
-        end
-      end
+    self:request_model_list(function(model_list, catalog)
+      local allowed_effort_list = model_options.reasoning_choices(model_options.find(catalog or model_list, model_name))
       callback({
         items = effort_completion_list(row, model_effort_start - 1, cursor_column, allowed_effort_list),
         is_incomplete_backward = false,
@@ -283,7 +277,7 @@ function CommandSource:get_completions(context, callback)
   if model_start then
     self:request_model_list(function(model_list)
       local model_completion_list = {}
-      for index, model in ipairs(model_list or {}) do
+      for index, model in ipairs(model_options.choices(model_list)) do
         local detail = model.label and model.description and (model.label .. " · " .. model.description)
           or model.label or model.description or "Provider model"
         model_completion_list[#model_completion_list + 1] = value_completion(
@@ -305,13 +299,10 @@ function CommandSource:get_completions(context, callback)
   end
   local effort_start = prefix:match("^%s*/effort%s+()([^%s]*)$")
   if effort_start then
-    self:request_model_list(function(model_list)
+    self:request_model_list(function(model_list, catalog)
       local selected = editor and prompt.selection(editor) or state.session
-      local model_id = selected and (selected.resolved_model or selected.model)
-      local choice = {}
-      for _, model in ipairs(model_list or {}) do
-        if model.id == model_id or (model_id == "default" and model.is_default) then choice = model.reasoning or {} break end
-      end
+      local model_id = selected and selected.model or "default"
+      local choice = model_options.reasoning_choices(model_options.find(catalog or model_list, model_id))
       callback({
         items = effort_completion_list(row, effort_start - 1, cursor_column, choice),
         is_incomplete_backward = false,

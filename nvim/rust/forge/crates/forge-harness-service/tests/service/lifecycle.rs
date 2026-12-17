@@ -69,6 +69,10 @@ async fn invalid_model_selection_creates_no_session() -> Result<()> {
 async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
     let mut test = Test::new().await?;
     let source = &test.session;
+    let configured = forge_harness::protocol::configuration::ConfigureSession::default()
+        .model("mock-model")?
+        .effort("low")?;
+    test.client.rpc(Some(source), configured).await?;
     let store = &test.store;
     let before = store.load_session(source)?.context("source missing")?;
     let preferences = store.load_preference(&before.workspace, "mock")?;
@@ -89,7 +93,16 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
                 ..NewSessionRequest::default()
             },
             "mock-alternate",
-            "default",
+            "medium",
+        ),
+        (
+            NewSessionRequest {
+                model: Some("default".into()),
+                reasoning_effort: Some("default".into()),
+                ..NewSessionRequest::default()
+            },
+            "mock-model",
+            "medium",
         ),
         (
             NewSessionRequest {

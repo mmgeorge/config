@@ -1,6 +1,6 @@
 use crate::error::{Context, Result, ensure};
 use crate::protocol::session::NewSessionRequest;
-use crate::provider::{Provider, ServiceTier};
+use crate::provider::{Provider, ProviderModel, ServiceTier};
 use crate::session::{ApprovalMode, HarnessSession, ProviderForkState, SessionStore};
 use forge_provider_api::{QueryContext, WorkspaceContext};
 use std::path::Path;
@@ -18,7 +18,7 @@ impl NewSessionModel {
     /// Validate the exact requested model and optional thinking level using workspace discovery.
     ///
     /// An omitted model keeps the existing defaults and skips discovery. An explicit model with
-    /// omitted effort lets the provider choose its default for that model.
+    /// omitted effort selects that model's advertised default or first supported level.
     pub(crate) async fn resolve(
         provider: &Provider,
         workspace: &str,
@@ -30,10 +30,6 @@ impl NewSessionModel {
             return Ok(None);
         };
         ensure!(!id.trim().is_empty(), "model must be a nonempty model ID");
-        ensure!(
-            id != "default",
-            "model must be an exact provider catalog ID"
-        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let models = tokio::time::timeout_at(
             deadline,
@@ -47,20 +43,20 @@ impl NewSessionModel {
         .await
         .context("new session model catalog exceeded 30 seconds")?
         .context("could not validate the new session model against the provider catalog")?;
-        let model = models
-            .into_iter()
-            .find(|model| model.id == id)
+        ensure!(ProviderModel::default_model(&models).is_some(), "provider offers no concrete model");
+        let model = ProviderModel::resolve_model(&models, id)
             .with_context(|| format!("provider does not offer model {id:?}"))?;
+        let effort = effort.filter(|choice| *choice != "default");
         if let Some(effort) = effort {
             ensure!(
-                effort != "default" && model.reasoning.iter().any(|level| level == effort),
+                model.reasoning.iter().any(|level| level == effort),
                 "model {id:?} does not offer reasoning effort {effort:?}"
             );
         }
         Ok(Some(Self {
-            id: model.id,
-            label: model.label,
-            effort: effort.unwrap_or("default").to_owned(),
+            id: model.id.clone(),
+            label: model.label.clone(),
+            effort: effort.or_else(|| model.default_effort()).unwrap_or("default").to_owned(),
         }))
     }
 

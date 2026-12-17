@@ -1,5 +1,38 @@
 use super::*;
 use crate::protocol::settings::{ModelCatalog, ProviderDefaults};
+use crate::provider::ProviderModel;
+
+/// Resolve explicit defaults before the revisioned settings write. Leave unrelated patches offline.
+pub(super) async fn resolve(
+    registry: &SessionControllerRegistry,
+    provider: &str,
+    workspace: &str,
+    initial: crate::settings::InitialModel,
+    patch: &mut ProviderDefaults,
+) -> Result<()> {
+    let catalog = catalog(registry, provider, workspace, initial).await?;
+    if patch.model.is_some() || patch.effort.as_deref() == Some("default") {
+        let id = patch.model.as_deref().unwrap_or(&catalog.initial_model.model);
+        let selected = ProviderModel::resolve_model(&catalog.models, id)
+            .context("the selected model is unavailable")?;
+        let effort = patch.effort.as_deref().filter(|level| *level != "default");
+        if let Some(level) = effort {
+            ensure!(selected.reasoning.iter().any(|candidate| candidate == level),
+                "the selected reasoning effort is unavailable");
+        }
+        patch.effort = effort.or_else(|| selected.default_effort()).map(str::to_owned);
+        if patch.model.is_some() {
+            patch.model = Some(selected.id.clone());
+        }
+    }
+    if let Some(selection) = &mut patch.ask_model
+        && selection.model.is_some()
+    {
+        *selection = selection.resolve_override(&catalog.models)
+            .map_err(|error| crate::HarnessError::External(Box::new(error)))?;
+    }
+    Ok(())
+}
 
 pub(super) fn save(
     providers: forge_provider_api::registry::ProviderCatalog,
@@ -76,7 +109,7 @@ pub(super) async fn catalog(
     registry: &SessionControllerRegistry,
     provider: &str,
     workspace: &str,
-    initial_model: crate::settings::InitialModel,
+    mut initial_model: crate::settings::InitialModel,
 ) -> Result<ModelCatalog> {
     let adapter = workspace_adapter(registry, provider)?;
     let mut capability = adapter.descriptor().capability.clone();
@@ -89,8 +122,17 @@ pub(super) async fn catalog(
     let cleanup = tokio::time::timeout(Duration::from_secs(30), adapter.shutdown())
         .await
         .context("defaults model catalog cleanup exceeded 30 seconds");
-    let models = result??;
+    let mut models = result??;
     cleanup??;
+    crate::provider::select_model_settings(&mut models, None);
+    let selected = ProviderModel::resolve_model(&models, &initial_model.model)
+        .or_else(|| ProviderModel::default_model(&models))
+        .context("provider offers no concrete model")?;
+    initial_model.model.clone_from(&selected.id);
+    initial_model.model_label.clone_from(&selected.label);
+    if !selected.reasoning.contains(&initial_model.effort) {
+        initial_model.effort = selected.default_effort().unwrap_or("default").to_owned();
+    }
     capability.effort_selection &= models.iter().any(|model| !model.reasoning.is_empty());
     Ok(ModelCatalog {
         models,

@@ -12,7 +12,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       agentInfo: { name: 'fixture', version: '1.5.13' }
     }
   } else if (method === 'session/new') {
-    result = { sessionId: 'native' }
+    result = {
+      sessionId: 'native',
+      models: {
+        currentModelId: 'smoke-model',
+        availableModels: [{ modelId: 'smoke-model', name: 'Smoke model' }]
+      }
+    }
   } else if (method === 'session/prompt') {
     if (!params.prompt.some(item => item.text?.includes('FORGE_SMOKE_PROMPT'))) throw Error('Missing smoke prompt')
     send({ method: 'session/update', params: { sessionId: 'native', update: {

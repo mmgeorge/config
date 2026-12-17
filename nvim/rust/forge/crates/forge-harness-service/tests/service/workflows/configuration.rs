@@ -9,6 +9,28 @@ async fn current_effort(client: &mut Client, session: &str) -> Result<String> {
     Ok(client.state(session).await?.session.effort)
 }
 
+#[tokio::test]
+async fn first_prompt_persists_and_requests_the_first_concrete_model() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let (peer, mut turns) = forge_test::provider::recording_provider(descriptor());
+    let mut atlas = forge_test::model("atlas-2");
+    atlas.is_default = false;
+    atlas.reasoning = vec!["low".into(), "high".into()];
+    atlas.default_reasoning = Some("high".into());
+    let mut older = forge_test::model("atlas-1");
+    older.is_default = false;
+    providers.session(peer.with_models(vec![forge_test::model("auto"), atlas, older]));
+    let mut test = Test::new().provider(providers).await?;
+    test.chat("Review").await?;
+    let saved = test.store.load_session(&test.session)?.context("missing session")?;
+    assert_eq!(saved.model, "atlas-2");
+    assert_eq!(saved.effort, "high");
+    let requested = turns.try_recv().context("missing first prompt")?.configuration.model;
+    assert_eq!(requested.model.as_deref(), Some("atlas-2"));
+    assert_eq!(requested.reasoning, forge_provider_api::generation::ReasoningSelection::Level("high".into()));
+    test.shutdown().await
+}
+
 #[derive(Deserialize)]
 struct ProviderUpdate {
     kind: String,

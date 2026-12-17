@@ -31,13 +31,8 @@ impl Scope {
         }
     }
 
-    /// Honor write-off and saved denials before granting this one reviewed creation.
+    /// Enforce protected paths and saved denials for this one reviewed creation.
     fn validate_write(&self, path: &Path) -> ToolResult<()> {
-        let invocation = self.events.scope().invocation();
-        ensure!(
-            !self.permissions.writes_disabled(invocation)?,
-            "Filesystem writes are disabled. Use /write to enable them before filing a report."
-        );
         let request = PermissionRequest {
             id: String::new(),
             provider: forge_provider_api::ProviderId::new("harness").expect("valid provider ID"),

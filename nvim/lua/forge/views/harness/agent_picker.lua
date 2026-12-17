@@ -4,6 +4,7 @@ local agent_catalog = require("forge.views.harness.agent_catalog")
 local agent_summary = require("forge.render.harness.agent_summary")
 local config = require("forge.infra.config")
 local picker = require("forge.views.picker")
+local model_options = require("forge.views.harness.model_options")
 
 local active = nil
 local build_spec
@@ -195,8 +196,11 @@ local function option_list(instance, state, selected_run_id)
       }
       local entry = result[#result]
       local selection = run.selection or {}
-      local tuning = selection.provider and (selection.provider .. " · " .. (selection.model or "default")
-        .. " · Thinking " .. (selection.reasoning_effort or "default") .. " · " .. (selection.service_tier or "default")) or ""
+      local catalog = state.model_provider == selection.provider and state.model_list or {}
+      local model = model_options.find(catalog, selection.model)
+      local effort = model_options.thinking(model, selection.reasoning_effort)
+      local tuning = selection.provider and (selection.provider .. " · " .. model_options.label(catalog, selection.model)
+        .. (effort and " · Thinking " .. effort or "") .. " · " .. (selection.service_tier or "default")) or ""
       entry.columns = { entry.label, run.definition or "", entry.detail .. (tuning ~= "" and " · " .. tuning or "") }
     end
   end

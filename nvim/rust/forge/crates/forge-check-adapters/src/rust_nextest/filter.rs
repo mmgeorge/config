@@ -57,7 +57,7 @@ pub(super) struct DiscoveryFilters {
 
 pub(super) enum CaseFilter {
     All,
-    Substring(String),
+    Substrings(Vec<String>),
     Names(BTreeMap<String, BTreeSet<String>>),
 }
 
@@ -72,16 +72,40 @@ impl DiscoveryFilters {
         if let CaseFilter::Names(names) = &self.cases {
             let binaries = names
                 .keys()
-                .map(|binary| format!("binary_id(={})", escape(binary)));
+                .map(|binary| binary_expression(binary));
             queries.extend(
                 chunks(binaries)?
                     .into_iter()
                     .map(|term| (term, &self.cases)),
             );
-        } else if matches!(self.cases, CaseFilter::Substring(_)) {
+        } else if matches!(self.cases, CaseFilter::Substrings(_)) {
             queries.push(("all()".into(), &self.cases));
         }
         Ok(queries)
+    }
+
+    /// Reject every unmatched term after all binaries have contributed eligible names.
+    pub fn verify_matches(
+        &self,
+        selected: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<(), AdapterError> {
+        let CaseFilter::Substrings(terms) = &self.cases else {
+            return Ok(());
+        };
+        let missing: Vec<_> = terms
+            .iter()
+            .filter(|term| {
+                !selected
+                    .values()
+                    .flatten()
+                    .any(|name| name.contains(term.as_str()))
+            })
+            .map(|term| format!("no nextest cases match filter {term:?}"))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(AdapterError::Selection(missing.join("\n")))
     }
 }
 
@@ -90,7 +114,7 @@ impl CaseFilter {
     pub fn matches(&self, binary: &str, name: &str) -> bool {
         match self {
             CaseFilter::All => true,
-            CaseFilter::Substring(value) => name.contains(value),
+            CaseFilter::Substrings(terms) => terms.iter().any(|term| name.contains(term)),
             CaseFilter::Names(names) => names.get(binary).is_some_and(|selected| {
                 selected.contains(name)
                     || module_prefixes(name).any(|prefix| selected.contains(prefix))
@@ -100,11 +124,11 @@ impl CaseFilter {
 }
 
 /// Match literal text against the same eligible names used for compression.
-pub(super) fn name_substring(value: &str) -> DiscoveryFilters {
+pub(super) fn name_substrings(terms: &[String]) -> DiscoveryFilters {
     DiscoveryFilters {
         scope: CargoScope::Workspace,
         expressions: Vec::new(),
-        cases: CaseFilter::Substring(value.to_owned()),
+        cases: CaseFilter::Substrings(terms.to_vec()),
         widened: None,
     }
 }
@@ -129,7 +153,7 @@ pub(super) fn compile(
                 .insert(test.to_owned());
             continue;
         } else {
-            format!("binary_id(={})", escape(id))
+            binary_expression(id)
         };
         terms.insert(format!("({term})"));
     }
@@ -181,6 +205,11 @@ pub(super) fn compile(
     })
 }
 
+/// Select a test executable by its exact nextest identity.
+pub(super) fn binary_expression(binary: &str) -> String {
+    format!("binary_id(={})", escape(binary))
+}
+
 /// Replace complete binary selections with a parent predicate using the runtime inventory.
 pub(super) fn compress(
     binary: &str,
@@ -193,7 +222,7 @@ pub(super) fn compress(
         )));
     }
     if selected == available {
-        return Ok(format!("binary_id(={})", escape(binary)));
+        return Ok(binary_expression(binary));
     }
     // A module is complete exactly when no unselected case has that prefix.
     // Sorted names keep its descendants contiguous, so emit the prefix once.
@@ -214,7 +243,7 @@ pub(super) fn compress(
         });
     }
     let cases = terms.join(" | ");
-    Ok(format!("binary_id(={}) & ({cases})", escape(binary)))
+    Ok(format!("{} & ({cases})", binary_expression(binary)))
 }
 
 fn module_prefixes(name: &str) -> impl Iterator<Item = &str> {
@@ -275,6 +304,33 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Overlapping terms must each count as hits in one discovery pass. Public
+    /// execution requires a nextest process and only reports the final case set.
+    #[test]
+    fn overlapping_filters_select_each_name_once_and_require_every_term() {
+        let filters = name_substrings(&["auth::".into(), "login".into(), "a.b".into()]);
+        let queries = filters.queries().unwrap();
+        assert_eq!(queries.len(), 1);
+        let cases = queries[0].1;
+        let names = ["auth::login", "auth::logout", "axb", "LOGIN"]
+            .into_iter()
+            .filter(|name| cases.matches("unit", name))
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["auth::login", "auth::logout"]);
+        let mut selected = BTreeMap::from([(
+            "unit".into(),
+            names.into_iter().map(String::from).collect(),
+        )]);
+        let error = filters.verify_matches(&selected).unwrap_err();
+        assert!(matches!(
+            error,
+            AdapterError::Selection(message) if message == "no nextest cases match filter \"a.b\""
+        ));
+        assert!(cases.matches("integration", "a.b"));
+        selected.insert("integration".into(), BTreeSet::from(["a.b".into()]));
+        filters.verify_matches(&selected).unwrap();
+    }
 
     /// Root package ownership must not narrow workspace controls or sibling dependencies.
     #[test]

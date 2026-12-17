@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     collections::{HashMap, VecDeque},
     hash::Hash,
     sync::Mutex,
@@ -25,7 +26,10 @@ impl<Key: Eq + Hash + Clone, Value: Clone> Memo<Key, Value> {
         }
     }
     /// Get a retained result without exposing its mutable storage.
-    pub(crate) fn get(&self, key: &Key) -> Option<Value> {
+    pub(crate) fn get<Query: Eq + Hash + ?Sized>(&self, key: &Query) -> Option<Value>
+    where
+        Key: Borrow<Query>,
+    {
         self.entry.lock().ok()?.values.get(key).cloned()
     }
     /// Retain a complete result after evicting the oldest memoized keys.

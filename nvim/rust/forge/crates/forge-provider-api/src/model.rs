@@ -188,6 +188,36 @@ pub struct ProviderModel {
     pub is_default: bool,
 }
 
+impl ProviderModel {
+    /// Check whether the provider can address this model without automatic routing.
+    pub fn is_concrete(&self) -> bool {
+        let id = self.id.trim();
+        !id.is_empty() && !id.eq_ignore_ascii_case("default") && !id.eq_ignore_ascii_case("auto")
+    }
+
+    /// Prefer a named concrete default, then the first concrete entry in catalog order.
+    pub fn default_model(models: &[Self]) -> Option<&Self> {
+        let mut concrete = models.iter().filter(|model| model.is_concrete());
+        concrete.clone().find(|model| model.is_default).or_else(|| concrete.next())
+    }
+
+    /// Resolve the default command without silently replacing an unavailable explicit ID.
+    pub fn resolve_model<'a>(models: &'a [Self], id: &str) -> Option<&'a Self> {
+        if id == "default" {
+            return Self::default_model(models);
+        }
+        models.iter().find(|model| model.id == id && model.is_concrete())
+    }
+
+    /// Select a supported default level or the first advertised level, if configurable.
+    pub fn default_effort(&self) -> Option<&str> {
+        let mut levels = self.reasoning.iter().map(String::as_str)
+            .filter(|level| !level.trim().is_empty() && *level != "default");
+        levels.clone().find(|level| Some(*level) == self.default_reasoning.as_deref())
+            .or_else(|| levels.next())
+    }
+}
+
 /// Declares optional operations and implementation-specific explanations.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ProviderIntegration {

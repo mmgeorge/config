@@ -158,6 +158,7 @@ end
 function M.watch(session_id, publish, width, change_input_id, entry)
   local closed, reading, scheduled = false, false, false
   local history_pending, status_pending = true, false
+  local displaced_exchange
   local exchanges, active_index, progress, timer, last_failure
   local refresh
   local function schedule()
@@ -205,7 +206,9 @@ function M.watch(session_id, publish, width, change_input_id, entry)
               timer = assert(vim.uv.new_timer())
               timer:start(1000, 1000, vim.schedule_wrap(update_status))
             end
-            status_pending = true
+            -- If history still lags the live owner, let the next tick retry.
+            status_pending = exchanges[active_index].exchange_id ~= displaced_exchange
+            displaced_exchange = nil
           else
             status_pending, progress = false, nil
             if timer then timer:close() timer = nil end
@@ -240,10 +243,15 @@ function M.watch(session_id, publish, width, change_input_id, entry)
       function(status, failure)
       reading = false
       if closed then return end
-      if status and not history_pending and status.exchange_id == exchanges[active_index].exchange_id
-        and not vim.deep_equal(progress, status) then
-        progress = status
-        emit()
+      if status and not history_pending then
+        local expected = exchanges[active_index].exchange_id
+        if status.exchange_id ~= expected then
+          -- The owner moved on before this card received its final answer.
+          displaced_exchange, history_pending = expected, true
+        elseif not vim.deep_equal(progress, status) then
+          progress = status
+          emit()
+        end
       end
       finish(failure)
     end)

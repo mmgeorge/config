@@ -15,13 +15,11 @@ struct InterruptibleRoot {
     interrupts: tokio::sync::mpsc::UnboundedReceiver<()>,
 }
 
-fn interruptible_root() -> Result<InterruptibleRoot> {
+fn interruptible_root() -> InterruptibleRoot {
     root_with_collection_gate(None)
 }
 
-fn root_with_collection_gate(
-    gate: Option<Arc<tokio::sync::Semaphore>>,
-) -> Result<InterruptibleRoot> {
+fn root_with_collection_gate(gate: Option<Arc<tokio::sync::Semaphore>>) -> InterruptibleRoot {
     let providers = crate::MockProvider::default();
     let (native, turns) = held_provider(descriptor());
     let (offered, offers) = tokio::sync::mpsc::unbounded_channel();
@@ -51,13 +49,13 @@ fn root_with_collection_gate(
             Ok(())
         }
     });
-    providers.session(crate::with_models(native)?);
-    Ok(InterruptibleRoot {
+    providers.session(native.with_models(vec![forge_test::model("mock-model")]));
+    InterruptibleRoot {
         providers,
         turns,
         offers,
         interrupts,
-    })
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -67,7 +65,7 @@ async fn steering_interrupt_preserves_running_check_and_delivers_its_result_once
         mut turns,
         mut offers,
         mut interrupts,
-    } = interruptible_root()?;
+    } = interruptible_root();
     let mut test = forge_test::Test::new()
         .provider(providers)
         .checks(["first"])
@@ -131,7 +129,7 @@ async fn steering_interrupt_collects_check_before_queued_yolo() -> Result<()> {
         mut turns,
         mut offers,
         mut interrupts,
-    } = root_with_collection_gate(Some(gate.clone()))?;
+    } = root_with_collection_gate(Some(gate.clone()));
     let mut test = forge_test::Test::new()
         .provider(providers)
         .checks(["first"])
@@ -229,7 +227,7 @@ async fn steering_interrupt_keeps_child_result_out_of_queued_followup() -> Resul
         mut turns,
         mut offers,
         mut interrupts,
-    } = root_with_collection_gate(Some(gate.clone()))?;
+    } = root_with_collection_gate(Some(gate.clone()));
     let mut test = forge_test::Test::new().provider(providers).await?;
     let session = &test.session;
     test.client
@@ -314,7 +312,7 @@ async fn child_wait_allows_steering_interrupt_before_child_release() -> Result<(
         mut turns,
         mut offers,
         mut interrupts,
-    } = interruptible_root()?;
+    } = interruptible_root();
     let mut test = forge_test::Test::new().provider(providers).await?;
     let session = test.session.as_str();
     let client = &mut test.client;

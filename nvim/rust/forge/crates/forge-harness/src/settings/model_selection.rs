@@ -103,15 +103,7 @@ impl ValidatedModelSelection {
         if model != "default" && !capability.model_selection {
             return Err(ModelSelectionError::ModelSelectionUnsupported);
         }
-        let selected = catalog
-            .iter()
-            .find(|candidate| {
-                if model == "default" {
-                    candidate.is_default
-                } else {
-                    candidate.id == model
-                }
-            })
+        let selected = ProviderModel::resolve_model(catalog, model)
             .ok_or(ModelSelectionError::ModelUnavailable)?;
         if effort != "default"
             && (!capability.effort_selection
@@ -137,9 +129,13 @@ impl ValidatedModelSelection {
             }
         };
         Ok(Self {
-            model: model.into(),
-            model_label: crate::session::catalog_model_label(catalog, model),
-            effort: effort.into(),
+            model: selected.id.clone(),
+            model_label: selected.label.clone(),
+            effort: if effort == "default" && capability.effort_selection {
+                selected.default_effort().unwrap_or("default").into()
+            } else {
+                effort.into()
+            },
             service_tier,
         })
     }

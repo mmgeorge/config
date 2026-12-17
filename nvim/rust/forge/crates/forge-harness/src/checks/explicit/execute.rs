@@ -2,8 +2,8 @@ use super::{Definition, Invocation, ScopeBinding, Selector};
 use crate::checks::{
     adapter::{
         AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult,
-        DiagnosticAdapter, PathSelection, ProcessSpec, RunExit, RustNextestAdapter, VitestAdapter,
-        events::{DiagnosticResult, DiagnosticSink, TestEventSink},
+        DiagnosticAdapter, FormatAdapter, PathSelection, ProcessSpec, RunExit, RustNextestAdapter, VitestAdapter,
+        events::{DiagnosticResult, DiagnosticSink, FormatOperation, FormatSink, TestEventSink},
     },
     invocation::CheckInvocation,
 };
@@ -35,6 +35,8 @@ impl CheckCommandExecutor for LocalCheckCommands {
 
 /// Bind check execution to Forge-owned processes and progress delivery.
 pub(in crate::checks) struct ExecutionContext<'a> {
+    pub ticket: Option<&'a crate::checks::serial_group::Ticket>,
+    pub deadline: tokio::time::Instant,
     pub executor: &'a dyn CheckCommandExecutor,
     pub adapter: AdapterContext<'a>,
     pub progress: &'a tokio::sync::watch::Sender<Option<AdapterProgress>>,
@@ -180,6 +182,51 @@ impl ExecutionContext<'_> {
     }
 }
 
+/// Keep file status and progress for an explicit check or fix.
+pub(in crate::checks) struct FormatCheck<'a>(pub &'a Definition, pub Box<dyn FormatAdapter>);
+
+#[async_trait::async_trait]
+impl CheckAdapter for FormatCheck<'_> {
+    fn definition(&self) -> &Definition {
+        self.0
+    }
+
+    async fn execute(
+        &self,
+        context: &ExecutionContext<'_>,
+        request: &Invocation,
+    ) -> Result<ExecutionResult, AdapterError> {
+        let selection = match &request.select {
+            Selector::All => PathSelection::default(),
+            Selector::File(files) => PathSelection {
+                paths: files.values().to_vec(),
+            },
+            _ => return Err(AdapterError::Unsupported("expected all or file".into())),
+        };
+        let operation = if request.operation == super::Operation::Fix {
+            FormatOperation::Apply
+        } else {
+            FormatOperation::Check
+        };
+        let mut events = FormatSink::new(operation, selection.clone())?;
+        let progress = events.progress_subscribe();
+        let run = match operation {
+            FormatOperation::Check => self.1.check(&context.adapter, &selection, &mut events),
+            FormatOperation::Apply => self.1.apply(&context.adapter, &selection, &mut events),
+        };
+        let result = context.observe(run, progress, AdapterProgress::Format).await;
+        if let Err(error) = &result {
+            events.failure(error);
+        }
+        context.progress.send_replace(Some(AdapterProgress::Format(events.progress())));
+        let report = events.finish(result.as_ref().ok().copied(), matches!(result, Err(AdapterError::Cancelled)));
+        Ok(ExecutionResult {
+            outcome: outcome(result)?,
+            report: Some(AdapterResult::Format(report)),
+        })
+    }
+}
+
 /// Run a saved diagnostic check with its target selection already resolved by the catalog.
 pub(in crate::checks) struct DiagnosticCheck<'a>(pub &'a Definition, pub DiagnosticAdapter);
 
@@ -259,7 +306,7 @@ impl CheckAdapter for BuiltinAdapter<'_> {
             (BuiltinRunner::Vitest(_), Selector::Case(super::CaseAddress::Ids { ids })) => {
                 forge_checks::adapter::vitest_cases(ids)?
             }
-            (BuiltinRunner::Nextest(_), Selector::Filter { .. })
+            (BuiltinRunner::Nextest(_), Selector::Filter(_))
             | (BuiltinRunner::Vitest(_), _) => Default::default(),
             (BuiltinRunner::Nextest(_), selector) => selector.nextest_selection()?,
         };
@@ -270,6 +317,27 @@ impl CheckAdapter for BuiltinAdapter<'_> {
             let run = async {
                 match &self.1 {
                     BuiltinRunner::Nextest(adapter) => {
+                        if let Some(ticket) = context.ticket
+                            && let Some(workers) = ticket.workers()
+                        {
+                            return adapter
+                                .run_scheduled(
+                                    &context.adapter,
+                                    &selection,
+                                    Some(&request.select),
+                                    &mut events,
+                                    |cases| async move {
+                                        ticket.release();
+                                        tokio::select! {
+                                            biased;
+                                            () = context.adapter.processes.cancelled() => Err(AdapterError::Cancelled),
+                                            () = tokio::time::sleep_until(context.deadline) => Err(AdapterError::Timeout),
+                                            permit = workers.acquire(cases) => Ok(permit),
+                                        }
+                                    },
+                                )
+                                .await;
+                        }
                         adapter
                             .run_selected(
                                 &context.adapter,
@@ -280,25 +348,18 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                             .await
                     }
                     BuiltinRunner::Vitest(adapter) => {
-                        let file = match &request.select {
-                            Selector::All | Selector::Case(super::CaseAddress::Ids { .. }) => None,
-                            Selector::File { path } => Some(
-                                super::confined(context.adapter.workspace, path, true).map_err(
-                                    |error| AdapterError::selection_source(path.clone(), error),
-                                )?,
-                            ),
-                            Selector::Package { .. }
-                            | Selector::Filter { .. }
-                            | Selector::Case(super::CaseAddress::InFile { .. }) => {
-                                return Err(AdapterError::Selection(
-                                    "unsupported Vitest selector".into(),
-                                ));
-                            }
-                        };
+                        let files = request.select.paths().unwrap_or_default()
+                            .iter()
+                            .map(|path| {
+                                super::confined(context.adapter.workspace, path, true)
+                                    .map_err(|error| AdapterError::selection_source(path.clone(), error))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         adapter
-                            .run_selected(
+                            .run_scoped(
                                 &context.adapter,
-                                file.as_deref(),
+                                &files,
+                                request.select.filters().unwrap_or_default(),
                                 &selection,
                                 &mut events,
                             )

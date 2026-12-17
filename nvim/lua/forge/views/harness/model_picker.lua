@@ -26,14 +26,8 @@ local function selectable_field_list(model)
   return field_list
 end
 
--- The row shows the level the provider will use, the same name the winbar gives it: a `default`
--- selection reads as the provider's named default level, or as `default` when it has none.
 local function initialize_model(model, options)
-  model.picker_reasoning = selected_value(
-    model_options.reasoning_choices(model),
-    model.selected_reasoning,
-    model_options.thinking(model, "default")
-  )
+  model.picker_reasoning = model_options.thinking(model, model.selected_reasoning)
   model.picker_context_window = model_options.context_id(model, model.selected_context_window)
   if options.capability then
     model.picker_speeds = model_options.speeds(model, options.capability)
@@ -140,12 +134,12 @@ end
 ---@param owner string
 ---@param pinned_id_set table<string, boolean>
 local function show(options, owner, pinned_id_set)
-  local source_model_list = vim.deepcopy(options.model_list)
+  local source_model_list = vim.deepcopy(model_options.choices(options.model_list))
   local selected = options.selection
   if selected then
     local model = model_options.find(source_model_list, selected.model)
     if model then
-      model.selected_reasoning = model_options.thinking(model, selected.effort)
+      model.selected_reasoning = model_options.thinking(model, selected.effort or model.selected_reasoning)
       model.selected_context_window = selected.context_window
     end
   end
@@ -160,12 +154,8 @@ local function show(options, owner, pinned_id_set)
     return picker.is_open(owner) and (not options.is_current or options.is_current())
   end
   for _, model in ipairs(model_list) do initialize_model(model, options) end
-  local selected_model_id = options.current_model
-  if not find_model(model_list, selected_model_id) then
-    local default_model
-    for _, model in ipairs(model_list) do if model.is_default then default_model = model break end end
-    selected_model_id = (default_model or model_list[1] or {}).id
-  end
+  local initial = model_options.preselect(source_model_list, options.current_model or selected and selected.model)
+  local selected_model_id = initial and initial.id
   local layout = column_layout(model_list)
   local active_field_by_model = {}
   local api
@@ -223,7 +213,7 @@ local function show(options, owner, pinned_id_set)
           title = "Select Model",
           column_headers = column_headers,
           option_list = option_list,
-          empty_text = "The provider advertised no models.",
+          empty_text = "The provider advertised no concrete models.",
           selected_index = selected_index,
         },
       },

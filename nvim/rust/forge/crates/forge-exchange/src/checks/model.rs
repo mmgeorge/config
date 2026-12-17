@@ -520,10 +520,10 @@ impl CheckCommand {
             use super::explicit::{CaseAddress, Selector};
             let scope = match &invocation.select {
                 Selector::All => "all".into(),
-                Selector::File { path } => format!("file {path}"),
+                Selector::File(files) => format!("file {}", files.values().join(", ")),
                 Selector::Package { package } => format!("package {package}"),
                 Selector::Case(CaseAddress::Ids { ids }) => format!("case {}", ids.join(", ")),
-                Selector::Filter { filter } => format!("filter {filter}"),
+                Selector::Filter(filters) => format!("filter {}", filters.values().join(", ")),
                 Selector::Case(CaseAddress::InFile { path, name }) => {
                     format!("case {name} in {path}")
                 }

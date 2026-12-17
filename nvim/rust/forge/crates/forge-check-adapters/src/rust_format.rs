@@ -4,8 +4,9 @@ use super::{
     events::{FormatEvent, FormatOperation, FormatSink, FormatStatus},
 };
 use forge_checks::adapter::RustFormatOptions;
+use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -29,16 +30,45 @@ impl RustFormatAdapter {
         events: &mut FormatSink,
         operation: FormatOperation,
     ) -> Result<RunExit, AdapterError> {
-        if selection.paths.is_empty() {
-            return workspace_format(context, events, operation).await;
-        }
+        let packages = match self.options.packages() {
+            Some(names) => Some(PackageScope::load(context, names).await?),
+            None => None,
+        };
+        let discover = selection.paths.is_empty();
+        let discovered;
+        let selection = if discover {
+            let (exit, reported) = workspace_format(context, &self.options, operation, events).await?;
+            if packages.is_none() {
+                for path in reported {
+                    let status = match operation {
+                        FormatOperation::Check => FormatStatus::Unformatted,
+                        FormatOperation::Apply => FormatStatus::Changed,
+                    };
+                    report(events, path, status)?;
+                }
+                events.accept(FormatEvent::Complete)?;
+                return Ok(exit);
+            }
+            discovered = PathSelection { paths: reported.into_iter().collect() };
+            &discovered
+        } else {
+            selection
+        };
         let paths = selected_paths(context, selection)?;
+        let editions = paths.iter().map(|path| match &packages {
+            Some(scope) => scope.edition(path),
+            None => Ok(self.options.edition_argument()),
+        }).collect::<Result<Vec<_>, _>>()?;
         events.accept(FormatEvent::Plan {
             files: Some(selection.paths.clone()),
             widened: None,
         })?;
-        for (relative, path) in selection.paths.iter().zip(paths) {
-            let status = self.file_format(context, &path, operation).await?;
+        for ((relative, path), edition) in selection.paths.iter().zip(paths).zip(editions) {
+            let status = if discover && operation == FormatOperation::Check {
+                FormatStatus::Unformatted
+            } else {
+                Self::file_format(context, &path, edition, operation).await?
+            };
             report(events, relative.clone(), status)?;
         }
         events.accept(FormatEvent::Complete)?;
@@ -49,9 +79,9 @@ impl RustFormatAdapter {
     }
 
     async fn file_format(
-        &self,
         context: &AdapterContext<'_>,
         path: &Path,
+        edition: &str,
         operation: FormatOperation,
     ) -> Result<FormatStatus, AdapterError> {
         let original = tokio::fs::read(path).await.map_err(AdapterError::Storage)?;
@@ -60,7 +90,7 @@ impl RustFormatAdapter {
         })?;
         let args = [
             "--edition",
-            self.options.edition_argument(),
+            edition,
             "--unstable-features",
             "--skip-children",
             "--quiet",
@@ -134,6 +164,74 @@ impl FormatAdapter for RustFormatAdapter {
     }
 }
 
+/// Match exact Cargo member manifests so a nested crate cannot inherit its parent's scope.
+struct PackageScope(BTreeMap<PathBuf, String>);
+
+impl PackageScope {
+    /// Resolve selected workspace members with the same Cargo project as the formatter.
+    async fn load(context: &AdapterContext<'_>, names: &[String]) -> Result<Self, AdapterError> {
+        let args = ["metadata", "--format-version", "1", "--no-deps", "--offline"].map(str::to_owned);
+        let mut process = context.processes.spawn(ProcessSpec {
+            program: "cargo",
+            args: &args,
+            directory: context.directory,
+            env: &[],
+            stdin: None,
+            log_stdout: false,
+        }).await?;
+        let output = process.stdout_bytes().await;
+        let result = process.collect().await?;
+        if !result.exit.success {
+            return Err(AdapterError::Command {
+                command: "cargo metadata".into(),
+                code: result.exit.code,
+                stderr: result.stderr(),
+            });
+        }
+        let metadata: Metadata = serde_json::from_slice(&output)
+            .map_err(|error| AdapterError::protocol_source("invalid Cargo metadata", error))?;
+        let mut manifests = BTreeMap::new();
+        for name in names {
+            let package = metadata.packages.iter().find(|package| &package.name == name)
+                .ok_or_else(|| AdapterError::Selection(format!("unknown workspace package {name:?}")))?;
+            let path = dunce::canonicalize(&package.manifest_path).map_err(AdapterError::Storage)?;
+            if !path.starts_with(dunce::simplified(context.directory)) {
+                return Err(AdapterError::Selection(format!("package {name:?} is outside the check directory")));
+            }
+            manifests.insert(path, package.edition.clone());
+        }
+        Ok(Self(manifests))
+    }
+
+    /// Require the nearest manifest to belong to the selected workspace members.
+    fn edition(&self, path: &Path) -> Result<&str, AdapterError> {
+        for directory in path.ancestors().skip(1) {
+            let manifest = directory.join("Cargo.toml");
+            if manifest.try_exists().map_err(AdapterError::Storage)? {
+                if let Some(edition) = self.0.get(&manifest) {
+                    return Ok(edition);
+                }
+                break;
+            }
+        }
+        Err(AdapterError::Selection(format!(
+            "{} is outside the selected Cargo packages", path.display()
+        )))
+    }
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    manifest_path: PathBuf,
+    edition: String,
+}
+
 /// Resolve the entire selection before any file can be changed.
 fn selected_paths(
     context: &AdapterContext<'_>,
@@ -188,14 +286,17 @@ fn replace_file(path: &Path, original: &[u8], formatted: &[u8]) -> Result<(), Ad
     Ok(())
 }
 
-/// Format the Cargo workspace only for a full selection, using Cargo's target discovery.
+/// Discover package differences read-only because module paths can cross package boundaries.
 async fn workspace_format(
     context: &AdapterContext<'_>,
-    events: &mut FormatSink,
+    options: &RustFormatOptions,
     operation: FormatOperation,
-) -> Result<RunExit, AdapterError> {
-    let mut args = vec!["fmt".into(), "--all".into(), "--".into(), "-l".into()];
-    if operation == FormatOperation::Check {
+    events: &mut FormatSink,
+) -> Result<(RunExit, BTreeSet<String>), AdapterError> {
+    let mut args = options.arguments();
+    args.extend(["--".into(), "-l".into()]);
+    let check = operation == FormatOperation::Check || options.packages().is_some();
+    if check {
         args.push("--check".into());
     }
     let mut process = context
@@ -217,28 +318,19 @@ async fn workspace_format(
     }
     let result = process.collect().await?;
     if !result.exit.success
-        && (operation == FormatOperation::Apply
-            || reported.is_empty()
-            || !result.stderr().is_empty())
+        && (!check || result.exit.code != Some(1) || reported.is_empty() || !result.stderr().is_empty())
     {
-        // Cargo can report changed paths before a later target fails.
-        events.accept(FormatEvent::Error {
-            message: format!(
-                "cargo fmt failed (exit {:?}): {}",
-                result.exit.code,
-                result.stderr()
-            ),
-        })?;
-    }
-    for path in reported {
-        let status = match operation {
-            FormatOperation::Check => FormatStatus::Unformatted,
-            FormatOperation::Apply => FormatStatus::Changed,
+        let error = AdapterError::Command {
+            command: "cargo fmt".into(),
+            code: result.exit.code,
+            stderr: result.stderr(),
         };
-        report(events, path, status)?;
+        if options.packages().is_some() {
+            return Err(error);
+        }
+        events.failure(&error);
     }
-    events.accept(FormatEvent::Complete)?;
-    Ok(result.exit)
+    Ok((result.exit, reported))
 }
 
 /// Translate rustfmt's listed filename to the format contract's repository-relative path.

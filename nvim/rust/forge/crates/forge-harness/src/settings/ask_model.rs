@@ -23,32 +23,30 @@ impl AskModel {
         source: &HarnessSession,
         catalog: &[ProviderModel],
     ) -> Result<Self, AskModelError> {
-        let Some(model) = &self.model else {
+        if self.model.is_none() {
             if self.effort.is_some() || self.service_tier.is_some() {
                 return Err(AskModelError::ModelRequired);
             }
             return Ok(Self {
-                model: Some(
-                    source
-                        .resolved_model
-                        .as_ref()
-                        .unwrap_or(&source.model)
-                        .clone(),
-                ),
+                model: Some(source.model.clone()),
                 effort: Some(source.effort.clone()),
                 service_tier: Some(source.service_tier),
             });
-        };
-        let selected = catalog
-            .iter()
-            .find(|candidate| candidate.id == *model)
+        }
+        self.resolve_override(catalog)
+    }
+
+    /// Validate a provider-local override without attaching a planning session.
+    pub(crate) fn resolve_override(&self, catalog: &[ProviderModel]) -> Result<Self, AskModelError> {
+        let model = self.model.as_deref().ok_or(AskModelError::ModelRequired)?;
+        let selected = ProviderModel::resolve_model(catalog, model)
             .ok_or(AskModelError::ModelUnavailable)?;
         let effort = self
             .effort
             .clone()
-            .or_else(|| selected.default_reasoning.clone());
+            .filter(|level| level != "default")
+            .or_else(|| selected.default_effort().map(str::to_owned));
         if let Some(effort) = &effort
-            && effort != "default"
             && !selected.reasoning.contains(effort)
         {
             return Err(AskModelError::EffortUnavailable);
@@ -56,7 +54,7 @@ impl AskModel {
         let service_tier = self.service_tier.unwrap_or_default();
         service_tier.validate_model(selected)?;
         Ok(Self {
-            model: Some(model.clone()),
+            model: Some(selected.id.clone()),
             effort,
             service_tier: Some(service_tier),
         })

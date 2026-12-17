@@ -111,18 +111,10 @@ local function open_profiles(state, host, selected_name, selected_id, field)
         if not picker.is_open(owner) or not current() or selected_id ~= source.id or field ~= "model" then return end
         if failure then notifications.error(failure, "Subagents") return end
         local override = type(source.model_override) == "table" and source.model_override or nil
-        local models = vim.deepcopy(catalog.models)
-        if override then
-          local model = model_options.find(models, override.model)
-          if model then
-            model.selected_reasoning = override.effort
-            model.selected_context_window = override.context_window
-          end
-        end
         model_open = true
         model_picker.open({
-          host = host, provider = provider, model_list = models, capability = catalog.capability,
-          is_current = current, current_model = override and override.model,
+          host = host, provider = provider, model_list = catalog.models, capability = catalog.capability,
+          is_current = current, selection = override,
           current_speed = override and override.service_tier,
           on_dispose = function() model_open = false end,
           on_close = return_on_cancel,
@@ -223,10 +215,13 @@ local function open_profiles(state, host, selected_name, selected_id, field)
           local provider = provider_label(source)
           local editable = model_editable(source)
           local override = editable and type(source.model_override) == "table" and source.model_override or nil
-          local model = not editable and "—" or override and override.model or "Default"
+          local model = not editable and "—" or "No override"
           if override then
-            local settings = { model }
-            for _, key in ipairs({ "effort", "context_window", "service_tier" }) do
+            local catalog = source.provider == state.model_provider and state.model_list or nil
+            local settings = { model_options.label(catalog, override.model) }
+            local effort = model_options.thinking(model_options.find(catalog, override.model), override.effort)
+            if effort then settings[#settings + 1] = effort end
+            for _, key in ipairs({ "context_window", "service_tier" }) do
               local value = override[key]
               if type(value) == "string" then settings[#settings + 1] = value end
             end

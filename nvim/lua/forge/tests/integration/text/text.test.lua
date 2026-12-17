@@ -360,6 +360,26 @@ T["comment_context"] = function()
   fixture.notices:assert_none()
 end
 
+T["camel_case_rejection_preserves_one_occurrence"] = function()
+  local fixture = text_fixture.open()
+  fixture.hold = true
+  text_fixture.run(function()
+    fixture.type("itesstWriter ")
+    expect_request(fixture, 1)
+    fixture.reply(1, { decision = "replace", replacement = "testWriter" })
+    fixture.wait("testWriter ")
+    fixture.type("<BS>")
+    fixture.wait("tesstWriter")
+    fixture.type(" ")
+    fixture.wait("tesstWriter ")
+    fixture.type("tesstWriter ")
+    expect_request(fixture, 2)
+    fixture.reply(2, { decision = "replace", replacement = "testWriter" })
+    fixture.wait("tesstWriter testWriter ")
+  end)
+  fixture.notices:assert_none()
+end
+
 T["punctuation_preserves_typed_spacing"] = function()
   local fixture = text_fixture.open()
   fixture.hold = true

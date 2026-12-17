@@ -32,7 +32,7 @@ pub fn build(
         ))),
         AdapterConfig::Vitest => Ok(CategoryAdapter::Test(Box::new(VitestAdapter))),
         AdapterConfig::RustFormat(options) => Ok(CategoryAdapter::Format(Box::new(
-            RustFormatAdapter::new(*options),
+            RustFormatAdapter::new(options.clone()),
         ))),
         AdapterConfig::Script(options) => {
             let adapter = ScriptAdapter::new(options.clone())?;

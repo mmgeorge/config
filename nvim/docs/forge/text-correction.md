@@ -29,6 +29,8 @@ Automatic spelling correction preserves words recognized by the bundled SymSpell
 
 Forge bundles Harper's expanded vocabulary with the host, so this protection works when Harper diagnostics are disabled and when custom frequency assets are configured. It includes inflected forms and recognizes words case-insensitively. The snapshot does not track an independently updated `harper-ls`; updating it requires regenerating the asset and rebuilding Forge. Your personal dictionary remains separate and editable.
 
+Forge keeps the initial lowercase letter in names like `testWriter`, even at the start of a sentence. In prose, typing `Check tesstWriter` followed by a space produces `Check testWriter` and the space. Forge checks the whole name and each part against your dictionaries. It leaves the name alone if more than one part is unknown or the correction is ambiguous. Backspace restores the whole name as typed.
+
 For unknown spellings, the scorer compares similar dictionary words using adjacent-word frequencies. It does not analyze sentence structure and cannot use words you have not typed yet. Grammar diagnostics and corrections remain available through Harper's explicit code actions when Harper identifies an issue; they do not trigger automatic replacements.
 
 ## Typing and rejection

@@ -202,7 +202,9 @@ function M.attach(options)
         local link = options.discussion and options.discussion.link
         local active = link and link.model and link or state and state.session or catalog and catalog.initial_model or selected
         local models = catalog and catalog.models or state and state.model_provider == active.provider and state.model_list
-        status = model_status.segments(model_status.selection(active, selected, models))
+        if models or model_options.concrete(selected.model) then
+          status = model_status.segments(model_status.selection(active, selected, models))
+        end
       else
         status = M.status(state, selected, catalog and catalog.models)
       end

@@ -47,6 +47,8 @@ impl ExchangeDriver {
             };
             if needs_retry {
                 services.shutdown_failure.send_replace(Some(reason.clone()));
+            } else if let Some(owner) = shutdown {
+                owner.last_failure = Some(reason.clone());
             }
             let event = forge_protocol::message::SessionEvent::new(
                 session_id.clone(),
@@ -60,9 +62,11 @@ impl ExchangeDriver {
             .expect("provider diagnostic is serializable");
             let _ = retain_publication(event, None, services, session_id, step);
         } else if needs_retry {
-            services.shutdown_failure.send_replace(Some(
-                "Session work was collected but shutdown still needs to commit. Retry session termination.".into()
-            ));
+            let cause = shutdown.as_mut().and_then(|owner| owner.last_failure.take())
+                .unwrap_or_else(|| "Shutdown could not commit.".into());
+            services.shutdown_failure.send_replace(Some(format!(
+                "{cause} Session work was collected. Retry session termination."
+            )));
         }
         WakeEnd::Finished
     }

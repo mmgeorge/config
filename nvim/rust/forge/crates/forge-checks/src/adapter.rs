@@ -297,7 +297,8 @@ impl AdapterConfig {
                     ));
                 }
             }
-            Self::RustFormat(_) | Self::Vitest => {}
+            Self::RustFormat(options) => validate_packages(options.packages.as_deref())?,
+            Self::Vitest => {}
         }
         Ok(())
     }
@@ -319,10 +320,35 @@ impl AdapterConfig {
                 None => return "cargo nextest".into(),
             },
             Self::Script(options) => &options.command,
-            Self::RustFormat(_) => return "rustfmt (cargo fmt --all for full workspace)".into(),
+            Self::RustFormat(options) => {
+                return crate::invocation::display("cargo", &options.arguments());
+            }
             Self::Vitest => return VITEST_COMMAND.into(),
         };
         crate::invocation::display(&command[0], &command[1..])
+    }
+}
+
+/// Select Cargo target groups independently of a named binary.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CargoTarget {
+    Lib,
+    Bins,
+    Tests,
+    Examples,
+    Benches,
+}
+
+impl CargoTarget {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Lib => "--lib",
+            Self::Bins => "--bins",
+            Self::Tests => "--tests",
+            Self::Examples => "--examples",
+            Self::Benches => "--benches",
+        }
     }
 }
 
@@ -333,6 +359,15 @@ pub struct CargoOptions {
     pub cargo_profile: String,
     pub locked: bool,
     pub package: Option<String>,
+    /// Exact package names for a fixed selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packages: Option<Vec<String>>,
+    /// Members omitted from workspace selection.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Target groups replacing Cargo's defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<CargoTarget>>,
     pub bin: Option<String>,
     pub workspace: bool,
     pub all_targets: bool,
@@ -345,6 +380,9 @@ impl Default for CargoOptions {
             cargo_profile: dev(),
             locked: true,
             package: None,
+            packages: None,
+            exclude: Vec::new(),
+            targets: None,
             bin: None,
             workspace: false,
             all_targets: false,
@@ -365,14 +403,27 @@ impl CargoOptions {
                 "expected {expected:?} category"
             )));
         }
-        if self.workspace && self.package.is_some() {
+        validate_packages(self.packages.as_deref())?;
+        if !self.exclude.is_empty() {
+            validate_packages(Some(&self.exclude))?;
+            if !self.workspace {
+                return Err(AdapterError::Protocol("exclude requires workspace".into()));
+            }
+        }
+        if (self.workspace && self.package.is_some())
+            || (self.packages.is_some() && (self.package.is_some() || self.workspace))
+        {
             return Err(AdapterError::Protocol(
-                "choose either workspace or package".into(),
+                "choose one of workspace, package or packages".into(),
             ));
         }
-        if self.bin.is_some() && self.all_targets {
+        if (self.bin.is_some() && self.all_targets)
+            || self.targets.as_ref().is_some_and(|targets| {
+                targets.is_empty() || self.bin.is_some() || self.all_targets
+            })
+        {
             return Err(AdapterError::Protocol(
-                "choose either bin or all_targets".into(),
+                "choose one of bin, all_targets or a nonempty targets list".into(),
             ));
         }
         if self.deny_warnings && category != CheckCategory::Lint {
@@ -406,11 +457,17 @@ impl CargoOptions {
         }
         if self.workspace {
             args.push("--workspace".into());
+            for package in &self.exclude {
+                args.extend(["--exclude".into(), package.clone()]);
+            }
+        }
+        if let Some(targets) = &self.targets {
+            args.extend(targets.iter().map(|target| target.flag().to_owned()));
         }
         if self.all_targets {
             args.push("--all-targets".into());
         }
-        if let Some(package) = &self.package {
+        for package in self.package.iter().chain(self.packages.iter().flatten()) {
             args.extend(["--package".into(), package.clone()]);
         }
         if let Some(bin) = &self.bin {
@@ -465,9 +522,45 @@ enum Edition {
     Rust2024,
 }
 
+/// Configure the built-in Rust formatter.
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RustFormatOptions {
+    /// Edition for file-scoped rustfmt runs without a package restriction.
+    edition: Edition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packages: Option<Vec<String>>,
+}
+
 impl RustFormatOptions {
+    /// Select the Cargo members that may own files in this run.
+    pub(crate) fn new(packages: Option<Vec<String>>) -> Self {
+        Self {
+            edition: Edition::default(),
+            packages,
+        }
+    }
+
+    /// Get the exact member names, or none for the full workspace.
+    pub fn packages(&self) -> Option<&[String]> {
+        self.packages.as_deref()
+    }
+
+    /// Get Cargo's formatter selection for an all-files invocation.
+    pub fn arguments(&self) -> Vec<String> {
+        let mut args = vec!["fmt".into()];
+        if let Some(packages) = &self.packages {
+            for package in packages {
+                args.extend(["--package".into(), package.clone()]);
+            }
+        } else {
+            args.push("--all".into());
+        }
+        args
+    }
+
     /// Get the edition passed to rustfmt.
-    pub fn edition_argument(self) -> &'static str {
+    pub fn edition_argument(&self) -> &'static str {
         match self.edition {
             Edition::Rust2015 => "2015",
             Edition::Rust2018 => "2018",
@@ -477,12 +570,21 @@ impl RustFormatOptions {
     }
 }
 
-/// Configure the built-in Rust formatter.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RustFormatOptions {
-    /// Edition for file-scoped rustfmt runs, independent of Cargo workspace runs.
-    edition: Edition,
+/// Reject empty selections and Cargo patterns that could widen the scope.
+fn validate_packages(packages: Option<&[String]>) -> Result<(), AdapterError> {
+    if let Some(packages) = packages
+        && (packages.is_empty()
+            || packages.iter().any(|name| {
+                name.is_empty()
+                    || name.starts_with('-')
+                    || !name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+            }))
+    {
+        return Err(AdapterError::Protocol(
+            "expected a nonempty list of exact Cargo package names".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Configure Cargo compilation and nextest's independently named execution profile.

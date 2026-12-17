@@ -628,7 +628,7 @@ async fn settings(
         RuntimeMethod::SettingsUpdate => {
             let update = UpdateSettings::deserialize(&request.params)?;
             let desired = match update.change {
-                Change::ProviderSettings(defaults) => {
+                Change::ProviderSettings(mut defaults) => {
                     ensure!(
                         session_id.is_none(),
                         "provider defaults do not accept a session"
@@ -637,6 +637,15 @@ async fn settings(
                         matches!(update.scope, SettingScope::Global),
                         "provider defaults require global scope"
                     );
+                    if defaults.model.is_some()
+                        || defaults.effort.as_deref() == Some("default")
+                        || defaults.ask_model.as_ref().is_some_and(|selection| selection.model.is_some())
+                    {
+                        let snapshot = settings.get(&workspace, session_key, provider)?;
+                        let (model, effort) = registry.initialize.model_defaults(provider);
+                        let initial = settings.initial_model(&workspace, provider, &snapshot, model, effort)?;
+                        settings_defaults::resolve(&registry, provider, &workspace, initial, &mut defaults).await?;
+                    }
                     settings_defaults::save(
                         registry.runtime.providers,
                         &mut settings,

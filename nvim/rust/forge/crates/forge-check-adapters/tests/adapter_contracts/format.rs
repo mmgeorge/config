@@ -3,7 +3,11 @@ use forge_check_adapters::{
     RustFormatAdapter, RustFormatOptions,
     events::{FormatOperation, FormatResult, FormatSink, FormatStatus},
 };
-use forge_checks::CheckState;
+use forge_checks::{
+    CheckState,
+    adapter::AdapterConfig,
+    explicit::{Definition, Selector},
+};
 use std::fs;
 use tokio::{sync::watch, time::Instant};
 
@@ -99,6 +103,118 @@ fn returned_unsupported_cannot_hide_prior_format_events() {
         .unwrap();
     sink.failure(&AdapterError::Unsupported("apply".into()));
     assert!(sink.finish(None, false).protocol_error.is_some());
+}
+
+const ORIGINAL: &str = "pub fn entry( ){ }\n";
+
+struct FormatWorkspace {
+    fixture: tempfile::TempDir,
+    workspace: std::path::PathBuf,
+    adapter: RustFormatAdapter,
+    processes: AdapterProcesses,
+    _cancel: watch::Sender<bool>,
+}
+
+impl FormatWorkspace {
+    fn context(&self) -> AdapterContext<'_> {
+        AdapterContext {
+            workspace: &self.workspace,
+            directory: &self.workspace,
+            processes: &self.processes,
+            scratch: self.fixture.path(),
+        }
+    }
+}
+
+/// Create a Cargo workspace with a nested member outside the formatter's scope.
+fn format_workspace() -> Result<FormatWorkspace, Box<dyn std::error::Error>> {
+    let fixture = tempfile::tempdir()?;
+    let workspace = dunce::canonicalize(fixture.path())?;
+    fs::write(
+        workspace.join("rust-toolchain.toml"),
+        include_str!("../../../../rust-toolchain.toml"),
+    )?;
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = ['core', 'core/vendor', 'cli']\nresolver = '3'\n",
+    )?;
+    for (directory, name) in [
+        ("core", "notes-core"),
+        ("cli", "notes-cli"),
+        ("core/vendor", "vendor-parser"),
+    ] {
+        let root = workspace.join(directory);
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n"),
+        )?;
+        fs::write(root.join("src/lib.rs"), ORIGINAL)?;
+    }
+    let definition: Definition = serde_json::from_str(include_str!("fixtures/format.json"))?;
+    let AdapterConfig::RustFormat(options) = definition.cargo_config(&Selector::All)? else {
+        panic!("expected formatter")
+    };
+    let (_cancel, receiver) = watch::channel(false);
+    let processes =
+        AdapterProcesses::new(receiver, Instant::now() + std::time::Duration::from_secs(10));
+    Ok(FormatWorkspace {
+        fixture,
+        workspace,
+        adapter: RustFormatAdapter::new(options),
+        processes,
+        _cancel,
+    })
+}
+
+/// Reject an unselected nested member before applying a file fix.
+#[tokio::test]
+async fn scoped_formatter_rejects_nested_member() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = format_workspace()?;
+    let context = fixture.context();
+    let adapter = &fixture.adapter;
+    let vendor = "core/vendor/src/lib.rs";
+    let excluded = PathSelection { paths: vec![vendor.into()] };
+    let mut events = FormatSink::new(FormatOperation::Apply, excluded.clone())?;
+    assert!(matches!(adapter.apply(&context, &excluded, &mut events).await, Err(AdapterError::Selection(_))));
+    assert_eq!(fs::read_to_string(fixture.workspace.join(vendor))?, ORIGINAL);
+    Ok(())
+}
+
+/// Verify that Cargo reports differences for selected members without editing them.
+#[tokio::test]
+async fn scoped_formatter_checks_members_read_only() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = format_workspace()?;
+    let context = fixture.context();
+    let adapter = &fixture.adapter;
+    let all = PathSelection::default();
+    let mut events = FormatSink::new(FormatOperation::Check, all.clone())?;
+    let exit = adapter.check(&context, &all, &mut events).await?;
+    let result = events.finish(Some(exit), false);
+    assert_eq!(result.state(), CheckState::Failed);
+    assert_eq!(result.files.len(), 2);
+    for file in ["core/src/lib.rs", "cli/src/lib.rs"] {
+        assert_eq!(fs::read_to_string(fixture.workspace.join(file))?, ORIGINAL);
+    }
+    Ok(())
+}
+
+/// Apply the selected members' differences without touching the excluded member.
+#[tokio::test]
+async fn scoped_formatter_fixes_selected_members_only() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = format_workspace()?;
+    let context = fixture.context();
+    let adapter = &fixture.adapter;
+    let vendor = "core/vendor/src/lib.rs";
+    let all = PathSelection::default();
+    let mut events = FormatSink::new(FormatOperation::Apply, all.clone())?;
+    let exit = adapter.apply(&context, &all, &mut events).await?;
+    assert_eq!(events.finish(Some(exit), false).state(), CheckState::Passed);
+    for file in ["core/src/lib.rs", "cli/src/lib.rs"] {
+        assert_eq!(fs::read_to_string(fixture.workspace.join(file))?, "pub fn entry() {}\n");
+    }
+    assert_eq!(fs::read_to_string(fixture.workspace.join(vendor))?, ORIGINAL);
+    Ok(())
 }
 
 /// Exercise the pinned rustfmt against a module root and an unselected child.

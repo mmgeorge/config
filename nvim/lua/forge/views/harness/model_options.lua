@@ -1,12 +1,46 @@
 local M = {}
 
----@param models table[]?
 ---@param id string?
----@return table?
-function M.find(models, id)
+---@return boolean
+function M.concrete(id)
+  if type(id) ~= "string" then return false end
+  local name = vim.trim(id):lower()
+  return name ~= "" and name ~= "default" and name ~= "auto"
+end
+
+---@param models ForgeHarnessModel[]?
+---@return ForgeHarnessModel[]
+function M.choices(models)
+  local choices = {}
   for _, model in ipairs(models or {}) do
-    if model.id == id or id == "default" and model.is_default then return model end
+    if M.concrete(model.id) then choices[#choices + 1] = model end
   end
+  return choices
+end
+
+---Resolve the default before applying any display order, including pins.
+---@param models ForgeHarnessModel[]?
+---@param id string?
+---@return ForgeHarnessModel?
+function M.find(models, id)
+  local first
+  for _, model in ipairs(models or {}) do
+    if id == "default" and M.concrete(model.id) then
+      if model.is_default then return model end
+      first = first or model
+    elseif model.id == id and M.concrete(id) then
+      return model
+    end
+  end
+  if id == "default" then return first end
+end
+
+---A stale preference can fall back to the catalog, unlike an explicit command.
+---@param models ForgeHarnessModel[]?
+---@param id string?
+---@return ForgeHarnessModel?
+function M.preselect(models, id)
+  return M.find(models, id) or M.find(models, "default")
 end
 
 ---@param model table
@@ -32,11 +66,8 @@ end
 ---@return { id: string, model: table }[]
 local function matching_model_list(models, name)
   local match_list = {}
-  for _, model in ipairs(models) do
-    if model.id == name then return { { id = model.id, model = model } } end
-    if name == "default" and model.is_default then match_list[#match_list + 1] = { id = "default", model = model } end
-  end
-  if #match_list > 0 then return match_list end
+  local exact = M.find(models, name)
+  if exact then return { { id = exact.id, model = exact } } end
   local folded_name = name:lower()
   for _, model in ipairs(models) do
     if model.id:lower() == folded_name or type(model.label) == "string" and model.label:lower() == folded_name then
@@ -59,6 +90,8 @@ end
 ---@return string? prompt
 ---@return string? failure
 function M.resolve_command(models, arguments, accepts_prompt)
+  models = M.choices(models)
+  if #models == 0 then return nil, nil, "The provider advertised no concrete models." end
   local word_list = {}
   for start, finish in arguments:gmatch("()%S+()") do word_list[#word_list + 1] = { start = start, finish = finish } end
   if #word_list == 0 then return nil, nil, "name a model after /model" end
@@ -75,60 +108,58 @@ function M.resolve_command(models, arguments, accepts_prompt)
       local effort_word = word_list[name_length + 1]
       if not effort_word then return { model = match.id }, "", nil end
       local effort = arguments:sub(effort_word.start, effort_word.finish - 1)
-      local reasoning = match.model.reasoning or {}
+      local reasoning = M.reasoning_choices(match.model)
       if effort ~= "default" and not vim.tbl_contains(reasoning, effort) then
         return nil, nil, ("%s has no thinking level %q; it offers %s"):format(described_model(match.model), effort,
-          table.concat(vim.list_extend({ "default" }, vim.deepcopy(reasoning)), ", "))
+          #reasoning > 0 and table.concat(reasoning, ", ") or "none")
       end
       local prompt_word = word_list[name_length + 2]
       local prompt = prompt_word and arguments:sub(prompt_word.start) or ""
       if prompt ~= "" and not accepts_prompt then
         return nil, nil, "a /model command that carries a prompt must be queued"
       end
-      return { model = match.id, effort = effort }, prompt, nil
+      return { model = match.id, effort = M.thinking(match.model, effort) }, prompt, nil
     end
   end
   return nil, nil, ("no model is named %q; the provider offers %s"):format(
     arguments:sub(word_list[1].start, word_list[#word_list].finish - 1), described_model_list(models))
 end
 
---- Name a model by the provider's display label, falling back to a saved label and then its
---- selection id. Only an exact id match is labeled, so the `default` selection keeps its own name
---- rather than borrowing the label of whichever model the provider currently marks as default.
----@param models table[]?
----@param id string
----@param saved_label? string The label recorded when the model was selected, used until the catalog loads.
+---Keep a saved label while the catalog loads.
+---@param models ForgeHarnessModel[]?
+---@param id string?
+---@param saved_label? string
 ---@return string
 function M.label(models, id, saved_label)
-  for _, model in ipairs(models or {}) do
-    if model.id == id then return model.label or saved_label or id end
-  end
-  return saved_label or id
+  local model = M.find(models, id)
+  if model then return model.label or saved_label or model.id end
+  if M.concrete(id) then return saved_label or assert(id) end
+  return models and "No concrete model" or "Resolving model…"
 end
 
---- Name the thinking level a provider uses for `effort` on `model`. A `default` selection sends no
---- level, so the provider applies its own default: the catalog's `default_reasoning` when it names
---- one of the model's levels, and an unnamed provider default otherwise, which reads `default`.
----@param model table?
----@param effort string?
----@return string
-function M.thinking(model, effort)
-  if effort and effort ~= "default" then return effort end
-  if model and model.default_reasoning and vim.tbl_contains(model.reasoning or {}, model.default_reasoning) then
-    return model.default_reasoning
-  end
-  return "default"
-end
-
---- List the thinking choices offered for `model`, in provider order. A model whose provider
---- default is not one of its named levels also offers `default`, first, so the choice the session
---- holds is always one the picker and the effort keys can show and return to.
----@param model table?
+---@param model ForgeHarnessModel?
 ---@return string[]
 function M.reasoning_choices(model)
-  local reasoning = model and model.reasoning or {}
-  if #reasoning == 0 or M.thinking(model, "default") ~= "default" then return vim.deepcopy(reasoning) end
-  return vim.list_extend({ "default" }, reasoning)
+  local choices = {}
+  for _, level in ipairs(model and model.reasoning or {}) do
+    if level ~= "default" and vim.trim(level) ~= "" then choices[#choices + 1] = level end
+  end
+  return choices
+end
+
+---Use only levels the provider offers. Keep explicit text while discovery is pending.
+---@param model ForgeHarnessModel?
+---@param effort string?
+---@return string?
+function M.thinking(model, effort)
+  if not model or not model.reasoning then
+    if type(effort) == "string" and effort ~= "default" and effort ~= "" then return effort end
+    return nil
+  end
+  local choices = M.reasoning_choices(model)
+  if vim.tbl_contains(choices, effort) then return effort end
+  if vim.tbl_contains(choices, model.default_reasoning) then return model.default_reasoning end
+  return choices[1]
 end
 
 ---Move to the adjacent thinking level and stop at the ends of the provider's list.
@@ -138,8 +169,9 @@ end
 ---@return string?
 function M.step_thinking(model, effort, direction)
   local choices = M.reasoning_choices(model)
+  if #choices == 0 then return nil end
   local resolved = M.thinking(model, effort)
-  local index = math.max(1, vim.fn.index(choices, resolved) + 1)
+  local index = math.max(1, vim.fn.index(choices, resolved or choices[1]) + 1)
   return choices[math.max(1, math.min(#choices, index + direction))]
 end
 

@@ -1223,7 +1223,7 @@ T["ordinary_picker_keeps_existing_behavior"] = function()
   eq(vim.o.guicursor, cursor)
 end
 
-local function open_settings()
+local function open_settings(models)
   vim.o.columns, vim.o.lines = 110, 38
   local picker = setup_picker()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
@@ -1236,12 +1236,13 @@ local function open_settings()
     id = "navigation-session", provider = "fixture_alpha", model = "first", effort = "low", workspace = vim.fn.getcwd(),
   }, capability = { model_selection = true, effort_selection = true, native_compact = true, os_sandbox = true } }
   local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win() }
+  if models then state.session.model, state.session.effort = "default", "default" end
   local preferences = { provider = "fixture_alpha", auto_compaction = { enabled = true, threshold_tokens = 128000 },
     models = { fixture_alpha = { model = "first", thinking = "low" } } }
   local mock = mock_client.new()
   mock:respond(rpc.host_trace_status, { level = "none", path = vim.fn.tempname() })
   mock:respond(rpc.settings_get, { provider_features = {} })
-  mock:respond(rpc.active.provider_model_list, {
+  mock:respond(rpc.active.provider_model_list, models or {
     { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
     { id = "second", reasoning = { "low", "high" }, default_reasoning = "low",
       context_window = { { id = "small" }, { id = "large" } }, default_context_window = "small" },
@@ -1268,6 +1269,7 @@ local function open_settings()
   local pending = {}
   stub(controller, "configure", function(params, completed)
     local session_id = state.session.id
+    pending.request = params
     pending.configure = function()
       if state.session.id ~= session_id then completed(false) return end
       state.session = vim.tbl_extend("force", state.session, params)
@@ -1284,6 +1286,45 @@ local function open_settings()
   end)
   settings.open(state, host)
   return picker, pending, state
+end
+
+T["settings_resolve_catalog_order_before_pins_and_submit_the_visible_level"] = function()
+  local picker, pending, state = open_settings({
+    { id = "auto", is_default = true },
+    { id = "atlas", label = "Atlas 2", reasoning = { "default", "low", "medium" }, default_reasoning = "medium" },
+    { id = "second" },
+  })
+  local function press(key) keymap.invoke(key, { buffer = picker._state_for_test().buf }) end
+  local text = buffer.text(picker._state_for_test().buf)
+  eq(text:find("Atlas 2", 1, true) ~= nil, true)
+  eq(text:find("medium", 1, true) ~= nil, true)
+  select_field("main-model")
+  press("<CR>")
+  local instance = picker._state_for_test()
+  eq(#instance.spec.page_list[1].option_list, 2)
+  eq(require("forge.views.picker.state").selected_option(instance.state, instance.spec).id, "atlas")
+  press("<Right>")
+  local updated = picker._state_for_test()
+  local row = require("forge.views.picker.state").selected_option(updated.state, updated.spec)
+  eq(vim.trim(row.columns[2]), "← low →")
+  press("<CR>")
+  pending.configure()
+  eq({ state.session.model, state.session.effort }, { "atlas", "low" })
+end
+
+T["models_without_thinking_omit_main_and_inherited_ask_controls"] = function()
+  local picker, pending, state = open_settings({
+    { id = "second", is_default = true, reasoning = { "default" } },
+    { id = "first", reasoning = { "low" } },
+  })
+  MiniTest.expect.error(function() select_field("main-thinking") end, "missing field")
+  MiniTest.expect.error(function() select_field("ask-thinking") end, "missing field")
+  select_field("main-model")
+  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+  keymap.invoke("<CR>", { buffer = picker._state_for_test().buf })
+  pending.configure()
+  eq(state.session.model, "second")
+  eq(pending.request.effort, nil)
 end
 
 T["settings_header_shows_each_category_and_highlights_the_current_one"] = function()

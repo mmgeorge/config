@@ -3,6 +3,7 @@ local attachment = require("forge.views.harness.attachment")
 local commands = require("forge.shared.view_command_set")
 local keymaps = require("forge.shared.keymaps")
 local notifications = require("forge.infra.notifications")
+local model_options = require("forge.views.harness.model_options")
 
 local M = {}
 
@@ -146,7 +147,7 @@ function M.selection(editor)
     return { model = configured.model, effort = configured.effort, service_tier = "default" }
   end
   if target.kind == "profile" then
-    return vim.tbl_extend("force", { model = "default", effort = "default", service_tier = "default" },
+    return vim.tbl_extend("force", { service_tier = "default" },
       target.selection or {})
   end
   if target.kind == "turn" and target.child_id then
@@ -260,6 +261,14 @@ function M.models(editor, callback)
         context_window = defaults.context_window,
       }, target.selection or {})
     end
+    if target.kind == "profile" or target.kind == "discussion" then
+      local selected = target.selection
+      local model = selected and model_options.find(catalog.models, selected.model or "default")
+      if model and selected then
+        selected.model = model.id
+        selected.effort = model_options.thinking(model, selected.effort or model.selected_reasoning)
+      end
+    end
     editor.model_catalog = catalog
     complete(catalog.models)
   end
@@ -298,8 +307,10 @@ end
 function M.configure(editor, selection)
   if not M.current(editor) then return end
   local target = editor.target
+  local previous = M.selection(editor)
+  local selected = vim.tbl_extend("force", previous, selection)
+  if selection.model and selection.model ~= previous.model then selected.effort = selection.effort end
   if target.kind == "profile" or target.kind == "discussion" or (target.kind == "turn" and target.child_id) then
-    local selected = vim.tbl_extend("force", M.selection(editor), selection)
     if target.child_id and target.session then
       local state = target.session
       state.child_prompt_selection = state.child_prompt_selection or {}
@@ -313,7 +324,7 @@ function M.configure(editor, selection)
   end
   local state = target.session
   if not (state and state.session) then return end
-  editor.selection = vim.tbl_extend("force", M.selection(editor), selection)
+  editor.selection = selected
   if target.on_settings_changed then target.on_settings_changed() end
   if target.kind == "ask" then
     if editor.ask_configuring then return end
@@ -416,7 +427,7 @@ local function change_effort(editor, direction)
           notifications.error(failure, "Harness effort")
         elseif current() then
           local destination, source = jumplist.step(models, entries, M.selection(editor), direction,
-            M.capability(editor), target.resolved_model)
+            M.capability(editor))
           if destination and source then M.configure(editor, jumplist.change(source, destination)) end
         end
         settled(editor, failure ~= nil or not current())
@@ -424,18 +435,16 @@ local function change_effort(editor, direction)
       return
     end
     local selected = M.selection(editor)
-    local options = require("forge.views.harness.model_options")
-    local model = options.find(models, selected.model)
-    local effort = options.step_thinking(model, selected.effort, direction)
-    if effort and effort ~= options.thinking(model, selected.effort) then M.configure(editor, { effort = effort }) end
+    local model = model_options.find(models, selected.model)
+    local effort = model_options.step_thinking(model, selected.effort, direction)
+    if effort and effort ~= model_options.thinking(model, selected.effort) then M.configure(editor, { effort = effort }) end
   end)
 end
 
 local function toggle_speed(editor, speed)
   with_models(editor, function(models)
     local selected = M.selection(editor)
-    local options = require("forge.views.harness.model_options")
-    if vim.tbl_contains(options.speeds(options.find(models, selected.model), M.capability(editor)), speed) then
+    if vim.tbl_contains(model_options.speeds(model_options.find(models, selected.model), M.capability(editor)), speed) then
       M.configure(editor, { service_tier = selected.service_tier == speed and "default" or speed })
     else
       notifications.warn("The selected model does not support " .. speed .. " mode", "Forge prompt")
@@ -604,21 +613,22 @@ function M.dispatch_command(editor, parsed)
     local tick = vim.api.nvim_buf_get_changedtick(editor.buffer)
     with_models(editor, function(models)
       if tick ~= vim.api.nvim_buf_get_changedtick(editor.buffer) then return end
-      local options = require("forge.views.harness.model_options")
       local selected = M.selection(editor)
       local selection, failure
       if prefix == "/model" then
-        local configured, _, reason = options.resolve_command(models, argument, false)
+        local configured, _, reason = model_options.resolve_command(models, argument, false)
         selection, failure = configured, reason
         if selection and selection.model ~= selected.model then
-          selection.effort = selection.effort or "default"
+          local model = model_options.find(models, selection.model)
+          selection.effort = model_options.thinking(model, selection.effort or model and model.selected_reasoning)
           selection.service_tier = "default"
           if editor.target.kind == "discussion" then selection.context_window = vim.NIL end
         end
       else
-        local reasoning = options.reasoning_choices(options.find(models, selected.model))
+        local model = model_options.find(models, selected.model)
+        local reasoning = model_options.reasoning_choices(model)
         if vim.tbl_contains(reasoning, argument) or argument == "default" and #reasoning > 0 then
-          selection = { effort = argument }
+          selection = { effort = model_options.thinking(model, argument) }
         else
           failure = "Choose a thinking level offered by the selected model"
         end

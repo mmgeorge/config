@@ -1768,7 +1768,7 @@ fn review_checks(
         stage: "Stage",
         name: "Name",
         selection: "Select".into(),
-        file: None,
+        files: &[],
     }];
     if let Some(design) = design
         && design.check_preview_current()?
@@ -1778,7 +1778,7 @@ fn review_checks(
             if !preview.selected && !preview.pending {
                 continue;
             }
-            let (selection, file) = if explicit {
+            let (selection, files) = if explicit {
                 let invocation = design
                     .document
                     .check_invocations
@@ -1786,19 +1786,21 @@ fn review_checks(
                     .filter(|invocation| invocation.check == preview.id)
                     .context("planned check preview has no matching invocation")?;
                 match &invocation.select {
-                    Selector::All => ("All".into(), None),
-                    Selector::File { path } => (FILE_LABEL.into(), Some(path.as_str())),
-                    Selector::Package { package } => (format!("Package · {package}"), None),
-                    Selector::Filter { filter } => (format!("Filter · {filter}"), None),
+                    Selector::All => ("All".into(), &[][..]),
+                    Selector::File(files) => (FILE_LABEL.into(), files.values()),
+                    Selector::Package { package } => (format!("Package · {package}"), &[][..]),
+                    Selector::Filter(filters) => {
+                        (format!("Filter · {}", filters.values().join(", ")), &[][..])
+                    }
                     Selector::Case(CaseAddress::Ids { ids }) => {
-                        (format!("Case · {}", ids.join(", ")), None)
+                        (format!("Case · {}", ids.join(", ")), &[][..])
                     }
                     Selector::Case(CaseAddress::InFile { path, name }) => {
-                        (format!("Case · {name}"), Some(path.as_str()))
+                        (format!("Case · {name}"), std::slice::from_ref(path))
                     }
                 }
             } else {
-                (scope_label(preview.scope).into(), None)
+                (scope_label(preview.scope).into(), &[][..])
             };
             let name = snapshot
                 .filter(|_| !explicit)
@@ -1814,7 +1816,7 @@ fn review_checks(
                 stage: stage_label(preview.category),
                 name,
                 selection,
-                file,
+                files,
             });
         }
     } else if let Some(snapshot) =
@@ -1826,7 +1828,7 @@ fn review_checks(
                 stage: stage_label(check.category),
                 name: &check.name,
                 selection: scope_label(check.scope).into(),
-                file: None,
+                files: &[],
             });
         }
     } else {
@@ -1859,7 +1861,7 @@ struct CheckSummaryRow<'a> {
     stage: &'static str,
     name: &'a str,
     selection: String,
-    file: Option<&'a str>,
+    files: &'a [String],
 }
 
 impl CheckSummaryRow<'_> {
@@ -1882,7 +1884,7 @@ fn render_check_summary(
         for (column, text) in row.cells() {
             widths[column] = widths[column].max(layout.cells(&path_text(text), 0)?);
         }
-        if let Some(path) = row.file {
+        for path in row.files {
             widths[2] = widths[2].max(file_bullet_width(layout, path)?);
         }
     }
@@ -1908,10 +1910,10 @@ fn render_check_summary(
         for (column, text) in row.cells() {
             let cell_layout = LayoutWidth::from(&profile[column]);
             let mut rows = cell_layout.wrap_plain(&path_text(text), 0)?;
-            if column == 2
-                && let Some(path) = row.file
-            {
-                rows.push(file_bullet(cell_layout, path)?);
+            if column == 2 {
+                for path in row.files {
+                    rows.push(file_bullet(cell_layout, path)?);
+                }
             }
             cells.push(rows);
         }
@@ -1927,7 +1929,7 @@ fn render_check_summary(
                 let text = rows.get(line_index).map(String::as_str).unwrap_or_default();
                 let emphasis = if index == 0 || column == 1 {
                     text
-                } else if column == 2 && row.file.is_some() && line_index + 1 == rows.len() {
+                } else if column == 2 && line_index >= rows.len() - row.files.len() {
                     text.rsplit('/')
                         .next()
                         .unwrap_or(text)

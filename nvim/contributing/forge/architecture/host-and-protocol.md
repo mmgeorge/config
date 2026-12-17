@@ -303,6 +303,8 @@ The editor uses typed delimiters to identify a completed word. It changes `/` to
 
 `forge-spelling` protects the union of configured terminology, SymSpell's frequency vocabulary, and the bundled expanded Harper 3.2.0 vocabulary before ranking spelling replacements. Harper's snapshot contains inflected forms exported by the upstream CLI and affects recognition only; SymSpell continues to own spelling candidates and frequency scores. Explicit contraction and capitalization rules still apply to recognized words.
 
+For lower camel case in eligible prose, the host checks the whole name before splitting at uppercase letters. It skips sentence capitalization, contraction expansion and prose context scoring. It changes a single unknown part only when one letter edit gives a unique spelling, or removing a repeated letter gives the sole highest-frequency match. Lua receives a single replacement for the original word, so Backspace rejects the entire change.
+
 The model validates the bundled vocabulary checksum during initialization, including profiles with custom frequency files, and includes its bytes in the dictionary revision. Profiles and editor occurrences carry that revision, so results from another vocabulary cannot apply to the current input. The snapshot is compiled into the executable, uses no runtime network or Harper process, and leaves persistent user settings and personal vocabulary untouched; see [text correction](../../../docs/forge/text-correction.md) and the [asset provenance](../../../rust/forge/crates/forge-spelling/assets/LICENSES.md).
 
 ## MCP endpoint

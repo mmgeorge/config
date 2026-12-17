@@ -1208,8 +1208,10 @@ fresh review with the revised draft.
 
 The tool saves the approved Markdown under `reports/bug/` or `reports/feat/`
 in the configured Forge directory and returns the path. It creates new files
-only. Review is required even in Allow mode, and saved tool or path denials and
-write-off still apply. Review excerpts for private details before saving.
+only. You can save a reviewed report with project writes off. Approval applies
+only to that draft and leaves project permissions unchanged. Review is required
+even in Allow mode. Saved tool or path denials still apply. Review excerpts for
+private details before saving.
 
 `@` uses `fd` or `fdfind` to find files and directories in the prompt's
 workspace, including hidden paths, ignored files, and empty directories.
@@ -1285,10 +1287,13 @@ is newer than every earlier workspace choice, so the next new session in any
 workspace starts from it until a session there confirms another choice.
 The model field reads `<speed icon> <model> <thinking>`: Fast uses a gray outlined
 lightning glyph (`󱐌`), Ultrafast a filled glyph (`󱐋`) in YOLO's neon red, and Standard no icon.
-Thinking names the level the provider uses. A `default` selection sends no level, so
-it reads as the provider's advertised default level, or as `default` when the provider
-names none; the `/model` picker shows the same value for the current model and offers
-`default` as a choice for such models.
+Forge keeps a saved model and thinking level while the provider still offers them.
+With no saved choice, Forge selects the provider's named default or the first
+concrete option in catalog order. The same rule resolves `default` in a command.
+Routing entries such as `auto` cannot identify a model. If there is no concrete
+model, Forge reports that the provider has none available. Models without
+configurable levels omit Thinking. The displayed selection is what Forge requests.
+The provider may route the request internally.
 
 Under `/config → Models → Jumplist`, press Enter to add the first entry through the
 `/model` picker. If a model offers multiple speeds, press Tab to focus **Speed**

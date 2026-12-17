@@ -19,17 +19,67 @@ pub enum Operation {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Selector {
     All,
-    File {
-        path: String,
-    },
+    File(FileSelection),
     Package {
         package: String,
     },
     /// Runner-specific search. Consult the saved check's filter description before use.
-    Filter {
-        filter: String,
-    },
+    Filter(FilterSelection),
     Case(CaseAddress),
+}
+
+impl Selector {
+    /// Get the requested name filters in caller order.
+    pub fn filters(&self) -> Option<&[String]> {
+        match self {
+            Self::Filter(selection) => Some(selection.values()),
+            _ => None,
+        }
+    }
+
+    /// Get the files named by a file selector.
+    pub fn paths(&self) -> Option<&[String]> {
+        match self {
+            Self::File(selection) => Some(selection.values()),
+            _ => None,
+        }
+    }
+}
+
+/// Specify one repository path or a list for checks advertising paths.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FileSelection {
+    Single { path: String },
+    Multiple { paths: Vec<String> },
+}
+
+impl FileSelection {
+    /// Borrow all requested paths without copying singular requests.
+    pub fn values(&self) -> &[String] {
+        match self {
+            Self::Single { path } => std::slice::from_ref(path),
+            Self::Multiple { paths } => paths,
+        }
+    }
+}
+
+/// Specify one filter or a list of alternatives for checks advertising filters.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FilterSelection {
+    Single { filter: String },
+    Multiple { filters: Vec<String> },
+}
+
+impl FilterSelection {
+    /// Borrow all requested filters without copying singular requests.
+    pub fn values(&self) -> &[String] {
+        match self {
+            Self::Single { filter } => std::slice::from_ref(filter),
+            Self::Multiple { filters } => filters,
+        }
+    }
 }
 
 /// Select exact cases by their IDs or a single named case within a file.

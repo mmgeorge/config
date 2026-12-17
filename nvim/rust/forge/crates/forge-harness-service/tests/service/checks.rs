@@ -11,6 +11,7 @@ use forge_harness::{
     storage::SqliteStore,
 };
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+use forge_provider_api::forge::{CheckResult, CheckResultState};
 use forge_provider_api::{
     AdapterActivity, ProviderFailure, ProviderFailureKind, ProviderOperation, TestMessageContent,
     TurnMetadataEvent,
@@ -158,6 +159,17 @@ struct DefinitionReply {
 #[derive(Deserialize)]
 struct StartedReply {
     run_id: String,
+    superseded_run_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CheckStatus {
+    state: forge_checks::CheckState,
+}
+
+#[derive(Serialize)]
+struct CheckQuery<'a> {
+    run_id: &'a str,
 }
 
 fn cross_workspace_check_target() -> Result<tempfile::TempDir> {
@@ -193,6 +205,74 @@ fn cross_workspace_invocation(workspace: &std::path::Path) -> RunToolRequest {
         operation: forge_checks::explicit::Operation::Run,
         select: forge_checks::explicit::Selector::All,
     }
+}
+
+/// Keep a third identical request queued until the first command actually exits.
+#[tokio::test]
+async fn duplicate_checks_replace_running_and_queued_requests() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let (provider, mut turns) = held_provider(super::descriptor());
+    provider.with_steering(|_| async { Err(forge_provider_api::ProviderError::NotConsumed) });
+    providers.session(crate::with_models(provider)?);
+    let mut test = Test::new().provider(providers).checks(["local-build"]).await?;
+    let prompt = test.submit("Verify the latest changes").await?;
+    let turn = turns.recv().await.context("missing provider turn")?;
+    let start = || {
+        forge_test::provider::query_tool::<StartedReply>(
+            &turn.request,
+            "check_run",
+            step::check_request("local-build"),
+        )
+    };
+    let first = start().await?;
+    let mut running = test.checks.started("local-build").await?;
+    let second = start().await?;
+    assert_eq!(second.superseded_run_id.as_ref(), Some(&first.run_id));
+    running.cancelled().await?;
+    let status: CheckStatus = forge_test::provider::query_tool(
+        &turn.request,
+        "check_status",
+        CheckQuery {
+            run_id: &second.run_id,
+        },
+    )
+    .await?;
+    assert_eq!(status.state, forge_checks::CheckState::Pending);
+    let third = start().await?;
+    assert_eq!(third.superseded_run_id.as_ref(), Some(&second.run_id));
+    turn.finish(COMPLETED)?;
+    let queued = delivered_check(&mut turns, &second).await?;
+    assert_eq!(queued.state, CheckResultState::Cancelled);
+    let reason = queued.checks[0].error.as_ref().context("missing reason")?;
+    assert!(reason.contains(&third.run_id), "{reason}");
+    running.exit(0)?;
+    let original = delivered_check(&mut turns, &first).await?;
+    assert_eq!(original.state, CheckResultState::Cancelled);
+    let reason = original.checks[0].error.as_ref().context("missing reason")?;
+    assert!(reason.contains(&second.run_id), "{reason}");
+    test.checks.started("local-build").await?.exit(0)?;
+    let final_result = delivered_check(&mut turns, &third).await?;
+    assert_eq!(final_result.state, CheckResultState::Passed);
+    test.settled(&prompt).await?;
+    test.shutdown().await
+}
+
+/// Read a check result from its continuation before allowing the exchange to resume.
+async fn delivered_check(
+    turns: &mut mpsc::UnboundedReceiver<HeldTurn>,
+    started: &StartedReply,
+) -> Result<CheckResult> {
+    let turn = turns.recv().await.context("missing check continuation")?;
+    let result = turn
+        .request
+        .input
+        .check_results()
+        .next()
+        .context("missing check result")?
+        .clone();
+    assert_eq!(result.run_id, started.run_id);
+    turn.finish(COMPLETED)?;
+    Ok(result)
 }
 
 /// Observe the gap between native turns before releasing the next result.
@@ -397,7 +477,7 @@ async fn parent_with_pending_child()
         let _ = offered.send(());
         async { Err(forge_provider_api::ProviderError::NotConsumed) }
     });
-    providers.session(crate::with_models(provider)?);
+    providers.session(provider.with_models(vec![forge_test::model("mock-model")]));
     let mut test = Test::new().provider(providers).checks(["first"]).await?;
     let client = &mut test.client;
     let session = &test.session;

@@ -11,7 +11,7 @@ impl SessionController {
     /// therefore runs after the open without holding the broker, and a configuration committed
     /// meanwhile wins over the late catalog. Until the catalog answers, the provider binding
     /// validates the inherited values when it opens. A catalog that cannot be read leaves the
-    /// values as saved; a saved model the catalog does not offer is reported in the session.
+    /// values as saved. Admission retries discovery before sending the first prompt.
     pub(super) fn resolve_inherited_model_settings(
         self: &Arc<Self>,
         sink: &MessageSender,
@@ -40,7 +40,7 @@ impl SessionController {
             let Some(controller) = controller.upgrade() else {
                 return;
             };
-            let (inherited, models) = match result {
+            let catalog = match result {
                 Ok(catalog) => catalog,
                 Err(_) => return,
             };
@@ -48,7 +48,7 @@ impl SessionController {
                 .broker
                 .lock()
                 .await
-                .apply_inherited_model_settings(&inherited, &models);
+                .apply_inherited_model_settings(&catalog.inherited, catalog.models.as_deref());
             let event = match applied {
                 Ok(Some(event)) => event,
                 Ok(None) => return,

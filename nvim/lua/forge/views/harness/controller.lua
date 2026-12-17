@@ -79,7 +79,7 @@ end
 ---whether any of them waits for existing work. A model change without a thinking level takes that
 ---model's default, as the host applies it.
 ---@param state table
----@return { model: string, effort: string, service_tier: string, context_window: string?, waiting: boolean }
+---@return { model: string, effort: string?, service_tier: string, context_window: string?, waiting: boolean }
 local function selected_settings(state)
   local selected = {
     model = applied_setting(state, "model"),
@@ -93,8 +93,9 @@ local function selected_settings(state)
     local change = pending.change
     if type(change.model) == "string" and change.model ~= selected.model then
       selected.model = change.model
-      local model = require("forge.views.harness.model_options").find(catalog, change.model)
-      selected.effort = model and model.default_reasoning or "default"
+      local options = require("forge.views.harness.model_options")
+      local model = options.find(catalog, change.model)
+      selected.effort = options.thinking(model, nil)
     end
     if type(change.effort) == "string" then selected.effort = change.effort end
     if type(change.service_tier) == "string" then selected.service_tier = change.service_tier end
@@ -425,11 +426,9 @@ local function status_text()
     -- profile may choose independently of the root session's.
     local child_catalog = state.model_provider == child_selection.provider and state.model_list or nil
     local child_model = child_selection.model or "default"
-    local model_options = require("forge.views.harness.model_options")
-    local child_model_text = ("%s · %s %s"):format(child_selection.provider,
-      model_options.label(child_catalog, child_model),
-      model_options.thinking(model_options.find(child_catalog, child_model), child_selection.reasoning_effort))
-    append_model(child_model_text, child_selection.service_tier)
+    local description = require("forge.render.harness.model_status").describe(
+      child_catalog, child_model, child_selection.reasoning_effort)
+    append_model(child_selection.provider .. " · " .. description, child_selection.service_tier)
   else
     append_model(root_model_status(state))
   end
@@ -3234,7 +3233,7 @@ function M.change_effort(direction, state)
   local function step(model_list, entries)
     if not current_session() then return end
     local destination, source = jumplist.step(model_list, entries, selected_settings(state), direction,
-      state.capability or {}, state.session.resolved_model)
+      state.capability or {})
     if not destination or not source then return end
     local previous = state.effort_preview
     if previous and (previous.session_id ~= session_id or previous.provider ~= provider
@@ -3253,7 +3252,7 @@ function M.change_effort(direction, state)
       state.effort_preview = nil
       if not current_session() then return end
       local setting = selected_settings(state)
-      local source = options.find(model_list, setting.model == "default" and state.session.resolved_model or setting.model)
+      local source = options.find(model_list, setting.model)
       if not source or source.id ~= base.model or options.thinking(source, setting.effort) ~= base.effort
         or setting.service_tier ~= base_tier or options.context_id(source, setting.context_window) ~= base.context_window then
         M.with_state(state, M.refresh_winbar)
@@ -3309,7 +3308,9 @@ function M.select_effort(editor)
     if loading and not picker.is_open(loading_owner) then return end
     local selection = editor and shared_prompt.selection(editor) or M.prompt_selection(state)
     local model_options = require("forge.views.harness.model_options")
-    local choice = model_options.reasoning_choices(model_options.find(model_list, selection.model))
+    local model = model_options.find(model_list, selection.model)
+    local choice = model_options.reasoning_choices(model)
+    local current_effort = model_options.thinking(model, selection.effort)
     local options = vim.tbl_map(function(effort)
       return { label = effort, detail = detail_list[effort] or "Provider-advertised reasoning choice", value = effort }
     end, choice)
@@ -3317,7 +3318,7 @@ function M.select_effort(editor)
       open_choice_picker(state, "Select Reasoning Effort", nil, options, function(effort)
         if not current() then return end
         if editor then shared_prompt.configure(editor, { effort = effort }) else M.configure({ effort = effort }) end
-      end, { host = host, selected_index = math.max(1, vim.fn.index(choice, selection.effort or "default") + 1),
+      end, { host = host, selected_index = current_effort and math.max(1, vim.fn.index(choice, current_effort) + 1) or 1,
         empty_text = "The selected model advertises no reasoning choices." })
     end
     if not editor then open() return end
@@ -3423,8 +3424,11 @@ end
 ---@param state ForgeHarnessPresentationState
 function M.prompt_selection(state)
   local selection = selected_settings(state)
-  if selection.model == "default" and state.session then
-    selection.model = state.session.resolved_model or selection.model
+  local options = require("forge.views.harness.model_options")
+  local catalog = loaded_model_catalog(state)
+  local model = options.find(catalog, selection.model)
+  if model then
+    selection.model, selection.effort = model.id, options.thinking(model, selection.effort)
   end
   return selection
 end

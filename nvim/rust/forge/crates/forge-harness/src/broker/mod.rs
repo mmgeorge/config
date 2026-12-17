@@ -651,7 +651,7 @@ pub(crate) enum ForegroundSignal {
     AdmissionPrepared,
     FinalizeEffectsRequested,
     PublicationDrained,
-    QuestionCatalog(Result<Vec<crate::provider::ProviderModel>>),
+    QuestionCatalog(Result<configuration::ModelCatalogResult>),
     ProviderPrepared(Result<Arc<crate::provider::session_execution::SessionExecution>>),
     Native(NativeForegroundSignal<ProviderAttempt>),
     QuestionChanged,
@@ -964,7 +964,7 @@ pub(crate) enum ForegroundEffectDisposition {
 pub(crate) enum ForegroundJob {
     AdmissionWorkspace(execution::workspace::AdmissionWorkspaceJob),
     ProviderPrepare(execution::admission::ProviderPrepareJob),
-    QuestionCatalog(Box<execution::admission::QuestionModelCatalogJob>),
+    QuestionCatalog(Box<InheritedModelCatalog>),
     Publication(PendingProviderDelivery),
     FailurePublication(PendingProviderDelivery),
     FailureAdmissionEvents(Vec<SessionEvent>),
@@ -11574,8 +11574,9 @@ impl HarnessBroker {
             let result = job.run().await?;
             self.certify_candidate_reconcile(&mut candidate, result)?;
         }
-        let committed = self.commit_configuration_candidate(candidate)?;
-        Ok((committed.value, committed.events))
+        let session = self.commit_configuration_candidate(candidate)?;
+        let event = self.configuration_event(self.observer.publish_client_snapshot(self)?)?;
+        Ok((session, vec![event]))
     }
 
     /// Resolve persisted ownership across primary and child-agent exchanges.
@@ -12586,7 +12587,7 @@ fn preference_for_session(
             model_setting.insert(
                 session.model.clone(),
                 ModelSetting {
-                    reasoning: Some(session.effort.clone()),
+                    reasoning: (session.effort != "default").then(|| session.effort.clone()),
                     context_window: session.context_window.clone(),
                     label,
                 },
@@ -12857,7 +12858,7 @@ fn default_model() -> String {
     "default".into()
 }
 fn default_effort() -> String {
-    "medium".into()
+    "default".into()
 }
 fn default_goal_max_turns() -> u32 {
     20

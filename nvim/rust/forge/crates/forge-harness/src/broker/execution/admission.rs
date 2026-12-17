@@ -230,18 +230,6 @@ impl ForegroundAdmission {
     }
 }
 
-/// Own catalog I/O while the broker remains available to session observers.
-pub(crate) struct QuestionModelCatalogJob {
-    provider: Arc<Provider>,
-    request: ProviderCatalogRequest,
-}
-
-impl QuestionModelCatalogJob {
-    pub(crate) async fn run(self) -> Result<Vec<crate::provider::ProviderModel>> {
-        let context = self.provider.query_context(&self.request).await?;
-        self.provider.model_list(context).await.map_err(Into::into)
-    }
-}
 
 /// Acquire the exact session execution owner without retaining broker state.
 pub(crate) struct ProviderPrepareJob {
@@ -752,8 +740,9 @@ impl HarnessBroker {
                         return Ok(ForegroundAction::Wait);
                     }
                 }
-                if admission.requires_question_catalog(self)? {
-                    let job = self.prepare_question_model_catalog()?;
+                if !self.new_session_model_verified && !self.session.background
+                    || admission.requires_question_catalog(self)? {
+                    let job = self.prepare_model_catalog()?;
                     admission.phase = AdmissionPhase::Catalog;
                     return Ok(ForegroundAction::Effect(ForegroundJob::QuestionCatalog(
                         Box::new(job),
@@ -765,7 +754,7 @@ impl HarnessBroker {
             ForegroundSignal::QuestionCatalog(result)
                 if matches!(admission.phase, AdmissionPhase::TaskCatalog) =>
             {
-                let catalog = result?;
+                let catalog = result?.models.context("provider does not support model selection")?;
                 let (permit, preparation) = admission
                     .task_preparation
                     .as_ref()
@@ -787,8 +776,11 @@ impl HarnessBroker {
                     "unexpected question catalog"
                 );
                 let catalog = result?;
+                if let Some(event) = self.apply_inherited_model_settings(&catalog.inherited, catalog.models.as_deref())? {
+                    admission.events.push(event);
+                }
                 if admission.requires_question_catalog(self)? {
-                    admission.question_catalog = Some(catalog);
+                    admission.question_catalog = Some(catalog.models.context("provider does not support model selection")?);
                 }
                 admission.phase = AdmissionPhase::Prepared;
                 Ok(ForegroundAction::Wait)
@@ -975,13 +967,6 @@ impl HarnessBroker {
         }
     }
 
-    /// Capture the catalog request required by question-model selection.
-    pub(crate) fn prepare_question_model_catalog(&self) -> Result<QuestionModelCatalogJob> {
-        Ok(QuestionModelCatalogJob {
-            provider: self.provider.clone(),
-            request: self.provider_catalog_request()?,
-        })
-    }
 
     /// Capture prompt admission without retaining a broker borrow across external work.
     pub(crate) fn begin_foreground_dispatch(
@@ -1616,7 +1601,7 @@ impl HarnessBroker {
                             self.capability.model_selection,
                             "current provider does not support model selection"
                         );
-                        let job = self.prepare_question_model_catalog()?;
+                        let job = self.prepare_model_catalog()?;
                         admission.phase = AdmissionPhase::TaskCatalog;
                         return Ok(ForegroundAction::Effect(ForegroundJob::QuestionCatalog(
                             Box::new(job),
@@ -2581,8 +2566,13 @@ mod tests {
         )?;
         let requested = dispatch.next().await?;
         assert!(matches!(&requested, ForegroundSignal::AdmissionRequested));
+        let ForegroundAction::Effect(catalog @ ForegroundJob::QuestionCatalog(_)) =
+            broker.step_foreground(&mut dispatch, requested)?
+        else {
+            crate::error::bail!("opening must verify the inherited model before dispatch");
+        };
         assert!(matches!(
-            broker.step_foreground(&mut dispatch, requested)?,
+            broker.step_foreground(&mut dispatch, catalog.run().await?)?,
             ForegroundAction::Wait
         ));
         let prepared = dispatch.next().await?;

@@ -1,6 +1,9 @@
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -10,11 +13,19 @@ use uuid::Uuid;
 
 use super::{
     AdapterContext, AdapterError, CheckAdapter, DiscoverRequest, Discovery, ProcessSpec, RunExit,
-    TestAdapter, TestSelection,
+    TestAdapter, TestItemId, TestSelection,
     events::{JsonLines, TestEvent, TestEventSink},
 };
 
 const REPORTER: &str = include_str!("vitest.mjs");
+
+#[derive(Serialize)]
+#[serde(tag = "type", content = "values", rename_all = "snake_case")]
+enum VitestScope<'a> {
+    Files(&'a [PathBuf]),
+    Filters(&'a [String]),
+    Cases(&'a [TestItemId]),
+}
 
 /// Run a pnpm package's installed Vitest and receive its reporter events over local IPC.
 pub struct VitestAdapter;
@@ -28,6 +39,35 @@ impl VitestAdapter {
         selection: &TestSelection,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
+        let file = file.map(Path::to_owned);
+        self.run_scoped(context, file.as_slice(), &[], selection, events)
+            .await
+    }
+
+    /// Run one selection in the configured package. Resolve all files, case IDs or
+    /// literal full-name substrings before executing any tests.
+    pub async fn run_scoped(
+        &self,
+        context: &AdapterContext<'_>,
+        files: &[PathBuf],
+        filters: &[String],
+        selection: &TestSelection,
+        events: &mut TestEventSink,
+    ) -> Result<RunExit, AdapterError> {
+        if !selection.affected.is_empty() {
+            return Err(AdapterError::Unsupported("Vitest impact selection".into()));
+        }
+        let scope = match (files, filters, selection.ids.as_slice()) {
+            ([], [], []) => None,
+            (_, [], []) => Some(VitestScope::Files(files)),
+            ([], _, []) => Some(VitestScope::Filters(filters)),
+            ([], [], ids) => Some(VitestScope::Cases(ids)),
+            _ => {
+                return Err(AdapterError::Selection(
+                    "select Vitest files, filters or case IDs separately".into(),
+                ));
+            }
+        };
         // Keep the socket path short, independent of the session and worktree paths.
         let directory = tempfile::Builder::new()
             .prefix("fv")
@@ -39,7 +79,7 @@ impl VitestAdapter {
             .map_err(AdapterError::Storage)?;
         let token = Uuid::new_v4();
         let (endpoint, listener) = endpoint_bind(directory.path())?;
-        let mut env = vec![
+        let env = vec![
             ("FORGE_VITEST_ENDPOINT".into(), endpoint),
             ("FORGE_VITEST_TOKEN".into(), token.to_string()),
             (
@@ -48,36 +88,29 @@ impl VitestAdapter {
             ),
             ("VITEST_HEADLESS".into(), "1".into()),
         ];
-        let mut args = vec![
-            "exec".into(),
-            "vitest".into(),
-            "run".into(),
-            "--browser.headless".into(),
-            "--passWithNoTests=false".into(),
-            "--includeTaskLocation".into(),
-            "--reporter=default".into(),
-            format!("--reporter={}", cli_path(&reporter)?),
-        ];
-        if !selection.ids.is_empty() {
+        let args = if let Some(scope) = scope {
             let script = directory.path().join("cases.mjs");
-            let ids = directory.path().join("ids.json");
             tokio::fs::write(&script, include_str!("vitest_cases.mjs"))
                 .await
                 .map_err(AdapterError::Storage)?;
-            let encoded = serde_json::to_vec(&selection.ids)
-                .map_err(|error| AdapterError::source("encode Vitest case selection", error))?;
-            tokio::fs::write(&ids, encoded)
+            let encoded = serde_json::to_vec(&scope)
+                .map_err(|error| AdapterError::source("encode Vitest selection", error))?;
+            tokio::fs::write(directory.path().join("selection.json"), encoded)
                 .await
                 .map_err(AdapterError::Storage)?;
-            env.push(("FORGE_VITEST_FILE".into(), String::new()));
-            args = vec!["exec".into(), "node".into(), path_argument(&script)?];
-        } else if let Some(file) = file {
-            env.push(("FORGE_VITEST_FILE".into(), path_argument(file)?));
-            // Vitest only treats arguments before `--` as positional file filters.
-            args.push(cli_path(file)?);
+            vec!["exec".into(), "node".into(), path_argument(&script)?]
         } else {
-            env.push(("FORGE_VITEST_FILE".into(), String::new()));
-        }
+            vec![
+                "exec".into(),
+                "vitest".into(),
+                "run".into(),
+                "--browser.headless".into(),
+                "--passWithNoTests=false".into(),
+                "--includeTaskLocation".into(),
+                "--reporter=default".into(),
+                format!("--reporter={}", cli_path(&reporter)?),
+            ]
+        };
 
         // Drain regular logs and events concurrently so neither channel can stall the child.
         let mut process = context
@@ -150,9 +183,6 @@ impl TestAdapter for VitestAdapter {
         selection: &TestSelection,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
-        if !selection.affected.is_empty() {
-            return Err(AdapterError::Unsupported("Vitest impact selection".into()));
-        }
         self.run_selected(context, None, selection, events).await
     }
 }

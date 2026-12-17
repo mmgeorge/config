@@ -27,7 +27,7 @@ struct HostProcess {
 
 impl HostProcess {
     fn launch() -> Self {
-        let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        let mut process = tokio::process::Command::new(support::executable())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

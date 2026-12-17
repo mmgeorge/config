@@ -9,7 +9,7 @@ local M = {}
 
 ---@class ForgeModelJump
 ---@field model string
----@field effort string
+---@field effort? string
 ---@field service_tier string
 ---@field context_window? string
 
@@ -43,6 +43,18 @@ function M.load(provider, callback)
   end)
 end
 
+---Keep the stored row intact for compare-and-swap while resolving old default entries.
+---@param models ForgeHarnessModel[]
+---@param entry ForgeModelJump
+---@return ForgeModelJump
+local function resolved_entry(models, entry)
+  if entry.model ~= "default" and entry.effort ~= "default" then return entry end
+  local model = model_options.find(models, entry.model)
+  if not model then return entry end
+  return { model = model.id, effort = model_options.thinking(model, entry.effort),
+    service_tier = entry.service_tier, context_window = entry.context_window }
+end
+
 --- Follow an exact row, falling back to an older row without a saved context.
 ---@param entries ForgeModelJump[]
 ---@param selection ForgeModelJump
@@ -62,20 +74,21 @@ end
 ---Resolve one effort key against the provider list, including speed and context.
 ---@return ForgeModelJump? destination
 ---@return ForgeModelJump? source
-function M.step(model_list, entries, selected, direction, capability, resolved_model)
-  local model = model_options.find(model_list, selected.model == "default" and resolved_model or selected.model)
+function M.step(model_list, entries, selected, direction, capability)
+  local model = model_options.find(model_list, selected.model)
   if not model then return end
   local current = model_options.thinking(model, selected.effort)
   local context = model_options.context_id(model, selected.context_window)
-  local target = M.adjacent(entries, {
+  local resolved = vim.tbl_map(function(entry) return resolved_entry(model_list, entry) end, entries)
+  local target = M.adjacent(resolved, {
     model = model.id, effort = current, service_tier = selected.service_tier, context_window = context,
   }, direction)
   local destination = model
   local effort
   if target then
     local target_model = model_options.find(model_list, target.model)
-    if not target_model or (target.effort ~= "default" and not vim.tbl_contains(target_model.reasoning or {}, target.effort)) then
-      notifications.error(("Unavailable jumplist entry: %s %s"):format(target.model, target.effort), "Harness effort")
+    if not target_model or (target.effort and not vim.tbl_contains(target_model.reasoning or {}, target.effort)) then
+      notifications.error(("Unavailable jumplist entry: %s %s"):format(target.model, target.effort or ""), "Harness effort")
       return
     end
     destination = target_model
@@ -90,7 +103,7 @@ function M.step(model_list, entries, selected, direction, capability, resolved_m
     return
   end
   local destination_context = target_context or model_options.context_id(destination, selected.context_window)
-  if not effort or destination.id == model.id and effort == current and tier == selected.service_tier
+  if not target and not effort or destination.id == model.id and effort == current and tier == selected.service_tier
     and destination_context == context then return end
   if target and not vim.tbl_contains(model_options.speeds(destination, capability), tier) then
     notifications.error(("Model %s no longer supports %s speed"):format(destination.id, tier), "Harness speed")
@@ -139,6 +152,11 @@ function M.open(options)
   local function save(updated, index, preserve_focus)
     if not preserve_focus then field_focus = {} end
     wait_page("Saving jumplist…")
+    for position, entry in ipairs(updated) do
+      local resolved = resolved_entry(options.model_list, entry)
+      -- Stored rows require a level even when the model has no thinking control.
+      if resolved.effort then updated[position] = resolved end
+    end
     rpc.provider_model_jumplist_set(nil, { provider = options.provider, expected = entries, entries = updated }, function(saved, failure)
       if failure then notifications.error(failure, "Model jumplist") end
       if not current() then return end
@@ -245,7 +263,7 @@ function M.open(options)
           add(1)
         elseif current() and result.option then
           picker.close(false)
-          options.on_select(entries[result.option.value])
+          options.on_select(resolved_entry(options.model_list, entries[result.option.value]))
         end
         return false
       end,

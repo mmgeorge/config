@@ -11,7 +11,7 @@ async fn bundled_profile_preserves_unicode_and_recognized_words_while_correcting
     let profile = service
         .initialize(InitializeRequest {
             profile: ProfileId::new("test".into()).unwrap(),
-            terminology: Vec::new(),
+            terminology: vec!["TesstReader".into(), "Wriiter".into()],
             assets: None,
         })
         .await
@@ -44,6 +44,16 @@ async fn bundled_profile_preserves_unicode_and_recognized_words_while_correcting
         ),
         ("Please dont ", "dont", "don't"),
         ("Please i ", "i", "I"),
+        ("testWriter ", "testWriter", "testWriter"),
+        ("Check tesstWriter ", "tesstWriter", "testWriter"),
+        ("testWrtier ", "testWrtier", "testWriter"),
+        ("newTesstWriter.", "newTesstWriter", "newTestWriter"),
+        ("teztWriter ", "teztWriter", "teztWriter"),
+        ("teztWrtier ", "teztWrtier", "teztWrtier"),
+        ("tesstReader ", "tesstReader", "tesstReader"),
+        ("testWriiter ", "testWriiter", "testWriiter"),
+        ("iWriter ", "iWriter", "iWriter"),
+        ("getURL ", "getURL", "getURL"),
     ] {
         let start = context.find(target).unwrap();
         let decision = service
@@ -62,7 +72,13 @@ async fn bundled_profile_preserves_unicode_and_recognized_words_while_correcting
             .unwrap();
         match decision {
             CorrectionDecision::Unchanged { .. } => assert_eq!(target, expected, "{context}"),
-            CorrectionDecision::Replace { replacement, .. } => {
+            CorrectionDecision::Replace {
+                original,
+                replacement,
+                ..
+            } => {
+                assert_ne!(target, expected, "{context}");
+                assert_eq!(original, target, "{context}");
                 assert_eq!(replacement, expected, "{context}")
             }
         }

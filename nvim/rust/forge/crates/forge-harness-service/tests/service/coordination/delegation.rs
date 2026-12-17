@@ -88,7 +88,7 @@ async fn delegating_parent(
             ))
         }
     });
-    providers.session(crate::with_models(native)?);
+    providers.session(native.with_models(vec![forge_test::model("mock-model")]));
     let test = open(Test::new().provider(providers), assignments.len()).await?;
     Ok((test, reports))
 }

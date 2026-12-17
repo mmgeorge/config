@@ -8,7 +8,7 @@ The test machine ran Windows 11 Pro build 26300 on an AMD Ryzen 9 9900X, with Ne
 
 The historical `en-US-bigram-3` model passed all 18 development occurrences. The separate 32-occurrence held-out set corrected 15 of 16 errors and preserved all 16 correct controls, while `You may loose the connection` stayed a missed correction. These small samples did not establish general grammatical accuracy. The [evaluation record](../../rust/forge/crates/forge-spelling/evaluation/README.md) preserves that harness and its outputs.
 
-The current `en-US-bigram-4` model preserves recognized English and configured vocabulary words. Contextual substitutions such as `form` to `from`, `then` to `than`, and `loose` to `lose` are no longer automatic corrections.
+The current `en-US-bigram-6` model preserves recognized English and configured vocabulary words. Contextual substitutions such as `form` to `from`, `then` to `than`, and `loose` to `lose` are no longer automatic corrections.
 
 ## Latency
 

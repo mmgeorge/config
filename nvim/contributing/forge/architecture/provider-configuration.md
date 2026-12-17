@@ -93,6 +93,14 @@ Antigravity sends base instructions through its negotiated `_meta.antigravity.sy
 
 ## Models
 
+Harness resolves model and thinking defaults against the provider catalog before
+submission. `ProviderModel` excludes routing IDs and prefers a concrete default
+over the first eligible entry in catalog order. A saved concrete choice takes
+precedence while available. The picker applies the same rules before sorting
+or pinning rows. A model with no thinking choices needs no level in the native
+request. Child profiles and isolated generation use the same catalog resolution
+while retaining explicit inheritance and lowest-effort policies.
+
 `ProviderModel` carries the identifier, display label, reasoning choices, context-window tiers, vision capability, and description used by the pickers. The editor submits the identifier and displays the provider's label. The first runtime observation replaces the workspace catalog with one from the live binding, and a model or reasoning change refreshes that binding's catalog. The editor retains the last labels while refreshing and gives pending picker requests the new catalog. Global defaults use workspace discovery and expose Thinking when the provider and catalog support it. When catalog discovery fails during configuration, Forge reports the normalized provider reason and keeps the existing settings active.
 
 Antigravity publishes the model catalog in a session response. A workspace query without a live binding launches a disposable process with its own profile, opens a session with an empty MCP list, and reads the catalog without sending a prompt. Forge then collects the session, process, and profile. Claude's discovery process runs with `--no-session-persistence` so it leaves no transcript.

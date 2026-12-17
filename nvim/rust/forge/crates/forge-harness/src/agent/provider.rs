@@ -7,7 +7,7 @@ use super::{
     AgentProfileAccess, AgentSelection, SpawnAccess, SpawnAgentRequest, selection::service_tier,
 };
 use crate::provider::{
-    PromptMode, Provider, ProviderForkRequest, ProviderId, ProviderInput, ProviderLaunch,
+    PromptMode, Provider, ProviderForkRequest, ProviderId, ProviderInput, ProviderLaunch, ProviderModel,
     ProviderRequest, ThreadOwner,
 };
 
@@ -89,19 +89,14 @@ impl AgentProviderFactory {
             value.filter(|value| value.as_str() != "inherit")
         }
         let model = explicit(prompt.model.as_ref()).unwrap_or(&selection.model);
-        let model = if model == "default" {
-            catalog.models.iter().find(|candidate| candidate.is_default)
-        } else {
+        if model != "default" {
             ensure!(
                 catalog.capability.model_selection || *model == selection.model,
                 "this child provider does not support model selection"
             );
-            catalog
-                .models
-                .iter()
-                .find(|candidate| candidate.id == *model)
         }
-        .context("the selected child model is unavailable")?;
+        let model = ProviderModel::resolve_model(&catalog.models, model)
+            .context("the selected child model is unavailable or no concrete model is offered")?;
         let changed = model.id != selection.model;
         let effort = explicit(prompt.effort.as_ref())
             .map(String::as_str)
@@ -130,10 +125,7 @@ impl AgentProviderFactory {
             "the selected context window is unavailable for this child model"
         );
         selection.reasoning_effort = if effort == "default" {
-            model
-                .default_reasoning
-                .clone()
-                .unwrap_or_else(|| effort.to_owned())
+            model.default_effort().unwrap_or(effort).to_owned()
         } else {
             effort.to_owned()
         };
@@ -344,24 +336,18 @@ impl AgentProviderFactory {
         if !selected.inherit_model {
             let provider = &selection.provider;
             let model_list = self.catalog(provider.clone(), root.clone()).await?.models;
-            let model = if selection.model == "default" {
-                model_list
-                    .iter()
-                    .find(|model| model.is_default)
-                    .or_else(|| model_list.first())
-            } else {
-                model_list.iter().find(|model| model.id == selection.model)
-            }
-            .with_context(|| {
-                format!("model {} is not available on {}", selection.model, provider)
-            })?;
+            let model = ProviderModel::resolve_model(&model_list, &selection.model)
+                .with_context(|| {
+                    if selection.model == "default" {
+                        format!("{provider} offers no concrete model")
+                    } else {
+                        format!("model {} is not available on {}", selection.model, provider)
+                    }
+                })?;
             selection.model = model.id.clone();
             selection.service_tier.validate_model(model)?;
             if selection.reasoning_effort == "default" {
-                selection.reasoning_effort = model
-                    .default_reasoning
-                    .clone()
-                    .unwrap_or_else(|| "default".into());
+                selection.reasoning_effort = model.default_effort().unwrap_or("default").into();
             } else {
                 ensure!(
                     model

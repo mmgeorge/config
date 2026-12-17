@@ -47,7 +47,10 @@ function handleRequest({ id, method, params = {} }) {
     case "status.get":
       return reply({ version });
     case "models.list":
-      return reply({ models: [{ id: "auto", name: "Auto", capabilities: {} }] });
+      return reply({ models: [
+        { id: "auto", name: "Auto", capabilities: {} },
+        { id: "smoke-model", name: "Smoke model", capabilities: {} },
+      ] })
     case "mcp.discover":
     case "session.mcp.listConfigured":
       return reply({ servers: [] });

@@ -13,10 +13,10 @@ local model_options = require("forge.views.harness.model_options")
 ---@return ForgeAskModelSelection
 function M.selection(state, model_list)
   local ask, active = state.ask_model or {}, state.session
-  if ask.model then return ask end
-  local id = active.resolved_model or active.model or "default"
-  local model = model_options.find(model_list, id)
-  return { model = model and model.id or id, effort = active.effort, service_tier = active.service_tier }
+  local selected = ask.model and ask or active
+  local model = model_options.find(model_list, selected.model or "default")
+  return { model = model and model.id or selected.model, effort = model_options.thinking(model, selected.effort),
+    service_tier = selected.service_tier }
 end
 
 ---Commit Ask settings for this session's provider.

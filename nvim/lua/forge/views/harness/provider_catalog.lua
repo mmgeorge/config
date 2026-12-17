@@ -1,5 +1,6 @@
 local rpc = require("forge.rpc")
 local session = require("forge.session")
+local model_options = require("forge.views.harness.model_options")
 
 local M = {}
 
@@ -94,17 +95,14 @@ function M.models(force, callback, owner)
     if failure then callback(nil, failure) return end
     local models = vim.deepcopy(value or {})
     local active = state.session or {}
-    local active_model = active.model == "default" and active.resolved_model or active.model
+    local active_model = model_options.find(models, active.model)
     local context_size = active.context_usage and tonumber(active.context_usage.size)
-    local selected = state.session or {}
     for _, model in ipairs(models) do
-      if model.id == selected.model or (selected.model == "default" and model.is_default) then
-        -- The session's own thinking selection, `default` included, outranks a saved preference.
-        if selected.effort then model.selected_reasoning = selected.effort end
-        if selected.context_window ~= nil then model.selected_context_window = selected.context_window end
+      if model == active_model then
+        if active.effort then model.selected_reasoning = model_options.thinking(model, active.effort) end
+        if active.context_window ~= nil then model.selected_context_window = active.context_window end
       end
-      if context_size and context_size > 0
-        and (model.id == active_model or (active_model == "default" and model.is_default)) then
+      if context_size and context_size > 0 and model == active_model then
         local context_id = active.context_window or model.default_context_window or "default"
         ---@type {id: string, token_limit: integer?}?
         local active_context
