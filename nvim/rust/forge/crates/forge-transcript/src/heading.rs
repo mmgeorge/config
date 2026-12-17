@@ -1,6 +1,5 @@
 use std::ops::Range;
 
-use forge_diff::patch::PatchStats;
 use forge_exchange::ExchangeState;
 
 use crate::error::Result;
@@ -25,12 +24,10 @@ pub fn heading_width<'profile>(
     )
 }
 
-/// File changes occupy different positions on exchange and child result rows.
+/// A child result may include its workspace file count.
 pub enum HeadingFiles {
     /// No file tally is available.
     None,
-    /// Workspace line counts beside elapsed time.
-    Workspace(PatchStats),
     /// Child file count after the metrics.
     Agent { changed: u64 },
 }
@@ -192,26 +189,7 @@ pub fn compose_heading(
     finalization_error: Option<&str>,
 ) -> HeadingText {
     let mut text = prefix;
-    let mut spans = Vec::new();
-    if let HeadingFiles::Workspace(changes) = files
-        && changes.file_count > 0
-    {
-        let noun = if changes.file_count == 1 {
-            "file"
-        } else {
-            "files"
-        };
-        text.push_str(&format!(" │ {} {noun} ·", changes.file_count));
-        for (count, capture) in [
-            (format!("+{}", changes.additions), "ForgeAddRange"),
-            (format!("-{}", changes.deletions), "ForgeDeleteRange"),
-        ] {
-            text.push(' ');
-            let start = text.len();
-            text.push_str(&count);
-            spans.push((start..text.len(), capture));
-        }
-    }
+    let spans = Vec::new();
     let mut append = |label: Option<String>| {
         if let Some(label) = label {
             text.push_str(" │ ");

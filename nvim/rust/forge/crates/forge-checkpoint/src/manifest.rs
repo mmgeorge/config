@@ -136,6 +136,24 @@ impl CheckpointRecord {
     /// Select changed paths using content identities without loading whole file contents.
     pub fn changed_paths(&self, other: &Self) -> Result<Vec<String>> {
         let (before, after) = self.resolve_pair(other)?;
+        self.compare_paths(other, &before, &after)
+    }
+
+    /// Compare only retained evidence, independent of the current worktree's attributes.
+    pub fn captured_changes(&self, other: &Self) -> Result<Vec<String>> {
+        let mut before = self.resolved_metadata()?;
+        let mut after = other.resolved_metadata()?;
+        before.retain(|path, _| !other.excluded.contains(path));
+        after.retain(|path, _| !self.excluded.contains(path));
+        self.compare_paths(other, &before, &after)
+    }
+
+    fn compare_paths(
+        &self,
+        other: &Self,
+        before: &ResolvedFileMap,
+        after: &ResolvedFileMap,
+    ) -> Result<Vec<String>> {
         let mut changed = Vec::new();
         for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
             let left = before.get(path);
@@ -250,14 +268,20 @@ impl CheckpointRecord {
         {
             return Ok(None);
         }
+        Ok(self.captured_file(objects, path)?.map(|(_, bytes)| bytes))
+    }
+
+    /// Load a captured mode and working bytes without consulting the live checkout.
+    /// Exclusion means the original is unknown, so it cannot establish a creation.
+    pub fn captured_file(&self, objects: &ObjectStore, path: &str) -> Result<Option<(u32, Vec<u8>)>> {
+        if self.excluded.contains(path) {
+            return Err(crate::CheckpointError::Rejected(format!("excluded checkpoint path: {path}")));
+        }
         if let Some(file) = self.file.iter().find(|file| file.path == path) {
-            return Ok(Some(objects.get(&file.object_id)?));
+            return Ok(Some((file.mode, objects.get(&file.object_id)?)));
         }
         if let Some(source) = self.retained.as_ref().and_then(|r| r.files.get(path)) {
-            return Ok(Some(forge_git::checkpoint::read_blob(
-                self.git_root(),
-                source,
-            )?));
+            return Ok(Some((source.mode, forge_git::checkpoint::read_blob(self.git_root(), source)?)));
         }
         if self.deleted.iter().any(|deleted| deleted == path) {
             return Ok(None);
@@ -268,10 +292,7 @@ impl CheckpointRecord {
             return Ok(None);
         };
         file.checkout = self.checkout.get(path).cloned().unwrap_or_default();
-        Ok(Some(forge_git::checkpoint::read_blob(
-            self.git_root(),
-            &file,
-        )?))
+        Ok(Some((file.mode, forge_git::checkpoint::read_blob(self.git_root(), &file)?)))
     }
 }
 

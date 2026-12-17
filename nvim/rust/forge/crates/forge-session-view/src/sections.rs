@@ -1715,6 +1715,7 @@ fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<Buf
             diff_question_anchor: metadata.diff_question_anchor.clone(),
             diff_question_file: metadata.diff_question_file.clone(),
             source_anchor: metadata.source_anchor.clone(),
+            source_lines: metadata.source_lines.iter().filter(|line| line.row < end.row).cloned().collect(),
             extraction_target: metadata.extraction_target.clone(),
             replacement_target: metadata.replacement_target.clone(),
             status: metadata

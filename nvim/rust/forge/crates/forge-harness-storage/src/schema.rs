@@ -5,8 +5,9 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 const APPLICATION_ID: i64 = 0x464f5247;
 /// SQLite revision within the current state directory.
-pub const REVISION: u32 = 119;
-const AGENT_SUMMARY_REVISION: u32 = 118;
+pub const REVISION: u32 = 120;
+const BEFORE_AGENT_SUMMARY: u32 = 118;
+const BEFORE_EDIT_SUMMARY: u32 = 119;
 const SCHEMA: &str = include_str!("schema.sql");
 const AGENT_SUMMARY_COLUMNS: [&str; 13] = [
     "agent_completed_count",
@@ -23,6 +24,15 @@ const AGENT_SUMMARY_COLUMNS: [&str; 13] = [
     "agent_token_output_count",
     "agent_file_changed_count",
 ];
+const EDIT_SUMMARY_COLUMNS: [&str; 5] = [
+    "edit_file_count INTEGER",
+    "edit_added_line_count INTEGER",
+    "edit_deleted_line_count INTEGER",
+    "edit_object_id TEXT",
+    "edit_comparison TEXT",
+];
+
+type SchemaObjects = BTreeMap<(String, String), String>;
 
 /// Initialize the current history schema and enable WAL for writers.
 pub fn initialize_current(connection: &mut Connection) -> Result<()> {
@@ -83,7 +93,7 @@ pub fn validate_current(connection: &Connection) -> Result<()> {
 /// Report whether a writable open must acquire an exclusive lease before migration.
 pub(super) fn migration_required(connection: &Connection) -> Result<bool> {
     let (application, version) = database_identity(connection)?;
-    if version == i64::from(AGENT_SUMMARY_REVISION) {
+    if migration_input(version).is_some() {
         ensure!(
             application == APPLICATION_ID,
             "Harness database has incompatible application ID {application:#x}"
@@ -93,7 +103,7 @@ pub(super) fn migration_required(connection: &Connection) -> Result<bool> {
     Ok(false)
 }
 
-/// Upgrade the one explicitly supported prior revision inside its state lease.
+/// Upgrade a validated prior revision inside its exclusive state lease.
 pub(super) fn migrate_current(connection: &mut Connection) -> Result<()> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -103,13 +113,10 @@ pub(super) fn migrate_current(connection: &mut Connection) -> Result<()> {
         application == APPLICATION_ID,
         "Harness database has incompatible application ID {application:#x}"
     );
-    ensure!(
-        version == i64::from(AGENT_SUMMARY_REVISION),
-        "Harness database schema revision changed before migration"
-    );
-    validate_objects(&transaction, AGENT_SUMMARY_REVISION)?;
-
-    add_agent_summary_columns(&transaction)?;
+    let revision = migration_input(version)
+        .context("Harness database schema revision changed before migration")?;
+    validate_objects(&transaction, revision)?;
+    upgrade_summary(&transaction, revision, REVISION)?;
     transaction.pragma_update(None, "user_version", REVISION)?;
     validate_current(&transaction)?;
     let mut violations = transaction.prepare("PRAGMA foreign_key_check")?;
@@ -123,98 +130,88 @@ pub(super) fn migrate_current(connection: &mut Connection) -> Result<()> {
         .context("commit Harness history schema migration")
 }
 
-/// Compile the canonical schema objects for one supported revision once per process.
-fn canonical_objects(revision: u32) -> &'static SchemaObjects {
-    if revision == AGENT_SUMMARY_REVISION {
-        return canonical_agent_summary_input_objects();
+fn migration_input(version: i64) -> Option<u32> {
+    u32::try_from(version)
+        .ok()
+        .filter(|revision| matches!(*revision, BEFORE_AGENT_SUMMARY | BEFORE_EDIT_SUMMARY))
+}
+
+fn upgrade_summary(connection: &Connection, from: u32, to: u32) -> rusqlite::Result<()> {
+    if from == BEFORE_AGENT_SUMMARY && to > BEFORE_AGENT_SUMMARY {
+        for column in AGENT_SUMMARY_COLUMNS {
+            connection.execute_batch(&format!(
+                "ALTER TABLE exchange_summary ADD COLUMN {column} INTEGER"
+            ))?;
+        }
     }
-    canonical_current_objects()
-}
-
-fn canonical_current_objects() -> &'static SchemaObjects {
-    static CURRENT_SCHEMA: OnceLock<SchemaObjects> = OnceLock::new();
-    CURRENT_SCHEMA.get_or_init(|| compile_schema_objects(SCHEMA))
-}
-
-fn canonical_agent_summary_input_objects() -> &'static SchemaObjects {
-    static PREVIOUS_SCHEMA: OnceLock<SchemaObjects> = OnceLock::new();
-    PREVIOUS_SCHEMA.get_or_init(|| compile_schema_objects(legacy_schema()))
-}
-
-fn canonical_agent_summary_migrated_objects() -> &'static SchemaObjects {
-    static MIGRATED_SCHEMA: OnceLock<SchemaObjects> = OnceLock::new();
-    MIGRATED_SCHEMA.get_or_init(|| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "compile the migrated canonical schema without opening user state"
-        )]
-        let reference = Connection::open_in_memory().expect("open in-memory schema reference");
-        reference
-            .execute_batch(legacy_schema())
-            .expect("compile prior Harness schema");
-        add_agent_summary_columns(&reference).expect("append canonical agent summary columns");
-        schema_objects(&reference).expect("read migrated canonical Harness schema")
-    })
-}
-
-fn legacy_schema() -> &'static str {
-    static LEGACY_SCHEMA: OnceLock<String> = OnceLock::new();
-    LEGACY_SCHEMA
-        .get_or_init(|| {
-            let mut schema = String::with_capacity(SCHEMA.len());
-            let mut removed = [false; AGENT_SUMMARY_COLUMNS.len()];
-            for line in SCHEMA.split_inclusive('\n') {
-                let definition = line.trim();
-                let column = AGENT_SUMMARY_COLUMNS
-                    .iter()
-                    .position(|column| definition.strip_prefix(*column) == Some(" INTEGER,"));
-                if let Some(index) = column {
-                    assert!(!removed[index], "duplicate agent summary column");
-                    removed[index] = true;
-                } else {
-                    schema.push_str(line);
-                }
-            }
-            assert!(
-                removed.into_iter().all(|removed| removed),
-                "current schema is missing an agent summary column"
-            );
-            schema
-        })
-        .as_str()
-}
-
-fn add_agent_summary_columns(connection: &Connection) -> rusqlite::Result<()> {
-    for column in AGENT_SUMMARY_COLUMNS {
-        connection.execute_batch(&format!(
-            "ALTER TABLE exchange_summary ADD COLUMN {column} INTEGER;"
-        ))?;
+    if from <= BEFORE_EDIT_SUMMARY && to > BEFORE_EDIT_SUMMARY {
+        for column in EDIT_SUMMARY_COLUMNS {
+            connection.execute_batch(&format!(
+                "ALTER TABLE exchange_summary ADD COLUMN {column}"
+            ))?;
+        }
     }
     Ok(())
 }
 
-fn compile_schema_objects(schema: &str) -> SchemaObjects {
+/// SQLite appends columns before table constraints with different whitespace than
+/// the fresh schema. Accept only layouts produced by an actual supported upgrade.
+fn canonical_objects(revision: u32) -> &'static [SchemaObjects] {
+    static ORIGINAL: OnceLock<Vec<SchemaObjects>> = OnceLock::new();
+    static AGENT: OnceLock<Vec<SchemaObjects>> = OnceLock::new();
+    static CURRENT: OnceLock<Vec<SchemaObjects>> = OnceLock::new();
+    let layouts = match revision {
+        BEFORE_AGENT_SUMMARY => &ORIGINAL,
+        BEFORE_EDIT_SUMMARY => &AGENT,
+        REVISION => &CURRENT,
+        _ => unreachable!("only validated revisions have a canonical schema"),
+    };
+    layouts.get_or_init(|| {
+        [REVISION, BEFORE_EDIT_SUMMARY, BEFORE_AGENT_SUMMARY]
+            .into_iter()
+            .filter(|original| *original <= revision)
+            .map(|original| compile_schema_objects(original, revision))
+            .collect()
+    })
+}
+
+fn compile_schema_objects(original: u32, revision: u32) -> SchemaObjects {
     #[expect(
         clippy::disallowed_methods,
         reason = "compile canonical DDL without opening user state"
     )]
     let reference = Connection::open_in_memory().expect("open in-memory schema reference");
-    reference
-        .execute_batch(schema)
-        .expect("compile canonical Harness schema");
+    let mut schema = String::with_capacity(SCHEMA.len());
+    for line in SCHEMA.split_inclusive('\n') {
+        let definition = line.trim();
+        if original == BEFORE_AGENT_SUMMARY
+            && definition.strip_suffix(" INTEGER,").is_some_and(|name| AGENT_SUMMARY_COLUMNS.contains(&name))
+        {
+            continue;
+        }
+        if original <= BEFORE_EDIT_SUMMARY
+            && definition.strip_suffix(',').is_some_and(|column| EDIT_SUMMARY_COLUMNS.contains(&column))
+        {
+            continue;
+        }
+        schema.push_str(line);
+    }
+    reference.execute_batch(&schema).expect("compile canonical Harness schema");
+    upgrade_summary(&reference, original, revision).expect("compile migrated summary layout");
     schema_objects(&reference).expect("read compiled Harness schema")
 }
 
 /// Compare SQL definitions rather than accepting a matching marker alone.
 fn validate_objects(connection: &Connection, version: u32) -> Result<()> {
-    let expected = canonical_objects(version);
+    let layouts = canonical_objects(version);
+    let expected = &layouts[0];
     let actual = schema_objects(connection)?;
-    let migrated = (version == REVISION).then(canonical_agent_summary_migrated_objects);
     let remediation = " Clear this state version with ForgeHistoryClear";
-    for (object, definition) in expected.iter().rev() {
+    for object in expected.keys().rev() {
         ensure!(
-            actual.get(object) == Some(definition)
-                || migrated.is_some_and(|migrated| migrated.get(object) == actual.get(object)),
+            actual.get(object).is_some_and(|definition| {
+                layouts.iter().any(|layout| layout.get(object) == Some(definition))
+            }),
             "Harness database schema {version} is incompatible. Required {} {} is missing or differs.{remediation}",
             object.0,
             object.1
@@ -230,8 +227,6 @@ fn validate_objects(connection: &Connection, version: u32) -> Result<()> {
     }
     Ok(())
 }
-
-type SchemaObjects = BTreeMap<(String, String), String>;
 
 /// Read history's application and revision markers without writing them.
 fn database_identity(connection: &Connection) -> Result<(i64, i64)> {

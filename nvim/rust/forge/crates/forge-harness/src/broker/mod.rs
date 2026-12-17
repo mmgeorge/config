@@ -12,6 +12,7 @@ mod acceptance;
 pub(crate) use acceptance::{PlanExecutionPreparation, ValidatedPlanExecution};
 
 mod checkpoint_settlement;
+mod reported_edits;
 pub(crate) use checkpoint_settlement::FinalCheckpointCommit;
 pub(crate) mod compaction;
 mod configuration;
@@ -387,6 +388,7 @@ pub(crate) enum AppliedProviderEvent {
 
 /// Own ordered presentation delivery independently of mutable broker state.
 pub(crate) struct PendingProviderDelivery {
+    edits: Option<reported_edits::EditPublication>,
     sink: Option<publication::SessionUpdateSink>,
     updates: Vec<SessionUpdate>,
     events: Vec<SessionEvent>,
@@ -394,7 +396,17 @@ pub(crate) struct PendingProviderDelivery {
 
 impl PendingProviderDelivery {
     /// Deliver queued updates in order and collect events for non-streaming callers.
-    pub(crate) async fn deliver(self) -> Result<Vec<SessionEvent>> {
+    pub(crate) async fn deliver(mut self) -> Result<Vec<SessionEvent>> {
+        if let Some(publication) = self.edits.take()
+            && let Some(patch) = publication.project().await?
+            && !patch.is_empty()
+        {
+            let update = SessionUpdate::DocumentChanged { patch };
+            if self.sink.is_none() {
+                self.events.push(publication::encode_session_event(&publication.session_id, &update)?);
+            }
+            self.updates.push(update);
+        }
         if let Some(sink) = self.sink {
             for update in self.updates {
                 sink.send_wait(update).await?;
@@ -2437,6 +2449,7 @@ pub struct HarnessBroker {
     checkpoint: Option<GitCheckpoint>,
     /// Keep the active exchange's committed baseline for its closing comparison.
     resident_workspace_baseline: Option<Arc<crate::checkpoint::CheckpointRecord>>,
+    reported_edits: Option<reported_edits::RootEdits>,
     /// Keep the current Goal observation or Implement baseline across its exchanges.
     resident_task_checkpoint: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     /// Keep the acknowledged Stop until its child work and workspace boundary settle.
@@ -3170,6 +3183,7 @@ impl HarnessBroker {
             clock,
             exchange_runtime: None,
             resident_workspace_baseline: None,
+            reported_edits: None,
             resident_task_checkpoint,
             stopped_exchange: None,
             recorded_plan_approval: None,
@@ -5819,6 +5833,7 @@ impl HarnessBroker {
             self.agent_exchange_catalog.retain(followup);
         }
         for change in &exchange.host_file_changes {
+            self.observe_host_edit(change);
             change.recorded()?;
         }
         let saved_parents = std::iter::once(task.parent_exchange_id.as_str())
@@ -6730,6 +6745,7 @@ impl HarnessBroker {
     /// Start checkpoint acquisition and tool gating without awaiting the worker.
     fn begin_exchange_runtime(&mut self, interaction: &mut Exchange, now_ms: i64) -> Result<()> {
         self.require_restore_recovered()?;
+        self.reported_edits = Some(reported_edits::RootEdits::open(interaction));
         let tool_gate = self
             .checkpoint
             .as_ref()
@@ -6878,6 +6894,9 @@ impl HarnessBroker {
 
     fn resume_exchange_runtime(&mut self, interaction: &Exchange) -> Result<()> {
         self.require_restore_recovered()?;
+        if self.reported_edits.as_ref().is_some_and(|edits| edits.owner != interaction.id) {
+            self.reported_edits = None;
+        }
         self.exchange_runtime = Some(ExchangeRuntime {
             access_label: None,
             task_permit: self
@@ -7069,6 +7088,7 @@ impl HarnessBroker {
             interaction.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
                 self.store.save_event_exchange_close(closed)
             })?;
+            self.reported_edits.take();
             self.resident_workspace_baseline.take();
             self.remember_following_usage(interaction);
             Ok(None)
@@ -8873,6 +8893,9 @@ impl HarnessBroker {
             }
         }
         Ok(PendingProviderDelivery {
+            edits: self.reported_edits.as_ref().and_then(|edits| {
+                edits.publication(&self.session.id, &self.presentation)
+            }),
             sink: self.event_sink.clone(),
             updates,
             events,

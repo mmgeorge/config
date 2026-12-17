@@ -177,6 +177,14 @@ fn mark_history<Workflow: WorkflowObjects>(
     )]
     let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     crate::schema::validate_current(&connection)?;
+    // Forks keep the ancestor's summary through the exchange retention graph.
+    // The net patch is a single object. Its endpoint digests are comparison facts.
+    visit_text(
+        &connection,
+        "SELECT edit_object_id FROM exchange_summary WHERE edit_object_id IS NOT NULL",
+        check,
+        |key, _| marks.add(&key),
+    )?;
     let mut artifacts = connection.prepare("SELECT storage_kind, object_key FROM artifact")?;
     let mut rows = artifacts.query([])?;
     while let Some(row) = rows.next()? {

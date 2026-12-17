@@ -459,6 +459,30 @@ fn deny_event_replay(store: &SqliteStore) -> Result<()> {
     Ok(())
 }
 
+/// Collapsed edits are usable when the referenced patch object is missing.
+#[test]
+fn saved_edits_heading_needs_only_its_summary() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    store.connection.execute(
+        "UPDATE exchange_summary SET edit_file_count=2, edit_added_line_count=4,
+            edit_deleted_line_count=1, edit_comparison='incomplete', edit_object_id=?1
+         WHERE exchange_id=1",
+        ["0".repeat(64)],
+    )?;
+    deny_event_replay(&store)?;
+    // Inspect the interactive transcript. The read-only preview removes empty fold ranges.
+    let saved = store
+        .indexed_transcript_summaries_with_usage("session", &WidthProfile::default(), SHOWN)?
+        .context("missing saved transcript")?;
+    let blocks = saved.entries.iter().flat_map(|entry| &entry.entry.block);
+    let heading = blocks.clone().find(|block| block.id.0 == "1:results:edits")
+        .context("missing net edits heading")?;
+    assert!(heading.text.rows().any(|row| row.contains("Edits · 2 files +4 -1 · incomplete")));
+    assert!(heading.metadata.fold.iter().any(|fold| fold.closed));
+    assert!(!blocks.into_iter().any(|block| block.id.0 == "2:results:edits"));
+    Ok(())
+}
+
 /// Addressed body pages and stream focus use the owner and offset without replay.
 #[test]
 fn saved_focus_and_compaction_pages_use_their_indexed_owner() -> Result<()> {

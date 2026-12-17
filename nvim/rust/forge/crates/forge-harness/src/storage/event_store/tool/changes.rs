@@ -11,7 +11,7 @@ use super::super::{
     notice::NoticeKind, projection::display,
 };
 
-/// Pin the reported patch of one displayed operation.
+/// Pin an individual operation or the reconstructed edits of one visible exchange.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexedFileChanges {
     session_id: String,
@@ -20,6 +20,10 @@ pub struct IndexedFileChanges {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ChangeAddress {
+    Reported {
+        exchange_id: i64,
+        object_id: String,
+    },
     SavedHost {
         notice_id: i64,
         artifact_id: ArtifactId,
@@ -28,6 +32,18 @@ enum ChangeAddress {
 }
 
 impl IndexedFileChanges {
+    /// Bind an immutable net patch to the session currently displaying it.
+    pub(in crate::storage::event_store) fn reported(
+        session_id: &str,
+        exchange_id: i64,
+        object_id: String,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            address: ChangeAddress::Reported { exchange_id, object_id },
+        }
+    }
+
     /// Pin host operations from a visible display record or fork snapshot.
     pub(in crate::storage::event_store) fn saved_host(
         session_id: &str,
@@ -60,6 +76,28 @@ impl IndexedFileChanges {
         let history = crate::storage::database::HistoryConnection::read_only(root)?;
         let snapshot = history.unchecked_transaction()?;
         let changes = match &self.address {
+            ChangeAddress::Reported { exchange_id, object_id } => {
+                use forge_exchange::change::replay::EditRecord;
+                use forge_harness_storage::{fork_lineage, projection::exchange};
+
+                let inherited = fork_lineage::inherited_exchange_ids(&snapshot, &self.session_id)?;
+                let owner = exchange::saved_exchange(&snapshot, &self.session_id, *exchange_id, &inherited)?
+                    .context("reported edits are no longer visible")?;
+                crate::error::ensure!(
+                    owner.summary.edit_object_id.as_ref() == Some(object_id),
+                    "reported edits changed since the heading was loaded"
+                );
+                let objects = crate::storage::objects::open(root)?;
+                let bytes = objects.get(object_id)?;
+                let record: EditRecord = serde_json::from_slice(&bytes)?;
+                crate::error::ensure!(
+                    record.exchange_id == exchange_id.to_string()
+                        && owner.summary.file_checkpoint_before_id.as_ref() == Some(&record.baseline_id),
+                    "reported edits do not belong to the selected exchange and baseline"
+                );
+                snapshot.commit()?;
+                return Ok(record.patch);
+            }
             ChangeAddress::SavedTool(id) => changes::saved(&snapshot, &self.session_id, *id)?,
             ChangeAddress::SavedHost {
                 notice_id,

@@ -1,0 +1,8 @@
+[
+  { "row": 3, "path": "old.txt", "line": 8, "bytes": 4 },
+  { "row": 4, "path": "file.txt", "line": 7, "bytes": 8 },
+  { "row": 5, "path": "file.txt", "line": 8, "bytes": 1, "context": [
+    { "line": 7, "text": "\tgreen  " }, { "line": 9, "text": "tail" }
+  ] },
+  { "row": 6, "path": "file.txt", "line": 9, "bytes": 4 }
+]

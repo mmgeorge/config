@@ -34,6 +34,7 @@ use forge_transcript::heading;
 use heading::{exchange_lifecycle_label, history_prefix};
 mod message;
 pub(super) mod tool;
+pub(crate) mod workspace;
 
 use forge_exchange::checks::facts::CheckRunFacts;
 use forge_transcript::tool_group::{refresh_retained_tool_labels, refresh_tool_group_heading};
@@ -210,23 +211,6 @@ impl ProjectedEntry {
         )
     }
 
-    /// Retain the Edits heading and defer its saved checkpoint sources until expansion.
-    pub(crate) fn retained_edits(
-        width: &WidthProfile,
-        exchange_id: &str,
-        stats: forge_diff::patch::PatchStats,
-        source: crate::storage::IndexedCheckpointDiff,
-    ) -> Result<Self> {
-        Self::retained_patch(
-            width,
-            exchange_id,
-            format!("{exchange_id}:results:changes"),
-            "Edits",
-            "file",
-            stats,
-            TranscriptAction::CheckpointDiff { source },
-        )
-    }
 
     /// Retain the native file-change summary and defer its reported operations.
     pub(crate) fn retained_file_changes(
@@ -494,7 +478,7 @@ impl ProjectedEntry {
 
     pub(super) fn require_workspace_preview(&self) -> Result<()> {
         if let Some(error) = &self.workspace_error {
-            crate::error::bail!("Edits preview failed, retaining the previous document: {error}");
+            crate::error::bail!("Checkpoint preview failed, retaining the previous document: {error}");
         }
         Ok(())
     }
@@ -927,7 +911,6 @@ pub(super) fn file_change_blocks(
             super::changes::ChangeTree {
                 block: vec![block],
                 action: HashMap::new(),
-                preview_error: None,
             }
         }
         ToolState::Completed if !tool.failed => {
@@ -2400,7 +2383,7 @@ impl<'profile> TimelineRenderer<'profile> {
         {
             self.literal(&format!("{identity}:failure"), diagnostic, None)?;
         }
-        self.workspace_changes(&format!("{identity}:changes"), section)?;
+        self.workspace_changes(section)?;
         self.check_group(&identity, checks.into_iter())
     }
 
@@ -3417,34 +3400,44 @@ impl<'profile> TimelineRenderer<'profile> {
         Ok(())
     }
 
-    fn workspace_changes(
-        &mut self,
-        identity: &str,
-        section: ConversationSection<'_>,
-    ) -> Result<()> {
+    fn workspace_changes(&mut self, section: ConversationSection<'_>) -> Result<()> {
         use crate::exchange::ExchangeChangeResult;
-        match section.change_result() {
-            ExchangeChangeResult::NotStarted | ExchangeChangeResult::Delegated => Ok(()),
-            ExchangeChangeResult::Captured(comparison) => {
-                self.workspace_comparison(identity, comparison, "")
+        use workspace::Checkpoint;
+
+        let edits = section.exchange.metrics.edit_view();
+        let previous;
+        let checkpoint = match section.change_result() {
+            ExchangeChangeResult::Delegated => return Ok(()),
+            ExchangeChangeResult::NotStarted
+            | ExchangeChangeResult::Pending { previous: None } => Checkpoint::Absent,
+            ExchangeChangeResult::Captured(comparison) => self.workspace_comparison(comparison, ""),
+            ExchangeChangeResult::Pending { previous: Some(comparison) } => {
+                self.workspace_comparison(comparison, " · previous capture · pending")
             }
-            ExchangeChangeResult::Pending {
-                previous: Some(comparison),
-            } => self.workspace_comparison(identity, comparison, " · previous capture · pending"),
-            ExchangeChangeResult::Pending { previous: None } => Ok(()),
-            ExchangeChangeResult::Unavailable {
-                previous: Some(comparison),
-                reason,
-            } => self.workspace_comparison(
-                identity,
-                comparison,
-                &format!(" · previous capture · unavailable: {reason}"),
-            ),
-            ExchangeChangeResult::Unavailable {
-                previous: None,
-                reason,
-            } => self.literal(identity, &format!("◇ Edits unavailable: {reason}"), None),
+            ExchangeChangeResult::Unavailable { previous: Some(comparison), reason } => {
+                previous = format!(" · previous capture · unavailable: {reason}");
+                self.workspace_comparison(comparison, &previous)
+            }
+            ExchangeChangeResult::Unavailable { previous: None, .. }
+                if section.exchange.checkpoint_before.is_none()
+                    && section.exchange.checkpoint_after.is_none()
+                    && section.finalization_error().is_none() =>
+            {
+                Checkpoint::Absent
+            }
+            ExchangeChangeResult::Unavailable { previous: None, reason } => {
+                Checkpoint::Unavailable(reason)
+            }
+        };
+        for row in workspace::rows(
+            &TranscriptRenderer::new(self.content_width())?,
+            &section.id(),
+            edits.as_deref().map(workspace::Edits::resident),
+            checkpoint,
+        )? {
+            self.push_change_tree(row)?;
         }
+        Ok(())
     }
 
     /// Keep each committed host callback's diff stable before and after native transcript admission.
@@ -3463,58 +3456,35 @@ impl<'profile> TimelineRenderer<'profile> {
         Ok(())
     }
 
-    fn workspace_comparison(
+    fn workspace_comparison<'a>(
         &mut self,
-        identity: &str,
         comparison: crate::exchange::CheckpointComparison<'_>,
-        suffix: &str,
-    ) -> Result<()> {
-        if comparison.text().is_empty() {
-            return Ok(());
-        }
-        let mut tree = super::changes::ChangeTree::render(
-            &TranscriptRenderer::new(self.content_width())?,
-            identity,
-            "Edits",
+        suffix: &'a str,
+    ) -> workspace::Checkpoint<'a> {
+        use forge_diff::patch::UnifiedPatch;
+        let parsed = UnifiedPatch::parse(comparison.text())
+            .map_err(|error| error.to_string())
+            .and_then(|patch| patch.display().map_err(|error| error.to_string()));
+        let stats = match parsed {
+            Ok(patch) => patch.stats(),
+            Err(error) => {
+                self.workspace_error.get_or_insert(error);
+                return workspace::Checkpoint::Unavailable("invalid captured patch");
+            }
+        };
+        workspace::Checkpoint::Captured {
+            stats,
             suffix,
-            comparison.text(),
-            None,
-            None,
-        )?;
-        if let Some(error) = tree.preview_error {
-            self.workspace_error.get_or_insert(error);
-        }
-        if tree.block.is_empty() {
-            let error = "saved comparison has no file sections";
-            self.workspace_error.get_or_insert(error.into());
-            return self.literal(
-                identity,
-                &format!("◇ Edits: preview unavailable ({error}){suffix}"),
-                Some(TranscriptAction::Diff {
-                    text: comparison.text().into(),
-                    syntax: false,
-                    checkpoint: Some(SavedCheckpoint {
-                        session_id: comparison.session_id.into(),
-                        before: comparison.before.into(),
-                        after: comparison.after.into(),
-                    }),
-                }),
-            );
-        }
-        for action in tree.action.values_mut() {
-            if let TranscriptAction::Diff { checkpoint, .. } = action {
-                *checkpoint = Some(SavedCheckpoint {
+            action: TranscriptAction::Diff {
+                text: comparison.text().into(),
+                syntax: false,
+                checkpoint: Some(SavedCheckpoint {
                     session_id: comparison.session_id.into(),
                     before: comparison.before.into(),
                     after: comparison.after.into(),
-                });
-            }
+                }),
+            },
         }
-        self.action.extend(tree.action);
-        for block in tree.block {
-            self.push(block)?;
-        }
-        Ok(())
     }
 
     fn file_change_group(
@@ -4023,7 +3993,6 @@ pub(super) struct ExchangeHeading {
     pub(super) next_order: usize,
     activity: &'static str,
     compaction: Option<(i64, Option<i64>)>,
-    changes: forge_diff::patch::PatchStats,
     clock_sensitive_fold: bool,
     pub(super) current_file_change: Option<FileChangeTail>,
 }
@@ -4063,7 +4032,6 @@ impl ExchangeHeading {
             next_order: 0,
             activity,
             compaction,
-            changes: crate::exchange::ProviderChangeIndex::workspace_stats(section),
             clock_sensitive_fold: false,
             current_file_change: None,
         }
@@ -4119,17 +4087,6 @@ impl ExchangeHeading {
         self.clock_sensitive_fold = false;
     }
 
-    pub(super) fn refresh_file_change(
-        &mut self,
-        section: ConversationSection<'_>,
-        previous: &BufferBlock,
-        width: &WidthProfile,
-        now_ms: i64,
-        heading_display: HeadingDisplay,
-    ) -> Result<BufferBlock> {
-        self.changes = crate::exchange::ProviderChangeIndex::workspace_stats(section);
-        self.refresh(section, previous, width, now_ms, heading_display)
-    }
 
     /// Change the activity label while retaining the presentation's heading facts.
     pub(super) fn refresh_activity(
@@ -4318,7 +4275,7 @@ fn render_exchange_activity_heading(
     let heading = compose_heading(
         prefix,
         &measurements,
-        HeadingFiles::Workspace(facts.changes),
+        HeadingFiles::None,
         heading_display,
         frame.finalization_error,
     );

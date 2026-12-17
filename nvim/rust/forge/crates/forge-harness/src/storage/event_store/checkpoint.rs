@@ -4,6 +4,21 @@ pub(in crate::storage) use forge_harness_storage::checkpoint::{
     ClosingCapture, capture_final, capture_initial, load_for_exchange,
 };
 use serde::{Deserialize, Serialize};
+
+impl crate::storage::SqliteStore {
+    /// A missing or unreadable summary leaves the preview unverified. Checkpoint
+    /// availability and restore permissions are checked independently.
+    pub(crate) fn rollback_edit_summary(
+        &self,
+        session_id: &str,
+        exchange_id: &str,
+    ) -> Option<forge_harness_storage::exchange_summary::record::CompletedExchangeSummary> {
+        let id = super::admission::row_id(exchange_id).ok()?;
+        forge_harness_storage::exchange_summary::saved(&self.connection, session_id, id)
+            .ok()
+            .flatten()
+    }
+}
 #[cfg(test)]
 use {
     super::exchange::{ExchangeFixture as _, ExchangeOwner},

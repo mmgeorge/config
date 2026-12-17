@@ -4,6 +4,9 @@ use crate::checkpoint::{CheckpointRecord, RestoreJournal, RestorePreview, Runnin
 use crate::exchange::rollback::{
     PreparedRollbackToken, RollbackCommand, RollbackFailure, RollbackOutcome,
 };
+use forge_harness_storage::exchange_summary::record::CompletedExchangeSummary;
+
+mod edit_range;
 
 /// Own immutable restore inputs and the native conversation rewind across asynchronous work.
 pub(crate) struct RollbackEffect {
@@ -19,6 +22,7 @@ struct RollbackPreparation {
     expected: CheckpointRecord,
     target: CheckpointRecord,
     exchanges: Vec<String>,
+    summaries: Vec<Option<CompletedExchangeSummary>>,
 }
 
 enum RollbackWork {
@@ -63,6 +67,7 @@ impl RollbackEffect {
                         expected,
                         target,
                         exchanges,
+                        summaries,
                     } = *preparation;
                     let objects = self.objects.clone();
                     let preview = tokio::task::spawn_blocking(move || {
@@ -72,6 +77,7 @@ impl RollbackEffect {
                                     preparation_failure("preparing the restore preview", &error)
                                 })?;
                         preview.exchange_ids = exchanges;
+                        edit_range::warn(&mut preview, &objects, &target, &expected, summaries);
                         preview.save(&objects).map_err(|error| {
                             preparation_failure("saving the restore preview", &error)
                         })?;
@@ -262,6 +268,11 @@ impl HarnessBroker {
                     return Err(RollbackFailure::PreparationFailed);
                 };
                 RollbackWork::Prepare(Box::new(RollbackPreparation {
+                    summaries: history[position..]
+                        .iter()
+                        .filter(|exchange| exchange.disposition() == crate::exchange::HistoryDisposition::Current)
+                        .map(|exchange| self.store.rollback_edit_summary(&self.session.id, &exchange.id))
+                        .collect(),
                     workspace: workspace.clone(),
                     expected,
                     target,

@@ -212,6 +212,117 @@ async fn latest_commentary_gives_way_to_the_streaming_answer() -> Result<()> {
 }
 
 #[tokio::test]
+async fn edits_without_a_git_baseline_remain_incomplete_after_reopen() -> Result<()> {
+    use forge_test::provider::step::write_file;
+
+    let mut test = Test::new().await?;
+    let state = test.state.clone();
+    let session = test.session.clone();
+    let path = state.path().join("notes.txt");
+    test.client.rpc(
+        Some(&session),
+        ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
+    ).await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    test.provider().turn([write_file(&path, "updated\n"), response("Done")]).await?;
+    let submission = test.submit("Create notes").await?;
+    test.settled(&submission).await?;
+    test.wait_idle().await?;
+    let verify = |frame: &BufferSnapshot| {
+        let visible = text(frame);
+        assert!(visible.contains("Edits · incomplete"), "{visible}");
+        assert!(!visible.contains("Checkpoint"), "{visible}");
+    };
+    verify(&transcript.snapshot().await?);
+    test.shutdown().await?;
+    let resumed = Test::new().state(state).resume(session).await?;
+    let transcript = Transcript::open(&resumed, Default::default()).await?;
+    verify(&transcript.snapshot().await?);
+    resumed.shutdown().await
+}
+
+#[tokio::test]
+async fn edits_stream_net_changes_and_reopen_beside_matching_checkpoint() -> Result<()> {
+    verify_edit_results(false).await
+}
+
+#[tokio::test]
+async fn edits_and_checkpoint_keep_distinct_contents_with_identical_counts() -> Result<()> {
+    verify_edit_results(true).await
+}
+
+async fn verify_edit_results(external_write: bool) -> Result<()> {
+    use forge_test::prelude::TestState;
+    use forge_test::provider::step::write_file;
+
+    let root = forge_test_support::git_repository();
+    std::fs::create_dir_all(root.path().join(".git/info"))?;
+    std::fs::write(root.path().join(".git/info/exclude"), "/data/\n/.forge.json\n")?;
+    let path = root.path().join("notes.txt");
+    std::fs::write(&path, "original\n")?;
+    forge_git::test_support::stage_and_commit(root.path(), &["notes.txt"], "Original");
+    let state = TestState::from(root);
+    let mut test = Test::new().state(state.clone()).await?;
+    test.client.rpc(
+        Some(&test.session),
+        ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
+    ).await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    test.provider().turn([
+        commentary("Editing notes"),
+        write_file(&path, "intermediate\nsecond line\n"),
+        barrier("first-edit"),
+        write_file(&path, "reported\n"),
+        barrier("last-edit"),
+        response("Finished"),
+    ]).await?;
+    let submission = test.submit("Update notes").await?;
+    for (barrier, totals) in [
+        ("first-edit", "Edits · 1 file +2 -1"),
+        ("last-edit", "Edits · 1 file +1 -1"),
+    ] {
+        test.client.wait(&test.session, barrier).await?;
+        loop {
+            let visible = text(&transcript.snapshot().await?);
+            if let Some(position) = visible.find(totals) {
+                assert!(position < visible.find("Editing notes").context("missing latest commentary")?, "{visible}");
+                assert!(!visible.contains("Checkpoint ·"), "{visible}");
+                let heading = visible.lines().find(|line| line.contains("Thinking")).context("missing thinking heading")?;
+                assert!(!heading.contains("file"), "{visible}");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        if external_write && barrier == "last-edit" {
+            std::fs::write(&path, "external\n")?;
+        }
+        test.client.release(&test.session, barrier).await?;
+    }
+    test.settled(&submission).await?;
+    test.wait_idle().await?;
+    let checkpoint = if external_write { "Checkpoint · 1 file +1 -1" } else { "Checkpoint · matches edits" };
+    let settled = text(&transcript.snapshot().await?);
+    assert!(settled.contains(checkpoint), "{settled}");
+    let session = test.session.clone();
+    test.shutdown().await?;
+    std::fs::write(&path, "later\n")?;
+    let resumed = Test::new().state(state).resume(session).await?;
+    let transcript = Transcript::open(&resumed, Default::default()).await?;
+    let frame = transcript.snapshot().await?;
+    let saved = text(&frame);
+    assert!(saved.contains("Edits · 1 file +1 -1") && saved.contains(checkpoint), "{saved}");
+    assert!(!saved.contains("notes.txt"), "{saved}");
+    transcript.expand(&frame, 1, |node| node.id.0.ends_with(":results:edits")).await?;
+    let frame = transcript.snapshot().await?;
+    let expanded = text(&frame);
+    assert!(expanded.contains("notes.txt") && expanded.contains(checkpoint), "{expanded}");
+    transcript.expand(&frame, 2, |node| node.id.0.ends_with(":results:changes")).await?;
+    let both = text(&transcript.snapshot().await?);
+    assert!(both.matches("notes.txt").count() >= 2, "{both}");
+    resumed.shutdown().await
+}
+
+#[tokio::test]
 async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Result<()> {
     let mut test = Test::new().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;

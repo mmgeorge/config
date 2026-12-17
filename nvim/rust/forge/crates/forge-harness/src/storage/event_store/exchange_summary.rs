@@ -19,6 +19,20 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
     let outcome = ExchangeOutcome::try_from(exchange.state())?;
     let mut summary = record::CompletedExchangeSummary::new(id, outcome);
     measure(&mut summary, exchange)?;
+    if let Some(edits) = exchange.metrics.edit_view() {
+        use forge_exchange::change::replay::EditComparison;
+
+        summary.edit_file_count = Some(edits.stats.file_count.try_into()?);
+        summary.edit_added_line_count = Some(edits.stats.additions.try_into()?);
+        summary.edit_deleted_line_count = Some(edits.stats.deletions.try_into()?);
+        summary.edit_object_id.clone_from(&edits.object_id);
+        let comparison = match edits.comparison {
+            EditComparison::Matches => "matches",
+            EditComparison::Differs => "differs",
+            EditComparison::Incomplete | EditComparison::Pending => "incomplete",
+        };
+        summary.edit_comparison = Some(comparison.to_owned());
+    }
     if let Some(totals) = &exchange.metrics.agent_totals {
         summary.agent_totals.clone_from(totals);
     }

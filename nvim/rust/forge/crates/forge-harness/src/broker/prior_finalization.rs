@@ -250,6 +250,7 @@ impl HarnessBroker {
                 }
             })?;
         }
+        self.reported_edits.take();
         self.resident_workspace_baseline.take();
         self.remember_following_usage(&state.exchange);
         self.finish_prior_finalization(state, events)

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 /// Capture final workspace evidence without retaining mutable host state.
 pub(crate) struct FinalCheckpointJob {
+    edits: Option<reported_edits::EditCapture>,
     checkpoint: GitCheckpoint,
     objects: crate::storage::objects::ObjectStore,
     repositories: Arc<forge_git::store::RepositoryStore>,
@@ -26,6 +27,11 @@ enum CaptureOwner {
 impl FinalCheckpointJob {
     /// Collect checkpoint and diff evidence from the captured immutable inputs.
     pub(crate) async fn run(self) -> Result<FinalCheckpointResult> {
+        let edits_revision = self.edits.as_ref().map(|edits| edits.revision);
+        let ledger = match self.edits {
+            Some(capture) => Some(capture.ledger().await),
+            None => None,
+        };
         let checkpoint = self
             .checkpoint
             .capture(
@@ -69,14 +75,50 @@ impl FinalCheckpointJob {
                 .await?,
             )
         };
+        let checkpoint = Arc::new(checkpoint);
+        let reported_edits = match (ledger, self.before) {
+            (Some(ledger), Some(_)) if edits_revision == Some(0) => {
+                // With no operations the existing full checkpoint comparison is sufficient.
+                use forge_exchange::change::replay::EditComparison;
+
+                let mut view = ledger.view();
+                Arc::make_mut(&mut view).comparison = if checkpoint_diff_text.is_empty() {
+                    EditComparison::Matches
+                } else {
+                    EditComparison::Differs
+                };
+                Some(view)
+            }
+            (Some(ledger), Some(baseline)) => {
+                let objects = self.objects.clone();
+                let id = self.exchange_id.clone();
+                let after = checkpoint.clone();
+                let fallback = ledger.view();
+                let work = self.repositories.reads.submit_wait(0, move |_| {
+                    Ok(ledger.seal(&objects, &baseline, &after, &id))
+                }).await;
+                let result = match work {
+                    Ok(task) => task.finish().await.ok(),
+                    Err(_) => None,
+                };
+                Some(result.unwrap_or_else(|| {
+                    let mut view = (*fallback).clone();
+                    view.comparison = forge_exchange::change::replay::EditComparison::Incomplete;
+                    Arc::new(view)
+                }))
+            }
+            _ => None,
+        };
         Ok(FinalCheckpointResult {
+            edits_revision,
+            reported_edits,
             session_id: self.session_id,
             exchange_id: self.exchange_id,
             owner: self.owner,
             expected_before,
             paths: self.paths,
             outcome: self.outcome,
-            checkpoint,
+            checkpoint: Arc::unwrap_or_clone(checkpoint),
             checkpoint_diff_text,
             attributed_diff_text,
         })
@@ -85,6 +127,8 @@ impl FinalCheckpointJob {
 
 /// Retain final workspace evidence until its authorizing host revision is validated.
 pub(crate) struct FinalCheckpointResult {
+    edits_revision: Option<usize>,
+    reported_edits: Option<Arc<forge_exchange::change::replay::ReportedEdits>>,
     session_id: String,
     exchange_id: String,
     owner: CaptureOwner,
@@ -105,6 +149,7 @@ pub(crate) enum FinalCheckpointCommit {
 }
 
 struct CheckpointFields {
+    reported_edits: Option<Arc<forge_exchange::change::replay::ReportedEdits>>,
     before: Option<String>,
     after: Option<String>,
     attributed_diff: Option<String>,
@@ -115,6 +160,7 @@ struct CheckpointFields {
 
 impl CheckpointFields {
     fn swap_into(&mut self, exchange: &mut Exchange) {
+        std::mem::swap(&mut self.reported_edits, &mut exchange.metrics.reported_edits);
         std::mem::swap(&mut self.before, &mut exchange.checkpoint_before);
         std::mem::swap(&mut self.after, &mut exchange.checkpoint_after);
         std::mem::swap(
@@ -200,6 +246,9 @@ impl HarnessBroker {
             None
         };
         let job = FinalCheckpointJob {
+            edits: self.reported_edits.as_ref()
+                .filter(|edits| edits.owner == interaction.id)
+                .map(reported_edits::RootEdits::capture),
             checkpoint: self
                 .checkpoint
                 .clone()
@@ -253,6 +302,9 @@ impl HarnessBroker {
             }
         };
         if !owner_current
+            || captured.edits_revision != self.reported_edits.as_ref()
+                .filter(|edits| edits.owner == interaction.id)
+                .map(|edits| edits.capture().revision)
             || interaction.checkpoint_before != captured.expected_before
             || interaction
                 .finalization_outcome()
@@ -302,6 +354,7 @@ impl HarnessBroker {
         };
         let checkpoint_id = captured.checkpoint.id.clone();
         let mut fields = CheckpointFields {
+            reported_edits: captured.reported_edits,
             before: Some(
                 captured
                     .expected_before
@@ -362,6 +415,7 @@ impl HarnessBroker {
         committed?;
         self.review_approval_release(&interaction.id);
         self.remember_following_usage(interaction);
+        self.reported_edits.take();
         self.resident_workspace_baseline.take();
         if !task_close {
             self.store.publish_checkpoint_exchange(interaction)?;
@@ -413,6 +467,7 @@ impl HarnessBroker {
             }
         })?;
         self.review_approval_release(&exchange.record().id);
+        self.reported_edits.take();
         self.resident_workspace_baseline.take();
         self.remember_following_usage(exchange.record());
         self.publish_task_close(decision, events)
@@ -471,6 +526,7 @@ impl HarnessBroker {
                 return Err(error);
             }
             self.remember_following_usage(&exchange);
+            self.reported_edits.take();
             self.resident_workspace_baseline.take();
         }
         let patch = self.present_admitted_interaction(*exchange)?;

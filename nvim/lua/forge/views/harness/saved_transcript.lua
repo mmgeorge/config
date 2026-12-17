@@ -188,7 +188,10 @@ end
 local function commands(view, retry)
   local set = command_set.new()
   command_set.register(set, "retry_saved", retry)
-  command_set.register(set, "open_timeline", function() view.details.activate() end)
+  command_set.register(set, "open_timeline", function()
+    if require("forge.views.harness.source_actions").open_diff_line(view.transcript, view.session.workspace) then return end
+    view.details.activate()
+  end)
   command_set.register(set, "toggle_activity", function() view.details.activate() end)
   command_set.register(set, "collapse_saved", function() view.details.collapse() end)
   command_set.register(set, "visual_line_with_gutter", assert(view.selection).start)

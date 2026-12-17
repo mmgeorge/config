@@ -1,4 +1,4 @@
-use forge_harness_storage::Result;
+use forge_harness_storage::{Context, Result};
 use rusqlite::{Connection, params};
 
 use forge_exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition};
@@ -8,6 +8,36 @@ use forge_harness_storage::{
     state_code::{OpeningKind, StateCode},
     transcript::{self, Role},
 };
+
+#[test]
+fn lost_owner_marks_reported_changes_incomplete_without_replaying_tools() -> Result<()> {
+    use forge_harness_storage::{exchange_summary, recovery};
+
+    let mut connection = super::database(&["source"])?;
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms)
+         VALUES (1, 'source', 3, 1, 0, 2), (2, 'source', 3, 4, 0, 5);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
+         VALUES (1, 1, 'mock', 2, 1, 2), (2, 2, 'mock', 2, 4, 5);
+         INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms,
+                                kind, title, outcome)
+         VALUES ('source', 1, 1, 'edit', 1, 1, 'edit', 0),
+                ('source', 2, 2, 'denied', 4, 1, 'edit', 2)",
+    )?;
+    super::deny_event_reads(&transaction)?;
+    for id in [1, 2] {
+        recovery::write_detached_summary(&transaction, id, ExchangeOutcome::Complete)?;
+    }
+    let edits = exchange_summary::saved(&transaction, "source", 1)?.context("missing edits")?;
+    assert_eq!(edits.edit_comparison.as_deref(), Some("incomplete"));
+    assert_eq!(edits.edit_file_count, Some(0));
+    assert!(edits.edit_object_id.is_none());
+    let denied = exchange_summary::saved(&transaction, "source", 2)?.context("missing denied call")?;
+    assert!(denied.edit_comparison.is_none());
+    transaction.commit()?;
+    Ok(())
+}
 
 #[test]
 fn recap_uses_only_main_prompts_and_responses() -> Result<()> {

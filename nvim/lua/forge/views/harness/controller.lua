@@ -1731,8 +1731,10 @@ function M.open_timeline_entry()
   local state = harness_state()
   if vim.api.nvim_get_current_buf() ~= state.transcript_buf then return end
   if not state.presentation then return end
+  local workspace = state.session and state.session.workspace
+  if require("forge.views.harness.source_actions").open_diff_line(state.presentation.transcript, workspace) then return end
   state.presentation.activate(function(action, captured)
-    if state.presentation.open_output(action, captured) then return end
+    if state.presentation.open_output(action, captured, workspace) then return end
     if action.kind == "historical_questions" then
       require("forge.views.harness.questions").open_saved(picker_host(state), action.questions)
     elseif action.kind == "question" then
@@ -2088,7 +2090,7 @@ local function open_exchange_picker(state, title, option_list, selected_index, e
     wrap_selection = false,
     assign_choice_keys = false,
     height_ratio = 0.3,
-    column_headers = { "Time", "Edits", "Details" },
+    column_headers = { "Time", "Checkpoint", "Details" },
     flexible_column = 3,
     preview = state.presentation and state.presentation.exchange_preview
       and state.presentation.exchange_preview(state.transcript_win),

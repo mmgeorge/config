@@ -53,6 +53,7 @@ impl HarnessBroker {
                                 self.clock.now_ms(),
                             )
                         })?;
+                    self.observe_host_edit(&change);
                     change.recorded()?;
                     return Ok(AppliedProviderEvent::None);
                 }
@@ -331,6 +332,7 @@ impl HarnessBroker {
                     if stopped_native || matches!(change, ExchangeChange::Unchanged) {
                         return Ok(None);
                     }
+                    self.observe_edit(&runtime.exchange, &change);
                     change
                 }
             };

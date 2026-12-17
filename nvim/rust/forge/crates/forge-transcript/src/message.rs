@@ -836,6 +836,17 @@ pub fn project(
             diff_question_anchor: metadata.diff_question_anchor.clone(),
             diff_question_file: metadata.diff_question_file.clone(),
             source_anchor: metadata.source_anchor.clone(),
+            source_lines: metadata.source_lines.iter().filter_map(|line| {
+                let row = if selected {
+                    metadata.preview_rows.iter().position(|row| *row == line.row)?
+                } else {
+                    line.row
+                };
+                end.is_none_or(|end| row < end.row).then(|| forge_buffer::block::SourceLine {
+                    row,
+                    ..line.clone()
+                })
+            }).collect(),
             extraction_target: metadata.extraction_target.clone(),
             replacement_target: metadata.replacement_target.clone(),
             status: metadata.status.clone(),

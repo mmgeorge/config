@@ -187,6 +187,14 @@ pub fn write_detached_summary(
 
     let mut summary = CompletedExchangeSummary::new(exchange_id, outcome);
     summary.exchange_elapsed_ms = Some(detached_elapsed_ms(connection, exchange_id)?);
+    // Owner loss also loses replay order. Distinguish known writes with no verifiable
+    // patch from exchanges with no edit reports, without replaying activity.
+    if has_detached_edits(connection, exchange_id)? {
+        summary.edit_file_count = Some(0);
+        summary.edit_added_line_count = Some(0);
+        summary.edit_deleted_line_count = Some(0);
+        summary.edit_comparison = Some("incomplete".into());
+    }
     connection.query_row(
         "SELECT length(CAST(opening_text AS BLOB)),
             (SELECT access_label FROM turn WHERE exchange_id = ?1 ORDER BY id LIMIT 1),
@@ -254,4 +262,29 @@ pub fn write_detached_summary(
 
     super::exchange_summary::apply_sections(connection, &mut summary)?;
     summary.write_row(connection)
+}
+
+fn has_detached_edits(connection: &Connection, exchange_id: i64) -> Result<bool> {
+    use crate::activity::ToolOutcome;
+    use forge_exchange::turn::ToolKind;
+
+    Ok(connection.query_row(
+        "WITH RECURSIVE family(id, session_id) AS (
+             SELECT id, session_id FROM exchange WHERE id = ?1 AND assigning_exchange_id IS NULL
+             UNION
+             SELECT child.id, child.session_id FROM family
+             JOIN exchange AS child ON child.assigning_exchange_id = family.id
+                  AND child.assigning_session_id = family.session_id
+         )
+         SELECT EXISTS (
+             SELECT 1 FROM family
+             WHERE EXISTS (SELECT 1 FROM tool_call WHERE exchange_id = family.id
+                           AND kind = ?2 AND outcome = ?3)
+                OR EXISTS (SELECT 1 FROM artifact_reference
+                           WHERE owner_kind = 'exchange' AND owner_id = CAST(family.id AS TEXT)
+                           AND role = 'host_file_change')
+         )",
+        params![exchange_id, StateCode(ToolKind::FileChange), StateCode(ToolOutcome::Succeeded)],
+        |row| row.get(0),
+    )?)
 }

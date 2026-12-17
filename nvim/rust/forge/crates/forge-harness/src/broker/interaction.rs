@@ -829,6 +829,7 @@ impl HarnessBroker {
                 plan_record: None,
             })?;
         }
+        self.observe_host_edit(change);
         change.recorded()?;
         Ok(())
     }
@@ -908,6 +909,7 @@ impl HarnessBroker {
                     self.store
                         .save_addressed_host_file_change(staged, edit, true)
                 })?;
+                self.observe_host_edit(change);
                 change.recorded()?;
             }
         }

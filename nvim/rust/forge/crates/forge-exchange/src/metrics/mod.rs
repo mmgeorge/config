@@ -59,6 +59,12 @@ pub struct ExchangeMetrics {
     /// Direct child measurements prepared by the owner for the terminal summary.
     #[serde(skip)]
     pub agent_totals: Option<Box<crate::agent::AgentTotals>>,
+    /// Final comparison published atomically with the closing checkpoint.
+    #[serde(skip)]
+    pub reported_edits: Option<std::sync::Arc<crate::change::replay::ReportedEdits>>,
+    /// Shared with the root's resident clones while child and host writes arrive.
+    #[serde(skip)]
+    pub live_edits: Option<LiveEdits>,
     /// Context measured by this exchange's running turns, for the live heading. A settled
     /// exchange shows its saved summary instead.
     #[serde(skip)]
@@ -96,6 +102,8 @@ impl PartialEq for ExchangeMetrics {
             user_wait_resume: _,
             saved_model_active_ms: _,
             agent_totals: _,
+            reported_edits: _,
+            live_edits: _,
             context: _,
             tool,
             blocker,
@@ -345,7 +353,26 @@ impl UserWait {
     }
 }
 
+/// Only the latest ordered reconstruction is needed for a full reprojection.
+#[derive(Clone, Debug, Default)]
+pub struct LiveEdits(
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::change::replay::ReportedEdits>>>>,
+);
+
+impl LiveEdits {
+    pub fn publish(&self, view: std::sync::Arc<crate::change::replay::ReportedEdits>) {
+        *self.0.lock().expect("resident edit snapshot") = Some(view);
+    }
+}
+
 impl ExchangeMetrics {
+    /// Use the committed comparison once the exchange has settled.
+    pub fn edit_view(&self) -> Option<std::sync::Arc<crate::change::replay::ReportedEdits>> {
+        self.reported_edits.clone().or_else(|| {
+            self.live_edits.as_ref()?.0.lock().expect("resident edit snapshot").clone()
+        })
+    }
+
     /// Reports whether any permission request still suspends this exchange.
     pub fn awaiting_approval(&self) -> bool {
         self.waits_for(UserWait::Approval).next().is_some()
@@ -643,6 +670,8 @@ impl Default for ExchangeMetrics {
             user_wait_resume: false,
             saved_model_active_ms: 0,
             agent_totals: None,
+            reported_edits: None,
+            live_edits: None,
             context: Default::default(),
             tool: BTreeSet::new(),
             blocker: BTreeSet::new(),

@@ -640,12 +640,12 @@ through that turn, and the fork's saved transcript shows the completed ancestral
 exchanges through that turn before the fork's own exchanges, stripping
 session-local actions on inherited rows.
 
-The Thinking and Thought headings place the workspace file tally after elapsed
-time, then show tool and token usage. The edit tally counts distinct workspace
-paths and the added and removed lines in successful reported edits. Both the
-initial projection and live clock refresh wrap and decorate those counts.
+The Thinking and Thought headings show elapsed time, tools and usage. The
+root exchange owns the net **Edits** result before **Checkpoint** and **Checks**.
+Its [reconstructed patch](checkpoints.md#change-attribution) advances at file
+commit boundaries. A commentary's nested Edits group still counts operations.
 Clock refresh borrows the active section's clock and indexed running tools.
-It reads file counts and occupied tool time from the retained heading facts,
+It reads occupied tool time from the retained heading facts
 and redraws a Tools group only while one of its calls runs.
 When root collection pauses the clock, the timeline updates the existing
 entry's clock and cleanup state by address. The transcript refreshes its

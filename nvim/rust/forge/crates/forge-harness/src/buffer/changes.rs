@@ -12,10 +12,9 @@ use super::projection::TranscriptAction;
 use super::transcript::TranscriptRenderer;
 
 /// Owns the folded presentation of one artifact or tool patch.
-pub(super) struct ChangeTree {
+pub(crate) struct ChangeTree {
     pub block: Vec<BufferBlock>,
     pub action: HashMap<TargetId, TranscriptAction>,
-    pub preview_error: Option<String>,
 }
 
 /// Select the display label while retaining the original patch paths for actions.
@@ -150,12 +149,10 @@ impl ChangeTree {
         let mut tree = Self {
             block: Vec::new(),
             action: HashMap::new(),
-            preview_error: None,
         };
         let patch = match UnifiedPatch::parse(text) {
             Ok(patch) => patch,
             Err(error) => {
-                tree.preview_error = Some(error.to_string());
                 let mut block = renderer.literal(
                     BlockId(id.into()),
                     &format!("◇ {label}: preview unavailable ({error}){suffix}"),
@@ -266,6 +263,7 @@ impl ChangeTree {
                     0,
                 )?);
             }
+            let navigation = declaration.is_none().then(|| forge_diff_view::navigation::FileNavigation::from_patch(file));
             for (hunk_index, hunk) in file.hunk.iter().enumerate() {
                 let hunk_start = tree.block.len();
                 let hunk_id = format!("{file_id}:hunk:{hunk_index}");
@@ -280,6 +278,9 @@ impl ChangeTree {
                         None,
                         None,
                     )?;
+                    if let Some(navigation) = &navigation {
+                        navigation.attach(&mut block, rows);
+                    }
                     for (row_index, row) in rows.iter().enumerate() {
                         let location = if let (Some(path), Some(line)) = (
                             &file.new_path,
@@ -323,7 +324,7 @@ impl ChangeTree {
         Ok(tree)
     }
 
-    fn push_action(&mut self, mut block: BufferBlock, action: TranscriptAction) -> Result<()> {
+    pub(super) fn push_action(&mut self, mut block: BufferBlock, action: TranscriptAction) -> Result<()> {
         let target = TargetId(block.id.0.clone());
         block.metadata.target.push(TargetRange {
             id: target.clone(),

@@ -1,6 +1,7 @@
 //! Shared multi-file saved diffs retain canonical sources and demand each body independently.
 
 use crate::file_header::FileChange;
+use crate::navigation::FileNavigation;
 use crate::presentation::{
     DiffPresenter, FoldPolicy, PresentationOptions, patch_rows,
     patch_syntax::{PatchHunkSource, PatchHunkSyntax},
@@ -16,11 +17,11 @@ use forge_buffer::{
     identity::{BlockId, FoldId, TargetId},
     text::BufferText,
 };
-use forge_diff::display::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowKind};
+use forge_diff::display::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowCoordinates, RowKind};
 use forge_diff::engine::{DiffEngine, EngineError};
 use forge_diff::patch::{PatchFile, PatchHunk, UnifiedPatch};
 use forge_diff::saved_source::SavedDiffSource;
-use forge_syntax::source::SourcePair;
+use forge_syntax::source::{SourcePair, SourceSide};
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
 use sha2::{Digest, Sha256};
@@ -62,6 +63,7 @@ pub struct SavedExpansionState(BTreeMap<String, (SourceExpansionState, usize)>);
 #[derive(Clone)]
 struct SavedFileProjection {
     key: String,
+    navigation: Arc<FileNavigation>,
     path: String,
     display_path: String,
     metadata: Vec<Range<usize>>,
@@ -90,6 +92,7 @@ enum SavedFileContent {
     },
     Raw {
         diagnostic: String,
+        coordinates: Arc<[(usize, RowCoordinates)]>,
         source: Range<usize>,
         offset: usize,
         row: Vec<Range<usize>>,
@@ -284,6 +287,10 @@ impl SavedDiffProjection {
                 }
                 Err(diagnostic) => SavedFileContent::Raw {
                     diagnostic,
+                    // Patch rows borrow the exact source bytes after the unified diff sign.
+                    coordinates: patch.hunk.iter().flat_map(|hunk| &hunk.row)
+                        .map(|row| (row.text.as_ptr() as usize - source.text.as_ptr() as usize, row.coordinates()))
+                        .collect(),
                     source: patch.source_range.clone(),
                     offset: patch.source_range.start,
                     row: Vec::new(),
@@ -291,6 +298,7 @@ impl SavedDiffProjection {
             };
             file.push(Arc::new(SavedFileProjection {
                 key,
+                navigation: Arc::new(FileNavigation::from_patch(patch)),
                 display_path: match (&patch.old_path, &patch.new_path) {
                     (Some(old), Some(new)) if old != new => {
                         format!("{} \u{2192} {}", label(old), label(new))
@@ -849,6 +857,9 @@ impl SavedDiffProjection {
                             frame
                                 .block
                                 .extend(projection.render(&prefix, |element, block| {
+                                    if let SourceDiffElement::Row(row) = &element {
+                                        file.navigation.attach_source(block, row, projection.analysis());
+                                    }
                                     if let SourceDiffElement::Declaration(signature) = element {
                                         attach_target_map(
                                             &mut frame.target,
@@ -870,16 +881,16 @@ impl SavedDiffProjection {
                         if self.options != DiffViewOptions::default() {
                             frame.block.push(unclassified_source(&prefix, diagnostic)?);
                         }
-                        body.render(&presenter, &prefix, &mut frame.block)?;
+                        body.render(&presenter, &prefix, &file.navigation, &mut frame.block)?;
                     }
                     SavedFileContent::Raw {
-                        diagnostic, row, ..
+                        diagnostic, row, coordinates, ..
                     } => {
                         if self.options != DiffViewOptions::default() {
                             frame.block.push(unclassified_source(&prefix, diagnostic)?);
                         }
                         for (index, batch) in row.chunks(128).enumerate() {
-                            frame.block.push(BufferBlock {
+                            let mut block = BufferBlock {
                                 id: BlockId(format!("{prefix}:raw:{index}")),
                                 text: BufferText::from_rows(
                                     batch.iter().map(|range| {
@@ -887,7 +898,24 @@ impl SavedDiffProjection {
                                     }),
                                 )?,
                                 metadata: BlockMetadata::default(),
-                            });
+                            };
+                            for (physical, range) in batch.iter().enumerate() {
+                                let start = range.start + 1;
+                                let Ok(index) = coordinates.binary_search_by_key(&start, |&(offset, _)| offset) else {
+                                    continue;
+                                };
+                                let coordinate = coordinates[index].1;
+                                let (side, line) = if let Some(line) = coordinate.new_line() {
+                                    (SourceSide::New, line)
+                                } else if let Some(line) = coordinate.old_line() {
+                                    (SourceSide::Old, line)
+                                } else {
+                                    continue;
+                                };
+                                file.navigation.bind(&mut block, physical, side, line,
+                                    self.text[start..range.end].trim_end_matches('\r'));
+                            }
+                            frame.block.push(block);
                         }
                     }
                 }
@@ -991,7 +1019,12 @@ impl SavedFileProjection {
             };
         }
         if cache.rows != rows || cache.blocks.is_empty() {
-            let (overlap, blocks) = projection.render_from(prefix, cache.rows, |_, _| Ok(()))?;
+            let (overlap, blocks) = projection.render_from(prefix, cache.rows, |element, block| {
+                if let SourceDiffElement::Row(row) = element {
+                    self.navigation.attach_source(block, row, projection.analysis());
+                }
+                Ok(())
+            })?;
             let retained = cache
                 .blocks
                 .len()
@@ -1078,6 +1111,7 @@ impl SavedPatchBody {
         &self,
         presenter: &DiffPresenter,
         prefix: &str,
+        navigation: &FileNavigation,
         block: &mut Vec<BufferBlock>,
     ) -> Result<(), ContractError> {
         for (index, hunk) in self.hunk.iter().enumerate() {
@@ -1100,6 +1134,7 @@ impl SavedPatchBody {
                     continue;
                 }
                 let mut batch = presenter.rows(identity, rows, &hunk.display.group, None, None)?;
+                navigation.attach(&mut batch, rows);
                 if let SavedPatchSyntax::Loaded(syntax) = &hunk.syntax {
                     for (index, row) in rows.iter().enumerate() {
                         if let DisplaySource::Diff(coordinates) = row.source {

@@ -1290,6 +1290,38 @@ impl TimelineStream {
         true
     }
 
+    /// Publish newly reconstructed edits on the root without replacing a child or its tools.
+    pub(crate) fn update_reported_edits(
+        &mut self,
+        exchange_id: &str,
+        edits: std::sync::Arc<forge_exchange::change::replay::ReportedEdits>,
+    ) -> Result<Option<TimelinePatch>> {
+        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+            return Ok(None);
+        };
+        let index = owner.entry;
+        let TimelineEntry::Exchange { exchange, .. } = &mut self.entry_list[index] else {
+            return Ok(None);
+        };
+        if exchange.id != exchange_id || exchange.is_finished()
+            || exchange.metrics.reported_edits.as_ref() == Some(&edits)
+        {
+            return Ok(None);
+        }
+        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+        exchange.metrics.reported_edits = Some(edits);
+        let base_revision = self.revision;
+        let mut entry = self.entry_change(index);
+        entry.changed_exchange = Some(exchange_id.to_owned());
+        self.revision += 1;
+        Ok(Some(TimelinePatch {
+            session_id: self.session_id.clone(),
+            base_revision,
+            revision: self.revision,
+            operation: vec![TimelineOperation::Replace { index, entry }],
+        }))
+    }
+
     pub(crate) fn update_exchange_usage(
         &mut self,
         exchange_id: &str,

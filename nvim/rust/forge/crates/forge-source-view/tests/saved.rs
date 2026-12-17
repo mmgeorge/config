@@ -33,6 +33,53 @@ fn control(frame: &BufferSnapshot, sequence: u64, action: &str) -> DocumentInput
 }
 
 #[tokio::test]
+async fn saved_patch_preserves_exact_code_rows_for_navigation() -> Result<()> {
+    use forge_diff::saved_source::SavedDiffSource;
+    let (service, _, _) = saved_documents();
+    let source = SavedDiffSource {
+        text: Arc::new("--- a/old.txt\n+++ b/file.txt\n@@ -8,3 +7,3 @@\n-blue\n+\tgreen  \n }\n tail\n".into()),
+        file: Vec::new(),
+        diagnostic: None,
+    };
+    let snapshot = service
+        .open_saved_diff(DocumentId("saved-jump".into()), "Patch".into(), source)
+        .await?
+        .snapshot;
+    let block = snapshot.block.iter().find(|block| !block.metadata.source_lines.is_empty()).expect("mapped patch");
+    assert_eq!(block.text.row(4), Some("+\tgreen  "));
+    forge_test_support::protocol::assert_matches_recording(
+        "saved-diff-lines.json",
+        &block.metadata.source_lines,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_lines_need_distinctive_neighbors_on_their_own_side() -> Result<()> {
+    let (service, _, _) = saved_documents();
+    let snapshot = service
+        .open_saved_diff(
+            DocumentId("ambiguous-jump".into()),
+            "Patch".into(),
+            forge_diff::saved_source::SavedDiffSource {
+                text: Arc::new("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,3 @@\n-deleted\n+repeat\n+repeat\n+unique\n".into()),
+                file: Vec::new(),
+                diagnostic: None,
+            },
+        )
+        .await?
+        .snapshot;
+    let targets = snapshot.block.iter().flat_map(|block| &block.metadata.source_lines).collect::<Vec<_>>();
+    assert_eq!(targets.len(), 4);
+    assert_eq!(targets[1].context, Some(Vec::new()));
+    assert_eq!(targets[2].context, Some(vec![forge_buffer::block::SourceNeighbor {
+        line: 3, text: "unique".into(),
+    }]));
+    assert_eq!(targets[3].context, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
     use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
     use forge_syntax::source::{Representation, SourcePair};
@@ -73,6 +120,11 @@ async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
     let first = select(&initial, 1, "down", 36);
     assert!(service.demand(first.clone()).await?.patch.is_some());
     let next = service.snapshot(&id).await?;
+    assert!(next.block.iter().any(|block| {
+        block.metadata.source_lines.iter().any(|line| {
+            line.path == "file.txt" && line.line == 2 && block.text.row(line.row) == Some("row 1")
+        })
+    }));
     assert!(service.demand(first.clone()).await.is_err());
     assert!(service.demand(select(&next, 1, "up", 26)).await.is_err());
     let mut stale = first;

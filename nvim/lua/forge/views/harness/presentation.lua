@@ -1097,7 +1097,7 @@ function M.open(options, callback)
     end)
   end
 
-  function owner.open_output(action, previous_input)
+  function owner.open_output(action, previous_input, workspace)
     if not alive() or not owner.ready or (action.kind ~= "tool" and action.kind ~= "diff") then return false end
     local view = action_view(previous_input)
     if not view then return false end
@@ -1110,6 +1110,7 @@ function M.open(options, callback)
     local output_options = { session_id = options.session_id, input = captured, window = view.window,
       is_current = current, notice = notice, on_error = notice }
     if action.kind == "diff" then
+      output_options.source_workspace = workspace
       require("forge.source_document").open_harness_diff(output_options)
     else
       local retained = {}

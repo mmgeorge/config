@@ -1376,16 +1376,13 @@ fn render_exchange_with_sections(
             entry.agent_summary_version =
                 Some(forge_plan::digest_serialized(&summary.agent_totals)?);
         }
-        let owner = ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &id,
-        };
+        entry.retain_rows(workspace_results(width, &renderer, exchange, summary, viewing_session_id, &id)?);
         entry.retain_rows(render_sections(
             width,
             &renderer,
             summary,
             heading_display,
-            owner,
+            &id,
             exchange.has_agents,
             &mut sections,
         )?);
@@ -1511,60 +1508,83 @@ fn render_expanded_notice(
     Ok(entry)
 }
 
+/// Use only summary counts and immutable references when projecting a collapsed exchange.
+fn workspace_results(
+    width: &WidthProfile,
+    renderer: &TranscriptRenderer<'_>,
+    exchange: &SavedExchange,
+    summary: &CompletedExchangeSummary,
+    viewing_session_id: &str,
+    exchange_id: &str,
+) -> Result<Vec<ProjectedEntry>> {
+    use crate::buffer::projection::workspace::{self, Checkpoint, Edits};
+    use forge_diff::patch::PatchStats;
+    use forge_exchange::change::replay::EditComparison;
+
+    let stats = |files: u64, additions: Option<u64>, deletions: Option<u64>| -> Result<PatchStats> {
+        Ok(PatchStats {
+            file_count: files.try_into()?,
+            additions: additions.context("workspace result has no addition count")?.try_into()?,
+            deletions: deletions.context("workspace result has no deletion count")?.try_into()?,
+        })
+    };
+    let edits = if let Some(files) = summary.edit_file_count {
+        let action = summary.edit_object_id.as_ref().map(|object_id| {
+            TranscriptAction::ProviderChanges {
+                source: crate::storage::IndexedFileChanges::reported(
+                    viewing_session_id, summary.exchange_id, object_id.clone(),
+                ),
+            }
+        });
+        let comparison = match summary.edit_comparison.as_deref() {
+            _ if files > 0 && action.is_none() => EditComparison::Incomplete,
+            Some("matches") => EditComparison::Matches,
+            Some("differs") => EditComparison::Differs,
+            _ => EditComparison::Incomplete,
+        };
+        Some(Edits {
+            stats: stats(files, summary.edit_added_line_count, summary.edit_deleted_line_count)?,
+            comparison,
+            action,
+        })
+    } else {
+        None
+    };
+    ensure!(
+        summary.file_edits_unavailable_reason.is_some() == summary.file_edits_diagnostic.is_some(),
+        "checkpoint summary has incomplete failure details"
+    );
+    let checkpoint = if let Some(diagnostic) = &summary.file_edits_diagnostic {
+        Checkpoint::Unavailable(diagnostic)
+    } else if let Some(files) = summary.file_changed_count {
+        let before = summary.file_checkpoint_before_id.clone().context("checkpoint has no baseline")?;
+        let after = summary.file_checkpoint_after_id.clone().context("checkpoint has no closing capture")?;
+        Checkpoint::Captured {
+            stats: stats(files, summary.file_added_line_count, summary.file_deleted_line_count)?,
+            action: TranscriptAction::CheckpointDiff {
+                source: IndexedCheckpointDiff::new(&exchange.session_id, before, after),
+            },
+            suffix: "",
+        }
+    } else {
+        Checkpoint::Absent
+    };
+    workspace::rows(renderer, exchange_id, edits, checkpoint)?
+        .into_iter()
+        .map(|row| workspace::retained(row, width, exchange_id))
+        .collect()
+}
+
 fn render_sections(
     width: &WidthProfile,
     renderer: &TranscriptRenderer<'_>,
     summary: &CompletedExchangeSummary,
     heading_display: HeadingDisplay,
-    owner: ExchangeOwner<'_>,
+    exchange_id: &str,
     has_agents: bool,
     sections: &mut ExpandedSections,
 ) -> Result<Vec<ProjectedEntry>> {
-    let ExchangeOwner {
-        session_id,
-        exchange_id,
-    } = owner;
     let mut rows = Vec::new();
-    ensure!(
-        summary.file_edits_unavailable_reason.is_some() == summary.file_edits_diagnostic.is_some(),
-        "Edits summary has incomplete failure details"
-    );
-    if let Some(diagnostic) = &summary.file_edits_diagnostic {
-        rows.push(render_group(
-            width,
-            renderer,
-            exchange_id,
-            "results:changes",
-            &format!("◇ Edits unavailable: {diagnostic}"),
-            false,
-        )?);
-    } else if let Some(files) = summary.file_changed_count.filter(|count| *count > 0) {
-        let additions = summary
-            .file_added_line_count
-            .context("Edits summary has no addition count")?;
-        let deletions = summary
-            .file_deleted_line_count
-            .context("Edits summary has no deletion count")?;
-        let before = summary
-            .file_checkpoint_before_id
-            .clone()
-            .context("Edits summary has no baseline")?;
-        let after = summary
-            .file_checkpoint_after_id
-            .clone()
-            .context("Edits summary has no closing checkpoint")?;
-        let stats = forge_diff::patch::PatchStats {
-            file_count: usize::try_from(files)?,
-            additions: usize::try_from(additions)?,
-            deletions: usize::try_from(deletions)?,
-        };
-        rows.push(ProjectedEntry::retained_edits(
-            width,
-            exchange_id,
-            stats,
-            IndexedCheckpointDiff::new(session_id, before, after),
-        )?);
-    }
     if let Some(checks) = sections.checks.take() {
         rows.push(checks);
     } else if let Some(state) = summary.check_latest_state {

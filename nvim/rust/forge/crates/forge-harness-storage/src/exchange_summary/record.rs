@@ -75,6 +75,19 @@ pub struct CompletedExchangeSummary {
     pub file_added_line_count: Option<u64>,
     pub file_deleted_line_count: Option<u64>,
     pub file_provider_changed_count: Option<u64>,
+    /// Verified net changes. An absent count distinguishes older history from zero.
+    #[serde(default)]
+    pub edit_file_count: Option<u64>,
+    #[serde(default)]
+    pub edit_added_line_count: Option<u64>,
+    #[serde(default)]
+    pub edit_deleted_line_count: Option<u64>,
+    /// Digest of the immutable net patch and its file identities.
+    #[serde(default)]
+    pub edit_object_id: Option<String>,
+    /// Comparison with the closing checkpoint, absent for unmeasured exchanges.
+    #[serde(default)]
+    pub edit_comparison: Option<String>,
     pub file_edits_unavailable_reason: Option<EditsUnavailableReason>,
     pub file_edits_diagnostic: Option<String>,
     pub file_checkpoint_before_id: Option<String>,
@@ -134,6 +147,11 @@ impl CompletedExchangeSummary {
             file_added_line_count: None,
             file_deleted_line_count: None,
             file_provider_changed_count: None,
+            edit_file_count: None,
+            edit_added_line_count: None,
+            edit_deleted_line_count: None,
+            edit_object_id: None,
+            edit_comparison: None,
             file_edits_unavailable_reason: None,
             file_edits_diagnostic: None,
             file_checkpoint_before_id: None,
@@ -187,6 +205,11 @@ impl CompletedExchangeSummary {
             file_added_line_count: row.get("file_added_line_count")?,
             file_deleted_line_count: row.get("file_deleted_line_count")?,
             file_provider_changed_count: row.get("file_provider_changed_count")?,
+            edit_file_count: row.get("edit_file_count")?,
+            edit_added_line_count: row.get("edit_added_line_count")?,
+            edit_deleted_line_count: row.get("edit_deleted_line_count")?,
+            edit_object_id: row.get("edit_object_id")?,
+            edit_comparison: row.get("edit_comparison")?,
             file_edits_unavailable_reason: row
                 .get::<_, Option<StateCode<EditsUnavailableReason>>>(
                     "file_edits_unavailable_reason",
@@ -274,6 +297,11 @@ impl CompletedExchangeSummary {
                 file_added_line_count,
                 file_deleted_line_count,
                 file_provider_changed_count,
+                edit_file_count,
+                edit_added_line_count,
+                edit_deleted_line_count,
+                edit_object_id,
+                edit_comparison,
                 file_edits_unavailable_reason,
                 file_edits_diagnostic,
                 check_latest_state,
@@ -329,6 +357,11 @@ impl CompletedExchangeSummary {
                 :file_added_line_count,
                 :file_deleted_line_count,
                 :file_provider_changed_count,
+                :edit_file_count,
+                :edit_added_line_count,
+                :edit_deleted_line_count,
+                :edit_object_id,
+                :edit_comparison,
                 :file_edits_unavailable_reason,
                 :file_edits_diagnostic,
                 :check_latest_state,
@@ -385,6 +418,11 @@ impl CompletedExchangeSummary {
                 ":file_added_line_count": self.file_added_line_count,
                 ":file_deleted_line_count": self.file_deleted_line_count,
                 ":file_provider_changed_count": self.file_provider_changed_count,
+                ":edit_file_count": self.edit_file_count,
+                ":edit_added_line_count": self.edit_added_line_count,
+                ":edit_deleted_line_count": self.edit_deleted_line_count,
+                ":edit_object_id": self.edit_object_id,
+                ":edit_comparison": self.edit_comparison,
                 ":file_edits_unavailable_reason": self.file_edits_unavailable_reason.map(StateCode),
                 ":file_edits_diagnostic": self.file_edits_diagnostic,
                 ":check_latest_state": self.check_latest_state.map(StateCode),

@@ -1,4 +1,6 @@
 //! Preserve reported edits for attribution and count workspace effects separately.
+pub mod replay;
+
 use crate::{ConversationSection, Exchange, turn::ToolCall};
 use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 use std::collections::BTreeSet;
@@ -231,7 +233,9 @@ fn extract_hunk_list(diff: &str) -> Vec<String> {
 
 fn operation_hunk_list(kind: ProviderChangeKind, diff: &str) -> Vec<String> {
     let hunk_list = extract_hunk_list(diff);
-    if !hunk_list.is_empty() || diff.is_empty() {
+    // A metadata-only patch describes an empty file or a mode change.
+    // Never synthesize source rows from its Git headers.
+    if !hunk_list.is_empty() || diff.is_empty() || diff.starts_with("diff --git ") {
         return hunk_list;
     }
     let line_list: Vec<_> = diff.lines().collect();

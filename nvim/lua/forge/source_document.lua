@@ -375,6 +375,11 @@ function M.open(options)
         end,
         changed = function(identity, closed) source_changed(state, identity, closed) end,
         handler = {
+          open = options.harness_input and function()
+            if state.active and not state.pending then
+              require("forge.views.harness.source_actions").open_diff_line(state.replica, options.source_workspace)
+            end
+          end or nil,
           close = function() M.close(state) end,
           toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
           toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,

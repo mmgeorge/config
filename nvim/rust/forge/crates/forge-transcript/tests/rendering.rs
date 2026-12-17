@@ -5,7 +5,6 @@ use forge_buffer::{
     text::BufferText,
     width::WidthProfile,
 };
-use forge_diff::patch::PatchStats;
 use forge_exchange::{ExchangeState, checks::CheckRun};
 use forge_provider_api::ServiceTier;
 use forge_transcript::error::{Context, Result};
@@ -121,9 +120,9 @@ fn skill_heading_uses_shared_marker_layout() -> Result<()> {
     Ok(())
 }
 
-/// Keep byte offsets and section separators valid when counts are missing.
+/// Root activity keeps speed and errors while workspace counts belong to their own rows.
 #[test]
-fn speed_only_workspace_heading_marks_utf8_ranges_and_flattens_errors() {
+fn speed_only_workspace_heading_preserves_separators_and_flattens_errors() {
     let measurements = HeadingMeasurements {
         elapsed_ms: None,
         tools: ToolTally::default(),
@@ -137,27 +136,12 @@ fn speed_only_workspace_heading_marks_utf8_ranges_and_flattens_errors() {
     let heading = compose_heading(
         "◇ 調査".into(),
         &measurements,
-        HeadingFiles::Workspace(PatchStats {
-            file_count: 1,
-            additions: 23,
-            deletions: 8,
-        }),
+        HeadingFiles::None,
         HeadingDisplay::from_settings(None, Some(true)),
         Some("save\nfailed"),
     );
-    assert_eq!(
-        heading.text,
-        "◇ 調査 │ 1 file · +23 -8 │ 30 tps — save failed"
-    );
-    let highlights: Vec<_> = heading
-        .spans
-        .iter()
-        .map(|(range, capture)| (&heading.text[range.clone()], *capture))
-        .collect();
-    assert_eq!(
-        highlights,
-        [("+23", "ForgeAddRange"), ("-8", "ForgeDeleteRange")]
-    );
+    assert_eq!(heading.text, "◇ 調査 │ 30 tps — save failed");
+    assert!(heading.spans.is_empty());
     let hidden = compose_heading(
         "✓ Ran".into(),
         &measurements,

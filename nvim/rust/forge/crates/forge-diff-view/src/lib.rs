@@ -2,6 +2,7 @@
 
 pub mod code;
 pub mod file_header;
+pub mod navigation;
 mod outline_groups;
 pub mod presentation;
 pub mod projection;

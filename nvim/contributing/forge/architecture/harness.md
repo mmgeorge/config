@@ -655,7 +655,7 @@ During deletion, storage prunes unreachable rows and schedules an idle object sw
 
 Harness supplies the display text and measurements saved alongside tool and compaction records. The storage modules `tool` and `compaction` call those functions on the exact observation they commit, including any merged native evidence. A saved view can read those facts directly from the owning rows.
 
-History lives in `state/v116/state.sqlite3` at SQLite schema revision 119. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
+History lives in `state/v116/state.sqlite3` at SQLite schema revision 120. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
 
 Harness opens one read snapshot for each saved exchange request.
 `forge_harness_storage::exchange::hydrate` reconstructs the exchange from
@@ -676,7 +676,14 @@ A Subagent uses its immediate parent as its spawning session and opens its own t
 
 Harness separates persistent settings from disposable execution state beneath `stdpath("data")/forge/harness/`. `storage::state::VERSION` selects `state/vN/` for history, captured objects, plans, checkpoints, traces, check artifacts, and private provider runtimes. A bump requires explicit user approval because the new host starts with fresh state and cannot open older sessions or plans. During pre-alpha, prefer a bump over a migration for a fundamental change to storage or recovery. Ignore retired preferences and display markers while retaining the surrounding work.
 
-The directory stays at v116 when writable startup migrates history from revision 118 to 119. The host requires exclusive access to the state directory, checks the input schema again under the lease, and adds 13 nullable columns to `exchange_summary` without backfilling history. Schema and foreign key validation must succeed before the transaction commits. A concurrent owner prevents migration. Read-only opens require revision 119. All opens reject unsupported revisions and mismatched schemas before restoring owners or admitting work.
+Writable startup upgrades revisions 118 and 119 in place under an exclusive lease.
+After validating the input, Forge applies any missing agent columns and adds
+five nullable fields to `exchange_summary` for net files, additions, deletions,
+the edit object and its comparison with the checkpoint. Existing rows retain
+unknown edit evidence. Schema and foreign key validation must succeed before
+the transaction commits. A concurrent owner prevents migration. Read-only opens
+require revision 120. All opens reject unsupported revisions and mismatched
+schemas before restoring owners or admitting work.
 
 The session encoder borrows the active session inside its versioned envelope.
 Reads validate the format before decoding the owned session and checking its

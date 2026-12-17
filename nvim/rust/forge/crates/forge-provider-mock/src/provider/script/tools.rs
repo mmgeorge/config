@@ -236,11 +236,14 @@ pub(super) async fn run_file_write(
     })
     .await?;
     let destination = std::path::Path::new(&path);
-    let kind = if destination.exists() {
-        ProviderChangeKind::Update
-    } else {
-        ProviderChangeKind::Add
+    let (kind, original) = match std::fs::read_to_string(destination) {
+        Ok(original) => (ProviderChangeKind::Update, original),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (ProviderChangeKind::Add, String::new())
+        }
+        Err(_) => return Err(failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)),
     };
+    let diff = write_patch(&path, kind, &original, &text);
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?;
@@ -259,12 +262,36 @@ pub(super) async fn run_file_write(
                 path,
                 move_path: None,
                 kind,
-                diff: String::new(),
+                diff,
             }]),
         })),
     })
     .await?;
     Ok(())
+}
+
+fn write_patch(path: &str, kind: ProviderChangeKind, original: &str, text: &str) -> String {
+    if kind == ProviderChangeKind::Add && text.is_empty() {
+        return format!("diff --git a/{path} b/{path}\nnew file mode 100644\n");
+    }
+    let old_path = if kind == ProviderChangeKind::Add { "/dev/null" } else { path };
+    similar::TextDiff::from_lines(original, text)
+        .unified_diff()
+        .header(old_path, path)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_distinguish_empty_creation_from_missing_evidence() {
+        let empty = write_patch("notes", ProviderChangeKind::Add, "", "");
+        assert_eq!(empty, "diff --git a/notes b/notes\nnew file mode 100644\n");
+        let update = write_patch("notes", ProviderChangeKind::Update, "red\n", "green");
+        assert!(update.contains("-red\n+green\n\\ No newline at end of file"), "{update}");
+    }
 }
 
 #[derive(serde::Serialize)]

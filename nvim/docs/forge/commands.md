@@ -1646,8 +1646,8 @@ Steering stays inside the current commentary and divides its activity into order
 Subsequent tools and edits remain under that commentary until the assistant starts another
 one. Question answers and clarifications still start separate branches.
 
-Each exchange also displays **Edits** and a separate **Checks** summary outside
-its Thought fold. The Checks summary shows elapsed time, run count, passed checks,
+Outside Thought, the exchange groups **Edits**, **Checkpoint** and **Checks**.
+The Checks summary shows elapsed time, run count, passed checks,
 and passed test cases, and stays folded until expanded. The **Tests** row shows
 elapsed time, run count and case totals when available. Expand a category to see
 numbered runs. A passing run's ✓ uses the green of added lines, and a failed
@@ -1658,16 +1658,25 @@ to jump to the source.
 During a check, Forge shortens long filters so the status and diagnostic counts
 fit on one line.
 
-The Edits summary
-compares the saved starting and final checkpoints,
-including captured formatter, command, child-agent, and external edits. Its file counts,
-line counts, hunks, and raw-diff action all use that saved comparison. Opening a file
-navigates to the live file, whose contents may have changed since capture.
+**Edits** updates as file operations finish. It shows their combined effect on
+the original files. Replacing one line twice counts as one replacement. Expand
+the Edits group under commentary to inspect each operation separately.
+An **incomplete** label means Forge could verify only part of the reported work.
+
+**Checkpoint** compares the opening and closing workspace captures. It includes
+changes from commands, formatters, child agents and other writers. **Matches
+edits** means the captured changes agree with the reconstructed result, including
+content and file modes. Both rows still open their own diffs. Older exchanges
+may have only the checkpoint comparison.
+
+Open a code row to jump to that line in the current file. The line must still
+contain the same text at the same position. Unrelated edits elsewhere are fine.
+Ambiguous rows such as a closing brace also need matching nearby context.
 File Undo restores the recorded working-tree versions. It does not roll back staging,
 and staging or unstaging unchanged bytes does not count as an edit. A staged-only
 file restored from its Git blob can use Git's line endings instead of its previous
 working-tree line endings.
-If the host exits before saving a closing checkpoint, Edits and File Undo report
+If the host exits before saving a closing checkpoint, Checkpoint and File Undo report
 the missing checkpoint. You can resume the session with a new exchange.
 The raw diff opens in a separate read-only tab when the transcript window is
 protected. Press `q` in that diff to return to the transcript.
@@ -1678,12 +1687,9 @@ mark shows completion. Copilot supplies the list. Checking off the last step
 does not finish a plan, goal or check. Todos disappear when the turn ends
 and do not appear in saved exchanges.
 
-A file created and deleted within the captured interval is absent from the workspace result
-but remains in Edits. An empty saved comparison produces no workspace-change row.
-Missing checkpoint evidence displays **Edits unavailable**, including non-Git
-workspaces. An exchange that was running when Forge stopped gets its comparison when
-Harness next starts, so it shows the edits present at that start, including any made
-while Forge was not running. An active exchange without a saved comparison displays a pending indication.
+A file created and deleted within an exchange remains in the individual operations.
+When both net results are empty, Forge omits both headings. Outside Git or with
+checkpoint capture disabled, individual reports remain available without file undo.
 During recapture, a nonempty previous comparison remains visible as **previous capture**.
 Failed recapture retains that comparison with the
 failure reason. Checkpoints remain available through `/undo`.
@@ -1896,7 +1902,7 @@ Its row leaves the list at once and the selection moves to the next row; if Harn
 refuses the deletion, the row returns with the reason.
 The `/undo` list uses up to 30% of the Harness area and opens on the newest exchange
 at the bottom. Press Up to move toward earlier exchanges. **Time** shows the
-timeline's Thought duration. **Edits** shows the changed file count, added lines,
+timeline's Thought duration. **Checkpoint** shows the changed file count, added lines,
 and removed lines as `2 · +3 −3`. The three counts align across rows, with
 green additions and red deletions. It leaves the cell blank for a confirmed empty comparison
 and `—` when a completed comparison is unavailable. In the Main timeline,
@@ -1908,6 +1914,10 @@ Selecting an exchange keeps it and every earlier exchange. Forge rolls back the 
 that follow and returns the first removed exchange's prompt to the composer when you wrote it.
 The latest exchange is available for browsing. **Before first exchange** rolls back the
 whole conversation when the provider supports it.
+
+The file restore preview warns if the selected checkpoints include changes
+outside reported edits or if Forge cannot verify the full range. Review these
+warnings alongside any later edits or HEAD changes before choosing **Restore anyway**.
 
 Choose **Conversation only** to keep current files or **Conversation and files** to restore
 the closing checkpoint of the last exchange you keep. **Before first exchange**

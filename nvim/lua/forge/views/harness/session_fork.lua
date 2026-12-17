@@ -81,7 +81,7 @@ function M.pick_exchange(options)
         option_list = choices,
         selected_index = selected or #choices,
         wrap_selection = false,
-        column_headers = { "Time", "Edits", "Details" },
+        column_headers = { "Time", "Checkpoint", "Details" },
         flexible_column = 3,
         empty_text = "This session has no finished exchanges available to fork.",
       } },

@@ -48,6 +48,92 @@ T["replaying_a_row_append_preserves_cursor_and_extmark"] = function()
   eq(vim.api.nvim_buf_get_extmark_by_id(bufnr, namespace, mark, {}), { 0, 0 })
 end
 
+T["saved edit opens only a matching line and checks adjacent context in unsaved buffers"] = function()
+  local rpc = require("forge.rpc")
+  local source = require("forge.source_document")
+  local host = mock_client.new()
+  local initial = mock_client.recording("saved-diff-controls.json").initial
+  local block = initial.snapshot.block[1]
+  block.text = { "--- a/old.txt", "+++ b/file.txt", "@@ -8,3 +7,3 @@", "-blue", "+\tgreen  ", " }", " tail" }
+  block.metadata = { target = {}, decoration = {}, editable_region = {},
+    source_lines = mock_client.recording("saved-diff-lines.json") }
+  initial.snapshot.block, initial.more = { block }, false
+  host:handle(rpc.active.document, function(request)
+    initial.snapshot.document = request.spec.params.document
+    request:reply(initial)
+  end)
+  host:handle(rpc.repository_source_document, function(request) request:reply({}) end)
+  local directory = vim.fn.tempname()
+  vim.fn.mkdir(directory)
+  local path = vim.fs.joinpath(directory, "file.txt")
+  local state, destination
+  MiniTest.finally(function()
+    if destination then pcall(vim.api.nvim_buf_delete, destination, { force = true }) end
+    if state then pcall(source.close, state) end
+    pcall(vim.fn.delete, directory, "rf")
+  end)
+  vim.fn.writefile({ "unrelated", "", "", "", "", "", "\tgreen  ", "}", "changed" }, path)
+  state = source.open_harness_diff({ session_id = "jump-fixture", source_workspace = directory, input = {} })
+  wait_until(function() return vim.api.nvim_get_current_buf() == state.replica.buffer end, "saved diff did not open")
+  vim.api.nvim_win_set_cursor(0, { 5, 3 })
+  keymap.feed("<CR>")
+  destination = vim.api.nvim_get_current_buf()
+  eq(vim.api.nvim_buf_get_name(destination), vim.fn.fnamemodify(path, ":p"))
+  eq(vim.api.nvim_win_get_cursor(0), { 7, 2 })
+  vim.api.nvim_buf_set_lines(destination, 6, 7, true, { "\tgreen " })
+  keymap.feed(",")
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+  local notices = notify.capture({ notifications = true })
+  keymap.feed("<CR>")
+  eq(vim.api.nvim_win_get_cursor(0), { 5, 3 })
+  vim.api.nvim_win_set_cursor(0, { 6, 1 })
+  keymap.feed("<CR>")
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+  eq(#notices, 2)
+  vim.api.nvim_buf_set_lines(destination, 8, 9, true, { "tail" })
+  keymap.feed("<CR>")
+  eq(vim.api.nvim_get_current_buf(), destination)
+  eq(vim.api.nvim_win_get_cursor(0), { 8, 0 })
+  eq(vim.bo[destination].modified, true)
+end
+
+T["inline edit refuses a shifted line and opens a matching deletion on the old path"] = function()
+  local replica = require("forge.buffer")
+  local actions = require("forge.views.harness.source_actions")
+  local owner = replica.open("inline-edit", { source_projected = true })
+  local directory = vim.fn.tempname()
+  vim.fn.mkdir(directory)
+  local path = vim.fs.joinpath(directory, "old.txt")
+  MiniTest.finally(function()
+    pcall(replica.close, owner)
+    pcall(vim.fn.delete, directory, "rf")
+  end)
+  vim.api.nvim_set_current_buf(owner.buffer)
+  local metadata = { target = {}, decoration = {}, editable_region = {},
+    source_lines = mock_client.recording("saved-diff-lines.json") }
+  eq(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
+    { id = "inline", text = { "file", "hunk", "", "     blue", "     \tgreen  ", "     }", "     tail" }, metadata = metadata },
+  } }).kind, "Applied")
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  eq(actions.open_diff_line(owner, directory), false)
+  local notices = notify.capture({ notifications = true })
+  vim.api.nvim_win_set_cursor(0, { 4, 7 })
+  eq(actions.open_diff_line(owner, directory), true)
+  eq(vim.api.nvim_get_current_buf(), owner.buffer)
+  vim.fn.writefile({ "", "", "", "", "", "", "", "other", "blue" }, path)
+  eq(actions.open_diff_line(owner, directory), true)
+  eq(vim.api.nvim_get_current_buf(), owner.buffer)
+  eq(vim.api.nvim_win_get_cursor(0), { 4, 7 })
+  eq(#notices, 2)
+  local target = vim.fn.bufadd(path)
+  vim.fn.bufload(target)
+  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, target, { force = true }) end)
+  vim.api.nvim_buf_set_lines(target, 7, 8, true, { "blue" })
+  eq(actions.open_diff_line(owner, directory), true)
+  eq(vim.api.nvim_get_current_buf(), target)
+  eq(vim.api.nvim_win_get_cursor(0), { 8, 2 })
+end
+
 T["saved diff opens a captured gap through the revisioned source document"] = function()
   local rpc = require("forge.rpc")
   local source = require("forge.source_document")

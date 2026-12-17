@@ -1,4 +1,99 @@
 use forge_harness_storage::Result;
+
+/// Retain the ancestor's reported patch only while a visible fork needs that exchange.
+#[test]
+fn fork_holds_reported_edits_until_its_last_reference_is_gone() -> Result<()> {
+    use forge_exchange::ExchangeOutcome;
+    use forge_harness_storage::{
+        database::HistoryConnection, exchange_summary::record::CompletedExchangeSummary,
+        fork_lineage::inherited_exchange_ids, objects, projection::exchange,
+        retention::{graph::retained_history, objects::{WorkflowObjects, reclaim_idle_objects}, prune::prune_reachable},
+    };
+    use std::path::Path;
+
+    struct NoWorkflows;
+    impl WorkflowObjects for NoWorkflows {
+        fn task_report(_: &str) -> Result<Option<String>> {
+            unreachable!()
+        }
+
+        fn visit_captures(
+            _: &Path,
+            _: &mut dyn FnMut() -> Result<()>,
+            _: impl FnMut(&str) -> Result<()>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    #[expect(clippy::disallowed_methods, reason = "exercise disposable history and idle reclamation")]
+    let mut history = HistoryConnection::open(root)?;
+    let store = objects::open(root)?;
+    let retained = store.put(b"first exchange patch")?;
+    let later = store.put(b"later exchange patch")?;
+    drop(store);
+    let transaction = history.transaction()?;
+    transaction.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings,
+                              deleted, created_at_ms, updated_at_ms)
+         VALUES ('source', '.', 'Deleted source', 0, NULL, 'mock', '{}', 1, 1, 1),
+                ('fork', '.', 'Live fork', 5, 'source', 'mock', '{}', 0, 3, 3);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms)
+         VALUES (1, 'source', 3, 1, 0, 2), (2, 'source', 3, 4, 0, 5);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
+         VALUES (1, 1, 'mock', 2, 1, 2);
+         INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork', 5, 1);",
+    )?;
+    super::deny_selects(&transaction)?;
+    for (id, object) in [(1, &retained), (2, &later)] {
+        let mut summary = CompletedExchangeSummary::new(id, ExchangeOutcome::Complete);
+        summary.edit_file_count = Some(1);
+        summary.edit_added_line_count = Some(3);
+        summary.edit_deleted_line_count = Some(2);
+        summary.edit_comparison = Some("differs".into());
+        summary.edit_object_id = Some(object.clone());
+        summary.write(&transaction)?;
+    }
+    super::allow_reads(&transaction)?;
+    let graph = retained_history(&transaction, &["source".into()].into(), |_, _| unreachable!())?;
+    prune_reachable(&transaction, &graph)?;
+    transaction.commit()?;
+    drop(history);
+    let collect = || reclaim_idle_objects::<NoWorkflows>(root, || Ok(()), || Ok(()));
+    assert_eq!(collect()?, Some(1));
+    let store = objects::open(root)?;
+    assert_eq!(store.get(&retained)?, b"first exchange patch");
+    assert!(store.get(&later).is_err());
+    drop(store);
+
+    #[expect(clippy::disallowed_methods, reason = "reopen the fork after idle object reclamation")]
+    let mut history = HistoryConnection::open(root)?;
+    let inherited = inherited_exchange_ids(&history, "fork")?;
+    let visible = exchange::collapsed_exchanges(&history, "fork", &inherited)?;
+    assert_eq!(visible.len(), 1);
+    let summary = &visible[0].summary;
+    assert_eq!(summary.edit_object_id.as_ref(), Some(&retained));
+    assert_eq!(summary.edit_file_count, Some(1));
+    assert_eq!(summary.edit_added_line_count, Some(3));
+    assert_eq!(summary.edit_deleted_line_count, Some(2));
+    assert_eq!(summary.edit_comparison.as_deref(), Some("differs"));
+    let addressed = exchange::saved_exchange(&history, "fork", 1, &inherited)?
+        .context("missing inherited patch")?;
+    assert_eq!(&addressed.summary, summary);
+    let transaction = history.transaction()?;
+    transaction.execute("UPDATE session SET deleted = 1 WHERE id = 'fork'", [])?;
+    let deleting = ["source".into(), "fork".into()].into();
+    let graph = retained_history(&transaction, &deleting, |_, _| unreachable!())?;
+    prune_reachable(&transaction, &graph)?;
+    transaction.commit()?;
+    drop(history);
+    assert_eq!(collect()?, Some(1));
+    assert!(objects::open(root)?.get(&retained).is_err());
+    Ok(())
+}
+
 #[test]
 fn settings_can_replace_only_a_provisional_native_conversation() -> Result<()> {
     use forge_harness_storage::turn;

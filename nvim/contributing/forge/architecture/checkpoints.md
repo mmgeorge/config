@@ -43,12 +43,29 @@ Acquisition failure or the 25-second barrier deadline denies tool execution. If 
 
 At terminal capture, `forge_exchange::change::ProviderChangeIndex` collects paths from successful structured file changes in the main timeline and every child-agent turn. Storage retains the original operations and the normalized paths on both sides of a move. Live headings, saved agent summaries, and handoffs use the same workspace filter to exclude the current version’s plan authoring files. The reported operation diff still includes those edits.
 
-The comparer produces a diff restricted to the attributed paths and a full checkpoint diff, both from the same baseline-to-terminal comparison, so repeated edits and reversions collapse into one patch. The full comparison supplies the exchange's **Edits** summary, which can include command, formatter, child, and external edits. Provider attribution stays internal and never claims exclusive authorship. Non-Git exchanges keep provider-reported edits without any checkpoint or rollback. Capture and commit both require every delegated child exchange to be terminal through `SqliteStore::require_settled_descendants`, and the non-Git finalization path enforces the same guard. Commit repeats the check so a stale observation cannot freeze a workspace that a child may still change.
+The full comparison supplies **Checkpoint**, including changes from commands,
+formatters, children and external writers. The path-filtered checkpoint diff
+remains available internally. Filtering alone cannot separate two writes to
+the same file. Capture and commit both require all delegated work to settle.
+Non-Git exchanges retain provider reports without a workspace checkpoint.
+
+**Edits** replays successful root, child and host operations in commit order
+against the retained opening files. The broker deduplicates correlated effects.
+Each read worker takes the preceding result before it reserves capacity. It
+replaces the contribution of each affected path and publishes the latest totals
+after the corresponding tool update. Missing preimages and uncertain ordering
+make the comparison incomplete. The closing job waits for the frozen prefix
+and verifies the revision again at commit.
+
+The summary stores net counts, comparison status and an optional immutable
+object containing the patch and per-path endpoint identities. Equality requires
+the same changed paths, content and modes. Undo composes identities across
+the selected exchanges and warns about discrepancies, including changes
+between exchanges. Only the checkpoint pair determines the restore paths.
 
 Saved history shows **Changed** for a successful provider file-change tool
 with a saved patch. The tool's display row supplies the heading counts and the
-stream of reported operations for its owning exchange. **Edits** compares the
-saved workspace checkpoints.
+stream of reported operations for its owning exchange.
 
 The host stores each root or managed file callback as an artifact reference
 keyed by exchange and callback ordinal. The reference identifies the original
@@ -60,12 +77,12 @@ mutation reservation while the turn keeps its own checkpoint and timing facts.
 ## Comparison
 
 Undo reads each exchange's saved comparison and uses the same display patch
-statistics as the timeline's **Edits** heading. A completed empty patch provides
+statistics as the timeline's **Checkpoint** heading. A completed empty patch provides
 a confirmed zero, while a pending, failed, or unreadable comparison supplies no count.
 
 The exchange summary stores the displayed file and line counts and both
 checkpoint IDs. The writer commits these facts with the closing checkpoint.
-When the user expands **Edits** or opens its diff, the timeline resolves those
+When the user expands **Checkpoint** or opens its diff, the timeline resolves those
 IDs to their saved manifests directly. A fork carries the exact comparison
 available at its selected turn in the sealed timeline snapshot.
 

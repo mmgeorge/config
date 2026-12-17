@@ -656,6 +656,60 @@ pub async fn checkpoint_diff_for_paths(
     checkpoint_diff_matching(objects, reads, engine, before, after, Some(path_set)).await
 }
 
+/// Render a reconstructed path on the caller's blocking worker using checkpoint semantics.
+pub fn text_patch(
+    path: &str,
+    before: Option<(u32, Arc<String>)>,
+    after: Option<(u32, Arc<String>)>,
+) -> Result<String> {
+    if before == after {
+        return Ok(String::new());
+    }
+    let mut output = Vec::new();
+    let (old, new) = write_checkpoint_header(
+        path,
+        before.as_ref().map(|(mode, _)| *mode),
+        after.as_ref().map(|(mode, _)| *mode),
+        &mut output,
+    )?;
+    let version = |file: Option<(u32, Arc<String>)>| match file {
+        Some((_, content)) => SourceVersion::from_shared(content, Representation::Raw),
+        None => Ok(SourceVersion::empty(Representation::Raw)),
+    };
+    let diff = forge_diff::raw::compute_hunks(SourcePair {
+        old: version(before)?,
+        new: version(after)?,
+    });
+    write_unified(&diff, &old, &new, 3, &mut output)?;
+    Ok(String::from_utf8(output)?)
+}
+
+fn write_checkpoint_header(
+    path: &str,
+    before_mode: Option<u32>,
+    after_mode: Option<u32>,
+    output: &mut Vec<u8>,
+) -> Result<(String, String)> {
+    let mut before = format!("a/{path}");
+    let mut after = format!("b/{path}");
+    write_file_header(&before, &after, output)?;
+    match (before_mode, after_mode) {
+        (None, Some(mode)) => {
+            writeln!(output, "new file mode {mode:o}")?;
+            before = "/dev/null".into();
+        }
+        (Some(mode), None) => {
+            writeln!(output, "deleted file mode {mode:o}")?;
+            after = "/dev/null".into();
+        }
+        (Some(old), Some(new)) if old != new => {
+            writeln!(output, "old mode {old:o}\nnew mode {new:o}")?;
+        }
+        _ => {}
+    }
+    Ok((before, after))
+}
+
 async fn checkpoint_diff_matching(
     objects: &ObjectStore,
     reads: &BlockingReadPool,
@@ -692,17 +746,8 @@ async fn checkpoint_diff_matching(
         if matches!(source, CheckpointSource::IdenticalBytes) && before_mode == after_mode {
             continue;
         }
-        let before_name = format!("a/{path}");
-        let after_name = format!("b/{path}");
-        write_file_header(&before_name, &after_name, &mut output)?;
-        match (before_mode, after_mode) {
-            (None, Some(mode)) => writeln!(output, "new file mode {mode:o}")?,
-            (Some(mode), None) => writeln!(output, "deleted file mode {mode:o}")?,
-            (Some(old), Some(new)) if old != new => {
-                writeln!(output, "old mode {old:o}\nnew mode {new:o}")?;
-            }
-            _ => {}
-        }
+        let (before_header, after_header) =
+            write_checkpoint_header(&path, before_mode, after_mode, &mut output)?;
         let pair = match source {
             CheckpointSource::IdenticalBytes => continue,
             CheckpointSource::Text(pair) => pair,
@@ -725,17 +770,7 @@ async fn checkpoint_diff_matching(
             .map_err(|error| {
                 crate::CheckpointError::external("compare checkpoint sources", error)
             })?;
-        let before_header = if before_id.is_some() {
-            before_name.as_str()
-        } else {
-            "/dev/null"
-        };
-        let after_header = if after_id.is_some() {
-            after_name.as_str()
-        } else {
-            "/dev/null"
-        };
-        write_unified(&diff, before_header, after_header, 3, &mut output)?;
+        write_unified(&diff, &before_header, &after_header, 3, &mut output)?;
     }
     String::from_utf8(output).context("checkpoint diff output is not UTF-8")
 }

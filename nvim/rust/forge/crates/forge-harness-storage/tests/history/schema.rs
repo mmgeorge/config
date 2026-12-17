@@ -4,6 +4,13 @@ use forge_harness_storage::{preferences, state};
 use rusqlite::Connection;
 use std::path::Path;
 
+#[derive(Clone, Copy)]
+enum PriorLayout {
+    Original,
+    FreshAgentSummary,
+    MigratedAgentSummary,
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "test the public admission boundary on a disposable history database"
@@ -23,25 +30,43 @@ fn markers(connection: &HistoryConnection) -> Result<(u32, u32)> {
     clippy::disallowed_methods,
     reason = "create an exact prior-revision schema in disposable history"
 )]
-fn prior_revision(root: &Path) -> Result<Connection> {
+fn prior_revision(root: &Path, layout: PriorLayout) -> Result<Connection> {
     forge_harness_storage::layout::prepare(root)?;
     std::fs::create_dir_all(state::directory(root))?;
     let mut schema = String::new();
-    let mut removed = 0;
+    let mut agent_columns = Vec::new();
+    let mut removed_edits = 0;
     for line in include_str!("../../src/schema.sql").split_inclusive('\n') {
-        if line.trim().starts_with("agent_") && line.trim().ends_with(" INTEGER,") {
-            removed += 1;
-        } else {
-            schema.push_str(line);
+        let definition = line.trim();
+        if definition.starts_with("edit_") {
+            removed_edits += 1;
+            continue;
         }
+        if definition.starts_with("agent_") && definition.ends_with(" INTEGER,") {
+            agent_columns.push(definition.trim_end_matches(','));
+            if !matches!(layout, PriorLayout::FreshAgentSummary) {
+                continue;
+            }
+        }
+        schema.push_str(line);
     }
-    assert_eq!(removed, 13);
+    assert_eq!(removed_edits, 5);
+    assert_eq!(agent_columns.len(), 13);
     let connection = Connection::open(state::database(root))?;
     let transaction = connection.unchecked_transaction()?;
     transaction.execute_batch(&schema)?;
+    if matches!(layout, PriorLayout::MigratedAgentSummary) {
+        for column in agent_columns {
+            transaction.execute_batch(&format!("ALTER TABLE exchange_summary ADD COLUMN {column}"))?;
+        }
+    }
     transaction.commit()?;
     connection.pragma_update(None, "application_id", 0x464f5247_i64)?;
-    connection.pragma_update(None, "user_version", REVISION - 1)?;
+    let revision = match layout {
+        PriorLayout::Original => 118,
+        PriorLayout::FreshAgentSummary | PriorLayout::MigratedAgentSummary => 119,
+    };
+    connection.pragma_update(None, "user_version", revision)?;
     Ok(connection)
 }
 
@@ -66,7 +91,7 @@ fn insert_migration_facts(connection: &Connection) -> Result<()> {
 fn writable_open_migrates_agent_summary_columns_in_place() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let current = prior_revision(root)?;
+    let current = prior_revision(root, PriorLayout::Original)?;
     insert_migration_facts(&current)?;
     drop(current);
 
@@ -122,7 +147,8 @@ fn writable_open_migrates_agent_summary_columns_in_place() -> Result<()> {
         migrated.query_row(
             "SELECT count(*) FROM exchange_summary
              WHERE exchange_id = 420 AND agent_completed_count IS NULL
-               AND agent_file_changed_count IS NULL",
+               AND agent_file_changed_count IS NULL AND edit_file_count IS NULL
+               AND edit_comparison IS NULL",
             [],
             |row| row.get::<_, u32>(0),
         )?,
@@ -132,10 +158,63 @@ fn writable_open_migrates_agent_summary_columns_in_place() -> Result<()> {
 }
 
 #[test]
+fn edit_summary_migration_preserves_both_agent_layouts() -> Result<()> {
+    for layout in [PriorLayout::FreshAgentSummary, PriorLayout::MigratedAgentSummary] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let prior = prior_revision(root, layout)?;
+        insert_migration_facts(&prior)?;
+        prior.execute_batch(
+            "UPDATE exchange SET state = 3, closed_at_ms = 20 WHERE id = 420;
+             UPDATE exchange_summary SET file_changed_count = 2, file_added_line_count = 6,
+             file_deleted_line_count = 4, file_provider_changed_count = 1,
+             agent_completed_count = 3 WHERE exchange_id = 420",
+        )?;
+        drop(prior);
+        let migrated = open(root)?;
+        assert_eq!(markers(&migrated)?.0, 120);
+        let summary = forge_harness_storage::exchange_summary::saved(&migrated, "migration-session", 420)?
+            .context("migration lost the exchange summary")?;
+        assert_eq!(summary.file_changed_count, Some(2));
+        assert_eq!(summary.file_added_line_count, Some(6));
+        assert_eq!(summary.file_deleted_line_count, Some(4));
+        assert_eq!(summary.file_provider_changed_count, Some(1));
+        assert_eq!(summary.agent_totals.agent_completed_count, Some(3));
+        assert_eq!(summary.edit_file_count, None);
+        assert_eq!(summary.edit_added_line_count, None);
+        assert_eq!(summary.edit_deleted_line_count, None);
+        assert_eq!(summary.edit_object_id, None);
+        assert_eq!(summary.edit_comparison, None);
+        let columns: u32 = migrated.query_row(
+            "SELECT count(*) FROM pragma_table_info('exchange_summary')
+             WHERE name GLOB 'edit_*' AND \"notnull\" = 0 AND dflt_value IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(columns, 5);
+        let before = markers(&migrated)?;
+        drop(migrated);
+        assert_eq!(markers(&open(root)?)?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_agent_summary_migration_rolls_back_schema_and_revision() -> Result<()> {
+    for (layout, revision) in [
+        (PriorLayout::Original, 118),
+        (PriorLayout::FreshAgentSummary, 119),
+        (PriorLayout::MigratedAgentSummary, 119),
+    ] {
+        assert_failed_upgrade_preserves_layout(layout, revision)?;
+    }
+    Ok(())
+}
+
+fn assert_failed_upgrade_preserves_layout(layout: PriorLayout, revision: u32) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let current = prior_revision(root)?;
+    let current = prior_revision(root, layout)?;
     current.pragma_update(None, "foreign_keys", false)?;
     current.execute_batch(
         "INSERT INTO exchange_summary (
@@ -162,16 +241,16 @@ fn failed_agent_summary_migration_rolls_back_schema_and_revision() -> Result<()>
     let after = Connection::open(database_path)?;
     assert_eq!(
         after.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-        REVISION - 1
+        revision
     );
     assert_eq!(
         after.query_row(
             "SELECT count(*) FROM pragma_table_info('exchange_summary')
-             WHERE name GLOB 'agent_*'",
+             WHERE name GLOB 'agent_*' OR name GLOB 'edit_*'",
             [],
             |row| row.get::<_, u32>(0),
         )?,
-        0
+        if revision == 118 { 0 } else { 13 }
     );
     assert_eq!(
         after.query_row(
@@ -189,7 +268,7 @@ fn migration_refuses_invalid_history_and_live_owners_without_writes() -> Result<
     for invalid_schema in [false, true] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        let current = prior_revision(root)?;
+        let current = prior_revision(root, PriorLayout::MigratedAgentSummary)?;
         insert_migration_facts(&current)?;
         if invalid_schema {
             current.execute_batch("DROP TABLE thread")?;
@@ -201,7 +280,7 @@ fn migration_refuses_invalid_history_and_live_owners_without_writes() -> Result<
         if invalid_schema {
             let error = open(root)
                 .err()
-                .context("invalid v118 history was admitted")?;
+                .context("invalid revision 119 history was admitted")?;
             assert!(
                 error.to_string().contains("Required table thread"),
                 "{error}"
@@ -225,10 +304,34 @@ fn migration_refuses_invalid_history_and_live_owners_without_writes() -> Result<
 }
 
 #[test]
+fn partial_or_unsupported_edit_migration_is_rejected_without_writes() -> Result<()> {
+    for (statement, diagnostic) in [
+        (
+            "ALTER TABLE exchange_summary ADD COLUMN edit_file_count INTEGER",
+            "Required table exchange_summary",
+        ),
+        ("PRAGMA user_version = 117", "schema version"),
+        ("PRAGMA application_id = 42", "application ID"),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let prior = prior_revision(root, PriorLayout::FreshAgentSummary)?;
+        prior.execute_batch(statement)?;
+        drop(prior);
+        let path = state::database(root);
+        let before = std::fs::read(&path)?;
+        let error = open(root).err().context("invalid migration input was admitted")?;
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert_eq!(std::fs::read(path)?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn read_only_open_rejects_supported_migration_input_without_writes() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let current = prior_revision(root)?;
+    let current = prior_revision(root, PriorLayout::FreshAgentSummary)?;
     insert_migration_facts(&current)?;
     drop(current);
 
@@ -269,6 +372,10 @@ fn current_build_rejects_newer_schema_without_rewriting_it() -> Result<()> {
 fn matching_revision_rejects_missing_and_incompatible_objects_without_repair() -> Result<()> {
     for (statement, message) in [
         ("DROP TABLE thread", "Required table thread"),
+        (
+            "ALTER TABLE exchange_summary DROP COLUMN edit_comparison",
+            "Required table exchange_summary",
+        ),
         (
             "ALTER TABLE turn DROP COLUMN provider_boundary_id",
             "Required table turn",

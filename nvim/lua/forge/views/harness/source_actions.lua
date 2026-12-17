@@ -89,20 +89,134 @@ function M.open_link(workspace, destination, column)
   vim.api.nvim_win_set_cursor(window, { target_line, column or 0 })
 end
 
+---Check a complete logical line without altering whitespace or searching nearby.
+---@param buffer integer
+---@param line integer
+---@param text string
+---@return boolean
+local function matches(buffer, line, text)
+  return line > 0 and line <= vim.api.nvim_buf_line_count(buffer)
+    and vim.api.nvim_buf_get_lines(buffer, line - 1, line, true)[1] == text
+end
+
+---@param buffer integer
+---@param target table
+---@param text string
+---@return boolean
+local function compatible(buffer, target, text)
+  if not matches(buffer, target.line, text) then return false end
+  if not target.context then return true end
+  for _, neighbor in ipairs(target.context) do
+    if matches(buffer, neighbor.line, neighbor.text) then return true end
+  end
+  return false
+end
+
+---Resolve both paths before allowing a patch to open a local file.
+---@param workspace? string
+---@param name string
+---@return string?
+local function workspace_file(workspace, name)
+  if not workspace or workspace == "" or name:find("%c") then return end
+  for component in name:gmatch("[^/\\]+") do
+    if component == ".." then return end
+  end
+  local root = vim.uv.fs_realpath(workspace)
+  local path = source_path(workspace, name)
+  local real = vim.uv.fs_realpath(path)
+  if not root or not real or not vim.fs.relpath(root, real) then return end
+  local stat = vim.uv.fs_stat(real)
+  if stat and stat.type == "file" and vim.fn.filereadable(real) == 1 then return path end
+end
+
+---Handle only mapped code rows. Leave gaps, headings and other actions to the caller.
+---@param session table
+---@param workspace? string
+---@return boolean
+function M.open_diff_line(session, workspace)
+  if not session or session.buffer ~= vim.api.nvim_get_current_buf() then return false end
+  local window, revision = vim.api.nvim_get_current_win(), session.revision
+  local cursor = vim.api.nvim_win_get_cursor(window)
+  local location = require("forge.buffer").display_location(session, cursor[1] - 1, cursor[2])
+  if not location then return false end
+  local source = session.projection and session.projection.source or session
+  local entry = source.block[location.block]
+  if not entry or not entry.metadata.source_lines then return false end
+  local position = require("forge.node_projection").source_position(session, location.block, location.position)
+  local target
+  for _, line in ipairs(entry.metadata.source_lines) do
+    if line.row == position.row then target = line break end
+  end
+  if not target then return false end
+  local function decline(message)
+    notifications.warn(message, "Forge diff")
+    return true
+  end
+  local tick = vim.api.nvim_buf_get_changedtick(session.buffer)
+  local function current()
+    return session.status == "Applied" and not session.applying and not session.update_pending
+      and session.revision == revision and session.changedtick == tick and vim.api.nvim_get_current_win() == window
+      and vim.api.nvim_get_current_buf() == session.buffer and vim.api.nvim_buf_get_changedtick(session.buffer) == tick
+      and vim.deep_equal(vim.api.nvim_win_get_cursor(window), cursor)
+  end
+  if not current() then return decline("The diff is updating") end
+  local display = session.block[location.block]
+  local column, removal = require("forge.inline_removals").source(display.metadata, location.position.row, cursor[2])
+  if removal then return decline("Inline deletion markers have no source location") end
+  local row = entry.text and entry.text[position.row + 1] or vim.api.nvim_get_current_line()
+  local prefix = #row - target.bytes
+  if prefix < 0 then return decline("The diff line is incomplete") end
+  local expected = row:sub(prefix + 1)
+  local path = workspace_file(workspace, target.path)
+  if not path then return decline("Source file is missing or outside the workspace") end
+  local added, buffer = pcall(vim.fn.bufadd, path)
+  if not added or buffer <= 0 then return decline("Could not open the source file") end
+  local loaded = vim.api.nvim_buf_is_loaded(buffer)
+  local function reject(message)
+    if not loaded and vim.api.nvim_buf_is_loaded(buffer) and not vim.bo[buffer].modified
+      and #vim.fn.win_findbuf(buffer) == 0 then
+      pcall(vim.api.nvim_buf_delete, buffer, { unload = true })
+    end
+    return decline(message)
+  end
+  if not loaded and (not pcall(vim.fn.bufload, buffer) or not vim.api.nvim_buf_is_loaded(buffer)) then
+    return reject("Could not load the source file")
+  end
+  if vim.bo[buffer].buftype ~= "" or workspace_file(workspace, target.path) ~= path then
+    return reject("The source file is no longer available")
+  end
+  local changed = vim.api.nvim_buf_get_changedtick(buffer)
+  if not compatible(buffer, target, expected) then return reject("Source line or adjacent context no longer matches") end
+  if not current() then return reject("The diff changed while opening the source file") end
+  if changed ~= vim.api.nvim_buf_get_changedtick(buffer) and not compatible(buffer, target, expected) then
+    return reject("Source changed while opening the file")
+  end
+  M.open_file(workspace, { path = path, line = target.line, column = math.max(column - prefix, 0) + 1 }, buffer)
+  return true
+end
+
 ---Open a source location, clamping stale coordinates to the current file.
 ---@param workspace string
 ---@param action ForgeHarnessSourceAction
-function M.open_file(workspace, action)
+---@param verified? integer Buffer whose source text was checked before opening.
+function M.open_file(workspace, action, verified)
   local path = source_path(workspace, action.path)
   if vim.fn.filereadable(path) ~= 1 then
     notifications.warn("Source file is no longer available: " .. path, "ForgeHarness")
     return
   end
   local return_path = vim.api.nvim_buf_get_name(0)
-  local opened, failure = pcall(vim.api.nvim_cmd, { cmd = "tabedit", args = { path } }, {})
+  local jump = require("forge.infra.jump")
+  local origin = verified and jump.push(vim.api.nvim_get_current_win())
+  local opened, failure = pcall(function()
+    if verified then vim.cmd("tab sbuffer " .. verified)
+    else vim.api.nvim_cmd({ cmd = "tabedit", args = { path } }, {}) end
+  end)
   if not opened then notifications.error(failure, "ForgeHarness") return end
-  if return_path ~= "" then
+  if origin then jump.link(vim.api.nvim_get_current_win(), origin) end
+  if return_path ~= "" or origin then
     vim.keymap.set("n", ",", function()
+      if jump.back(vim.api.nvim_get_current_win()) then return end
       local returned, return_failure = pcall(vim.api.nvim_cmd, { cmd = "tabprevious" }, {})
       if not returned then
         notifications.error(return_failure, "ForgeHarness")

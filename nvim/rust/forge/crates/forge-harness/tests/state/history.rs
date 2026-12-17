@@ -17,7 +17,8 @@ use rusqlite::Connection;
 /// Refuse incompatible revisions before decoding session fields and leave their contents intact.
 #[test]
 fn unsupported_history_preserves_the_original_revision_and_session() -> Result<()> {
-    for version in [REVISION - 2, REVISION + 1] {
+    // Revisions 118 and 119 are both supported migration inputs.
+    for version in [117, REVISION + 1] {
         let root = tempfile::tempdir()?;
         SqliteStore::open(root.path())?.save_session(&session()?)?;
         let connection = Connection::open(state::database(root.path()))?;

@@ -2239,6 +2239,27 @@ impl SessionPresentation {
         Ok(patch)
     }
 
+    /// A new or removed heading needs a splice. A further edit can refresh just that heading.
+    pub(crate) fn update_reported_edits(
+        &mut self,
+        exchange_id: &str,
+        edits: Arc<forge_exchange::change::replay::ReportedEdits>,
+    ) -> Result<Option<TimelinePatch>> {
+        let Some(patch) = self.timeline.update_reported_edits(exchange_id, Arc::clone(&edits))? else {
+            return Ok(None);
+        };
+        if let Some(open) = self.open.as_mut()
+            && open.agent_scope.is_none()
+            && !open.saved_agent_scope
+            && open.view.failure.is_none()
+            && refresh_reported_edits(open, &patch, exchange_id, &edits)?
+        {
+            return Ok(Some(patch));
+        }
+        self.project_patch(&patch);
+        Ok(Some(patch))
+    }
+
     pub(crate) fn update_exchange_usage(
         &mut self,
         exchange_id: &str,
@@ -5957,6 +5978,50 @@ fn reproject_exchange<'timeline>(
     Ok((position, source, false))
 }
 
+/// Preserve the expanded diff branch. Its existing refresh path compares the new source on sync.
+fn refresh_reported_edits(
+    open: &mut OpenSession,
+    patch: &TimelinePatch,
+    exchange_id: &str,
+    edits: &forge_exchange::change::replay::ReportedEdits,
+) -> Result<bool> {
+    use super::projection::workspace::{self, Checkpoint, Edits};
+    use forge_transcript::transcript::TranscriptRenderer;
+
+    let target = TargetId(format!("{exchange_id}:results:edits"));
+    if edits.stats.file_count == 0 || edits.patch.is_empty() {
+        open.diff.retire(&target);
+        return Ok(false);
+    }
+    if !open.action.contains_key(&target) {
+        return Ok(false);
+    }
+    let Some(previous) = open.view.transcript.document.block(&BlockId(target.0.clone())) else {
+        return Ok(false);
+    };
+    let width = open.view.transcript.views.profile().unwrap_or(&open.view.last_width);
+    let renderer = TranscriptRenderer::new(width)?;
+    let Some(row) = workspace::rows(&renderer, exchange_id, Some(Edits::resident(edits)), Checkpoint::Absent)?.pop() else {
+        return Ok(false);
+    };
+    let mut result = workspace::retained(row, width, exchange_id)?;
+    let mut block = result.entry.block.remove(0);
+    if previous.text.row_count() != block.text.row_count() {
+        return Ok(false);
+    }
+    block.metadata.node.clone_from(&previous.metadata.node);
+    block.metadata.fold.clone_from(&previous.metadata.fold);
+    open.view.transcript.apply_event(
+        &patch.session_id,
+        patch.base_revision,
+        patch.revision,
+        vec![TranscriptChange::Block { block: Box::new(block) }],
+    )?;
+    open.action.extend(result.action);
+    open.view.apply_projection()?;
+    Ok(true)
+}
+
 /// Refresh a running file change or install its completed diff at the same activity leaf.
 fn update_file_change(
     open: &mut OpenSession,
@@ -6097,14 +6162,12 @@ fn update_file_change(
         None
     };
     let mut change = Vec::new();
-    let summary = if let Some(settled) = settled {
+    if let Some(settled) = settled {
         change.push(TranscriptChange::Block {
             block: Box::new(settled),
         });
-        heading.refresh_file_change(section, summary, width, now_ms, heading_display)?
-    } else {
-        heading.refresh(section, summary, width, now_ms, heading_display)?
-    };
+    }
+    let summary = heading.refresh(section, summary, width, now_ms, heading_display)?;
     entry.target.extend(tree.action.keys().cloned());
     open.action.extend(tree.action);
     change.push(TranscriptChange::Block {

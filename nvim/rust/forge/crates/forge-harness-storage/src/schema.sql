@@ -191,6 +191,11 @@ CREATE TABLE "exchange_summary" (
     agent_token_cached_input_count INTEGER,
     agent_token_output_count INTEGER,
     agent_file_changed_count INTEGER,
+    edit_file_count INTEGER,
+    edit_added_line_count INTEGER,
+    edit_deleted_line_count INTEGER,
+    edit_object_id TEXT,
+    edit_comparison TEXT,
     CHECK((response_stream_id IS NULL) = (response_text_end_byte IS NULL) AND
           (response_stream_id IS NULL) = (response_at_ms IS NULL))
 );

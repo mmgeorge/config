@@ -21,6 +21,7 @@ impl HarnessBroker {
             pending_message_ids,
             runtime.access_label,
         )?;
+        self.observe_edit(interaction, &change);
         if matches!(change, ExchangeChange::Terminal(_)) {
             self.record_automatic_compaction_source(interaction);
             if interaction.source_node_count() != previous_source_count {

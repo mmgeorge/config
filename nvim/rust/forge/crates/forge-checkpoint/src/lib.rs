@@ -9,7 +9,7 @@ mod objects;
 mod restore;
 
 pub use capture::{
-    GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths, visit_cached_objects,
+    GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths, text_patch, visit_cached_objects,
 };
 pub use directory::capture_directory;
 pub use failure::CheckpointFailure;

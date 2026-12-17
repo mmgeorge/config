@@ -62,6 +62,106 @@ async fn fail_rewind(
     Ok(())
 }
 
+async fn allow_writes(client: &mut Client, session: &str) -> Result<()> {
+    use forge_harness::protocol::configuration::ConfigureSession;
+
+    client.rpc(Some(session),
+        ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow)
+    ).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn undo_warns_about_gaps_between_matching_exchanges_and_preserves_later_edit_warnings() -> Result<()> {
+    let workspace = forge_test_support::git_repository();
+    let path = workspace.path().join("notes.txt");
+    std::fs::write(&path, "original\n")?;
+    let data = tempfile::tempdir()?;
+    let host = service();
+    let mut client = Client::new(&host);
+    let (session, store) = open(&client, &workspace, &data).await?;
+    allow_writes(&mut client, &session).await?;
+    client.submit(&session, "first", "Keep this exchange").await?;
+    settled(&store, &session, 1).await?;
+    client.provider(&session).turn([step::write_file(&path, "first edit\n")]).await?;
+    client.submit(&session, "second", "First removed exchange").await?;
+    let second = &settled(&store, &session, 2).await?[1];
+    let matching = client.rpc(Some(&session), PrepareRollback::new(&second.id)).await?;
+    assert_eq!(matching.files, 1);
+    assert!(matching.warnings.is_empty(), "{:?}", matching.warnings);
+
+    std::fs::write(&path, "between exchanges\n")?;
+    client.provider(&session).turn([step::write_file(&path, "second edit\n")]).await?;
+    client.submit(&session, "third", "Second removed exchange").await?;
+    settled(&store, &session, 3).await?;
+    std::fs::write(&path, "later edit\n")?;
+    let preview = client.rpc(Some(&session), PrepareRollback::new(&second.id)).await?;
+    assert_eq!(preview.files, 1);
+    assert_eq!(preview.warnings, [
+        "Later changes will be overwritten: notes.txt",
+        "Changes outside reported edits will be overwritten in notes.txt.",
+    ]);
+    assert_eq!(std::fs::read_to_string(&path)?, "later edit\n");
+    client.rpc(Some(&session), preview.apply()).await?;
+    assert_eq!(std::fs::read_to_string(path)?, "original\n");
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn undo_treats_an_unreplayable_patch_as_unverified() -> Result<()> {
+    let workspace = forge_test_support::git_repository();
+    let path = workspace.path().join("notes.txt");
+    std::fs::write(&path, "original\n")?;
+    let data = tempfile::tempdir()?;
+    let host = service();
+    let mut client = Client::new(&host);
+    let (session, store) = open(&client, &workspace, &data).await?;
+    allow_writes(&mut client, &session).await?;
+    client.submit(&session, "first", "Keep this exchange").await?;
+    settled(&store, &session, 1).await?;
+    client.provider(&session).turn([step::barrier("before-edit"), step::write_file(&path, "changed\n")]).await?;
+    client.submit(&session, "second", "Change notes").await?;
+    client.wait(&session, "before-edit").await?;
+    std::fs::write(&path, "external edit\n")?;
+    client.release(&session, "before-edit").await?;
+    let exchange = &settled(&store, &session, 2).await?[1];
+    let preview = client.rpc(Some(&session), PrepareRollback::new(&exchange.id)).await?;
+    assert_eq!(preview.files, 1);
+    assert_eq!(preview.warnings, ["Could not verify all reported edits for this range."]);
+    assert_eq!(std::fs::read_to_string(path)?, "changed\n");
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn undo_preserves_checkpoint_discrepancies_after_unreported_changes_cancel_out() -> Result<()> {
+    let workspace = forge_test_support::git_repository();
+    let path = workspace.path().join("notes.txt");
+    std::fs::write(&path, "original\n")?;
+    let data = tempfile::tempdir()?;
+    let host = service();
+    let mut client = Client::new(&host);
+    let (session, store) = open(&client, &workspace, &data).await?;
+    client.submit(&session, "first", "Keep this exchange").await?;
+    settled(&store, &session, 1).await?;
+    for (index, contents) in ["external\n", "original\n"].into_iter().enumerate() {
+        let hold = client.hold(&session).await?;
+        client.submit(&session, &hold, "Observe workspace").await?;
+        client.wait(&session, &hold).await?;
+        std::fs::write(&path, contents)?;
+        client.release(&session, &hold).await?;
+        let second = &settled(&store, &session, index + 2).await?[1];
+        let preview = client.rpc(Some(&session), PrepareRollback::new(&second.id)).await?;
+        if index == 0 {
+            assert_eq!(preview.files, 1);
+            assert_eq!(preview.warnings, ["Changes outside reported edits will be overwritten in notes.txt."]);
+        } else {
+            assert_eq!(preview.files, 0);
+            assert_eq!(preview.warnings, ["A checkpoint in this range differed from reported edits."]);
+        }
+    }
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
 #[tokio::test]
 async fn interrupted_restore_offers_recovery_only_after_native_rewind_fails() -> Result<()> {
     let workspace = forge_test_support::git_repository();

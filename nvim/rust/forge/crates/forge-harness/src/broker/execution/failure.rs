@@ -373,6 +373,7 @@ impl HarnessBroker {
         exchange.commit_finish(outcome, now_ms, |settled, _| {
             self.commit_failed_exchange(settled, now_ms)
         })?;
+        self.reported_edits.take();
         self.resident_workspace_baseline.take();
         self.store.publish_checkpoint_exchange(exchange)
     }

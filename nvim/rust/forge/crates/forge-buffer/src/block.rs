@@ -108,6 +108,31 @@ pub struct SourceAnchor {
     pub after: Option<std::ops::Range<usize>>,
 }
 
+/// Locate one complete source line at the end of a generated physical row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLine {
+    /// Zero-based row in the owning block.
+    pub row: usize,
+    /// Original file path on the selected side of the comparison.
+    pub path: String,
+    /// One-based destination line.
+    pub line: usize,
+    /// UTF-8 bytes after removing layout padding and patch prefixes.
+    pub bytes: usize,
+    /// Require one of these adjacent lines to match for an ambiguous target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Vec<SourceNeighbor>>,
+}
+
+/// Preserve one distinctive neighbor for navigation in a changed file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceNeighbor {
+    /// One-based destination line.
+    pub line: usize,
+    /// Original text excluding the line terminator.
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Identifies a projected container whose body can be hidden independently of native folds.
 pub struct Collapse {
@@ -295,6 +320,9 @@ pub struct BlockMetadata {
     /// Navigation evidence independent of executable targets and current display rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_anchor: Option<SourceAnchor>,
+    /// Source locations that require a line match before opening a worktree file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_lines: Vec<SourceLine>,
     /// Jump between an extracted call and its helper, independent of edit targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extraction_target: Option<BlockAnchor>,
@@ -369,6 +397,13 @@ impl BlockMetadata {
                 .source_anchor
                 .as_ref()
                 .map_or(0, |anchor| anchor.owner.capacity())
+            + self.source_lines.capacity() * size_of::<SourceLine>()
+            + self.source_lines.iter().map(|line| {
+                line.path.capacity() + line.context.as_ref().map_or(0, |context| {
+                    context.capacity() * size_of::<SourceNeighbor>()
+                        + context.iter().map(|neighbor| neighbor.text.capacity()).sum::<usize>()
+                })
+            }).sum::<usize>()
             + self.node.as_ref().map_or(0, |node| {
                 node.id.0.capacity() + node.parent.as_ref().map_or(0, |parent| parent.0.capacity())
             })
@@ -490,6 +525,19 @@ impl BufferBlock {
     }
 
     pub fn validate(&self) -> Result<(), ContractError> {
+        for line in &self.metadata.source_lines {
+            if line.line == 0
+                || line.path.is_empty()
+                || self.text.row(line.row).is_none_or(|text| {
+                    line.bytes > text.len() || !text.is_char_boundary(text.len() - line.bytes)
+                })
+                || line.context.iter().flatten().any(|neighbor| {
+                    neighbor.line == 0 || neighbor.line.abs_diff(line.line) != 1
+                })
+            {
+                return Err(ContractError("invalid source line navigation target"));
+            }
+        }
         if let Some(anchor) = &self.metadata.source_anchor
             && (anchor.owner.is_empty()
                 || anchor.before.is_none() && anchor.after.is_none()
