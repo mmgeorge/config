@@ -326,6 +326,13 @@ config.keys           = {
   },
 }
 
+if wezterm.target_triple:find("darwin") then
+  table.insert(config.keys, { key = 'phys:Equal', mods = 'CTRL', action = action.IncreaseFontSize })
+  table.insert(config.keys, { key = 'phys:Equal', mods = 'CTRL|SHIFT', action = action.IncreaseFontSize })
+  table.insert(config.keys, { key = 'phys:Minus', mods = 'CTRL', action = action.DecreaseFontSize })
+  table.insert(config.keys, { key = '0', mods = 'CTRL', action = action.ResetFontSize })
+end
+
 config.key_tables     = {
   copy_mode = {
     -- Navigation
