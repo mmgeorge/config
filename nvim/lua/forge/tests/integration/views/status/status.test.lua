@@ -3985,9 +3985,9 @@ T["rapid ignores address successive files before the host replies"] = function()
   go("B.txt", 0)
   keymap.invoke("I")
   local first = take("input")
-  eq(vim.api.nvim_get_current_line(), "Modified C.txt")
+  eq(vim.api.nvim_get_current_line(), "Modified B.txt")
   keymap.invoke("I")
-  eq(vim.api.nvim_get_current_line(), "Modified D.txt")
+  eq(vim.api.nvim_get_current_line(), "Modified B.txt")
   local patch = move_file(state, first, "unstaged", 2, 0).delta
   patch.file[1].section, patch.section[2].kind = "ignored", "ignored"
   first:reply({ success = true, patch = patch })
@@ -3999,13 +3999,13 @@ local function rapid_index_moves(section, key)
   go("B.txt", 9)
   keymap.invoke(key)
   local first = take("input")
-  eq(vim.api.nvim_get_current_line(), "Modified C.txt")
+  eq(vim.api.nvim_get_current_line(), "Modified B.txt")
   keymap.invoke(key)
   local update = move_file(state, first, section, 2, 0)
   first:reply({ operation_id = update.operation_id, update = update })
   local second = take("input")
   eq(second.spec.params.input.location.id, 3)
-  eq(vim.api.nvim_get_current_line(), "Modified D.txt")
+  eq(vim.api.nvim_get_current_line(), "Modified C.txt")
   update = move_file(state, second, section, 3, 1)
   second:reply({ operation_id = update.operation_id, update = update })
   wait_until(function() return state.replica.revision == 2 end, "second move did not publish")
@@ -4036,23 +4036,50 @@ T["branch review marks just the Visual selection viewed"] = function()
   mark_selected_lines("unstaged", "S", "Unviewed Changes", "viewed")
 end
 
-T["moving an expanded branch file retains its body and advances to the next file"] = function()
-  local state, take, go = review_status("unstaged", { "@@ group", "retained line" }, true)
+local function move_expanded_branch_file(source, destination, key, heading)
+  local state, take, go = review_status(source, { "@@ group", "retained line" }, true)
   local replica = state.replica
   local body = replica.file[1].body
   go("A.txt")
-  keymap.invoke("S")
+  local before = vim.api.nvim_get_current_line()
+  keymap.invoke(key)
   local item = take("review")
-  local moved = vim.tbl_extend("force", replica.file[1].record, { section = "staged" })
+  eq(vim.api.nvim_get_current_line(), before)
+  eq(buffer.find_row(replica.buffer, "retained line") ~= nil, true)
+  local moved = vim.tbl_extend("force", replica.file[1].record, { section = destination })
   item:reply({ document = state.document, base = replica.revision, next = replica.revision + 1,
     file = { moved }, removed = {}, section = {}, pending = {}, section_edit = {
-      { kind = "unstaged", start = 0, removed = 1, file = {} },
-      { kind = "staged", start = 0, removed = 0, file = { 1 } },
+      { kind = source, start = 0, removed = 1, file = {} },
+      { kind = destination, start = 0, removed = 0, file = { 1 } },
     } })
-  wait_until(function() return replica.file[1].record.section == "staged" end, "review move did not publish")
+  wait_until(function() return replica.file[1].record.section == destination end, "review move did not publish")
   eq(replica.file[1].body == body, true)
-  eq(buffer.find_row(replica.buffer, "Unviewed Changes (3):") ~= nil, true)
+  eq(buffer.find_row(replica.buffer, "retained line"), nil)
+  eq(buffer.find_row(replica.buffer, heading .. " (3):") ~= nil, true)
   eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "Modified B.txt", 1 })
+end
+
+T["marking a whole file viewed collapses it as the cursor advances"] = function()
+  move_expanded_branch_file("unstaged", "staged", "S", "Unviewed Changes")
+end
+
+T["marking a whole file unviewed collapses it as the cursor advances"] = function()
+  move_expanded_branch_file("staged", "unstaged", "U", "Viewed Changes")
+end
+
+T["ignoring an expanded file closes the retained heading in Ignored"] = function()
+  local state, take, go = review_status("unstaged", { "@@ group", "orchard detail" })
+  go("A.txt")
+  keymap.invoke("I")
+  local item = take("input")
+  local file = vim.tbl_extend("force", state.replica.file[1].record, { section = "ignored" })
+  item:reply({ success = true, patch = { document = state.document, base = 0, next = 1,
+    file = { file }, removed = {}, section = {}, section_edit = {
+      { kind = "unstaged", start = 0, removed = 1, file = {} },
+      { kind = "ignored", start = 0, removed = 0, file = { 1 } },
+    } } })
+  wait_until(function() return state.replica.revision == 1 end, "ignore did not publish")
+  eq(buffer.find_row(state.replica.buffer, "orchard detail"), nil)
 end
 
 T["branch review marks just the Visual selection unviewed"] = function()

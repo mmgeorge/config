@@ -60,6 +60,10 @@ local function cursor_signature(session, window)
   if located then return { located.block, located.position.row, position[2] } end
 end
 
+---@class ForgeFileReservation
+---@field window integer
+---@field action string
+
 local file_moves = {
   stage = { unstaged = true, untracked = true, ignored = true, conflicted = true },
   unstage = { staged = true, ignored = true },
@@ -68,7 +72,7 @@ local file_moves = {
   unviewed = { staged = true },
 }
 
----Reserve the captured heading before moving the cursor for the next keypress.
+---Reserve successive file targets without scrolling through the outgoing file.
 ---@param state ForgeNativeStatus
 ---@param window integer
 ---@param input table
@@ -89,9 +93,13 @@ function M.reserve_file(state, window, input)
     and not (input.action == "unstage" and model.record.section == "ignored") then return true end
   state.pending_file = state.pending_file or {}
   local pending = state.pending_file
-  if pending[id] then return false end
-  pending[id] = true
-  rows.advance_file(session, window, id, pending)
+  if pending[id] then
+    if pending[id].window ~= window or pending[id].action ~= input.action then return false end
+    id = rows.next_file(session, id, pending)
+    if not id then return false end
+    input.location.id = id
+  end
+  pending[id] = { window = window, action = input.action }
   return true, function() pending[id] = nil end
 end
 

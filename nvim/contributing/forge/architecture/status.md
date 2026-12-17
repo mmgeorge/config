@@ -519,8 +519,9 @@ do not use these cached resolutions.
 
 Forge Ignore on a staged file unstages it first, including both rename endpoints, and saves the ignore marker only after the unstage completes.
 
-For whole-file moves, Stage, Unstage, and Ignore advance the invoking window
-immediately and skip headings with outstanding moves. An acknowledgement alone
+For whole-file moves, Status and branch review reserve successive targets by
+file ID without moving the cursor. The cursor advances when the updated rows
+appear, not while the outgoing file still fills the viewport. An acknowledgement alone
 does not release an index move whose accepted update has not appeared yet.
 Partial edits keep their source position until the host publishes the updated diff.
 For Ignore the editor predicts the cursor, not the marker:

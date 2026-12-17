@@ -981,7 +981,38 @@ local function apply_updates(session, updates)
   if session.status == "Closed" then return { kind = "Discarded" } end
   local previous_file, previous_inventory = session.file, session.inventory
   local previous_snapshot, candidate_file = {}, nil
+  local expanded = {}
   local ok, result = pcall(function()
+    -- A move can retain the heading or merge it into an already expanded destination.
+    for _, update in ipairs(updates) do
+      local origin = update.origin
+      if update.document == session.document and update.delta.next > session.revision and origin and origin.location
+        and (origin.location.kind ~= "body" or origin.action == "ignore")
+        and (origin.action == "viewed" or origin.action == "unviewed" or origin.action == "ignore"
+          or origin.action == "unstage" or origin.action == "stage") then
+        local retired = {}
+        for _, id in ipairs(update.delta.removed or {}) do
+          local old = previous_file[id]
+          if old then
+            local path = old.record.path
+            retired[path] = retired[path] or {}
+            retired[path][old.record.section] = true
+          end
+        end
+        for _, record in ipairs(update.delta.file) do
+          local old = previous_file[record.id]
+          local key = file_key(record.id)
+          local moved = old and old.record.section ~= record.section
+          for section in pairs(retired[record.path] or {}) do
+            if section ~= record.section then moved = true end
+          end
+          if moved and session.projection.choice[key] == false then
+            expanded[key] = true
+            session.projection.choice[key] = true
+          end
+        end
+      end
+    end
     if session.status == "Applied" and session.projection and not require("forge.diff_filters").active(session.projection.choice)
       and (session.inventory.view.kind == "status" or (#updates == 1 and updates[1].origin
         and (updates[1].origin.action == "viewed" or updates[1].origin.action == "unviewed")))
@@ -1084,6 +1115,7 @@ local function apply_updates(session, updates)
     return result
   end)
   if not ok then
+    for key in pairs(expanded) do session.projection.choice[key] = false end
     for owner, snapshot in pairs(previous_snapshot) do owner.snapshot = snapshot end
     if session.file == candidate_file then session.file = previous_file end
     return buffer.fail_apply(session, result)

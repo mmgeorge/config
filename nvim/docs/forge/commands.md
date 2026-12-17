@@ -236,7 +236,8 @@ not create a separate thread.
 Press `S` on a file heading to mark the file viewed, or on a changed line in
 Normal mode to mark its hunk. To mark only some lines, select them with `V`
 and press `S`. Press `U` in **Viewed Changes** to move the selection back.
-On a file heading, both commands keep the cursor in the same column when
+On a file heading, both commands collapse the file as it moves to the other section.
+They keep the cursor in the same column when
 advancing to another file, or at the end of the heading if it is shorter.
 These buffer-local shortcuts run without waiting for longer global mappings
 such as `Sa`. Forge still waits for the next key when a shortcut starts another
@@ -290,9 +291,10 @@ has no staging target. A Visual selection skips it. Use `VS` or `VU` on a change
 line to move just that line.
 On a file heading the commands act on the whole file. `I` ignores whole files in Forge,
 including when invoked from a Visual selection. When `S`, `U`, or `I` moves a
-whole file out of its section, the cursor advances to the next available file
-without waiting for the host. Each press addresses the file under the cursor at
-that moment. Partial edits, including public-only staging, wait for the updated
+whole file out of its section, the destination file collapses and the cursor advances
+when the move appears on screen.
+Repeating the same command before the move appears selects successive files
+without scrolling past the expanded diff. Partial edits, including public-only staging, wait for the updated
 diff before choosing a successor.
 
 Continue reviewing the original section after staging or unstaging. A line

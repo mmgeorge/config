@@ -60,7 +60,8 @@ end
 ---@field view table<integer, ForgeStatusView>
 ---@field active boolean
 ---@field pending boolean
----@field pending_file? table<integer, boolean> Source headings with an outstanding file move.
+---@field pending_file? table<integer, ForgeFileReservation> Outstanding file moves.
+---@field move_input? table<string, table> File command context awaiting an accepted Status update.
 ---@field extraction_jump? { window: integer, location: table, destination: ForgeGithubBlockAnchor, cursor: integer[] }
 ---@field pending_expansion? table<integer|string, integer>
 ---@field replacement? table
@@ -1305,6 +1306,17 @@ function M.action(state, action, visual)
     return
   end
   local function submit()
+    if action == "stage" or action == "unstage" then
+      local key = captured.view .. ":" .. captured.sequence
+      local inputs = state.move_input or {}
+      state.move_input = inputs
+      inputs[key] = captured
+      local release = release_file
+      release_file = function()
+        inputs[key] = nil
+        if release then release() end
+      end
+    end
     log.write("status.action.submit", { document = state.document, action_id = action_id,
       elapsed_us = math.floor((vim.uv.hrtime() - action_started) / 1000) })
     request(state, { operation = "input", input = captured, selection = selection,
@@ -1359,7 +1371,7 @@ function M.action(state, action, visual)
       if result.settlement_diagnostic then notice(result.settlement_diagnostic) end
       if result.patch and result.patch ~= vim.NIL then
         M.apply_update(state, { document = state.document, delta = result.patch, body = {}, operation_id = result.operation_id or 0,
-          phase = "settled" })
+          phase = "settled", origin = captured })
       else M.refresh(state) end
       if result.operation_id then
         rpc.repository_write({ operation = "acknowledge", operation_id = result.operation_id }, function(_, ack_failure)
@@ -1390,6 +1402,10 @@ end
 ---@param update table
 function M.apply_update(state, update, dispatched)
   if not state.active or not host_current(state) then return end
+  if update.phase == "accepted" and type(update.origin) == "table" and state.move_input then
+    local key = update.origin.view .. ":" .. update.origin.sequence
+    update.origin = state.move_input[key] or update.origin
+  end
   if not runner_for_test and (update.phase == "accepted" or update.phase == "settled") then
     require("forge.git.write").flush_trace()
   end
