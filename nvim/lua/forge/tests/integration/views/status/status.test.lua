@@ -2707,6 +2707,17 @@ local function review_status(section, lines, comparison)
   return state, take, go, host
 end
 
+T["Tab displays a file body before an outstanding refresh returns"] = function()
+  local state, take, go = review_status("unstaged")
+  require("forge.status").refresh(state)
+  local refresh = take("refresh")
+  go("A.txt")
+  keymap.invoke("<Tab>")
+  take("demand"):reply(review_body(state.document, 1, { "@@ group", "orchard detail" }))
+  wait_until(function() return buffer.find_row(state.replica.buffer, "orchard detail") end, "file waited for refresh")
+  refresh:reply(vim.NIL)
+end
+
 T["ok opens Status from BranchDiff and returns to the same Status tab"] = function()
   stub(package.loaded, "lazy", { load = function() end })
   local plugin = require("plugins.forge")[1]

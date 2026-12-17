@@ -939,18 +939,28 @@ impl StatusService {
 
     /// Reconciles changed file ranges while preserving unchanged body blocks and their identities.
     pub async fn refresh(&self, id: &DocumentId) -> Result<Option<StatusDelta>> {
+        let timing = |stage: &'static str, started: Instant| {
+            tracing::info!(target: "forge::record", event_name = "status.refresh.phase",
+                stage, duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "document={}", id.0);
+        };
         let owner = self.get(id)?;
         if owner.lock().await.stash.is_some() {
             return Ok(None);
         }
         let repository = Arc::clone(&owner.lock().await.repository);
+        let waiting = Instant::now();
         let _refresh = repository.begin_status_refresh().await;
+        timing("repository_lock", waiting);
+        let reconcile = Instant::now();
         self.writer.reconcile(&repository).await?;
+        timing("writer_reconcile", reconcile);
         if self.has_pending_mutation(&repository).await {
             return Ok(None);
         }
         let comparison = owner.lock().await.comparison.clone();
         repository.invalidate()?;
+        let reading = Instant::now();
         if let Some(comparison) = comparison {
             let generation = repository.generation();
             let mut observation = forge_git::revision::comparison::observe(
@@ -960,6 +970,7 @@ impl StatusService {
             )
             .await?
             .value;
+            timing("comparison_read", reading);
             let mut document = owner.lock().await;
             let review = if observation.worktree {
                 self.project_review(&repository, &mut observation).await?
@@ -997,6 +1008,7 @@ impl StatusService {
         } else {
             repository.observe_inventory(&self.store).await?.0
         };
+        timing("status_read", reading);
         let ignored = self.load_ignored(&repository).await?;
         if let Some(path) = local_path {
             let journal = self.lock_mutations(&repository).await?;

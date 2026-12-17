@@ -74,7 +74,8 @@ end
 ---@field host_generation? integer
 ---@field group integer
 ---@field request_queue? function[]
----@field request_active? boolean
+---@field request_active? string|false
+---@field refresh_body_active? boolean
 ---@field opening_failed? boolean Initial request failed before a usable snapshot arrived.
 ---@field stashes? ForgeStatusStashController
 ---@field finish_open? fun(failure?: string) Completes startup timing on ready, failure, or close.
@@ -118,6 +119,7 @@ local function flush_worktree(state)
   if not state.worktree_changed or not state.active or not state.ready
     or state.request_active or state.refresh_active or state.replacement
     or not host_current(state) or next(state.replica.inventory.pending or {}) then return false end
+  if vim.fn.bufwinid(state.replica.buffer) == -1 then return false end
   state.worktree_changed = false
   M.refresh(state)
   return true
@@ -145,7 +147,8 @@ local function request(state, params, callback, operation, prepare)
     local request_started = vim.uv.hrtime()
     require("forge.startup_log").write("status.request", { document = state.document, method = method, operation = params.operation,
       queue_wait_us = math.floor((request_started - queued_at) / 1000) })
-    state.request_active = true
+    local parallel_body = params.operation == "demand" and state.request_active == "refresh"
+    if parallel_body then state.refresh_body_active = true else state.request_active = params.operation or method end
     local delivered = false
     local function receive(result, failure)
       if delivered then return end
@@ -165,6 +168,16 @@ local function request(state, params, callback, operation, prepare)
           failure = params.operation ~= "close" and host_unavailable_message or nil
         end
         if state.active or params.operation == "close" or params.operation == "expand_gap" then callback(result, failure) end
+        if parallel_body then
+          state.refresh_body_active = false
+          if state.request_active == "refresh" then
+            M.demand(state)
+            return
+          end
+        elseif state.refresh_body_active then
+          state.request_active = "demand"
+          return
+        end
         state.request_active = false
         local next_request = table.remove(state.request_queue, 1)
         if next_request then next_request()
@@ -191,7 +204,8 @@ local function request(state, params, callback, operation, prepare)
     end)
     if not ok then receive(nil, tostring(failure)) end
   end
-  if state.request_active then
+  if state.request_active and not (state.request_active == "refresh" and params.operation == "demand"
+    and not state.refresh_body_active and #state.request_queue == 0) then
     if #state.request_queue >= 64 and params.operation ~= "close" then
       vim.schedule(function() if state.active then callback(nil, "Status request admission is full") end end)
     else state.request_queue[#state.request_queue + 1] = start end
@@ -658,29 +672,37 @@ local function prune_commits(state)
 end
 
 ---@param state ForgeNativeStatus
+local function expansion_during_refresh(state)
+  return state.request_active == "refresh" and not state.refresh_body_active
+    and #state.request_queue == 0 and state.pending_expansion and next(state.pending_expansion) ~= nil
+end
+
 function M.demand(state)
   if not state.active or not host_current(state) then return end
   if state.diff_questions and state.replica.status == "Applied" then
     local window = vim.fn.win_findbuf(state.replica.buffer)[1]
     if window then state.diff_questions.sync(window, function() M.demand(state) end) end
   end
-  if not state.active or state.navigation or state.request_active or state.replacement
+  if not state.active or state.navigation or (state.request_active and not expansion_during_refresh(state)) or state.replacement
     or state.pending or state.scheduled or state.replica.status ~= "Applied" then return end
   state.scheduled = true
   vim.schedule(function()
     state.scheduled = false
     if not host_current(state) then return end
-    if not state.active or state.navigation or state.request_active or state.replacement
+    local expanding = expansion_during_refresh(state)
+    if not state.active or state.navigation or (state.request_active and not expanding) or state.replacement
       or state.pending or state.replica.status ~= "Applied" then return end
-    prune_commits(state)
-    if state.request_active then return end
+    if not expanding then prune_commits(state) end
+    if state.request_active and not expanding then return end
     local choice = state.replica.projection and state.replica.projection.choice
-    if choice and require("forge.diff_filters").active(choice) then
+    if not expanding and choice and require("forge.diff_filters").active(choice) then
       if require("forge.views.status.filter_files").prepare(state, function(params, receive)
         request(state, params, receive)
       end, function() M.demand(state) end, notice) then return end
     end
     local demand = visible_demand(state)
+    if expanding and not (demand and demand.location and demand.location.kind == "file"
+      and demand.document == state.document and state.pending_expansion[demand.location.id]) then return end
     if not demand then
       require("forge.views.status.line_counts").demand(state, function(params, receive)
         if runner_for_test then runner_for_test(rpc.method_name(rpc.repository_status_document), params, receive)
@@ -698,7 +720,7 @@ function M.demand(state)
       end
       return
     end
-    if state.request_active then return end
+    if state.request_active and not expanding then return end
     if demand.section then M.source_section(state, demand.section, true) return end
     if demand.commit then
       local owner = history.new(state.document, demand.commit, demand.stash, demand.side)
@@ -728,8 +750,14 @@ function M.demand(state)
       return
     end
     state.pending = true
+    local expanded_generation = expanding and state.pending_expansion[demand.location.id]
     request(state, { operation = "demand", input = demand }, function(result, failure)
       state.pending = false
+      if expanded_generation then
+        local model = state.replica.file[demand.location.id]
+        if not model or model.record.generation ~= expanded_generation
+          or result and result.generation ~= expanded_generation then return end
+      end
       if failure or not result then
         local key = demand.location.id
         for _, owner in pairs(state.replica.commit) do

@@ -373,6 +373,7 @@ existing request queue and keeps one pending refresh during an active one.
 Only refresh results advance the document. Returning to a ready Status buffer
 reuses the loaded diff bodies and only flushes outstanding worktree changes.
 Manual refresh remains available if the watcher fails.
+Hidden Status and branch comparison tabs retain watcher notifications until they become visible. An explicit file expansion can read its displayed generation during a refresh without overtaking queued writes. The host trace records `status.refresh.phase` timings for the repository lock, writer reconciliation, and Git read.
 
 An external refresh observes the whole inventory because Forge does not know which paths changed. A known write instead reconciles the staged and unstaged sides of its affected paths. Both send changed records, retired handles, and section edits. Adding one file to Staged sends its handle and insertion offset, not the other staged handles. The host still maintains a sorted vector, so an insertion can shift handles in memory without reading those files or serializing their rows.
 
