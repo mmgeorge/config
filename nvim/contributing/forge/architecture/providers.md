@@ -530,6 +530,8 @@ At handoff, the host opens each source file and detects its current media type. 
 
 ## Execution and cancellation
 
+Copilot can accept a steering message before starting the turn that will read it. Stop fences new sends and collects their receipts before it aborts the foreground turn. For each steer not yet observed as consumed, the adapter requests withdrawal using the native message ID and original prompt. If Copilot refuses withdrawal, Forge waits for that message's own turn start or for foreground collection. A previous turn's start is not sufficient. The existing interrupt deadline still bounds this wait.
+
 Retained operations that need no separate cleanup use `without_cleanup` to
 report a provisional interruption. The adapter still chooses the operation,
 phase and failure disposition. The supervisor waits for the native worker's

@@ -146,7 +146,9 @@ impl CopilotTurnEvent {
         submission: Option<forge_provider_api::SubmissionId>,
         send: impl std::future::Future<Output = Result<String>>,
     ) -> Result<()> {
-        self.steer_native(None, submission, |_| send).await
+        self.steer_native(None, submission, |_| async {
+            Ok((send.await?, String::new()))
+        }).await
     }
 
     /// Retain steering and its exact synchronous transport-handoff authority through acknowledgement.
@@ -158,11 +160,11 @@ impl CopilotTurnEvent {
     ) -> Result<()>
     where
         F: FnOnce(NativeSendAuthority<'a>) -> Fut,
-        Fut: std::future::Future<Output = Result<String>>,
+        Fut: std::future::Future<Output = Result<(String, String)>>,
     {
         let pending = self.admit_send(submission, expected_scope)?;
         match send(NativeSendAuthority(self)).await {
-            Ok(message_id) => pending.complete(Some(message_id)),
+            Ok((message_id, prompt)) => pending.complete(message_id, Some(prompt)),
             Err(error) => {
                 if matches!(
                     error.provider(),
@@ -687,6 +689,36 @@ impl CopilotTurnEvent {
         }
     }
 
+    /// Take unconsumed steering receipts after Stop fences and collects pending sends.
+    pub(crate) fn queued_steers(&self) -> HashMap<String, Option<String>> {
+        let mut state = self.state.lock_unpoisoned();
+        std::mem::take(&mut state.steer_prompts).into_iter()
+            .map(|(id, prompt)| {
+                let queued = !state.observed_inputs.contains(&id);
+                (id, queued.then_some(prompt))
+            })
+            .collect()
+    }
+
+    /// Wait for a steer that raced queue withdrawal to reach its own native turn.
+    pub(crate) async fn wait_steer_start(&self, message: &str) {
+        loop {
+            let changed = self.sends_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let state = self.state.lock_unpoisoned();
+                if !matches!(state.delivery, TurnDelivery::Active(_))
+                    || state.input_turns.get(message)
+                        .and_then(|input| input_root(&state.root_turns, input)).is_some()
+                {
+                    return;
+                }
+            }
+            changed.await;
+        }
+    }
+
     /// Match the admitted input to a later root start in the native event chain.
     pub fn foreground_anchor(&self) -> Result<Option<(String, String)>> {
         let state = self
@@ -867,8 +899,14 @@ impl CopilotTurnEvent {
                 event_id: event.id.clone(),
             };
         }
+        if root && matches!(event.event_type.as_str(), "assistant.turn_start" | "user.message") {
+            let CopilotTurnState { steer_prompts, input_turns, root_turns, .. } = &mut *state;
+            steer_prompts.retain(|id, _| {
+                input_turns.get(id).and_then(|input| input_root(root_turns, input)).is_none()
+            });
+        }
         drop(state);
-        if root && event.event_type == "assistant.turn_start" {
+        if root && matches!(event.event_type.as_str(), "assistant.turn_start" | "user.message") {
             // A stop may be waiting for this start before it aborts.
             self.sends_changed.notify_waiters();
         }
@@ -996,6 +1034,7 @@ struct CopilotTurnState {
     cancelled: bool,
     pending_sends: usize,
     accepted_inputs: HashSet<String>,
+    steer_prompts: HashMap<String, String>,
     accepted_submissions: HashMap<String, forge_provider_api::lifecycle::SubmissionId>,
     input_attempts:
         HashMap<forge_provider_api::SubmissionId, forge_provider_api::DeliveryAttemptId>,
@@ -1144,7 +1183,7 @@ impl CopilotTurnEventGuard<'_> {
                     *stored = Some(message_id.clone());
                 }
                 drop(state);
-                pending.complete(Some(message_id))
+                pending.complete(message_id, None)
             }
             Err(error) => {
                 if matches!(
@@ -1198,8 +1237,8 @@ struct PendingSend<'a> {
 }
 
 impl PendingSend<'_> {
-    fn complete(mut self, message_id: Option<String>) -> Result<()> {
-        if message_id.as_ref().is_some_and(String::is_empty) {
+    fn complete(mut self, message_id: String, steer_prompt: Option<String>) -> Result<()> {
+        if message_id.is_empty() {
             let failure = ProviderError::Observation(ObservationFailure::Protocol);
             self.release(failure.clone());
             return Err(failure.into());
@@ -1209,14 +1248,15 @@ impl PendingSend<'_> {
             .state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        if let Some(message_id) = message_id {
-            if let Some(submission) = self.submission.take() {
-                state
-                    .accepted_submissions
-                    .insert(message_id.clone(), submission);
-            }
-            state.accepted_inputs.insert(message_id);
+        if let Some(prompt) = steer_prompt
+            && state.input_turns.get(&message_id).and_then(|input| input_root(&state.root_turns, input)).is_none()
+        {
+            state.steer_prompts.insert(message_id.clone(), prompt);
         }
+        if let Some(submission) = self.submission.take() {
+            state.accepted_submissions.insert(message_id.clone(), submission);
+        }
+        state.accepted_inputs.insert(message_id);
         state.pending_sends -= 1;
         self.completed = true;
         drop(state);

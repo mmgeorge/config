@@ -139,6 +139,22 @@ impl BindingState {
         // Stop and writer admission share one state lock; every admitted frame
         // precedes abort, while handoffs attempted after stop are rejected.
         let interrupt = async {
+            crate::operation::wait(self.turn.finish_pending_sends())
+                .await
+                .unwrap_or_else(Err)?;
+            let mut awaiting_start = Vec::new();
+            for (message, prompt) in self.turn.queued_steers() {
+                if let Some(prompt) = prompt {
+                    match session.withdraw_unanswered(message.clone(), prompt).await? {
+                        crate::handle::Withdrawal::Removed | crate::handle::Withdrawal::Interrupted => continue,
+                        crate::handle::Withdrawal::Refused => {}
+                    }
+                }
+                awaiting_start.push(message);
+            }
+            for message in awaiting_start {
+                self.turn.wait_steer_start(&message).await;
+            }
             if input == forge_provider_api::operations::InterruptInput::WithdrawUnanswered
                 && let Some((message, prompt, attempt)) =
                     self.turn.withdrawal_candidate().map_err(|_| {
@@ -165,20 +181,8 @@ impl BindingState {
             // so the abort waits for the start. A turn that has not started within the grace is
             // aborted anyway, as Copilot then discards input it still queues.
             let _ = tokio::time::timeout(NATIVE_START_GRACE, self.turn.wait_native_start()).await;
-            let abort = crate::operation::wait(session.abort())
-                .await
-                .unwrap_or_else(Err);
-            let pending = crate::operation::wait(self.turn.finish_pending_sends())
-                .await
-                .unwrap_or_else(Err);
-            match (pending, abort) {
-                (Ok(()), result) | (result, Ok(())) => result?,
-                (Err(primary), Err(secondary)) => {
-                    return Err(ProviderError::Combined {
-                        primary: Box::new(primary),
-                        secondary: vec![secondary],
-                    });
-                }
+            if self.turn.is_active() {
+                crate::operation::wait(session.abort()).await.unwrap_or_else(Err)?;
             }
             self.turn.wait_inactive().await;
             Ok(())

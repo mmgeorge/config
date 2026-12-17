@@ -325,6 +325,7 @@ enum HelperBehavior {
     /// reports the abort and then runs the turn anyway, as Copilot does; an abort after the
     /// start ends the running turn as aborted.
     DeferredStart(Arc<std::sync::atomic::AtomicBool>),
+    DequeuedSteer,
 }
 
 /// Rename the exact SDK session without sending a prompt.
@@ -1001,13 +1002,22 @@ async fn stop_before_the_native_start_waits_for_the_start_then_aborts_the_turn()
 /// Confirm an immediate steer against its own attempt on the already running turn.
 #[tokio::test(start_paused = true)]
 async fn tracked_steer_confirms_its_own_dispatch() {
+    check_steer_interrupt(HelperBehavior::DeferredStart(Arc::new(
+        std::sync::atomic::AtomicBool::new(true),
+    ))).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_waits_for_a_dequeued_steers_own_start() {
+    check_steer_interrupt(HelperBehavior::DequeuedSteer).await;
+}
+
+async fn check_steer_interrupt(behavior: HelperBehavior) {
     use forge_provider_api::session::{SteeringAcceptance, SteeringDelivery, SteeringRequest};
     use forge_provider_api::submission::DispatchReporter;
 
-    let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::DeferredStart(Arc::new(
-        std::sync::atomic::AtomicBool::new(true),
-    )))
-    .await;
+    let dequeued = matches!(behavior, HelperBehavior::DequeuedSteer);
+    let (provider, opened, _root, peer) = opened_fixture(behavior).await;
     let binding = opened.binding.id;
     let session = opened
         .binding
@@ -1083,17 +1093,36 @@ async fn tracked_steer_confirms_its_own_dispatch() {
         Some(github_copilot_sdk::rpc::SendMode::Immediate)
     );
     assert!(sends.next().is_none());
-    provider
-        .turn_interrupt(
+    let interrupt = provider.turn_interrupt(
             context("stop"),
             &binding,
             CancelRequest {
                 scope,
                 input: forge_provider_api::operations::InterruptInput::Retain,
             },
-        )
-        .await
-        .unwrap();
+        );
+    tokio::pin!(interrupt);
+    if dequeued {
+        while !peer.requests().iter().any(|r| r.method == "session.queue.withdrawMessage") {
+            assert!(futures_util::poll!(interrupt.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        tokio::select! {
+            result = &mut interrupt => panic!("Stop settled before the steer started: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        assert!(!peer.requests().iter().any(|r| r.method == "session.abort"));
+        peer.notify(&test_peer::notification(session, "steer-start", Some("steer-user"),
+            "assistant.turn_start", crate::test_peer::turn("1"))).await;
+    }
+    interrupt.await.unwrap();
+    let requests = peer.requests();
+    let withdrawal = requests.iter().position(|request| request.method == "session.queue.withdrawMessage")
+        .expect("Stop must withdraw an acknowledged but unconsumed steer");
+    let target = requests[withdrawal].params::<github_copilot_sdk::rpc::QueueWithdrawMessageRequest>();
+    assert_eq!(target.message_id, "accepted-steer");
+    assert_eq!(target.expected_prompt, steer.prompt);
+    assert!(withdrawal < requests.iter().position(|request| request.method == "session.abort").unwrap());
     provider
         .thread_close(context("close"), &binding)
         .await
@@ -1210,11 +1239,28 @@ test_peer::response(request, Attribution { context_attribution: None })
                 test_peer::response(request, replies::context_info())
             }
             "session.queue.withdrawMessage"
+                if matches!(helper_behavior, HelperBehavior::DequeuedSteer) =>
+            {
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct UserMessage<'a> { message_id: &'a str, turn_id: &'a str, content: &'a str }
+                let session = request.session_id();
+                return vec![
+                    test_peer::notification(session, "first-end", Some("deferred-start"),
+                        "assistant.turn_end", crate::test_peer::turn("0")),
+                    test_peer::notification(session, "steer-user", Some("first-end"),
+                        "user.message", UserMessage { message_id: "accepted-steer", turn_id: "1", content: "change direction" }),
+                    test_peer::response(request, github_copilot_sdk::rpc::QueueWithdrawMessageResult {
+                        removed: false, interrupted: false,
+                    }),
+                ];
+            }
+            "session.queue.withdrawMessage"
                 if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) =>
             {
                 test_peer::response(request, github_copilot_sdk::rpc::QueueWithdrawMessageResult {removed:true,interrupted:false})
             }
-            "session.send" if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) => {
+            "session.send" if matches!(helper_behavior, HelperBehavior::DeferredStart(_) | HelperBehavior::DequeuedSteer) => {
                 send_count += 1;
                 let id = if send_count == 1 { "accepted-input" } else { "accepted-steer" };
                 test_peer::response(request, crate::test_peer::message(id, None))
@@ -1348,6 +1394,17 @@ ToolCompleted { tool_call_id: id("create"), success: true, result: Output { cont
                 ];
             }
             "session.abort" => {
+                if matches!(helper_behavior, HelperBehavior::DequeuedSteer) {
+                    #[derive(serde::Serialize)]
+                    struct Idle { aborted: bool }
+                    let session = request.session_id();
+                    return vec![
+                        test_peer::notification(session, "steer-abort", Some("steer-start"), "abort", test_peer::Empty {}),
+                        test_peer::notification(session, "steer-end", Some("steer-abort"), "assistant.turn_end", crate::test_peer::turn("1")),
+                        test_peer::notification(session, "steer-idle", Some("steer-end"), "assistant.idle", Idle { aborted: true }),
+                        test_peer::response(request, crate::test_peer::success()),
+                    ];
+                }
                 if let HelperBehavior::DeferredStart(started) = &helper_behavior {
                     let session = request.session_id();
                     let response =

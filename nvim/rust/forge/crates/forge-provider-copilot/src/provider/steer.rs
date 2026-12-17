@@ -150,7 +150,7 @@ impl CopilotSession {
         request: &SteeringRequest,
         workspace: &str,
         authority: turn::NativeSendAuthority<'_>,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<(String, String), ProviderError> {
         self.ensure_healthy()?;
         // Steering adds only this input's elements before the user's words.
         let prompt = [
@@ -188,6 +188,7 @@ impl CopilotSession {
             .await?;
         }
         self.ensure_healthy()?;
+        let expected_prompt = message.prompt.clone();
         let accepted = match input::send(
             &self.inner,
             message,
@@ -210,6 +211,6 @@ impl CopilotSession {
         if let Some(receipt) = receipt {
             input::record_accepted(receipt, scope, self.id(), &accepted).await?;
         }
-        Ok(accepted)
+        Ok((accepted, expected_prompt))
     }
 }
