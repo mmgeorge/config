@@ -152,6 +152,23 @@ A resolved step stores zero-based source rows: the last row of the signature and
 
 Navigation selects the step in Lua and asks `github.review.document.walkthrough.reveal` for its rows. The host loads the file and continues its diff until a row or heading inside the declaration is published. Lua then opens the enclosing folds, which are a local projection, and moves the cursor to the card.
 
+## Call changes
+
+An active review can request Call changes through `github.review.document.file.get`.
+The read uses the document's captured workspace and the same cached local
+merge base and published head as file expansion. Opening a file prepares
+only the comparison handle. Expanding Call changes starts analysis against
+the two immutable commit trees, independent of the GitHub files page,
+the local checkout and the stage-zero index. Unavailable commits surface
+the existing local Git diagnostic.
+
+The review owner shares the [Status call graph](status.md#call-changes-in-status-and-branch-comparisons)
+implementation and the host's syntax cache. It checks the active review
+mode, projection revision and published comparison before and after each
+read. A page carries navigation handles only. Removed calls open the merge
+base definition and added or unchanged calls open the published head
+definition. A new comparison replaces the cached handles on its first read.
+
 ## Commit details
 
 Opening an unloaded PR file keeps the heading closed until the first patch

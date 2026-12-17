@@ -4,11 +4,12 @@ use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, TargetRange, TextPosition, TextRange},
     document::BufferDocument,
-    identity::{BlockId, DocumentId, TargetId},
+    identity::{BlockId, DocumentId, DocumentRevision, TargetId},
     text::BufferText,
 };
 use forge_diff::{cache::AnalysisHandle, engine::DiffRequest};
-use forge_git::{RepositoryPath, revision::pinned};
+use forge_git::{RepositoryPath, repository::RepositoryState, revision::pinned};
+use forge_git_status::call_diff::{CallDefinition, CallPage, PinnedCalls};
 use forge_syntax::{
     source::{Representation, SourcePair, SourceVersion},
     syntax::{HighlightedSource, ParseRequest, SyntaxLanguage},
@@ -16,7 +17,7 @@ use forge_syntax::{
 };
 use serde::Serialize;
 
-use super::{ReviewComparisonIdentity, ReviewSectionKind, ReviewService};
+use super::{DocumentOwner, ReviewComparisonIdentity, ReviewMode, ReviewSectionKind, ReviewService};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ReviewFileAnalysis {
@@ -65,10 +66,14 @@ pub struct ReviewDiffTiming {
     pub projection_us: u64,
 }
 
+/// Pin file reads and lazy call analysis to the same local Git comparison.
+#[derive(Clone)]
 pub(super) struct LocalMergeBase {
     directory: PathBuf,
     comparison: ReviewComparisonIdentity,
     commit: String,
+    repository: Arc<RepositoryState>,
+    calls: PinnedCalls,
 }
 
 #[derive(Clone)]
@@ -429,6 +434,95 @@ impl ReviewService {
             .context("review source projection task ended")?
     }
 
+    /// Read caller roots or a continuation in the active review.
+    pub async fn call_diff(
+        &self,
+        id: &DocumentId,
+        revision: DocumentRevision,
+        parent: Option<String>,
+        offset: usize,
+    ) -> Result<CallPage> {
+        let _job = self.job_admission.clone().try_acquire_owned()?;
+        let pinned = self.call_comparison(id, revision).await?;
+        let page = pinned.calls.page(id, revision, parent, offset).await?;
+        ensure!(
+            self.owner(id)?.active_comparison(revision)? == pinned.comparison,
+            "PR comparison changed during Call Diff"
+        );
+        Ok(page)
+    }
+
+    /// Open a definition published by this review at the captured commit.
+    pub async fn call_definition(
+        &self,
+        id: &DocumentId,
+        revision: DocumentRevision,
+        row: String,
+    ) -> Result<CallDefinition> {
+        let _job = self.job_admission.clone().try_acquire_owned()?;
+        let pinned = self.call_comparison(id, revision).await?;
+        let definition = pinned.calls.definition(id, revision, row).await?;
+        ensure!(
+            self.owner(id)?.active_comparison(revision)? == pinned.comparison,
+            "PR comparison changed during definition lookup"
+        );
+        Ok(definition)
+    }
+
+    async fn call_comparison(
+        &self,
+        id: &DocumentId,
+        revision: DocumentRevision,
+    ) -> Result<LocalMergeBase> {
+        let owner = self.owner(id)?;
+        let identity = owner.active_comparison(revision)?;
+        let directory = owner.workspace.clone().context("PR review has no workspace")?;
+        self.local_comparison(&owner, directory, &identity).await
+    }
+
+    async fn local_comparison(
+        &self,
+        owner: &DocumentOwner,
+        directory: PathBuf,
+        identity: &ReviewComparisonIdentity,
+    ) -> Result<LocalMergeBase> {
+        let mut cached = owner.merge_base.lock().await;
+        if let Some(ancestor) = cached.as_ref()
+            && ancestor.directory == directory
+            && &ancestor.comparison == identity
+        {
+            return Ok(ancestor.clone());
+        }
+        let repository = self
+            .repositories
+            .open(directory.clone())
+            .await?
+            .context("Open a local checkout containing the published PR commits")?;
+        let commit = pinned::merge_base(
+            &self.repositories,
+            Arc::clone(&repository),
+            identity.base_commit.clone(),
+            identity.head_commit.clone(),
+        )
+        .await?;
+        let calls = PinnedCalls::new(
+            Arc::clone(&self.repositories),
+            Arc::clone(&repository),
+            self.syntax.clone().context("review syntax service is unavailable")?,
+            commit.parse().ok().context("invalid PR merge base")?,
+            identity.head_commit.parse().ok().context("invalid PR head")?,
+        );
+        let pinned = LocalMergeBase {
+            directory,
+            comparison: identity.clone(),
+            commit,
+            repository,
+            calls,
+        };
+        *cached = Some(pinned.clone());
+        Ok(pinned)
+    }
+
     /// Expand a PR file from the local objects for the published comparison.
     pub async fn read_file(
         &self,
@@ -480,37 +574,11 @@ impl ReviewService {
             };
             let observed: Result<RetainedFile> = async {
                 let source_started = Instant::now();
-                let repository = service
-                    .repositories
-                    .open(directory.clone())
-                    .await?
-                    .context("Open a local checkout containing the published PR commits")?;
-                let merge_base = {
-                    let mut cached = owner.merge_base.lock().await;
-                    if let Some(ancestor) = cached.as_ref()
-                        && ancestor.directory == directory
-                        && ancestor.comparison == identity
-                    {
-                        ancestor.commit.clone()
-                    } else {
-                        let ancestor = pinned::merge_base(
-                            &service.repositories,
-                            Arc::clone(&repository),
-                            identity.base_commit.clone(),
-                            identity.head_commit.clone(),
-                        )
-                        .await?;
-                        *cached = Some(LocalMergeBase {
-                            directory,
-                            comparison: identity.clone(),
-                            commit: ancestor.clone(),
-                        });
-                        ancestor
-                    }
-                };
+                let pinned = service.local_comparison(&owner, directory, &identity).await?;
+                let merge_base = pinned.commit;
                 let [old, new] = pinned::blobs(
                     &service.repositories,
-                    repository,
+                    pinned.repository,
                     merge_base.clone(),
                     identity.head_commit.clone(),
                     RepositoryPath::new(
@@ -618,6 +686,20 @@ impl ReviewService {
             return Err(failure);
         }
         receiver.await.context("review file worker ended")?
+    }
+}
+
+impl DocumentOwner {
+    fn active_comparison(&self, revision: DocumentRevision) -> Result<ReviewComparisonIdentity> {
+        let document = self.document.lock().expect("review document poisoned");
+        ensure!(document.mode == ReviewMode::Batched, "Start a review before opening Call Diff");
+        let projection = document.projection.as_ref().context("PR review is not rendered")?;
+        ensure!(
+            projection.revision() == revision
+                && document.projection_comparison.as_ref() == document.comparison(),
+            "stale PR review comparison"
+        );
+        document.comparison().cloned().context("PR comparison is unavailable")
     }
 }
 

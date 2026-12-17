@@ -249,10 +249,33 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 ```rust
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReviewFileParams {
+struct ReviewFileSourceParams {
     document: DocumentId,
     directory: PathBuf,
     path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReviewFileParams {
+    Source(ReviewFileSourceParams),
+    Calls(ReviewCallParams),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum ReviewCallParams {
+    CallDiff {
+        document: DocumentId,
+        revision: forge_buffer::identity::DocumentRevision,
+        parent: Option<String>,
+        offset: usize,
+    },
+    CallDefinition {
+        document: DocumentId,
+        revision: forge_buffer::identity::DocumentRevision,
+        id: String,
+    },
 }
 ```
 

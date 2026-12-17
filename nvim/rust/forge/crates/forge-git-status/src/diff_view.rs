@@ -257,6 +257,10 @@ impl StatusService {
                         delta.next = next[index];
                         let options = current.diff_view.committed();
                         delta.diff_view = (before != options).then_some(options);
+                        let previous = current.revision;
+                        if let Some(calls) = &mut current.working_calls {
+                            calls.advance_view(previous, next[index]);
+                        }
                         current.revision = next[index];
                         remember(current, version);
                         update.push(StatusUpdate {

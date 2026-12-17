@@ -410,6 +410,10 @@
       "route": "handle",
       "required": {}
     },
+    "status.call_timing": {
+      "route": "transport",
+      "required": { "operation_id": "integer", "phase": "string", "language": "string", "count": "integer", "elapsed_us": "integer" }
+    },
     "status.delivery_timing": {
       "route": "transport",
       "required": { "operation_id": "integer", "phase": "string", "revision": "integer", "framing": "object" }

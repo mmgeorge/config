@@ -16,6 +16,14 @@ local function host_current(state)
 end
 
 local function request(state, params, callback)
+  if state.captured then
+    -- Call definitions arrive as a complete immutable blob. The source
+    -- buffer has no additional host document or view leases to release.
+    if params.operation == "open" then callback(state.captured)
+    elseif params.operation == "snapshot" then callback(state.captured.snapshot)
+    else callback({ closed = true }) end
+    return
+  end
   local function receive(result, failure)
     if result and not failure and not runner_for_test and not state.host_generation then
       state.host_generation = require("forge.client").host_get_generation()
@@ -106,6 +114,8 @@ end
 
 local function display_source(state, window, layout)
   local baseline = window_presentation.capture(window)
+  local jump = require("forge.infra.jump")
+  local departure = state.captured and jump.push(window)
   local created_tab
   if layout == "tab" or vim.wo[window].winfixbuf then
     vim.api.nvim_win_call(window, function()
@@ -127,6 +137,7 @@ local function display_source(state, window, layout)
   end
   view_for(state, window)
   position_requested(state)
+  if departure then jump.link(window, departure) end
 end
 
 local function apply_delivery(state, delivery)
@@ -314,6 +325,26 @@ function M.open(options)
   vim.api.nvim_create_autocmd("BufWipeout", { group = state.group, buffer = state.replica.buffer, once = true,
     callback = function() vim.schedule(function() M.close(state) end) end })
   vim.keymap.set("n", "q", function() M.close(state) end, { buffer = state.replica.buffer, silent = true, desc = "Close file revision" })
+  if options.captured then
+    local lines = vim.split(options.captured, "\n", { plain = true })
+    if #lines > 1 and lines[#lines] == "" then table.remove(lines) end
+    for i, line in ipairs(lines) do lines[i] = line:gsub("\r$", "") end
+    state.captured = { title = options.path .. " @ " .. options.revision, object = options.revision,
+      snapshot = { document = state.document, revision = 0, block = {
+        { id = "source", text = lines, metadata = { target = {}, decoration = {}, editable_region = {} } },
+      } } }
+    local line, column = lines[options.line], options.column
+    if not line or type(column) ~= "number" or column < 0 or column >= #line
+      or line:byte(column + 1) >= 128 and line:byte(column + 1) < 192 then
+      state.notice("Invalid definition position in captured source")
+      M.close(state)
+      return
+    end
+    vim.keymap.set("n", "<C-o>", function()
+      local jump = require("forge.infra.jump")
+      if not jump.back(vim.api.nvim_get_current_win()) then jump.native_back() end
+    end, { buffer = state.replica.buffer, silent = true, desc = "Jump back to caller" })
+  end
   local function open_native()
   local params = options.walkthrough_input and { operation = "change", document = state.document, annotation_document = options.annotation_document, input = options.walkthrough_input, review = options.walkthrough_review }
     or options.harness_input and { operation = "open_diff", document = state.document, input = options.harness_input }
@@ -332,6 +363,7 @@ function M.open(options)
     if opened.source_row then state.requested_row = opened.source_row + 1 end
     if options.on_annotation and opened.annotation then options.on_annotation(opened.annotation, opened.stale, opened.review, opened.review_diff_view) end
     local key = options.workspace .. "\0" .. options.path .. "\0" .. opened.title .. "\0" .. opened.object
+    if state.captured then key = key .. "\0captured" end
     if options.annotation_document then key = key .. "\0" .. options.annotation_document end
     local existing = cache[key]
     if existing and existing.active and host_current(existing) then
@@ -357,7 +389,8 @@ function M.open(options)
     if display_revision ~= revision then
       state.title = state.title:gsub(" @ " .. revision .. "$", " @ " .. display_revision)
     end
-    buffer.apply_snapshot(state.replica, opened.snapshot)
+    local applied = buffer.apply_snapshot(state.replica, opened.snapshot)
+    if state.captured and (not applied or applied.kind ~= "Applied") then M.close(state) return end
     if state.diff_view then
       state.commands = require("forge.document_commands").attach(state.replica, {
         view = "diff", title = state.title,
@@ -398,7 +431,7 @@ function M.open(options)
     if params.operation == "open" then
       local filetype = vim.filetype.match({ filename = options.path, buf = state.replica.buffer }) or ""
       vim.bo[state.replica.buffer].filetype = filetype == "markdown" and "" or filetype
-      vim.treesitter.stop(state.replica.buffer)
+      if not state.captured then vim.treesitter.stop(state.replica.buffer) end
     end
     if (not options.is_current or options.is_current()) and vim.api.nvim_win_is_valid(state.window) and vim.api.nvim_win_get_buf(state.window) == state.origin then
       display_source(state, state.window, options.layout)

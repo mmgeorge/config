@@ -134,6 +134,8 @@ Wire version 59 lets a document text edit extend an existing row. An edit with
 text. Its first text row continues the previous row, and later rows begin on
 new lines. It replaces one row in the patch's row accounting.
 
+Status and PR review `call_diff` requests may supply a numeric `timing` operation ID. Only those requests receive best-effort `status.call_timing` document events with the operation ID, phase, language, count and elapsed microseconds. The transport consumes these events without updating document state. Successful timed pages include a `timing` object with host, adapter and revision measurements in microseconds.
+
 Wire version 54 supports base-relative moves between Status sections and lets a client request `status_delivery_timing` at initialization.
 After enqueueing an accepted or settled Status update the host can send one advisory
 `status.delivery_timing` record. It contains counters and durations, not the update.

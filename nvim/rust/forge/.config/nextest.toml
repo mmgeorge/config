@@ -41,6 +41,12 @@ setup = "fixture-root"
 # terminates a hang quickly. Their tests take up to two seconds alone, so machine load alone
 # pushes them over the default limit.
 
+# Workspace inference loads the installed rust-src tree in each isolated process.
+# A mock library cannot verify real standard-library deref and module resolution.
+[[profile.default.overrides]]
+filter = "package(=forge-call-rust) & binary(=workspace)"
+slow-timeout = { period = "10s", terminate-after = 1 }
+
 # Stdio suites: these tests launch the built `forge` executable and talk to it over stdio,
 # because the stdio contract is what they verify. Each pays host process startup.
 [[profile.default.overrides]]

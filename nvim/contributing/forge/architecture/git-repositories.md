@@ -30,6 +30,20 @@ Shutdown closes admission, requests cancellation, waits up to two seconds, and r
 
 Stamps sample metadata, such as file kind, size, and modification time, so an edit that preserves every sampled field goes undetected until later source verification. Index stamps read only the final 32 bytes of the index and each `sharedindex.<hash>` file.
 
+## Call changes snapshots
+
+All comparisons capture supported sources and project metadata at every directory depth. Metadata includes Cargo manifests and locks, `tsconfig*.json`, `jsconfig*.json`, `package.json`, and npm, pnpm and Yarn lockfiles. The maps preserve these files for configuration and dependency comparisons without treating them as source moves. `Snapshot::root` gives analyzers the worktree root for resolving relative paths. A bare repository uses its Git directory as the virtual root.
+
+Branch comparisons retain the resolved base commit, checkout identity, index stamp and Git rename pairs from the ordinary comparison read. A single-file view keeps rename evidence for dependencies outside the selected path. Opening Call changes triggers the first source map read.
+
+`revision::call_diff::Snapshot` walks the base tree and freshly opened index on the repository read pool. It records regular files by repository-relative path and blob ID, expands sparse directories from their tree objects and skips intent-to-add entries. A conflict excludes the path from both maps so that a missing stage-zero entry cannot create a false deletion. Conflicted and non-UTF-8 paths produce diagnostics.
+
+Capture checks the checkout and index stamp before and after discovery. Status rechecks them before publishing graph rows or opening a definition. Source reads use the captured object IDs and Git-canonical representation shared with source diffs. Editing an unstaged file cannot change either side. Missing or binary blobs produce errors instead of empty source.
+
+Status compares HEAD (empty for an unborn branch) with the combined local changes. A detached status scan identifies unstaged and untracked sources supported by Call changes to overlay on stage zero. The read worker computes Git blob IDs over canonical working bytes and retains those sources in memory without writing Git objects. Verification checks HEAD, index and the observed working paths' metadata before each delivery. Status refresh discovers newly changed paths and new untracked dependencies. Opening a child or jumping to a definition does not rescan the worktree.
+
+Pull request reviews supply two resolved commit IDs. The snapshot walks those two trees directly and remains valid across local checkout and index changes. Where no Git rename record is available, Status and commit comparisons pair a deleted and added path only when the same blob has one unambiguous destination and origin.
+
 ## Content acquisition
 
 Linked diffs in main chat resolve local revisions through `RepositoryStore` at

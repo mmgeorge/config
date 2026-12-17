@@ -77,6 +77,27 @@ number of text edits can hide thousands of metadata edits. The
 and checks the actual edited block IDs. Its `status.fixture.discard_section`
 timings measure editor publication, not Git write or redraw latency.
 
+With `diff_logging` enabled, expand **Call changes** and group `call_changes.*`
+events in `diff-perf.log` by editor `pid` and `operation_id`. The command
+`:lua print(require("forge.infra.perf").log_path("diff"))` prints the path.
+While a request runs, `phase` records report elapsed host time since dispatch.
+Rust reports workspace load or update, indexing and resolution for each side.
+The first `references` marker follows the first successful definition lookup.
+The Rust worker keeps these phase measurements independent of the host tracing
+subscriber so individual solver steps incur no span recording cost.
+During resolution, `count` tracks completed definition searches at most once per second.
+A single slow query can leave the count unchanged. Progress can drop under
+transport pressure.
+
+On completion, compare `finish.elapsed_ms` with `host_ms` and check the page,
+snapshot and graph cache flags. The `adapter` record separates source loading
+from adapter execution. Rust `side` records split execution into workspace, indexing, resolution
+and traversal. Library loading contributes to workspace time. Rust's `cached`
+flag indicates database reuse across revisions. `candidate_sites` counts syntax
+calls, `matched_references` counts rust-analyzer search hits including imports,
+`resolved_sites` counts direct calls with a known owner and `retained_calls`
+counts distinct caller and target pairs.
+
 For bulk stage and unstage, match `operation_id` in `diff-perf.log` with the
 operation in `:ForgeStartupLog`. With diff logging enabled, Status drains the
 native writer trace on acceptance and settlement. `git.write.native.*` names

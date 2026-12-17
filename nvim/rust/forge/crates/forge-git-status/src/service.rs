@@ -44,7 +44,7 @@ use crate::{
 };
 
 const OPEN_STAGE_DEADLINE: Duration = Duration::from_secs(8);
-const FILE_QUERY_PAGE_LIMIT: usize = 100;
+pub(crate) const FILE_QUERY_PAGE_LIMIT: usize = 100;
 
 pub(crate) enum LoadedBody {
     Text(
@@ -200,6 +200,7 @@ pub struct StatusService {
     pub(crate) closed: Arc<AtomicBool>,
     pub(crate) ignored_directory: Arc<Mutex<Option<PathBuf>>>,
     pub(crate) mutation: Arc<crate::mutation::MutationStore>,
+    pub(crate) calls: Arc<crate::call_diff::Comparisons>,
 }
 
 fn initial_view(
@@ -248,6 +249,7 @@ impl StatusService {
             closed: Arc::new(AtomicBool::new(false)),
             ignored_directory: Arc::new(Mutex::new(None)),
             mutation: Arc::new(crate::mutation::MutationStore::default()),
+            calls: Arc::default(),
         }
     }
 
@@ -919,6 +921,7 @@ impl StatusService {
             title,
         )?;
         crate::review::attach(&mut document, &review);
+        document.calls = crate::call_diff::Review::new(&mut observation);
         initial_view(&mut document, view)?;
         self.register_document(document).await
     }
@@ -993,8 +996,14 @@ impl StatusService {
             )?;
             crate::review::attach(&mut document, &review);
             let checkout_changed = document.comparison_checkout != observation.checkout;
+            let index_changed = document.calls.as_ref().is_some_and(|calls| {
+                observation.index_stamp.as_ref() != Some(&calls.index)
+            });
+            if checkout_changed || index_changed {
+                document.calls = crate::call_diff::Review::new(&mut observation);
+            }
             document.comparison_checkout = observation.checkout;
-            if checkout_changed {
+            if checkout_changed || index_changed {
                 if delta.is_none() {
                     document.revision = document.revision.next()?;
                 }

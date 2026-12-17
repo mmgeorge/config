@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     process::Command,
     sync::Arc,
     time::{Duration, Instant},
@@ -44,6 +44,10 @@ pub struct ComparisonRequest {
 
 #[derive(Debug)]
 pub struct ComparisonObservation {
+    /// Retain old-to-new branch paths before narrowing the displayed file list.
+    pub renames: BTreeMap<String, String>,
+    /// Index identity observed together with a base-to-index comparison.
+    pub index_stamp: Option<crate::snapshot::IndexStamp>,
     pub commit: gix::ObjectId,
     /// Full symbolic ref, or commit ID for a detached worktree.
     pub checkout: Option<String>,
@@ -88,6 +92,8 @@ pub async fn observe_stash(
                     StashSide::Untracked => {
                         let Some(untracked) = source.untracked else {
                             return Ok(ComparisonObservation {
+                                renames: BTreeMap::new(),
+                                index_stamp: None,
                                 checkout: None,
                                 commit: source.worktree,
                                 worktree: false,
@@ -152,6 +158,8 @@ pub async fn observe_stash(
                     }
                 }
                 Ok(ComparisonObservation {
+                    renames: BTreeMap::new(),
+                    index_stamp: None,
                     checkout: None,
                     commit: after,
                     worktree: false,
@@ -301,8 +309,22 @@ pub async fn observe(
             );
             let records = parse(&output.stdout)?;
             let mut path = Vec::with_capacity(records.len());
+            let mut renames = BTreeMap::new();
             for mut change in records {
                 check()?;
+                if request.worktree
+                    && let PathState::Tracked {
+                        relocation: Some(relocation),
+                        ..
+                    } = &change.state
+                    && relocation.kind == ChangeKind::Renamed
+                    && let (Ok(old), Ok(new)) = (
+                        std::str::from_utf8(relocation.origin.raw()),
+                        std::str::from_utf8(change.path.raw()),
+                    )
+                {
+                    renames.insert(old.to_owned(), new.to_owned());
+                }
                 // Filter after rename detection so a single-file review retains both endpoints.
                 if request.worktree
                     && request.path.as_ref().is_some_and(|path| {
@@ -356,9 +378,9 @@ pub async fn observe(
                     prepared.generation = Some(generation);
                 }
             }
-            if let Some(index) = index {
+            if let Some(index) = &index {
                 ensure!(
-                    index == read_index_stamp(&worker.identity.index, &mut check)?,
+                    *index == read_index_stamp(&worker.identity.index, &mut check)?,
                     "index changed during comparison enumeration"
                 );
             }
@@ -369,6 +391,8 @@ pub async fn observe(
                 );
             }
             Ok(ComparisonObservation {
+                renames,
+                index_stamp: index,
                 checkout,
                 commit,
                 worktree: request.worktree,

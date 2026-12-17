@@ -10,6 +10,7 @@ forge-buffer = { workspace = true }
 forge-diff = { workspace = true }
 forge-diff-view = { workspace = true }
 forge-git = { workspace = true }
+forge-git-status = { workspace = true }
 forge-github = { workspace = true }
 forge-markdown = { workspace = true }
 forge-syntax = { workspace = true }

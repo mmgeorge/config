@@ -29,6 +29,14 @@ local INFO_EVENTS = { ["ui.render"] = 100, ["ui.buffer.patch"] = 100, ["ui.loop_
 local info_windows = {}
 local views = {}
 local METADATA_FIELD = {
+  language = true, side = true, host_ms = true, snapshot_ms = true, snapshot_cached = true,
+  wait_ms = true, page_cached = true, graph_cached = true, declaration_ms = true,
+  changed_definitions = true, merge_ms = true, reachability_ms = true, roots_ms = true,
+  root_count = true, verify_ms = true, source_ms = true, source_reads = true, source_hits = true,
+  adapter_ms = true, failed = true, workspace_ms = true, library_ms = true, indexing_ms = true,
+  resolution_ms = true, traversal_ms = true, candidate_sites = true, matched_references = true,
+  resolved_sites = true, visited_definitions = true, repeated_visits = true,
+  retained_calls = true,
   buf = true, view_kind = true, line_count = true, cursor_row = true, cursor_col = true,
   viewport_top = true, viewport_total = true, viewport_logical_total = true, viewport_render_count = true,
   ms = true, elapsed_ms = true, duration_ms = true, count = true, rows = true, bytes = true, spans = true,

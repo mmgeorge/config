@@ -1,0 +1,42 @@
+{
+  "host_us": 0,
+  "snapshot_us": 0,
+  "snapshot_cached": false,
+  "wait_us": 0,
+  "page_cached": false,
+  "graph_cached": false,
+  "declaration_us": 0,
+  "changed_definitions": 2,
+  "merge_us": 0,
+  "reachability_us": 0,
+  "roots_us": 0,
+  "root_count": 1,
+  "verify_us": 0,
+  "adapters": [
+    {
+      "language": "rust",
+      "source_us": 0,
+      "source_reads": 1,
+      "source_hits": 0,
+      "adapter_us": 0,
+      "failed": false,
+      "sides": [
+        {
+          "side": "after",
+          "workspace_us": 0,
+          "library_us": 0,
+          "indexing_us": 0,
+          "resolution_us": 0,
+          "traversal_us": 0,
+          "cached": false,
+          "candidate_sites": 1,
+          "matched_references": 1,
+          "resolved_sites": 1,
+          "visited_definitions": 2,
+          "repeated_visits": 1,
+          "retained_calls": 1
+        }
+      ]
+    }
+  ]
+}

@@ -5,6 +5,7 @@ local Sequence = require("forge.block_sequence")
 local nodes = require("forge.nodes")
 local decorations = require("forge.decorations")
 local history = require("forge.status_history")
+local calls = require("forge.views.status.call_diff")
 local cooperative = require("forge.cooperative")
 local empty_metadata = { target = {}, decoration = {}, editable_region = {} }
 local empty_map = {}
@@ -48,6 +49,7 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 ---@field location table Semantic header identity or validated body-relative position.
 
 ---@class ForgeStatusReplica
+---@field call_diff? ForgeCallTree
 ---@field position_policy table
 ---@field advance table<integer, table>
 ---@field reading table<integer, table>
@@ -316,6 +318,9 @@ local function prepare(session, snapshot, checkpoint, totals, candidates)
       local path = relative_file_path(session, snapshot, view.path)
       push("comparison:path", entry({ "File:   " .. path }, { { { "File:   ", "Title" }, { path, "ForgeStatusBranch" } } }, nil, "label"))
     end
+  end
+  if session.call_diff then
+    calls.render(session, snapshot.revision, push, fold, entry)
   end
   local prefix_count = #entries
   for index, value in ipairs(snapshot.file) do
@@ -752,6 +757,11 @@ function M.open(document, options)
   session.locate = function(row, column) return M.locate(session, row, column) end
   session.capture = function(view, action) return M.capture(session, view, action) end
   session.expand_region = function(identity, expanded)
+    local source = session.source_entry and session.source_entry[identity]
+    if source and source.kind == "call_diff" then
+      calls.expand(session, identity, expanded)
+      return true
+    end
     local record = session.source_fold and session.source_fold.record[identity]
     local heading = session.source_entry and session.source_entry[record and record.owner or identity]
     local key = heading and (heading.file or session.body_owner[record.owner])
@@ -1226,7 +1236,7 @@ function M.locate(session, row, column)
     semantic = nil
   elseif semantic and semantic.kind == "stash" then
     target = semantic.entry.key
-  elseif semantic then
+  elseif semantic and semantic.kind ~= "call_diff" then
     target = semantic.kind == "file" and file_key(semantic.id) or semantic.kind == "context" and ("status:context:" .. semantic.role)
       or "section:" .. semantic.section
   end
@@ -1246,6 +1256,10 @@ function M.capture(session, view, action, selection)
   local cursor = vim.api.nvim_win_get_cursor(view.window)
   local located = M.locate(session, cursor[1] - 1, cursor[2])
   local location = selection and selection.target[1] or located and located.location
+  if location and location.kind == "call_diff" then
+    if action ~= "navigate" then return nil, "Call changes are read-only" end
+    location = { kind = "boundary", after_files = false }
+  end
   if location and location.kind == "stash" and action == "navigate" then
     location = { kind = "boundary", after_files = true }
   end
@@ -1277,6 +1291,7 @@ end
 ---@param action? string
 ---@return table
 function M.selection(session, first, last, action)
+  assert(not calls.intersects(session, first, last), "Call changes are read-only")
   local index_lines = action == "stage" or action == "unstage" or action == "viewed" or action == "unviewed" or action == "restore_branch_index"
     or action == "stash_save" or action == "stash_restore"
   if index_lines then
@@ -1329,7 +1344,7 @@ end
 function M.present_sidebar(session)
   local old = session.presentation_regions
   if not old or not old.prefix_count or not session.projection or session.render_folded
-    or session.status ~= "Applied" or session.inventory.view.kind ~= "status" then
+    or session.status ~= "Applied" or session.inventory.view.kind ~= "status" and not session.call_diff then
     return M.apply_snapshot(session, session.inventory)
   end
   local ok, failure = pcall(function()
@@ -1347,7 +1362,8 @@ function M.present_sidebar(session)
     local prepared = prepare(session, subset)
     local _, source_entry, cache, next_regions = source_blocks(session, prepared)
     local changed = false
-    for _, band in ipairs({ "tail", "head" }) do
+    local comparison = session.inventory.view.kind == "comparison"
+    for _, band in ipairs(comparison and { "head" } or { "tail", "head" }) do
       local before, after = old[band], next_regions[band]
       if not vim.deep_equal(before, after) then
         local tail = band == "tail"
@@ -1379,6 +1395,9 @@ function M.present_sidebar(session)
       end
     end
     if changed then
+      if comparison then
+        next_regions.tail, next_regions.tail_count = old.tail, old.tail_count
+      end
       session.presentation_regions = next_regions
       session.publication_revision = session.publication_revision + 1
       if session.issues_editor then session.issues_editor.sync() end

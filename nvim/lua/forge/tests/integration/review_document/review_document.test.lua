@@ -150,6 +150,77 @@ local function open_review(presentation, configure, repository)
   return state, errors, host
 end
 
+local function call_review()
+  local github = require("forge.rpc").github
+  local recording = mock_client.recording("status-call-diff.json")
+  local metadata = { target = {}, decoration = {}, gutter = {}, fold = {}, editable_region = {} }
+  local presentation = {
+    snapshot = { document = recording[1].document, revision = recording[1].revision, block = {
+      { id = "title", text = { "Pull request" }, metadata = metadata },
+      { id = "section:Files:Unviewed:heading", text = { "Unviewed Changes" }, metadata = metadata },
+      { id = "section:Files:abc:title", text = { "Modified layer.lua" }, metadata = metadata },
+    } },
+    draft = { revision = "r1", summary = "", comment = {} }, field = {}, comment = {}, inline_anchor = {},
+  }
+  local state, _, host = open_review(function() return presentation end, function(client)
+    client:defer(github.review_document_file_get)
+  end)
+  local origin = state.replica.buffer
+  local function go(label)
+    vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(origin, label)), 0 })
+  end
+  local function expand(label, page, expected)
+    go(label)
+    keymap.invoke("<Tab>")
+    local request = host:take(github.review_document_file_get)
+    eq(request.spec.params.operation, "call_diff")
+    eq(request.spec.params.parent, recording[page].parent)
+    request:reply(recording[page])
+    wait_until(function() return buffer.find_row(origin, expected) end, "missing " .. expected)
+  end
+  return origin, host, go, expand, recording
+end
+
+T["PR call diff loads on expansion and jumps back from the removed factory"] = function()
+  local origin, host, go, expand, recording = call_review()
+  local github = require("forge.rpc").github
+  host:expect_no_request(github.review_document_file_get)
+  eq(buffer.find_row(origin, "Call changes") < buffer.find_row(origin, "Unviewed Changes"), true)
+  expand("Call changes", 1, "getLayer")
+  expand("getLayer", 2, "createFileProvider")
+  go("createFileProvider")
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  keymap.invoke("<CR>")
+  local jump = host:take(github.review_document_file_get)
+  eq(jump.spec.params.id, recording[5].id)
+  jump:reply(recording[5])
+  wait_until(function() return vim.api.nvim_get_current_buf() ~= origin end, "missing definition")
+  eq(buffer.text(0), vim.trim(recording[5].source))
+  keymap.feed("<C-o>")
+  wait_until(function() return vim.api.nvim_get_current_buf() == origin end, "missing PR")
+  eq(vim.api.nvim_win_get_cursor(0), cursor)
+  eq(buffer.find_row(origin, "Remote") ~= nil, true)
+end
+
+T["PR call rows and mixed selections never send review writes"] = function()
+  local origin, host, go, expand = call_review()
+  expand("Call changes", 1, "getLayer")
+  go("getLayer")
+  local before = #host.requests
+  for _, key in ipairs({ "S", "U", "C" }) do
+    keymap.invoke(key)
+    go("getLayer")
+    vim.cmd("normal! V")
+    go("Modified layer.lua")
+    keymap.invoke(key, { mode = "x" })
+    keymap.feed("<Esc>")
+    go("getLayer")
+  end
+  isolation.drain_scheduled_work()
+  eq(#host.requests, before)
+  eq(vim.api.nvim_get_current_buf(), origin)
+end
+
 local function open_field(label, column)
   local row = assert(buffer.find_row(0, label))
   vim.api.nvim_win_set_cursor(0, { row, column or 0 })
@@ -1100,7 +1171,7 @@ end
 --- Attaches a Review document with one published thread on the diff row, without a host.
 local function review_fixture(draft)
   stub(require("forge.text.service"), "initialize", function() end)
-  stub(require("forge.markdown_preview"), "request", function() end)
+  stub(require("forge.render.markdown_preview"), "request", function() end)
   local forge_buffer = require("forge.buffer")
   local comments = require("forge.review_comments")
   local host = mock_client.new()

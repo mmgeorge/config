@@ -1453,7 +1453,11 @@ M.review_document_input_apply = bind('github.review.document.input.apply')
 ---@type fun(params:ForgeGithubReviewSectionParams, callback:fun(result:ForgeGithubReviewSectionState?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_section_get = bind('github.review.document.section.get')
 
----@type fun(params:ForgeGithubReviewFileParams, callback:fun(result:ForgeGithubReviewFileDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@alias ForgeGithubReviewCallRequest
+---| {operation:"call_diff", document:string, revision:integer, parent?:string, offset:integer, timing?:integer}
+---| {operation:"call_definition", document:string, revision:integer, id:string}
+
+---@type fun(params:ForgeGithubReviewFileParams|ForgeGithubReviewCallRequest, callback:fun(result:ForgeGithubReviewFileDelivery|ForgeRepoCallPage|ForgeRepoCallDefinition|nil, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_file_get = bind('github.review.document.file.get')
 
 ---@type fun(params:ForgeGithubReviewFilePageParams, callback:fun(result:ForgeGithubReviewFileDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)

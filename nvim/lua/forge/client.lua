@@ -628,6 +628,16 @@ local function host_dispatch_message(message, timing, replayed)
     message = assembled
   end
   if message.document ~= nil then
+    if message.event == "status.call_timing" then
+      if perf.enabled("diff") then
+        local t = message.payload
+        perf.event("diff", "call_changes.phase", {
+          operation_id = t.operation_id, phase = t.phase, language = t.language,
+          count = t.count, elapsed_ms = t.elapsed_us / 1000,
+        })
+      end
+      return
+    end
     if message.event == "status.delivery_timing" then
       local t = message.payload
       if perf.enabled("diff") then

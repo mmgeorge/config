@@ -12,6 +12,7 @@ pub use algorithm_diff::{
     algorithm_diff_source_for_highlighting, classify_algorithm_diff_line, validate_algorithm_diff,
 };
 mod cache;
+pub mod call_graph;
 mod configuration;
 mod context;
 mod diff;

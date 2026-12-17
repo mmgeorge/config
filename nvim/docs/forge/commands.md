@@ -238,6 +238,45 @@ Both branch commands use the same saved discussions for the worktree,
 checked-out branch, and selected comparison reference or commit. A detached
 checkout uses its commit instead of a branch name. Filtering to one file does
 not create a separate thread.
+
+In Status, **Call changes** compares HEAD with the working tree, including staged,
+unstaged and non-ignored untracked files. A working edit that undoes a staged
+change cancels it out here. The ordinary source sections stay separate.
+In BranchDiff and BranchDiffFile, **Call changes** compares the selected base
+with the index.
+
+Expand **Call changes** with `Tab` to analyze added, modified and removed
+definitions in Rust and Lua. The tree starts at changed functions and methods
+and nests any other changes they reach. Unchanged functions appear only
+when they connect changes. A recursive group gets one changed entry.
+BranchDiffFile selects roots in the current file and can follow calls
+across changed files.
+
+Rust methods use `Type::method` or `Trait::method`. A `?` marks a possible
+implementation when the concrete receiver depends on runtime dispatch.
+
+Press `Tab` to expand `▸` or collapse `▾`. Leaves have a blank indicator.
+`+` and `-` mark added and removed roots or calls. A `~` marks a modified
+definition reached through a surviving call or shown as a root.
+Unchanged context has a blank sign. Repeated
+calls appear once per caller. A shared callee appears under each caller.
+Anonymous callbacks contribute calls to their enclosing named function.
+The tree skips tests, unresolved calls and unsupported files.
+The `file:line` gutter points to the definition.
+Press `Enter` to open the captured base version for a removed call or the
+working tree or index version for an added or unchanged call. Use `Ctrl-O` to jump
+back. Diagnostics indicate incomplete coverage.
+
+Rust uses embedded rust-analyzer libraries. A warning above the tree flags
+changes to Cargo manifests or lockfiles. For calls through generic wrappers,
+Forge can read locked crates.io dependencies from the local Cargo cache.
+The analysis never downloads dependencies or builds a revision.
+Missing dependency types or generated code can leave a caller disconnected.
+
+Use `Tab` on **Show more** or **Retry** to continue. The section is read-only.
+Select only source rows for review marks, index changes and discussions.
+
+
 Press `S` on a file heading to mark the file viewed, or on a changed line in
 Normal mode to mark its hunk. To mark only some lines, select them with `V`
 and press `S`. Press `U` in **Viewed Changes** to move the selection back.
@@ -753,6 +792,11 @@ Selecting a PR from `onr` always opens PR Overview (`pr-<number>`), even if
 you previously reviewed that PR. Start Review (`<leader>r`) switches it to the
 diff and renames it `review-<number>`. The header shows the PR,
 base and head revisions, and the number of GitHub draft comments and replies.
+Expand **Call changes** with `Tab` to explore changed Rust and Lua definitions.
+`Enter` opens a removed call's definition at the review base and an added
+or unchanged call's definition at the PR head. Use `Ctrl-O` to return.
+Call rows are read-only and exclude test callers.
+
 Use `S` and `U` on a file, hunk, or Visual selection to move changes between
 Unviewed and Viewed. `A` sends a private discussion prompt to the active Harness
 session. `J` on a private discussion archives the thread, not its session.

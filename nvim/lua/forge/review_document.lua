@@ -9,6 +9,7 @@ local log = require("forge.startup_log")
 local field_editor = require("github.field_editor")
 local description_markdown = require("forge.description_markdown")
 local document_window = require("github.document_window")
+local calls = require("forge.views.pr.call_diff")
 local runner_for_test
 local finish_close
 local dispatch_save
@@ -1263,6 +1264,7 @@ function M.set_viewed(state, path, viewed, callback)
 end
 
 function M.set_viewed_active(state, viewed, visual)
+  if calls.intersects(state, visual) then return false end
   local blocks = require("forge.change_selection").review(state.replica, state.window, visual)
   if #blocks == 0 then return false end
   return submit_viewed(state, { selected_blocks = blocks, revision = state.replica.revision, visual = visual == true }, viewed)
@@ -2176,6 +2178,9 @@ function M.open(options)
     on_open = options.on_open,
     notice = options.on_error or function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge review" }) end,
   }
+  state.read_calls = function(params, callback)
+    request(state, rpc.github.review_document_file_get, params, callback)
+  end
   state.save_field = function(region) save_field(state, region) end
   log.write("pr.open", { load_id = state.load_id, elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })
   local params = options.target and { directory = state.directory, target = vim.deepcopy(options.target) }
@@ -2252,7 +2257,7 @@ function M.open(options)
       title = function() return titled((batched and "Review #" or "PR #") .. tostring(state.number or "")) end,
       narrow_title = function() return titled("< #" .. tostring(state.number or "")) end,
       toggle_thread = function()
-        return require("forge.review_comments").toggle_fold(state)
+        return calls.activate(state, false) or require("forge.review_comments").toggle_fold(state)
       end,
       expand_gap = function(gap, block, done)
         local location = { block = block.id, position = { row = 0, column = 0 } }
@@ -2282,17 +2287,24 @@ function M.open(options)
         toggle_context = function() M.toggle_diff(state, "toggle_context") end,
         refresh = function() M.refresh(state) end,
         open = function()
+          if calls.activate(state, true) then return end
           if not field_editor.pick(state) then M.activate(state, "open") end
         end,
         browse = function(visual)
+          if calls.intersects(state, visual) then return end
           if visual or not browse_reference(state) then M.activate(state, "browse") end
         end,
         review = function() M.begin_batched(state) end,
         ask = function(visual) require("forge.review_comments").ask(state, visual) end,
-        reply = function() if not M.reply_comment(state) then M.refresh(state) end end,
-        comment = function() M.add_comment(state) end,
+        reply = function()
+          if not calls.intersects(state) and not M.reply_comment(state) then M.refresh(state) end
+        end,
+        comment = function(visual)
+          if not calls.intersects(state, visual) then M.add_comment(state) end
+        end,
         sync = function() M.save(state) end,
-        delete = function()
+        delete = function(visual)
+          if calls.intersects(state, visual) then return end
           if state.discussion_cards and state.discussion_cards.archive_at_cursor(vim.api.nvim_get_current_win()) then return end
           if state.mode == "batched" then M.delete_draft(state) else M.save_comment(state, "delete") end
         end,

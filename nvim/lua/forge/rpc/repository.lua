@@ -163,6 +163,38 @@ local M = {}
 ---@alias ForgeRepoCountTarget {id:integer, generation:integer}
 ---@alias ForgeRepoFileFilters {adds:boolean, deletes:boolean, modified:boolean, types:boolean, comments:boolean, imports:boolean}
 ---@alias ForgeRepoFileMatch {id:integer, generation:integer, matches:boolean, diagnostic?:string}
+---@class ForgeRepoCallRow
+---@field id string
+---@field label string
+---@field change "added"|"removed"|"context"|"unchanged"
+---@field path? string
+---@field line? integer One-based definition line.
+---@field expandable boolean
+
+---@class ForgeCallTiming
+---@field adapters table[]
+
+---@class ForgeRepoCallPage
+---@field timing? ForgeCallTiming
+---@field warning? string
+---@field document string
+---@field revision integer
+---@field parent? string
+---@field offset integer
+---@field rows ForgeRepoCallRow[]
+---@field next? integer
+---@field diagnostics string[]
+
+---@class ForgeRepoCallDefinition
+---@field document string
+---@field revision integer
+---@field id string
+---@field path string
+---@field line integer
+---@field column integer Zero-based byte offset.
+---@field source string
+---@field blob string
+
 ---@class ForgeStatusAnchorSnapshot
 ---@field blob string
 ---@field side "old"|"new"
@@ -170,6 +202,8 @@ local M = {}
 
 ---@alias ForgeStatusAnchorSource {document:string, base:string, checkout?:string, file:integer, generation:integer, data_root:string, side:"old"|"new"}
 ---@alias ForgeRepoStatusRequest
+---| {operation:"call_diff", document:string, revision:integer, parent?:string, offset:integer, timing?:integer}
+---| {operation:"call_definition", document:string, revision:integer, id:string}
 ---| {operation:"capture_discussion", source:ForgeStatusAnchorSource}
 ---| {operation:"map_discussion", source:ForgeStatusAnchorSource, blob:string, ranges:integer[][]}
 ---| {operation:"commit", document:string, message:string}
@@ -281,6 +315,9 @@ local M = {}
 ---@field refresh_error? string
 
 ---@alias ForgeRepoStatusResult
+---| ForgeRepoCallPage
+---| ForgeRepoCallDefinition
+---| ForgeRepoFileMatch[]
 ---| ForgeStatusAnchorSnapshot
 ---| {side:"old"|"new", unchanged:boolean, ranges:(integer[]|userdata)[]}
 ---| ForgeRepoStatusSnapshot

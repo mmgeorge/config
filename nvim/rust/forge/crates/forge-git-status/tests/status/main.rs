@@ -1,3 +1,4 @@
+mod call_diff;
 mod context;
 mod file_filter;
 mod rename_references;
@@ -2061,7 +2062,15 @@ async fn branch_review_counts_net_changes_between_base_and_saved_file() {
     let marked = file(&viewed, "sample.txt", Some(StatusSection::Staged));
     assert_eq!(load_counts(&service, &viewed.document, marked).await, expected);
     stage(root, &["sample.txt"]);
-    assert!(service.refresh(&viewed.document).await.unwrap().is_none(), "staging alone changed the review");
+    let index_refresh = service.refresh(&viewed.document).await.unwrap().unwrap();
+    assert!(
+        index_refresh.file.is_empty() && index_refresh.removed.is_empty(),
+        "staging alone changed the source rows"
+    );
+    let staged = service.snapshot(&viewed.document).await.unwrap();
+    assert_ne!(staged.revision, viewed.revision);
+    let marked = file(&staged, "sample.txt", Some(StatusSection::Staged));
+    assert_eq!(load_counts(&service, &staged.document, marked).await, expected);
     fs::write(root.join("sample.txt"), b"").unwrap();
     stage(root, &["sample.txt"]);
     service.refresh(&snapshot.document).await.unwrap();

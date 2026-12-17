@@ -4,6 +4,8 @@ Neovim launches the development executable. Type checking and Rust tests cannot 
 
 ## Build
 
+Rust call analysis links rust-analyzer libraries during the Forge build.
+
 Use targeted checks while implementing changes. Build Forge only after the final
 edits, immediately before manual verification, final tests that need the Forge
 executable, or handing the finished change back to the user. Reuse that build for

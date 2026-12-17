@@ -8,6 +8,10 @@ license.workspace = true
 [dependencies]
 base64 = { workspace = true }
 forge-buffer = { workspace = true }
+forge-call-analysis.workspace = true
+forge-call-lua.workspace = true
+forge-call-rust.workspace = true
+forge-call-typescript.workspace = true
 forge-diff = { workspace = true }
 forge-diff-view = { workspace = true }
 forge-git = { workspace = true }

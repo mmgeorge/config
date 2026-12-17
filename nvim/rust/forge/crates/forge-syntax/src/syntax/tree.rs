@@ -25,6 +25,8 @@ pub struct ParsedSource {
     pub(super) signatures: OnceCell<Arc<[super::SourceDeclaration]>>,
     pub(super) declaration: OnceCell<Arc<[super::SourceDeclaration]>>,
     pub(super) outline: OnceCell<Arc<super::SourceOutline>>,
+    pub(super) call_graph: OnceCell<Arc<super::call_graph::CallGraph>>,
+    pub(super) call_modules: OnceCell<Arc<[String]>>,
     pub(super) highlights: OnceCell<Arc<super::highlight::Highlights>>,
 }
 
@@ -41,6 +43,8 @@ impl ParsedSource {
     pub(super) fn account(&self, usage: &mut super::SyntaxUsage) {
         usage.root_trees += 1;
         usage.outlines += usize::from(self.outline.get().is_some());
+        usage.call_graphs += usize::from(self.call_graph.get().is_some());
+        usage.call_modules += usize::from(self.call_modules.get().is_some());
         usage.highlights += usize::from(self.highlights.get().is_some());
         usage.signatures += usize::from(self.signatures.get().is_some());
         usage.declarations += usize::from(self.declaration.get().is_some());
@@ -131,6 +135,8 @@ fn from_tree(source: SourceVersion, language: SyntaxLanguage, tree: Tree) -> Par
         signatures: OnceCell::new(),
         declaration: OnceCell::new(),
         outline: OnceCell::new(),
+        call_graph: OnceCell::new(),
+        call_modules: OnceCell::new(),
         highlights: OnceCell::new(),
     }
 }

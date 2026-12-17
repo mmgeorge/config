@@ -389,12 +389,12 @@ These calls use host-owned document identities, not Harness session IDs. Unknown
 
 ## `github.review.document.file.get`
 
-Read a selected review file.
+Read a selected review file or follow calls in an active PR review.
 
 - **Context:** Native GitHub review document; no session envelope.
-- **Input:** document, directory, and path.
-- **Result and effects:** Returns file data/delivery.
-- **Boundary:** The path must identify a file belonging to the document.
+- **Input:** A file path and directory or a revision-bound Call Diff request for the document.
+- **Result and effects:** A file delivery, caller page or captured source definition.
+- **Boundary:** File reads require an observed path. Call reads require an active review and its current rendered revision.
 - **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
@@ -403,7 +403,9 @@ Read a selected review file.
 
 ### Contract
 
-Requires `document`, captured `directory`, and repository-relative `path` ([ReviewFileParams](native-schemas.md#reviewfileparams)). Returns [ReviewFileDelivery](review-schemas.md#reviewfiledelivery), whose analysis fields are flattened alongside the optional buffer patch. The result captures base/head/merge-base and optional blob identities, an optional syntax diagnostic, and `more`. It acquires the file against the retained PR comparison and projects an initial portion. Continue through `file.page.get` while `more` is true. Missing files, changed comparison identity, analysis admission, and remote/Git failures are errors.
+File expansion requires `document`, captured `directory`, and repository-relative `path` ([ReviewFileParams](native-schemas.md#reviewfileparams)). It returns [ReviewFileDelivery](review-schemas.md#reviewfiledelivery), whose analysis fields are flattened alongside the optional buffer patch. The result captures base/head/merge-base and optional blob identities, an optional syntax diagnostic, and `more`. It acquires the file against the retained PR comparison and projects an initial portion. Continue through `file.page.get` while `more` is true. Missing files, changed comparison identity, analysis admission, and remote/Git failures are errors.
+
+Call reads take `document` and `revision` and use the retained workspace. With `operation = "call_diff"`, provide `offset` (initially zero) and optionally a published `parent` row ID. The result carries the same identifiers, `rows`, `diagnostics` and an optional `next` offset. Root pages can also carry a `warning` string for display above all calls. With `operation = "call_definition"`, provide a published row `id` to get its captured `path`, `blob`, `source`, one-based `line` and zero-based byte `column` alongside the identifiers. Neither operation edits the review. The optional numeric `timing` operation ID enables the same progress events and page measurements as Status for `call_diff`.
 
 These calls use host-owned document identities, not Harness session IDs. Unknown input fields fail decoding. They emit no request-progress stream. The terminal response completes this operation; it does not promise that all future document loading or previously admitted remote work has finished.
 

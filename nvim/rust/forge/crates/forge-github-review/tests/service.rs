@@ -2144,6 +2144,55 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
 }
 
 #[tokio::test]
+async fn call_diff_uses_the_published_merge_base_and_head_only_during_review() {
+    use forge_git::test_support::{create_branch, init_repository, reset_index_to_head, set_head_branch};
+    use forge_github_review::service::ReviewSectionKind;
+
+    let remote = remote();
+    let directory = remote.recovery.path().to_path_buf();
+    init_repository(&directory);
+    let path = "source.rs";
+    let old = "fn old() {}\nfn run() { old() }\n";
+    let new = "fn next() {}\nfn run() { next() }\n";
+    commit_file(&directory, path, old.as_bytes(), "ancestor");
+    create_branch(&directory, "topic");
+    let base = commit_file(&directory, path, b"fn base() {}", "base");
+    set_head_branch(&directory, "topic");
+    reset_index_to_head(&directory);
+    let head = commit_file(&directory, path, new.as_bytes(), "head");
+    commit_file(&directory, path, b"fn local() {}", "ahead");
+    remote.section_page.lock().unwrap().push_back(walkthrough_overview(&base, &head));
+    let service = analysis_service(&remote);
+    let id = service
+        .open_pr_in_directory(directory.clone(), remote.clone(), target())
+        .await
+        .unwrap()
+        .document;
+    service
+        .read_section(&id, directory, remote, ReviewSectionKind::Overview, None)
+        .await
+        .unwrap();
+    let overview = review_frame(&service, &id).await.snapshot.revision;
+    assert!(service.call_diff(&id, overview, None, 0).await.is_err());
+    service.begin_batched(&id).await.unwrap();
+    let revision = review_frame(&service, &id).await.snapshot.revision;
+    let roots = service.call_diff(&id, revision, None, 0).await.unwrap();
+    assert_eq!(roots.rows.len(), 1);
+    assert_eq!(roots.rows[0].label, "run");
+    let calls = service
+        .call_diff(&id, revision, Some(roots.rows[0].id.clone()), 0)
+        .await
+        .unwrap();
+    assert_eq!(calls.rows.len(), 2);
+    for (call, expected) in calls.rows.iter().zip([old, new]) {
+        let target = service.call_definition(&id, revision, call.id.clone()).await.unwrap();
+        assert_eq!(target.source, expected);
+    }
+    service.show_overview(&id).await.unwrap();
+    assert!(service.call_definition(&id, revision, calls.rows[0].id.clone()).await.is_err());
+}
+
+#[tokio::test]
 async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
     use forge_diff::{cache::CacheLimits, engine::DiffEngine};
     use forge_github::review_api::ReviewPage;

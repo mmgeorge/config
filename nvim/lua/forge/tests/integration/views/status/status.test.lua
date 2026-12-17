@@ -2761,7 +2761,8 @@ local function review_status(section, lines, comparison)
         snapshot.file[i].section = section
       end
       item:reply(snapshot)
-    elseif params.operation == "input" or params.operation == "review" or params.operation == "refresh" or params.operation == "demand"
+    elseif params.operation == "call_diff" or params.operation == "call_definition"
+      or params.operation == "input" or params.operation == "review" or params.operation == "refresh" or params.operation == "demand"
       or params.operation == "source_section" or params.operation == "expand_gap" or params.operation == "restore_branch_index" or params.operation == "filter_files"
       or params.operation == "diff_view" or params.operation == "open_target" then
       pending[params.operation] = item
@@ -2841,6 +2842,190 @@ T["a global shortcut installed after BranchDiff opens can share its local prefix
   eq(keymap.get("o").nowait, 0)
   keymap.feed("onr")
   eq(opened_from, state.replica.buffer)
+end
+
+local function call_review(view)
+  local state, take, go, host = review_status("unstaged", { "@@ group", "source edit" }, view ~= "status")
+  local recording = mock_client.recording("status-call-diff.json")
+  for _, result in ipairs(recording) do result.document = state.document end
+  local function expand(label, index, expected)
+    go(label)
+    keymap.invoke("<Tab>")
+    local request = take("call_diff")
+    eq(request.spec.params.parent, recording[index].parent)
+    request:reply(recording[index])
+    wait_until(function() return buffer.find_row(state.replica.buffer, expected) end, "missing " .. expected)
+  end
+  return state.replica.buffer, take, go, host, recording, expand
+end
+
+T["call changes logs adapter measurements with the page operation"] = function()
+  local _, _, _, _, pages, expand = call_review("status")
+  local perf = require("forge.infra.perf")
+  local path = vim.fn.tempname()
+  MiniTest.finally(function() pcall(vim.fn.delete, path) end)
+  perf.setup({ diff = { enabled = true, log_path = path } })
+  pages[1].timing = mock_client.recording("status-call-timing.json")
+  expand("Call changes", 1, "getLayer")
+  perf.flush("diff")
+  local events = {}
+  wait_until(function()
+    if vim.fn.filereadable(path) == 0 then return false end
+    for _, line in ipairs(vim.fn.readfile(path)) do
+      local record = vim.json.decode(line)
+      events[record.event] = record
+    end
+    return events["call_changes.finish"] ~= nil
+  end, "missing call timings")
+  local side = events["call_changes.side"]
+  eq(side.operation_id, events["call_changes.start"].operation_id)
+  eq(side.language, "rust")
+  eq(side.resolution_ms, 0)
+  eq(side.matched_references, 1)
+  eq(events["call_changes.adapter"].source_reads, 1)
+  eq(events["call_changes.finish"].changed_definitions, 2)
+end
+
+T["call heading stays aligned with Status sections as the gutter grows"] = function()
+  local origin, _, _, _, _, expand = call_review("status")
+  local function screen(label)
+    vim.cmd("redraw")
+    local row = vim.fn.screenpos(0, assert(buffer.find_row(origin, label)), 1).row
+    local cells = {}
+    for column = 1, vim.api.nvim_win_get_width(0) do cells[column] = vim.fn.screenstring(row, column) end
+    return table.concat(cells)
+  end
+  local heading = screen("Call changes")
+  expand("Call changes", 1, "getLayer")
+  eq(buffer.find_row(origin, "Dependencies changed"), buffer.find_row(origin, "Call changes") + 1)
+  expand("getLayer", 2, "Remote")
+  eq(screen("Call changes"):find("Call changes", 1, true), (heading:find("Call changes", 1, true)))
+  eq(screen("Call changes"):find("Call changes:", 1, true), (screen("Unstaged changes"):find("Unstaged changes", 1, true)))
+  eq(screen("Remote"):find("│", 1, true), nil)
+  eq(screen("Remote"):match("providers.lua:3%s+%+") ~= nil, true)
+  eq(screen("createFileProvider"):match("factory.lua:2%s+%-") ~= nil, true)
+  eq(screen("Remote"):match("%+ ▸%s+Remote") ~= nil, true)
+  expand("Remote", 4, "connect")
+  eq(screen("Remote"):match("%+ ▾%s+Remote") ~= nil, true)
+  eq(screen("connect"):match("providers.lua:5%s+~   %s+connect") ~= nil, true)
+end
+
+T["status keeps call analysis folded until requested and protects caller rows"] = function()
+  local origin, _, go, host, _, expand = call_review("status")
+  eq(buffer.find_row(origin, "Call changes") < buffer.find_row(origin, "Unstaged changes"), true)
+  for _, item in ipairs(host.requests) do eq(item.spec.params.operation == "call_diff", false) end
+  expand("Call changes", 1, "getLayer")
+  expand("getLayer", 2, "Remote")
+  go("Remote")
+  local before = #host.requests
+  keymap.invoke("S")
+  eq(#host.requests, before)
+  go("Call changes")
+  keymap.invoke("<Tab>")
+  eq(buffer.find_row(origin, "getLayer"), nil)
+  eq(buffer.find_row(origin, "source edit") ~= nil, true)
+end
+
+T["call diff expands on demand and jumps to captured base and index definitions"] = function()
+  local origin, take, go, host, recording, expand = call_review()
+  eq(buffer.find_row(origin, "Call changes") < buffer.find_row(origin, "Unviewed Changes"), true)
+  for _, item in ipairs(host.requests) do eq(item.spec.params.operation == "call_diff", false) end
+  expand("Call changes", 1, "getLayer")
+  expand("getLayer", 2, "Remote")
+  expand("createFileProvider", 3, "Local")
+  expand("Remote", 4, "connect")
+  for index, label in ipairs({ "createFileProvider", "Remote" }) do
+    go(label, 4)
+    local cursor = vim.api.nvim_win_get_cursor(0)
+    keymap.invoke("<CR>")
+    local request = take("call_definition")
+    local definition = recording[index + 4]
+    eq(request.spec.params.id, definition.id)
+    request:reply(definition)
+    wait_until(function() return vim.api.nvim_get_current_buf() ~= origin end, "definition did not open")
+    eq(vim.api.nvim_win_get_cursor(0), { definition.line, definition.column })
+    eq(buffer.text(0), vim.trim(definition.source))
+    keymap.feed("<C-o>")
+    wait_until(function() return vim.api.nvim_get_current_buf() == origin end, "jump back did not restore review")
+    isolation.drain_scheduled_work()
+    eq(vim.api.nvim_win_get_cursor(0), cursor)
+    eq(buffer.find_row(origin, "connect") ~= nil, true)
+    eq(buffer.find_row(origin, "source edit") ~= nil, true)
+  end
+end
+
+T["call diff rejects writes and mixed visual ranges in either direction"] = function()
+  local origin, take, go, host, _, expand = call_review()
+  local function reject(keys, mode)
+    local before = #host.requests
+    for _, key in ipairs(keys) do
+      keymap.invoke(key, { mode = mode })
+      eq(vim.api.nvim_get_current_buf(), origin)
+    end
+    isolation.drain_scheduled_work()
+    eq(#host.requests, before)
+  end
+  go("Call changes")
+  reject({ "S", "U", "J", "A" }, "n")
+  expand("Call changes", 1, "getLayer")
+  go("getLayer")
+  reject({ "S", "U", "J", "A" }, "n")
+  for _, endpoints in ipairs({ { "getLayer", "source edit" }, { "source edit", "getLayer" } }) do
+    for _, key in ipairs({ "S", "U", "J" }) do
+      go(endpoints[1])
+      vim.cmd("normal! V")
+      go(endpoints[2])
+      reject({ key }, "x")
+      keymap.feed("<Esc>")
+    end
+  end
+  go("source edit")
+  keymap.invoke("S")
+  eq(take("review").spec.params.input.location.kind, "body")
+end
+
+T["call diff retries a failed continuation without replacing existing callers"] = function()
+  local origin, take, go, _, recording, expand = call_review()
+  recording[1].next = 1
+  expand("Call changes", 1, "Show more")
+  go("Show more")
+  keymap.invoke("<Tab>")
+  local request = take("call_diff")
+  eq(request.spec.params.offset, 1)
+  request:fail("Page unavailable")
+  wait_until(function() return buffer.find_row(origin, "Retry") end, "missing retry")
+  go("Retry")
+  keymap.invoke("<Tab>")
+  local retry = take("call_diff")
+  eq(retry.spec.params.offset, 1)
+  retry:reply({ document = recording[1].document, revision = recording[1].revision,
+    offset = 1, rows = {}, diagnostics = { "broken.ts: incomplete syntax" } })
+  wait_until(function() return buffer.find_row(origin, "broken.ts") end, "missing diagnostic")
+  eq(buffer.find_row(origin, "getLayer") < buffer.find_row(origin, "broken.ts"), true)
+  eq(buffer.find_row(origin, "Show more"), nil)
+  eq(buffer.find_row(origin, "Retry"), nil)
+end
+
+T["collapsing during call discovery keeps the result folded and a late jump stays put"] = function()
+  local origin, take, go, _, recording, expand = call_review()
+  go("Call changes")
+  keymap.invoke("<Tab>")
+  local request = take("call_diff")
+  keymap.invoke("<Tab>")
+  request:reply(recording[1])
+  isolation.drain_scheduled_work()
+  eq(buffer.find_row(origin, "getLayer"), nil)
+  keymap.invoke("<Tab>")
+  wait_until(function() return buffer.find_row(origin, "getLayer") end, "cached roots did not reopen")
+  expand("getLayer", 2, "Remote")
+  go("Remote")
+  keymap.invoke("<CR>")
+  local jump = take("call_definition")
+  go("source edit")
+  jump:reply(recording[6])
+  isolation.drain_scheduled_work()
+  eq(vim.api.nvim_get_current_buf(), origin)
+  eq(vim.api.nvim_get_current_line(), "source edit")
 end
 
 local function deferred_helper()

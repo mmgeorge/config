@@ -130,10 +130,35 @@ struct ReviewLoadParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReviewFileParams {
+struct ReviewFileSourceParams {
     document: DocumentId,
     directory: PathBuf,
     path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReviewFileParams {
+    Source(ReviewFileSourceParams),
+    Calls(ReviewCallParams),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum ReviewCallParams {
+    CallDiff {
+        #[serde(default)]
+        timing: Option<u64>,
+        document: DocumentId,
+        revision: forge_buffer::identity::DocumentRevision,
+        parent: Option<String>,
+        offset: usize,
+    },
+    CallDefinition {
+        document: DocumentId,
+        revision: forge_buffer::identity::DocumentRevision,
+        id: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -272,6 +297,19 @@ struct ReviewCommentParams {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusRequest {
+    CallDiff {
+        #[serde(default)]
+        timing: Option<u64>,
+        document: DocumentId,
+        revision: forge_buffer::identity::DocumentRevision,
+        parent: Option<String>,
+        offset: usize,
+    },
+    CallDefinition {
+        document: DocumentId,
+        revision: forge_buffer::identity::DocumentRevision,
+        id: String,
+    },
     RestoreBranchIndex {
         input: forge_git_status::StatusInput,
         selection: Option<forge_git_status::StatusSelection>,
@@ -1072,6 +1110,30 @@ impl HostRouter {
                         request.id,
                         source.translate(&self.host.status, blob, ranges).await?,
                     )?,
+                    StatusRequest::CallDiff {
+                        timing,
+                        document,
+                        revision,
+                        parent,
+                        offset,
+                    } => Response::success(
+                        request.id,
+                        forge_git_status::call_diff::CallPage::measure(
+                            call_progress(sink, &document, timing),
+                            self.host.status.call_diff(&document, revision, parent, offset),
+                        ).await?,
+                    )?,
+                    StatusRequest::CallDefinition {
+                        document,
+                        revision,
+                        id,
+                    } => Response::success(
+                        request.id,
+                        self.host
+                            .status
+                            .call_definition(&document, revision, id)
+                            .await?,
+                    )?,
                     StatusRequest::LineCounts { document, files } => Response::success(
                         request.id,
                         self.host.status.line_counts(&document, files).await?,
@@ -1283,13 +1345,30 @@ impl HostRouter {
                 send_completed_result(sink, request.id, snapshot).await?;
             }
             RoutedMethod::GithubReviewDocumentFileGet => {
-                let params: ReviewFileParams = request.take_params()?;
-                let result = self
-                    .host
-                    .review
-                    .read_file(&params.document, params.directory, params.path)
-                    .await?;
-                send_completed_result(sink, request.id, result).await?;
+                let review = &self.host.review;
+                match request.take_params()? {
+                    ReviewFileParams::Source(params) => {
+                        let result = review
+                            .read_file(&params.document, params.directory, params.path)
+                            .await?;
+                        send_completed_result(sink, request.id, result).await?;
+                    }
+                    ReviewFileParams::Calls(ReviewCallParams::CallDiff {
+                        document, revision, parent, offset, timing,
+                    }) => {
+                        let page = forge_git_status::call_diff::CallPage::measure(
+                            call_progress(sink, &document, timing),
+                            review.call_diff(&document, revision, parent, offset),
+                        ).await?;
+                        send_completed_result(sink, request.id, page).await?;
+                    }
+                    ReviewFileParams::Calls(ReviewCallParams::CallDefinition {
+                        document, revision, id,
+                    }) => {
+                        let definition = review.call_definition(&document, revision, id).await?;
+                        send_completed_result(sink, request.id, definition).await?;
+                    }
+                }
             }
             RoutedMethod::GithubReviewDocumentFilePageGet => {
                 let params: ReviewFilePageParams = request.take_params()?;
@@ -1954,6 +2033,37 @@ async fn send_status_update(
         )?))?;
     }
     Ok(())
+}
+
+fn call_progress(
+    sink: &MessageSender,
+    document: &DocumentId,
+    timing: Option<u64>,
+) -> Option<forge_git_status::call_diff::Progress> {
+    #[derive(Serialize)]
+    struct Phase {
+        operation_id: u64,
+        phase: &'static str,
+        language: &'static str,
+        count: usize,
+        elapsed_us: u128,
+    }
+
+    let operation_id = timing?;
+    let started = std::time::Instant::now();
+    let sink = sink.clone();
+    let document = document.0.clone();
+    Some(Arc::new(move |phase, language, count| {
+        let payload = Phase {
+            operation_id, phase, language, count,
+            elapsed_us: started.elapsed().as_micros(),
+        };
+        if let Ok(event) = DocumentEvent::new(
+            document.clone(), DocumentEventName::StatusCallTiming, payload,
+        ) {
+            let _ = sink.send_progress(Message::DocumentEvent(event));
+        }
+    }))
 }
 
 async fn send_completed_result(

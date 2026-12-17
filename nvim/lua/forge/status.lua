@@ -6,6 +6,7 @@ local input = require("forge.input")
 local history = require("forge.status_history")
 local replacement = require("forge.views.status.replacement")
 local position = require("forge.views.status.position")
+local calls = require("forge.views.status.call_diff")
 local stashes = require("forge.views.status.stashes")
 local perf = require("forge.infra.perf")
 local next_document = 0
@@ -123,6 +124,20 @@ local function flush_worktree(state)
   state.worktree_changed = false
   M.refresh(state)
   return true
+end
+
+-- Independent display reads may finish after a refresh or a newer selection.
+-- Their owners check the reply against the committed document before publication.
+local function read_document(params, receive)
+  if runner_for_test then runner_for_test(rpc.method_name(rpc.repository_status_document), params, receive)
+  else rpc.repository_status_document(params, receive) end
+end
+
+local function current_comparison(state)
+  return state.active and host_current(state) and not state.refresh_active
+    and state.replica.status == "Applied" and not state.replica.applying
+    and vim.api.nvim_buf_is_valid(state.replica.buffer)
+    and vim.api.nvim_buf_get_changedtick(state.replica.buffer) == state.replica.changedtick
 end
 
 local function accepted_visible(state, operation)
@@ -694,6 +709,10 @@ function M.demand(state)
       or state.pending or state.replica.status ~= "Applied" then return end
     if not expanding then prune_commits(state) end
     if state.request_active and not expanding then return end
+    if not expanding and state.replica.call_diff and current_comparison(state) then
+      calls.demand(state.replica, read_document, function() return current_comparison(state) end,
+        function() M.demand(state) end)
+    end
     local choice = state.replica.projection and state.replica.projection.choice
     if not expanding and choice and require("forge.diff_filters").active(choice) then
       if require("forge.views.status.filter_files").prepare(state, function(params, receive)
@@ -704,17 +723,18 @@ function M.demand(state)
     if expanding and not (demand and demand.location and demand.location.kind == "file"
       and demand.document == state.document and state.pending_expansion[demand.location.id]) then return end
     if not demand then
-      require("forge.views.status.line_counts").demand(state, function(params, receive)
-        if runner_for_test then runner_for_test(rpc.method_name(rpc.repository_status_document), params, receive)
-        else rpc.repository_status_document(params, receive) end
-      end, function() return state.active and host_current(state) end, function() M.demand(state) end, notice)
+      require("forge.views.status.line_counts").demand(state, read_document,
+        function() return state.active and host_current(state) end, function() M.demand(state) end, notice)
       local fold_open = state.fold_open
       state.fold_open = nil
       if fold_open then
         for window in pairs(fold_open.window) do
           if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == state.replica.buffer then
             local ids = vim.tbl_keys(state.replica.fold.record)
-            for _, id in ipairs(ids) do require("forge.buffer").set_expansion(state.replica, id, true) end
+            for _, id in ipairs(ids) do
+              local entry = state.replica.source_entry[id]
+              if not entry or entry.kind ~= "call_diff" then require("forge.buffer").set_expansion(state.replica, id, true) end
+            end
           end
         end
       end
@@ -1024,6 +1044,21 @@ function M.reveal_line(state, window, source)
   end)
 end
 
+---@param replica ForgeStatusReplica
+---@param window integer
+---@param visual? boolean
+---@return boolean
+local function call_selection(replica, window, visual)
+  if not replica or not replica.call_diff then return false end
+  local first, last
+  if visual then first, last = require("forge.document_commands").visual_row_range(window)
+  else
+    first = vim.api.nvim_win_get_cursor(window)[1] - 1
+    last = first
+  end
+  return calls.intersects(replica, first, last)
+end
+
 ---@param state ForgeNativeStatus
 ---@param window integer
 ---@param visual? boolean
@@ -1061,6 +1096,7 @@ end
 function M.stash_action(state, action, visual)
   if not host_current(state) then notice(host_unavailable_message) return end
   local window = vim.api.nvim_get_current_win()
+  if call_selection(state.replica, window, visual) then return end
   if action == "stash_drop" and not visual and state.diff_questions
     and state.diff_questions.archive_at_cursor(window) then return end
   local controller = state.stashes
@@ -1144,12 +1180,35 @@ function M.action(state, action, visual)
   if not host_current(state) then notice(host_unavailable_message) return end
   state.navigation = nil
   state.extraction_jump = nil
+  local window = vim.api.nvim_get_current_win()
+  if state.replica.call_diff then state.replica.call_diff.jump = nil end
+  if call_selection(state.replica, window, visual) then
+    if visual or action ~= "open" and action ~= "toggle_diff_row" then return true end
+    local cursor = vim.api.nvim_win_get_cursor(window)
+    local located = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
+    local location = located and located.location
+    if not location or location.kind ~= "call_diff" then return true end
+    if calls.continue(state.replica, location) then M.demand(state) return true end
+    if action == "toggle_diff_row" then return false end
+    local revision = state.replica.revision
+    local function open()
+      if not current_comparison(state) or state.replica.revision ~= revision
+        or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_get_current_buf() ~= state.replica.buffer
+        or not vim.deep_equal(cursor, vim.api.nvim_win_get_cursor(window)) then return end
+      calls.open(state.replica, location, read_document, function() return current_comparison(state) end)
+    end
+    if state.refresh_active then
+      state.refresh_callback[#state.refresh_callback + 1] = function(success)
+        if success then open() end
+      end
+    else open() end
+    return true
+  end
   if action == "ask" then
     state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
     state.diff_questions.open(visual)
     return
   end
-  local window = vim.api.nvim_get_current_win()
   local removed_offset
   if action == "discard" and drop_stashes(state, window, visual, true) then return end
   if (action == "open" or action == "goto_extraction" or action == "toggle_diff_row") and not visual then
@@ -1664,6 +1723,7 @@ function M.open(options)
         end })
       handler.delete = function(visual)
         local window = vim.api.nvim_get_current_win()
+        if call_selection(state.replica, window, visual) then return end
         if not visual and state.diff_questions and state.diff_questions.archive_at_cursor(window) then return end
         if require("forge.draft_comments").annotation_at_cursor(window) then return end
         M.action(state, "restore_branch_index", visual)
@@ -1821,6 +1881,9 @@ function M.open(options)
       return
     end
     local snapshot_apply_started = vim.uv.hrtime()
+    if result.view.kind == "status" or (result.view.kind == "comparison" and result.view.worktree) then
+      state.replica.call_diff = { branch = {} }
+    end
     require("forge.startup_log").write("status.snapshot.apply", { document = document, files = #result.file })
     buffer.apply_snapshot(state.replica, result, function(applied)
     if not state.active or (applied.kind ~= "Applied" and applied.kind ~= "Superseded")

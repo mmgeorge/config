@@ -9,6 +9,10 @@ license.workspace = true
 resolver = "3"
 members = [
   "crates/forge-buffer",
+  "crates/forge-call-analysis",
+  "crates/forge-call-lua",
+  "crates/forge-call-rust",
+  "crates/forge-call-typescript",
   "crates/forge-check-adapters",
   "crates/forge-checkpoint",
   "crates/forge-checks",
@@ -72,6 +76,10 @@ license = "MIT"
 
 [workspace.dependencies]
 forge-buffer = { path = "crates/forge-buffer" }
+forge-call-analysis = { path = "crates/forge-call-analysis" }
+forge-call-lua = { path = "crates/forge-call-lua" }
+forge-call-rust = { path = "crates/forge-call-rust" }
+forge-call-typescript = { path = "crates/forge-call-typescript" }
 forge-check-adapters = { path = "crates/forge-check-adapters" }
 forge-checkpoint = { path = "crates/forge-checkpoint" }
 forge-checks = { path = "crates/forge-checks" }

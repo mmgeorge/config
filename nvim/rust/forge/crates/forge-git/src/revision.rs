@@ -9,6 +9,7 @@ use crate::{
     store::RepositoryStore,
 };
 
+pub mod call_diff;
 pub mod comparison;
 pub mod pinned;
 

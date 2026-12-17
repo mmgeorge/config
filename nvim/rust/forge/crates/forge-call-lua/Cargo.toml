@@ -1,0 +1,13 @@
+[package]
+name = "forge-call-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+forge-call-analysis.workspace = true
+forge-syntax.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

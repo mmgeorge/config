@@ -148,6 +148,26 @@ Repository invalidation during content acquisition or cached-analysis validation
 
 Display grouping merges adjacent hunks whose scopes are equal or nested and whose padded windows are at most six lines apart. Each group keeps the union of its raw hunk identities, so actions on bridge context stage exactly those edits. The `expand_gap` request carries a body location and a gap ID, direction and remaining count. Status validates the body generation and sequence, then publishes the prepared file body. A control has no Git or discussion target. Visual selections skip the control, and expanding context leaves the raw edits unchanged.
 
+## Call changes in Status and branch comparisons
+
+When diff logging is enabled, the shared page loader supplies a numeric `timing` operation ID. The host scopes counters and timers to that request, forwards progress from the Rust worker and attaches measurements to the outgoing page after cache lookup. Cached expansions never replay previous measurements. See [debugging](../debugging.md) for the event names.
+
+The interactive Status document requests a single comparison between HEAD and the working tree on first expansion. The working tree includes staged and unstaged edits and non-ignored untracked sources. The document owns the captured graph for its revision. A new revision replaces the graph on demand. Worktree previews and local file diffs do not register a Call changes section. Pull request review uses the same projection with a pinned pair of commits.
+
+BranchDiff and BranchDiffFile retain the index stamp and rename pairs from comparison enumeration. Their first frame contains just the folded Call changes heading above the review sections. The first expansion captures the base tree and stage-zero index paths on the Git worker. The two read operations on `repository.status.document` use document identity and revision. `call_diff` takes an optional parent row handle and a continuation offset. `call_definition` accepts a published handle and returns the exact blob text and definition position. Source writes accept only ordinary Status locations. Lua checks both endpoints and the intervening rows before reducing a Visual selection to source targets.
+
+The Status service shares a call graph across open documents with equal repository, checkout, base and index identities. A file filter scopes root discovery. Each document owns its tree, published handles and continuations. Closing a document or replacing the comparison cancels pending reads through the document's lifetime channel. An index change outside a single-file review still advances its revision because dependencies can change. Viewed marks and diff controls can advance the document revision while retaining the graph. The Git reader verifies checkout and index before delivery, and the editor checks document revision, request identity and fold state before showing a reply.
+
+Status passes supported changed paths and captured sources to [language adapters](languages.md#declarations-and-coordinates) on blocking workers. Each adapter discovers and pairs definitions and finds incoming calls from its edits. Only changed files contribute nodes. A compiler may consult unchanged files for types. The host skips test files and unsupported languages.
+
+Status maps returned definition positions to captured Git blobs, orders calls by source position and caches the graph across expansions. Root pages carry an optional `warning` when Cargo manifests or lockfiles differ. The editor displays it above the first row, independently of paginated diagnostics.
+
+Each caller retains one edge per resolved definition. The host follows incoming edges from edited definitions to cache the paths that lead to changes. The first pass of iterative Kosaraju traversal starts only at edits and records incoming edges along the paths it visits. This keeps unchanged intermediaries while excluding unchanged callers above the edits. Each strongly connected component with no incoming edge from another visited component contributes its first changed definition in source order. Single-file comparisons consider only local paths for root selection. Expansion can still follow paths across changed files.
+
+The presenter uses a blank sign for unchanged intermediaries and a tilde for edited definitions on surviving edges or at roots. Navigation uses captured definition coordinates, and an ancestor check stops recursive expansion.
+
+A `?` before a method name marks a possible Rust trait implementation. Expand the trait method to see the candidates. When the declaration is outside the comparison, the candidates appear under the caller.
+
 ## Linked worktrees
 
 The Status command handlers capture the context workspace and branch prefix

@@ -22,6 +22,7 @@ A language feature can work in one consumer and silently fail in another, becaus
 | Declaration planning | `query/forge/<language>/design.scm` | Body-free interfaces, imports, fields, and documentation |
 | Complete configuration planning | `ConfigurationFormat::for_path` | Validated configuration with its original text |
 | Structural references | `query/forge/<language>/references.scm` and `imports.scm` | Scopes, bindings, namespaces, imports, and source coordinates |
+| Call changes | `forge-call-analysis` | Rust and Lua adapters compare definitions and direct calls across captured revisions |
 | Commit-message excerpts | `ParsedSource::outline` and `src/runtime/commit_message/excerpt.rs` | Signatures and changed-body excerpts, with plain diff fallback |
 | Workspace definitions and agent queries | The shared Lua LSP adapter and the running project server | Definitions, references, and diagnostics for real source |
 | Check invocation | Harness typed inputs and literal argv substitution | One configured command with recorded inputs |
@@ -57,6 +58,24 @@ The registry compiles structural queries on first use and caches each capability
 The runtime shares one `SourceAnalysis` across diff, LSP and planning. A `ParseRequest` selects a grammar and immutable source version. The cache key includes the grammar, byte digest and representation. Raw, Git-canonical and display-only inputs remain distinct. The shared pool admits parse, declaration and highlighting jobs separately. A synchronous worker can claim a newly discovered input inline without waiting for a job queued behind itself.
 
 A `ParsedSource` owns the root and line offsets. Its declaration and import queries retain ordered capture evidence for that tree. Source extraction omits plan-only patterns when interpreting the evidence. Parsers, borrowed nodes and cursors stay local to each traversal. A rendering request prepares a `HighlightedSource` with captures, an interval index and included-range injection trees. Structural work remains available after a highlight failure.
+
+Each `CallAnalyzer` receives the two captured file namespaces, changed paths and rename pairs. It discovers named functions and methods, supplies lexical identities and fingerprints, and resolves callers on each side. The shared `Declarations` helper pairs unique identities across file renames, assigns comparison-local IDs and combines repeated sites by caller and target. Adapters return definitions with their change kind and source positions plus one edge per relationship. Each edge retains its earliest byte offset on each side. The editor's live language servers do not participate.
+
+- `forge-call-rust` uses rust-analyzer's syntax and IDE libraries. One analysis host assigns stable file IDs across both revisions. Each Cargo package owns a source root shared by its targets. Nested packages own their subtrees, and files outside packages share a fallback root. The crate graph links local path dependencies across roots. The adapter loads the host toolchain's `rust-src` for Cargo projects and applies the next revision in memory. It never builds the reviewed project or runs its build scripts or procedural macros.
+- `forge-call-lua` uses the syntax worker's cached declaration and binding evidence and the captured set of module paths. For unshadowed `pcall` and `xpcall`, it resolves the first argument as the protected call target.
+- `forge-call-typescript` is reserved for a future implementation. It accepts no paths, so JavaScript, TypeScript and TSX files do not start a worker.
+
+Rust discovers declarations with rust-analyzer syntax before loading either semantic workspace. A side with no edits needs no reference search. For each edited function, the adapter restricts rust-analyzer's usage search to changed files, follows explicit import aliases and keeps direct function and method calls. It queues enclosing functions once per revision and preserves edges from shared callers. Function values passed as arguments do not count as invocations.
+
+Rust skips implicit `Drop::drop` destructors. Method labels use the implementing type or the declaring trait. For named types the label omits module paths and generic arguments, while the pairing identity retains them. Free functions keep their bare names.
+
+Concrete calls link to the resolved method. For calls through a trait object or generic bound, the adapter searches the resolved trait declaration once per revision and groups possible implementations under it. When the declaration lives outside the changed files, the caller links directly to those candidates. The graph cannot determine which implementation runs at runtime.
+
+Generic type paths and explicit imports in changed Rust files select potential wrapper dependencies. For each revision, the adapter matches direct dependencies against the owning package's entry in the nearest captured `Cargo.lock`. It reads matching crates.io sources from Cargo's local cache and enables the requested features, including those inherited from the workspace. Library roots supply type information for calls through wrappers such as Tokio mutex guards. Only local definitions in changed files enter the displayed graph. Missing or ambiguous locked sources, transitive registry dependencies, Git dependencies and generated code can leave calls unresolved.
+
+The requesting future owns the analysis lifetime. Rust registers the database's local cancellation token with that request. Dropping the future signals the token so a superseded comparison can stop inside a semantic query. The worker catches Salsa cancellation at the comparison boundary and discards the database.
+
+To add an adapter, implement `forge_call_analysis::CallAnalyzer` in a language crate, register it in the Status graph, and include any required configuration paths in Git capture. Test definition pairing, UTF-8 navigation and calls that resolve to different definitions on the two sides.
 
 Plan projection admits signature-only captures for plan review. Complete configuration documents use their own validation and inspection filetype even when a highlighting grammar is unavailable. Formatting can move rows, so source-token maps stay separate from displayed coordinates.
 

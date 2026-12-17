@@ -12,6 +12,7 @@ use super::tree::{ParsedSource, parse};
 use super::{HighlightedSource, SyntaxError, SyntaxLanguage};
 
 use super::cache::SourceCache;
+use super::call_graph::CallGraph;
 use once_cell::sync::OnceCell;
 
 type Root = Arc<ParsedSource>;
@@ -28,6 +29,8 @@ enum Stage {
     Parse,
     Highlight,
     Declarations,
+    CallGraph,
+    CallModules,
 }
 
 #[derive(Clone)]
@@ -35,6 +38,8 @@ enum Work {
     Parse,
     Highlight(Root),
     Declarations(Root),
+    CallGraph(Root),
+    CallModules(Root),
 }
 
 impl Work {
@@ -43,6 +48,8 @@ impl Work {
             Self::Parse => Stage::Parse,
             Self::Highlight(_) => Stage::Highlight,
             Self::Declarations(_) => Stage::Declarations,
+            Self::CallGraph(_) => Stage::CallGraph,
+            Self::CallModules(_) => Stage::CallModules,
         }
     }
 }
@@ -61,6 +68,10 @@ pub struct SyntaxUsage {
     pub source_bytes: usize,
     pub root_trees: usize,
     pub outlines: usize,
+    /// Cached executable call sites and file-local bindings.
+    pub call_graphs: usize,
+    /// Cached module dependencies for call discovery.
+    pub call_modules: usize,
     pub highlights: usize,
     pub signatures: usize,
     pub declarations: usize,
@@ -144,6 +155,34 @@ impl SourceAnalysis {
     ) -> Result<Root, SyntaxError> {
         let root = self.parse(request.clone()).await?;
         self.stage(request, Work::Declarations(root)).await
+    }
+
+    /// Extract executable sites on the analysis pool, reusing the same root as file filters.
+    pub async fn call_graph(
+        self: &Arc<Self>,
+        request: ParseRequest,
+    ) -> Result<Arc<CallGraph>, SyntaxError> {
+        let root = self.parse(request.clone()).await?;
+        let root = self.stage(request, Work::CallGraph(root)).await?;
+        Ok(root
+            .call_graph
+            .get()
+            .expect("completed call graph stage")
+            .clone())
+    }
+
+    /// Discover module dependencies without preparing call sites or highlighting.
+    pub async fn call_modules(
+        self: &Arc<Self>,
+        request: ParseRequest,
+    ) -> Result<Arc<[String]>, SyntaxError> {
+        let root = self.parse(request.clone()).await?;
+        let root = self.stage(request, Work::CallModules(root)).await?;
+        Ok(root
+            .call_modules
+            .get()
+            .expect("completed module stage")
+            .clone())
     }
 
     /// Prepare rendering on the worker pool, reusing a resident structural parse.
@@ -263,6 +302,8 @@ impl SourceAnalysis {
             }
             let ready = match &operation {
                 Work::Declarations(root) => root.declaration.get().map(|_| root.clone()),
+                Work::CallGraph(root) => root.call_graph.get().map(|_| root.clone()),
+                Work::CallModules(root) => root.call_modules.get().map(|_| root.clone()),
                 Work::Highlight(root) => root.highlights.get().map(|_| root.clone()),
                 Work::Parse => state.cache.get(&input),
             };
@@ -320,6 +361,8 @@ impl SourceAnalysis {
                     Work::Declarations(root) => {
                         root.declarations_with_budget(&budget).map(|_| root)
                     }
+                    Work::CallGraph(root) => root.call_graph(&budget).map(|_| root),
+                    Work::CallModules(root) => root.call_modules(&budget).map(|_| root),
                     Work::Highlight(root) => root
                         .highlights
                         .get_or_try_init(|| super::highlight::prepare(&root, &budget).map(Arc::new))

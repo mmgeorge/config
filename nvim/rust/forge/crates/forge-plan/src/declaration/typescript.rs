@@ -312,37 +312,8 @@ impl DeclarationResolver {
     }
 
     fn ts_candidate(&self, path: &Path) -> Option<PathBuf> {
-        let path = normalize(path);
-        let extension = path.extension().and_then(|extension| extension.to_str());
-        let mut candidates = Vec::new();
-        if matches!(extension, Some("js" | "jsx" | "mjs" | "cjs")) {
-            let base = path.with_extension("");
-            let extensions = match extension {
-                Some("mjs") => vec!["mts", "d.mts"],
-                Some("cjs") => vec!["cts", "d.cts"],
-                _ => vec!["ts", "tsx", "d.ts"],
-            };
-            for extension in extensions {
-                candidates.push(base.with_extension(extension));
-            }
-        } else {
-            candidates.push(path.clone());
-            if extension.is_none() {
-                for extension in ["ts", "tsx", "d.ts"] {
-                    candidates.push(path.with_extension(extension));
-                }
-            }
-        }
-        for file in ["index.ts", "index.tsx", "index.d.ts"] {
-            candidates.push(path.join(file));
-        }
-        candidates.into_iter().find(|candidate| {
-            matches!(
-                candidate
-                    .extension()
-                    .and_then(|extension| extension.to_str()),
-                Some("ts" | "tsx" | "mts" | "cts")
-            ) && self.read(candidate).is_some()
-        })
+        forge_syntax::syntax::call_graph::typescript_candidates(&normalize(path))
+            .into_iter()
+            .find(|candidate| self.read(candidate).is_some())
     }
 }

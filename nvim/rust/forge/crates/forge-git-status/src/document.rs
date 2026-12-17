@@ -37,6 +37,9 @@ pub(crate) struct StatusDocument {
     pub comparison: Option<forge_git::revision::comparison::ComparisonRequest>,
     pub comparison_label: Option<String>,
     pub comparison_checkout: Option<String>,
+    /// Retain the observed Git identities, admitting graph work on first expansion.
+    pub calls: Option<crate::call_diff::Review>,
+    pub working_calls: Option<crate::call_diff::WorkingCalls>,
     /// Stash layer associated with an immutable comparison document.
     pub stash: Option<(forge_git::stash::StashTarget, forge_git::stash::StashSide)>,
     pub local_path: Option<forge_git::RepositoryPath>,
@@ -451,6 +454,8 @@ impl StatusDocument {
             comparison,
             comparison_label,
             comparison_checkout: None,
+            calls: None,
+            working_calls: None,
             stash: None,
             local_path,
             _admission: admission,

@@ -23,6 +23,9 @@ pub enum ReviewDocumentError {
     /// Reports a failure while inspecting the checkout.
     #[error(transparent)]
     Git(#[from] forge_git::GitError),
+    /// Report a failure resolving call edges or definitions in a pinned comparison.
+    #[error(transparent)]
+    CallDiff(#[from] forge_git_status::StatusError),
     /// Reports failure to acquire an available document permit.
     #[error(transparent)]
     Admission(#[from] tokio::sync::TryAcquireError),

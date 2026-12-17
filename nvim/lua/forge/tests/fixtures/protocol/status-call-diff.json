@@ -1,0 +1,98 @@
+[
+  {
+    "document": "call-review",
+    "revision": 0,
+    "offset": 0,
+    "rows": [
+      {
+        "id": "e4745011514f1db39396bc970bcaf549cddb395c9548d6389bad2ac5a39816f0",
+        "label": "getLayer",
+        "change": "context",
+        "path": "layer.lua",
+        "line": 2,
+        "expandable": true
+      }
+    ],
+    "diagnostics": [],
+    "warning": "Dependencies changed. Some calls may resolve incorrectly."
+  },
+  {
+    "document": "call-review",
+    "revision": 0,
+    "parent": "e4745011514f1db39396bc970bcaf549cddb395c9548d6389bad2ac5a39816f0",
+    "offset": 0,
+    "rows": [
+      {
+        "id": "ed2f08a4f23f21fd545c2b41190488705b86113e73e1aebc085eb3d63bfd28e4",
+        "label": "createFileProvider",
+        "change": "removed",
+        "path": "factory.lua",
+        "line": 2,
+        "expandable": true
+      },
+      {
+        "id": "506e02f2c6d82e8d7f48c453b2cd4bb9d546fccaf34edfa432d256705c967697",
+        "label": "Remote",
+        "change": "added",
+        "path": "providers.lua",
+        "line": 3,
+        "expandable": true
+      }
+    ],
+    "diagnostics": []
+  },
+  {
+    "document": "call-review",
+    "revision": 0,
+    "parent": "ed2f08a4f23f21fd545c2b41190488705b86113e73e1aebc085eb3d63bfd28e4",
+    "offset": 0,
+    "rows": [
+      {
+        "id": "3b0d1af86f8f46002416c8a06cab4ef9e07dfba0fedbc510bc17a2668475f008",
+        "label": "Local",
+        "change": "removed",
+        "path": "providers.lua",
+        "line": 1,
+        "expandable": false
+      }
+    ],
+    "diagnostics": []
+  },
+  {
+    "document": "call-review",
+    "revision": 0,
+    "parent": "506e02f2c6d82e8d7f48c453b2cd4bb9d546fccaf34edfa432d256705c967697",
+    "offset": 0,
+    "rows": [
+      {
+        "id": "4a6bb9552a55f4173f8efedc120a6b606f1d0d2f7d6de22fa06d59b0cb0dcb9c",
+        "label": "connect",
+        "change": "context",
+        "path": "providers.lua",
+        "line": 5,
+        "expandable": false
+      }
+    ],
+    "diagnostics": []
+  },
+  {
+    "document": "call-review",
+    "revision": 0,
+    "id": "ed2f08a4f23f21fd545c2b41190488705b86113e73e1aebc085eb3d63bfd28e4",
+    "path": "factory.lua",
+    "line": 2,
+    "column": 15,
+    "source": "local providers = require('providers')\nlocal function createFileProvider() return providers.Local() end\nreturn createFileProvider\n",
+    "blob": "e0b89e38f03656b0b2ba74024d1b8cc759606fa2"
+  },
+  {
+    "document": "call-review",
+    "revision": 0,
+    "id": "506e02f2c6d82e8d7f48c453b2cd4bb9d546fccaf34edfa432d256705c967697",
+    "path": "providers.lua",
+    "line": 3,
+    "column": 2,
+    "source": "local M = {}\n\nM.Remote = function() M.connect() end\n\nfunction M.connect() end\nreturn M\n",
+    "blob": "fda578c5cab830d3b26978db5b827ba9a5b3cacd"
+  }
+]

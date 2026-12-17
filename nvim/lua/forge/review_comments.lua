@@ -6,6 +6,7 @@ local source_mapping = require("forge.draft_source")
 local field_editor = require("github.field_editor")
 local walkthrough = require("forge.review_walkthrough")
 local review_threads = require("forge.shared.review_threads")
+local calls = require("forge.views.pr.call_diff")
 local discussion_cards = require("forge.shared.discussion_cards")
 local source_highlights = require("forge.shared.comment_highlights")
 local markdown_preview = require("forge.render.markdown_preview")
@@ -39,6 +40,12 @@ end
 ---@field deleted? boolean
 
 ---@class ForgeReviewCommentOwner
+---@field active boolean
+---@field mode string
+---@field directory string
+---@field rebinding? boolean
+---@field host_lost? boolean
+---@field read_calls? fun(params:ForgeGithubReviewCallRequest, callback:function)
 ---@field replica table
 ---@field window integer
 ---@field notice fun(message: string)
@@ -452,6 +459,7 @@ function M.attach(state, delivery, recovery)
     end
     project_header()
     replaced_blocks, previews = project_messages(state, source, display, collapsed)
+    calls.project(state, display, replaced_blocks, retained_source.revision)
   end
   local function after_render(_, _, projection)
     source_highlights.source(replica.buffer, source_namespace, display, projection)
@@ -966,6 +974,7 @@ end
 ---@param state ForgeReviewCommentOwner
 function M.detach(state)
   if not state.local_comment_view then return end
+  state.replica.call_diff = nil
   for _, preview in pairs(state.message_previews or {}) do markdown_preview.invalidate(preview.id) end
   state.message_previews = nil
   if state.discussion_cards then
@@ -988,6 +997,7 @@ end
 ---@param state ForgeReviewCommentOwner
 ---@param visual boolean
 function M.ask(state, visual)
+  if calls.intersects(state, visual) then return end
   local view, cards = state.local_comment_view, state.discussion_cards
   if not view or not cards then return end
   local target = comments.input_target(state.replica.buffer)
