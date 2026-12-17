@@ -345,7 +345,7 @@ local M = {}
 
 ---@alias ForgeRepoThreadRequest {fork_session_id:string, provider?:string, source_label:string, reservation:{scope:ForgeRepoThreadScope, anchor:ForgeRepoThreadAnchor, opening_input_id:string}}
 ---@alias ForgeRepoThreadOpened {fork_session_id:string}
----@alias ForgeRepoExchangeRequest {include_handoff?:boolean, change_input_id?:string}
+---@alias ForgeRepoExchangeRequest {include_handoff?:boolean, change_input_id?:string, input_id?:string, exchange_id?:string}
 ---@alias ForgeRepoThreadStatusRequest {width:ForgeGithubWidthProfile}
 ---@alias ForgeRepoThreadStatus {exchange_id:string, block:ForgeGithubBufferBlock, response?:{stream_id:string, text:string}}
 
@@ -469,6 +469,17 @@ M.thread_status_get = bind("thread.status.get")
 ---@alias ForgeThreadArchive {kind:"discussion"}|{kind:"change_request", input_id:string}
 ---@type fun(session_id:string, params:ForgeThreadArchive, callback:fun(result:{archived:boolean}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.thread_archive = bind("thread.archive")
+
+---@alias ForgeReviewThreadScope {kind:"worktree", workspace:string, head:string, checkout?:string}|{kind:"branch", workspace:string, checkout:string, reference:string}|{kind:"branch_commit", workspace:string, checkout:string, commit:string}|{kind:"commit", workspace:string, commit:string}|{kind:"pull_request", host:string, repository:string, number:integer}|{kind:"plan_review", session_id:string, plan:string, revision:string}
+---@alias ForgeReviewThreadEntry {session_id:string, input_id:string, prompt:string, exchange_id?:string}
+---@alias ForgeReviewThread {thread_id:string, source_scope:ForgeRepoThreadScope, anchor:ForgeRepoThreadAnchor, entries:ForgeReviewThreadEntry[], archived:boolean}
+---@alias ForgeReviewThreadAction {kind:"append", source_scope:ForgeRepoThreadScope, anchor:ForgeRepoThreadAnchor, entry:ForgeReviewThreadEntry}|{kind:"archive"}|{kind:"link_exchange", session_id:string, input_id:string, exchange_id:string}
+
+---@type fun(params:{scope:ForgeReviewThreadScope}, callback:fun(result:ForgeReviewThread[]?, failure:string?, detail:ForgeRpcError?)):integer?
+M.review_thread_list = bind("review.thread.list")
+
+---@type fun(params:{scope:ForgeReviewThreadScope, thread_id:string, action:ForgeReviewThreadAction}, callback:fun(result:ForgeReviewThread?, failure:string?, detail:ForgeRpcError?)):integer?
+M.review_thread_update = bind("review.thread.update")
 
 ---@type fun(params: ForgeRepoThreadScope, callback: fun(result: ForgeRepoStatusChange[]?, failure: string?, detail: ForgeRpcError?), progress?: function):integer?
 M.status_change_list = bind("status.change.list")

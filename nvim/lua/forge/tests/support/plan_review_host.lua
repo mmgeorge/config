@@ -32,7 +32,7 @@ local plan_review_host = {}
 ---@field use_harness_controller? boolean Keep the real Harness controller while mocking host requests.
 ---@field freshness? fun(request: ScriptedRequest)
 ---@field workspace_symbol? table the workspace symbol query for a `jump_entity` action
----@field discussion_links? ForgeInlineThreadLink[]
+---@field review_threads? ForgeReviewThread[]
 ---@field discussion_exchanges? ForgeInlineThreadExchange[]
 ---@field walkthrough? table<integer, {heading: string, body: string}>
 
@@ -75,7 +75,15 @@ function plan_review_host.start(options)
       snapshot = { document = document, revision = host.revision, block = block } }
   end
 
-  client:respond("thread.list", options.discussion_links or {})
+  local rpc = require("forge.rpc")
+  client:respond(rpc.review_thread_list, options.review_threads or {})
+  client:handle(rpc.review_thread_update, function(request)
+    local params = request.spec.params
+    local action = params.action
+    assert(action.kind == "append")
+    request:reply({ thread_id = params.thread_id, source_scope = action.source_scope, anchor = action.anchor,
+      entries = { action.entry }, archived = false })
+  end)
   client:respond("thread.exchange.list", options.discussion_exchanges or {})
   client:handle("thread.open", function(request)
     host.discussion_opening = request.spec

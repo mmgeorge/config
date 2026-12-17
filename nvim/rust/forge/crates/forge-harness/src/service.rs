@@ -253,6 +253,7 @@ pub use saved_transcript::SessionHistory;
 #[cfg(test)]
 mod session_observation_test;
 mod settings_defaults;
+mod review_thread;
 mod shared;
 mod stop_session;
 mod task_state;

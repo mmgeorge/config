@@ -5,7 +5,7 @@ local editable = require("forge.editable")
 local source_mapping = require("forge.draft_source")
 local field_editor = require("github.field_editor")
 local walkthrough = require("forge.review_walkthrough")
-local discussions = require("forge.shared.inline_thread")
+local review_threads = require("forge.shared.review_threads")
 local discussion_cards = require("forge.shared.discussion_cards")
 local source_highlights = require("forge.shared.comment_highlights")
 local markdown_preview = require("forge.render.markdown_preview")
@@ -587,8 +587,10 @@ function M.attach(state, delivery, recovery)
       end
       return vim.json.encode({ anchor.path, anchor.side, anchor.line })
     end
-    ai_cards.project(scope, local_state, function(anchor)
+    local store_scope = scope and { kind = scope.kind, repository = scope.repository, host = scope.host, number = scope.number }
+    ai_cards.project(store_scope, local_state, function(anchor, source_scope)
       if not scope or not vim.deep_equal(scope, discussion_scope(state)) then return end
+      if not vim.deep_equal(source_scope, scope) then return end
       if not placements then
         placements = require("forge.shared.thread_view").placements()
         for _, note in ipairs(local_state.annotation_list) do
@@ -991,11 +993,12 @@ function M.ask(state, visual)
   local target = comments.input_target(state.replica.buffer)
   if not target then return end
   local card = cards.find(target.parent)
-  local discussion = card and card.discussion
-  local scope, anchor, context, label, excerpt
-  if not discussion then
-    scope = discussion_scope(state)
-    if not scope then return end
+  local source_scope = card and card.thread.source_scope or discussion_scope(state)
+  if not source_scope then return end
+  local scope = { kind = source_scope.kind, repository = source_scope.repository, host = source_scope.host,
+    number = source_scope.number }
+  local anchor, context, label, excerpt = card and card.thread.anchor, nil, nil, nil
+  if not card then
     local parent = target.parent
     local step = parent and parent.walkthrough_step and state.walkthrough.step[parent.walkthrough_step]
     if step then
@@ -1009,7 +1012,7 @@ function M.ask(state, visual)
     for _, row in ipairs(view.source_provider(vim.api.nvim_win_get_width(target.window))) do
       if not row.hidden and row.source_line >= target.first and row.source_line <= target.last then
         local native_anchor = row.target and state.inline_anchor[row.target]
-        if native_anchor and native_anchor.revision == scope.head then
+        if native_anchor and native_anchor.revision == source_scope.head then
           anchor = anchor or discussion_anchor(native_anchor)
           local side = native_anchor.side == "left" and "base" or "head"
           if not step and native_anchor.path == anchor.path and side == anchor.side then
@@ -1023,29 +1026,30 @@ function M.ask(state, visual)
     if not anchor then return end
   end
   local session = require("forge.session")
-  local active = not discussion and session.active_session_id() or nil
-  local target_session = discussion and discussion.link.fork_session_id or active
-  local origin = discussion and discussion.link.origin_session_id
-  local harness = (target_session and session.harness_by_id[target_session])
-    or (origin and session.harness_by_id[origin])
+  local active = session.active_session_id()
+  local harness = active and session.harness_by_id[active]
+  if not harness then state.notice("Select an active Forge session before asking about this review.") return end
   local _, _, _, selection = diff_selection.region(target.window, visual)
-  if not discussion then
+  local source_context = ""
+  if not card then
     local source_lines = not target.parent and selection or excerpt
-    local suffix = anchor.walkthrough and ":step-" .. anchor.walkthrough.step
-      or (anchor.side == "base" and ":base" or "")
-        .. diff_selection.line_suffix(anchor.line_range or { anchor.line, anchor.line })
-    discussion = discussions.capture({ scope = scope, anchor = anchor,
-      label = label or ("%s:%d"):format(anchor.path, anchor.line),
-      session_name = ("pr#%d@%s%s"):format(scope.number, vim.fs.basename(anchor.path), suffix),
-      context = table.concat({ anchor.path, context or "", table.concat(source_lines, "\n") }, "\n") }, active)
+    source_context = table.concat({ anchor.path, context or "", table.concat(source_lines or {}, "\n") }, "\n")
   end
+  local attempt = {}
+  local thread_id = card and card.thread.thread_id or require("forge.command").identity()
   require("forge.shared.comment_input").open(target, true, function() end, harness, {
-    discussion = discussion, source_caption = discussion.source.label,
+    session_model = true, heading = "Forge discussion", confirm_label = "Send discussion prompt and close",
+    source_caption = label or ("%s:%d"):format(anchor.path, anchor.line),
     discussion_quote = target.parent and selection or nil,
     is_current = function() return state.local_comment_view == view end,
-    discussion_sent = function(sent)
-      local annotation = cards.add(discussion, sent and sent.text)
-      if annotation then target.follow(annotation) comments.redraw(view) end
+    confirm = function(draft, done)
+      review_threads.submit(scope, thread_id, source_scope, anchor, source_context, draft, attempt,
+        function(thread, failure)
+          if not thread then done(failure or "Forge did not confirm the review thread") return end
+          local annotation = cards.add(scope, thread)
+          if annotation then target.follow(annotation) comments.redraw(view) end
+          done(failure)
+        end)
     end,
   })
 end

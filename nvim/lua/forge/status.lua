@@ -1115,9 +1115,9 @@ function M.action(state, action, visual)
   if not host_current(state) then notice(host_unavailable_message) return end
   state.navigation = nil
   state.extraction_jump = nil
-  if action == "ask" or action == "request_changes" then
+  if action == "ask" then
     state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
-    state.diff_questions.open(visual, action)
+    state.diff_questions.open(visual)
     return
   end
   local window = vim.api.nvim_get_current_win()
@@ -1591,7 +1591,6 @@ function M.open(options)
     unstage = function(visual) M.action(state, "unstage", visual) end,
     discard = function(visual) M.action(state, "discard", visual) end,
     ask = function(visual) M.action(state, "ask", visual) end,
-    request_changes = function(visual) M.action(state, "request_changes", visual) end,
     ignore = function(visual) M.action(state, "ignore", visual) end,
     toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
     toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
@@ -1626,8 +1625,11 @@ function M.open(options)
         M.action(state, "restore_branch_index", visual)
       end
     else
-      handler.ask, handler.request_changes = nil, nil
-      handler.delete = function() notice("Can't discard changes between two commits. Compare against your current checkout instead.") end
+      handler.delete = function(visual)
+        local window = vim.api.nvim_get_current_win()
+        if not visual and state.diff_questions and state.diff_questions.archive_at_cursor(window) then return end
+        notice("Can't discard changes between two commits. Compare against your current checkout instead.")
+      end
     end
   end
   local function change_effort(direction)
@@ -1921,7 +1923,7 @@ function M.open(options)
       end
       bind_commands()
     end
-    if options.bind ~= false and not options.filename and (not options.comparison or options.comparison.worktree) then
+    if options.bind ~= false and not options.filename then
       state.diff_questions = state.diff_questions or require("forge.views.status.diff_questions").attach(state.replica)
       vim.api.nvim_create_autocmd("User", { group = state.group, pattern = "ForgeActiveSessionChanged",
         callback = function() M.demand(state) end })

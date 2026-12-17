@@ -163,6 +163,8 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `settings.mcp.set_enabled` | [shared](shared.md#settingsmcpset_enabled) | Optional explicit session ID |
 | `settings.skill.set_enabled` | [shared](shared.md#settingsskillset_enabled) | Optional explicit session ID |
 | `settings.update` | [shared](shared.md#settingsupdate) | Optional explicit session ID |
+| `review.thread.list` | [session](session.md#reviewthreadlist) | Session ID forbidden |
+| `review.thread.update` | [session](session.md#reviewthreadupdate) | Session ID forbidden |
 | `status.change.list` | [session](session.md#statuschangelist) | Session ID forbidden |
 | `text.correct` | [text](text.md#textcorrect) | Session ID forbidden |
 | `text.initialize` | [text](text.md#textinitialize) | Session ID forbidden |

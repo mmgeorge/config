@@ -146,7 +146,10 @@ source range or the selected file and diff coordinates. The host supplies the
 file path even before the diff loads. The generated walkthrough text is
 included when the discussion starts on that card. Subsequent prompts use the fork's
 native conversation. The Harness history owns those prompts and responses,
-and the editor fetches their saved bodies on expansion. Pending fold choices
+while the reviewed plan revision owns the thread and its ordered exchange
+references in a separate JSON file. The editor fetches the linked exchange
+bodies on expansion. Archiving the thread leaves the fork and its history
+unchanged. Pending fold choices
 belong to the review digest. A second toggle can keep the file closed when
 the response arrives. Plan and execution report changes share the review
 partition order and selection handling with pull requests.

@@ -1442,7 +1442,8 @@ through the ordinary input queue.
 
 ## `thread.list`
 
-Read the confirmed thread links in a source comparison. Supply the scope as
+Read legacy confirmed fork links in a source comparison. Current review views
+read `review.thread.list` instead. Supply the scope as
 the parameter object. Each link contains `fork_session_id`, `opening_input_id`,
 the typed `source_anchor`, the discussion's `read_only` state, and its model
 settings. Links with an origin also contain `origin_session_id` and `origin_name`. The read spans
@@ -1476,7 +1477,28 @@ An exchange whose recovered outcome is interrupted or cancelled carries
 For a Status change request, pass `change_input_id` and address the session
 that received the input. This selects only the visible Status exchange
 opened by that input. A queued or missing input returns an empty list.
-Without this parameter the read starts at the discussion fork's opening.
+For a document-owned thread entry, pass `input_id` and, once known,
+`exchange_id`. Both must match the session in the envelope. Without a selector,
+the read starts at the discussion fork's opening.
+
+## `review.thread.list`
+
+List unarchived threads for `{ scope }` without opening a Harness session.
+The scope identifies a worktree and HEAD, a checkout and branch comparison,
+a commit, a PR, or a plan revision. A thread carries its stable `thread_id`,
+original `source_scope` and `anchor`, ordered `entries`, and archive state.
+The original source scope pins the reviewed revision even when the thread
+store follows a named branch or PR.
+
+## `review.thread.update`
+
+Write `{ scope, thread_id, action }` without a session in the envelope.
+`append` records an entry with its `session_id`, opening `input_id`, and prompt,
+creating the thread with the supplied `source_scope` and `anchor` if needed.
+`link_exchange` records the `exchange_id` only if the addressed session and
+input opened it. `archive` hides the addressed thread without stopping any
+turn or changing session archive state. The host returns the updated thread.
+Retry an uncertain update with the same identities.
 
 ## `thread.status.get`
 

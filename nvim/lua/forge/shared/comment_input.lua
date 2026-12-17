@@ -13,7 +13,7 @@ local prompt = require("forge.shared.prompt")
 ---@field source_caption? string Captured selection shown instead of quoting the source into the draft.
 ---@field discussion? ForgeInlineThread
 ---@field discussion_quote? string[] Selected discussion text to prefill as a Markdown quote.
----@field discussion_sent? fun(sent?: ForgePromptDraft)
+---@field discussion_sent? fun(sent: ForgePromptDraft, input_id: string, done: fun(failure?: string))
 ---@field prepare_send? fun(done: fun(failure?: string)) Capture the reviewed source before first submission.
 ---@field confirm? fun(draft: ForgePromptDraft, done: fun(failure?: string, keep_open?: boolean))
 ---@field confirm_label? string
@@ -96,6 +96,7 @@ function M.open(target, question, save, harness, options)
     if target.state.reposition_input == reposition then target.state.reposition_input = nil end
   end })
   local confirming = false
+  local accepted_discussion
   local function deliver(draft, submit, prepared)
     if vim.api.nvim_get_current_win() ~= win then return end
     if options.prepare_send and not prepared and submit and (vim.trim(draft.text) ~= "" or #draft.attachments > 0) then
@@ -112,20 +113,33 @@ function M.open(target, question, save, harness, options)
       return
     end
     if discussion then
-      if not discussion.uncertain and vim.trim(draft.text) == "" and #draft.attachments == 0 then return end
+      if confirming or not accepted_discussion and not discussion.uncertain
+        and vim.trim(draft.text) == "" and #draft.attachments == 0 then return end
       local tick = vim.api.nvim_buf_get_changedtick(buf)
-      local selection = model.editor.target.selection_changed and prompt.selection(model.editor) or nil
-      require("forge.shared.inline_thread").send(discussion, draft, function(failure, sent)
+      local function finish(failure, sent)
+        confirming = false
         if failure then
           require("forge.infra.notifications").error(failure, "Forge discussion")
           return
         end
-        if options.discussion_sent then options.discussion_sent(sent) end
+        accepted_discussion = nil
         if vim.api.nvim_win_is_valid(win) and vim.api.nvim_buf_is_valid(buf)
           and vim.api.nvim_buf_get_changedtick(buf) == tick
           and sent and sent.text == draft.text and vim.deep_equal(sent.attachments, draft.attachments) then
           popup.close(win, vim.api.nvim_get_current_win() == win)
         end
+      end
+      local function save(sent, input_id)
+        if not options.discussion_sent then finish(nil, sent) return end
+        if not sent or not input_id then finish("Harness did not identify the accepted discussion input.") return end
+        accepted_discussion = { draft = sent, input_id = input_id }
+        confirming = true
+        options.discussion_sent(sent, input_id, function(failure) finish(failure, sent) end)
+      end
+      if accepted_discussion then save(accepted_discussion.draft, accepted_discussion.input_id) return end
+      local selection = model.editor.target.selection_changed and prompt.selection(model.editor) or nil
+      require("forge.shared.inline_thread").send(discussion, draft, function(failure, sent, input_id)
+        if failure then finish(failure) else save(sent, input_id) end
       end, selection, model.editor.target.selected_provider)
       return
     end

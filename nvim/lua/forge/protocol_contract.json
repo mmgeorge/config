@@ -1046,6 +1046,20 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "review.thread.list": {
+      "session_context": "none",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
+    "review.thread.update": {
+      "session_context": "none",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "thread.exchange.list": {
       "session_context": "required",
       "ownership": "none",

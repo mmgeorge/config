@@ -9,6 +9,7 @@ local node_projection = require("forge.node_projection")
 local diff_selection = require("forge.shared.diff_selection")
 local discussions = require("forge.shared.inline_thread")
 local discussion_cards = require("forge.shared.discussion_cards")
+local review_threads = require("forge.shared.review_threads")
 
 ---@type table<string, table<string, boolean>>
 local file_fold_choices = {}
@@ -483,7 +484,8 @@ function M.attach(options, callback)
     }, mark_phase)
     if mark_phase then mark_phase("source_paint_ms") end
     require("forge.draft_source").attach(owner.replica, owner.comment_state, source)
-    local scope = { kind = "plan_review", plan = options.plan.id, revision = opened.saved_source_digest or owner.saved_source_digest }
+    local scope = { kind = "plan_review", session_id = options.session_id, plan = options.plan.id,
+      revision = opened.saved_source_digest or owner.saved_source_digest }
     local placements = require("forge.shared.thread_view").placements()
     for _, row in ipairs(source) do
       if row.annotation_anchor then placements.insert(row.source_line, row.source_line, row) end
@@ -966,7 +968,17 @@ function M.attach(options, callback)
       end
       local popup = require("forge.shared.comment_input")
       if action == "question" then
+        local store_scope = { kind = "plan_review", session_id = options.session_id, plan = options.plan.id,
+          revision = owner.saved_source_digest }
         local discussion_thread = card and card.discussion
+        if card and not discussion_thread then
+          local opening = card.thread.entries[1]
+          if not opening then receive(nil, "The discussion has no opening input.") return true end
+          discussion_thread = discussions.capture({
+            scope = card.thread.source_scope, anchor = card.thread.anchor, label = "Plan " .. options.plan.id,
+          }, options.session_id, { fork_session_id = opening.session_id, origin_session_id = options.session_id,
+            opening_input_id = opening.input_id, source_anchor = card.thread.anchor })
+        end
         if not discussion_thread then
           local digest = owner.saved_source_digest
           local context = captured and table.concat(captured.excerpt, "\n") or table.concat(source_lines, "\n")
@@ -987,14 +999,25 @@ function M.attach(options, callback)
             context = context,
           }, options.session_id)
         end
+        local thread_id = card and card.thread.thread_id or require("forge.command").identity()
         popup.open(target, true, function() end, options.harness, {
           discussion = discussion_thread,
           source_caption = discussion_thread.source.label,
           discussion_quote = target.parent and discussion or nil,
           is_current = owner.attached,
-          discussion_sent = function(sent)
-            local annotation = cards.add(discussion_thread, sent and sent.text)
-            if annotation then target.follow(annotation) comments.redraw(owner.comment_state) end
+          discussion_sent = function(sent, input_id, done)
+            local source = discussion_thread.source
+            review_threads.record(store_scope, thread_id, source.scope, source.anchor, {
+              session_id = discussion_thread.link.fork_session_id, input_id = input_id, prompt = sent.text,
+            }, function(thread, failure)
+              if failure or not thread then
+                done(failure or "Forge did not confirm the review thread.")
+                return
+              end
+              local annotation = cards.add(store_scope, thread, discussion_thread)
+              if annotation then target.follow(annotation) comments.redraw(owner.comment_state) end
+              done()
+            end)
           end,
         })
       else

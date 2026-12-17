@@ -56,14 +56,32 @@ impl SqliteStore {
         active: Option<(&str, ExchangeState)>,
         request: crate::protocol::thread::ListThreadExchanges,
     ) -> Result<Vec<ThreadExchange>> {
+        crate::error::ensure!(
+            request.input_id.is_none() || request.change_input_id.is_none(),
+            "select one discussion input"
+        );
+        crate::error::ensure!(
+            request.exchange_id.is_none() || request.input_id.is_some(),
+            "an exchange selector requires its review input"
+        );
+        let selection = if let Some(input_id) = request.input_id.as_deref() {
+            thread::ExchangeSelection::Review {
+                input_id,
+                exchange_id: request.exchange_id.as_deref(),
+            }
+        } else if let Some(input_id) = request.change_input_id.as_deref() {
+            thread::ExchangeSelection::ChangeRequest(input_id)
+        } else {
+            thread::ExchangeSelection::Discussion
+        };
         let detached = active.is_none() && !self.session_owner_live(session_id)?;
-        thread::thread_exchange_list(
+        thread::thread_exchange_select(
             &self.connection,
             session_id,
             active,
             request.include_handoff,
             detached,
-            request.change_input_id.as_deref(),
+            selection,
         )
         .map_err(crate::HarnessError::from)
     }

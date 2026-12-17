@@ -576,24 +576,101 @@ async fn thread_archive_stops_only_the_validated_status_input() -> Result<()> {
 }
 
 #[tokio::test]
-async fn thread_archive_keeps_a_closed_status_session_unloaded() -> Result<()> {
+async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible() -> Result<()> {
+    use forge_harness::protocol::review_thread::{
+        ListReviewThreads, ReviewThreadAction, ReviewThreadEntry, ReviewThreadScope,
+        UpdateReviewThread,
+    };
     use forge_harness::protocol::session::{ListSessions, StopSession};
 
     let mut test = Test::new().await?;
-    let request = status_change(&test, None);
-    test.client.rpc(Some(&test.session), request).await?;
-    settled(&test.store, &test.session, 1).await?;
-    test.client.rpc(Some(&test.session), StopSession {}).await?;
-    let archive = ArchiveThread::ChangeRequest {
-        input_id: "status-change".into(),
+    let workspace = test.state.path().to_string_lossy().into_owned();
+    let scope = ReviewThreadScope::Worktree {
+        workspace: workspace.clone(),
+        head: "base".into(),
+        checkout: None,
     };
-    test.client.rpc(Some(&test.session), archive).await?;
+    for (index, id, prompt) in [
+        (0, "orchard", "Check the apple yield"),
+        (1, "garden", "Check the soil"),
+    ] {
+        test.provider().respond("Reviewed").await?;
+        let input = ApplyInput::submit(id, prompt, InputIntent::Queue);
+        test.client.rpc(Some(&test.session), input).await?;
+        let exchanges = settled(&test.store, &test.session, index + 1).await?;
+        let update = UpdateReviewThread {
+            scope: scope.clone(),
+            thread_id: id.into(),
+            action: ReviewThreadAction::Append {
+                source_scope: SourceScope::Status {
+                    workspace: workspace.clone(),
+                    base: "base".into(),
+                    checkout: None,
+                },
+                anchor: Box::new(SourceAnchor::Status {
+                    path: format!("{id}.txt"),
+                    fingerprint: "raw:new:0".into(),
+                    line_range: None,
+                    snapshot: None,
+                }),
+                entry: ReviewThreadEntry {
+                    session_id: test.session.clone(),
+                    input_id: id.into(),
+                    prompt: prompt.into(),
+                    exchange_id: None,
+                },
+            },
+        };
+        test.client.rpc(None, update).await?;
+        let link = UpdateReviewThread {
+            scope: scope.clone(),
+            thread_id: id.into(),
+            action: ReviewThreadAction::LinkExchange {
+                session_id: test.session.clone(),
+                input_id: id.into(),
+                exchange_id: exchanges[index].id.clone(),
+            },
+        };
+        let linked = test.client.rpc(None, link).await?;
+        assert_eq!(
+            linked.entries[0].exchange_id.as_deref(),
+            Some(exchanges[index].id.as_str())
+        );
+    }
+    test.client.rpc(Some(&test.session), StopSession {}).await?;
+    test.client
+        .rpc(
+            None,
+            UpdateReviewThread {
+                scope: scope.clone(),
+                thread_id: "orchard".into(),
+                action: ReviewThreadAction::Archive {},
+            },
+        )
+        .await?;
     let sessions = test.client.rpc(None, ListSessions::all()).await?;
     let entry = sessions
         .iter()
         .find(|entry| entry.listed.session.id == test.session)
-        .context("missing archived session")?;
-    assert!(entry.listed.archived && !entry.active);
+        .context("missing conversation")?;
+    assert!(!entry.listed.archived && !entry.active);
+    let remaining = test.client.rpc(None, ListReviewThreads { scope }).await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].thread_id, "garden");
+    let reference = &remaining[0].entries[0];
+    let displayed = test
+        .client
+        .rpc(
+            Some(&reference.session_id),
+            ListThreadExchanges {
+                input_id: Some(reference.input_id.clone()),
+                exchange_id: reference.exchange_id.clone(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(displayed.len(), 1);
+    assert_eq!(displayed[0].prompt.as_deref(), Some("Check the soil"));
     test.shutdown().await
 }
 

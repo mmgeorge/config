@@ -29,6 +29,8 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
         || matches!(
             method,
             RuntimeMethod::ThreadOpen
+                | RuntimeMethod::ReviewThreadList
+                | RuntimeMethod::ReviewThreadUpdate
                 | RuntimeMethod::ThreadStatusGet
                 | RuntimeMethod::ThreadArchive
                 | RuntimeMethod::SettingsGet
@@ -68,6 +70,24 @@ pub(super) async fn dispatch(
     report: ReportResponse,
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
+    if matches!(
+        method,
+        RuntimeMethod::ReviewThreadList | RuntimeMethod::ReviewThreadUpdate
+    ) {
+        let root = PathBuf::from(&registry.initialize.data_root);
+        let response = tokio::task::spawn_blocking(move || -> Result<Response> {
+            if method == RuntimeMethod::ReviewThreadList {
+                let threads = super::review_thread::list(&root, request.decode_params()?)?;
+                Ok(Response::success(request.id, threads)?)
+            } else {
+                let thread = super::review_thread::update(&root, request.decode_params()?)?;
+                Ok(Response::success(request.id, thread)?)
+            }
+        })
+        .await??;
+        message_sink.send_response(response).await?;
+        return Ok(());
+    }
     if method == RuntimeMethod::ThreadOpen {
         return Box::pin(open_thread(registry, session_id, request, message_sink)).await;
     }

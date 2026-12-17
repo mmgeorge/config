@@ -87,6 +87,12 @@ The host owns the local review draft: the summary, draft inline comments, and re
 
 Every writer of `review.json` replaces only the fields it owns. The shared draft envelope owns creation, issue, and recovery data. The review editor supplies `ReviewFields` for PR data, preserving the difference between an omitted field and a null that clears an earlier value. The issue editor uses the same review schema because an issue and a PR at the same repository number share the file. Writes retain all known fields and discard unrecognized top-level keys. PR fields and published comments, the authored draft, and viewed progress each write through `DraftStore::update`, which reads, validates, and publishes under the repository lease and draft-file lock, and `native_comments` merges entry by entry so a published-comment settlement cannot erase a draft.
 
+Private AI threads live in `threads.json` beside `review.json`. The host
+resolves the store by PR identity and retains the base and head reviewed by
+each thread. The editor sends `A` to the active Harness session and records
+the exchange reference in the thread. GitHub comments and their drafts stay
+in `review.json` and use the existing publish lifecycle.
+
 Overview posts top-level conversation comments. Its Reply action and activating an inline comment target enter Review and open the shared composer. `cc` opens the separate final comment editor. `Ctrl-S` saves the summary through the local draft operation, not a GitHub mutation. The verdict commands confirm a specific public draft before submitting it. Private discussions use a different store and never enter that capture.
 
 Submission sends the verdict, the latest summary text, and the observed revision. The host waits for earlier draft writes, builds one `ReviewSubmit` capture from the committed draft pinned to the retained PR head, and writes the capture before any GitHub call. Drafts anchored to another head block submission as `stale_anchor`; a close-unknown requires a fresh Overview read first. The capture freezes the draft through its own `submission_running` state rather than the PR field `saving` flag.
@@ -116,20 +122,21 @@ Picker previews use the Overview comment projection for both the initial header 
 ## Walkthrough
 
 A PR overview and its batched review share the same local AI discussions. Their
-source scope uses the GitHub host, repository, PR number, and base and head
-commits in the published comparison. `A` opens a read-only Harness discussion
-on a diff line or a walkthrough card. In the editable description, the local
-`A` mapping uses the same line insertion as `o`. Forge resolves the discussion
-anchor and captures the active chat if one exists. A discussion without a chat
-starts fresh on the configured provider. Forge retains the generated
-walkthrough as the discussion's opening card and captures its text with the first prompt.
+thread store belongs to the GitHub host, repository, and PR number. Each source
+anchor also records the base and head it was written against. `A` opens a local
+discussion on a diff line or walkthrough card and sends to the active Harness
+session with that session's model and permissions. In the editable description,
+the local `A` mapping uses the same line insertion as `o`. Forge retains the
+generated walkthrough as the opening card and includes its text with the first prompt.
 The anchor includes the generated walkthrough's content identity and step so
 changing the walkthrough cannot attach an old reply to unrelated text.
 
 `C` is bound in the batched review. It selects a GitHub comment anchor from
 the published diff, keeping the selected range on a single side. The review's
-draft capture reads editable comment regions. Discussion cards use transient
-annotations and their prompts and replies live in Harness.
+draft capture reads editable comment regions. Private discussion records live
+beside `review.json`, separately from anything Forge sends to GitHub. Each
+entry references its own Harness session and exchange. `J` on a private card
+archives its thread without changing any linked session or GitHub comment.
 
 The Status view opens local walkthroughs through `forge-walkthrough`. That service reads the local artifact, resolves symbols and builds source excerpts using the shared repository store. It has no GitHub dependency.
 

@@ -123,12 +123,9 @@ section, then orders sessions within each group by descending activity time.
 Archive membership uses its own key in the same settings store. Both session
 list scopes return the membership flag. The session picker filters
 on that flag when switching between unarchived and archived sessions.
-The host also filters archived discussions and linked Status changes when
-loading a comparison. The shared thread view propagates confirmed changes
-from the picker and `thread.archive` to open views. Card archiving captures
-the foreground identity before checking saved ownership so a replacement
-turn cannot receive the Stop. The discussion owns its own session, while a
-standalone Status change belongs to its receiving chat.
+Review threads have independent archive state. The review store names each
+contributing session and exchange, but archiving a card neither changes
+session membership nor interrupts a turn.
 
 `/sessions` and provider switching share the session picker. Its selection
 handler receives the selected row, action, and tab destination. The picker

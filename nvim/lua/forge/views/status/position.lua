@@ -115,7 +115,7 @@ function M.begin(session, window, input, selection)
   end
   if not last then return end
   session.advance[window] = { view = input.view, sequence = input.sequence, first = first, last = last,
-    lines = selection ~= nil, cursor = cursor_signature(session, window) }
+    action = input.action, lines = selection ~= nil, cursor = cursor_signature(session, window) }
 end
 
 ---@param session ForgeStatusReplica
@@ -242,9 +242,11 @@ function M.capture(session, saved, cache)
     for row = saved.view.topline - 1, stop - 1 do screen[row] = windows.screen_row(window, row, 0) end
   end
   screen[saved.original_row] = windows.screen_row(window, saved.original_row, saved.column) or screen[saved.original_row]
+  local keep_start = command and command.action == "unstage" and not command.lines and command.last.kind == "file"
+    and saved.view.topline == 1 and saved.view.skipcol == 0
   return { current = current or last, first = first, last = last, command = command,
     selection = saved.selection and address(session, saved.selection.anchor, cache),
-    cache = cache, screen = screen, cursor = saved.original_row }
+    cache = cache, screen = screen, cursor = saved.original_row, keep_start = keep_start }
 end
 
 local function target(session, old, cache, command, inward)
@@ -280,6 +282,7 @@ local function target(session, old, cache, command, inward)
 end
 
 local function anchor(session, state, destination, same)
+  if state.keep_start then return { row = 0, original = 0 } end
   local function pin(row, original, column)
     return { row = row, original = original, column = column, screen = state.screen[original] }
   end

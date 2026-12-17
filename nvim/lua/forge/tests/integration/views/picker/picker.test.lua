@@ -1842,7 +1842,7 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   host:defer(github.review_document_load)
   host:defer(github.review_document_render)
   host:defer(github.review_document_close)
-  host:respond(require("forge.rpc").thread_list, {})
+  host:respond(require("forge.rpc").review_thread_list, {})
   host:defer(github.issue_document)
   host:defer(require("forge.rpc").markdown_source_style)
   require("github.pickers").reviews()
@@ -2639,6 +2639,7 @@ T["rendered issue cards preview dropped PNGs from Markdown link marks"] = functi
 end
 
 T["issue save uploads a dropped image before publishing the rewritten reply"] = function()
+  stub(require("github.repo_cache"), "hostname", function() return "github.com" end)
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
   local path = issue_image()

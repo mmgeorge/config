@@ -7,6 +7,7 @@ pub mod lsp;
 mod method;
 pub mod plan;
 pub mod question;
+pub mod review_thread;
 pub mod rollback;
 pub mod session;
 pub mod settings;

@@ -7,6 +7,19 @@ use forge_provider_api::forge::{StatusDiffSnapshot, StatusDiffSource};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+/// Select the saved exchange rows that belong to a thread or entry.
+pub enum ExchangeSelection<'a> {
+    /// Read all visible exchanges in a legacy discussion.
+    Discussion,
+    /// Read the single exchange of a legacy Status change request.
+    ChangeRequest(&'a str),
+    /// Read an ordinary queued input or the exact exchange it already linked.
+    Review {
+        input_id: &'a str,
+        exchange_id: Option<&'a str>,
+    },
+}
+
 /// Durable source and opening input supplied when starting a discussion.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -591,13 +604,13 @@ pub fn thread_list(
 }
 
 /// Read opening prompts and selected responses in one statement snapshot.
-pub fn thread_exchange_list(
+pub fn thread_exchange_select(
     connection: &Connection,
     session_id: &str,
     active: Option<(&str, ExchangeState)>,
     include_handoff: bool,
     detached: bool,
-    change_input_id: Option<&str>,
+    selection: ExchangeSelection<'_>,
 ) -> Result<Vec<ThreadExchange>> {
     // Keep the ordinary projection independent of the steer table.
     let steers = if include_handoff {
@@ -613,17 +626,31 @@ pub fn thread_exchange_list(
     };
     // A discussion owns the fork from its opening onward. A change request
     // owns exactly one exchange, even if the receiving session is itself a fork.
-    let (opening, membership) = if change_input_id.is_some() {
-        ("opening.opening_input_id = ?5
+    let (opening, membership, input_id, exchange_id, change_context) = match selection {
+        ExchangeSelection::Review { input_id, exchange_id } => (
+            "opening.opening_input_id = ?5",
+            "entry.id = boundary.id",
+            Some(input_id),
+            exchange_id,
+            "0",
+        ),
+        ExchangeSelection::ChangeRequest(input_id) => (
+            "opening.opening_input_id = ?5
           AND CASE WHEN json_valid(opening.opening_generated_input_json)
               THEN json_extract(opening.opening_generated_input_json, '$.kind') END = 'status_change'",
-         "entry.id = boundary.id")
-    } else {
-        (
+            "entry.id = boundary.id",
+            Some(input_id),
+            None,
+            "1",
+        ),
+        ExchangeSelection::Discussion => (
             "?5 IS NULL AND opening.opening_input_id =
             (SELECT opening_input_id FROM thread WHERE fork_session_id = ?1)",
             "(entry.opened_at_ms, entry.id) >= (boundary.opened_at_ms, boundary.id)",
-        )
+            None,
+            None,
+            "0",
+        ),
     };
     let query = format!(
         "WITH boundary AS (
@@ -631,15 +658,16 @@ pub fn thread_exchange_list(
                 FROM session JOIN exchange AS opening ON opening.session_id = session.id
                 WHERE session.id = ?1 AND session.deleted = 0 AND {opening}
                   AND opening.history_disposition = 0 AND opening.retracted_at_ms IS NULL
-                ORDER BY opening.opened_at_ms, opening.id LIMIT 1
+                  AND (?6 IS NULL OR opening.id = ?6)
+                ORDER BY opening.opened_at_ms DESC, opening.id DESC LIMIT 1
              )
              SELECT entry.id, entry.opening_input_id, entry.opening_stream_id,
                     coalesce(authored.authored_text, entry.opening_text),
                     summary.response_stream_id, response.body, entry.close_diagnostic,
                     summary.exchange_id IS NULL,
                     CASE WHEN ?3 AND entry.id = boundary.id THEN
-                        CASE WHEN ?5 IS NULL THEN entry.opening_text
-                             ELSE json_extract(entry.opening_generated_input_json, '$.context.excerpt') END
+                        CASE WHEN {change_context} THEN json_extract(entry.opening_generated_input_json, '$.context.excerpt')
+                             ELSE entry.opening_text END
                     END,
                     {steers}, entry.state, entry.close_intent_json,
                     coalesce(entry.close_cause = 'stopped', 0)
@@ -664,7 +692,8 @@ pub fn thread_exchange_list(
                 active.map(|(id, _)| id),
                 include_handoff,
                 detached,
-                change_input_id
+                input_id,
+                exchange_id,
             ],
             |row| {
                 let exchange_id = row.get::<_, i64>(0)?.to_string();
@@ -694,7 +723,7 @@ pub fn thread_exchange_list(
                 }
                 let prompt: Option<String> = row.get(3)?;
                 let opening_text: Option<String> = row.get(8)?;
-                let opening_context = if change_input_id.is_some() {
+                let opening_context = if change_context == "1" {
                     opening_text
                         .as_deref()
                         .map(|excerpt| {
@@ -754,7 +783,7 @@ mod tests {
     #[test]
     fn thread_handoff_orders_steers_around_the_selected_response() -> Result<()> {
         let (connection, _) = reserved_threads()?;
-        let handoff = thread_exchange_list(&connection, "first", None, true, true, None)?;
+        let handoff = thread_exchange_select(&connection, "first", None, true, true, ExchangeSelection::Discussion)?;
         assert_eq!(handoff[0].steers.len(), 2);
         assert_eq!(handoff[0].steers[0].text, "Clarification");
         assert!(!handoff[0].steers[0].after_response);
@@ -810,7 +839,7 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].fork_session_id, "first");
         assert_eq!(links[0].origin_session_id.as_deref(), Some("origin"));
-        let exchanges = thread_exchange_list(&connection, "first", None, false, true, None)?;
+        let exchanges = thread_exchange_select(&connection, "first", None, false, true, ExchangeSelection::Discussion)?;
         assert_eq!(exchanges.len(), 3);
         assert_eq!(exchanges[0].prompt.as_deref(), Some("Question"));
         assert_eq!(exchanges[0].response_stream_id.as_deref(), Some("selected"));
@@ -819,13 +848,13 @@ mod tests {
         assert_eq!(exchanges[2].prompt.as_deref(), Some("In progress"));
         assert!(exchanges[2].interrupted);
         assert!(exchanges[2].active_state.is_none());
-        let active = thread_exchange_list(
+        let active = thread_exchange_select(
             &connection,
             "first",
             Some(("4", forge_exchange::ExchangeState::Running)),
             false,
             false,
-            None,
+            ExchangeSelection::Discussion,
         )?;
         assert_eq!(active.len(), 3);
         assert_eq!(active[2].prompt.as_deref(), Some("In progress"));
@@ -834,7 +863,7 @@ mod tests {
             active[2].active_state,
             Some(forge_exchange::ExchangeState::Running)
         );
-        assert!(thread_exchange_list(&connection, "pending", None, false, true, None)?.is_empty());
+        assert!(thread_exchange_select(&connection, "pending", None, false, true, ExchangeSelection::Discussion)?.is_empty());
         Ok(())
     }
 

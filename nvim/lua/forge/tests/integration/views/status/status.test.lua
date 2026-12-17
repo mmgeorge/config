@@ -518,8 +518,7 @@ T["branch review paints counts on a collapsed heading after opening"] = function
   local recording = mock_client.recording("branch-review-counts.json")
   local snapshot, page = recording[1], recording[2]
   local pending
-  host:respond(rpc.thread_list, {})
-  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.review_thread_list, {})
   host:handle(rpc.repository_status_document, function(item)
     local params = item.spec.params
     if params.operation == "comparison" then
@@ -787,6 +786,14 @@ local function replace_rows(replica, rows, revision, anchor)
   eq(result.kind, "Applied", { fail_reason = result.diagnostic })
 end
 
+local function saved_thread(workspace, anchor, id, input_id, exchange_id)
+  return { thread_id = id or "discussion", archived = false,
+    source_scope = { kind = "status", workspace = workspace, base = "abc" },
+    anchor = anchor or { kind = "status", path = "source.txt", fingerprint = "raw:new:0" },
+    entries = { { session_id = "origin", input_id = input_id or "opening", exchange_id = exchange_id or "1",
+      prompt = "Why?" } } }
+end
+
 T["refresh holds the predecessor still when three rows disappear around the cursor"] = function()
   local replica = discussion_status(mock_client.new())
   local prefix = vim.tbl_map(function(i) return "earlier " .. i end, vim.fn.range(1, 30))
@@ -804,12 +811,11 @@ end
 T["a discussion follows its line when adjacent additions change the hunk"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  local replica, questions = discussion_status(host)
-  local links = mock_client.recording("standalone-thread-link.json")
-  links[1].source_anchor.line_range = { 1, 1 }
-  host:respond(rpc.thread_list, links)
-  host:respond(rpc.status_change_list, {})
-  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Still here" } })
+  local replica, questions, workspace = discussion_status(host)
+  local thread = saved_thread(workspace)
+  thread.anchor.line_range = { 1, 1 }
+  host:respond(rpc.review_thread_list, { thread })
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", input_id = "opening", prompt = "Why?", response = "Still here" } })
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
@@ -830,18 +836,14 @@ local function restored_pair(host, questions, workspace, ask_snapshot, change_sn
   local rpc = require("forge.rpc")
   local snapshot = mock_client.recording("status-discussion-snapshot.json")
   snapshot.line_range = { 1, 1 }
-  local links = mock_client.recording("standalone-thread-link.json")
-  links[1].source_anchor.snapshot = ask_snapshot or snapshot
-  host:respond(rpc.thread_list, links)
-  host:respond(rpc.status_change_list, { {
-    session_id = "origin", input_id = "request", prompt = "Fix it", source = {
-      path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc",
-      snapshot = change_snapshot or snapshot,
-    },
-  } })
+  local first = saved_thread(workspace)
+  first.anchor.snapshot = ask_snapshot or snapshot
+  local second = saved_thread(workspace, nil, "request", "request")
+  second.anchor.snapshot = change_snapshot or snapshot
+  host:respond(rpc.review_thread_list, { first, second })
   host:defer(rpc.repository_status_document)
   questions.sync(vim.api.nvim_get_current_win())
-  return links[1].fork_session_id
+  return first.thread_id
 end
 
 local function next_mapping(host)
@@ -929,7 +931,7 @@ T["an expanded Ask answer arriving inside a closed file waits for reopen"] = fun
   local read = host:take(rpc.thread_exchange_list)
   local view = require("forge.buffer")
   assert(view.set_expansion(replica, "file:1", false))
-  read:reply({ { exchange_id = "1", prompt = "Why?", response = "Delayed answer" } })
+  read:reply({ { exchange_id = "1", input_id = "opening", prompt = "Why?", response = "Delayed answer" } })
   eq(replica.status_cards.threads, {})
   eq(buffer.find_row(replica.buffer, "Delayed answer"), nil)
   assert(view.set_expansion(replica, "file:1", true))
@@ -944,8 +946,7 @@ T["leaving and returning to HEAD rejects the earlier mapping even on the same fi
   local id = restored_pair(host, questions, workspace)
   local old = next_mapping(host)
   replica.inventory.head.object = "other"
-  host:respond(rpc.thread_list, {})
-  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.review_thread_list, {})
   questions.sync(vim.api.nvim_get_current_win())
   eq(replica.status_cards.threads, {})
   replica.inventory.head.object = "abc"
@@ -1233,11 +1234,10 @@ end
 T["a new HEAD hides the previous discussion and resumes at the following line"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  local replica, questions = discussion_status(host)
+  local replica, questions, workspace = discussion_status(host)
   replace_rows(replica, { "new content", "following", "tail", "end" }, 2, "raw:new:0")
-  host:respond(rpc.thread_list, mock_client.recording("standalone-thread-link.json"))
-  host:respond(rpc.status_change_list, {})
-  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Answer text" } })
+  host:respond(rpc.review_thread_list, { saved_thread(workspace) })
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", input_id = "opening", prompt = "Why?", response = "Answer text" } })
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
@@ -1248,24 +1248,20 @@ T["a new HEAD hides the previous discussion and resumes at the following line"] 
   eq(vim.api.nvim_win_get_cursor(window), { assert(buffer.find_row(replica.buffer, "following")), 0 })
 end
 
-T["Ask and Request Changes show the same basename and selected lines"] = function()
+T["Ask shows the basename and selected lines"] = function()
   local replica, questions = discussion_status(mock_client.new(), "nested/source.txt")
   require("forge.session").harness.session.name = "Hidden destination"
   replace_rows(replica, { "first", "second", "third" }, 2, "raw:new:0")
   local window = vim.api.nvim_get_current_win()
   local row = assert(buffer.find_row(replica.buffer, "first"))
-  for _, action in ipairs({ "ask", "request_changes" }) do
-    vim.api.nvim_win_set_cursor(window, { row, 0 })
-    vim.cmd("normal! Vj")
-    questions.open(true, action)
-    local editor = vim.api.nvim_get_current_win()
-    local config = vim.api.nvim_win_get_config(editor)
-    local heading = action == "ask" and "Ask" or "Request Changes"
-    eq(config.title[2][1], " " .. heading .. " · source.txt:1-2 ")
-    eq(config.bufpos[1], row)
-    vim.cmd("stopinsert")
-    vim.api.nvim_win_close(editor, true)
-  end
+  vim.api.nvim_win_set_cursor(window, { row, 0 })
+  vim.cmd("normal! Vj")
+  questions.open(true)
+  local editor = vim.api.nvim_get_current_win()
+  MiniTest.finally(function() pcall(vim.api.nvim_win_close, editor, true) end)
+  local config = vim.api.nvim_win_get_config(editor)
+  eq(config.title[2][1], " Ask · source.txt:1-2 ")
+  eq(config.bufpos[1], row)
 end
 
 T["a saved change suggestion restores its source and asks before applying from the heading"] = function()
@@ -1285,11 +1281,13 @@ T["a saved change suggestion restores its source and asks before applying from t
   local opening = "```rust arena.rs#L1-L1\nfn old() {}\n```"
   local replacement = "fn new() {} // " .. ("café 界 "):rep(13) .. "end"
   local response = "```suggestion 1-1\n" .. replacement .. "\n\n```"
-  host:respond(rpc.thread_list, {})
-  host:respond(rpc.status_change_list, { change })
+  local thread = saved_thread(workspace, { kind = "status", path = source.path, fingerprint = source.fingerprint },
+    "discussion", change.input_id, change.exchange_id)
+  thread.entries[1].prompt = change.prompt
+  host:respond(rpc.review_thread_list, { thread })
   host:handle(rpc.thread_exchange_list, function(request)
-    eq(request.spec.params.change_input_id, "request")
-    request:reply({ { exchange_id = "42", prompt = change.prompt, response = response, response_stream_id = "answer",
+    eq(request.spec.params.input_id, "request")
+    request:reply({ { exchange_id = "42", input_id = "request", prompt = change.prompt, response = response, response_stream_id = "answer",
       opening_context = request.spec.params.include_handoff and opening or nil } })
   end)
   local preview
@@ -1442,16 +1440,15 @@ T["a saved change suggestion restores its source and asks before applying from t
   eq(vim.api.nvim_get_current_buf(), replica.buffer)
 end
 
-T["an expanded change request follows its active exchange through live and saved answers"] = function()
+T["an expanded review thread follows its active exchange through live and saved answers"] = function()
   local host, rpc = mock_client.new(), require("forge.rpc")
   local replica, questions, workspace = discussion_status(host)
   local snapshot = mock_client.recording("status-discussion-snapshot.json")
   snapshot.line_range = { 1, 1 }
-  local source = { path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc", snapshot = snapshot }
   host:defer(rpc.repository_status_document)
-  local change = { session_id = "origin", input_id = "request", prompt = "Fix it", source = source }
-  host:respond(rpc.thread_list, {})
-  host:respond(rpc.status_change_list, { change })
+  local anchor = { kind = "status", path = "source.txt", fingerprint = "raw:new:0", snapshot = snapshot }
+  local thread = saved_thread(workspace, anchor, "request", "request", "42")
+  host:respond(rpc.review_thread_list, { thread })
   host:defer(rpc.thread_exchange_list)
   host:defer(rpc.thread_status_get)
   local window = vim.api.nvim_get_current_win()
@@ -1460,13 +1457,9 @@ T["an expanded change request follows its active exchange through live and saved
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
   local comments = require("forge.draft_comments")
   comments.toggle_thread_fold(replica.buffer, window)
-  host:expect_no_request(rpc.thread_exchange_list)
-  change.exchange_id, change.stream_id = "42", "prompt"
-  host:respond(rpc.status_change_list, { change })
-  host:publish("activity_changed", {}, "origin")
   local read = host:take(rpc.thread_exchange_list)
   eq(read.spec.session_id, "origin")
-  eq(read.spec.params, { change_input_id = "request" })
+  eq(read.spec.params, { input_id = "request", exchange_id = "42" })
   local exchange = { exchange_id = "42", input_id = "request", prompt = "Fix it", prompt_stream_id = "prompt",
     active_state = "running" }
   read:reply({ exchange })
@@ -1504,16 +1497,17 @@ T["an expanded change request follows its active exchange through live and saved
   eq(vim.fn.line("."), buffer.find_row(replica.buffer, "Saved answer"))
 end
 
-T["a direct change request carries the reviewed file snapshot"] = function()
+T["Ask submits to the active session and saves the reviewed file snapshot"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   local snapshot = mock_client.recording("status-discussion-snapshot.json")
   host:defer(rpc.repository_status_document)
   host:defer(rpc.active.input_get)
   host:defer(rpc.active.input_apply)
+  host:defer(rpc.review_thread_update)
   local replica, questions = discussion_status(host)
   vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "new content")), 0 })
-  questions.open(false, "request_changes")
+  questions.open(false)
   local composer = vim.api.nvim_get_current_buf()
   vim.cmd.stopinsert()
   vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Add a line above." })
@@ -1523,14 +1517,18 @@ T["a direct change request carries the reviewed file snapshot"] = function()
   capture:reply(snapshot)
   host:take(rpc.active.input_get):reply({ control_revision = 0, messages = {} })
   local input = host:take(rpc.active.input_apply)
-  eq(input.spec.params.target.context.source.snapshot, { blob = snapshot.blob, side = "new", line_range = { 1, 1 } })
+  eq(input.spec.session_id, "origin")
+  input:reply({})
+  local append = host:take(rpc.review_thread_update)
+  eq(append.spec.params.action.anchor.snapshot, { blob = snapshot.blob, side = "new", line_range = { 1, 1 } })
+  eq(append.spec.params.action.entry.prompt, "Add a line above.")
 end
 
 T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
   local blob = string.rep("a", 40)
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  host:defer(rpc.thread_open)
+  host:defer(rpc.review_thread_update)
   host:handle(rpc.repository_status_document, function(request)
     local params = request.spec.params
     if params.operation == "capture_discussion" then
@@ -1546,7 +1544,7 @@ T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
   host:defer(rpc.thread_exchange_list)
   local replica, questions = discussion_status(host)
   vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "new content")), 0 })
-  questions.open(false, "ask")
+  questions.open(false)
   local composer = vim.api.nvim_get_current_buf()
   eq(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
   eq(vim.wo.winhighlight:find("FloatBorder:", 1, true), nil)
@@ -1559,31 +1557,28 @@ T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
   session.activate_session("other", "Other model")
   vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Explain this diff." })
   keymap.invoke("<C-s>", { buffer = composer })
-  local opening = host:take(rpc.thread_open)
-  eq(opening.spec.session_id, "origin")
-  eq(opening.spec.params.reservation.anchor.fingerprint, "raw:new:0")
-  eq(opening.spec.params.reservation.anchor.snapshot, { blob = blob, side = "new", line_range = { 1, 1 } })
-  eq(opening.spec.params.source_label, "diff@source.txt:1")
-  local fork_id = opening.spec.params.fork_session_id
-  opening:fail("Could not open the fork")
+  local queue = host:take(rpc.active.input_get)
+  eq(queue.spec.session_id, "other")
+  queue:reply({ control_revision = 0 })
+  local opening = host:take(rpc.active.input_apply)
+  opening:fail("Could not queue the prompt")
   eq(vim.api.nvim_get_current_buf(), composer)
   eq(buffer.line(composer, 1), "Explain this diff.")
-  local request_count = #host.requests
   keymap.invoke("<C-s>", { buffer = composer })
-  local retry = host:take(rpc.thread_open)
-  eq(retry, host.requests[request_count + 1])
-  eq(retry.spec, opening.spec)
-  retry:reply({ fork_session_id = fork_id })
   local input = host:take(rpc.active.input_get)
-  eq(input, host.requests[#host.requests])
   input:reply({ control_revision = 0 })
   local submit = host:take(rpc.active.input_apply)
-  eq(submit, host.requests[#host.requests])
-  eq(submit.spec.session_id, fork_id)
+  eq(submit.spec.session_id, "other")
   eq(submit.spec.params.action.message.authored.text, "Explain this diff.")
   eq(submit.spec.params.action.message.text:match("Selected source:\n```[^\n ]* (.*)$"),
     "source.txt#L1-L1\nnew content\n```")
   submit:reply({})
+  local append = host:take(rpc.review_thread_update)
+  local action = append.spec.params.action
+  eq(action.anchor.fingerprint, "raw:new:0")
+  eq(action.anchor.snapshot, { blob = blob, side = "new", line_range = { 1, 1 } })
+  append:reply({ thread_id = append.spec.params.thread_id, source_scope = action.source_scope,
+    anchor = action.anchor, entries = { action.entry }, archived = false })
   eq(vim.api.nvim_get_current_buf(), replica.buffer)
   eq(vim.api.nvim_buf_is_valid(composer), false)
   eq(type(buffer.find_row(replica.buffer, "Explain this diff.")), "number")
@@ -1592,23 +1587,18 @@ end
 T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  host:defer(rpc.thread_list)
-  host:defer(rpc.status_change_list)
+  host:defer(rpc.review_thread_list)
   host:defer(rpc.thread_exchange_list)
   local replica, questions, workspace = discussion_status(host)
-  local links = mock_client.recording("standalone-thread-link.json")
-  links[1].workspace = workspace
-  local discussion_id = links[1].fork_session_id
+  local thread = saved_thread(workspace, nil, "discussion", "opening", "42")
+  thread.anchor.line_range = { 12, 14 }
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   questions.sync(vim.api.nvim_get_current_win())
   eq(#host.requests, 1)
-  local list = host:take(rpc.thread_list)
-  eq(list.spec.params, { kind = "status", workspace = workspace, base = "abc" })
+  local list = host:take(rpc.review_thread_list)
+  eq(list.spec.params, { scope = { kind = "worktree", workspace = workspace, head = "abc" } })
   eq(list.spec.session_id, nil)
-  list:reply(links)
-  local changes = host:take(rpc.status_change_list)
-  eq(changes, host.requests[2])
-  changes:reply({})
+  list:reply({ thread })
   local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
   local namespace = vim.api.nvim_get_namespaces().ForgeDraftComments
   local header = vim.api.nvim_buf_get_extmarks(replica.buffer, namespace, { row - 1, 0 }, { row - 1, -1 },
@@ -1622,9 +1612,9 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   vim.api.nvim_win_set_cursor(0, { row, 0 })
   eq(require("forge.draft_comments").toggle_thread_fold(replica.buffer, vim.api.nvim_get_current_win()), true)
   local exchanges = host:take(rpc.thread_exchange_list)
-  eq(exchanges, host.requests[3])
-  eq(exchanges.spec.session_id, discussion_id)
-  exchanges:reply({ { exchange_id = "42", prompt = "Saved prompt", prompt_stream_id = "question",
+  eq(exchanges.spec.session_id, "origin")
+  eq(exchanges.spec.params, { input_id = "opening", exchange_id = "42" })
+  exchanges:reply({ { exchange_id = "42", input_id = "opening", prompt = "Saved prompt", prompt_stream_id = "question",
     response = "Saved answer", response_stream_id = "answer" } })
   eq(type(buffer.find_row(replica.buffer, "Saved prompt")), "number")
   local answer = assert(buffer.find_row(replica.buffer, "Saved answer"))
@@ -1632,21 +1622,26 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   local address
   stub(require("forge.views.harness.saved_navigation"), "open_message", function(value) address = value end)
   eq(require("forge.shared.inline_thread").jump(vim.api.nvim_get_current_win()), true)
-  eq(address, { session_id = discussion_id, exchange_id = "42", stream_id = "answer" })
+  eq(address, { session_id = "origin", exchange_id = "42", stream_id = "answer" })
 end
 
 T["discussion progress and prompt rows address distinct parts of the same exchange"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  local replica, questions = discussion_status(host)
-  local links = mock_client.recording("standalone-thread-link.json")
+  local replica, questions, workspace = discussion_status(host)
+  local thread = saved_thread(workspace, nil, "discussion", "earlier", "41")
+  thread.entries[2] = { session_id = "origin", input_id = "current", exchange_id = "42", prompt = "Current question" }
   local block = mock_client.recording("discussion-progress.json")
-  host:respond(rpc.thread_list, links)
-  host:respond(rpc.status_change_list, {})
-  host:respond(rpc.thread_exchange_list, {
-    { exchange_id = "41", prompt = "Earlier question", prompt_stream_id = "first", response = "Earlier answer" },
-    { exchange_id = "42", prompt = "Current question", prompt_stream_id = "second", active_state = "running" },
-  })
+  host:respond(rpc.review_thread_list, { thread })
+  host:handle(rpc.thread_exchange_list, function(request)
+    if request.spec.params.input_id == "earlier" then
+      request:reply({ { exchange_id = "41", input_id = "earlier", prompt = "Earlier question",
+        prompt_stream_id = "first", response = "Earlier answer" } })
+    else
+      request:reply({ { exchange_id = "42", input_id = "current", prompt = "Current question",
+        prompt_stream_id = "second", active_state = "running" } })
+    end
+  end)
   host:respond(rpc.thread_status_get, { exchange_id = "42", block = block })
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
@@ -1659,13 +1654,13 @@ T["discussion progress and prompt rows address distinct parts of the same exchan
     return comments.message_at_cursor(window)
   end
   eq(address("Current question"), {
-    session_id = links[1].fork_session_id, exchange_id = "42", stream_id = "second", target = "prompt",
+    session_id = "origin", exchange_id = "42", stream_id = "second", target = "prompt",
   })
   eq(address(block.text[1]), {
-    session_id = links[1].fork_session_id, exchange_id = "42", stream_id = "second", target = "summary",
+    session_id = "origin", exchange_id = "42", stream_id = "second", target = "summary",
   })
   local reply = mock_client.recording("discussion-response.json")
-  local fork = links[1].fork_session_id
+  local fork = "origin"
   host:defer(rpc.thread_status_get)
   host:publish("document_changed", { status = { kind = "working" } }, fork)
   host:take(rpc.thread_status_get):reply({ exchange_id = "42", block = block, response = reply })
@@ -1675,16 +1670,15 @@ T["discussion progress and prompt rows address distinct parts of the same exchan
   eq(type(buffer.find_row(replica.buffer, "Earlier answer")), "number")
 end
 
-T["archive from an answer targets its fork and waits for confirmation"] = function()
+T["archive from an answer targets its review thread and waits for confirmation"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   local errors = notify.capture({ notifications = true })
-  local replica, questions = discussion_status(host)
-  local links = mock_client.recording("standalone-thread-link.json")
-  host:respond(rpc.thread_list, links)
-  host:respond(rpc.status_change_list, {})
-  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Answer text" } })
-  host:defer(rpc.thread_archive)
+  local replica, questions, workspace = discussion_status(host)
+  local thread = saved_thread(workspace)
+  host:respond(rpc.review_thread_list, { thread })
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", input_id = "opening", prompt = "Why?", response = "Answer text" } })
+  host:defer(rpc.review_thread_update)
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
@@ -1694,121 +1688,76 @@ T["archive from an answer targets its fork and waits for confirmation"] = functi
   vim.api.nvim_win_set_cursor(window, { answer, 0 })
   local function archive()
     require("forge.status").stash_action({ diff_questions = questions }, "stash_drop", false)
-    return host:take(rpc.thread_archive)
+    return host:take(rpc.review_thread_update)
   end
   local request = archive()
-  eq(request.spec.session_id, links[1].fork_session_id)
-  eq(request.spec.params, { kind = "discussion" })
+  eq(request.spec.session_id, nil)
+  eq(request.spec.params.thread_id, thread.thread_id)
+  eq(request.spec.params.action, { kind = "archive" })
   request:fail("Archive failed")
   eq(errors:messages(), { "Archive failed" })
   eq(buffer.find_row(replica.buffer, "Answer text"), answer)
-  archive():reply({ archived = true })
+  archive():reply(vim.tbl_extend("force", thread, { archived = true }))
   eq(buffer.find_row(replica.buffer, "Answer text"), nil)
   eq(buffer.find_row(replica.buffer, "new content"), row - 1)
   eq(vim.api.nvim_win_get_cursor(window), { row - 1, 0 })
-  require("forge.shared.thread_view").archive_changed(links[1].fork_session_id, false)
-  vim.api.nvim_win_set_cursor(window, { row, 0 })
-  eq(require("forge.draft_comments").annotation_at_cursor(window).id, links[1].fork_session_id)
 end
 
-T["archiving a standalone change request hides its session's other cards"] = function()
+T["archiving a review thread leaves the other thread from the same session"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   local replica, questions, workspace = discussion_status(host)
-  local source = { path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc" }
-  host:respond(rpc.thread_list, {})
-  host:respond(rpc.status_change_list, {
-    { session_id = "chat", input_id = "first", prompt = "Fix it", source = source },
-    { session_id = "chat", input_id = "second", prompt = "Also this", source = source },
-  })
-  host:defer(rpc.thread_archive)
+  local function thread(id)
+    return { thread_id = id, archived = false, source_scope = { kind = "status", workspace = workspace, base = "abc" },
+      anchor = { kind = "status", path = "source.txt", fingerprint = "raw:new:0" },
+      entries = { { session_id = "origin", input_id = id .. "-input", prompt = "Check " .. id } } }
+  end
+  host:respond(rpc.review_thread_list, { thread("first"), thread("second") })
+  host:defer(rpc.review_thread_update)
   local window = vim.api.nvim_get_current_win()
-  local initial = vim.api.nvim_buf_line_count(replica.buffer)
   questions.sync(window)
-  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
-  local id = require("forge.draft_comments").annotation_at_cursor(window).id
+  local row = assert(buffer.find_row(replica.buffer, "new content"))
+  local comments = require("forge.draft_comments")
+  vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
+  local id = comments.annotation_at_cursor(window).id
   eq(questions.archive_at_cursor(window), true)
-  local request = host:take(rpc.thread_archive)
-  eq({ request.spec.session_id, request.spec.params }, { "chat", { kind = "change_request", input_id = id } })
-  request:reply({ archived = true })
-  eq(vim.api.nvim_buf_line_count(replica.buffer), initial)
+  local request = host:take(rpc.review_thread_update)
+  eq({ request.spec.params.thread_id, request.spec.params.action.kind }, { id, "archive" })
+  request:reply(vim.tbl_extend("force", thread(id), { archived = true }))
+  vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
+  eq(comments.annotation_at_cursor(window).id, id == "first" and "second" or "first")
 end
 
-T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_saved_exchange"] = function()
+T["replying from another active session adds to the same review thread"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  host:defer(rpc.thread_list)
-  host:defer(rpc.status_change_list)
-  host:defer(rpc.thread_exchange_list)
-  host:defer(rpc.active.input_get)
-  host:defer(rpc.session.resume)
+  host:respond(rpc.active.input_get, { control_revision = 8, messages = {} })
   host:defer(rpc.active.input_apply)
+  host:defer(rpc.review_thread_update)
   local replica, questions, workspace = discussion_status(host)
+  local thread = saved_thread(workspace)
+  thread.entries[1].session_id = "earlier-session"
+  host:respond(rpc.review_thread_list, { thread })
+  host:respond(rpc.thread_exchange_list, {
+    { exchange_id = "1", input_id = "opening", prompt = "Why?", response = "First answer" },
+  })
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
-  host:take(rpc.thread_list):reply({ { fork_session_id = "fork", origin_session_id = "another-session",
-    origin_name = "Original conversation", opening_input_id = "opening",
-    source_anchor = { kind = "status", path = "source.txt", fingerprint = "raw:new:0" } } })
-  host:take(rpc.status_change_list):reply({})
   local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
   vim.api.nvim_win_set_cursor(window, { row, 0 })
-  eq(require("forge.draft_comments").toggle_thread_fold(replica.buffer, window), true)
-  local exchanges = {
-    { exchange_id = "1", prompt = "First question", response = "First answer" },
-    { exchange_id = "2", prompt = "Later question", response = "Later answer" },
-  }
-  host:take(rpc.thread_exchange_list):reply(exchanges)
+  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "First answer")), 0 })
-  questions.open(false, "request_changes")
-  eq(vim.api.nvim_win_get_config(0).title[2][1], " Request Changes · source.txt:1 ")
+  questions.open(false)
   local composer = vim.api.nvim_get_current_buf()
-  eq(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
   vim.cmd("stopinsert")
-  local text = "Move this behavior to the resource owner."
-  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { text })
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Please make the change." })
   keymap.invoke("<C-s>", { buffer = composer })
-  local read = host:take(rpc.thread_exchange_list)
-  eq(read.spec.session_id, "fork")
-  eq(read.spec.params, { include_handoff = true })
-  local opened_context = vim.deepcopy(exchanges)
-  opened_context[1].opening_context = "Original file selection\n-removed line\n+new content\n+selected next line"
-  opened_context[1].steers = {
-    { text = "Clarifying steer", after_response = false },
-    { text = "Later steer", after_response = true },
-  }
-  read:reply(opened_context)
-  local input = host:take(rpc.active.input_get)
-  eq(input.spec, { session_id = "origin", method = "session.active.input.get", params = {} })
-  input:fail("Session is closed", { code = "session_not_active" })
-  local resume = host:take(rpc.session.resume)
-  eq(resume.spec.session_id, "origin")
-  resume:reply({ session = { id = "origin" } })
-  host:take(rpc.active.input_get):reply({ control_revision = 8, messages = {} })
   local submit = host:take(rpc.active.input_apply)
   eq(submit.spec.session_id, "origin")
-  host:expect_no_request(rpc.active.permission_set)
-  eq(submit.spec.params.action.message.intent, "queue")
-  eq(submit.spec.params.action.message.authored.text, text)
-  local context = submit.spec.params.target.context
-  eq(context.thread, { { request = "First question", replies = { "Steer\nClarifying steer", "First answer" } } })
-  eq(context.source, { workspace = workspace, base = "abc", path = "source.txt", fingerprint = "raw:new:0",
-    discussion_session_id = "fork" })
-  eq(context.excerpt, { "Original file selection", "-removed line", "+new content", "+selected next line" })
-  submit:reply({ error = vim.NIL })
-  eq(vim.api.nvim_get_current_buf(), replica.buffer)
-  local change = { session_id = "origin", input_id = submit.spec.params.action.message.id,
-    exchange_id = "42", stream_id = "change", prompt = text, source = context.source }
-  host:take(rpc.status_change_list):reply({ change })
-  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, text)), 0 })
-  eq(require("forge.draft_comments").message_at_cursor(window),
-    { session_id = "origin", exchange_id = "42", stream_id = "change", target = "prompt" })
-  local response = host:take(rpc.thread_exchange_list)
-  eq(response.spec.session_id, "origin")
-  eq(response.spec.params, { change_input_id = change.input_id })
-  response:reply({ { exchange_id = "42", prompt = text, prompt_stream_id = "change",
-    response = "Applied in the active session", response_stream_id = "result" } })
-  eq(type(buffer.find_row(replica.buffer, "Applied in the active session")), "number")
-  eq(require("forge.session").active_session_id(), "origin")
+  submit:reply({})
+  local append = host:take(rpc.review_thread_update).spec.params
+  eq({ append.thread_id, append.action.entry.session_id, append.action.entry.prompt },
+    { thread.thread_id, "origin", "Please make the change." })
 end
 
 T["merge_about_and_commit_editor_use_git_message"] = function()
@@ -2735,8 +2684,7 @@ local function review_status(section, lines, comparison)
   end)
   local status = require("forge.status")
   if comparison then
-    host:respond(rpc.thread_list, {})
-    host:respond(rpc.status_change_list, {})
+    host:respond(rpc.review_thread_list, {})
   end
   local state = comparison and status.open_comparison({ workspace = vim.fn.getcwd(), reference = "topic", worktree = comparison == true })
     or status.open()
@@ -3829,6 +3777,23 @@ T["unstage keeps the source section still when a new section appears above"] = f
   eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.winline() }, { "Modified C.txt", 10, before })
 end
 
+T["successive whole-file unstages keep the top of Status visible"] = function()
+  local state, take, go = review_status("staged")
+  go("A.txt", 9)
+  vim.fn.winrestview({ topline = 1 })
+  vim.cmd.redraw()
+  for id, path in ipairs({ "B.txt", "C.txt" }) do
+    keymap.feed("U")
+    local item = take("input")
+    local update = move_file(state, item, "staged", id, id - 1)
+    item:reply({ operation_id = update.operation_id, update = update })
+    wait_until(function() return state.replica.revision == id end, "unstage did not advance")
+    vim.cmd.redraw()
+    eq(vim.api.nvim_get_current_line(), "Modified " .. path)
+    eq(vim.fn.line("w0"), 1)
+  end
+end
+
 T["staging the sole hunk moves to the next path independently of another split"] = function()
   local state, take, go = review_status("unstaged", { "@@ only", "alpha", "beta", "gamma" })
   local other = vim.api.nvim_get_current_win()
@@ -3930,13 +3895,10 @@ end
 T["archiving one of two folded discussions returns to their shared source"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  local replica, questions = discussion_status(host)
-  local links = mock_client.recording("standalone-thread-link.json")
-  links[2] = vim.deepcopy(links[1])
-  links[2].fork_session_id, links[2].opening_input_id = "other", "other-input"
-  host:respond(rpc.thread_list, links)
-  host:respond(rpc.status_change_list, {})
-  host:defer(rpc.thread_archive)
+  local replica, questions, workspace = discussion_status(host)
+  local first, second = saved_thread(workspace), saved_thread(workspace, nil, "other", "other-input")
+  host:respond(rpc.review_thread_list, { first, second })
+  host:defer(rpc.review_thread_update)
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   local row = assert(buffer.find_row(replica.buffer, "new content"))
@@ -3944,7 +3906,8 @@ T["archiving one of two folded discussions returns to their shared source"] = fu
   local comments = require("forge.draft_comments")
   local removed = comments.annotation_at_cursor(window).id
   eq(questions.archive_at_cursor(window), true)
-  host:take(rpc.thread_archive):reply({ archived = true })
+  local record = removed == "other" and second or first
+  host:take(rpc.review_thread_update):reply(vim.tbl_extend("force", record, { archived = true }))
   eq(vim.api.nvim_win_get_cursor(window), { row, 0 })
   vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
   MiniTest.expect.no_equality(comments.annotation_at_cursor(window).id, removed)
@@ -3953,16 +3916,20 @@ end
 T["a working row resolves to its answer even when an earlier reply grows"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  local replica, questions = discussion_status(host)
-  local links = mock_client.recording("standalone-thread-link.json")
-  local id = links[1].fork_session_id
+  local replica, questions, workspace = discussion_status(host)
+  local thread = saved_thread(workspace, nil, "discussion", "earlier", "41")
+  local id = thread.entries[1].session_id
+  thread.entries[2] = { session_id = id, input_id = "current", exchange_id = "42", prompt = "Current" }
   local progress = mock_client.recording("discussion-progress.json")
-  host:respond(rpc.thread_list, links)
-  host:respond(rpc.status_change_list, {})
-  host:respond(rpc.thread_exchange_list, {
-    { exchange_id = "41", prompt = "Earlier", prompt_stream_id = "first" },
-    { exchange_id = "42", prompt = "Current", prompt_stream_id = "second", active_state = "running" },
-  })
+  host:respond(rpc.review_thread_list, { thread })
+  host:handle(rpc.thread_exchange_list, function(request)
+    if request.spec.params.input_id == "earlier" then
+      request:reply({ { exchange_id = "41", input_id = "earlier", prompt = "Earlier", prompt_stream_id = "first" } })
+    else
+      request:reply({ { exchange_id = "42", input_id = "current", prompt = "Current", prompt_stream_id = "second",
+        active_state = "running" } })
+    end
+  end)
   host:respond(rpc.thread_status_get, { exchange_id = "42", block = progress })
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
@@ -3974,7 +3941,7 @@ T["a working row resolves to its answer even when an earlier reply grows"] = fun
   local function reply(exchange, stream, lines)
     return { heading = "Answer", body_lines = lines, message = { session_id = id, exchange_id = exchange, stream_id = stream } }
   end
-  comments.update(replica.buffer, { { id = id, replies = {
+  comments.update(replica.buffer, { { id = thread.thread_id, replies = {
     reply("41", "first-answer", { "Longer", "earlier", "answer" }),
     reply("42", "second-answer", { "The answer" }),
   } } })
@@ -3985,11 +3952,9 @@ end
 T["a passive window follows a uniquely attached answer into the other section"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  local replica, questions = discussion_status(host)
-  local links = mock_client.recording("standalone-thread-link.json")
-  host:respond(rpc.thread_list, links)
-  host:respond(rpc.status_change_list, {})
-  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", prompt_stream_id = "prompt",
+  local replica, questions, workspace = discussion_status(host)
+  host:respond(rpc.review_thread_list, { saved_thread(workspace) })
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", input_id = "opening", prompt = "Why?", prompt_stream_id = "prompt",
     response = "Moving answer", response_stream_id = "response" } })
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
@@ -4209,11 +4174,10 @@ end
 
 T["a Visual range crossing an expanded discussion sends only source coordinates"] = function()
   local host, rpc = mock_client.new(), require("forge.rpc")
-  local replica, questions = discussion_status(host)
+  local replica, questions, workspace = discussion_status(host)
   replace_rows(replica, { "new content", "following", "tail" }, 2, "raw:new:0")
-  host:respond(rpc.thread_list, mock_client.recording("standalone-thread-link.json"))
-  host:respond(rpc.status_change_list, {})
-  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Answer text" } })
+  host:respond(rpc.review_thread_list, { saved_thread(workspace) })
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", input_id = "opening", prompt = "Why?", response = "Answer text" } })
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
   local start = assert(buffer.find_row(replica.buffer, "new content"))

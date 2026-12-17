@@ -36,13 +36,18 @@ its buffer and pin, so picker teardown cannot remove the Status mount. A failed
 initial load closes its new tab only while it still contains the untouched opening
 buffer in its sole window.
 
-Worktree branch comparisons reuse the Status discussion store and anchor mapper.
-Their workspace comes from the resolved worktree root at open and their base
-from the comparison's detached commit. The scope also includes the checked-out
-ref, or its commit for detached HEAD, so switching branches does not reuse
-threads even if both branches point to the same commit. The path filter limits the rows on which
-threads can appear, not the identity used to save or retrieve them. Historical
-commit and stash views do not acquire a live worktree discussion scope.
+Status and branch comparisons share the discussion anchor mapper, not the
+thread collection. Status scopes threads to a worktree and its HEAD. A branch
+comparison adds the checkout identity and the selected reference or commit.
+The path filter limits where a thread appears, not its storage scope.
+Standalone commit comparisons use a separate commit scope. Their anchors refer
+to immutable diff rows and do not provide a working-file target for suggestions.
+
+The editor sends new prompts and replies to the active Harness session. Each
+thread stores its own ordered input and exchange references, so replies can
+come from different sessions. Archiving a thread leaves those sessions and
+other threads intact. Expanded cards observe their own entries, and open
+documents that share a scope receive confirmed thread updates.
 
 Worktree comparisons keep Viewed marks in `forge-branch-review` under the
 worktree's Git directory, outside the index and Harness history. Each base and
@@ -410,7 +415,11 @@ and later syntax projection follow passive refresh rules.
 For an edited span, keep the visible predecessor still and continue after
 the last affected line in original display order. A removed hunk or file
 uses the next sibling, then the previous one. The destination section
-receives focus only when the source section empties.
+receives focus only when the source section empties. For a whole-file
+unstage from a window already at the top, anchor the viewport to the start
+of the buffer instead of pinning the successor's screen row. This keeps the
+repository header visible as the Unstaged section grows, when the cursor
+still fits in the window. Scrolled windows keep the source-section anchor.
 
 Stage and unstage use one native mutation journal per worktree, shared by every open Status document. Admission returns an `accepted` `StatusDelta` before Git runs, holding one confirmed observation and an ordered predicted index. A second action resolves against that prediction. Closing a view never releases an admitted write.
 
@@ -447,10 +456,15 @@ removes this coupling. Other actions retain ordinary selection rules.
 For Visual stage and unstage, Lua submits each selected visible body row. The
 captured body maps changed rows to a raw hunk and a line on its old or new side.
 
-Inline headers display the basename with the mapped line range. Display
-ranges in `thread-headers/` are independent of the immutable opening range.
-A Status change request carries its snapshot with the source context of the
-queued or admitted request. Provider prompts omit the snapshot ID.
+Inline headers display the basename with the mapped line range. A thread
+keeps its original source snapshot independently of the current placement.
+Status stores threads by worktree and HEAD. BranchDiff stores them by worktree,
+checkout, and comparison reference, shared by whole-branch and single-file
+views. A commit review uses repository identity and the full commit ID.
+Branch anchors retain the resolved base even when the branch moves.
+Each thread entry keeps the session and opening input that produced it.
+Forge records the matching exchange ID when available and renders only that
+exchange. A thread archive does not modify Harness history.
 Status shares the published raw-hunk and changed-row indexes with the captured
 selection. It reads block identities and target ranges directly from the
 addressed body revision.

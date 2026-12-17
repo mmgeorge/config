@@ -136,7 +136,7 @@ local function open_review(presentation, configure, repository)
   host:handle(github.review_document_render, function(request) request:reply(presentation()) end)
   host:respond(github.review_document_view_set, vim.NIL)
   host:respond(github.review_document_close, { closed = true })
-  host:respond(rpc.thread_list, {})
+  host:respond(rpc.review_thread_list, {})
   configure(host, github.review_document_input_apply)
   local errors = {}
   state = require("forge.review_document").open({
@@ -1131,14 +1131,23 @@ local function review_fixture(draft)
   return state, host, anchor
 end
 
-local function open_agent_discussion()
+local function open_agent_discussion(second)
   local rpc = require("forge.rpc")
   local state, host, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
   state.repository, state.number = { owner = "owner", name = "repo", hostname = "github.com" }, 7
   state.comparison = { base_commit = "base", head_commit = anchor.revision }
-  host:respond(rpc.thread_list, { { fork_session_id = "discussion", opening_input_id = "first",
-    source_anchor = { kind = "pull_request", path = anchor.path, side = "head", line = anchor.last_line } } })
-  host:defer(rpc.thread_archive)
+  local thread = { thread_id = "discussion", archived = false,
+    source_scope = { kind = "pull_request", host = "github.com", repository = "owner/repo", number = 7,
+      base = "base", head = anchor.revision },
+    anchor = { kind = "pull_request", path = anchor.path, side = "head", line = anchor.last_line },
+    entries = { { session_id = "session", input_id = "first", exchange_id = "1", prompt = "Why?" } } }
+  local threads = { thread }
+  if second then
+    threads[2] = vim.tbl_extend("force", thread, { thread_id = "other-question",
+      entries = { { session_id = "session", input_id = "second", exchange_id = "2", prompt = "What else?" } } })
+  end
+  host:respond(rpc.review_thread_list, threads)
+  host:defer(rpc.review_thread_update)
   state.discussion_projection()
   local buf = state.replica.buffer
   local row = assert(buffer.find_row(buf, "pub mod assets")) + 1
@@ -1148,7 +1157,9 @@ end
 
 T["Tab on a PR agent reply folds its whole discussion without a GitHub placeholder"] = function()
   local state, host, buf, row = open_agent_discussion()
-  host:respond(require("forge.rpc").thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Agent reply" } })
+  host:respond(require("forge.rpc").thread_exchange_list, {
+    { exchange_id = "1", input_id = "first", prompt = "Why?", response = "Agent reply" },
+  })
   local comments = require("forge.review_comments")
   eq(comments.toggle_fold(state), true)
   assert(buffer.find_row(buf, "Why?"))
@@ -1160,12 +1171,20 @@ end
 
 T["archiving a PR discussion only removes the agent card"] = function()
   local rpc = require("forge.rpc")
-  local state, host, buf, row = open_agent_discussion()
+  local state, host, buf = open_agent_discussion(true)
+  host:respond(rpc.thread_exchange_list, {
+    { exchange_id = "2", input_id = "second", prompt = "What else?", response = "Other answer" },
+  })
   eq(state.discussion_cards.archive_at_cursor(state.window), true)
-  local request = host:take(rpc.thread_archive)
-  eq(request.spec.session_id, "discussion")
-  request:reply({ archived = true })
-  eq(vim.api.nvim_buf_line_count(buf), row - 1)
+  local request = host:take(rpc.review_thread_update)
+  eq(request.spec.params.thread_id, "discussion")
+  eq(request.spec.params.action, { kind = "archive" })
+  host:expect_no_request(rpc.thread_archive)
+  request:reply({ thread_id = "discussion", archived = true })
+  local row = assert(buffer.find_row(buf, "pub mod assets")) + 1
+  vim.api.nvim_win_set_cursor(state.window, { row, 0 })
+  eq(require("forge.review_comments").toggle_fold(state), true)
+  assert(buffer.find_row(buf, "Other answer"))
   host:expect_no_request(rpc.github.review_document_batch_draft_apply)
 end
 

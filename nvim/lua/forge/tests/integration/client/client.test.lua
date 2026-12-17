@@ -72,7 +72,7 @@ T["a cold host can open a pull request as its first document"] = function()
     [rpc.method_name(github.review_document_view_set)] = vim.NIL,
     [rpc.method_name(github.review_document_close)] = {},
     [rpc.method_name(github.actor_get)] = { login = "viewer" },
-    [rpc.method_name(rpc.thread_list)] = {},
+    [rpc.method_name(rpc.review_thread_list)] = {},
   }
   local host
   host = mock_host(function(request)

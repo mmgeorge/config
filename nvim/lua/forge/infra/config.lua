@@ -173,7 +173,6 @@
 ---@field schema ForgeKeymap
 ---@field comment ForgeKeymap
 ---@field accept ForgeKeymap
----@field request_changes ForgeKeymap
 ---@field abort_plan ForgeKeymap
 ---@field close ForgeKeymap
 ---@field help ForgeKeymap
@@ -406,7 +405,6 @@ M.defaults = {
       stash_restore = "zu",
       discard = "j",
       ask = "A",
-      request_changes = "C",
       open = { "o", "<CR>", "." },
       commit = "cc",
       commit_amend = "ca",

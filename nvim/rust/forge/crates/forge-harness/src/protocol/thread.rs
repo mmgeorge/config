@@ -63,6 +63,12 @@ impl RpcRequest for ListThreads {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListThreadExchanges {
+    /// Restrict a review thread entry to the exchange opened by this queued input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
+    /// Pin an admitted review entry to its recorded exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_id: Option<String>,
     /// Restrict a Status change card to its opening input in the receiving session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_input_id: Option<String>,

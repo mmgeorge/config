@@ -51,7 +51,6 @@ M.specs = {
   { id = "stash_restore", label = "put back", desc = "Move selected changes from a stash back to the checkout", modes = { "n", "x" }, visual = true, views = { status = true } },
   { id = "discard", label = "discard", desc = "Discard changes or drop selected stash headings", modes = { "n", "x" }, visual = true, views = { status = true } },
   { id = "ask", label = "ask", desc = "Open a read-only discussion on the selected diff or card", modes = { "n", "x" }, visual = true, views = { status = true, pr = true, review = true, diff = true } },
-  { id = "request_changes", label = "changes", desc = "Ask the Harness session to make changes based on the diff or thread", modes = { "n", "x" }, visual = true, views = { status = true, diff = true } },
   { id = "commit", label = "commit", desc = "Commit", modes = "n", views = { status = true } },
   { id = "commit_amend", label = "amend", desc = "Edit latest commit message", modes = "n", views = { status = true } },
   { id = "regenerate_about", label = "regenerate About", desc = "Regenerate the About commit message", modes = "n", views = { status = true } },

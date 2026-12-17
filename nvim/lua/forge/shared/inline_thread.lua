@@ -36,7 +36,8 @@ local M = {}
 ---@field uncertain? table Immutable input operation awaiting a confirmed outcome.
 
 ---@class ForgeInlineThreadExchange
----@field exchange_id string
+---@field exchange_id? string
+---@field session_id? string Set when the exchange is displayed outside its owning session.
 ---@field input_id? string
 ---@field prompt_stream_id? string
 ---@field prompt? string
@@ -152,8 +153,9 @@ end
 ---@param publish fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
 ---@param width fun(): table? Capture the card's current interior width.
 ---@param change_input_id? string Select just the change request in a shared session.
+---@param entry? ForgeReviewThreadEntry Select the opening input and its recorded exchange.
 ---@return fun() close
-function M.watch(session_id, publish, width, change_input_id)
+function M.watch(session_id, publish, width, change_input_id, entry)
   local closed, reading, scheduled = false, false, false
   local history_pending, status_pending = true, false
   local exchanges, active_index, progress, timer, last_failure
@@ -213,13 +215,15 @@ function M.watch(session_id, publish, width, change_input_id)
         finish(failure)
       end
       local include = needs_opening(exchanges)
-      rpc.thread_exchange_list(session_id, { change_input_id = change_input_id,
+      local input_id, exchange_id = entry and entry.input_id, entry and entry.exchange_id
+      rpc.thread_exchange_list(session_id, { change_input_id = change_input_id, input_id = input_id, exchange_id = exchange_id,
         include_handoff = include or nil }, function(snapshot, failure)
         if closed then return end
         -- The first read may already contain a completed suggestion. Resolve its
         -- source before publishing so the card never caches a plain code fence.
         if not include and not opening_context(exchanges) and needs_opening(snapshot) then
-          rpc.thread_exchange_list(session_id, { change_input_id = change_input_id, include_handoff = true },
+          rpc.thread_exchange_list(session_id, { change_input_id = change_input_id, input_id = input_id,
+            exchange_id = exchange_id, include_handoff = true },
             function(full, reason) accept(full or snapshot, reason) end)
           return
         end
@@ -246,7 +250,7 @@ function M.watch(session_id, publish, width, change_input_id)
   end
   local unsubscribe = client.session_events_subscribe(function(event, payload, changed_session)
     if changed_session ~= session_id then return end
-    if change_input_id and exchanges and exchanges[1] and not active_index then return end
+    if (change_input_id or entry) and exchanges and exchanges[1] and not active_index then return end
     if event == "document_changed" and payload.status and active_index and payload.status.kind ~= "idle" then
       update_status()
     elseif event == "activity_changed" or event == "input_changed"
@@ -268,15 +272,16 @@ end
 ---Project the summary-selected prompt and answer pairs into an existing comment card.
 ---@param annotation ForgeDraftComment
 ---@param exchanges ForgeInlineThreadExchange[]
----@param session_id string Session that owns these exchanges.
+---@param session_id? string Session that owns these exchanges when they share one owner.
 ---@param walkthrough? boolean Keep the generated opening message above all prompts.
 ---@param headings? table<string, string> Prompt headings by opening input.
 function M.present(annotation, exchanges, session_id, walkthrough, headings)
   local replies = {}
   annotation.message = nil
   local function address(exchange, stream, target)
-    if type(stream) == "string" and stream ~= "" then
-      return { session_id = session_id, exchange_id = exchange.exchange_id, stream_id = stream, target = target }
+    local owner = exchange.session_id or session_id
+    if owner and exchange.exchange_id and type(stream) == "string" and stream ~= "" then
+      return { session_id = owner, exchange_id = exchange.exchange_id, stream_id = stream, target = target }
     end
   end
   for index, exchange in ipairs(exchanges) do
@@ -339,16 +344,16 @@ end
 ---Submit to the fork's queue using the Harness composer's admission and steering rules.
 ---@param thread ForgeInlineThread
 ---@param draft ForgePromptDraft
----@param done fun(failure: string?, sent?: ForgePromptDraft)
+---@param done fun(failure: string?, sent?: ForgePromptDraft, input_id?: string)
 ---@param selection? ForgePromptModelSelection
 ---@param provider? string
 function M.send(thread, draft, done, selection, provider)
   if thread.sending then return end
   local link, source = thread.link, thread.source
   thread.sending = true
-  local function finish(failure, sent)
+  local function finish(failure, sent, input_id)
     thread.sending = false
-    done(failure, sent)
+    done(failure, sent, input_id)
   end
   local function submit(params)
     input_rpc.apply(link.fork_session_id, params,
@@ -365,7 +370,7 @@ function M.send(thread, draft, done, selection, provider)
             link.context_window = type(config.context_window) == "string" and config.context_window or nil
           end
         end
-        finish(failure, params.action.message.authored)
+        finish(failure, params.action.message.authored, params.action.message.id)
       end)
   end
   rpc.thread_open(link.origin_session_id, {

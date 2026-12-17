@@ -227,10 +227,12 @@ Branch comparisons open `BranchDiff` or `BranchDiffFile` buffers.
 They show the net difference from the chosen base through the current branch's
 commits, staged changes and saved unstaged edits (`git diff <revision>`).
 Unwritten buffer edits and untracked files stay out of the comparison.
-Use `A` to ask about a change and `C` to request changes, as in Status.
-Both branch commands use the same saved discussions for the worktree, resolved
-base commit, and checked-out branch. A detached checkout uses its commit instead
-of a branch name. Filtering to one file does not create a separate thread.
+Use `A` to ask about a change or request edits in the active Harness session,
+as in Status. Commit reviews use the same shortcut.
+Both branch commands use the same saved discussions for the worktree,
+checked-out branch, and selected comparison reference or commit. A detached
+checkout uses its commit instead of a branch name. Filtering to one file does
+not create a separate thread.
 Press `S` on a file heading to mark the file viewed, or on a changed line in
 Normal mode to mark its hunk. To mark only some lines, select them with `V`
 and press `S`. Press `U` in **Viewed Changes** to move the selection back.
@@ -298,7 +300,9 @@ selection advances to the following source line, even if you selected upward.
 Removing a hunk or file advances to the next heading of that kind, falling
 back to the previous one at the end. When the section empties, the cursor
 lands on the other change section. Moving while an update is pending takes
-priority over automatic advancement.
+priority over automatic advancement. If you unstage a whole file with the
+view at the top, Status keeps the header visible as **Unstaged changes** grows,
+as long as the next cursor position fits in the window.
 
 Use `S` on **Unstaged changes** or `U` on **Staged changes** for a whole
 section. An unfiltered section can use Git's worktree-root operation when
@@ -495,39 +499,28 @@ keeps the stash available.
 ### Diff questions
 
 Press `A` on a changed line, a diff selection, or a loaded file heading to open
-a discussion. The first `Ctrl-S` sends the question and its captured
-diff excerpt to a discussion linked to the chat that was active when the
-composer opened. The discussion forks that chat's latest usable checkpoint
-or starts with fresh context on the same provider if there is none. Without an
-active chat, it uses the same workspace settings as `/new`. Use `/provider`
-to choose another provider before sending the first message.
-`Ctrl-S` closes the composer after Harness accepts the prompt. If sending fails,
-the draft stays open. Press `A` again to continue the discussion or `Esc` to
-dismiss a draft. Press `C` on a diff
-selection to queue a request for changes under the `/active` session's permissions.
-On a discussion card, `C` uses the `/active` session if one is selected. Otherwise,
-sending enables workspace writes in the discussion's own session and queues the
-request there without changing its approval mode.
+a discussion. Select an active Harness session first. `Ctrl-S` sends the prompt
+and its captured source to that session, using its current model and permissions.
+Ask a question or request edits through the same composer. Forge does not fork
+the session or grant writes. If sending fails, the draft stays open. Press `Esc`
+to dismiss a draft.
 
-Both composers show the selected file and line range, for example
-`Ask · source.rs:12-14` or `Request Changes · source.rs:12-14`. A single
-line shows `source.rs:12`. The title omits directories and session names.
-An expanded change request shows its queue state, live progress and answer
-in place. Other turns in the receiving chat stay in its timeline.
+The composer shows the selected file and line range, for example
+`Ask · source.rs:12-14`. Press `A` on a card to reply in the same thread.
+Switch active sessions to send a reply to a different agent. An expanded card
+shows only the exchanges linked to it, not the receiving sessions' other turns.
 
-Press `J` anywhere on an agent-only card, including a folded heading or reply,
-to stop its active turn and archive its session. This works in Status, Plan
-Review and PR Review. Archiving a question leaves the originating chat alone.
-On a standalone change request, `J` archives the receiving chat and stops only
-the turn for that request. Other cards from the archived session disappear too.
-Use `/sessions`, then `Ctrl-A` and `A`, to restore the session and its cards.
+Press `J` on an AI thread, including a folded heading or reply, to archive
+that thread without stopping any running turn or archiving a Harness session.
+Legacy AI discussion links are no longer shown in reviews. Their messages
+remain in Harness history.
 
 Restored discussions start collapsed. Press `Tab` on a card to load its
 questions and answers, or `A` to continue the discussion. Select text in a card
 and press `A` to prefill the draft with an editable quote. When the selected
 new-side rows are contiguous in one live file, the discussion also sends them
 as a `Selected source:` linked fence, so a suggestion can target those lines.
-Ask and Request Changes use the selected file's language to highlight the
+Forge uses the selected file's language to highlight the
 suggestion diff. Press Enter or `.` on the `suggestion` heading or any diff row to open
 `Replace code and save? [y/N]`. Press `y` to save the change and refresh Status
 or `n` to cancel. Status refuses the edit if the target buffer has unsaved changes.
@@ -538,8 +531,8 @@ Expanded cards show
 the discussion's elapsed time, successful and total tool calls, and the current
 thought when enabled, as in `Working · 2s · 1/2 tools · Thinking through the problem`.
 An interrupted exchange
-without an answer keeps its prompt and shows **Interrupted**. Ask and Request
-Changes follow the selected lines through edits, staging and unstaging while
+without an answer keeps its prompt and shows **Interrupted**. Threads follow
+selected lines through edits, staging and unstaging while
 the worktree stays on the same commit. Folding a file or hunk hides its
 cards. Reopening it shows them at the same source lines. If an edit removes
 the selection, the card follows the nearest surviving line.
@@ -754,8 +747,9 @@ you previously reviewed that PR. Start Review (`<leader>r`) switches it to the
 diff and renames it `review-<number>`. The header shows the PR,
 base and head revisions, and the number of GitHub draft comments and replies.
 Use `S` and `U` on a file, hunk, or Visual selection to move changes between
-Unviewed and Viewed. `A` opens a private AI discussion. The draft count and
-the submitted GitHub review never include those discussions.
+Unviewed and Viewed. `A` sends a private discussion prompt to the active Harness
+session. `J` on a private discussion archives the thread, not its session.
+The draft count and the submitted GitHub review never include those discussions.
 
 Drop a PNG, JPEG, GIF or WebP file into an issue or PR description, comment editor or review summary. A terminal paste of a single absolute image path works too. Forge inserts Markdown with the filename as editable alt text. Graphics-capable terminals show a local preview. Non-PNG previews require ImageMagick or FFmpeg.
 
@@ -805,8 +799,10 @@ when the pull request is reopened. It describes one head commit. After the pull 
 receives new commits, the title bar shows `Walkthrough outdated` and the cards stay
 hidden until you generate it again.
 
-Press `A` on a diff line or walkthrough card to ask a read-only question.
-Without an active chat, Forge opens a standalone discussion on the configured provider.
+Press `A` on a diff line or walkthrough card to send a private prompt to the
+active Harness session. Press `A` on an AI thread to reply using the active
+session. `C` still writes human review comments, and AI threads are never
+submitted to GitHub.
 
 A card follows the row that ends its declaration's signature. When the diff does not
 show that row, the card follows the declaration's heading in **Semantic** presentation
@@ -1847,8 +1843,8 @@ show a pin icon in the unlabeled column before **Activity** and appear first
 within their own section, including in search results.
 Press `A` to archive a session. `Ctrl-A` switches between unarchived sessions and
 **Select Session · Archived** in either scope. Press `A` in the archived view to
-unarchive a session. Archived sessions keep their history and their agent-only
-cards stay hidden in comparison views until you unarchive them.
+unarchive a session. Archived sessions keep their history. Session archival
+does not change review threads that reference their exchanges.
 A list taller than the picker scrolls with the highlighted row, and the
 picker's bottom border then reads, for example, `Rows 1–7 of 16`, as every Forge picker
 does when its rows do not fit. The picker highlights the current session when it appears in the list.

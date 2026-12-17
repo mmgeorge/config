@@ -13,7 +13,7 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 local function plan_client()
   local host = mock_client.new({ wrap_callback = encode_delivery })
-  host:respond("thread.list", {})
+  host:respond(require("forge.rpc").review_thread_list, {})
   host:handle("markdown.preview", function(request)
     local params = request.spec.params
     request:reply({ generation = params.generation,
@@ -507,16 +507,19 @@ T["J archives a folded plan question without changing plan feedback"] = function
   local rpc = require("forge.rpc")
   local plan = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
     lines = { "First", "Next" },
-    discussion_links = { { fork_session_id = "plan-fork", opening_input_id = "ask",
-      source_anchor = { kind = "plan_review", source_line = 1 } } },
+    review_threads = { { thread_id = "plan-thread", archived = false,
+      source_scope = { kind = "plan_review", plan = "plan", revision = "saved:1" },
+      anchor = { kind = "plan_review", source_line = 1 },
+      entries = { { session_id = "plan-fork", input_id = "ask", prompt = "Why?" } } } },
   })
-  plan.client:defer(rpc.thread_archive)
+  plan.client:defer(rpc.review_thread_update)
   local review = plan.open()
   vim.api.nvim_win_set_cursor(review.win, { 2, 0 })
   keymap.invoke("J", { buffer = review.buf })
-  local request = plan.client:take(rpc.thread_archive)
-  MiniTest.expect.equality(request.spec.session_id, "plan-fork")
-  request:reply({ archived = true })
+  local request = plan.client:take(rpc.review_thread_update)
+  MiniTest.expect.equality(request.spec.params.thread_id, "plan-thread")
+  MiniTest.expect.equality(request.spec.params.action, { kind = "archive" })
+  request:reply({ thread_id = "plan-thread", archived = true })
   MiniTest.expect.equality(buffer.lines(review.buf), { "First", "Next" })
   MiniTest.expect.equality(plan.saves, 0)
 end

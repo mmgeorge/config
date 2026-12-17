@@ -182,6 +182,12 @@ pub enum RuntimeMethod {
     /// List inline discussion links in the supplied source comparison.
     #[serde(rename = "thread.list")]
     ThreadList,
+    /// List active review-owned threads.
+    #[serde(rename = "review.thread.list")]
+    ReviewThreadList,
+    /// Update one review-owned thread.
+    #[serde(rename = "review.thread.update")]
+    ReviewThreadUpdate,
     /// Read display messages from one inline discussion fork.
     #[serde(rename = "thread.exchange.list")]
     ThreadExchangeList,
