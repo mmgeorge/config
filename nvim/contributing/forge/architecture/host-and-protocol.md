@@ -299,7 +299,7 @@ The exchange owner checks closed intake before advancing input preparation. Afte
 
 ## Local text correction
 
-The editor uses typed delimiters to identify a completed word. On a slash keystroke, the editor substitutes `?` before insertion if the immediately preceding byte is an ASCII letter in eligible prose. This rule does not wait for the host or rewrite existing slashes. The editor sends the resulting prose context to the host and applies an accepted spelling correction only to the word range.
+The editor uses typed delimiters to identify a completed word. It changes `/` to `?` in eligible prose when an ASCII letter precedes the slash and a literal space follows it. A slash typed before an existing space is substituted at insertion. A space typed after a slash triggers a local edit before the next queued key, without waiting for the host. The editor sends the resulting prose context to the host and applies an accepted spelling correction only to the word range.
 
 `forge-spelling` protects the union of configured terminology, SymSpell's frequency vocabulary, and the bundled expanded Harper 3.2.0 vocabulary before ranking spelling replacements. Harper's snapshot contains inflected forms exported by the upstream CLI and affects recognition only; SymSpell continues to own spelling candidates and frequency scores. Explicit contraction and capitalization rules still apply to recognized words.
 

@@ -2891,6 +2891,20 @@ T["hiding documentation keeps signature token colors and the original action row
   end
 end
 
+T["Tab reveals the only changed import in a file"] = function()
+  local state, take, go = review_status("unstaged")
+  go("A.txt")
+  keymap.invoke("<Tab>")
+  local delivery = review_body(state.document, 1, { "@@ +1 -0", "use orchard::Basket" })
+  local heading, import = delivery.snapshot.block[1], delivery.snapshot.block[2]
+  heading.metadata.fold = { { id = heading.id, start = { row = 0, column = 0 },
+    ["end"] = { block = import.id, position = { row = 1, column = 0 } }, closed = false } }
+  import.metadata.import_row = true
+  take("demand"):reply(delivery)
+  wait_until(function() return state.replica.file[1].body end, "body did not arrive")
+  eq(buffer.find_row(state.replica.buffer, "use orchard::Basket") ~= nil, true)
+end
+
 T["Full diff keeps imports hidden until toggled and remembers the choice on updates"] = function()
   local state = review_status("unstaged", nil, true)
   local function publish(revision)
@@ -2916,6 +2930,32 @@ T["Full diff keeps imports hidden until toggled and remembers the choice on upda
   eq(visible(), true)
   keymap.invoke("<leader>i")
   eq(visible(), false)
+end
+
+T["modified row keeps the added type wrapper green"] = function()
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local state, _, go = review_status("unstaged")
+  require("forge.infra.highlights").setup()
+  local line = "    score: &Box<Melody>,"
+  local delivery = review_body(state.document, 1, { line })
+  local metadata = delivery.snapshot.block[1].metadata
+  local function span(capture, priority, first, last)
+    return { capture = capture, priority = priority,
+      range = { start = { row = 0, column = first }, ["end"] = { row = 0, column = last } } }
+  end
+  metadata.decoration = { { capture = "ForgeModifyBg", priority = 90,
+    range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } } }
+  metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
+    chunk = { { text = " 17   19  ~ ", capture = "ForgeModifyLineNr" } } } }
+  metadata.visible_decoration = { span("@type.rust", 100, 12, 15), span("@type.rust", 100, 16, 22),
+    span("ForgeInlineAddBg", 200, 12, 16), span("ForgeInlineAddBg", 200, 22, 23) }
+  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  go("score:")
+  vim.cmd("redraw!")
+  local pos = vim.fn.screenpos(0, vim.fn.line("."), 13)
+  local function cell(offset) return vim.api.nvim__inspect_cell(1, pos.row - 1, pos.col - 1 + offset) end
+  eq(cell(0)[1], "B")
+  eq({ cell(0)[2].background, cell(4)[2].background, cell(10)[2].background }, { 0x0b6b2a, 0x2a1f00, 0x0b6b2a })
 end
 
 T["extraction caption follows gap colors and cursor focus without covering its text"] = function()

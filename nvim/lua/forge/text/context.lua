@@ -76,8 +76,9 @@ end
 ---@param owner table
 ---@param first {row: integer, column: integer}
 ---@param last {row: integer, column: integer}
+---@param question_column? integer Zero-based column of a slash in the first row's range to classify as `?`.
 ---@return boolean
-function M.allowed(index,owner,first,last)
+function M.allowed(index,owner,first,last,question_column)
   if not index.active or first.row<0 or last.row<first.row or first.column<0 or last.column<0
     or first.row==last.row and last.column<first.column then return false end
   if owner.guard and not owner.guard(first,last) then return false end
@@ -91,6 +92,12 @@ function M.allowed(index,owner,first,last)
     local text,offset=M.line(index,owner,row,row==first.row and from or nil)
     if not text or from<offset or finish>offset+#text then return false end
     local start_byte,end_byte=from-offset,finish-offset
+    if question_column and row==first.row then
+      if question_column < from or question_column >= finish then return false end
+      local slash=question_column-offset+1
+      if text:sub(slash,slash)~="/" then return false end
+      text=text:sub(1,slash-1).."?"..text:sub(slash+1)
+    end
     for _,range in ipairs(prose.protected(text)) do
       if start_byte==end_byte and range.start<=start_byte and start_byte<range['end']
         or start_byte<range['end'] and range.start<end_byte then return false end

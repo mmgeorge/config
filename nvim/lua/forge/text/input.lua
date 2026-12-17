@@ -4,6 +4,7 @@ local transaction = require("forge.text.transaction")
 local service = require("forge.text.service")
 local owners = {}
 local input_namespace=vim.api.nvim_create_namespace("ForgeTextInput")
+local finish_slash_key = vim.keycode("<Cmd>lua require('forge.text.input').finish_slash()<CR>")
 local sequence=0
 
 local function invalidate(state)
@@ -41,12 +42,42 @@ local function boundary(state, character)
   if not state.active or vim.fn.reg_executing()~="" or vim.fn.reg_recording()~="" or vim.o.paste or vim.fn.pumvisible()==1 then return end
   local cursor=vim.api.nvim_win_get_cursor(0)
   local row, column = cursor[1] - 1, cursor[2]
-  if character == "/" and column > 0 and vim.api.nvim_get_current_line():sub(column, column):match("[A-Za-z]")
-    and context.allowed(state.index, state.owner, { row = row, column = column - 1 }, { row = row, column = column }) then
-    vim.v.char = "?"
-  end
   invalidate(state)
   state.boundary={row=row,column=column,started=vim.uv.hrtime()}
+  if character ~= "/" and character ~= " " then return end
+  local line = vim.api.nvim_get_current_line()
+  local inserting_slash = character == "/"
+  local slash = inserting_slash and column or column - 1
+  if slash < 1 or not line:sub(slash, slash):match("[A-Za-z]") then return end
+  if (inserting_slash and line:sub(column + 1, column + 1) ~= " ")
+    or (not inserting_slash and line:sub(column, column) ~= "/") then return end
+  if not context.allowed(state.index, state.owner, { row = row, column = slash - 1 },
+    { row = row, column = column }, not inserting_slash and slash or nil) then return end
+  if inserting_slash then
+    vim.v.char = "?"
+  else
+    state.boundary.slash_tick = vim.api.nvim_buf_get_changedtick(state.buffer)
+    -- InsertCharPre is textlocked. Commit after the space, ahead of any queued input.
+    vim.api.nvim_feedkeys(finish_slash_key, "in", false)
+  end
+end
+
+---Commit a pending slash replacement before processing the next Insert-mode key.
+function M.finish_slash()
+  local state = owners[vim.api.nvim_get_current_buf()]
+  local pending = state and state.boundary
+  if not pending or not pending.slash_tick then return end
+  local tick = pending.slash_tick
+  pending.slash_tick = nil
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local row, column = pending.row, pending.column
+  if vim.api.nvim_buf_get_changedtick(state.buffer) ~= tick + 1
+    or cursor[1] ~= row + 1 or cursor[2] ~= column + 1
+    or not vim.api.nvim_get_current_line():sub(column - 1, column + 1):match("^[A-Za-z]/ $") then return end
+  local guard = state.owner.guard
+  if guard and not guard({ row = row, column = column - 1 }, { row = row, column = column + 1 }) then return end
+  vim.cmd.undojoin()
+  vim.api.nvim_buf_set_text(state.buffer, row, column - 1, row, column, { "?" })
 end
 
 local function changed(state)

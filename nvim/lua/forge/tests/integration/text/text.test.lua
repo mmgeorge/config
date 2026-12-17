@@ -383,53 +383,64 @@ T["punctuation_preserves_typed_spacing"] = function()
   end)
 end
 
-T["typed_slash_requires_an_adjacent_letter"] = function()
+T["slash_waits_for_a_space"] = function()
+  local fixture = text_fixture.open()
+  text_fixture.run(function()
+    fixture.type("iReady/")
+    fixture.wait("Ready/")
+    fixture.type(" now<Esc>")
+    eq(buffer.text(0), "Ready? now")
+    fixture.type("u")
+    eq(buffer.text(0), "")
+
+    buffer.set(0, { "Ready now" })
+    vim.api.nvim_win_set_cursor(0, { 1, 5 })
+    fixture.type("i/<Esc>")
+    eq(buffer.text(0), "Ready? now")
+  end)
+end
+
+T["space_after_slash_completes_the_word"] = function()
+  local fixture = text_fixture.open()
+  fixture.hold = true
+  text_fixture.run(function()
+    fixture.type("iPlease recieve/ ")
+    expect_request(fixture, 1)
+    eq(buffer.text(0), "Please recieve? ")
+    fixture.reply(1)
+    eq(buffer.text(0), "Please receive? ")
+    fixture.type("<BS>")
+    fixture.wait("Please recieve?")
+  end)
+end
+
+T["space_after_slash_requires_an_adjacent_letter_in_prose"] = function()
   local fixture = text_fixture.open()
   fixture.hold = true
   text_fixture.run(function()
     for _, case in ipairs({
-      { "foobar", "foobar?" },
-      { "OK", "OK?" },
-      { "1 ", "1 /" },
-      { "foobar ", "foobar /" },
-      { "foo1", "foo1/" },
-      { "foo_", "foo_/" },
-      { "", "/" },
-      { "`foo", "`foo/" },
-      { "src/foo", "src/foo/" },
+      { "OK", "OK? " },
+      { "1 ", "1 / " },
+      { "ready ", "ready / " },
+      { "row1", "row1/ " },
+      { "row_", "row_/ " },
+      { "", "/ " },
+      { "`oak", "`oak/ " },
+      { "notes/oak", "notes/oak/ " },
+      { "https://example.org/oak", "https://example.org/oak/ " },
     }) do
       buffer.set(0, { case[1] })
-      fixture.type("A/<Esc>")
-      eq(buffer.text(0), case[2], { fail_reason = "slash typed after " .. vim.inspect(case[1]) })
+      fixture.type("A/ <Esc>")
+      eq(buffer.text(0), case[2], { fail_reason = "slash and space typed after " .. vim.inspect(case[1]) })
     end
   end)
 end
 
-T["space_and_newline_preserve_slashes"] = function()
+T["non_space_input_preserves_slashes"] = function()
   local fixture = text_fixture.open()
-  local changed_text
-  local autocmd = vim.api.nvim_create_autocmd({ "TextChangedI", "TextChangedP" }, {
-    buffer = 0,
-    callback = function() vim.schedule(function() changed_text = buffer.text(0) end) end,
-  })
-  MiniTest.finally(function() pcall(vim.api.nvim_del_autocmd, autocmd) end)
   text_fixture.run(function()
-    for _, text in ipairs({ "src/foo/", "foo/" }) do
-      for _, ending in ipairs({ { " ", " " }, { "<CR>", "\n" } }) do
-        fixture.type("<Esc>")
-        buffer.set(0, { text })
-        fixture.type("A")
-        fixture.until_condition(function() return vim.api.nvim_get_mode().mode == "i" end,
-          "expected Insert mode")
-        changed_text = nil
-        fixture.type(ending[1])
-        fixture.until_condition(function() return changed_text and vim.endswith(changed_text, ending[2]) end,
-          "expected a text change for the delimiter after the slash")
-        eq(buffer.text(0), text .. ending[2])
-      end
-    end
-    eq(#fixture.requests, 0)
-    fixture.notices:assert_none()
+    fixture.type("inotes/oak<CR>Ready/<CR>Ready/<Tab><Esc>")
+    eq(buffer.text(0), "notes/oak\nReady/\nReady/\t")
   end)
 end
 

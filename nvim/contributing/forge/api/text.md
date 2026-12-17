@@ -40,12 +40,11 @@ Both result variants contain the `decision` tag, occurrence and profile identiti
 
 Transport errors preserve the existing editor text. The client validates ownership and source text again before applying a replacement. Initialization and correction are independent of the active session, and the generic client must not add session context or `_command` metadata.
 
-Lua owns delimiter corrections independently of `text.correct`. On a typed space
-or newline, context capture can propose replacing a letter-adjacent trailing slash
-with `?`, then checks the proposed context against the existing protected ranges.
-Other slashes and technical-token markers remain protected. The transaction
-changes only that delimiter after validating its anchors and cursor, and retains
-the original slash for Backspace rejection alongside any later spelling edit.
+Lua handles slash conversion before capturing the context for `text.correct`.
+When a typed space follows a letter-adjacent slash, the editor checks prose
+eligibility with only that slash treated as `?`. Other path and technical-token
+markers still protect the text. After inserting the space, the editor validates
+the target before changing the slash. The host can replace only the word.
 
 The authoritative request and result types are [contract.rs](../../../rust/forge/crates/forge-spelling/src/contract.rs). The [model manifest](../../../rust/forge/crates/forge-spelling/assets/manifest.json) records the packaged assets, preservation policy, and scoring parameters. Historical development and held-out results are in the [evaluation record](../../../rust/forge/crates/forge-spelling/evaluation/README.md).
 

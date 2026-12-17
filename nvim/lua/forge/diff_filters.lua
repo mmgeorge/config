@@ -49,6 +49,20 @@ local function import_hunk(source, record)
   return found
 end
 
+-- Suppressing imports by default must not leave an expanded file with no body.
+local function import_only_end(source, node, index)
+  local record = source.fold.record[node.id]
+  if not record then return end
+  local last = source.sequence:position(record.fold["end"].block)
+  local found = false
+  for i = index + 1, last do
+    local entry = source.sequence:at(i).entry
+    if entry.metadata.import_row then found = true
+    elseif entry.row_count > 0 and not entry.hunk_gap and not (entry.hunk_header and next(entry.hunk_header)) then return end
+  end
+  if found then return last end
+end
+
 ---Collect every filter exclusion in unfiltered block coordinates.
 function M.collect(source, choice, hidden)
   local active = M.active(choice) or choice.excluded_files ~= nil
@@ -67,16 +81,20 @@ function M.collect(source, choice, hidden)
     if not scope.visible then hide(scope.first, scope.last)
     elseif parent and not scope.excluded then parent.visible = true end
   end
-  local next_row = 0
+  local next_row, reveal_until = 0, -1
   for index = 0, source.sequence:count() - 1 do
     local node = source.sequence:at(index)
     local entry = node.entry
     local meta = entry.metadata
+    if meta.complete_diff_file and not active and choice[show_imports] == nil then
+      reveal_until = import_only_end(source, node, index) or -1
+    end
+    local suppress_imports = hide_imports and index > reveal_until
     local first = next_row
     next_row = first + entry.row_count
-    local block_hidden = hide_imports and meta.import_row or choice.types and meta.type_row
+    local block_hidden = suppress_imports and meta.import_row or choice.types and meta.type_row
     if block_hidden then hide(first, first + entry.row_count) compact = true end
-    local record = hide_imports and source.fold.record[node.id]
+    local record = suppress_imports and source.fold.record[node.id]
     if record and import_hunk(source, record) then
       local endpoint = record.fold["end"]
       local _, last = source.sequence:position(endpoint.block)

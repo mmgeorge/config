@@ -998,7 +998,7 @@ Classes and implementation blocks open by default so their changed members
 are visible. TypeScript interfaces, methods, and field initializers start
 collapsed. Interface properties are details, not separate headings. Expand the
 interface to see them. Adding and removing a property use the same rule.
-Full and Semantic views hide recognized imports, their attached comments, and blank lines between them by default. Use `<leader>i` to show them together. A blank line between a comment and an import leaves the comment visible. Semantic view also omits decorative section banners.
+Full and Semantic views hide recognized imports, their attached comments, and blank lines between them by default. In Status and BranchDiff, expanding a file whose only changes are imports shows them when no other filters are active. Use `<leader>i` to show or hide imports explicitly. A blank line between a comment and an import leaves the comment visible. Semantic view also omits decorative section banners.
 Press `<leader>i` to see import lines in their source positions, without an extra heading.
 Unfold the declaration to
 read its source diff. TypeScript classes start open, with method headings at

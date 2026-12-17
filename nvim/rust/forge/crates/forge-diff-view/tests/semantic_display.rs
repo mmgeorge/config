@@ -2531,6 +2531,29 @@ async fn expanded_strike_requires_only_a_verified_removed_wrapper() {
 }
 
 #[tokio::test]
+async fn wrapping_a_parameter_type_highlights_only_the_added_wrapper() {
+    let old = "fn play(\n    score: &Melody,\n) {}\n";
+    let new = "fn play(\n    score: &Box<Melody>,\n) {}\n";
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
+    for tree_sitter_diff in [false, true] {
+        let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+            .with_inline_replacements()
+            .reconfigure(DiffViewOptions { tree_sitter_diff, hide_delimiter_changes: true, ..Default::default() })
+            .unwrap();
+        while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
+        for split in [false, true] {
+            if split {
+                view.toggle_replacement(1).unwrap();
+            }
+            let frame = source_frame(&view);
+            let row = source_row(&frame, "    score: &Box<Melody>,");
+            assert_eq!(inline_changes(row).1.concat(), "Box<>", "{tree_sitter_diff}/{split}: {row:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn expanded_replacements_paint_retained_edits_at_their_source_columns() {
     let old = "const tempo = ring(await tone, \"é\", low);\n";
     let new = "const tempo = ring(tone, \"é\", high);\n";
