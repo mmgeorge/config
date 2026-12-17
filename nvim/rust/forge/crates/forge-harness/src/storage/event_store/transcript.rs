@@ -3,7 +3,7 @@ use forge_harness_storage::transcript::{self, Role};
 use rusqlite::Connection;
 
 impl crate::storage::SqliteStore {
-    /// Format the full visible conversation for naming. Fail if it has no usable text.
+    /// Format recent exchanges for naming. Fail if they have no usable text.
     pub(crate) fn session_name_outline(&self, session_id: &str) -> Result<String> {
         self.read_snapshot(|| {
             let mut lines = Vec::new();

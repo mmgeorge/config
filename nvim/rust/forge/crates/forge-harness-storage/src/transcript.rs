@@ -7,28 +7,42 @@ use super::{
 };
 use forge_exchange::HistoryDisposition;
 
+const NAME_EXCHANGES: usize = 16;
+
 #[derive(Clone, Copy)]
 pub enum Role {
     User,
     Assistant,
 }
 
-/// Visit the inherited conversation and visible local exchanges, including an open prompt.
+/// Visit the latest visible exchanges in chronological order, including an open prompt.
 pub fn session_name_lines(
     connection: &Connection,
     session_id: &str,
     mut append: impl FnMut(Role, &str),
 ) -> Result<()> {
-    for (owner, exchange_id) in crate::fork_lineage::inherited_exchanges(connection, session_id)? {
-        crate::continuation::conversation_lines(connection, &owner, exchange_id, &mut append)?;
-    }
     let mut local = connection.prepare_cached(
         "SELECT id FROM exchange WHERE session_id = ?1 AND assigning_exchange_id IS NULL
-         AND history_disposition = ?2 AND retracted_at_ms IS NULL ORDER BY opened_at_ms, id",
+         AND history_disposition = ?2 AND retracted_at_ms IS NULL
+         ORDER BY opened_at_ms DESC, id DESC LIMIT ?3",
     )?;
-    let mut rows = local.query(params![session_id, StateCode(HistoryDisposition::Current)])?;
-    while let Some(row) = rows.next()? {
-        crate::continuation::conversation_lines(connection, session_id, row.get(0)?, &mut append)?;
+    let mut exchanges = local
+        .query_map(
+            params![
+                session_id,
+                StateCode(HistoryDisposition::Current),
+                NAME_EXCHANGES
+            ],
+            |row| row.get::<_, i64>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let remaining = NAME_EXCHANGES - exchanges.len();
+    if remaining > 0 {
+        let inherited = crate::fork_lineage::inherited_exchange_ids(connection, session_id)?;
+        exchanges.extend(inherited.into_iter().rev().take(remaining));
+    }
+    for exchange_id in exchanges.into_iter().rev() {
+        crate::continuation::conversation_lines(connection, exchange_id, &mut append)?;
     }
     Ok(())
 }

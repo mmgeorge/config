@@ -641,7 +641,7 @@ The same crate writes exchange openings, authored prompts, turn lifecycles, usag
 
 Harness caches current exchange facts against the connection’s change counters. Storage reads those facts and the pending interaction in one snapshot. It records terminal requests with their original intent and verifies the result inside the transaction that writes the task transition. Harness publishes the resulting notice after commit.
 
-Recaps read excerpts from the visible exchange summaries. Session naming shares the cross-provider handoff reader for prompts, steering messages and responses in chronological order, including inherited exchanges. It skips attachment contents, commentary, operational records and handoff clipping. Automatic naming reads just the first local prompt or task title. For Background sessions, storage reads the session metadata and Harness selects the model and compaction settings for the catalog.
+Recaps read excerpts from the visible exchange summaries. Explicit session naming reads the last 16 visible root exchanges in chronological order, filling any remaining slots from inherited history. It includes the first 1,024 Unicode characters of each opening prompt or task title and each reply. It skips steering messages, images, attachments, commentary and operational records. Automatic naming reads just the first local prompt or task title. For Background sessions, storage reads the session metadata and Harness selects the model and compaction settings for the catalog.
 
 During deletion, storage prunes unreachable rows and schedules an idle object sweep. Harness supplies the workflow’s checkpoint and report references, visits captured plan files, and removes submitted revisions under the session owner’s lock. Storage holds the idle version lease through both marking and deletion and yields to waiting state admission.
 
@@ -676,7 +676,7 @@ task artifacts.
 
 On the first turn of an unnamed chat the editor requests a title asynchronously.
 It passes the exchange ID and the same Utility configuration used for commit
-drafts. An explicit blank rename requests the full outline instead. The document
+drafts. An explicit blank rename requests the recent outline instead. The document
 service reads the addressed history and opens a temporary conversation without
 tools. A typed name skips generation. The editor discards superseded replies.
 

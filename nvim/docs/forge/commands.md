@@ -1791,9 +1791,11 @@ When the first turn starts in an unnamed session, Forge sends the opening prompt
 to the **Utility model** in a separate one-shot request. The tab shows `ai:[new]`
 until the name arrives. You can keep working or set a name yourself while it runs.
 
-`/rename` or `/r` sends the Utility provider the conversation outline, including
-inherited prompts, follow-up messages, and responses. Forge leaves out tool output
-and progress commentary. The model names the most recent substantive task, ignoring
+`/rename` or `/r` sends the Utility provider a plain-text outline of the last
+16 visible exchanges, including inherited exchanges when needed. Forge takes
+the first 1,024 characters of each opening prompt or task title and each reply.
+It skips steering messages, images, attachments, tool output, and progress
+commentary. The model names the most recent substantive task, ignoring
 brief tangents, in one or two PascalCase words of at most 16 characters total.
 Add a name after
 either command to set it directly, as in `/r Release notes`. In the Harness

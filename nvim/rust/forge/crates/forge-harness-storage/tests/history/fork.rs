@@ -262,7 +262,7 @@ fn handoff_preserves_post_fork_rollback_and_pinned_model() -> Result<()> {
 }
 
 #[test]
-fn session_name_includes_inherited_steering_and_answers_before_local_prompts() -> Result<()> {
+fn session_name_includes_inherited_answers_but_skips_steering() -> Result<()> {
     use forge_harness_storage::transcript::{Role, session_name_lines};
 
     let (connection, _directory, _objects) = continued()?;
@@ -281,12 +281,30 @@ fn session_name_includes_inherited_steering_and_answers_before_local_prompts() -
         lines,
         [
             (true, "first prompt".to_owned()),
-            (true, "also check the docs".to_owned()),
             (false, "stopped answer".to_owned()),
             (false, "no role".to_owned()),
             (true, "a new task".to_owned()),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn session_name_keeps_the_last_sixteen_exchanges_across_a_fork() -> Result<()> {
+    let (connection, _directory, _objects) = continued()?;
+    for index in 1..=17 {
+        connection.execute(
+            "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, opening_text)
+             VALUES ('child', 1, 101, 0, ?1)",
+            [index.to_string()],
+        )?;
+    }
+    let mut lines = Vec::new();
+    forge_harness_storage::transcript::session_name_lines(&connection, "child", |_, text| {
+        lines.push(text.to_owned());
+    })?;
+    let expected = (2..=17).map(|index| index.to_string()).collect::<Vec<_>>();
+    assert_eq!(lines, expected);
     Ok(())
 }
 

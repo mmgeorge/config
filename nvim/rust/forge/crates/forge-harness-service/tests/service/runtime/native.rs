@@ -426,10 +426,12 @@ async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() 
     let mut prompts = naming_provider(&test.providers)?;
     test.provider().respond("Earlier response").await?;
     let first = test.chat("Review the parser").await?;
-    test.provider().respond("Latest response").await?;
-    test.chat("Fix tab labels").await?;
+    let question = format!("Fix tab labels {}", "界".repeat(1009));
+    let answer = format!("Latest response {}", "界".repeat(1008));
+    test.provider().respond(format!("{answer}reply tail")).await?;
+    test.chat(&format!("{question}prompt tail")).await?;
     for opening_exchange_id in [Some(first.id), None] {
-        let full_history = opening_exchange_id.is_none();
+        let rename = opening_exchange_id.is_none();
         let request = PresentationRequest::SessionName {
             generation: Box::new(generation_config(&test.state, Some("low"))),
             opening_exchange_id,
@@ -445,11 +447,13 @@ async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() 
             matches!(prompt.configuration.model.reasoning, forge_provider_api::generation::ReasoningSelection::Level(level) if level == "low")
         );
         assert!(prompt.tools.is_empty() && prompt.tool_endpoint.is_none());
-        let outline = prompt.input.label();
-        assert!(outline.contains("Review the parser"));
-        for text in ["Earlier response", "Fix tab labels", "Latest response"] {
-            assert_eq!(outline.contains(text), full_history, "{outline}");
+        assert!(prompt.attachments.is_empty());
+        let mut expected = String::from("Conversation:\nUser: Review the parser");
+        if rename {
+            expected.push_str("\n\nAssistant: Earlier response");
+            expected.push_str(&format!("\n\nUser: {question}\n\nAssistant: {answer}"));
         }
+        assert_eq!(prompt.input.label(), expected);
     }
     test.shutdown().await
 }

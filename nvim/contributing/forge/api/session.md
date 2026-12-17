@@ -360,7 +360,7 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 | `highlight` | Empty object after captured syntax analysis is applied if its document generation is still current. |
 | `open_diff` | [SourceDelivery](repository-schemas.md#sourcedelivery) for complete saved diff text. |
 | `recap` | `{ "text": ... }` after the session provider summarizes the captured history with the requested model. |
-| `session_name` | `{ "text": ... }` from one Utility request. Supply `generation` and omit `opening_exchange_id` for the full outline. Supplying the current first exchange ID selects only its opening. |
+| `session_name` | `{ "text": ... }` from one Utility request. Supply `generation` and omit `opening_exchange_id` for the last 16 exchanges, up to 1,024 characters per opening and reply. Supplying the current first exchange ID selects only its opening. |
 | `background_terminals` | Provider terminal inventory, or `{ "supported": false, "reason": ..., "terminal": [] }`. |
 | `terminate_terminal` | Empty object after provider termination completes, with an eight-second deadline. |
 | `plan_body` | Returns the file body as a document patch with source anchors and annotations. A cached body returns an empty object. |

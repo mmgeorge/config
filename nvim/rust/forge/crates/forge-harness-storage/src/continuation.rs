@@ -10,6 +10,8 @@ use forge_provider_api::forge::{HandoffEntry, HandoffExchange, HandoffOpening};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeSet, path::Path};
 
+const NAME_MESSAGE_CHARACTERS: usize = 1024;
+
 /// A continued chat's source, read from its session and fork rows.
 pub struct ContinuationSource {
     /// Session the chat continues.
@@ -23,10 +25,10 @@ pub struct ContinuationSource {
 }
 
 /// Select the exchange details the receiving model sees.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MessageScope {
-    Handoff,
-    Conversation,
+#[derive(Clone, Copy)]
+enum MessageScope<'a> {
+    Handoff(&'a str),
+    Naming,
 }
 
 /// An entry with the time it was recorded, before the exchange sorts them into display order.
@@ -244,7 +246,7 @@ pub fn read_exchange(
     exchange_id: i64,
 ) -> Result<HandoffExchange> {
     let (opened_at_ms, mut timed) =
-        read_messages(connection, session_id, exchange_id, MessageScope::Handoff)?;
+        read_messages(connection, exchange_id, MessageScope::Handoff(session_id))?;
 
     let questions: Vec<QuestionRow> = connection
         .prepare_cached(
@@ -420,24 +422,19 @@ pub fn read_exchange(
     })
 }
 
-/// Read the conversation portion of a handoff without loading operational records.
+/// Read opening and reply excerpts without loading steering messages or attachments.
 pub(crate) fn conversation_lines(
     connection: &Connection,
-    session_id: &str,
     exchange_id: i64,
     append: &mut impl FnMut(crate::transcript::Role, &str),
 ) -> Result<()> {
     use crate::transcript::Role;
 
     let opening = opening(connection, exchange_id)?;
-    let (_, mut timed) = read_messages(
-        connection,
-        session_id,
-        exchange_id,
-        MessageScope::Conversation,
-    )?;
+    let (_, mut timed) = read_messages(connection, exchange_id, MessageScope::Naming)?;
     if let HandoffOpening::TaskStarted { title } = &opening {
-        append(Role::User, title);
+        let excerpt: String = title.chars().take(NAME_MESSAGE_CHARACTERS).collect();
+        append(Role::User, &excerpt);
     }
     timed.sort_by_key(|item| item.at_ms);
     for item in timed {
@@ -445,11 +442,11 @@ pub(crate) fn conversation_lines(
             HandoffEntry::Prompt { text, .. } if opening == HandoffOpening::User => {
                 append(Role::User, &text);
             }
-            HandoffEntry::Steer { text } => append(Role::User, &text),
             HandoffEntry::Response { text, .. } | HandoffEntry::Unclassified { text } => {
                 append(Role::Assistant, &text);
             }
             HandoffEntry::Prompt { .. }
+            | HandoffEntry::Steer { .. }
             | HandoffEntry::Commentary { .. }
             | HandoffEntry::Question { .. }
             | HandoffEntry::PlanReview { .. }
@@ -464,21 +461,26 @@ pub(crate) fn conversation_lines(
 /// Read prompts, steers and provider text with their display times for chronological merging.
 fn read_messages(
     connection: &Connection,
-    session_id: &str,
     exchange_id: i64,
-    scope: MessageScope,
+    scope: MessageScope<'_>,
 ) -> Result<(i64, Vec<Timed>)> {
+    let limit = match scope {
+        MessageScope::Handoff(_) => None,
+        MessageScope::Naming => Some(NAME_MESSAGE_CHARACTERS),
+    };
     let (opened_at_ms, opening_text, prompt_id): (i64, Option<String>, Option<i64>) = connection
         .query_row(
-            "SELECT opened_at_ms, opening_text, opening_prompt_id FROM exchange WHERE id = ?1",
-            [exchange_id],
+            "SELECT opened_at_ms,
+                    CASE WHEN ?2 IS NULL THEN opening_text ELSE substr(opening_text, 1, ?2) END,
+                    opening_prompt_id FROM exchange WHERE id = ?1",
+            params![exchange_id, limit],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
     let mut timed = Vec::new();
     if let Some(text) = opening_text.filter(|text| !text.is_empty()) {
         let attachments = match (scope, prompt_id) {
-            (MessageScope::Handoff, Some(id)) => attachment_names(connection, id)?,
-            (MessageScope::Conversation, _) | (MessageScope::Handoff, None) => Vec::new(),
+            (MessageScope::Handoff(_), Some(id)) => attachment_names(connection, id)?,
+            (MessageScope::Naming, _) | (MessageScope::Handoff(_), None) => Vec::new(),
         };
         timed.push(Timed {
             at_ms: opened_at_ms,
@@ -486,38 +488,33 @@ fn read_messages(
         });
     }
 
-    let steers: Vec<(i64, Option<String>)> = connection
-        .prepare_cached(
+    if let MessageScope::Handoff(session_id) = scope {
+        let mut steers = connection.prepare_cached(
             "SELECT steer.display_at_ms, prompt.authored_text FROM steer
              JOIN prompt ON prompt.id = steer.prompt_id
              WHERE steer.session_id = ?1 AND steer.exchange_id = ?2
+               AND prompt.authored_text IS NOT NULL
              ORDER BY steer.display_at_ms, steer.id",
-        )?
-        .query_map(params![session_id, exchange_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    for (at_ms, text) in steers {
-        if let Some(text) = text {
+        )?;
+        let mut rows = steers.query(params![session_id, exchange_id])?;
+        while let Some(row) = rows.next()? {
             timed.push(Timed {
-                at_ms,
-                entry: HandoffEntry::Steer { text },
+                at_ms: row.get(0)?,
+                entry: HandoffEntry::Steer { text: row.get(1)? },
             });
         }
     }
 
     let texts: Vec<TextRow> = connection
         .prepare_cached(
-            "SELECT display_at_ms, kind, state, body FROM exchange_text
-             WHERE exchange_id = ?1 AND state <> 0 AND (?2 OR kind IS NOT ?3)
+            "SELECT display_at_ms, kind, state,
+                    CASE WHEN ?2 IS NULL THEN body ELSE substr(body, 1, ?2) END
+             FROM exchange_text
+             WHERE exchange_id = ?1 AND state <> 0 AND (?2 IS NULL OR kind IS NOT ?3)
              ORDER BY display_at_ms, id",
         )?
         .query_map(
-            params![
-                exchange_id,
-                scope == MessageScope::Handoff,
-                StateCode(TextKind::Commentary)
-            ],
+            params![exchange_id, limit, StateCode(TextKind::Commentary)],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?
         .collect::<rusqlite::Result<_>>()?;
