@@ -199,6 +199,7 @@ impl ResidentQuestions {
 struct QuestionOwnerState {
     committed: Mutex<ResidentQuestions>,
     interactions: Mutex<InteractionQuestions>,
+    detached_sources: BTreeSet<String>,
     changed: tokio::sync::watch::Sender<u64>,
 }
 
@@ -282,8 +283,14 @@ pub(crate) fn prepare_snapshot_refresh(
 ) -> Result<Option<PreparedQuestionSnapshot>> {
     question_owner(root, session)?
         .map(|owner| {
-            let snapshot = journal::snapshot(connection, session)?;
-            let interactions = load_interaction_questions(connection, session)?;
+            let mut snapshot = journal::snapshot(connection, session)?;
+            exclude_detached_questions(&mut snapshot, &owner.detached_sources);
+            let current = owner
+                .interactions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let interactions = load_interaction_questions(connection, session, &current)?;
+            drop(current);
             Ok(PreparedQuestionSnapshot {
                 owner,
                 committed: ResidentQuestions::new(snapshot),
@@ -382,18 +389,35 @@ pub(crate) fn prepare_interaction_questions<'id>(
 fn load_interaction_questions(
     connection: &Connection,
     session: &str,
+    current: &InteractionQuestions,
 ) -> Result<InteractionQuestions> {
     let mut statement = connection.prepare_cached(
-        "SELECT id, question_elicitation_json FROM exchange
-         WHERE session_id = ?1 AND question_elicitation_json IS NOT NULL",
+        "SELECT id, question_elicitation_json, closed_at_ms IS NOT NULL FROM exchange
+         WHERE session_id = ?1 AND question_elicitation_json IS NOT NULL
+           AND history_disposition = 0 AND retracted_at_ms IS NULL",
     )?;
     statement
-        .query_map([session], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?
-        .map(|row| {
-            let (id, encoded) = row?;
-            Ok((id, serde_json::from_str(&encoded)?))
+        .query_map([session], |row| {
+            Ok((row.get(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+        })?
+        .filter_map(|row| match row {
+            Ok((id, encoded, closed)) if closed || current.contains_key(&id) => {
+                Some(
+                    serde_json::from_str(&encoded)
+                        .map(|elicitation| (id, elicitation))
+                        .map_err(Into::into),
+                )
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error.into())),
         })
         .collect()
+}
+
+fn exclude_detached_questions(snapshot: &mut QuestionSnapshot, detached: &BTreeSet<String>) {
+    snapshot.questions.retain(|question| {
+        !question.pending() || !detached.contains(&question.exchange_id)
+    });
 }
 
 /// Carry a retired task's queue deletions to the owner commit boundary.
@@ -524,33 +548,45 @@ impl QuestionController {
         let mut runtime = QuestionRuntime::default();
         let committed = {
             let connection = writer.connection()?;
-            let snapshot = journal::snapshot(&connection, session_id)?;
+            let mut snapshot = journal::snapshot(&connection, session_id)?;
             if !snapshot.questions.is_empty() {
                 runtime.cancelled_exchanges =
                     crate::storage::event_questions::stopped_sources(&connection, session_id)?;
             }
-            let interactions = load_interaction_questions(&connection, session_id)?;
             let key = (std::fs::canonicalize(root)?, session_id.to_owned());
             let mut owners = question_owners()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             owners.retain(|_, owner| owner.strong_count() != 0);
             if let Some(owner) = owners.get(&key).and_then(Weak::upgrade) {
+                exclude_detached_questions(&mut snapshot, &owner.detached_sources);
+                let mut current = owner
+                    .interactions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *current = load_interaction_questions(&connection, session_id, &current)?;
+                drop(current);
                 *owner
                     .committed
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     ResidentQuestions::new(snapshot);
-                *owner
-                    .interactions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = interactions;
                 owner
             } else {
+                let detached_sources =
+                    if snapshot.questions.iter().any(|question| question.pending()) {
+                        forge_harness_storage::question::detached_sources(&connection, session_id)?
+                    } else {
+                        BTreeSet::new()
+                    };
+                exclude_detached_questions(&mut snapshot, &detached_sources);
+                let interactions =
+                    load_interaction_questions(&connection, session_id, &BTreeMap::new())?;
                 let owner = Arc::new(QuestionOwnerState {
                     changed: tokio::sync::watch::channel(snapshot.revision).0,
                     committed: Mutex::new(ResidentQuestions::new(snapshot)),
                     interactions: Mutex::new(interactions),
+                    detached_sources,
                 });
                 owners.insert(key, Arc::downgrade(&owner));
                 owner

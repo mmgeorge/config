@@ -748,37 +748,36 @@ impl SqliteStore {
     }
 }
 
-/// Revoke the previous owner's workflow permit and retain its paused task.
-pub(super) fn pause_recovered_task(active: &Task) -> Result<Task> {
+/// Keep a detached task paused in memory until the current owner acts on it.
+pub(super) fn pause_detached_task(active: &mut Task) -> Result<()> {
     let mut draft = active.draft();
     match &mut draft.workflow {
-        WorkflowSnapshot::Goal { goal } => {
-            if goal.state == crate::goal::GoalState::Active {
-                goal.state = crate::goal::GoalState::Paused;
-            }
+        WorkflowSnapshot::Goal { goal } if goal.state == crate::goal::GoalState::Active => {
+            goal.state = crate::goal::GoalState::Paused;
         }
-        WorkflowSnapshot::Plan { plan } => {
-            // A plan awaiting review runs nothing, so it keeps waiting for the reviewer, as it
-            // does after a clean shutdown.
-            if !matches!(
-                plan.artifact.state,
-                crate::plan::PlanState::AwaitingReview
-                    | crate::plan::PlanState::Accepted
-                    | crate::plan::PlanState::Cancelled
-                    | crate::plan::PlanState::Rejected
-            ) {
-                plan.paused = true;
-            }
+        WorkflowSnapshot::Plan { plan }
+            if !plan.paused
+                && !matches!(
+                    plan.artifact.state,
+                    crate::plan::PlanState::AwaitingReview
+                        | crate::plan::PlanState::Accepted
+                        | crate::plan::PlanState::Cancelled
+                        | crate::plan::PlanState::Rejected
+                ) =>
+        {
+            plan.paused = true;
         }
-        WorkflowSnapshot::Implement { execution } => {
-            if execution.record.state == crate::plan::PlanExecutionState::Active {
-                execution.record.state = crate::plan::PlanExecutionState::Paused;
-                execution.record.generation += 1;
-            }
+        WorkflowSnapshot::Implement { execution }
+            if execution.record.state == crate::plan::PlanExecutionState::Active =>
+        {
+            execution.record.state = crate::plan::PlanExecutionState::Paused;
+            execution.record.generation += 1;
         }
+        _ => return Ok(()),
     }
     draft.renew(draft.updated_at_ms);
-    Task::try_from(draft)
+    *active = Task::try_from(draft)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -788,7 +787,7 @@ mod tests {
     use crate::session::{SessionStore, continuation::ContinuationBudget};
 
     #[test]
-    fn indexed_goal_commit_recovers_the_same_task_and_revokes_old_authority() -> Result<()> {
+    fn replacement_owner_projects_a_paused_goal_without_rewriting_it() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut owner = SqliteStore::open(root.path())?;
         let session = super::super::test::session("session", "workspace");
@@ -815,9 +814,11 @@ mod tests {
         drop(owner);
         let mut owner = SqliteStore::open(root.path())?;
         owner.lock_session(&session.id, "replacement-owner")?;
-        owner.interrupt_detached_execution(&session.id)?;
-        let recovered = owner
-            .load_active_task(&session.id)?
+        let admission = owner.session_admission(&session.id)?;
+        let recovered = admission
+            .runtime()?
+            .active_task
+            .clone()
             .context("committed goal was lost")?;
         assert_eq!(recovered.id, goal.id);
         assert_eq!(
@@ -826,6 +827,11 @@ mod tests {
         );
         assert_ne!(recovered.revision, goal.revision);
         assert_eq!(recovered.status(), crate::task::TaskStatus::Paused);
+        let stored = owner
+            .load_active_task(&session.id)?
+            .context("stored goal was lost")?;
+        assert_eq!(stored.revision, goal.revision);
+        assert_eq!(stored.status(), crate::task::TaskStatus::Running);
         assert_eq!(
             owner.pending_terminal_requests(&session.id)?,
             vec![("goal-completion".into(), Some(goal.id.as_str().into()))]
@@ -836,44 +842,18 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(stale.kind(), crate::HarnessError::StaleTask(_)));
-        owner.commit_task_effects(&session.id, Some(&recovered.revision), 3, |active| {
-            *active = None;
-            Ok((
-                (),
-                TaskEffects {
-                    terminal_commit: Some(super::super::TerminalCommit {
-                        id: "goal-completion".into(),
-                        result: {
-                            let WorkflowSnapshot::Goal { mut goal } = recovered.workflow.clone()
-                            else {
-                                unreachable!()
-                            };
-                            goal.state = crate::goal::GoalState::Complete;
-                            let record = crate::goal::GoalRecord {
-                                id: recovered.id.as_str().into(),
-                                session_id: session.id.clone(),
-                                objective: goal.objective.clone(),
-                                state: goal.state,
-                                continuation: goal.continuation.clone(),
-                                created_at_ms: recovered.created_at_ms,
-                                updated_at_ms: 3,
-                            };
-                            super::super::TerminalResult::Goal(Box::new((
-                                goal,
-                                crate::goal::ContinuationDecision::Complete,
-                                record,
-                            )))
-                        },
-                    }),
-                    ..Default::default()
-                },
-            ))
-        })?;
-        assert!(owner.load_active_task(&session.id)?.is_none());
-        assert!(matches!(
-            owner.terminal_disposition(&session.id, "goal-completion")?,
-            Some(super::super::TerminalDisposition::Committed { .. })
-        ));
+        let controller = crate::task::SessionTaskController::new(admission)?;
+        controller.change(
+            &mut owner,
+            Some(&recovered.revision),
+            crate::task::TaskChange::Resume,
+            3,
+        )?;
+        let resumed = owner
+            .load_active_task(&session.id)?
+            .context("resumed goal was lost")?;
+        assert_eq!(resumed.id, recovered.id);
+        assert_eq!(resumed.status(), crate::task::TaskStatus::Running);
         Ok(())
     }
 }

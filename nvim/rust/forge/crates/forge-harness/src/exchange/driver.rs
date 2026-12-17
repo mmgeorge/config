@@ -287,17 +287,6 @@ impl ExchangeDriver {
         let mut continuing_event_phase = false;
         let mut event_budget = OWNER_INTAKE_BUDGET;
         let mut command_at_step_entry = false;
-        let recovered = (|| -> Result<()> {
-            let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis()
-                .try_into()?;
-            services.tasks.recover_terminal_requests(&mut store, now_ms)
-        })();
-        if let Err(error) = recovered {
-            self.startup_fail(services, "Recover owner state", &error);
-        }
         if let Err(error) = services
             .checks
             .install_owner(check_sender, services.publications.clone())

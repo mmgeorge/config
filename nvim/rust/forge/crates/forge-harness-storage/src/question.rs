@@ -134,6 +134,22 @@ pub fn stopped_sources(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Find question sources that were still open when the replacement owner attached.
+pub fn detached_sources(
+    connection: &Connection,
+    session: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT DISTINCT exchange.id FROM exchange
+         JOIN question ON question.exchange_id = exchange.id
+         WHERE exchange.session_id = ?1 AND exchange.closed_at_ms IS NULL
+           AND question.delivery IS NOT NULL",
+    )?;
+    Ok(statement
+        .query_map([session], |row| read_id(row, 0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Read current operational questions, optionally constrained to one local exchange.
 pub fn records(
     connection: &Connection,
@@ -317,18 +333,6 @@ pub fn settle(connection: &Connection, session_id: &str, question: &QuestionReco
         &question.id,
         question.content.revision,
         &resolution,
-    )
-}
-
-/// Retire only pending questions and the interaction gate of an abandoned exchange.
-pub fn retire_detached_for_exchange(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-) -> Result<()> {
-    retire_for_exchange(
-        connection,
-        owner,
-        "The exchange was interrupted when its session owner stopped.",
     )
 }
 

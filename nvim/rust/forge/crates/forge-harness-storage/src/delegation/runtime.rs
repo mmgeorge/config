@@ -240,20 +240,6 @@ pub fn clear_cleanup(
 
     Ok(())
 }
-/// List the independent runtime identities held by one root.
-pub fn managed_child_ids(connection: &Connection, root_session_id: &str) -> Result<Vec<String>> {
-    let root_active: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1 AND deleted = 0)",
-        [root_session_id],
-        |row| row.get(0),
-    )?;
-    if !root_active {
-        return Ok(Vec::new());
-    }
-    let mut child = session::record::subagent_tree(connection, root_session_id)?;
-    child.sort_unstable();
-    Ok(child)
-}
 
 pub fn managed_agent_headers<Agent>(
     connection: &Connection,

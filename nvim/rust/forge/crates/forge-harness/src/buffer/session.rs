@@ -1577,6 +1577,12 @@ impl SessionPresentation {
         })
     }
 
+    pub(crate) fn retracted_exchange_mut(&mut self, exchange_id: &str) -> Option<&mut Exchange> {
+        self.retracted_exchange
+            .as_deref_mut()
+            .filter(|exchange| exchange.id == exchange_id)
+    }
+
     /// Borrow the latest root exchange available to the current owner.
     pub(crate) fn latest_resident_exchange(&self) -> Option<&Exchange> {
         self.timeline.latest_root_exchange()

@@ -101,6 +101,7 @@ impl SqliteStore {
     }
 
     /// Read the original owners of commands that still require a disposition.
+    #[cfg(test)]
     pub(crate) fn pending_terminal_requests(
         &self,
         session: &str,

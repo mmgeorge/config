@@ -13,7 +13,7 @@ return {
     cmd = {
       "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision",
       "ForgeWorktreeOpen",
-      "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgeHistoryClear", "ForgePermissions", "ForgeStartupLog",
+      "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgeHistoryClear", "ForgePrune", "ForgePermissions", "ForgeStartupLog",
       "ForgeInline", "ForgeAsk",
       "ForgeGitConfigCacheReset",
       "ForgeCache",
@@ -184,6 +184,9 @@ return {
       vim.api.nvim_create_user_command("ForgeHistoryClear", function()
         require("forge.client").history_clear()
       end, { desc = "Stop Forge and delete local Harness, prompt, and Background history" })
+      vim.api.nvim_create_user_command("ForgePrune", function()
+        require("forge.client").prune_history()
+      end, { desc = "Reclaim unreachable local Harness history while Forge is idle" })
       vim.api.nvim_create_user_command("ForgeHarnessLog", function(command)
         local active = require("forge.session").harness.session
         if not active then

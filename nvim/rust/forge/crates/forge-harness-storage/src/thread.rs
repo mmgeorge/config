@@ -669,7 +669,7 @@ pub fn thread_exchange_select(
                         CASE WHEN {change_context} THEN json_extract(entry.opening_generated_input_json, '$.context.excerpt')
                              ELSE entry.opening_text END
                     END,
-                    {steers}, entry.state, entry.close_intent_json,
+                    {steers}, entry.state,
                     coalesce(entry.close_cause = 'stopped', 0)
              FROM boundary JOIN exchange AS entry ON entry.session_id = ?1
                 AND {membership}
@@ -703,23 +703,11 @@ pub fn thread_exchange_select(
                     .map(|(_, state)| state);
                 let StateCode(mut state) = row.get::<_, StateCode<ExchangeState>>(10)?;
                 if unfinished && detached {
-                    let intent: Option<String> = row.get(11)?;
-                    let intent = intent
-                        .as_deref()
-                        .map(serde_json::from_str)
-                        .transpose()
-                        .map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                11,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?;
-                    state = crate::exchange::lifecycle::ExchangeCloseIntent::detached_outcome(
-                        intent,
-                        row.get(12)?,
-                    )
-                    .state();
+                    state = if row.get(11)? {
+                        ExchangeState::Cancelled
+                    } else {
+                        ExchangeState::Interrupted
+                    };
                 }
                 let prompt: Option<String> = row.get(3)?;
                 let opening_text: Option<String> = row.get(8)?;

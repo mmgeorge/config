@@ -9,7 +9,7 @@ use super::{CheckOwner, CheckRunState, CheckState, ExchangeOwner, FINDING, INVOC
 use crate::{
     artifact::{
         ReferenceScope,
-        record::{ArtifactId, artifact_get, artifact_put, reference_list},
+        record::{ArtifactId, artifact_get, reference_list},
     },
     exchange_summary::record::CompletedExchangeSummary,
     objects::ObjectStore,
@@ -311,97 +311,6 @@ pub fn apply_summary(
     Ok(())
 }
 
-/// Close this exchange's unfinished check rows after acquiring a replacement owner.
-pub fn interrupt_detached_for_exchange(
-    connection: &Connection,
-    objects: &ObjectStore,
-    exchange: ExchangeOwner<'_>,
-    stopped: bool,
-    now_ms: i64,
-) -> Result<()> {
-    if stopped {
-        use crate::pending_messages::{self, PendingPayload};
-        for message in pending_messages::load_for_recipient(connection, exchange.session_id)? {
-            let payload @ PendingPayload::Provider(_) = message.decode()? else {
-                continue;
-            };
-            let (input, _) = payload.into_input_and_source()?;
-            if input
-                .turn()
-                .check_results()
-                .any(|result| result.exchange_id == exchange.exchange_id)
-            {
-                pending_messages::remove(connection, exchange.session_id, &message.id)?;
-            }
-        }
-    }
-    for run in outstanding(connection, exchange)? {
-        interrupt_detached(
-            connection,
-            objects,
-            CheckOwner {
-                exchange,
-                check_id: &run.id,
-            },
-            now_ms,
-        )?;
-    }
-    Ok(())
-}
-
-/// Preserve committed findings when an admitted check loses its collection worker.
-pub fn interrupt_detached(
-    connection: &Connection,
-    objects: &ObjectStore,
-    owner: CheckOwner<'_>,
-    finished_at_ms: i64,
-) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "check recovery requires a transaction"
-    );
-    let saved = current(connection, owner)?.context("recover a check with no admitted row")?;
-    if saved.result.is_some() {
-        return Ok(());
-    }
-    let mut run = stored_run(connection, objects, owner.check_id)?;
-    ensure!(
-        run.id == owner.check_id
-            && run.owner.session_id() == owner.exchange.session_id
-            && run.owner.exchange_id() == Some(owner.exchange.exchange_id),
-        "recovered check evidence belongs to another execution"
-    );
-    ensure!(
-        run.completed_at_ms.is_none(),
-        "unfinished check has a completed invocation"
-    );
-    run.interrupt();
-    run.completed_at_ms = Some(finished_at_ms);
-    if let Some(event) = run.lifecycle.last_mut() {
-        event.created_at_ms = finished_at_ms;
-    }
-    for command in &mut run.commands {
-        if matches!(command.state, CheckState::Pending | CheckState::Running) {
-            command.state = CheckState::Interrupted;
-            command.completed_at_ms = Some(finished_at_ms);
-        }
-    }
-    let artifact = artifact_put(connection, objects, &forge_protocol::codec::to_vec(&run)?)?;
-    owner.finish(
-        connection,
-        finished_at_ms,
-        CheckState::Interrupted,
-        saved.exit_code,
-        Some(&forge_exchange::checks::facts::CheckRunFacts::capture(&run)),
-        artifact.id,
-    )?;
-    connection.execute(
-        "DELETE FROM artifact_reference WHERE owner_kind = 'check' AND owner_id = ?1 AND role = ?2",
-        params![owner.check_id, FINDING],
-    )?;
-    Ok(())
-}
-
 /// Reconstruct an admitted check and its collected command findings.
 pub(super) fn stored_run(
     connection: &Connection,
@@ -510,7 +419,7 @@ mod tests {
         admit(&transaction, check("first"), 20, "format")?;
         admit(&transaction, check("earliest"), 10, "compile")?;
         let run = check_run("earliest", CheckState::Interrupted, Some(21));
-        let artifact = artifact_put(
+        let artifact = crate::artifact::record::artifact_put(
             &transaction,
             &objects,
             &forge_protocol::codec::to_vec(&run)?,
@@ -556,65 +465,6 @@ mod tests {
                 exit_code: None,
                 result: Some(result),
             })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn interrupted_collection_saves_a_display_result_without_delivery_authority() -> Result<()> {
-        let mut connection = database()?;
-        let directory = tempfile::tempdir()?;
-        let objects = crate::objects::open(directory.path())?;
-        let transaction = connection.transaction()?;
-        let owner = check("collecting");
-        admit(&transaction, owner, 10, "lint")?;
-        start(&transaction, owner, 10)?;
-        collect(&transaction, owner, 11, Some(1))?;
-        let mut admitted = check_run(owner.check_id, CheckState::Running, None);
-        let command = forge_exchange::test_support::command_check("lint");
-        let mut next = command.clone();
-        next.id = "tests".into();
-        admitted.commands.extend([command.clone(), next]);
-        reference_put(
-            &transaction,
-            &objects,
-            ReferenceScope {
-                owner_kind: "check",
-                owner_id: owner.check_id,
-                role: INVOCATION,
-            },
-            0,
-            None,
-            &forge_protocol::codec::to_vec(&admitted)?,
-        )?;
-        record_tool_receipt(&transaction, &objects, owner)?;
-
-        let mut failed = command;
-        failed.state = CheckState::Failed;
-        failed.completed_at_ms = Some(11);
-        failed.exit_code = Some(1);
-        super::super::runtime::write_finding(&transaction, &objects, owner.check_id, 0, &failed)?;
-
-        interrupt_detached(&transaction, &objects, owner, 20)?;
-        interrupt_detached(&transaction, &objects, owner, 21)?;
-        transaction.commit()?;
-
-        let saved = current(&connection, owner)?.context("missing recovered check")?;
-        let result = saved
-            .load_result(&connection, &objects, EXCHANGE)?
-            .context("missing interrupted result")?;
-        assert_eq!(result.state, CheckState::Interrupted);
-        assert_eq!(result.completed_at_ms, Some(20));
-        assert_eq!(result.commands[0].state, CheckState::Failed);
-        assert_eq!(result.commands[0].completed_at_ms, Some(11));
-        assert_eq!(result.commands[0].exit_code, Some(1));
-        assert_eq!(result.commands[1].state, CheckState::Interrupted);
-        assert_eq!(result.commands[1].completed_at_ms, Some(20));
-        assert_eq!(saved.exit_code, Some(1));
-        assert_eq!(saved.collected_at_ms, Some(11));
-        assert!(
-            crate::pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?
-                .is_empty()
         );
         Ok(())
     }
@@ -709,7 +559,7 @@ mod tests {
         }
     }
 
-    /// Place a check at the lifecycle point exercised by a recovery case.
+    /// Place a check at the lifecycle point under test.
     fn check_run(id: &str, state: CheckState, completed_at_ms: Option<i64>) -> CheckRun {
         CheckRun {
             state,

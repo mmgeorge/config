@@ -1,7 +1,10 @@
 use crate::error::Result;
 use rusqlite::{Connection, params};
 
-use super::graph::retained_history;
+use super::{graph::retained_history, prune_history};
+use crate::storage::SqliteStore;
+use forge_harness_storage::retention::sweep;
+use forge_harness_storage::session::metadata::tombstones;
 use crate::{
     provider::ProviderInput,
     storage::event_store::{
@@ -38,8 +41,8 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     transaction.commit()?;
     store.mark_event_session_deleted("source", 4)?;
     store.mark_event_session_deleted("child", 5)?;
-    store.sweep_event_session_deletions([("source".into(), || {
-        crate::error::bail!("reachable source must keep its files")
+    sweep_candidates(&mut store, [("source".into(), || {
+        forge_harness_storage::bail!("reachable source must keep its files")
     })])?;
     let transaction = store.connection.transaction()?;
     let retained = retained_history(&transaction, &["source".into()].into())?;
@@ -51,9 +54,8 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
 
     store.mark_event_session_deleted("grandchild", 6)?;
     assert!(
-        store
-            .sweep_event_session_deletions([("grandchild".into(), || {
-                crate::error::bail!("interrupted file cleanup")
+        sweep_candidates(&mut store, [("grandchild".into(), || {
+                forge_harness_storage::bail!("interrupted file cleanup")
             })])
             .is_err()
     );
@@ -61,17 +63,17 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
 
     let mut reopened = crate::storage::SqliteStore::open(root.path())?;
     assert_eq!(
-        reopened.event_session_tombstones()?,
+        tombstones(&reopened.connection)?,
         ["child", "grandchild", "source"]
     );
-    reopened.sweep_event_session_deletions([("grandchild".into(), || Ok(()))])?;
-    assert_eq!(reopened.event_session_tombstones()?, ["child", "source"]);
-    reopened.sweep_event_session_deletions(
+    sweep_candidates(&mut reopened, [("grandchild".into(), || Ok(()))])?;
+    assert_eq!(tombstones(&reopened.connection)?, ["child", "source"]);
+    sweep_candidates(&mut reopened,
         ["child", "source"]
             .into_iter()
             .map(|id| (id.to_owned(), || Ok(()))),
     )?;
-    assert!(reopened.event_session_tombstones()?.is_empty());
+    assert!(tombstones(&reopened.connection)?.is_empty());
     let exists: bool = reopened.connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM exchange WHERE opening_text = 'abc')",
         [],
@@ -143,29 +145,25 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
     fs::remove_file(&clipped_rendered)?;
     fs::create_dir(&clipped_rendered)?;
 
-    {
-        let _owner = store.acquire_runtime_lock("source")?;
-        store.mark_event_session_deleted("source", 4)?;
-        let error = store
-            .sweep_event_session_deletions([("source".into(), || Ok(()))])
-            .unwrap_err();
-        assert!(
-            crate::storage::distinct_cause_message(&error)
-                .contains("submitted revision artifact is not a regular file")
-        );
-    }
+    store.mark_event_session_deleted("source", 4)?;
+    drop(files);
+    drop(store);
+    let error = prune_history(root.path()).unwrap_err();
+    assert!(
+        crate::storage::distinct_cause_message(&error)
+            .contains("submitted revision artifact is not a regular file")
+    );
     assert!(!clipped_json.exists());
     assert!(clipped_navigation.is_file());
-    assert_eq!(store.event_session_tombstones()?, ["source"]);
+    let store = SqliteStore::open(root.path())?;
+    assert_eq!(tombstones(&store.connection)?, ["source"]);
     drop(store);
 
     fs::remove_dir(&clipped_rendered)?;
     fs::write(&clipped_rendered, rendered)?;
-    let mut reopened = crate::storage::SqliteStore::open(root.path())?;
-    let _owner = reopened.acquire_runtime_lock("source")?;
-    reopened.sweep_event_session_deletions([("source".into(), || {
-        crate::error::bail!("a surviving fork still holds the source's files")
-    })])?;
+    prune_history(root.path())?.expect("unowned fixture");
+    let reopened = SqliteStore::open(root.path())?;
+    let files = reopened.event_plan_files()?;
     for path in [clipped_json, clipped_rendered, clipped_navigation] {
         assert!(!path.exists(), "{} was not reclaimed", path.display());
     }
@@ -193,6 +191,19 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
         serde_json::from_str::<std::collections::BTreeMap<u32, u32>>(&revisions)?,
         std::collections::BTreeMap::from([(1, 1), (3, 3)])
     );
+    Ok(())
+}
+
+fn sweep_candidates<Cleanup: FnOnce() -> forge_harness_storage::Result<()>>(
+    store: &mut SqliteStore,
+    candidates: impl IntoIterator<Item = (String, Cleanup)>,
+) -> Result<()> {
+    sweep::sweep(
+        &mut store.connection,
+        candidates,
+        super::graph::task_checkpoints,
+        |_, _, _| Ok(false),
+    )?;
     Ok(())
 }
 

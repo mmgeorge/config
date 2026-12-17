@@ -278,26 +278,3 @@ pub fn active(connection: &Connection, session_id: &str, id: &str) -> Result<boo
     )?;
     Ok(active)
 }
-
-/// Seed the admission projection before overlaying required question waits.
-pub fn active_exchanges(
-    connection: &Connection,
-    session_id: &str,
-) -> Result<std::collections::HashMap<String, bool>> {
-    let mut statement = connection.prepare(
-        "SELECT id FROM exchange WHERE session_id = ?1 AND state IN (?2, ?3, ?4)
-               AND history_disposition = 0 AND retracted_at_ms IS NULL",
-    )?;
-    let owned = statement
-        .query_map(
-            rusqlite::params![
-                session_id,
-                StateCode(ExchangeState::Queued),
-                StateCode(ExchangeState::Running),
-                StateCode(ExchangeState::Finalizing)
-            ],
-            |row| Ok((crate::identity::read_id(row, 0)?, false)),
-        )?
-        .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
-    Ok(owned)
-}

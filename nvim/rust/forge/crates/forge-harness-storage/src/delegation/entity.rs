@@ -1,9 +1,9 @@
 //! Settle child results and queue their prepared provider input together.
 
-use super::{decode_source, source_code};
+use super::source_code;
 use crate::ensure;
 use crate::{Context, Result};
-use forge_provider_api::forge::{AgentResult, ROOT_AGENT_PATH, TurnInput};
+use forge_provider_api::forge::{AgentResult, TurnInput};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::pending_messages::{PendingMessage, enqueue};
@@ -179,90 +179,7 @@ pub fn prepare_assignment_close(
     Ok(AssignmentClose::Prepared(Some(pending)))
 }
 
-/// Retain a detached child result and queue its report after closing its original exchange.
-pub fn publish_recovered_assignment(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    outcome: ExchangeOutcome,
-    completed_at_ms: i64,
-) -> Result<()> {
-    let state = outcome.state();
-    let assignment = connection
-        .query_row(
-            "SELECT child.name, work.assignment_error, work.assignment_cancelled_by,
-                    parent.close_cause, work.close_diagnostic
-             FROM exchange AS work
-             JOIN exchange AS parent ON parent.id = work.assigning_exchange_id
-             JOIN session AS child ON child.id = work.session_id
-             WHERE work.id = ?1 AND work.session_id = ?2",
-            params![row_id(owner.exchange_id)?, owner.session_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((name, saved_error, saved_cancellation, parent_close_cause, finalization_error)) =
-        assignment
-    else {
-        return Ok(());
-    };
-    let cancelled_by = saved_cancellation
-        .as_deref()
-        .map(decode_source)
-        .transpose()?
-        .or((state == ExchangeState::Cancelled
-            && parent_close_cause.as_deref() == Some("stopped"))
-        .then_some(AgentSource::User));
-    let error = saved_error.or_else(|| match state {
-        ExchangeState::Interrupted => Some("Runtime restarted before the child completed".into()),
-        ExchangeState::Cancelled => cancelled_by.map(|source| source.cancellation_reason().into()),
-        ExchangeState::Failed | ExchangeState::Complete => None,
-        ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing => {
-            unreachable!()
-        }
-    });
-    let response = if state == ExchangeState::Complete {
-        response(connection, owner)?
-    } else {
-        None
-    };
-    let (recipient, assigning_exchange_id) = record_evidence(
-        connection,
-        owner,
-        Some(completed_at_ms),
-        error.as_deref(),
-        cancelled_by,
-    )?
-    .context("managed recovery has no matching closed exchange")?;
-    enqueue_report(
-        connection,
-        owner.exchange_id,
-        recipient,
-        assigning_exchange_id,
-        AgentResult {
-            agent: format!("{ROOT_AGENT_PATH}/{name}"),
-            task_id: owner.exchange_id.to_owned(),
-            status: result_status(outcome).to_owned(),
-            response,
-            error: assignment_diagnostic(
-                state,
-                error.as_deref(),
-                cancelled_by,
-                parent_close_cause.as_deref() == Some("stopped"),
-                finalization_error.as_deref(),
-            ),
-        },
-    )?;
-    Ok(())
-}
-
-/// Present the same assignment evidence on live close and detached recovery.
+/// Present the assignment evidence on close.
 fn assignment_diagnostic(
     state: ExchangeState,
     error: Option<&str>,

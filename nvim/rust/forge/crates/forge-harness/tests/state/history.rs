@@ -9,9 +9,9 @@ use std::fs::{self, OpenOptions};
 use forge_harness::error::Result;
 use forge_harness::{
     session::{HarnessSession, SessionStore},
-    storage::{SqliteStore, objects, reclaim_pending_objects, state},
+    storage::{SqliteStore, objects, prune_history, state},
 };
-use forge_harness_storage::{retention::sweep::OBJECT_RECLAMATION_PENDING, schema::REVISION};
+use forge_harness_storage::{schema::REVISION, session::metadata::tombstones};
 use rusqlite::Connection;
 
 /// Refuse incompatible revisions before decoding session fields and leave their contents intact.
@@ -90,9 +90,9 @@ fn session_lease_survives_failed_claims_and_stale_releases() -> Result<()> {
     Ok(())
 }
 
-/// A committed deletion leaves object reclamation pending until the version becomes idle.
+/// A committed deletion stays logical until explicit pruning owns the version.
 #[test]
-fn deleted_session_requests_reclamation_until_the_idle_sweep_finishes() -> Result<()> {
+fn deleted_session_stays_hidden_until_explicit_prune() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open(root.path())?;
     store.save_session(&session()?)?;
@@ -101,19 +101,26 @@ fn deleted_session_requests_reclamation_until_the_idle_sweep_finishes() -> Resul
         &state::directory(root.path()).join("objects/sha256"),
         &object_id,
     )?;
-    let marker = state::directory(root.path()).join(OBJECT_RECLAMATION_PENDING);
-
     store.delete_session("session")?;
-    assert!(marker.is_file());
+    assert!(store.load_session("session")?.is_none());
     assert!(object.is_file());
-    assert_eq!(reclaim_pending_objects(root.path())?, None);
-    assert!(marker.is_file());
+    assert_eq!(prune_history(root.path())?, None);
     drop(store);
 
-    assert_eq!(reclaim_pending_objects(root.path())?, Some(1));
+    let reopened = SqliteStore::open(root.path())?;
+    assert!(reopened.list_session(None)?.is_empty());
+    let connection = Connection::open(state::database(root.path()))?;
+    assert_eq!(tombstones(&connection)?, ["session"]);
+    drop(connection);
+    drop(reopened);
+    assert!(object.is_file());
+
+    assert_eq!(prune_history(root.path())?, Some(1));
     assert!(!object.try_exists()?);
-    assert!(!marker.try_exists()?);
-    assert_eq!(reclaim_pending_objects(root.path())?, None);
+    let connection = Connection::open(state::database(root.path()))?;
+    assert!(tombstones(&connection)?.is_empty());
+    drop(connection);
+    assert_eq!(prune_history(root.path())?, Some(0));
     Ok(())
 }
 

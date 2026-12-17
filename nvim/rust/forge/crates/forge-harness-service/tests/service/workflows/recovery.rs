@@ -379,8 +379,17 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
             "{preview:?}"
         );
         options.session_id = Some(session.clone());
-        let reopened = host.open_session(3, options).await?;
+        let reopened = host.open_session(3, options.clone()).await?;
         forge_harness::ensure!(reopened.is_success(), "reopen failed");
+        let store = SqliteStore::read_only(std::path::Path::new(&options.data_root))?;
+        let saved = store
+            .load_exchange(&id)?
+            .context("interrupted exchange missing")?;
+        assert!(!saved.is_finished(), "reopen settled the original exchange");
+        assert!(
+            saved.checkpoint_after.is_none(),
+            "reopen captured offline edits"
+        );
         let response = client
             .rpc_response(Some(&session), PrepareRollback::new(id))
             .await?;
@@ -480,19 +489,13 @@ async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
 }
 
 #[tokio::test]
-async fn an_idle_source_cannot_fork_until_its_check_finishes() -> Result<()> {
+async fn an_idle_source_can_fork_with_an_abandoned_check_row() -> Result<()> {
     let providers = crate::MockProvider::default();
     providers.record_turns("claude", "alternate-model")?;
     let mut test = Test::new().provider(providers).await?;
     let exchange = test.chat("Review the change").await?;
     test.wait_idle().await?;
-    let check = test.seed_running_check(&exchange, "review")?;
-    let error = test.fork_to("claude").await.unwrap_err();
-    assert!(
-        format!("{error:#}").contains("checks are running"),
-        "{error:#}"
-    );
-    check.finish()?;
+    test.seed_running_check(&exchange, "review")?;
     test.fork_to("claude").await?;
     test.shutdown().await
 }

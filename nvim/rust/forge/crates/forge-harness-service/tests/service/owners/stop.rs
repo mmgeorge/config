@@ -39,11 +39,9 @@ fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
             forge_harness::bail!("expected one recovered exchange, got {}", exchanges.len())
         };
         assert_eq!(recovered.id, id);
-        assert!(
-            recovered.state() == ExchangeState::Cancelled
-                || recovered.finalization_outcome()
-                    == Some(forge_harness::exchange::ExchangeOutcome::Cancelled)
-        );
+        assert!(recovered.cancellation_requested);
+        let transcript = test.client.transcript(&session).await?;
+        assert!(transcript.contains("Cancelled"), "{transcript}");
         test.shutdown().await
     })
 }

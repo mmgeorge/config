@@ -24,12 +24,6 @@ pub use saved_transcript::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod summary_plan;
 pub use summary_plan::IndexedPlanPatch;
 
-enum HistoryView {
-    Transcript,
-    Recorded,
-    Preview { owned: bool },
-}
-
 /// Local entries and source location for an indexed history document.
 pub(crate) struct DocumentPage {
     pub(crate) entries: Vec<ProjectedEntry>,
@@ -180,7 +174,7 @@ impl SqliteStore {
         heading_display: HeadingDisplay,
     ) -> Result<Option<DocumentPage>> {
         self.read_snapshot(|| {
-            self.collapsed_document(session_id, width, heading_display, HistoryView::Transcript)
+            self.collapsed_document(session_id, width, heading_display)
                 .map(Some)
         })
     }
@@ -298,7 +292,6 @@ impl SqliteStore {
                 display::DisplayReader {
                     connection: &self.connection,
                     objects: &self.objects,
-                    root: &self.data_root,
                 },
                 display::DisplayView {
                     session_id,
@@ -366,7 +359,6 @@ impl SqliteStore {
         session_id: &str,
         width: &WidthProfile,
         heading_display: HeadingDisplay,
-        view: HistoryView,
     ) -> Result<DocumentPage> {
         let inherited_ids = fork_lineage::inherited_exchange_ids(&self.connection, session_id)?;
         let exchanges = display::collapsed_exchanges(
@@ -390,22 +382,6 @@ impl SqliteStore {
                 .into_iter()
                 .map(|(position, entry)| (position, entry, false)),
         );
-        let recorded = match view {
-            HistoryView::Transcript => None,
-            HistoryView::Recorded => Some(true),
-            HistoryView::Preview { owned } => Some(owned),
-        };
-        if let Some(recorded) = recorded
-            && let Some((position, entry)) = display::unfinished_preview(
-                &self.connection,
-                session_id,
-                width,
-                heading_display,
-                recorded,
-            )?
-        {
-            rows.push((position, entry, true));
-        }
         rows.sort_unstable_by_key(|(position, ..)| *position);
         let mut entries = Vec::with_capacity(rows.len());
         for (position, mut entry, exchange) in rows {
@@ -439,15 +415,7 @@ impl SqliteStore {
         width: &WidthProfile,
         heading_display: HeadingDisplay,
     ) -> Result<DocumentPage> {
-        let owned = self.session_owner_live(session_id)?;
-        self.read_snapshot(|| {
-            self.collapsed_document(
-                session_id,
-                width,
-                heading_display,
-                HistoryView::Preview { owned },
-            )
-        })
+        self.read_snapshot(|| self.collapsed_document(session_id, width, heading_display))
     }
 
     /// Read a visible document body's bytes on demand.

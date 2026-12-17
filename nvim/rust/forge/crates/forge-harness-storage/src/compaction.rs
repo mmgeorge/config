@@ -647,53 +647,6 @@ fn retain_exchange_observation(
     })
 }
 
-/// Mark outstanding compactions under one detached exchange using saved observation times.
-pub fn unconfirm_detached_exchange(
-    transaction: &Connection,
-    owner: ExchangeOwner<'_>,
-) -> Result<()> {
-    unconfirm_detached(
-        transaction,
-        owner.session_id,
-        Some(row_id(owner.exchange_id)?),
-    )
-}
-
-/// Mark standalone compactions whose session owner exited.
-pub fn unconfirm_detached_session(transaction: &Connection, session_id: &str) -> Result<()> {
-    unconfirm_detached(transaction, session_id, None)
-}
-
-fn unconfirm_detached(
-    transaction: &Connection,
-    session_id: &str,
-    exchange_id: Option<i64>,
-) -> Result<()> {
-    ensure!(
-        !transaction.is_autocommit(),
-        "compaction recovery requires a transaction"
-    );
-    let owner = match exchange_id {
-        Some(_) => "exchange_id = ?2",
-        None => "exchange_id IS ?2 AND exchange_id IS NULL",
-    };
-    let sql = format!(
-        "UPDATE compaction SET state = ?3,
-              completed_at_ms = MAX(observed_at_ms, COALESCE(started_at_ms, observed_at_ms))
-         WHERE session_id = ?1 AND {owner} AND state = ?4",
-    );
-    transaction.execute(
-        &sql,
-        params![
-            session_id,
-            exchange_id,
-            StateCode(CompactionState::Unconfirmed),
-            StateCode(CompactionState::Running)
-        ],
-    )?;
-    Ok(())
-}
-
 /// Read the saved exchange's compaction evidence in observation order.
 pub fn saved_exchange_compactions(
     connection: &Connection,
@@ -818,17 +771,21 @@ fn unconfirmed(compaction: &Compaction, at: i64, standalone: bool) -> Compaction
 pub fn status_root(
     connection: &Connection,
     session_id: &str,
+    owned_exchanges: &[String],
 ) -> Result<Option<(String, ExchangeState)>> {
     Ok(connection
         .query_row(
             "SELECT id, state FROM exchange
              WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL
+               AND (closed_at_ms IS NOT NULL
+                    OR id IN (SELECT CAST(value AS INTEGER) FROM json_each(?4)))
              ORDER BY CASE state WHEN ?2 THEN 2 WHEN ?3 THEN 1 ELSE 0 END DESC,
                       opened_at_ms DESC, id DESC LIMIT 1",
             rusqlite::params![
                 session_id,
                 StateCode(ExchangeState::Running),
-                StateCode(ExchangeState::Finalizing)
+                StateCode(ExchangeState::Finalizing),
+                serde_json::to_string(owned_exchanges)?,
             ],
             |row| {
                 Ok((

@@ -69,73 +69,73 @@ impl ArtifactPath {
     }
 }
 
-impl PlanFileStore {
-    /// Reclaim a submitted revision proven unreachable by deletion's owned history snapshot.
-    /// Keep the revision available if an artifact journal still owns its file state.
-    pub(crate) fn remove_unreachable_submitted_revision(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        revision: u32,
-    ) -> Result<bool> {
-        for identity in [session_id, plan_id] {
-            let path = Path::new(identity);
-            crate::error::ensure!(
-                !identity.contains(['/', '\\', ':'])
-                    && !identity.ends_with(['.', ' '])
-                    && matches!(
-                        path.components().next(),
-                        Some(std::path::Component::Normal(_))
-                    ),
-                "invalid submitted revision owner"
-            );
-        }
-        let directory = self.plan_dir(session_id, plan_id);
-        let mut ancestor = self.state_root.clone();
-        for component in ["plans", session_id, plan_id, "revisions"] {
-            ancestor.push(component);
-            match fs::symlink_metadata(&ancestor) {
-                Ok(metadata) => crate::error::ensure!(
-                    metadata.is_dir() && !crate::storage::layout::is_link(&ancestor)?,
-                    "submitted revision directory is not a plain directory: {}",
-                    ancestor.display()
+/// Reclaim a submitted revision proven unreachable by an owned history snapshot.
+/// Keep the revision available if an artifact journal still owns its file state.
+pub(crate) fn remove_unreachable_submitted_revision(
+    state_root: &Path,
+    session_id: &str,
+    plan_id: &str,
+    revision: u32,
+) -> Result<bool> {
+    for identity in [session_id, plan_id] {
+        let path = Path::new(identity);
+        crate::error::ensure!(
+            !identity.contains(['/', '\\', ':'])
+                && !identity.ends_with(['.', ' '])
+                && matches!(
+                    path.components().next(),
+                    Some(std::path::Component::Normal(_))
                 ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-                Err(error) => {
-                    return Err(error).with_context(|| format!("inspect {}", ancestor.display()));
-                }
-            }
-        }
-        match fs::symlink_metadata(directory.join("artifact-recovery.json")) {
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => {
-                return Err(error).context("inspect submitted revision's artifact journal");
-            }
-        }
-        for extension in ["json", "md", "index.json"] {
-            let path = ArtifactPath::Submitted {
-                revision,
-                extension: extension.into(),
-            }
-            .resolve(&directory)?;
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) => crate::error::ensure!(
-                    metadata.is_file() && !crate::storage::layout::is_link(&path)?,
-                    "submitted revision artifact is not a regular file: {}",
-                    path.display()
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| format!("inspect {}", path.display()));
-                }
-            }
-            fs::remove_file(&path)
-                .with_context(|| format!("reclaim submitted revision {}", path.display()))?;
-        }
-        Ok(true)
+            "invalid submitted revision owner"
+        );
     }
+    let directory = state_root.join("plans").join(session_id).join(plan_id);
+    let mut ancestor = state_root.to_path_buf();
+    for component in ["plans", session_id, plan_id, "revisions"] {
+        ancestor.push(component);
+        match fs::symlink_metadata(&ancestor) {
+            Ok(metadata) => crate::error::ensure!(
+                metadata.is_dir() && !crate::storage::layout::is_link(&ancestor)?,
+                "submitted revision directory is not a plain directory: {}",
+                ancestor.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", ancestor.display()));
+            }
+        }
+    }
+    match fs::symlink_metadata(directory.join("artifact-recovery.json")) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => {
+            return Err(error).context("inspect submitted revision's artifact journal");
+        }
+    }
+    for extension in ["json", "md", "index.json"] {
+        let path = ArtifactPath::Submitted {
+            revision,
+            extension: extension.into(),
+        }
+        .resolve(&directory)?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => crate::error::ensure!(
+                metadata.is_file() && !crate::storage::layout::is_link(&path)?,
+                "submitted revision artifact is not a regular file: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", path.display()));
+            }
+        }
+        fs::remove_file(&path)
+            .with_context(|| format!("reclaim submitted revision {}", path.display()))?;
+    }
+    Ok(true)
+}
 
+impl PlanFileStore {
     /// Journal a live working edit until the matching plan metadata commits.
     pub(crate) fn write_working_mutation_guarded(
         &self,

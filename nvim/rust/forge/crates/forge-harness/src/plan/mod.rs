@@ -61,6 +61,7 @@ use crate::session::{ApprovalMode, continuation::ContinuationBudget};
 pub(crate) mod analysis;
 pub use analysis::PlanCacheCounts;
 mod artifact_recovery;
+pub(crate) use artifact_recovery::remove_unreachable_submitted_revision;
 mod authoring;
 pub(crate) mod capture_store;
 pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label};
@@ -1398,33 +1399,6 @@ impl PlanFileStore {
         Ok(())
     }
 
-    /// Delete physical plan files for one removed Harness session.
-    pub fn delete_session(&self, session_id: &str) -> Result<()> {
-        let session_path = PathBuf::from(session_id);
-        let mut component = session_path.components();
-        crate::error::ensure!(
-            matches!(component.next(), Some(std::path::Component::Normal(_)))
-                && component.next().is_none(),
-            "invalid Harness session identifier"
-        );
-        let directory = self.state_root.join("plans").join(session_id);
-        if directory.exists() {
-            fs::remove_dir_all(&directory).with_context(|| {
-                format!("delete session plan directory {}", directory.display())
-            })?;
-        }
-        let directory = self
-            .state_root
-            .join(authoring::AUTHORING_ROOT)
-            .join(session_id);
-        if directory.exists() {
-            fs::remove_dir_all(&directory).with_context(|| {
-                format!("delete session planning directory {}", directory.display())
-            })?;
-        }
-        Ok(())
-    }
-
     /// Resolve the physical editable path for Neovim PlanReview.
     pub fn working_path(&self, session_id: &str, plan_id: &str) -> PathBuf {
         self.plan_dir(session_id, plan_id).join("working.md")
@@ -1484,6 +1458,39 @@ impl PlanFileStore {
     fn plan_dir(&self, session_id: &str, plan_id: &str) -> PathBuf {
         self.state_root.join("plans").join(session_id).join(plan_id)
     }
+}
+
+/// Remove the plan files of a session proven unreachable by the history sweep.
+pub(crate) fn remove_session_plan_files(state_root: &Path, session_id: &str) -> Result<()> {
+    let mut component = Path::new(session_id).components();
+    crate::error::ensure!(
+        !session_id.contains(['/', '\\', ':'])
+            && !session_id.ends_with(['.', ' '])
+            && matches!(component.next(), Some(std::path::Component::Normal(_)))
+            && component.next().is_none(),
+        "invalid Harness session identifier"
+    );
+    for name in ["plans", authoring::AUTHORING_ROOT] {
+        let parent = state_root.join(name);
+        let directory = parent.join(session_id);
+        for path in [&parent, &directory] {
+            match path.symlink_metadata() {
+                Ok(metadata) => crate::error::ensure!(
+                    metadata.is_dir() && !crate::storage::layout::is_link(path)?,
+                    "session plan path is not a plain directory: {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+            }
+            if path == &directory {
+                fs::remove_dir_all(path).with_context(|| {
+                    format!("delete session plan directory {}", path.display())
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_optional_review_file(path: &Path) -> Result<Option<Vec<u8>>> {

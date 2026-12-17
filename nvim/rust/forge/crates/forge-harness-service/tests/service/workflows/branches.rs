@@ -1,5 +1,5 @@
 use super::*;
-use forge_harness::protocol::configuration::{PermissionChange, SetPermission};
+use forge_harness::protocol::configuration::{ConfigureSession, PermissionChange, SetPermission};
 use forge_harness::protocol::session::{
     ArchiveSession, DeleteSession, ForkSession, ForkTurn, ListForkTurns, NewSessionRequest,
     ResumeSession,
@@ -572,14 +572,22 @@ async fn thread_archive_stops_only_the_validated_status_input() -> Result<()> {
     let result = test
         .client
         .rpc(Some(&test.session), archive("status-change"))
-        .await?;
+        .await
+        .context("archive the active Status change")?;
     assert!(result.archived);
     assert_eq!(
         test.store.list_exchange(&test.session)?[0].state(),
         ExchangeState::Cancelled
     );
-    test.wait_idle().await?;
-    test.shutdown().await
+    // Stop acknowledges before native collection. Configuration waits for that boundary.
+    test.client
+        .rpc(
+            Some(&test.session),
+            ConfigureSession::default().effort("high")?,
+        )
+        .await
+        .context("collect the archived Status exchange before shutdown")?;
+    test.shutdown().await.context("shutdown after archiving")
 }
 
 #[tokio::test]

@@ -166,7 +166,11 @@ async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
 }
 
 async fn exhaust_revision(test: &mut forge_test::Test, plan: &PlanRecord) -> Result<PlanRecord> {
-    for _ in 0..plan.generation.budget.max_consecutive_no_progress {
+    let budget = &plan.generation.budget;
+    for _ in 0..budget
+        .max_turn_count
+        .min(u32::from(budget.max_consecutive_no_progress))
+    {
         test.provider().respond("No changes needed.").await?;
     }
     test.client
@@ -194,7 +198,7 @@ async fn exhaust_revision(test: &mut forge_test::Test, plan: &PlanRecord) -> Res
 
 #[tokio::test]
 async fn abandoned_revision_preserves_the_draft_and_saved_comments() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::Test::new().goal_max_turns(1).await?;
     let plan = submit_plan(&mut test).await?;
     let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
     let working_digest = forge_plan::digest(&std::fs::read(&working)?);
@@ -216,7 +220,7 @@ async fn abandoned_revision_preserves_the_draft_and_saved_comments() -> Result<(
 #[tokio::test]
 async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Result<()> {
     use forge_harness::{exchange::ExchangeOpening, plan::PlanLifecycleKind};
-    let mut test = forge_test::Test::new().await?;
+    let mut test = forge_test::Test::new().goal_max_turns(1).await?;
     let plan = submit_plan(&mut test).await?;
     let rows = test
         .client

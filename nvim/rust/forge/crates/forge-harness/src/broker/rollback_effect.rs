@@ -193,13 +193,13 @@ impl HarnessBroker {
                     .position(|exchange| exchange.id == id)
                     .ok_or(RollbackFailure::StaleAuthority)?;
                 if history[position].disposition() != crate::exchange::HistoryDisposition::Current
-                    || !history[position..]
-                        .iter()
-                        .all(|exchange| exchange.is_finished())
                 {
                     return Err(RollbackFailure::StaleAuthority);
                 }
                 crate::exchange::rollback::require_workspace_checkpoints(&history[position..])?;
+                if !history[position..].iter().all(Exchange::is_finished) {
+                    return Err(RollbackFailure::StaleAuthority);
+                }
                 let exchanges: Vec<_> = history[position..]
                     .iter()
                     .map(|exchange| exchange.id.clone())

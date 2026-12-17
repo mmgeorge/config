@@ -20,7 +20,6 @@ use forge_harness_storage::exchange::lifecycle::{self, write_finalization};
 pub(in crate::storage::event_store) use forge_harness_storage::exchange::lifecycle::{
     retain_observed_elapsed, write_close_cause, write_close_intent,
 };
-pub(in crate::storage::event_store) use lifecycle::write_close;
 
 impl SqliteStore {
     /// Record an accepted Stop and the elapsed time observed by its live owner.
@@ -284,16 +283,6 @@ impl SqliteStore {
         lifecycle::close_resident(connection, exchange)?;
         super::super::usage::commit_resident_usage(connection, exchange)?;
         super::super::exchange_summary::write_resident(connection, exchange)
-    }
-}
-
-impl SqliteStore {
-    /// Read the exchange IDs that own unresolved required questions for this session.
-    pub(in crate::storage) fn event_waiting_exchanges(&self, session: &str) -> Result<Vec<String>> {
-        self.read_snapshot(|| {
-            lifecycle::waiting_exchanges(&self.connection, session)
-                .map_err(crate::HarnessError::from)
-        })
     }
 }
 

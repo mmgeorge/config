@@ -1,53 +1,57 @@
-//! Load a partial exchange at its committed opening and response boundaries.
-use super::exchange::VISIBLE_OPENINGS;
-use crate::Result;
-use crate::state_code::StateCode;
+//! Project retained openings that have no settled exchange result.
+
+use super::exchange::{
+    HAS_VISIBLE_CHILD, OPENING_COLUMNS, OpeningRecord, VISIBLE_OPENINGS, read_opening,
+};
+use crate::{Result, state_code::StateCode};
 use forge_exchange::ExchangeState;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
-/// Pin a visible response in a partial exchange at a turn boundary.
-#[derive(Debug)]
-pub struct SavedResponse {
-    pub stream_id: String,
-    pub text_end_byte: u64,
-    pub at_ms: i64,
-}
-
-/// A visible, unclosed exchange with its last committed clock reading and close evidence.
+/// Retain only the saved facts needed to show a visible unfinished exchange.
 pub struct UnfinishedExchange {
     pub exchange_id: i64,
+    pub opening: OpeningRecord,
     pub state: ExchangeState,
     pub opening_text_end_byte: Option<u64>,
     pub opening_access_label: Option<String>,
-    pub observation: Observation,
+    pub elapsed_ms: Option<u64>,
+    pub tool_success_count: usize,
+    pub tool_denial_count: usize,
+    pub tool_count: usize,
+    pub thinking_has_detail: bool,
 }
 
-/// Decode only the evidence appropriate for a live owner or a detached preview.
-pub enum Observation {
-    Recorded {
-        elapsed_ms: Option<u64>,
-    },
-    Detached {
-        close_intent: Option<String>,
-        stopped: bool,
-    },
-}
-
-/// Select the newest visible unclosed exchange or the exact addressed one.
-pub fn unfinished_exchange(
+/// Read every visible unfinished opening, or just the one explicitly addressed.
+pub fn unfinished_exchanges(
     connection: &Connection,
     session_id: &str,
     exchange_id: Option<i64>,
-    recorded: bool,
-) -> Result<Option<UnfinishedExchange>> {
+) -> Result<Vec<UnfinishedExchange>> {
     let sql = format!(
-        "SELECT owner.id, owner.state,
-                owner.opening_text_end_byte, owner.observed_elapsed_ms, owner.opening_access_label,
-                owner.close_intent_json, coalesce(owner.close_cause = 'stopped', 0)
+        "SELECT {OPENING_COLUMNS}, {HAS_VISIBLE_CHILD} AS has_agents, owner.id,
+                owner.opening_text_end_byte, owner.opening_access_label,
+                coalesce(owner.close_cause = 'stopped', 0) AS stopped,
+                max(owner.observed_elapsed_ms, coalesce((
+                    SELECT sum(observed_duration_ms) FROM turn WHERE exchange_id = owner.id
+                ), 0)) AS elapsed_ms,
+                (SELECT count(*) FROM tool_call WHERE exchange_id = owner.id AND outcome = 0)
+                    AS tool_success_count,
+                (SELECT count(*) FROM tool_call WHERE exchange_id = owner.id AND outcome = 2)
+                    AS tool_denial_count,
+                (SELECT count(*) FROM tool_call WHERE exchange_id = owner.id) AS tool_count,
+                EXISTS(SELECT 1 FROM tool_call WHERE exchange_id = owner.id)
+                 OR EXISTS(SELECT 1 FROM skill_read WHERE exchange_id = owner.id)
+                 OR EXISTS(SELECT 1 FROM instruction_read WHERE exchange_id = owner.id)
+                 OR EXISTS(SELECT 1 FROM exchange_text WHERE exchange_id = owner.id
+                           AND kind IS NOT NULL AND text_end_byte > 0)
+                 OR EXISTS(SELECT 1 FROM steer WHERE exchange_id = owner.id)
+                 OR EXISTS(SELECT 1 FROM compaction WHERE exchange_id = owner.id
+                           AND visible = 1 AND state <> 0)
+                 OR {HAS_VISIBLE_CHILD} AS thinking_has_detail
          FROM exchange AS owner {VISIBLE_OPENINGS}
          AND owner.closed_at_ms IS NULL AND owner.state IN (?2, ?3, ?4)
-         AND (?5 IS NULL OR owner.id = ?5)
-         ORDER BY owner.opened_at_ms DESC, owner.id DESC LIMIT 1"
+         AND {address}",
+        address = if exchange_id.is_some() { "owner.id = ?5" } else { "?5 IS NULL" },
     );
     let mut statement = connection.prepare_cached(&sql)?;
     let mut rows = statement.query(params![
@@ -57,68 +61,35 @@ pub fn unfinished_exchange(
         StateCode(ExchangeState::Finalizing),
         exchange_id,
     ])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let exchange_id = row.get(0)?;
-    let StateCode(state) = row.get::<_, StateCode<ExchangeState>>(1)?;
-
-    Ok(Some(UnfinishedExchange {
-        exchange_id,
-        state,
-        opening_text_end_byte: row
-            .get::<_, Option<i64>>(2)?
-            .map(u64::try_from)
-            .transpose()?,
-        opening_access_label: row.get(4)?,
-        observation: if recorded {
-            Observation::Recorded {
-                elapsed_ms: row.get(3)?,
-            }
-        } else {
-            Observation::Detached {
-                close_intent: row.get(5)?,
-                stopped: row.get(6)?,
-            }
-        },
-    }))
-}
-
-/// Count successes, denials and all calls for the addressed exchange.
-pub fn tool_counts(connection: &Connection, exchange_id: i64) -> Result<(i64, i64, i64)> {
-    let tools = connection.query_row(
-        "SELECT coalesce(sum(outcome = 0), 0), coalesce(sum(outcome = 2), 0), count(*)
-         FROM tool_call WHERE exchange_id = ?1",
-        [exchange_id],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        },
-    )?;
-
-    Ok(tools)
-}
-
-pub fn last_saved_response(
-    connection: &Connection,
-    exchange_id: i64,
-) -> Result<Option<SavedResponse>> {
-    Ok(connection
-        .query_row(
-            "SELECT stream_id, text_end_byte, display_at_ms FROM exchange_text
-         WHERE exchange_id = ?1 AND kind = 1 AND state = 1 AND text_end_byte > 0
-         ORDER BY display_at_ms DESC, id DESC LIMIT 1",
-            [exchange_id],
-            |row| {
-                Ok(SavedResponse {
-                    stream_id: row.get(0)?,
-                    text_end_byte: row.get(1)?,
-                    at_ms: row.get(2)?,
-                })
+    let mut exchanges = Vec::new();
+    while let Some(row) = rows.next()? {
+        exchanges.push(UnfinishedExchange {
+            exchange_id: row.get("id")?,
+            opening: OpeningRecord {
+                session_id: session_id.to_owned(),
+                opened_at_ms: row.get("opened_at_ms")?,
+                opening: read_opening(row)?,
+                opening_stream_id: row.get("opening_stream_id")?,
+                has_agents: row.get("has_agents")?,
+                failure: None,
             },
-        )
-        .optional()?)
+            state: detached_state(row.get("stopped")?),
+            opening_text_end_byte: row.get("opening_text_end_byte")?,
+            opening_access_label: row.get("opening_access_label")?,
+            elapsed_ms: row.get("elapsed_ms")?,
+            tool_success_count: row.get("tool_success_count")?,
+            tool_denial_count: row.get("tool_denial_count")?,
+            tool_count: row.get("tool_count")?,
+            thinking_has_detail: row.get("thinking_has_detail")?,
+        });
+    }
+    Ok(exchanges)
+}
+
+pub(super) fn detached_state(stopped: bool) -> ExchangeState {
+    if stopped {
+        ExchangeState::Cancelled
+    } else {
+        ExchangeState::Interrupted
+    }
 }

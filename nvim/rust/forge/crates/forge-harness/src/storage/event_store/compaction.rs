@@ -5,7 +5,7 @@ use crate::{
     storage::{AutomaticCompactionSource, RetainedCompaction, SqliteStore},
     timeline::SessionEventRecord,
 };
-pub(super) use compaction::{Scope, settle_running, unconfirm_detached_session};
+pub(super) use compaction::{Scope, settle_running};
 use forge_harness_storage::compaction::{self, DisplayFacts};
 use forge_provider_api::{Compaction, TurnAddress};
 

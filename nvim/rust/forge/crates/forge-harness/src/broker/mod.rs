@@ -2420,10 +2420,9 @@ impl ExchangeAdmission {
 #[derive(Default, Serialize)]
 pub(crate) struct BrokerStartupTiming {
     database_open_ms: f64,
-    deletion_recovery_ms: f64,
     session_selected_ms: f64,
     settings_applied_ms: f64,
-    session_recovered_ms: f64,
+    permissions_loaded_ms: f64,
     services_created_ms: f64,
     timeline_loaded_ms: f64,
     presentation_initialized_ms: f64,
@@ -2732,8 +2731,6 @@ impl HarnessBroker {
         )]
         let mut store = SqliteStore::open(&data_root)?;
         startup_timing.database_open_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
-        store.recover_session_deletions()?;
-        startup_timing.deletion_recovery_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         let workspace_kind = runtime.workspace_kind.clone();
         let workspace = match &workspace_kind {
             WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => {
@@ -2981,10 +2978,6 @@ impl HarnessBroker {
         let mut capability = provider_descriptor.capability.clone();
         capability.native_fork = session.native_fork || capability.native_fork;
         capability.native_compact = session.native_compact || capability.native_compact;
-        store.interrupt_detached_execution(&session.id)?;
-        session = store
-            .load_session(&session.id)?
-            .context("session disappeared during recovery")?;
         let task_checkpoint = match session.active_task.as_ref().map(|task| &task.workflow) {
             Some(crate::task::WorkflowSnapshot::Goal { goal }) => goal.observed_checkpoint.as_ref(),
             Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
@@ -3010,7 +3003,7 @@ impl HarnessBroker {
             &store.list_session_agent_exchange_metadata(&session.id, &agent_registry.list())?,
         );
         permission_coordinator.apply_write_scope(&session.id, session.access.write_access);
-        startup_timing.session_recovered_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
+        startup_timing.permissions_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         let agent_coordinator = crate::agent::AgentCoordinator::new(session.id.clone());
         agent_coordinator.set_enabled(shared.desired.subagent_tools.unwrap_or(false));
         agent_coordinator.set_subagent_limit(shared.desired.subagent_limit.unwrap_or_default());
@@ -9917,7 +9910,8 @@ impl HarnessBroker {
         }
         match self.commit_settled_turn_metadata(observation, &address)? {
             crate::storage::SettledTurnMetadata::Unresolved => {}
-            crate::storage::SettledTurnMetadata::Duplicate => {
+            crate::storage::SettledTurnMetadata::Duplicate
+            | crate::storage::SettledTurnMetadata::Retracted => {
                 return Ok(Some(AppliedProviderEvent::None));
             }
             crate::storage::SettledTurnMetadata::Committed {
@@ -9959,6 +9953,23 @@ impl HarnessBroker {
         else {
             return Ok(crate::storage::SettledTurnMetadata::Unresolved);
         };
+        {
+            let mut presentation = self.presentation.lock().map_err(|_| {
+                crate::HarnessError::Poisoned("session presentation lock poisoned")
+            })?;
+            if let Some(exchange) =
+                presentation.retracted_exchange_mut(address.scope.exchange_id.as_str())
+                && exchange.has_turn(address)
+            {
+                exchange.edit(&address.scope)?.apply_metadata(
+                    address,
+                    event,
+                    self.clock.now_ms(),
+                    |exchange, edit| self.store.save_turn_metadata(exchange, edit),
+                )?;
+                return Ok(crate::storage::SettledTurnMetadata::Retracted);
+            }
+        }
         self.store
             .save_settled_turn_metadata(&self.session.id, address, event, self.clock.now_ms())
     }
@@ -12161,7 +12172,8 @@ impl HarnessBroker {
         if let Some(address) = native_turn_address(&observation) {
             match self.commit_settled_turn_metadata(&observation, &address)? {
                 crate::storage::SettledTurnMetadata::Unresolved => {}
-                crate::storage::SettledTurnMetadata::Duplicate => {
+                crate::storage::SettledTurnMetadata::Duplicate
+                | crate::storage::SettledTurnMetadata::Retracted => {
                     return self.idle_observation_events(&observation);
                 }
                 crate::storage::SettledTurnMetadata::Committed {

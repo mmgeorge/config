@@ -18,6 +18,7 @@ pub(crate) use event_store::question as event_questions;
 pub(crate) use event_store::{
     DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,
 };
+pub use event_store::prune_history;
 pub use event_store::{IndexedFileChanges, IndexedPlanPatch};
 pub use event_store::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod history_checkpoint;
@@ -49,8 +50,7 @@ mod question;
 pub(crate) use ownership::{DescendantObligation, DescendantUnsettled};
 pub(crate) type HistoryReader =
     forge_harness_storage::reader::HistoryReader<writer::SessionHistory>;
-mod recovery;
-pub(crate) use recovery::ExchangeCloseIntent;
+pub(crate) use forge_harness_storage::exchange::lifecycle::ExchangeCloseIntent;
 pub mod state;
 mod task;
 mod terminal;
@@ -77,35 +77,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-use forge_harness_storage::retention::sweep::OBJECT_RECLAMATION_PENDING;
-
 /// Parent state already held by the live owner when a child settles.
 pub(crate) struct ResidentAssignmentParent {
     pub(crate) stopped: bool,
     pub(crate) finished: bool,
-}
-
-/// Reclaim unreachable objects after the initialized host releases its state leases.
-/// An active owner or an interrupted pass leaves the request for a later idle shutdown.
-pub fn reclaim_pending_objects(root: &Path) -> Result<Option<u64>> {
-    let pending = state::directory(root).join(OBJECT_RECLAMATION_PENDING);
-    match pending.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("read pending object reclamation marker"),
-        Ok(metadata) => crate::error::ensure!(
-            metadata.is_file() && !layout::is_link(&pending)?,
-            "object reclamation marker is not a plain file"
-        ),
-    }
-    event_store::reclaim_idle_objects(
-        root,
-        || Ok(()),
-        || match fs::remove_file(&pending) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).context("remove completed object reclamation marker"),
-        },
-    )
 }
 
 /// Keeps storage failures explicit at the host boundary, including the configured contention wait.
@@ -863,7 +838,7 @@ impl SessionStore for SqliteStore {
     }
 
     fn delete_session(&mut self, session_id: &str) -> Result<()> {
-        self.delete_session_with(session_id, || Ok(()))
+        self.tombstone_session(session_id)
     }
 }
 

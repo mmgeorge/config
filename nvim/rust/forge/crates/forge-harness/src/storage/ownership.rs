@@ -55,9 +55,7 @@ impl PreparedRollback {
     }
 }
 
-pub(crate) use forge_harness_storage::exchange::rollback::{
-    DescendantObligation, DescendantUnsettled, require_saved_descendants,
-};
+pub(crate) use forge_harness_storage::exchange::rollback::{DescendantObligation, DescendantUnsettled};
 use forge_harness_storage::exchange::rollback::{indexed_checkpoint_owner, indexed_rollback_scope};
 
 impl SqliteStore {

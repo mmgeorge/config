@@ -268,31 +268,16 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
 }
 
 #[tokio::test]
-async fn corrupt_pending_receipt_rejects_prompts_with_the_recovery_cause() -> Result<()> {
+async fn reopening_ignores_an_abandoned_pending_receipt() -> Result<()> {
     let original = Test::new().await?;
     let session = original.session.clone();
     let state = original.state.clone();
     original.shutdown().await?;
     forge_test::storage::seed_malformed_pending_receipt(&state.path().join("data"), &session)?;
-    let mut replacement = Test::new().state(state).resume(session.clone()).await?;
-    let response = replacement
-        .client
-        .rpc_response(
-            Some(&session),
-            forge_harness::protocol::input::SubmitPrompt::identified(
-                "unavailable-input",
-                "keep my draft",
-            )?,
-        )
-        .await?;
-    let error = response
-        .error()
-        .context("corrupt receipt admitted a prompt")?;
-    assert_eq!(error.code, "session_unavailable");
-    let message = &error.message;
-    assert!(
-        message.contains("Recover owner state") && message.contains("malformed JSON"),
-        "{message}"
+    let mut replacement = Test::new().state(state).resume(session).await?;
+    assert_eq!(
+        replacement.chat("Start a new exchange").await?.state(),
+        forge_harness::exchange::ExchangeState::Complete
     );
     replacement.shutdown().await
 }

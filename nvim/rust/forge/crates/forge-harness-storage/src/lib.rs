@@ -35,7 +35,6 @@ pub mod preferences;
 pub mod projection;
 pub mod question;
 pub mod reader;
-pub mod recovery;
 pub mod retention;
 pub mod schema;
 pub mod session;

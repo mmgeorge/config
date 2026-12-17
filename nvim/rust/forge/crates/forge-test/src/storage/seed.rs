@@ -1,15 +1,12 @@
 //! Arrange recovery states in disposable history without running external commands.
 use super::archive;
 use crate::Test;
-use forge_checks::CheckState;
 use forge_harness::exchange::Exchange;
 use forge_harness::{ensure, error::Result};
 use forge_harness_storage::{
     check::{CheckOwner, record},
     exchange::ExchangeOwner,
-    state_code::StateCode,
 };
-use rusqlite::Connection;
 
 impl Test {
     /// Keep a saved fork boundary whose provider-side checkpoint has disappeared.
@@ -25,8 +22,8 @@ impl Test {
         Ok(())
     }
 
-    /// Model a check that outlived its closed exchange and still blocks a handoff.
-    pub fn seed_running_check(&self, exchange: &Exchange, name: &str) -> Result<RunningCheck> {
+    /// Model an unfinished check row with no resident execution.
+    pub fn seed_running_check(&self, exchange: &Exchange, name: &str) -> Result<()> {
         ensure!(exchange.session_id == self.session, "foreign check owner");
         let mut database = archive(&self.state.path().join("data"))?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -41,27 +38,6 @@ impl Test {
         record::admit(&transaction, owner, exchange.created_at_ms, name)?;
         owner.start(&transaction, exchange.created_at_ms)?;
         transaction.commit()?;
-        Ok(RunningCheck { database, id })
-    }
-}
-
-/// Holds the identity of one simulated run until the fixture releases the handoff.
-pub struct RunningCheck {
-    database: Connection,
-    id: String,
-}
-
-impl RunningCheck {
-    pub fn finish(self) -> Result<()> {
-        let changed = self.database.execute(
-            "UPDATE \"check\" SET state = ?1 WHERE id = ?2 AND state = ?3",
-            (
-                StateCode(CheckState::Passed),
-                self.id,
-                StateCode(CheckState::Running),
-            ),
-        )?;
-        ensure!(changed == 1, "the simulated check is no longer running");
         Ok(())
     }
 }

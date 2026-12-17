@@ -7,7 +7,7 @@ use forge_test::storage::WriteFailure;
 
 /// Lose an owner with one child running and another waiting for capacity.
 #[test]
-fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()> {
+fn abandoned_assignments_are_not_delivered_to_the_next_exchange() -> Result<()> {
     let state = TestState::new()?;
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
@@ -43,14 +43,15 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
             .await?;
         let tasks = test.store.list_agent_task(&id)?;
         assert_eq!(tasks.len(), 2);
-        assert!(
-            tasks
-                .iter()
-                .all(|task| task.state == ExchangeState::Interrupted && !task.parent_reported)
-        );
+        assert!(tasks.iter().all(|task| {
+            matches!(
+                task.state,
+                ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing
+            ) && !task.parent_reported
+        }));
         assert_eq!(
             test.store.list_exchange(&id)?[0].state(),
-            ExchangeState::Interrupted
+            ExchangeState::Running
         );
         let reports = |request: forge_provider_api::PromptRequest| {
             request
@@ -62,19 +63,8 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
                 .collect::<Vec<_>>()
         };
         test.chat("Resume the investigation").await?;
-        let first = reports(delivered.try_recv()?);
-        assert_eq!(first.len(), 2);
-        for task in &tasks {
-            assert!(first.iter().any(|report| report.task_id == task.id
-                && report.status == "interrupted"
-                && report.error.is_some()));
-        }
-        assert!(
-            test.store
-                .list_agent_task(&id)?
-                .iter()
-                .all(|task| task.parent_reported)
-        );
+        assert!(reports(delivered.try_recv()?).is_empty());
+        assert_eq!(test.store.list_agent_task(&id)?, tasks);
         test.chat("What else?").await?;
         assert!(reports(delivered.try_recv()?).is_empty());
         test.shutdown().await

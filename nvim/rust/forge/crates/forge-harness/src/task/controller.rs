@@ -48,31 +48,6 @@ pub(crate) struct SessionTaskController {
 }
 
 impl SessionTaskController {
-    /// Lost native evidence cannot authorize an unfinished terminal request after owner restart.
-    pub(crate) fn recover_terminal_requests(
-        &self,
-        store: &mut SqliteStore,
-        now_ms: i64,
-    ) -> Result<()> {
-        let pending = store.pending_terminal_requests(&self.session_id)?;
-        if pending.is_empty() {
-            return Ok(());
-        }
-        if let Some(task) = self.current()?
-            && pending
-                .iter()
-                .any(|(_, owner)| owner.as_deref() == Some(task.id.as_str()))
-            && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
-        {
-            self.change(store, Some(&task.revision), TaskChange::Pause, now_ms)?;
-        }
-        for (id, _) in pending {
-            store.reject_terminal_request(&self.session_id, &id,
-                "owner restarted before terminal settlement; explicit recovery and fresh validation are required")?;
-        }
-        Ok(())
-    }
-
     /// Serialize configuration writes with generation retirement.
     pub(crate) fn configuration_lane(&self) -> Arc<tokio::sync::Mutex<()>> {
         self.admission.configuration_lane()

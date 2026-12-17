@@ -10,6 +10,7 @@ use super::SqliteStore;
 pub(crate) enum SettledTurnMetadata {
     Unresolved,
     Duplicate,
+    Retracted,
     Committed {
         exchange_id: String,
         turn_id: String,

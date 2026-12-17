@@ -27,6 +27,7 @@ use crate::generation::TextGenerationConfig;
 use crate::plan::analysis::PlanCacheCounts;
 use crate::protocol::{RuntimeMethod, validate_root_control};
 use crate::session::{ProviderForkState, SessionOwnerUnavailable, SessionStore};
+#[cfg(test)]
 use crate::storage::SqliteStore;
 use crate::task::command as session_command;
 
@@ -990,15 +991,6 @@ impl SessionRuntime {
                 "Repository generation shutdown also failed: {generation:#}"
             ))),
         }
-    }
-
-    /// Capture the initialized storage root before detached shutdown releases the registry.
-    pub async fn initialized_data_root(&self) -> Option<PathBuf> {
-        self.registry
-            .lock()
-            .await
-            .as_ref()
-            .map(|registry| PathBuf::from(&registry.initialize.data_root))
     }
 
     /// Quiesce every session owner, then release provider runtimes, presentations, and leases.
@@ -3823,18 +3815,8 @@ async fn delete_stopping_session(
         require_idle_deletion(controller)?;
         controller.broker.lock().await.release_lease()?;
     }
-    // Deletion runs plan cleanup inside the history transaction.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "deletion closes the session and cleans up its plan within one transaction"
-    )]
-    let mut store = SqliteStore::open(std::path::Path::new(&registry.initialize.data_root))?;
-    let session = crate::broker::SessionNotFound::require(store.load_session(target)?, target)?;
-    let plans = crate::plan::PlanFileStore::new(
-        std::path::Path::new(&registry.initialize.data_root),
-        &session.workspace,
-    )?;
-    store.delete_session_with(target, || plans.delete_session(target))?;
+    crate::storage::writer::HistoryWriter::lease_for(Path::new(&registry.initialize.data_root))?
+        .delete_session(target)?;
     if let Some(controller) = selected {
         controller.coordinator.execution.close();
         controller.coordinator.control.close();

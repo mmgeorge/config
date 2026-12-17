@@ -2,7 +2,7 @@ use crate::error::{Context, Result};
 use forge_checks::CheckState;
 use forge_exchange::ExchangeState;
 #[test]
-fn recovered_check_setup_can_carry_into_a_new_exchange() -> Result<()> {
+fn detached_exchange_leaves_check_setup_available_without_settlement() -> Result<()> {
     use crate::{checks::CheckSetupState, session::SessionStore};
 
     let directory = tempfile::tempdir()?;
@@ -24,16 +24,15 @@ fn recovered_check_setup_can_carry_into_a_new_exchange() -> Result<()> {
     crate::storage::SqliteStore::write_event_check_setup(&transaction, &exchange)?;
     transaction.commit()?;
     store.lock_session(&exchange.session_id, "replacement")?;
-    store.interrupt_detached_execution(&exchange.session_id)?;
     let state = store.current_exchange_state(&exchange.session_id)?;
     assert_eq!(
         state.follow_up_check_setup(),
         Some((CheckSetupState::Reviewed, exchange.created_at_ms))
     );
     assert!(
-        store
+        !store
             .load_exchange(&exchange.id)?
-            .context("recovered exchange")?
+            .context("detached exchange")?
             .is_finished()
     );
     Ok(())

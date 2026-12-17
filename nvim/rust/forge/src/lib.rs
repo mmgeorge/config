@@ -45,6 +45,12 @@ pub enum Command {
         #[arg(long)]
         data_root: std::path::PathBuf,
     },
+    /// Reclaim unreachable Harness history from the idle current state version.
+    Prune {
+        /// Harness data directory, separate from repository files and permissions.
+        #[arg(long)]
+        data_root: std::path::PathBuf,
+    },
 }
 
 #[inline(never)]
@@ -80,6 +86,15 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 if !report.retained.is_empty() {
                     crate::error::bail!("Some Forge state versions could not be cleared");
                 }
+                Ok(())
+            }
+            Command::Prune { data_root } => {
+                let Some(removed) = forge_harness::storage::prune_history(&data_root)? else {
+                    crate::error::bail!(
+                        "Forge state is in use. Close editors using Harness and run prune again."
+                    );
+                };
+                println!("{}", serde_json::json!({ "removed_objects": removed }));
                 Ok(())
             }
             Command::Mcp => Ok(forge_harness::tools::run_stdio().await?),

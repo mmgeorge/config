@@ -13,7 +13,7 @@ use forge_exchange::{
 use forge_provider_api::{ServiceTier, usage::TokenUsage};
 use rusqlite::{Connection, Row, params};
 
-const OPENING_COLUMNS: &str = "
+pub(super) const OPENING_COLUMNS: &str = "
     owner.session_id, owner.opened_at_ms, owner.opening_kind, owner.opening_input_id,
            owner.opening_task_kind, owner.opening_task_title, owner.opening_stream_id,
            owner.state, owner.close_diagnostic, question.question_set_id,
@@ -22,11 +22,10 @@ const OPENING_COLUMNS: &str = "
                FROM question_message AS answer
                WHERE answer.exchange_id = owner.id AND answer.kind = 2
            ) END AS answered_count";
-/// Find finished children for active exchanges and summaries without outcome counts.
-const HAS_FINISHED_CHILD: &str = "EXISTS(SELECT 1 FROM exchange AS child
+/// Find retained child exchanges for summaries without outcome counts.
+pub(super) const HAS_VISIBLE_CHILD: &str = "EXISTS(SELECT 1 FROM exchange AS child
                   WHERE child.assigning_exchange_id = owner.id
-                    AND child.history_disposition = 0 AND child.retracted_at_ms IS NULL
-                    AND child.state IN (3, 4, 5, 6))";
+                    AND child.history_disposition = 0 AND child.retracted_at_ms IS NULL)";
 pub(super) const VISIBLE_OPENINGS: &str = "
     LEFT JOIN question ON question.id = owner.opening_question_id
     WHERE owner.session_id = ?1 AND owner.history_disposition = 0
@@ -54,39 +53,6 @@ pub struct OpeningRecord {
 pub struct ClosedExchange {
     pub opening: OpeningRecord,
     pub summary: Box<CompletedExchangeSummary>,
-}
-
-/// Validate an open summary against its session and current lifecycle state.
-pub fn visible_opening(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: i64,
-    summary_id: i64,
-    summary_state: ExchangeState,
-) -> Result<Option<OpeningRecord>> {
-    let sql = format!(
-        "SELECT {OPENING_COLUMNS}, {HAS_FINISHED_CHILD} AS has_agents
-         FROM exchange AS owner {VISIBLE_OPENINGS}
-         AND owner.id = ?2 AND owner.closed_at_ms IS NULL"
-    );
-    let mut statement = connection.prepare_cached(&sql)?;
-    let mut rows = statement.query(params![session_id, exchange_id])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let StateCode(state): StateCode<ExchangeState> = row.get("state")?;
-    ensure!(
-        summary_id == exchange_id && summary_state == state,
-        "open exchange summary differs from its owning row"
-    );
-    Ok(Some(OpeningRecord {
-        session_id: session_id.to_owned(),
-        opened_at_ms: row.get("opened_at_ms")?,
-        opening: read_opening(row)?,
-        opening_stream_id: row.get("opening_stream_id")?,
-        has_agents: row.get("has_agents")?,
-        failure: None,
-    }))
 }
 
 /// Read all settled exchanges visible through the requested session and its lineage.
@@ -159,7 +125,7 @@ fn closed_columns() -> String {
     format!(
         "{OPENING_COLUMNS},
          CASE WHEN saved.agent_completed_count IS NOT NULL THEN 1
-              ELSE {HAS_FINISHED_CHILD} END AS has_agents,
+              ELSE {HAS_VISIBLE_CHILD} END AS has_agents,
          saved.*, owner.state AS exchange_outcome,
          owner.baseline_checkpoint_id AS file_checkpoint_before_id,
          owner.closing_checkpoint_id AS file_checkpoint_after_id"
@@ -191,7 +157,7 @@ fn read_exchange(row: &Row<'_>) -> Result<ClosedExchange> {
     })
 }
 
-fn read_opening(row: &Row<'_>) -> Result<Opening> {
+pub(super) fn read_opening(row: &Row<'_>) -> Result<Opening> {
     let StateCode(opening): StateCode<OpeningKind> = row.get("opening_kind")?;
     Ok(match opening {
         OpeningKind::User => match row.get::<_, Option<String>>("question_set_id")? {
@@ -238,7 +204,7 @@ pub struct SavedAgentResult {
 pub fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<SavedAgentResult>> {
     let mut statement = connection.prepare_cached(
         "WITH ranked AS (
-             SELECT child.id, child.session_id, child.state, child.close_diagnostic,
+             SELECT child.id, child.session_id, child.state, child.close_diagnostic, child.close_cause,
                     row_number() OVER (
                         PARTITION BY child.session_id
                         ORDER BY child.opened_at_ms DESC, child.id DESC
@@ -247,7 +213,9 @@ pub fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<Sav
              WHERE child.assigning_exchange_id = ?1 AND child.history_disposition = 0
                AND child.retracted_at_ms IS NULL
          )
-         SELECT child.id, child.session_id, child.state, child.close_diagnostic, session.name, subagent.profile,
+         SELECT child.id, child.session_id, child.state, child.close_diagnostic,
+                coalesce(child.close_cause = 'stopped', 0) AS stopped,
+                session.name, subagent.profile,
                 subagent.model_id, subagent.service_tier, saved.exchange_elapsed_ms,
                 saved.file_provider_changed_count, saved.tool_count, saved.tool_success_count,
                 saved.tool_denial_count, saved.tool_duration_ms, saved.token_input_count,
@@ -268,7 +236,12 @@ pub fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<Sav
                 profile: row.get("profile")?,
                 model_id: row.get("model_id")?,
                 service_tier: row.get::<_, StateCode<ServiceTier>>("service_tier")?.0,
-                state: row.get::<_, StateCode<ExchangeState>>("state")?.0,
+                state: match row.get::<_, StateCode<ExchangeState>>("state")?.0 {
+                    ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing => {
+                        super::open::detached_state(row.get("stopped")?)
+                    }
+                    state => state,
+                },
                 diagnostic: row.get("close_diagnostic")?,
                 elapsed_ms: row.get("exchange_elapsed_ms")?,
                 provider_changed_file_count: row.get("file_provider_changed_count")?,

@@ -10,6 +10,24 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["explicit pruning reports the result from a separate process"] = function()
+  local client = require("forge.client")
+  local notices = notify.capture()
+  local executable = "forge-prune-fixture"
+  stub(require("forge.builder"), "binary_path", function() return executable end)
+  stub(vim.fn, "executable", function(path) return path == executable and 1 or 0 end)
+  stub(vim, "system", function(command, _, complete)
+    eq(command, {
+      executable, "prune", "--data-root", vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
+    })
+    complete({ code = 0, stdout = '{"removed_objects":2}', stderr = "" })
+    return {}
+  end)
+  client.prune_history()
+  wait_until(function() return #notices > 0 end, "prune did not report completion")
+  eq(notices:messages(), { "History pruned. Removed 2 objects." })
+end
+
 ---@param on_request fun(request: { id: integer, method: string, params: table })
 local function mock_host(on_request)
   local client = require("forge.client")

@@ -1,7 +1,7 @@
 //! Read admission facts without hydrating a conversation.
 use crate::Result;
 use crate::{
-    identity::{read_id, read_optional_id},
+    identity::{read_id, read_optional_id, row_id},
     state_code::StateCode,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -9,7 +9,6 @@ use serde::Deserialize;
 #[derive(Default, PartialEq)]
 pub struct CurrentExchangeState {
     pub latest: Option<AdmissionExchange>,
-    pending: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -101,20 +100,19 @@ pub fn latest_exchange_id(connection: &Connection, session_id: &str) -> Result<O
 
     Ok(id)
 }
-/// Identify the next root exchange that needs settlement without loading its history.
-pub fn exchange_id_in_state(
+/// Read the phase of an addressed resident exchange without loading its history.
+pub fn exchange_in_state(
     connection: &Connection,
     session_id: &str,
+    id: &str,
     state: forge_exchange::ExchangeState,
-) -> Result<Option<String>> {
-    Ok(connection
-        .query_row(
-            "SELECT id FROM exchange WHERE session_id = ?1 AND state = ?2
-                 AND retracted_at_ms IS NULL ORDER BY opened_at_ms, id LIMIT 1",
-            params![session_id, StateCode(state)],
-            |row| read_id(row, 0),
-        )
-        .optional()?)
+) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2 AND state = ?3
+                     AND retracted_at_ms IS NULL)",
+        params![session_id, row_id(id)?, StateCode(state)],
+        |row| row.get(0),
+    )?)
 }
 pub fn read_current_exchange_state(
     connection: &Connection,
@@ -140,6 +138,5 @@ pub fn read_current_exchange_state(
             },
         )
         .optional()?;
-    let pending = super::lifecycle::waiting_exchanges(connection, session_id)?.pop();
-    Ok(CurrentExchangeState { latest, pending })
+    Ok(CurrentExchangeState { latest })
 }

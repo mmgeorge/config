@@ -148,8 +148,15 @@ impl SqliteStore {
         session_id: &str,
         state: crate::exchange::ExchangeState,
     ) -> Result<Option<String>> {
-        admission::exchange_id_in_state(&self.connection, session_id, state)
-            .map_err(crate::HarnessError::from)
+        let Some(resident) = self.resident_admission(session_id)? else {
+            return Ok(None);
+        };
+        for id in resident.open_exchange_ids()? {
+            if admission::exchange_in_state(&self.connection, session_id, &id, state)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn pending_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {

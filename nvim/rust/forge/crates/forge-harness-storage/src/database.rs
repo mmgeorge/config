@@ -223,7 +223,7 @@ pub fn retry_while_busy<Value, E: std::error::Error + 'static>(
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Apply one contention and durability policy to every history handle.
-fn connection_open(path: &Path, flags: OpenFlags) -> Result<Connection, rusqlite::Error> {
+pub(crate) fn connection_open(path: &Path, flags: OpenFlags) -> Result<Connection, rusqlite::Error> {
     #[expect(
         clippy::disallowed_methods,
         reason = "this is the one place a history connection is opened"

@@ -117,7 +117,8 @@ fn reclaim_indexed_objects<Workflow: WorkflowObjects>(
     result.map(Some)
 }
 
-fn collect<Workflow: WorkflowObjects>(
+/// Reclaim unreferenced objects under an already-acquired idle state lease.
+pub fn collect<Workflow: WorkflowObjects>(
     lease: &IdleVersion,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<u64> {
@@ -480,7 +481,7 @@ fn hex(value: &str, length: usize) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn plain_database(path: &Path) -> Result<bool> {
+pub(crate) fn plain_database(path: &Path) -> Result<bool> {
     if !plain_file(path)? {
         return Ok(false);
     }

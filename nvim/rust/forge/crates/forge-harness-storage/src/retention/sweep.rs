@@ -1,32 +1,42 @@
-//! Reclaim unreachable sessions while the caller holds their runtime locks.
+//! Reclaim unreachable sessions under an idle state lease.
 use super::{
     graph::{RetainedHistory, retained_history},
     prune::prune_reachable,
 };
 use crate::ensure;
 use crate::{Context, Result};
-use rusqlite::{Connection, TransactionBehavior, params};
-use std::{collections::BTreeSet, fs::OpenOptions, io::ErrorKind, path::Path};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use std::{collections::BTreeSet, fs, io::ErrorKind};
 
-pub const OBJECT_RECLAMATION_PENDING: &str = "object-reclamation.pending";
-
-/// Verify the version directory before opening plan files or creating the marker.
-pub fn validate_directory(version_root: &Path) -> Result<()> {
-    let state_root = version_root
-        .parent()
-        .context("history version has no state directory")?;
+/// Validate the existing current schema without initializing or upgrading history.
+pub fn open_history(lease: &crate::state::IdleVersion) -> Result<Connection> {
+    let path = lease.directory().join(crate::state::HISTORY_DATABASE_NAME);
     ensure!(
-        !crate::layout::is_link(state_root)? && !crate::layout::is_link(version_root)?,
-        "session deletion requires a plain state version directory"
+        super::objects::plain_database(&path)?,
+        "indexed store has no history database"
     );
+    let connection = crate::database::connection_open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    crate::schema::validate_current(&connection)?;
+    Ok(connection)
+}
 
-    Ok(())
+/// Remove a pending marker left by an older host after an explicit prune succeeds.
+pub fn remove_old_reclamation_marker(lease: &crate::state::IdleVersion) -> Result<()> {
+    let marker = lease.directory().join("object-reclamation.pending");
+    match marker.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect old reclamation marker"),
+        Ok(metadata) => ensure!(
+            metadata.is_file() && !crate::layout::is_link(&marker)?,
+            "object reclamation marker is not a plain file"
+        ),
+    }
+    fs::remove_file(&marker).context("remove old reclamation marker")
 }
 
 /// Keep the deletion marker and references intact if any cleanup fails.
 pub fn sweep<Cleanup: FnOnce() -> Result<()>>(
     connection: &mut Connection,
-    version_root: &Path,
     candidates: impl IntoIterator<Item = (String, Cleanup)>,
     task_checkpoints: fn(&str, &mut BTreeSet<String>) -> Result<()>,
     remove_revision: impl Fn(&str, &str, u32) -> Result<bool>,
@@ -66,23 +76,6 @@ pub fn sweep<Cleanup: FnOnce() -> Result<()>>(
         transaction.execute(statement, [&deleting])?;
     }
     prune_reachable(&transaction, &retained)?;
-    let pending = version_root.join(OBJECT_RECLAMATION_PENDING);
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&pending)
-    {
-        Ok(marker) => marker
-            .sync_all()
-            .context("persist pending object reclamation")?,
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            ensure!(
-                pending.symlink_metadata()?.is_file() && !crate::layout::is_link(&pending)?,
-                "object reclamation marker is not a plain file"
-            );
-        }
-        Err(error) => return Err(error).context("record pending object reclamation"),
-    }
     transaction.commit()?;
     Ok(())
 }

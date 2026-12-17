@@ -565,6 +565,17 @@ impl SessionAdmission {
             .keys()
             .any(|owned| excluded != Some(owned.as_str())))
     }
+
+    pub(super) fn open_exchange_ids(&self) -> Result<Vec<String>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?
+            .exchange
+            .keys()
+            .cloned()
+            .collect())
+    }
 }
 
 impl PublishedAdmission {
@@ -642,9 +653,12 @@ impl AdmissionRegistry {
         if let Some(existing) = session.get(session_id).and_then(Weak::upgrade) {
             return Ok(existing);
         }
-        let (snapshot, exchange, runtime, completed_task_source) = store.read_snapshot(|| {
-            let snapshot = store.read_admission(session_id)?;
-            let runtime = store.read_runtime(&snapshot)?;
+        let (snapshot, runtime, completed_task_source) = store.read_snapshot(|| {
+            let mut runtime = store.read_runtime(session_id)?;
+            if let Some(task) = &mut runtime.active_task {
+                super::task::pause_detached_task(task)?;
+            }
+            let snapshot = admission_snapshot(session_id, &runtime, false);
             let completed_task_source = match runtime
                 .active_task
                 .as_ref()
@@ -655,12 +669,7 @@ impl AdmissionRegistry {
                 }
                 _ => None,
             };
-            Ok((
-                snapshot,
-                store.admission_exchange_ids(session_id)?,
-                runtime,
-                completed_task_source,
-            ))
+            Ok((snapshot, runtime, completed_task_source))
         })?;
         let created = Arc::new(SessionAdmission {
             task_mutation: Mutex::new(()),
@@ -668,7 +677,7 @@ impl AdmissionRegistry {
             configuration_uncertain: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(PublishedAdmission {
                 snapshot: Ok(Arc::new(snapshot)),
-                exchange,
+                exchange: HashMap::new(),
                 runtime: Arc::new(runtime),
                 task_generation: 0,
                 plan_artifact_changes: HashMap::new(),
@@ -689,13 +698,7 @@ impl AdmissionRegistry {
         membership: Option<(&str, Option<bool>)>,
         refresh_membership: bool,
     ) -> Result<()> {
-        let session = self
-            .session
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("admission registry lock poisoned"))?
-            .get(session_id)
-            .and_then(Weak::upgrade);
-        let Some(session) = session else {
+        let Some(session) = self.resident(session_id)? else {
             return Ok(());
         };
         let mut current = session
@@ -709,21 +712,31 @@ impl AdmissionRegistry {
             return Ok(());
         }
         let observed = store.read_snapshot(|| {
-            let snapshot = store.read_admission(session_id)?;
-            let runtime = store.read_runtime(&snapshot)?;
-            Ok((
-                snapshot,
-                membership
-                    .map(|(id, _)| store.admission_exchange(session_id, id))
-                    .transpose()?,
-                refresh_membership
-                    .then(|| store.admission_exchange_ids(session_id))
-                    .transpose()?,
-                runtime,
-            ))
+            let mut runtime = store.read_runtime(session_id)?;
+            if runtime.task_payload == current.runtime.task_payload {
+                runtime.active_task = current.runtime.active_task.clone();
+            }
+            let membership = match membership {
+                Some((id, Some(false)))
+                    if !forge_harness_storage::exchange::active(
+                        &store.connection,
+                        session_id,
+                        id,
+                    )? =>
+                {
+                    Some((id, None))
+                }
+                _ => membership,
+            };
+            let retired = if refresh_membership {
+                store.retired_admission_exchanges(session_id, &current.exchange)?
+            } else {
+                Vec::new()
+            };
+            Ok((runtime, retired, membership))
         });
         match observed {
-            Ok((snapshot, committed_membership, refreshed, runtime)) => {
+            Ok((runtime, retired, membership)) => {
                 let previous_id = current
                     .runtime
                     .active_task
@@ -741,6 +754,21 @@ impl AdmissionRegistry {
                     };
                     current.task_generation = generation;
                 }
+                for id in retired {
+                    current.exchange.remove(&id);
+                }
+                if let Some((id, waiting)) = membership {
+                    if let Some(waiting) = waiting {
+                        current.exchange.insert(id.to_owned(), waiting);
+                    } else {
+                        current.exchange.remove(id);
+                    }
+                }
+                let snapshot = admission_snapshot(
+                    session_id,
+                    &runtime,
+                    current.exchange.values().any(|waiting| *waiting),
+                );
                 current.runtime = Arc::new(runtime);
                 let changed = current
                     .snapshot
@@ -748,16 +776,6 @@ impl AdmissionRegistry {
                     .map_or(true, |previous| previous.as_ref() != &snapshot);
                 if changed {
                     current.snapshot = Ok(Arc::new(snapshot));
-                }
-                if let Some(exchange) = refreshed {
-                    current.exchange = exchange;
-                }
-                if let (Some((id, _)), Some(waiting)) = (membership, committed_membership) {
-                    if let Some(waiting) = waiting {
-                        current.exchange.insert(id.to_owned(), waiting);
-                    } else {
-                        current.exchange.remove(id);
-                    }
                 }
                 if changed {
                     session.changed.notify_one();
@@ -771,6 +789,15 @@ impl AdmissionRegistry {
                 Err(snapshot_failure(failure))
             }
         }
+    }
+
+    fn resident(&self, session_id: &str) -> Result<Option<Arc<SessionAdmission>>> {
+        Ok(self
+            .session
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("admission registry lock poisoned"))?
+            .get(session_id)
+            .and_then(Weak::upgrade))
     }
 }
 
@@ -827,14 +854,7 @@ impl SqliteStore {
         &self,
         exchange: &crate::exchange::Exchange,
     ) -> Result<()> {
-        let admission = self
-            .admission
-            .session
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("admission registry lock poisoned"))?
-            .get(&exchange.session_id)
-            .and_then(Weak::upgrade);
-        let Some(admission) = admission else {
+        let Some(admission) = self.resident_admission(&exchange.session_id)? else {
             return Ok(());
         };
         let mut state = admission
@@ -859,17 +879,7 @@ impl SqliteStore {
             None => state.exchange.remove(&exchange.id),
         };
         if previous != waiting {
-            let plan_wait = state.runtime.active_task.as_ref().is_some_and(|task| {
-                let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow else {
-                    return false;
-                };
-                !plan.paused
-                    && (plan.artifact.elicitation.is_some()
-                        || plan
-                            .artifact
-                            .review_questions()
-                            .is_some_and(|questions| questions.has_pending_decisions()))
-            });
+            let plan_wait = plan_waits_for_input(state.runtime.active_task.as_ref());
             let has_elicitation = plan_wait || state.exchange.values().any(|waiting| *waiting);
             if let Ok(snapshot) = &mut state.snapshot {
                 Arc::make_mut(snapshot).has_elicitation = has_elicitation;
@@ -879,8 +889,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn read_runtime(&self, snapshot: &AdmissionSnapshot) -> Result<RuntimeSnapshot> {
-        let session_id = &snapshot.session.id;
+    fn read_runtime(&self, session_id: &str) -> Result<RuntimeSnapshot> {
         let task_payload = Self::event_task_payload(&self.connection, session_id)?;
         let active_task: Option<crate::task::Task> = task_payload
             .as_deref()
@@ -912,6 +921,13 @@ impl SqliteStore {
         self.admission.bind(self, session_id)
     }
 
+    pub(in crate::storage) fn resident_admission(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<Arc<SessionAdmission>>> {
+        self.admission.resident(session_id)
+    }
+
     /// Complete a relevant write by publishing its committed projection to the runtime owner.
     /// Call only after the transaction commits. The returned error leaves admission blocked.
     pub(super) fn publish_admission(&self, session_id: &str) -> Result<()> {
@@ -932,63 +948,81 @@ impl SqliteStore {
         self.admission.publish(self, session_id, None, true)
     }
 
-    fn read_admission(&self, session_id: &str) -> Result<AdmissionSnapshot> {
-        let active = self.load_active_task(session_id)?;
-        let mut snapshot: AdmissionSnapshot = {
-            AdmissionSnapshot {
-                session: AdmissionSession {
-                    id: session_id.to_owned(),
-                },
-                task_revision: active.as_ref().map(|task| task.revision.clone()),
-                task: None,
-                has_elicitation: false,
+    fn retired_admission_exchanges(
+        &self,
+        session_id: &str,
+        exchange: &HashMap<String, bool>,
+    ) -> Result<Vec<String>> {
+        let mut retired = Vec::new();
+        for id in exchange.keys() {
+            if !forge_harness_storage::exchange::active(&self.connection, session_id, id)? {
+                retired.push(id.clone());
             }
-        };
-        snapshot.task = active.as_ref().map(|task| AdmissionTask {
+        }
+        Ok(retired)
+    }
+}
+
+fn admission_snapshot(
+    session_id: &str,
+    runtime: &RuntimeSnapshot,
+    exchange_wait: bool,
+) -> AdmissionSnapshot {
+    let active = runtime.active_task.as_ref();
+    AdmissionSnapshot {
+        session: AdmissionSession {
+            id: session_id.to_owned(),
+        },
+        task_revision: active.map(|task| task.revision.clone()),
+        task: active.map(|task| AdmissionTask {
             id: task.revision.as_str().into(),
             status: task.status(),
-        });
-        let plan_wait = active.as_ref().is_some_and(|task| match &task.workflow {
-            crate::task::WorkflowSnapshot::Plan { plan } => {
-                !plan.paused
-                    && (plan
-                        .artifact
-                        .review_questions()
-                        .is_some_and(|questions| questions.has_pending_decisions())
-                        || plan.artifact.elicitation.is_some())
-            }
-            _ => false,
-        });
-        let exchange_wait: bool = { !self.event_waiting_exchanges(session_id)?.is_empty() };
-        snapshot.has_elicitation = plan_wait || exchange_wait;
-        Ok(snapshot)
-    }
-
-    fn admission_exchange(&self, session_id: &str, id: &str) -> Result<Option<bool>> {
-        if self
-            .event_waiting_exchanges(session_id)?
-            .iter()
-            .any(|waiting| waiting == id)
-        {
-            return Ok(Some(true));
-        }
-        let active = forge_harness_storage::exchange::active(&self.connection, session_id, id)?;
-        Ok(active.then_some(false))
-    }
-
-    fn admission_exchange_ids(&self, session_id: &str) -> Result<HashMap<String, bool>> {
-        let mut owned =
-            forge_harness_storage::exchange::active_exchanges(&self.connection, session_id)?;
-        for waiting in self.event_waiting_exchanges(session_id)? {
-            owned.insert(waiting, true);
-        }
-        Ok(owned)
+        }),
+        has_elicitation: plan_waits_for_input(active) || exchange_wait,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{error::Context, session::SessionStore};
+
+    #[test]
+    fn replacement_admission_excludes_abandoned_exchange_rows() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut exchange = crate::storage::test::running_exchange("abandoned");
+        let session = crate::storage::test::session(&exchange.session_id, ".");
+        {
+            let mut owner = SqliteStore::open(root.path())?;
+            owner.save_session(&session)?;
+            owner.lock_session(&session.id, "owner")?;
+            let admission = owner.session_admission(&session.id)?;
+            owner.save_allocated_exchange_opening(&mut exchange, None, None)?;
+            assert!(admission.owns_exchange(&exchange.id)?);
+        }
+        let mut replacement = SqliteStore::open(root.path())?;
+        replacement.lock_session(&session.id, "replacement")?;
+        let admission = replacement.session_admission(&session.id)?;
+        assert!(!admission.has_open_exchange(None)?);
+        assert!(
+            replacement
+                .exchange_id_in_state(&session.id, ExchangeState::Running)?
+                .is_none()
+        );
+        assert_eq!(
+            replacement
+                .load_exchange(&exchange.id)?
+                .context("abandoned exchange disappeared")?
+                .state(),
+            ExchangeState::Running,
+        );
+        let mut next = crate::storage::test::running_exchange("current");
+        replacement.save_allocated_exchange_opening(&mut next, None, None)?;
+        replacement.refresh_admission_membership(&session.id)?;
+        assert!(!admission.owns_exchange(&exchange.id)?);
+        assert!(admission.owns_exchange(&next.id)?);
+        Ok(())
+    }
 
     #[test]
     fn cached_admission_failure_keeps_its_original_harness_error() {

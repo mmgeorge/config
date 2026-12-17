@@ -2499,7 +2499,7 @@ mod tests {
 
     /// Recover an admitted opening when its owner exits before requesting the native turn.
     #[tokio::test]
-    async fn indexed_opening_before_turn_request_settles_at_restore() -> Result<()> {
+    async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Result<()> {
         use crate::input::{
             InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
             InputRoute,
@@ -2624,16 +2624,14 @@ mod tests {
         };
         assert_eq!(opening.id, exchange);
         assert_eq!(opening.prompt, text);
-        assert_eq!(opening.state(), ExchangeState::Interrupted);
-        let (cause, closed_at_ms, intent): (String, i64, Option<String>) = connection.query_row(
+        let (cause, closed_at_ms, intent): (Option<String>, Option<i64>, Option<String>) = connection.query_row(
             "SELECT close_cause, closed_at_ms, close_intent_json FROM exchange
              WHERE session_id = ?1 AND id = ?2",
             (&session, &exchange),
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(cause, "owner_lost");
-        assert_eq!(opening.completed_at_ms(), Some(closed_at_ms));
-        assert!(intent.is_none());
+        assert_eq!((cause, closed_at_ms, intent), (None, None, None));
+        assert!(opening.completed_at_ms().is_none());
         assert_eq!(turn_count()?, 0);
         let queue = recovered.observer().input.snapshot()?;
         assert!(

@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use crate::error::{Context, Result};
 use forge_buffer::{
     identity::{BlockId, FoldId, TargetId},
+    node::{NodeKind, NodeLifecycle},
     width::WidthProfile,
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -81,6 +82,75 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
                 .is_none()
         );
     }
+    Ok(())
+}
+
+/// Saved views do not turn abandoned work into committed results when an owner attaches.
+#[test]
+fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
+    let (history, mut writer) = saved_history()?;
+    writer.connection.execute_batch(
+        r#"INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
+                  close_cause, close_intent_json)
+           VALUES (12, 'session', 1, 8, 0, NULL, '{"outcome":"complete","occurred_at_ms":9}'),
+                  (13, 'session', 1, 14, 0, 'stopped', NULL),
+                  (14, 'session', 0, 15, 0, NULL, NULL),
+                  (15, 'child', 1, 16, 0, NULL, NULL);
+           UPDATE exchange SET retracted_at_ms = 16 WHERE id = 15;
+           INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, observed_duration_ms)
+           VALUES (12, 12, 'mock', 1, 8, 2100);
+           INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title)
+           VALUES (20, 'session', 12, 12, 'unfinished', 8, 0, 'Unfinished tool');
+           INSERT INTO exchange_text (id, exchange_id, turn_id, item_id, native_item_id, display_at_ms,
+                     kind, stream_id, content_json, pending_check_ids_json, state, finished_at_ms, text_end_byte, body)
+           VALUES (20, 12, 12, 'answer', 'answer', 8, 1, 'uncommitted-answer',
+                   'null', '[]', 1, 9, 13, 'Native answer');"#,
+    )?;
+    writer.lock_session("session", "replacement")?;
+    let store = crate::storage::HistoryReader::current(history.path())?;
+    deny_event_replay(&store)?;
+    let width = WidthProfile::default();
+    let saved = store
+        .indexed_transcript_summaries_with_usage("session", &width, SHOWN)?
+        .context("missing saved transcript")?;
+    let preview = store.indexed_session_preview_with_usage("session", &width, SHOWN)?;
+    let (snapshot, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    assert_eq!(
+        saved.entries.iter().map(|entry| entry.entry.id.as_str()).collect::<Vec<_>>(),
+        ["12", "2", "compaction:4", "1", "13", "14"],
+    );
+    for (id, label) in [(12, "Interrupted"), (13, "Cancelled"), (14, "Interrupted")] {
+        let block = BlockId(format!("{id}:summary"));
+        let preview_blocks = preview.entries.iter().flat_map(|entry| &entry.entry.block);
+        for heading in [preview_blocks.into_iter().find(|item| item.id == block),
+                        snapshot.block.iter().find(|item| item.id == block)] {
+            let heading = heading.context("missing abandoned exchange heading")?;
+            assert!(heading.text.wire_rows().join(" ").contains(label));
+        }
+    }
+    let abandoned = &saved.entries[0];
+    assert!(abandoned.text_body.is_empty(), "abandoned answer leaked into output");
+    let expanded = store.indexed_transcript_expansion_with_usage(
+        "session",
+        "12",
+        &width,
+        &HashSet::from([FoldId("12:exchange".into())]),
+        SHOWN,
+    )?.context("missing abandoned Thought detail")?;
+    let tool = expanded.entry.block.iter().find_map(|block| {
+        block.metadata.node.as_ref().filter(|node| node.kind == NodeKind::Tool)
+    }).context("missing retained tool")?;
+    assert_eq!(tool.lifecycle, NodeLifecycle::Settled);
+    let persisted = writer.connection.query_row(
+        "SELECT owner.state, owner.closed_at_ms, tool.outcome,
+                EXISTS(SELECT 1 FROM exchange_summary WHERE exchange_id = owner.id)
+         FROM exchange AS owner JOIN tool_call AS tool ON tool.exchange_id = owner.id
+         WHERE owner.id = 12",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?,
+                     row.get::<_, Option<i64>>(2)?, row.get::<_, bool>(3)?)),
+    )?;
+    assert_eq!(persisted, (1, None, None, false));
     Ok(())
 }
 
@@ -529,21 +599,21 @@ fn saved_detail_revalidates_its_own_version_and_visibility() -> Result<()> {
          VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13)",
         [],
     )?;
-    let (running, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    let (interrupted, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
     assert_eq!(
-        running
+        interrupted
             .block
             .iter()
             .filter(|block| block.id.0 == "12:prompt")
             .count(),
         1
     );
-    let heading = running
+    let heading = interrupted
         .block
         .iter()
         .find(|block| block.id.0 == "12:summary")
-        .context("running heading")?;
-    assert!(heading.text.wire_rows().join(" ").contains("Thinking"));
+        .context("interrupted heading")?;
+    assert!(heading.text.wire_rows().join(" ").contains("Interrupted"));
     assert!(matches!(read()?, SavedTranscriptDetail::Ok { .. }));
     connection.execute(
         "UPDATE tool_call SET title = 'Revised tool' WHERE id = 8",

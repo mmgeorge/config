@@ -2,7 +2,7 @@ mod graph;
 mod objects;
 mod prune;
 
-pub use objects::reclaim_idle_objects;
+pub use prune::prune_history;
 
 #[cfg(test)]
 mod tests;

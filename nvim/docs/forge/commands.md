@@ -104,6 +104,11 @@ shows the tool outcome and structured file changes.
 exchange `history: rolled_back`. A task's opening, such as `Goal started: …`, has
 the role `harness` rather than `user`, because Harness wrote it.
 
+`:ForgePrune` removes unreachable history rows, plan files, and captured objects
+from the current history version. Deleting a session hides it immediately.
+Its files remain on disk until a prune can reclaim them. Prune requires an idle
+history version and reports when a running Forge host still holds it.
+
 `:ForgeHistoryClear` stops its Forge host and attempts to delete every version
 under `stdpath("data")/forge/harness/state/`. It removes unlocked versions completely:
 sessions, Background conversations, transcripts, plans, captured files, journals,

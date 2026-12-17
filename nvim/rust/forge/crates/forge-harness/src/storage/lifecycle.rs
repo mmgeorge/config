@@ -84,55 +84,14 @@ impl SqliteStore {
         })
     }
 
-    /// Persists deletion intent before cleanup so interrupted filesystem work can resume safely.
-    pub(crate) fn delete_session_with(
-        &mut self,
-        session_id: &str,
-        cleanup: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    /// Hide the session and its history from ordinary reads. Physical pruning is explicit.
+    pub(super) fn tombstone_session(&self, session_id: &str) -> Result<()> {
         let now_ms = crate::provider::retry::now_ms();
         ensure!(
             !self.session_lock.contains_key(session_id),
             "cannot delete an owned session"
         );
         let _owner = self.acquire_runtime_lock(session_id)?;
-        self.mark_event_session_deleted(session_id, now_ms)?;
-        self.sweep_event_session_deletions([(session_id.to_owned(), cleanup)])
-    }
-
-    /// Completes interrupted deletions before a new runtime selects a session.
-    pub(crate) fn recover_session_deletions(&mut self) -> Result<()> {
-        self.recover_event_session_deletions()
-    }
-
-    fn recover_event_session_deletions(&mut self) -> Result<()> {
-        let root = self.data_root.clone();
-        let mut owners = Vec::new();
-        let mut pending = Vec::new();
-        for session_id in self.event_session_tombstones()? {
-            match self.acquire_runtime_lock(&session_id) {
-                Ok(owner) => {
-                    owners.push(owner);
-                    pending.push(session_id);
-                }
-                Err(error)
-                    if matches!(error.kind(), crate::HarnessError::SessionLeaseConflict(_)) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let root = &root;
-        let result = self.sweep_event_session_deletions(pending.into_iter().map(|session_id| {
-            (session_id.clone(), move || {
-                crate::plan::PlanFileStore::new(root, "")?.delete_session(&session_id)
-            })
-        }));
-        drop(owners);
-        result
+        self.mark_event_session_deleted(session_id, now_ms)
     }
 }

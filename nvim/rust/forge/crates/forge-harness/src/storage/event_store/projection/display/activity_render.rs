@@ -27,7 +27,6 @@ use super::TextRead;
 
 pub(super) fn render(
     connection: &Connection,
-    root: &Path,
     session_id: &str,
     exchange_id: &str,
     width: &WidthProfile,
@@ -36,7 +35,7 @@ pub(super) fn render(
 ) -> Result<Vec<ProjectedEntry>> {
     let renderer = TranscriptRenderer::new(width)?;
     match &row.activity {
-        Activity::Tool(call) => render_tool(root, session_id, exchange_id, width, row, call),
+        Activity::Tool(call) => render_tool(session_id, exchange_id, width, row, call),
         Activity::Skill(skill) => {
             let id = BlockId(format!("skill-read:{}", row.id));
             let heading = format!("≡ Skill · {}", skill.name);
@@ -222,7 +221,6 @@ fn render_compaction_heading(
 }
 
 fn render_tool(
-    _root: &Path,
     session_id: &str,
     exchange_id: &str,
     width: &WidthProfile,
@@ -230,7 +228,7 @@ fn render_tool(
     tool: &ToolCall,
 ) -> Result<Vec<ProjectedEntry>> {
     let state = match tool.outcome {
-        None => ToolState::Running,
+        None => ToolState::Interrupted,
         Some(ToolOutcome::Succeeded) => ToolState::Completed,
         Some(ToolOutcome::Failed) => ToolState::Failed,
         Some(ToolOutcome::Denied) => ToolState::Denied,

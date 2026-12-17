@@ -414,7 +414,6 @@ impl ConnectionHost {
                 }
             }
             drop(sink);
-            let maintenance_root = self.runtime.harness.sessions.initialized_data_root().await;
             let settled = self.runtime.editor_disconnected(Some(&log)).await;
             self.requests.abort_all();
             if let Err(error) = settled {
@@ -422,11 +421,6 @@ impl ConnectionHost {
             }
             if let Err(error) = ending
                 && !matches!(error.kind(), crate::HostError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
-            {
-                failures.push(error);
-            }
-            if let Some(root) = maintenance_root
-                && let Err(error) = reclaim_after_editor_exit(root).await
             {
                 failures.push(error);
             }
@@ -850,13 +844,6 @@ pub(crate) async fn run_nvim(runtime: Arc<ForgeRuntime>) -> NvimRunOutcome {
             .run(input, tokio::io::stdout())
             .await,
     )
-}
-
-async fn reclaim_after_editor_exit(root: std::path::PathBuf) -> Result<()> {
-    tokio::task::spawn_blocking(move || forge_harness::storage::reclaim_pending_objects(&root))
-        .await
-        .context("join repository object reclamation")??;
-    Ok(())
 }
 
 fn handshake_response(

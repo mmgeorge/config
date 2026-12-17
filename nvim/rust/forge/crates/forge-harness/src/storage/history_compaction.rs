@@ -64,8 +64,15 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
-        forge_harness_storage::compaction::status_root(&self.connection, session_id)
-            .map_err(crate::HarnessError::from)
+        let open = match self.resident_admission(session_id)? {
+            Some(admission) => admission.open_exchange_ids()?,
+            None => Vec::new(),
+        };
+        Ok(forge_harness_storage::compaction::status_root(
+            &self.connection,
+            session_id,
+            &open,
+        )?)
     }
 
     /// Resolve the original compaction owner from the source-node index.
@@ -283,97 +290,6 @@ mod tests {
                 .next()
                 .is_none()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn recovery_unconfirms_exchange_owned_compaction() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let store = &mut SqliteStore::open(root.path())?;
-        let session = "session";
-        store.save_session(&super::super::test::session(session, "D:/work"))?;
-        store.acquire_session_lease(session, "replacement")?;
-        let (mut closed, closed_address) =
-            indexed_compaction_turn(store, session, "closed", 1, 40)?;
-        let background = running_compaction(&closed_address, "background", 45);
-        project_active_compaction(store, &mut closed, &closed_address, &background, 45)?;
-        close_indexed_compaction_turn(
-            store,
-            &mut closed,
-            &closed_address,
-            TerminalCompactionPolicy::Preserve,
-        )?;
-
-        let (mut exchange, address) = indexed_compaction_turn(store, session, "recovering", 2, 70)?;
-        let compaction = Compaction {
-            manual: true,
-            ..running_compaction(&address, "running", 80)
-        };
-        project_active_compaction(store, &mut exchange, &address, &compaction, 80)?;
-        let node_id = exchange
-            .source_node(0)
-            .context("missing active compaction")?
-            .id()
-            .to_owned();
-        store.connection().execute_batch(
-            "CREATE TEMP TRIGGER forbid_compaction_recovery BEFORE UPDATE ON compaction
-             WHEN OLD.state = 0 AND NEW.state = 3
-             BEGIN SELECT RAISE(ABORT,'compaction recovery append refused'); END;",
-        )?;
-        let error = store
-            .recover_event_work(session, 120)
-            .expect_err("compaction write failure must abort recovery");
-        assert!(
-            crate::storage::distinct_cause_message(&error)
-                .contains("compaction recovery append refused")
-        );
-        let previous = store
-            .load_exchange(&exchange.id)?
-            .context("missing unsettled exchange")?;
-        assert_eq!(previous.turn[0].state(), crate::turn::TurnState::Running);
-        assert_eq!(previous.compactions().next(), Some(&compaction));
-        store
-            .connection()
-            .execute_batch("DROP TRIGGER forbid_compaction_recovery")?;
-
-        store.recover_event_work(session, 120)?;
-        store.recover_event_work(session, 140)?;
-        let recovered = store
-            .load_exchange(&exchange.id)?
-            .context("missing recovered exchange")?;
-        assert_eq!(
-            recovered
-                .source_node(0)
-                .context("missing recovered compaction")?
-                .id(),
-            node_id
-        );
-        let retained = recovered
-            .compactions()
-            .next()
-            .context("missing recovered compaction")?;
-        assert_eq!(retained.state, CompactionState::Unconfirmed);
-        assert_eq!(retained.completed_at_ms, Some(80));
-        let mut revisions = store.connection().prepare(
-            "SELECT turn_id, completed_at_ms FROM compaction WHERE exchange_id = ?1 AND state = 3",
-        )?;
-        let revisions = revisions
-            .query_map([&exchange.id], |row| {
-                Ok((
-                    crate::storage::event_store::admission::read_id(row, 0)?,
-                    row.get::<_, i64>(1)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            revisions,
-            vec![(address.scope.turn_id.as_str().to_owned(), 80)]
-        );
-        let restored = store
-            .load_exchange(&closed.id)?
-            .context("missing previously closed exchange")?;
-        assert_eq!(restored.state(), closed.state());
-        assert_eq!(restored.compactions().next(), Some(&background));
         Ok(())
     }
 

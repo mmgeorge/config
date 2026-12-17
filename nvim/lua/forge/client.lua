@@ -1721,6 +1721,34 @@ function M.history_clear(callback)
   end)
 end
 
+---Reclaim unreachable history through a separate Forge process.
+function M.prune_history()
+  local executable = builder.binary_path()
+  if vim.fn.executable(executable) ~= 1 then
+    notifications.error("Forge executable is missing. Run :ForgeBuild before pruning history.", "ForgePrune")
+    return
+  end
+  local started, failure = pcall(vim.system, {
+    executable, "prune", "--data-root", vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "harness"),
+  }, { text = true }, function(result)
+    vim.schedule(function()
+      if result.code ~= 0 then
+        local detail = vim.trim(result.stderr or "")
+        notifications.error(detail ~= "" and detail or ("Forge prune exited " .. tostring(result.code)), "ForgePrune")
+        return
+      end
+      local report = require("forge.json").decode_table(result.stdout or "")
+      if not report or type(report.removed_objects) ~= "number" then
+        notifications.error("Forge prune returned an invalid report", "ForgePrune")
+        return
+      end
+      local count = report.removed_objects
+      notifications.info(("History pruned. Removed %d %s."):format(count, count == 1 and "object" or "objects"), "ForgePrune")
+    end)
+  end)
+  if not started then notifications.error(tostring(failure), "ForgePrune") end
+end
+
 function M.host_get_generation()
   return host_state().generation
 end

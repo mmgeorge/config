@@ -540,11 +540,14 @@ builds its live reconciliation state independently of that response.
 Settled exchange headings read the committed outcome and scalar measurements
 from the exchange summary. The session preview and the reopened transcript use
 the same heading renderer, fold rules, and token visibility preference.
+An exchange without a summary still appears in saved history. Its heading uses
+committed opening and activity facts, and its outcome reflects interruption
+after owner loss or cancellation when Stop was recorded.
 
 A compaction row keeps the timestamp and local identity assigned at its first
 observation. The session owner merges progress against its resident observation
-and commits the addressed row before publishing it. Detached recovery marks
-outstanding compactions unconfirmed at their last committed observation time.
+and commits the addressed row before publishing it. Saved history retains
+the last committed observation after owner loss.
 The collapsed row leaves its generated summary in the content stream. Expanding
 the row reads its first byte range. Further demand continues from the loaded
 offset and renders the accumulated Markdown with its earlier context.

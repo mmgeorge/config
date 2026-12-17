@@ -25,9 +25,20 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Option<(String, PlanElicitation)>> {
+        let Some(admission) = self.resident_admission(session)? else {
+            return Ok(None);
+        };
         self.read_snapshot(|| {
-            forge_harness_storage::question::interaction::latest(&self.connection, session)
-                .map_err(crate::HarnessError::from)
+            for id in admission.open_exchange_ids()? {
+                if let Some((_, elicitation)) = forge_harness_storage::question::interaction::active(
+                    &self.connection,
+                    session,
+                    &id,
+                )? {
+                    return Ok(Some((id, elicitation)));
+                }
+            }
+            Ok(None)
         })
     }
 

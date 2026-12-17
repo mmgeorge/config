@@ -1,9 +1,9 @@
-//! Preserve close decisions and recovered execution boundaries in the owning transaction.
+//! Preserve close decisions and execution boundaries in the owning transaction.
 use super::ExchangeOwner;
 use crate::ensure;
 use crate::{Context, Result};
 use crate::{
-    identity::{read_id, row_id},
+    identity::row_id,
     state_code::StateCode,
     turn::InterruptionCause,
 };
@@ -18,18 +18,6 @@ pub struct ExchangeCloseIntent {
     pub outcome: ExchangeOutcome,
     /// Time of the terminal decision, independent of checkpoint capture latency.
     pub occurred_at_ms: i64,
-}
-
-impl ExchangeCloseIntent {
-    /// Preserve the intended outcome when projecting or settling a detached exchange.
-    pub fn detached_outcome(saved: Option<Self>, stopped: bool) -> ExchangeOutcome {
-        let detached = if stopped {
-            ExchangeOutcome::Cancelled
-        } else {
-            ExchangeOutcome::Interrupted
-        };
-        saved.map_or(detached, |intent| intent.outcome)
-    }
 }
 
 /// Keep the terminal decision available while its checkpoint is captured.
@@ -244,24 +232,6 @@ pub fn retain_observed_elapsed(
     )?;
     ensure!(updated == 1, "elapsed observation lost its exchange owner");
     Ok(())
-}
-
-pub fn waiting_exchanges(connection: &Connection, session: &str) -> Result<Vec<String>> {
-    let mut statement = connection.prepare_cached(
-                "SELECT question.exchange_id FROM exchange
-                 JOIN question ON question.exchange_id = exchange.id
-                 WHERE exchange.session_id = ?1 AND question.delivery IS NOT NULL
-                   AND question.state = 0 AND question.requirement = ?2
-                 ORDER BY question.display_at_ms, question.question_set_id, question.ordinal, question.id",
-            )?;
-    let rows = statement.query_map(
-        params![
-            session,
-            StateCode(forge_exchange::question::QuestionRequirement::Required)
-        ],
-        |row| read_id(row, 0),
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Retract an exchange and remove its saved summary in the caller’s transaction.

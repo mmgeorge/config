@@ -120,7 +120,14 @@ An in-progress finalization may change its intended outcome to Failed when captu
 
 Plan captures share the same store. The idle collector marks declaration and optional editable object IDs from each plan, fork, and amendment. It also marks pending capture records and refresh undo records so recovery can still read their objects after an interrupted write.
 
-Indexed history can reclaim unreferenced SHA-256 files while the version is idle. Session deletion prunes history under the affected session leases and saves a reclamation request before it commits. A detached editor shutdown attempts the pending work after the host releases its own state handles. The collector acquires the version's exclusive lease under the state admission lock, then releases admission before reading roots. An owner already using that version defers collection. When a new opener holds admission while it waits for the version, the collector drops its lease at the next admission check. A completed pass retires the pending request before it releases the version lease.
+Session deletion commits a tombstone. `:ForgePrune` launches a separate process
+that prunes unreachable history and reclaims unreferenced SHA-256 files from
+the current state version. The process acquires the exclusive version lease
+under the state admission lock and keeps the lease through both sweeps. It
+releases admission before reading the roots. If the version has an owner,
+the command reports that it is in use. Run it from an editor without an open
+Harness host after other owners exit. When a new opener waits for the
+version, the collector yields at the next admission check.
 
 An artifact row has a SQLite-assigned ID and a separate content key. A direct
 owner saves that row ID in the same transaction. An ordered reference uses the

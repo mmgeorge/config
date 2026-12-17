@@ -1,9 +1,8 @@
-use crate::error::Result;
 use crate::task::{Task, WorkflowSnapshot};
-use forge_harness_storage::retention::objects::{self, WorkflowObjects};
+use forge_harness_storage::retention::objects::WorkflowObjects;
 use std::path::Path;
 
-struct Workflow;
+pub(super) struct Workflow;
 impl WorkflowObjects for Workflow {
     fn task_report(task: &str) -> forge_harness_storage::Result<Option<String>> {
         let task: Task = crate::codec::from_str(task)?;
@@ -28,27 +27,4 @@ impl WorkflowObjects for Workflow {
         )
         .map_err(Into::into)
     }
-}
-
-/// Reclaim unreferenced SHA-256 files while this executable's indexed store is idle.
-///
-/// Existing ownership, a waiting admission, or the absence of indexed state yields `None`.
-/// The caller may interrupt through `check`. On success, `on_complete` runs under the same
-/// exclusive lease and may retire the pending work. A retry rebuilds marks before deletion.
-///
-/// # Errors
-///
-/// An invalid or unreadable root prevents the sweep. An interrupted sweep may already have
-/// removed some files whose absence from the complete root set was proved.
-pub fn reclaim_idle_objects(
-    root: &Path,
-    mut check: impl FnMut() -> Result<()>,
-    on_complete: impl FnOnce() -> Result<()>,
-) -> Result<Option<u64>> {
-    objects::reclaim_idle_objects::<Workflow>(
-        root,
-        || check().map_err(Into::into),
-        || on_complete().map_err(Into::into),
-    )
-    .map_err(crate::HarnessError::from)
 }

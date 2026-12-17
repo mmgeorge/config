@@ -1,17 +1,13 @@
 //! Render saved exchange rows and their pinned text ranges.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
 use forge_buffer::width::WidthProfile;
 use forge_harness_storage::projection::exchange::{self as records, Opening, SavedAgentResult};
-pub(in crate::storage::event_store) use forge_harness_storage::projection::open::SavedResponse;
 use forge_provider_api::usage::TokenUsage;
 use forge_transcript::agent::{AgentModel, AgentResult};
 pub(super) use records::saved_agents;
@@ -51,8 +47,6 @@ pub(super) mod activity_render;
 pub(crate) use activity_render::render_resident_compaction;
 mod open;
 mod question_render;
-
-pub(super) use open::unfinished_preview;
 
 struct TextRange<'stream> {
     stream_id: &'stream str,
@@ -110,26 +104,24 @@ pub(in crate::storage::event_store) struct SavedExchange {
 #[derive(Debug)]
 enum DisplaySummary {
     Closed(Box<CompletedExchangeSummary>),
-    Open(Box<OpenExchangeSummary>),
+    Detached(Box<DetachedExchangeSummary>),
 }
 
-/// Captured display facts for an exchange that remains open after its source turn settles.
+/// Retained display facts for an exchange without a committed result.
 #[derive(Debug)]
-pub(in crate::storage::event_store) struct OpenExchangeSummary {
+struct DetachedExchangeSummary {
     /// Owning exchange.
-    pub(in crate::storage::event_store) exchange_id: i64,
-    /// Lifecycle observed at the sealed turn.
-    pub(in crate::storage::event_store) state: ExchangeState,
+    exchange_id: i64,
+    /// Lifecycle inferred from the recorded Stop marker.
+    state: ExchangeState,
     /// Exclusive extent of the opening text.
-    pub(in crate::storage::event_store) opening_text_end_byte: Option<u64>,
+    opening_text_end_byte: Option<u64>,
     /// Access label shown with the opening.
-    pub(in crate::storage::event_store) opening_access_label: Option<String>,
-    /// Last eligible answer through the selected turn.
-    pub(in crate::storage::event_store) response: Option<SavedResponse>,
+    opening_access_label: Option<String>,
     /// Whether the visible prefix contains Thought detail.
-    pub(in crate::storage::event_store) thinking_has_detail: bool,
-    /// Display measurements through the selected turn.
-    pub(in crate::storage::event_store) measurements: HeadingMeasurements,
+    thinking_has_detail: bool,
+    /// Display measurements from persisted observations.
+    measurements: HeadingMeasurements,
 }
 
 #[derive(Default)]
@@ -147,8 +139,6 @@ pub(super) struct DisplayReader<'snapshot> {
     pub(super) connection: &'snapshot Connection,
     /// Object store that owns the referenced versions.
     pub(super) objects: &'snapshot ObjectStore,
-    /// History root used by actions that load their own pages.
-    pub(super) root: &'snapshot Path,
 }
 
 /// Width and permissions for projecting one viewer's saved timeline.
@@ -207,28 +197,28 @@ impl SavedExchange {
     fn id(&self) -> i64 {
         match &self.summary {
             DisplaySummary::Closed(summary) => summary.exchange_id,
-            DisplaySummary::Open(summary) => summary.exchange_id,
+            DisplaySummary::Detached(summary) => summary.exchange_id,
         }
     }
 
     fn closed(&self) -> Option<&CompletedExchangeSummary> {
         match &self.summary {
             DisplaySummary::Closed(summary) => Some(summary),
-            DisplaySummary::Open(_) => None,
+            DisplaySummary::Detached(_) => None,
         }
     }
 
     fn has_thought(&self) -> bool {
         match &self.summary {
             DisplaySummary::Closed(summary) => summary.thinking_has_detail,
-            DisplaySummary::Open(summary) => summary.thinking_has_detail,
+            DisplaySummary::Detached(summary) => summary.thinking_has_detail,
         }
     }
 
     fn opening_body(&self) -> Result<Option<TextRange<'_>>> {
         let end_byte = match &self.summary {
             DisplaySummary::Closed(summary) => summary.opening_text_end_byte,
-            DisplaySummary::Open(summary) => summary.opening_text_end_byte,
+            DisplaySummary::Detached(summary) => summary.opening_text_end_byte,
         };
         text_range(self.opening_stream_id.as_deref(), end_byte)
     }
@@ -236,7 +226,7 @@ impl SavedExchange {
     fn opening_access_label(&self) -> Option<&str> {
         match &self.summary {
             DisplaySummary::Closed(summary) => summary.opening_access_label.as_deref(),
-            DisplaySummary::Open(summary) => summary.opening_access_label.as_deref(),
+            DisplaySummary::Detached(summary) => summary.opening_access_label.as_deref(),
         }
     }
 
@@ -256,41 +246,9 @@ impl SavedExchange {
                     ),
                 }
             }
-            DisplaySummary::Open(summary) => Ok(summary.response.as_ref().map(|response| {
-                (
-                    TextRange {
-                        stream_id: &response.stream_id,
-                        byte_end: response.text_end_byte,
-                    },
-                    response.at_ms,
-                )
-            })),
+            DisplaySummary::Detached(_) => Ok(None),
         }
     }
-}
-
-/// Capture the saved opening and notices with measurements from the still-open owner.
-pub(in crate::storage::event_store) fn capture_open_exchange(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: i64,
-    summary: OpenExchangeSummary,
-) -> Result<Option<SavedExchange>> {
-    let Some(opening) = records::visible_opening(
-        connection,
-        session_id,
-        exchange_id,
-        summary.exchange_id,
-        summary.state,
-    )?
-    else {
-        return Ok(None);
-    };
-    let mut exchange =
-        SavedExchange::from_opening(opening, DisplaySummary::Open(Box::new(summary)));
-    exchange.notices = notice::current_for_exchanges(connection, &[exchange_id])?;
-    exchange.questions = saved_question::list(connection, &[exchange_id])?;
-    Ok(Some(exchange))
 }
 
 /// Project all exchanges selected by the session and its fork lineage.
@@ -307,14 +265,13 @@ pub(super) fn collapsed_exchanges(
         .into_iter()
         .map(SavedExchange::closed_record)
         .collect::<Vec<_>>();
+    exchanges.extend(open::unfinished_exchanges(connection, session_id, None)?);
     let flagged = exchanges
         .iter()
-        .filter_map(|exchange| {
-            exchange
-                .closed()
-                .filter(|summary| summary.timeline_has_notices)
-                .map(|summary| summary.exchange_id)
+        .filter(|exchange| {
+            exchange.closed().is_none_or(|summary| summary.timeline_has_notices)
         })
+        .map(SavedExchange::id)
         .collect::<Vec<_>>();
     let mut notices = exchange_notices(connection, &flagged)?;
     let exchange_ids = exchanges.iter().map(SavedExchange::id).collect::<Vec<_>>();
@@ -407,9 +364,8 @@ pub(in crate::storage::event_store) fn saved_exchange(
     exchange_id: i64,
     inherited_ids: &[i64],
 ) -> Result<Option<SavedExchange>> {
-    let Some(record) = records::saved_exchange(connection, session_id, exchange_id, inherited_ids)?
-    else {
-        return Ok(None);
+    let Some(record) = records::saved_exchange(connection, session_id, exchange_id, inherited_ids)? else {
+        return open::unfinished_exchange(connection, session_id, exchange_id);
     };
     let mut exchange = SavedExchange::closed_record(record);
     if exchange
@@ -526,11 +482,7 @@ pub(super) fn expanded_saved_exchange(
         heading_display,
     } = view;
     let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
-    let mut exchange = saved_exchange(connection, session_id, exchange_id, &inherited_ids)?;
-    if detail_scope.is_some() && exchange.is_none() {
-        exchange = open::unfinished_exchange(connection, session_id, Some(exchange_id), true)?;
-    }
-    let Some(exchange) = exchange else {
+    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)? else {
         return Ok(None);
     };
     // A nested address needs the shape of Thought before it can load its own data.
@@ -573,7 +525,6 @@ fn render_expanded_sections(
     let DisplayReader {
         connection,
         objects,
-        root,
     } = *reader;
     let DisplayView {
         session_id: viewing_session_id,
@@ -635,7 +586,6 @@ fn render_expanded_sections(
         for row in &rows {
             let projected = activity_render::render(
                 connection,
-                root,
                 &exchange.session_id,
                 &key,
                 width,
@@ -1101,11 +1051,7 @@ pub(super) fn body_page(
         return Ok(None);
     }
     let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
-    let mut exchange = saved_exchange(connection, session_id, exchange_id, &inherited_ids)?;
-    if exchange.is_none() {
-        exchange = open::unfinished_exchange(connection, session_id, Some(exchange_id), true)?;
-    }
-    let Some(exchange) = exchange else {
+    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)? else {
         return Ok(None);
     };
     if let Opening::AnsweredQuestions { ref set_id, .. } = exchange.opening {
@@ -1314,24 +1260,6 @@ fn text_range(stream_id: Option<&str>, byte_end: Option<u64>) -> Result<Option<T
         (None, None) => Ok(None),
         _ => crate::error::bail!("incomplete saved text range"),
     }
-}
-
-/// Project saved display facts with their pinned text ranges.
-pub(in crate::storage::event_store) fn render_exchange(
-    connection: &Connection,
-    width: &WidthProfile,
-    exchange: &SavedExchange,
-    heading_display: HeadingDisplay,
-) -> Result<ProjectedEntry> {
-    render_exchange_with_sections(
-        connection,
-        width,
-        exchange,
-        heading_display,
-        ExpandedSections::default(),
-        TextRead::Preview,
-        &exchange.session_id,
-    )
 }
 
 fn render_exchange_with_sections(
@@ -1902,7 +1830,7 @@ fn render_thought(
             };
             (summary.exchange_outcome.state(), &closed_measurements)
         }
-        DisplaySummary::Open(summary) => (summary.state, &summary.measurements),
+        DisplaySummary::Detached(summary) => (summary.state, &summary.measurements),
     };
     let mut heading =
         settled_exchange_heading(width, id.clone(), state, measurements, heading_display)?;

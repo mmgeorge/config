@@ -197,11 +197,6 @@ impl SqliteStore {
             .map_err(crate::HarnessError::from)
     }
 
-    /// List tombstones for restart cleanup in stable identity order.
-    pub(in crate::storage) fn event_session_tombstones(&self) -> Result<Vec<String>> {
-        metadata::tombstones(&self.connection).map_err(crate::HarnessError::from)
-    }
-
     /// Acquire the runtime lock before opening its committed metadata and observations.
     pub(in crate::storage) fn event_session_acquire(
         &mut self,
@@ -535,21 +530,40 @@ impl SqliteStore {
         selected_turn: Option<(&str, &str, bool)>,
         reserve_live_head: impl FnOnce() -> Result<()>,
     ) -> Result<HarnessSession> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if matches!(creation, ForkCreation::Continuation) {
-            // The durable half of "completely idle"; the service checks the live queue and permit.
-            // Native forks copy a finished turn's checkpoint, so running child agents never
-            // block them; only a continuation needs the whole source to be idle.
-            let has_managed_work = metadata::has_managed_work(&transaction, source_id)?;
-            ensure!(
-                !has_managed_work,
-                "cannot fork to another provider while child agents are running; wait for them to finish or interrupt them"
-            );
+        let mut detached_source_lease = None;
+        let continuation_has_external_owner = if matches!(creation, ForkCreation::Continuation) {
             ensure!(
                 selected_turn.is_none(),
                 "a provider continuation selects its latest completed turn"
+            );
+            if let Some(admission) = self.resident_admission(source_id)? {
+                ensure!(
+                    !admission.has_open_exchange(None)?,
+                    "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
+                );
+                false
+            } else {
+                match self.acquire_runtime_lock(source_id) {
+                    Ok(lease) => {
+                        detached_source_lease = Some(lease);
+                        false
+                    }
+                    Err(crate::HarnessError::SessionLeaseConflict(_)) => true,
+                    Err(error) => return Err(error),
+                }
+            }
+        } else {
+            false
+        };
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if continuation_has_external_owner {
+            // An external owner cannot publish to the local admission and scheduler state. Its
+            // committed work may still be live while it holds the session lease.
+            ensure!(
+                !metadata::has_managed_work(&transaction, source_id)?,
+                "cannot fork to another provider while child agents are running; wait for them to finish or interrupt them"
             );
             ensure!(
                 !continuation::source_has_open_exchange(&transaction, source_id)?,
@@ -618,6 +632,7 @@ impl SqliteStore {
         }
         let view = project(&transaction, row, None)?;
         transaction.commit()?;
+        drop(detached_source_lease);
         Ok(view)
     }
 

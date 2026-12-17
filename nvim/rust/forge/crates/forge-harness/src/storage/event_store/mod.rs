@@ -36,9 +36,8 @@ pub(crate) use projection::{
 pub use projection::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod prompt;
 pub(crate) mod question;
-mod recovery;
 mod retention;
-pub use retention::reclaim_idle_objects;
+pub use retention::prune_history;
 pub(super) mod session;
 #[cfg(test)]
 pub(super) mod state_code;

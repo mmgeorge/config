@@ -1,160 +1,5 @@
 use super::*;
 
-/// Reopen without replay, then attach the saved check to the next opening input.
-#[tokio::test]
-async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let broker = HarnessBroker::initialize(
-        forge_test::provider::catalog(),
-        mock_session(root.path(), "check-results"),
-    )?;
-    let session_record = broker.snapshot()?.session;
-    let session = session_record.id.clone();
-    let mut exchange = crate::storage::test::running_exchange("check-owner");
-    exchange.session_id = session.clone();
-    exchange.agent_id = session_record.primary_agent_id;
-    let mut run = completed_check_fixture(&session, "completed-check");
-    run.workspace = root.path().display().to_string();
-    run.state = crate::checks::CheckState::Failed;
-    run.commands.push(crate::checks::CommandCheck {
-        id: "command".into(),
-        command: "fixture".into(),
-        selected: true,
-        state: crate::checks::CheckState::Failed,
-        started_at_ms: Some(1),
-        completed_at_ms: Some(2),
-        exit_code: Some(1),
-        error: Some("fixture failure".into()),
-        evidence: None,
-        reused_from: None,
-        context: None,
-        output_bytes: 0,
-        live_output: Default::default(),
-        preview: String::new(),
-        result: None,
-        adapter_progress: None,
-    });
-    let mut store = SqliteStore::open(&broker.data_root)?;
-    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-    let scope = admit_fixture_turn(&mut store, &broker, &exchange, 1)?;
-    retain_completed_check_fixture(&mut store, &broker.data_root, &exchange, &scope, run)?;
-    for id in ["second", "third"] {
-        let run = completed_check_fixture(&session, id);
-        retain_completed_check_fixture(&mut store, &broker.data_root, &exchange, &scope, run)?;
-    }
-    exchange.pause(100);
-    drop(store);
-    let user_input = &broker.observer().input;
-    {
-        let mut draft = crate::protocol::input::ApplyInput::submit(
-            "draft",
-            "Keep this unrelated draft paused",
-            crate::input::InputIntent::Queue,
-        )
-        .operation;
-        draft.id = "queued-draft".into();
-        let update = user_input.apply(draft)?;
-        assert!(update.error.is_none());
-    }
-    user_input.suspend(true, None)?;
-    drop(broker);
-    {
-        let controller = receipt_test_controller_with_session(root.path(), &session).await?;
-        controller
-            .exchange_owner
-            .command_status(crate::exchange::command::CommandId::new("replay-barrier")?)
-            .await?;
-        let pending = controller.observer.pending.snapshot();
-        let runs: Vec<_> = pending.iter().map(|message| message.id.as_str()).collect();
-        assert_eq!(
-            runs,
-            [
-                "check-result:completed-check",
-                "check-result:second",
-                "check-result:third",
-            ]
-        );
-        assert!(
-            controller
-                .coordinator
-                .submissions
-                .snapshot()?
-                .messages
-                .is_empty()
-        );
-        let retained = crate::storage::HistoryReader::current(&controller.data_root)?
-            .load_exchange(&exchange.id)?
-            .context("parked result owner after shutdown")?;
-        assert_eq!(
-            retained.state(),
-            crate::exchange::ExchangeState::Interrupted
-        );
-        controller.finish_exchange_owner().await?;
-    }
-    let controller = receipt_test_controller_with_session(root.path(), &session).await?;
-    let mock = controller
-        .provider_handle()
-        .mock_response_control()
-        .context("mock control")?;
-    use crate::provider::mock_response::MockResponseCommand;
-    let held = mock
-        .dispatch(
-            &session,
-            MockResponseCommand::Hold {
-                mode: None,
-                any_session: false,
-            },
-        )
-        .await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), crate::error::HarnessError>(())
-    });
-    controller.attach_input(&sink).await?;
-    queued_offer_input(&controller, "fresh", "A new request")?;
-    let crate::provider::mock_response::MockReply::Held { id: hold } = held else {
-        crate::error::bail!("mock hold identity")
-    };
-    let delivered = mock
-        .dispatch(&session, MockResponseCommand::Wait { id: hold.clone() })
-        .await?;
-    let crate::provider::mock_response::MockReply::Pending { prompt, .. } = delivered else {
-        crate::error::bail!("delivered prompt missing")
-    };
-    assert_eq!(
-        prompt
-            .matches("<check_result run_id=\"completed-check\"")
-            .count(),
-        1,
-        "{prompt}"
-    );
-    assert!(prompt.ends_with("A new request"), "{prompt}");
-    let history = SqliteStore::read_only(&controller.data_root)?;
-    let fresh = history.latest_exchange(&session)?.context("new exchange")?;
-    assert_ne!(fresh.id, exchange.id);
-    let db = crate::storage::test::raw_connection(&controller.data_root)?;
-    mock.dispatch(&session, MockResponseCommand::Release { id: hold })
-        .await?;
-    let permit = controller
-        .coordinator
-        .execution
-        .clone()
-        .acquire_owned()
-        .await?;
-    drop(permit);
-    let remaining: usize = db.query_row(
-        "SELECT count(*) FROM pending_messages WHERE recipient_session_id = ?1",
-        [&session],
-        |row| row.get(0),
-    )?;
-    assert_eq!(remaining, 0);
-    controller.finish_exchange_owner().await?;
-    reader.abort();
-    Ok(())
-}
-
 /// Commit a completed tool run and its admission through the active history boundary.
 fn retain_completed_check_fixture(
     store: &mut SqliteStore,
@@ -215,7 +60,7 @@ fn completed_check_fixture(session: &str, id: &str) -> crate::checks::CheckRun {
     }
 }
 
-/// Reopen the same mock session so the real owner recovers its persisted check result.
+/// Reopen the same mock session under a replacement owner.
 async fn receipt_test_controller_with_session(
     root: &std::path::Path,
     session: &str,
@@ -566,7 +411,7 @@ impl SteeringReceiptFixture {
     }
 }
 
-/// Owner loss with only a live acceptance settles the original admitted turn.
+/// Owner loss preserves the original admitted turn.
 #[tokio::test]
 async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
@@ -691,9 +536,7 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
     );
     assert_eq!(
         recovered.turn[0].state(),
-        crate::turn::TurnState::Finished {
-            outcome: forge_provider_api::turn::TurnOutcome::Interrupted,
-        }
+        crate::turn::TurnState::Running
     );
     reopened.finish_exchange_owner().await?;
     Ok(())
@@ -753,21 +596,16 @@ async fn owner_loss_keeps_a_steer_whose_acceptance_did_not_commit() -> Result<()
         );
         assert_eq!(history[0].id, exchange.id);
         let [turn] = history[0].turn.as_slice() else {
-            crate::error::bail!("owner recovery must keep the one original turn");
+            crate::error::bail!("reopening must keep the one original turn");
         };
         assert_eq!(turn.provider().scope, scope);
-        assert_eq!(
-            turn.state(),
-            crate::turn::TurnState::Finished {
-                outcome: forge_provider_api::turn::TurnOutcome::Interrupted,
-            }
-        );
+        assert_eq!(turn.state(), crate::turn::TurnState::Running);
         assert!(history[0].input_node(input.as_str()).is_none());
         let queued = reopened
             .observer
             .pending
             .get(input.as_str())
-            .context("owed steer on reopen")?;
+            .context("saved steer on reopen")?;
         let (prepared, source) = queued.decode()?.into_input_and_source()?;
         assert_eq!(prepared.text(), "Owned receipt");
         assert!(

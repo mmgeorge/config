@@ -447,9 +447,7 @@ impl BrokerObserver {
             "cannot delete the active session"
         );
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
-        let session =
-            super::SessionNotFound::require(store.load_session(&session_id)?, &session_id)?;
-        store.delete_session_with(&session_id, || self.plan_file.delete_session(&session.id))?;
+        store.delete_session(&session_id)?;
         Ok(crate::protocol::session::DeletedSession {
             deleted: session_id,
             provider_session_preserved: true,

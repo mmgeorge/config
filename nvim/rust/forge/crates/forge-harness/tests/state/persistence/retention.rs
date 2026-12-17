@@ -5,12 +5,11 @@ use forge_harness::{
     checkpoint::{CheckpointFile, CheckpointRecord},
     checks::{CheckRun, CheckState},
     session::SessionStore,
-    storage::{SqliteStore, objects, reclaim_pending_objects, state},
+    storage::{SqliteStore, objects, prune_history as reclaim, state},
     timeline::TimelineOwner,
 };
 use forge_harness_storage::{
     artifact::record::{artifact_get, artifact_put, checkpoint_manifest},
-    retention::sweep::OBJECT_RECLAMATION_PENDING,
 };
 use serde::Serialize;
 use std::{
@@ -74,7 +73,10 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
     store.save_plan_execution(&execution)?;
     store.delete_session("unrelated")?;
     drop(store);
+    drop(objects);
+    reclaim(root.path())?.expect("unowned fixture");
     let reopened = SqliteStore::open(root.path())?;
+    let objects = objects::open(root.path())?;
     let retained = reopened
         .load_checkpoint(&baseline_id)?
         .expect("live task keeps its baseline checkpoint");
@@ -141,11 +143,6 @@ fn resumes_after_interruption_between_unlinks() -> Result<()> {
     Ok(())
 }
 
-fn reclaim(root: &Path) -> Result<Option<u64>> {
-    fs::write(state::directory(root).join(OBJECT_RECLAMATION_PENDING), b"")?;
-    reclaim_pending_objects(root)
-}
-
 fn path(root: &Path, id: &str) -> Result<PathBuf> {
     forge_checkpoint::object_path(&state::directory(root).join("objects/sha256"), id)
         .map_err(Into::into)
@@ -154,7 +151,9 @@ fn path(root: &Path, id: &str) -> Result<PathBuf> {
 #[test]
 fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion() -> Result<()> {
     let root = tempfile::tempdir()?;
-    drop(SqliteStore::open(root.path())?);
+    let mut store = SqliteStore::open(root.path())?;
+    store.save_session(&session("session", "/workspace")?)?;
+    drop(store);
     let objects = objects::open(root.path())?;
     let plans = state::directory(root.path()).join("plans/session");
     let draft = plans.join("draft/captures/src");
@@ -197,8 +196,12 @@ fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion()
         objects.get(&id)?;
     }
     drop(objects);
-    forge_harness::plan::PlanFileStore::new(root.path(), "")?.delete_session("session")?;
+    let mut store = SqliteStore::open(root.path())?;
+    store.delete_session("session")?;
+    drop(store);
+    assert!(plans.is_dir());
     assert_eq!(reclaim(root.path())?, Some(3));
+    assert!(!plans.try_exists()?);
     Ok(())
 }
 

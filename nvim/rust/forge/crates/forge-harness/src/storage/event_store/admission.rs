@@ -94,8 +94,6 @@ fn allocate_scope(
     })
 }
 
-#[cfg(test)]
-pub(in crate::storage) use forge_harness_storage::identity::read_id;
 pub(in crate::storage) use forge_harness_storage::identity::row_id;
 
 /// Admit an ordinarily addressed turn for a fixture that supplies its expected scope.

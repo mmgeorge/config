@@ -20,7 +20,7 @@ use super::super::{
     activity, check::record as check, exchange::ExchangeOwner, notice,
     question::display as question,
 };
-use super::{Body, DocumentBodyPage, HistoryView, display};
+use super::{Body, DocumentBodyPage, display};
 
 /// One block's saved continuation or expandable section in a transcript snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,8 +95,7 @@ impl SqliteStore {
         focus: Option<(&str, &str)>,
     ) -> Result<(BufferSnapshot, Vec<SavedTranscriptTarget>, Option<BlockId>)> {
         self.read_snapshot(|| {
-            let page =
-                self.collapsed_document(session_id, width, heading_display, HistoryView::Recorded)?;
+            let page = self.collapsed_document(session_id, width, heading_display)?;
             let mut target = Vec::new();
             for entry in &page.entries {
                 target.extend(entry_targets(&self.connection, session_id, entry, None)?);
@@ -422,7 +421,6 @@ impl SqliteStore {
                     display::DisplayReader {
                         connection,
                         objects: &self.objects,
-                        root: &self.data_root,
                     },
                     view,
                     exchange,

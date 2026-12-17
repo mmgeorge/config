@@ -45,6 +45,7 @@ pub struct Setup {
     provider: MockProvider,
     resume: Option<String>,
     checks: Vec<String>,
+    goal_max_turns: Option<u32>,
 }
 
 impl Setup {
@@ -64,6 +65,10 @@ impl Setup {
         self.checks = names.into_iter().map(str::to_owned).collect();
         self
     }
+    pub fn goal_max_turns(mut self, count: u32) -> Self {
+        self.goal_max_turns = Some(count);
+        self
+    }
 }
 
 impl IntoFuture for Setup {
@@ -79,6 +84,9 @@ impl IntoFuture for Setup {
             let client = Client::new(&host);
             let mut options = initialize(&state)?;
             options.session_id = self.resume;
+            if let Some(count) = self.goal_max_turns {
+                options.goal_max_turns = count;
+            }
             let (session, store) = client.open_with(options).await?;
             Ok(Test {
                 client,

@@ -165,7 +165,7 @@ async fn session_mutations_enforce_target_ownership() -> Result<()> {
         .await;
     assert!(deletion.response.error().is_none());
     assert!(history.load_session(&target_id)?.is_none());
-    assert!(!plan_directory.exists());
+    assert_eq!(fs::read_to_string(&plan)?, "preserve active plan");
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use crate::{
 };
 
 pub(super) use forge_harness_storage::exchange_summary::{
-    self as persisted, has_thought_detail, record, update_resident_terminal,
+    self as persisted, record, update_resident_terminal,
 };
 
 /// Save summary and display references from the resident exchange in its close transaction.
