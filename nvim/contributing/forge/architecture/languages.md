@@ -16,6 +16,8 @@ The [diff engine](diff-presentation.md) compares those units across snapshots. T
 
 ## Declarations and coordinates
 
+Rust, TypeScript, TSX, JavaScript, Bash, Lua, Kotlin, Go and C++ have profiles for matching renamed declarations to references in the same file. Each grammar adapter supplies scope and binding rules. For example, the Go adapter looks for a named receiver type. The C++ adapter needs explicit types for the receiver and a single argument. These checks cover a subset of method calls and cannot resolve arbitrary overloads or infer runtime types.
+
 Rust, TypeScript, TSX, JavaScript and Lua expose source declarations. [Planning](planning.md) also supports declaration projection for Rust, TypeScript, TSX and Lua. Some projected signatures are incomplete according to the source grammar. Forge supplies temporary syntax during parsing and maps the result back to the plan. Only the authored text appears in the saved document.
 
 Source positions use one-based lines and zero-based UTF-8 byte columns. The [editor adapter](lsp.md) converts positions for a language server. A server's answer about a live project cannot establish whether a proposed signature will compile.

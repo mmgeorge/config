@@ -1,0 +1,10 @@
+filetype = "bash"
+rename_profile = "bash"
+path_separator = "."
+name_separator = ["."]
+default_visibility = "unknown"
+doc_line_prefix = []
+signature_trim_suffix = []
+comment_line_prefix = ["#"]
+block_close = "}"
+keyword = ""

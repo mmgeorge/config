@@ -203,30 +203,7 @@ impl DeclarationPartition {
         budget: &WorkBudget,
     ) -> Result<Option<Self>, SyntaxError> {
         let partition = Self::between(old, new, budget)?;
-        let mut boundaries = partition.map(|part| part.anchors).unwrap_or_default();
-        // When a declaration grows immediately before inserted siblings with
-        // the same closing delimiter, keep the entire insertion contiguous.
-        // Do not change the semantic ownership used for declaration matching.
-        for index in 1..boundaries.len().saturating_sub(1) {
-            let previous = boundaries[index - 1];
-            let end = boundaries[index];
-            let next = boundaries[index + 1];
-            if next.old != end.old + 1 || next.new <= end.new + 1
-                || end.old <= previous.old + 1 || end.new <= previous.new + 1
-                || end.new - previous.new <= end.old - previous.old
-                || old.source_row(end.old) != Some("") || new.source_row(next.new - 1) != Some("")
-            {
-                continue;
-            }
-            let Some(close) = old.source_row(end.old - 1) else { continue };
-            if !close.trim().is_empty() && forge_syntax::syntax::delimiters_only(close)
-                && new.source_row(end.new - 1) == Some(close)
-                && new.source_row(next.new - 2) == Some(close)
-                && old.source_row(end.old - 2) != new.source_row(end.new - 2)
-            {
-                boundaries[index] = LineAnchor { old: end.old - 1, new: next.new - 2 };
-            }
-        }
+        let boundaries = partition.map(|part| part.anchors).unwrap_or_default();
         let mut anchors = Vec::new();
         let mut next = boundaries.iter().copied().peekable();
         let mut pairs = old.statement_pairs(new, budget)?;

@@ -5,7 +5,7 @@
 - 94 ~         {+return+} Math.max(latest, [-Date.parse(slot.date)-]{+pickup.cutoff+})
 - 95 =       }, now)
 - 102 +         {+reservedAt: now,+}
-98 103 =         expiresAt: finalPickup + hold,
+98 103 ~         expiresAt: [-last-]{+final+}Pickup + hold,
 141 146 =     if (waiting.length === 0) {
 - 147 =       return structuredClone(current)
 - 148 =     }

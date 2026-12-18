@@ -43,7 +43,7 @@ async fn before_after_explains_invisible_final_newline_edits() -> Result<()> {
         std::fs::write(directory.path().join("case.before.json"), before)?;
         std::fs::write(directory.path().join("case.after.json"), after)?;
         let (service, _, _) = saved_documents();
-        let opened = service.open_before_after(DocumentId("eof".into()), directory.path().to_owned()).await?;
+        let opened = service.open_before_after(DocumentId("eof".into()), directory.path().to_owned(), false).await?;
         assert!(opened.snapshot.block.iter().flat_map(|block| block.text.wire_rows()).any(|row| row == note));
         assert_eq!(opened.snapshot.block.iter().flat_map(|block| block.text.wire_rows())
             .filter(|row| *row == "{}").count(), 1);
@@ -60,7 +60,7 @@ async fn before_after_strikes_only_the_replaced_value_and_recombines() -> Result
     std::fs::write(directory.path().join("case.after.txt"), "color = green\n")?;
     let (service, _, _) = saved_documents();
     let id = DocumentId("inline-pair".into());
-    let opened = service.open_before_after(id.clone(), directory.path().to_owned()).await?;
+    let opened = service.open_before_after(id.clone(), directory.path().to_owned(), false).await?;
     let frame = opened.snapshot;
     let row = frame.block.iter().find(|block| block.text.wire_rows().contains(&"color = green".into())).unwrap();
     let removed: Vec<_> = row.metadata.gutter.iter()
@@ -99,7 +99,8 @@ async fn before_after_discovers_and_opens_nested_pairs_independently() -> Result
     }
     let (service, _, _) = saved_documents();
     let id = DocumentId("before-after".into());
-    let opened = service.open_before_after(id.clone(), root.to_path_buf()).await?;
+    let opened = service.open_before_after(id.clone(), root.to_path_buf(), true).await?;
+    assert!(opened.diff_view.unwrap().hide_rename_references);
     let headings = opened.snapshot.block.iter()
         .filter(|block| !block.metadata.section.is_empty())
         .collect::<Vec<_>>();

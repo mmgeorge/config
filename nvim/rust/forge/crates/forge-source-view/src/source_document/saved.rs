@@ -56,7 +56,7 @@ enum SavedOpening {
 
 enum SavedInput {
     Patch(SavedDiffSource),
-    Directory(PathBuf),
+    Directory(PathBuf, bool),
 }
 
 struct PreparedSaved {
@@ -77,12 +77,14 @@ impl SourceDocumentService {
     }
 
     /// Open all matching before and after snapshots underneath the selected directory.
-    pub async fn open_before_after(&self, id: DocumentId, directory: PathBuf) -> Result<SourceOpen> {
+    pub async fn open_before_after(
+        &self, id: DocumentId, directory: PathBuf, hide_rename_references: bool,
+    ) -> Result<SourceOpen> {
         ensure!(directory.is_absolute(), "comparison directory must be absolute");
         self.open_saved(
             id,
             "Before / After".into(),
-            SavedInput::Directory(directory),
+            SavedInput::Directory(directory, hide_rename_references),
         )
         .await
     }
@@ -109,7 +111,7 @@ impl SourceDocumentService {
                 let patch_fallback = matches!(&input, SavedInput::Patch(_));
                 let input_bytes = match &input {
                     SavedInput::Patch(source) => source.text.len(),
-                    SavedInput::Directory(_) => 0,
+                    SavedInput::Directory(..) => 0,
                 };
                 let (original, model) =
                     saved_worker(syntax.pool(), input_bytes, move || {
@@ -124,8 +126,8 @@ impl SourceDocumentService {
                                     SavedDiffProjection::new(source, SavedPatchPresentation::Raw),
                                 ))
                             }
-                            SavedInput::Directory(directory) => {
-                                let model = pairs::load(&directory)?;
+                            SavedInput::Directory(directory, hide_references) => {
+                                let model = pairs::load(&directory, hide_references)?;
                                 Ok((SourceVersion::empty(Representation::Raw), Ok(model)))
                             }
                         }

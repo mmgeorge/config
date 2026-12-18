@@ -1,2 +1,2 @@
 1 1 ~ fn [-foo-]{+baz+}(value: u32) -> u32 {
-6 6 =     baz(count)
+6 6 ~     [-foo-]{+baz+}(count)

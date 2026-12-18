@@ -1,5 +1,11 @@
 //! Translate grammar nodes into lexical scope and reference decisions.
 
+mod bash;
+mod cpp;
+mod go;
+mod javascript;
+mod kotlin;
+mod lua;
 mod rust;
 mod typescript;
 
@@ -11,6 +17,12 @@ use tree_sitter::Node;
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(in crate::syntax) enum BindingProfile {
+    Bash,
+    Cpp,
+    Go,
+    Javascript,
+    Kotlin,
+    Lua,
     /// Resolve Rust items, patterns and implementation receivers.
     Rust,
     /// Resolve TypeScript and TSX declarations and class receivers.
@@ -20,6 +32,12 @@ pub(in crate::syntax) enum BindingProfile {
 impl BindingProfile {
     pub(super) fn rules(self) -> &'static Rules {
         match self {
+            Self::Bash => &bash::RULES,
+            Self::Cpp => &cpp::RULES,
+            Self::Go => &go::RULES,
+            Self::Javascript => &javascript::RULES,
+            Self::Kotlin => &kotlin::RULES,
+            Self::Lua => &lua::RULES,
             Self::Rust => &rust::RULES,
             Self::Typescript => &typescript::RULES,
         }
@@ -27,6 +45,7 @@ impl BindingProfile {
 }
 
 /// The shared resolver selects one adapter per comparison, before walking any nodes.
+#[derive(Clone, Copy)]
 pub(super) struct Rules {
     pub(super) classify: for<'a> fn(Node<'a>) -> Action<'a>,
     pub(super) target: for<'a> fn(Node<'a>, &'a str) -> Option<Target<'a>>,
@@ -36,9 +55,23 @@ pub(super) struct Rules {
     pub(super) type_name: &'static str,
     pub(super) identifiers: &'static [&'static str],
     pub(super) pattern_names: &'static [&'static str],
+    /// References that simultaneously declare a public key.
+    pub(super) shorthand: &'static [&'static str],
 }
 
 impl Rules {
+    const LEXICAL: Self = Self {
+        classify: |_| Action::Visit(Boundary::Same),
+        target: |_, _| Some(Target::Lexical(Space::Value)),
+        constructors: &[],
+        local: "",
+        type_wrapper: "",
+        type_name: "",
+        identifiers: &["identifier"],
+        pattern_names: &["identifier"],
+        shorthand: &[],
+    };
+
     pub(super) fn constructor(&self, node: Node<'_>) -> bool {
         self.constructors.contains(&node.kind())
     }
@@ -63,6 +96,8 @@ pub(super) enum Action<'a> {
     Identifier,
     /// Bind a simple name or mask a destructuring pattern.
     Declare(Option<Node<'a>>, Space, Boundary<'a>),
+    /// Qualify a method name by a receiver type or argument type.
+    Method { name: Node<'a>, qualifier: Node<'a> },
     /// Mask a pattern in its lexical owner.
     Pattern(Option<Node<'a>>, Boundary<'a>),
     /// Enter a scope or continue in the current one.
@@ -98,5 +133,7 @@ pub(super) enum Target<'a> {
     Receiver,
     /// Resolve the named receiver before looking up its member.
     Member(&'a str, Space),
+    /// Resolve a method in its receiver's declaring scope.
+    Method { receiver: &'a str, argument: Option<&'a str> },
 }
 

@@ -206,7 +206,7 @@ fn focused() -> [Case; 2] {
             path: "counter.rs".into(),
             case: "function_rename".into(),
             ranges: vec![[1, 1, 1, 1], [6, 1, 6, 1]],
-            rows: vec![(Some(1), Some(1), '~'), (Some(6), Some(6), '=')],
+            rows: vec![(Some(1), Some(1), '~'), (Some(6), Some(6), '~')],
         },
     ]
 }

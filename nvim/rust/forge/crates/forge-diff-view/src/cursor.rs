@@ -712,6 +712,9 @@ impl DisplayCursor {
             let mut comparison = self.row_comparison(&candidate, decoration_limit);
             if let RowCoordinates::Added { new_line } = candidate.coordinates
                 && let Some(old_line) = comparison.counterpart
+                // A displaced row can change lexical scope. Keep its explicit
+                // indentation edits when its origin is outside this replacement.
+                && self.diff.hunks()[self.raw_index].old_lines.contains(&old_line)
                 && let Some(removals) = comparison.inline.as_mut()
                 && let Some([before, after]) = &self.syntax_pair
                 && let Some(old_text) = before.source_row(old_line)

@@ -22,11 +22,14 @@ pub struct RenameReference {
     pub columns: Range<usize>,
     /// Comparison-local identity, independent of spelling.
     pub declaration: usize,
+    /// A key and a value share the token. Hiding the value would hide a key edit.
+    pub shorthand: bool,
 }
 
 /// Resolved uses by zero-based source row. Declaration names never appear here.
 #[derive(Default, Debug)]
 pub struct RenameReferences {
+    declarations: BTreeMap<usize, (Range<usize>, Range<usize>)>,
     old: BTreeMap<usize, Vec<RenameReference>>,
     new: BTreeMap<usize, Vec<RenameReference>>,
 }
@@ -67,6 +70,7 @@ impl RenameReferences {
         };
         let mut old = HashMap::new();
         let mut new = HashMap::new();
+        let mut declarations = BTreeMap::new();
         let mut pending = vec![(0, 0)];
         while let Some((a, b)) = pending.pop() {
             budget.check().map_err(stop_error)?;
@@ -106,6 +110,7 @@ impl RenameReferences {
                 }
                 old.insert((first.space, first.name.start_byte()), first.name.start_byte());
                 new.insert((second.space, second.name.start_byte()), first.name.start_byte());
+                declarations.insert(first.name.start_byte(), (first.name.byte_range(), second.name.byte_range()));
                 if let (Some(i), Some(j)) = (first.inner, second.inner) {
                     pending.push((i, j))
                 }
@@ -116,11 +121,17 @@ impl RenameReferences {
             return Ok(Self::default());
         }
         let result = Self {
+            declarations,
             old: Index::references(before, &old, budget)?,
             new: Index::references(after, &new, budget)?,
         };
         timer.finish(Outcome::Completed, old.len(), 0);
         Ok(result)
+    }
+
+    /// Iterate paired binding names in original source order, separate from their uses.
+    pub fn declarations(&self) -> impl Iterator<Item = &(Range<usize>, Range<usize>)> {
+        self.declarations.values()
     }
 
     /// Get the uses on a zero-based line in source order.
@@ -132,9 +143,9 @@ impl RenameReferences {
         rows.get(&line).map_or(&[], Vec::as_slice)
     }
 
-    /// Check whether both sides of a raw edit have candidate references.
+    /// A displaced call can leave references on only one side of a raw edit.
     pub fn intersects(&self, old: Range<usize>, new: Range<usize>) -> bool {
-        self.old.range(old).next().is_some() && self.new.range(new).next().is_some()
+        self.old.range(old).next().is_some() || self.new.range(new).next().is_some()
     }
 }
 
@@ -309,6 +320,7 @@ struct Index<'a> {
     names: HashSet<usize>,
     uses: Vec<(Node<'a>, usize)>,
     implementations: HashMap<(usize, &'a str), Option<usize>>,
+    method_groups: HashMap<(usize, &'a str), usize>,
 }
 
 impl<'a> Index<'a> {
@@ -349,6 +361,7 @@ impl<'a> Index<'a> {
             names: HashSet::new(),
             uses: Vec::new(),
             implementations: HashMap::new(),
+            method_groups: HashMap::new(),
         };
         index.scopes[0].bytes = 0..text.len();
         let mut work = vec![(source.root_node(), 0)];
@@ -371,6 +384,17 @@ impl<'a> Index<'a> {
                 Action::Visit(boundary) => index.enter(node, scope, boundary, None),
                 Action::Declare(name, space, boundary) => {
                     index.enter(node, scope, boundary, name.map(|key| (key, space)))
+                }
+                Action::Method { name, qualifier } => {
+                    let key = &text[qualifier.byte_range()];
+                    let group = *index.method_groups.entry((scope, key)).or_insert_with(|| {
+                        let group = index.scopes.len();
+                        let bytes = index.scopes[scope].bytes.clone();
+                        index.scopes.push(Scope { bytes, parent: Some(scope), ..Scope::default() });
+                        unique(&mut index.scopes[scope].anonymous, (node.kind_id(), key), group);
+                        group
+                    });
+                    index.enter(node, group, Boundary::Nested, Some((name, Space::Member)))
                 }
                 Action::Pattern(pattern, boundary) => {
                     let inner = index.enter(node, scope, boundary, None);
@@ -483,6 +507,7 @@ impl<'a> Index<'a> {
                         owner: scope,
                         declaration: Some(decl.name.start_byte()),
                         namespace: decl.space,
+                        shorthand: self.profile.shorthand.contains(&node.kind()),
                     });
                 }
             }
@@ -512,6 +537,7 @@ impl<'a> Index<'a> {
                 rows.entry(row).or_default().push(RenameReference {
                     columns: usage.bytes.start - start..usage.bytes.end - start,
                     declaration,
+                    shorthand: usage.shorthand,
                 });
             }
         }
@@ -542,6 +568,20 @@ impl<'a> Index<'a> {
     fn resolve(&self, node: Node<'a>, scope: usize) -> Option<Declaration<'a>> {
         let name = &self.text[node.byte_range()];
         let (owner, space) = match (self.profile.target)(node, self.text)? {
+            Target::Method { receiver, argument } => {
+                let (container, object) = self.lookup(scope, receiver, Space::Value)?;
+                let ty = self.profile.receiver_type(object.node)?;
+                let (owner, class) = self.lookup(container, &self.text[ty.byte_range()], Space::Type)?;
+                let (scope, key) = if let Some(argument) = argument {
+                    let (_, value) = self.lookup(scope, argument, Space::Value)?;
+                    let parameter = self.profile.receiver_type(value.node)?;
+                    (class.inner?, &self.text[parameter.byte_range()])
+                } else {
+                    (owner, &self.text[ty.byte_range()])
+                };
+                let group = *self.method_groups.get(&(scope, key))?;
+                return *self.scopes[group].declarations.get(&(Space::Member, name))?;
+            }
             Target::Lexical(space) => {
                 let (_, decl) = self.lookup(scope, name, space)?;
                 return (!self.profile.initializing(decl.node, node)).then_some(decl);

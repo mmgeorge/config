@@ -1787,10 +1787,10 @@ function M.open(options)
   local structural, delimiters = preferences.structural(), preferences.delimiters()
   local extractions = preferences.extractions()
   local hide_references = preferences.hide_rename_references()
-  if structural or not delimiters or not extractions or not hide_references then
+  if structural or not delimiters or not extractions or hide_references then
     opening.diff_view = { presentation = "full", visibility = "all", tree_sitter_diff = structural,
       hide_delimiter_changes = not delimiters or nil, disable_extractions = not extractions or nil }
-    if not hide_references then opening.diff_view.hide_rename_references = false end
+    if hide_references then opening.diff_view.hide_rename_references = true end
   end
   if options.comparison then
     opening.operation = "comparison"

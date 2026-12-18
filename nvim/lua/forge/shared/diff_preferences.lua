@@ -19,13 +19,13 @@ end
 
 ---@return boolean
 function M.hide_rename_references()
-  return vim.uv.fs_stat(markers.path("display", "hide-rename-references") .. ".disabled") == nil
+  return vim.uv.fs_stat(markers.path("display", "hide-rename-references") .. ".enabled") ~= nil
 end
 
 ---@param enabled boolean
 ---@return boolean
 function M.set_hide_rename_references(enabled)
-  return markers.set(markers.path("display", "hide-rename-references"), "disabled", not enabled)
+  return markers.set(markers.path("display", "hide-rename-references"), "enabled", enabled)
 end
 
 ---@return boolean

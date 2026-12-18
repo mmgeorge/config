@@ -4,8 +4,8 @@ use crate::{
     intraline::{IntralinePolicy, LineComparison},
     matching::structural::moved_line,
 };
-use forge_syntax::{profile::Outcome, source::SourceSide::{Old, New}};
-use std::collections::HashMap;
+use forge_syntax::{profile::Outcome, source::SourceSide::{Old, New}, syntax::normalized::Kind};
+use std::collections::{HashMap, HashSet};
 
 mod guards;
 mod callback;
@@ -22,6 +22,7 @@ pub(super) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
     let Some([before, after]) = context.roots() else { return Ok(()) };
     let timer = context.budget.profile().measure("relationships.blocks");
     let mut headers = HashMap::new();
+    let mut bodies = HashMap::new();
     for (index, edit) in state.raw.hunks().iter().enumerate() {
         for (side, source, lines, bytes) in [
             (0, before, &edit.old_lines, &edit.old_bytes),
@@ -40,15 +41,39 @@ pub(super) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
                 if close <= line || !lines.contains(&close) { continue; }
                 let conversion = callback::identity(source, line, close, side == 0)
                     .filter(|_| if side == 0 { line > lines.start } else { close + 1 < lines.end });
+                let endpoint = Endpoint { hunk: index, line, close, byte: start };
                 for key in std::iter::once((header, "")).chain(conversion) {
                     let entry = headers.entry(key).or_insert([None, None]);
                     entry[side] = Some(if entry[side].is_some() { None }
-                        else { Some(Endpoint { hunk: index, line, close, byte: start }) });
+                        else { Some(endpoint) });
+                }
+                // A shared prologue alone is weak evidence. Require matching
+                // documentation and owner, then verify the entire body below.
+                let units = &state.affected.units[side];
+                let first = units.partition_point(|unit| unit.bytes.start < start);
+                if line > lines.start
+                    && let Some(comment) = source.comment_body(line - 1)
+                    && !comment.is_empty()
+                    && let Some(unit) = units[first..].iter().take_while(|u| u.bytes.start < byte)
+                        .find(|u| u.kind == Kind::Function)
+                {
+                    let text = source.source().text();
+                    let owner = unit.parent.map(|i| {
+                        text[units[i].bytes.clone()].lines().next().unwrap_or_default().trim()
+                    });
+                    let documentation = &source.source_row(line - 1).unwrap()[comment];
+                    let entry = bodies.entry((owner, documentation)).or_insert([None, None]);
+                    entry[side] = Some(if entry[side].is_some() { None } else { Some(endpoint) });
                 }
             }
         }
     }
     let mut pairs: Vec<_> = headers.into_values().filter_map(|[a, b]| Some((a??, b??))).collect();
+    let claimed: HashSet<_> = pairs.iter().flat_map(|(a, b)| [(Old, a.line), (New, b.line)]).collect();
+    pairs.extend(bodies.into_values().filter_map(|[a, b]| {
+        let (a, b) = (a??, b??);
+        (!claimed.contains(&(Old, a.line)) && !claimed.contains(&(New, b.line))).then_some((a, b))
+    }));
     pairs.sort_by_key(|(a, b)| (a.line, b.line));
     let mut count = 0;
     let mut end = 0;
@@ -66,6 +91,10 @@ pub(super) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
         if converted {
             matches.retain(|&(i, j)| i != a.line && i != a.close && j != b.line && j != b.close);
             matches.extend([(a.line, b.line), (a.close, b.close), (a.line - 1, b.close + 1)]);
+        } else if old[0] != new[0] {
+            if !retained_body(&old, &new) { continue; }
+            matches.retain(|&(i, j)| i != a.line && j != b.line);
+            matches.push((a.line, b.line));
         }
         let guards = guards::match_expanded(&old, &new, a.line, b.line);
         if !guards.is_empty() {
@@ -142,6 +171,31 @@ pub(super) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
     }
     timer.finish(Outcome::Completed, count, 0);
     Ok(())
+}
+
+/// Allow an unchanged body or a literal parameterized in the new signature.
+/// Preserve punctuation, call names, statement order and every other token.
+fn retained_body(old: &[&str], new: &[&str]) -> bool {
+    let separator = |c: char| !c.is_alphanumeric() && c != '_';
+    if old.len() != new.len() { return false; }
+    let mut parameter = None;
+    for (&left, &right) in old[1..].iter().zip(&new[1..]) {
+        if left == right { continue; }
+        if left.matches(separator).ne(right.matches(separator)) { return false; }
+        for (a, b) in left.split(separator).zip(right.split(separator)) {
+            if a == b { continue; }
+            if a.is_empty() || !a.bytes().all(|c| c.is_ascii_digit())
+                || !b.starts_with(char::is_alphabetic)
+                || !new[0].split(separator).any(|word| word == b)
+                || old[0].split(separator).any(|word| word == b)
+                || parameter.is_some_and(|pair| pair != (a, b))
+            {
+                return false;
+            }
+            parameter = Some((a, b));
+        }
+    }
+    true
 }
 
 fn align(old: &[&str], new: &[&str], a: Endpoint, b: Endpoint) -> Vec<(usize, usize)> {

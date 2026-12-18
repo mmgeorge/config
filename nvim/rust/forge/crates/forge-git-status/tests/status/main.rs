@@ -479,7 +479,7 @@ async fn structural_selection_stages_only_the_reflowed_statement() {
             .unwrap()
     };
     for (text, sign) in [
-        ("const snapshot = this.publish(order, events)", "+"),
+        ("const snapshot = this.publish(order, events)", "~"),
         ("  this.yard.finish(id, \"consume\")", " "),
         ("}", " "),
         ("return snapshot", "~"),
@@ -496,9 +496,19 @@ async fn structural_selection_stages_only_the_reflowed_statement() {
                 && mark.range.start.column == 0
                 && mark.range.end.column == 1)
     );
-    assert!(find("return snapshot").metadata.gutter.iter().any(
-        |mark| mark.position.column == 7 && mark.chunk[0].text == "this.publish(order, events)"
-    ));
+    // The call survives at the new binding. Only its prefix and the new
+    // reference are additions, independent of the selected condition.
+    for (line, start, end) in [
+        ("const snapshot = this.publish(order, events)", 0, "const snapshot = ".len()),
+        ("return snapshot", "return ".len(), "return snapshot".len()),
+    ] {
+        let block = find(line);
+        let additions: Vec<_> = block.metadata.visible_decoration.iter()
+            .filter(|mark| matches!(mark.capture.as_str(), "ForgeInlineAddBg" | "ForgeModifyRange"))
+            .map(|mark| (mark.range.start.column, mark.range.end.column)).collect();
+        assert_eq!(additions, [(start, end)], "{line}");
+        assert!(!block.metadata.gutter.iter().any(|mark| mark.chunk[0].capture == "ForgeInlineRemovedText"));
+    }
     assert!(
         !loaded
             .block

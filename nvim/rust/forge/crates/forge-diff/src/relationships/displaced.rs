@@ -25,7 +25,7 @@ enum Key<'a> {
 }
 
 /// Recover the nearest stable collection/declaration owner without visiting its children.
-fn owner<'a>(units: &[Unit], source: &'a str, byte: usize) -> Option<&'a str> {
+pub(super) fn owner<'a>(units: &[Unit], source: &'a str, byte: usize) -> Option<&'a str> {
     let mut at = units.partition_point(|unit| unit.bytes.start <= byte).checked_sub(1);
     while let Some(index) = at {
         let unit = &units[index];

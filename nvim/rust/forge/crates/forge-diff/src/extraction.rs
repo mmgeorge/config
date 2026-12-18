@@ -2,8 +2,8 @@
 use crate::intraline::{InlineRemoval, IntralinePolicy, LineComparison};
 use crate::raw::{RawDiff, RawHunkId};
 use crate::structural::{Change, StructuralRow};
-use forge_syntax::source::SourceCoordinate;
-use forge_syntax::syntax::{DiffToken, ExtractionCandidate, ParsedSource};
+use forge_syntax::source::{SourceCoordinate, SourceSide};
+use forge_syntax::syntax::{DiffToken, DiffUnit, ExtractionCandidate, ParsedSource, normalized::Kind};
 use imara_diff::{Algorithm, Diff, InternedInput};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -32,23 +32,208 @@ pub(crate) fn detect(
     if before.source_identity() != diff.source().old().identity()
         || after.source_identity() != diff.source().new_side().identity()
         || diff.source().display_only()
-        || !diff
-            .hunks()
-            .iter()
-            .any(|h| h.old_lines.len() > 1 && h.new_lines.len() <= 1)
+        || before.language() != after.language()
     {
         return Vec::new();
+    }
+    let mut links = exact_transfers(diff, before, after);
+    if !diff.hunks().iter().any(|h| h.old_lines.len() > 1 && h.new_lines.len() <= 1) {
+        return links;
     }
     let candidates = before.extraction_candidates(after);
     let mut counts = HashMap::new();
     for candidate in &candidates {
         *counts.entry(candidate.destination.lines.start).or_insert(0) += 1;
     }
-    candidates
+    links.extend(candidates
         .into_iter()
         .filter(|c| counts[&c.destination.lines.start] == 1)
-        .filter_map(|c| align(diff, before, after, c))
-        .collect()
+        .filter_map(|c| align(diff, before, after, c)));
+    links
+}
+
+/// Link a fresh helper whose complete computation moved verbatim. Validate
+/// all helpers sharing an insertion before collapsing any of their calls.
+fn exact_transfers(diff: &RawDiff, before: &ParsedSource, after: &ParsedSource) -> Vec<Extraction> {
+    let hunks = diff.hunks();
+    if !hunks.iter().any(|h| h.old_lines.len() == 1 && h.new_lines.len() == 1) {
+        return Vec::new();
+    }
+    let mut helpers = Vec::new();
+    let mut names = HashMap::new();
+    for hunk in hunks {
+        if !hunk.old_lines.is_empty() || hunk.new_lines.len() < 3 { continue; }
+        let Some(units) = after.diff_units(hunk.new_bytes.clone()) else { continue };
+        if units.is_empty() || units.iter().any(|unit| {
+            unit.kind != Kind::Function || unit.subject.is_empty() || unit.lines.len() < 3
+        }) { continue; }
+        for unit in &units {
+            names.insert(unit.subject, (0usize, None));
+        }
+        helpers.push((hunk, units));
+    }
+    if helpers.is_empty() { return Vec::new(); }
+
+    let separator = |c: char| c != '_' && c != '$' && !c.is_alphanumeric();
+    for (index, hunk) in hunks.iter().enumerate() {
+        if hunk.old_lines.len() != 1 || hunk.new_lines.len() != 1 { continue; }
+        for word in after.source().text()[hunk.new_bytes.clone()].split(separator) {
+            if let Some((_, site)) = names.get_mut(word) { *site = Some(index); }
+        }
+    }
+    names.retain(|_, (_, site)| site.is_some());
+    if names.is_empty() { return Vec::new(); }
+
+    // A pre-existing spelling, another use or a shadowing declaration makes
+    // this exact transfer ambiguous. Count once across all candidate names.
+    for word in before.source().text().split(separator) {
+        names.remove(word);
+    }
+    if names.is_empty() { return Vec::new(); }
+    for word in after.source().text().split(separator) {
+        if let Some((count, _)) = names.get_mut(word) { *count += 1; }
+    }
+
+    let mut links = Vec::new();
+    for (insertion, units) in helpers {
+        let mut offsets = vec![insertion.new_bytes.start];
+        offsets.extend(after.source().text()[insertion.new_bytes.clone()]
+            .match_indices('\n').map(|(i, _)| insertion.new_bytes.start + i + 1));
+        let mut group = Vec::new();
+        for helper in &units {
+            let Some(&(2, Some(index))) = names.get(helper.subject) else { break };
+            let Some(start) = offsets.get(helper.lines.start + 1 - insertion.new_lines.start) else { break };
+            let Some(end) = offsets.get(helper.lines.end - 1 - insertion.new_lines.start) else { break };
+            let body = *start..*end;
+            let Some(link) = exact_transfer(diff, before, after, index, helper, body) else { break };
+            group.push(link);
+        }
+        if group.len() != units.len() { continue; }
+        group.sort_by_key(|link| link.original.start);
+        if group.windows(2).any(|pair| pair[0].original.end > pair[1].original.start) { continue; }
+        // Only exclusive raw edits can follow a collapsed call into staging.
+        // A shared insertion remains independently selectable.
+        if let [link] = group.as_mut_slice() {
+            link.edits.push(insertion.id);
+        }
+        links.extend(group);
+    }
+    links
+}
+
+fn exact_transfer(
+    diff: &RawDiff,
+    before: &ParsedSource,
+    after: &ParsedSource,
+    index: usize,
+    helper: &DiffUnit<'_>,
+    body: Range<usize>,
+) -> Option<Extraction> {
+    let hunks = diff.hunks();
+    let site = &hunks[index];
+    let statements = after.diff_units(body)?;
+    let (result, bindings) = statements.split_last()?;
+    if result.kind != Kind::Return || result.lines.len() != 1 { return None; }
+    let old = before.source_row(site.old_lines.start)?;
+    let call = site.new_lines.start;
+    let new = after.source_row(call)?;
+    let previous = before.diff_units(site.old_bytes.clone())?;
+    let [prior] = previous.as_slice() else { return None };
+    let units = after.diff_units(site.new_bytes.clone())?;
+    let [invocation] = units.as_slice() else { return None };
+    if prior.kind != invocation.kind || prior.subject != invocation.subject { return None; }
+    let name = helper.tokens.iter().find(|t| t.text == helper.subject)?;
+    let mut edits = vec![site.id];
+    let mut moved = BTreeMap::new();
+    let mut original = site.old_lines.clone();
+    let mut replacement = LineComparison {
+        counterpart: Some(site.old_lines.start),
+        inline: Some(Vec::new()),
+        ..Default::default()
+    };
+    if bindings.is_empty() {
+        // A returned subexpression may be enclosed in a delimiter pair at
+        // its old site. Keep the surrounding expression and its siblings.
+        let line = result.lines.start;
+        let returned = after.source_row(line)?;
+        if result.tokens.len() <= 2 { return None; }
+        let start = result.tokens.get(1)?.columns.start;
+        let expression = returned.get(start..)?.trim_end();
+        let position = old.find(expression)?;
+        let range = position..position + expression.len();
+        let (kind, extent) = before.enclosing_expression(original.start, range.clone())?;
+        if extent != range || after.enclosing_expression(line, start..start + expression.len())?.0 != kind {
+            return None;
+        }
+        let mut replaced = range;
+        if let Some(left) = position.checked_sub(1)
+            && before.delimiter_partner(original.start, left) == Some((original.start, replaced.end))
+        {
+            replaced = left..replaced.end + 1;
+        }
+        let (prefix, suffix) = (&old[..replaced.start], &old[replaced.end..]);
+        let target = new.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        let span = prefix.len()..prefix.len() + target.len();
+        let mut operands = invocation.tokens.iter().filter(|t| span.contains(&t.columns.start));
+        if after.enclosing_expression(call, span.clone())?.1 != span
+            || operands.find(|t| t.kind.is_none())?.text != helper.subject
+            || operands.next().is_none()
+        {
+            return None;
+        }
+        replacement.spans.push(span);
+        moved.insert(line, LineComparison {
+            counterpart: Some(original.start),
+            spans: vec![result.tokens.first()?.columns.clone()],
+            inline: Some(Vec::new()),
+            ..Default::default()
+        });
+    } else {
+        // An extracted chain ends at the surviving binding. Every preceding
+        // binding must be a contiguous, exclusively deleted source statement.
+        if invocation.kind != Kind::Binding || invocation.initializer_call.as_deref()? != [helper.subject]
+            || bindings.last()?.subject != invocation.subject
+            || result.tokens.get(1)?.text != invocation.subject
+            || result.tokens.len() != 2
+            || bindings.iter().any(|unit| unit.kind != Kind::Binding || unit.lines.len() != 1)
+        { return None; }
+        original.start = original.end.checked_sub(bindings.len())?;
+        let mut cursor = index;
+        let mut boundary = site.old_lines.start;
+        while boundary > original.start {
+            cursor = cursor.checked_sub(1)?;
+            let deletion = &hunks[cursor];
+            if !deletion.new_lines.is_empty() || deletion.new_lines.start != call
+                || deletion.old_lines.end != boundary || deletion.old_lines.start < original.start
+            { return None; }
+            edits.push(deletion.id);
+            boundary = deletion.old_lines.start;
+        }
+        for (source, binding) in original.clone().zip(bindings) {
+            let line = binding.lines.start;
+            if before.source_row(source)?.trim() != after.source_row(line)?.trim() { return None; }
+            moved.insert(line, LineComparison {
+                counterpart: Some(source),
+                structural: Some(StructuralRow {
+                    old: source..source + 1, new: line..line + 1, change: Change::Preserved,
+                }),
+                inline: Some(Vec::new()),
+                ..Default::default()
+            });
+        }
+        let column = invocation.tokens.iter().find(|t| t.in_initializer_call)?.columns.start;
+        if old.get(..column)? != new.get(..column)? { return None; }
+        replacement.spans.push(column..new.trim_end().len());
+        replacement.inline = Some(vec![InlineRemoval {
+            column, old_line: Some(site.old_lines.start), old_column: column, text: "<inline>".into(),
+        }]);
+    }
+    Some(Extraction {
+        source_start: original.start, original, call, heading: helper.lines.start,
+        destination: helper.lines.clone(),
+        destination_name: SourceCoordinate { side: SourceSide::New, line: name.row, byte_column: name.columns.start },
+        edits, replacement, moved,
+    })
 }
 
 fn align(

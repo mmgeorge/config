@@ -535,12 +535,32 @@
     {
       "path": "query/forge/javascript/language.toml",
       "origin": "Forge",
-      "sha256": "7c72dc14cd124a4000a15b508ac85d18a32594e1761a0b3f8e9cb89fef1be18d"
+      "sha256": "b4c33e5b970b49d400e9526ff2b230a3c053c6f49100451f3949803490a543d4"
     },
     {
       "path": "query/forge/lua/language.toml",
       "origin": "Forge",
-      "sha256": "d7a6d00811583047e242b5ac8c0cd6fec7058f0ced7f8a2089ad369be75ba6f4"
+      "sha256": "74d2f5b25a05fecf9d2d6b29a659e754959d1ab17abe095f8803a4c20e6c393d"
+    },
+    {
+      "path": "query/forge/bash/language.toml",
+      "origin": "Forge",
+      "sha256": "64797c950eb55e221fa0cdf5b54dc3c64d85ac73878f2b37e2b98f1e27f88ec1"
+    },
+    {
+      "path": "query/forge/cpp/language.toml",
+      "origin": "Forge",
+      "sha256": "ed7f67de371976171602dddb9d502945daa49b773ac0558ce0a3f055d515baf7"
+    },
+    {
+      "path": "query/forge/go/language.toml",
+      "origin": "Forge",
+      "sha256": "e944ec521e2addb5cb0b1a735a9bc8335c6d78bd20526ed450e2a4cc14109679"
+    },
+    {
+      "path": "query/forge/kotlin/language.toml",
+      "origin": "Forge",
+      "sha256": "e71f415109b0e44d3eb5606e71ff642f0cd660e080d530fc4a566126a032ff35"
     },
     {
       "path": "query/forge/rust/plan.scm",

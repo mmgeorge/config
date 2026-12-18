@@ -38,7 +38,8 @@ async fn shadowed_rename() {
 #[tokio::test]
 async fn split_handoff() {
     let comparison = typescript("split_handoff").await;
-    let actual = rows(&frame(&mut comparison.combined(), one_row()), 0);
+    let mut view = comparison.combined();
+    let actual = rows(&frame(&mut view, one_row()), 0);
     for (old, new) in [(4, 10), (5, 11), (6, 16), (7, 17)] {
         let row = revised(&actual, new);
         assert_eq!(row.old, Some(old), "{row:?}");
@@ -49,6 +50,16 @@ async fn split_handoff() {
         let row = revised(&actual, line);
         assert_eq!(row.added, [(column, call.to_owned())]);
         assert_eq!(row.removed, [(column, "<inline>".to_owned())]);
+    }
+    for (call, original) in [(4, 4..=5), (5, 6..=7)] {
+        view.toggle_extraction(call - 1).unwrap();
+        let expanded = rows(&frame(&mut view, one_row()), 0);
+        for line in original {
+            assert_eq!(expanded.iter().filter(|row| row.old == Some(line) && row.kind == '-').count(), 1,
+                "missing original line {line} for expanded call {call}");
+        }
+        view.toggle_extraction(call - 1).unwrap();
+        assert_eq!(rows(&frame(&mut view, one_row()), 0), actual);
     }
 }
 

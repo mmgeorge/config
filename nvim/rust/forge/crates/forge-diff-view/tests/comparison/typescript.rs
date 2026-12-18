@@ -16,7 +16,7 @@ async fn presentation_controls_do_not_change_analysis() {
         DiffViewOptions { compact_context: false, ..baseline },
         DiffViewOptions { visibility: DiffVisibility::Public, ..baseline },
         DiffViewOptions { disable_extractions: true, ..baseline },
-        DiffViewOptions { hide_rename_references: false, ..baseline },
+        DiffViewOptions { hide_rename_references: true, ..baseline },
         DiffViewOptions {
             filters: Some(SourceFilters {
                 imports: true, deletes: true, ..Default::default()

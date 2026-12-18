@@ -11,6 +11,7 @@ pub(super) static RULES: super::Rules = super::Rules {
     type_name: "type_identifier",
     identifiers: &["identifier", "type_identifier", "property_identifier"],
     pattern_names: &["identifier", "shorthand_property_identifier_pattern"],
+    shorthand: &["shorthand_property_identifier"],
 };
 
 /// Classify declarations and preserve the lexical receiver of arrow functions.
@@ -52,7 +53,7 @@ pub(super) fn classify(node: Node<'_>) -> Action<'_> {
         "function_expression" => Visit(Detached),
         "statement_block" | "arrow_function" | "method_definition" | "method_signature"
         | "for_statement" => Visit(Nested),
-        "identifier" | "property_identifier" | "type_identifier" => Identifier,
+        "identifier" | "property_identifier" | "type_identifier" | "shorthand_property_identifier" => Identifier,
         _ => Visit(Same),
     }
 }

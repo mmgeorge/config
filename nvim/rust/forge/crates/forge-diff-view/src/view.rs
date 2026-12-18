@@ -51,7 +51,7 @@ pub struct DiffViewOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tree_sitter_diff: bool,
     /// Neutral display for references to a renamed declaration in the same file.
-    #[serde(default = "enabled_default", skip_serializing_if = "is_enabled")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_rename_references: bool,
     /// Suppress delimiter-only emphasis without changing hunk membership.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -70,7 +70,7 @@ impl DiffViewOptions {
             filters: None,
             compact_context: false,
             tree_sitter_diff: false,
-            hide_rename_references: enabled_default(),
+            hide_rename_references: false,
             hide_delimiter_changes: false,
             disable_extractions: false,
             visibility,
@@ -259,14 +259,4 @@ impl DiffViewState {
         self.requested.options = self.committed;
         true
     }
-}
-
-/// Enable the preference for callers that omit the field.
-fn enabled_default() -> bool {
-    true
-}
-
-/// Keep explicit opt-outs in serialized view updates.
-fn is_enabled(enabled: &bool) -> bool {
-    *enabled
 }

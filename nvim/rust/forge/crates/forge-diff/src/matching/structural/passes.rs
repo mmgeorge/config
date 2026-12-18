@@ -19,7 +19,14 @@ pub(crate) fn expressions(context: &ComparisonContext<'_>, state: &mut Compariso
     let mut matched = 0;
     for (index, decision) in state.decisions.hunks.iter_mut().enumerate() {
         context.check()?;
-        decision.structural = super::compare(&state.raw, index, before, after);
+        if let Some((rows, partitions)) = super::collection::reordered_fields(
+            &state.raw, index, &state.affected.units,
+        ) {
+            decision.structural = Some(rows);
+            state.affected.reordered.insert(index, partitions);
+        } else {
+            decision.structural = super::compare(&state.raw, index, before, after);
+        }
         matched += usize::from(decision.structural.is_some());
     }
     measurement.finish(Outcome::Completed, matched, 0);

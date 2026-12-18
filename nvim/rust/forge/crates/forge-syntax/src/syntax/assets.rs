@@ -191,6 +191,7 @@ registry! {
         Cpp("cpp", tree_sitter_cpp::LANGUAGE.into()) {
             aliases: ["c++"],
             extensions: ["C", "cc", "cxx", "hpp", "hh", "hxx", "h++", "ipp", "tpp"],
+            spec: "language.toml",
             queries: {
                 forge: [units, filters],
                 upstream: [highlights, injections],
@@ -316,6 +317,7 @@ registry! {
         }
         Bash("bash", tree_sitter_bash::LANGUAGE.into()) {
             extensions: ["sh"],
+            spec: "language.toml",
             queries: {
                 forge: [units],
             }
@@ -332,6 +334,7 @@ registry! {
             }
         }
         Go("go", tree_sitter_go::LANGUAGE.into()) {
+            spec: "language.toml",
             queries: {
                 forge: [units],
             }
@@ -349,6 +352,7 @@ registry! {
         }
         Kotlin("kotlin", tree_sitter_kotlin_sg::LANGUAGE.into()) {
             extensions: ["kt", "kts"],
+            spec: "language.toml",
             queries: {
                 forge: [units],
             }

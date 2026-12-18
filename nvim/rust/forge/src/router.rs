@@ -391,6 +391,8 @@ enum SourceRequest {
     BeforeAfter {
         document: DocumentId,
         directory: PathBuf,
+        #[serde(default)]
+        hide_rename_references: bool,
     },
     Open {
         document: DocumentId,
@@ -874,9 +876,9 @@ impl HostRouter {
             RoutedMethod::RepositorySourceDocument => {
                 let params: SourceRequest = request.take_params()?;
                 let response = match params {
-                    SourceRequest::BeforeAfter { document, directory } => Response::success(
+                    SourceRequest::BeforeAfter { document, directory, hide_rename_references } => Response::success(
                         request.id,
-                        self.host.sources.open_before_after(document, directory).await?,
+                        self.host.sources.open_before_after(document, directory, hide_rename_references).await?,
                     )?,
                     SourceRequest::Open {
                         document,

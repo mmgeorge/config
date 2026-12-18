@@ -880,9 +880,9 @@ method reordered within its class when its attached comments also match and
 the move occupies separate deletion and insertion hunks. Press `<leader>u`
 to review the move line by line. Whole-file actions include the move.
 
-**Hide rename references** starts on in the same Display settings. In
-Full / All Tree-sitter diffs for TypeScript, TSX and Rust, Forge highlights
-a rename at the declaration.
+Forge highlights renamed declarations and their uses by default. Enable
+**Hide rename references** under System → Display to reduce repeated
+highlights in Full / All Tree-sitter diffs, including `:ForgeDiffBeforeAfter`.
 When Forge can match a reference to that declaration in both versions of the
 same file, it shows the new name without highlighting the rename again.
 Other edits on the line and uncertain matches stay highlighted. Press

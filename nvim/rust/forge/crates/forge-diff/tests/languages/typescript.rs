@@ -214,6 +214,38 @@ async fn token_edits() {
 }
 
 #[tokio::test]
+async fn renamed_uses_follow_their_calls_after_reordering() {
+    let before = "function send(tone: number) {\n  record(tone)\n  ring(tone)\n}\n";
+    let after = "function send(note: number) {\n  ring(note)\n  record(note)\n}\n";
+    let diff = compare(before, after);
+    let references = diff.relationships().iter().find_map(|link| match link {
+        Relationship::Rename(left, right, uses)
+            if &before[left.bytes.clone()] == "tone" && &after[right.bytes.clone()] == "note" => Some(uses),
+        _ => None,
+    }).unwrap_or_else(|| panic!("missing parameter rename: {:?}", diff.relationships()));
+    assert_eq!(references.len(), 2, "{:?}", diff.relationships());
+    for caller in ["record(", "ring("] {
+        let origin = before.find(caller).unwrap() + caller.len();
+        let destination = after.find(caller).unwrap() + caller.len();
+        assert!(references.iter().any(|(a, b)| a.bytes.start == origin && b.bytes.start == destination),
+            "{caller} {origin} -> {destination}: {references:?}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_keys_do_not_establish_a_unique_reorder() {
+    let before = "function palette() {\n  return { ink: 7, hue: 2, ink: 7 }\n}\n";
+    let after = "function palette() {\n  return {\n    ink: 8,\n    ink: 9,\n    hue: 2,\n  }\n}\n";
+    let diff = compare(before, after);
+    for link in diff.relationships() {
+        if let Relationship::Move(left, right) = link {
+            assert!(!before[left.bytes.clone()].contains("ink")
+                && !after[right.bytes.clone()].contains("ink"), "{link:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn unicode_reflow() {
     let input = fixture("typescript/unicode_reflow");
     let (before, after) = (input.before.as_str(), input.after.as_str());

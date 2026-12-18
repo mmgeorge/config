@@ -2,6 +2,21 @@
 use super::{compare, engine, frame, one_row, rows};
 use forge_diff::test_support::fixture;
 
+#[tokio::test]
+async fn shared_prologue_does_not_identify_a_moved_method() {
+    let anchor = "    fn reset(&self) {\n        begin();\n        clear();\n        flush();\n        end();\n    }\n";
+    let common = "        let reading = self.read();\n        let value = reading.scale();\n";
+    let before = format!("impl Gauge {{\n    /// Process a reading.\n    fn save(&self) {{\n{common}        persist(value);\n    }}\n{anchor}}}\n");
+    let after = format!("impl Gauge {{\n{anchor}    /// Process a reading.\n    fn check(&self) {{\n{common}        validate(value);\n    }}\n}}\n");
+    let comparison = compare(&engine(Default::default()), &before, &after, Some(super::SyntaxLanguage::Rust)).await;
+    let original = before.find("fn save").unwrap();
+    let revised = after.find("fn check").unwrap();
+    assert!(!comparison.diff.relationships().iter().any(|link| matches!(link,
+        forge_diff::comparison::Relationship::Move(left, right)
+            if left.bytes.contains(&original) && right.bytes.contains(&revised)
+    )));
+}
+
 /// In revised order, each surviving line must have exactly one row carrying both
 /// source coordinates. Include the displaced siblings as well as the anchor.
 async fn retained(case: &str, expected: &[(usize, usize)]) {

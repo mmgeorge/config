@@ -1,12 +1,13 @@
 //! Resolve displaced units after ordered matching without changing raw actions.
-use crate::comparison::{ComparisonError, Location, Relationship, state::{ComparisonContext, ComparisonState}};
+use crate::comparison::{ComparisonError, Relationship, state::{ComparisonContext, ComparisonState}};
 mod cross_document;
 pub(crate) use cross_document::cross_document;
 use forge_syntax::{profile::Outcome, source::SourceSide::{New, Old}, syntax::{RenameReferences, normalized::Kind}};
-use std::{collections::{BTreeMap, HashMap}, sync::Arc};
+use std::collections::{BTreeMap, HashMap};
 
 mod displaced;
 mod blocks;
+mod exact;
 
 pub(crate) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result<(), ComparisonError> {
     if context.options.mode == crate::comparison::MatchingMode::Lines { return Ok(()); }
@@ -21,20 +22,28 @@ pub(crate) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
         }
     }
     if context.roots().is_none() { return Ok(()); }
-    moves(context, state)?;
+    let exact = moves(context, state)?;
     extractions(context, state)?;
     blocks::resolve(context, state)?;
+    exact::project(context, state, exact)?;
     displaced::resolve(context, state)?;
     renames(context, state)
 }
 
-fn moves(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result<(), ComparisonError> {
+fn moves(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result<Vec<exact::Transfer>, ComparisonError> {
     let phase = context.budget.profile().measure("relationships.moves");
-    let Some([before, after]) = context.roots() else { return Ok(()) };
+    let Some([before, after]) = context.roots() else { return Ok(Vec::new()) };
     state.decisions.comments = crate::matching::structural::moved_comments(&state.raw, before, after);
     let left = before.source().text();
     let right = after.source().text();
     let mut counts = HashMap::new();
+    let exact = exact::candidates(context, state, [left, right])?;
+    for pair in &exact {
+        for line in left[pair.old.bytes.clone()].lines() {
+            context.check()?;
+            counts.insert(line.trim(), [0, 0]);
+        }
+    }
     for candidate in &state.displaced {
         counts.insert(left[candidate.before.bytes.clone()].trim(), [0, 0]);
         counts.insert(right[candidate.after.bytes.clone()].trim(), [0, 0]);
@@ -60,7 +69,12 @@ fn moves(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result
         state.relationships.push(Relationship::Move(pair.before, pair.after));
     }
     phase.finish(Outcome::Completed, state.relationships.len(), 0);
-    Ok(())
+    Ok(exact.into_iter().filter(|pair| {
+        left[pair.old.bytes.clone()].lines().any(|line| {
+            let key = line.trim();
+            counts[key] == [1, 1] && key.chars().any(char::is_alphabetic)
+        })
+    }).collect())
 }
 
 fn renames(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result<(), ComparisonError> {
@@ -75,43 +89,35 @@ fn renames(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Resu
     }
     let references = RenameReferences::between(before, after, &owners, context.budget).unwrap_or_default();
     context.check()?;
-    let mut uses = BTreeMap::<usize, [Vec<Location>; 2]>::new();
+    let mut uses = BTreeMap::<usize, [Vec<crate::rename::Usage>; 2]>::new();
     for (index, hunk) in state.raw.hunks().iter().enumerate() {
         context.check()?;
         if !references.intersects(hunk.old_lines.clone(), hunk.new_lines.clone()) { continue; }
-        crate::rename::project(&state.raw, index, &references, &mut state.decisions.hunks[index]);
+        if !hunk.old_lines.is_empty() && !hunk.new_lines.is_empty() {
+            crate::rename::project(&state.raw, index, &references, &mut state.decisions.hunks[index]);
+        }
         for (i, side, lines, bytes, text) in [(0, Old, &hunk.old_lines, &hunk.old_bytes, old),
             (1, New, &hunk.new_lines, &hunk.new_bytes, new)] {
             let mut start = bytes.start;
             for (line, value) in lines.clone().zip(text[bytes.clone()].split_inclusive('\n')) {
-                for usage in references.line(side, line) {
+                let references = references.line(side, line);
+                if references.is_empty() {
+                    start += value.len();
+                    continue;
+                }
+                let shape: std::sync::Arc<str> = crate::rename::key(value, references).into();
+                for (ordinal, usage) in references.iter().enumerate() {
                     let range = start + usage.columns.start..start + usage.columns.end;
-                    uses.entry(usage.declaration).or_default()[i].push(context.location(side, range));
+                    uses.entry(usage.declaration).or_default()[i].push(crate::rename::Usage {
+                        location: context.location(side, range),
+                        shape: (shape.clone(), ordinal),
+                    });
                 }
                 start += value.len();
             }
         }
     }
-    let mut declarations = BTreeMap::new();
-    for (side, body, name) in &state.decisions.declarations {
-        context.check()?;
-        let source = if *side == Old { old } else { new };
-        let key = (source[body.start..name.start].trim(), source[name.end..body.end].trim());
-        let entry = declarations.entry(key).or_insert([Vec::new(), Vec::new()]);
-        entry[usize::from(*side == New)].push(name.clone());
-    }
-    let mut count = 0;
-    for [a, b] in declarations.into_values() {
-        let ([first], [second]) = (&a[..], &b[..]) else { continue };
-        if old[first.clone()] == new[second.clone()] { continue; }
-        let [left, right] = uses.remove(&first.start).unwrap_or_default();
-        let links: Arc<[(Location, Location)]> = if left.len() == right.len() {
-            left.into_iter().zip(right).collect()
-        } else { Arc::from([]) };
-        state.relationships.push(Relationship::Rename(context.location(Old, first.clone()),
-            context.location(New, second.clone()), links));
-        count += 1;
-    }
+    let count = crate::rename::publish(context, state, &references, uses)?;
     phase.finish(Outcome::Completed, count, 0);
     Ok(())
 }
@@ -135,10 +141,10 @@ fn extractions(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> 
             // The call owns this exclusive edit. Its expanded form must retain
             // all original rows even when the first binding matches lexically.
             let index = state.raw.hunks().partition_point(|h| h.old_lines.end <= item.original.start);
-            if let Some(hunk) = state.raw.hunks().get(index)
-                && hunk.old_lines.contains(&item.original.start)
-            {
-                let decision = &mut state.decisions.hunks[index];
+            for (offset, hunk) in state.raw.hunks()[index..].iter().enumerate() {
+                if hunk.old_lines.start >= item.original.end { break; }
+                if !item.edits.contains(&hunk.id) || hunk.old_lines.is_empty() { continue; }
+                let decision = &mut state.decisions.hunks[index + offset];
                 decision.structural = Some(vec![Default::default(); hunk.old_lines.len() + hunk.new_lines.len()]);
                 decision.renamed = None;
             }

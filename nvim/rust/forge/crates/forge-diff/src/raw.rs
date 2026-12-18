@@ -227,6 +227,7 @@ fn compare_ranges<Error: From<SourceError>>(
         new: new_offset.len() - 1,
     };
     let mut previous = LineAnchor { old: 0, new: 0 };
+    let mut stable_left = false;
     let mut hunk = Vec::new();
     for boundary in anchors.iter().copied().chain(std::iter::once(end)) {
         check()?;
@@ -240,14 +241,16 @@ fn compare_ranges<Error: From<SourceError>>(
         let before = &source.old().bytes()[old_offset[previous.old]..old_offset[boundary.old]];
         let after = &source.new_side().bytes()[new_offset[previous.new]..new_offset[boundary.new]];
         if before == after {
+            if !before.is_empty() { stable_left = true; }
             previous = boundary;
             continue;
         }
-        // A separator between paired declarations stays with its preceding
-        // sibling when the inserted group supplies its own trailing separator.
-        if matches!(before, b"\n" | b"\r\n")
-            && after.starts_with(before) && after.ends_with(before)
-        {
+        // Keep separators with a stable preceding sibling. When the left
+        // sibling changed, let the normal suffix alignment keep the right one.
+        let keep_separator = stable_left && matches!(before, b"\n" | b"\r\n")
+            && after.starts_with(before) && after.ends_with(before);
+        stable_left = false;
+        if keep_separator {
             let old = boundary.old;
             let new = previous.new + 1;
             hunk.push(make_hunk(

@@ -11,6 +11,7 @@ pub(super) static RULES: super::Rules = super::Rules {
     type_name: "type_identifier",
     identifiers: &["identifier", "type_identifier", "field_identifier"],
     pattern_names: &["identifier"],
+    shorthand: &[],
 };
 
 /// Classify an item or pattern within its lexical parent.

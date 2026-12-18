@@ -68,6 +68,7 @@ async fn loaded_rename() -> (TempDir, StatusService, StatusSnapshot, BufferSnaps
     fs::write(path, format!("{AFTER}const other = 2\n")).unwrap();
     let options = DiffViewOptions {
         tree_sitter_diff: true,
+        hide_rename_references: true,
         ..DiffViewOptions::default()
     };
     let (snapshot, _) = service

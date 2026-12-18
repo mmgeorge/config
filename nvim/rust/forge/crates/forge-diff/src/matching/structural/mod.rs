@@ -115,6 +115,18 @@ pub(crate) fn compare(
     }
     let left = before.diff_units(hunk.old_bytes.clone())?;
     let right = after.diff_units(hunk.new_bytes.clone())?;
+    // A complete expression can wrap at operators without providing a named
+    // subject. Require identical syntax leaves, including literal contents.
+    if let ([a], [b]) = (left.as_slice(), right.as_slice())
+        && a.kind == b.kind && a.subject.is_empty() && b.subject.is_empty()
+        && a.lines == hunk.old_lines && b.lines == hunk.new_lines
+        && old.len() == 1 && new.len() > 1
+        && !a.tokens.is_empty()
+        && a.tokens.iter().map(|t| (t.kind, t.text))
+            .eq(b.tokens.iter().map(|t| (t.kind, t.text)))
+    {
+        return Some(collection::preserved_reflow(hunk));
+    }
     let mut rows = vec![LineComparison::default(); old.len() + new.len()];
     let (removed, added) = rows.split_at_mut(old.len());
     let mut next = 0;
@@ -203,7 +215,57 @@ pub(crate) fn compare(
             }
         }
     }
-    matched.then_some(rows)
+    if !matched {
+        // An expression can survive a changed first operand. Require a
+        // unique syntax match against the entire opposite gap. This creates
+        // a line correspondence only, never a declaration rename.
+        let (a, b) = match (left.as_slice(), right.as_slice()) {
+            ([a], candidates) => (a, expression_partner(a, candidates)?),
+            (candidates, [b]) => (expression_partner(b, candidates)?, b),
+            _ => return None,
+        };
+        let (i, j) = (a.lines.start, b.lines.start);
+        removed[i - hunk.old_lines.start].inline = Some(Vec::new());
+        added[j - hunk.new_lines.start] = moved_line(
+            before.source(), before.source_row(i)?, after.source_row(j)?, i, j, &mut remaining,
+        )?;
+    }
+    Some(rows)
+}
+
+fn expression_partner<'a>(
+    unit: &DiffUnit<'_>, candidates: &'a [DiffUnit<'a>],
+) -> Option<&'a DiffUnit<'a>> {
+    use forge_syntax::syntax::normalized::Kind;
+    if unit.lines.len() != 1 || !matches!(unit.kind, Kind::Expression | Kind::Call) {
+        return None;
+    }
+    let mut matches = candidates.iter().filter(|other| {
+        if other.kind != unit.kind || other.lines.len() != 1 { return false; }
+        let (a, b) = if unit.tokens.len() <= other.tokens.len() {
+            (&unit.tokens, &other.tokens)
+        } else { (&other.tokens, &unit.tokens) };
+        let same = |(x, y): (&DiffToken<'_>, &DiffToken<'_>)| x.kind == y.kind && x.text == y.text;
+        let Some(i) = a.iter().zip(b).position(|pair| !same(pair)) else { return false };
+        if a[i].kind.is_some() || b[i].kind.is_some() { return false; }
+        if unit.kind == Kind::Expression {
+            return a.len() == b.len() && a[i + 1..].iter().zip(&b[i + 1..]).all(same)
+                && a.iter().enumerate().any(|(j, t)| j != i && matches!(t.kind, None | Some(Kind::Literal)));
+        }
+        // Preserve the receiver, existing arguments and subsequent chain.
+        // The additional argument list must end at the same closing token.
+          if i == 0 || a[i - 1].text != "." || !a[..i].iter().any(|t| t.kind.is_none())
+            || a.get(i + 1).is_none_or(|t| t.text != "(") { return false; }
+        let args = i + 2;
+        let Some(end) = a[args..].iter().position(|t| t.text == ")").map(|n| n + args)
+            else { return false };
+        let next = end + b.len() - a.len();
+        end > args && next > end && b[end].text == ","
+            && a[i + 1..end].iter().zip(&b[i + 1..end]).all(same)
+            && a[end..].iter().zip(&b[next..]).all(same)
+    });
+    let result = matches.next()?;
+    matches.next().is_none().then_some(result)
 }
 
 fn reindented_comment(

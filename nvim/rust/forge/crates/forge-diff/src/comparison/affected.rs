@@ -11,6 +11,9 @@ pub(crate) struct AffectedRegions {
     pub(crate) unmatched: Vec<Location>,
     pub(crate) units: [Arc<[Unit]>; 2],
     pub(crate) indexes: [Vec<usize>; 2],
+    /// Hunk-relative partitions in revised order. The original slices may
+    /// cross when unique sibling fields trade places during reflow.
+    pub(crate) reordered: HashMap<usize, Vec<(Range<usize>, Range<usize>)>>,
 }
 
 pub(crate) fn identify(context: &ComparisonContext<'_>, raw: &RawDiff) -> Result<AffectedRegions, ComparisonError> {

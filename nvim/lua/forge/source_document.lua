@@ -340,7 +340,8 @@ function M.open(options)
   local function open_native()
   local params = options.walkthrough_input and { operation = "change", document = state.document, annotation_document = options.annotation_document, input = options.walkthrough_input, review = options.walkthrough_review }
     or options.harness_input and { operation = "open_diff", document = state.document, input = options.harness_input }
-    or options.before_after and { operation = "before_after", document = state.document, directory = options.workspace }
+    or options.before_after and { operation = "before_after", document = state.document, directory = options.workspace,
+      hide_rename_references = require("forge.shared.diff_preferences").hide_rename_references() }
     or options.oid and { operation = "commit_message", document = state.document, workspace = options.workspace, oid = options.oid }
     or options.status_document and { operation = "about_message", document = state.document, text = assert(options.message, "About message is missing") }
     or { operation = "open", document = state.document, workspace = options.workspace,

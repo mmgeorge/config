@@ -386,6 +386,26 @@ mod tests {
         }
 
         #[test]
+        fn c_sharp() {
+            compile(Some(SyntaxLanguage::CSharp));
+        }
+
+        #[test]
+        fn swift() {
+            compile(Some(SyntaxLanguage::Swift));
+        }
+
+        #[test]
+        fn javascript() {
+            compile(Some(SyntaxLanguage::Javascript));
+        }
+
+        #[test]
+        fn kotlin() {
+            compile(Some(SyntaxLanguage::Kotlin));
+        }
+
+        #[test]
         fn other() {
             compile(None);
         }
@@ -396,6 +416,10 @@ mod tests {
                     SyntaxLanguage::Rust
                     | SyntaxLanguage::Typescript
                     | SyntaxLanguage::Tsx
+                    | SyntaxLanguage::CSharp
+                    | SyntaxLanguage::Swift
+                    | SyntaxLanguage::Javascript
+                    | SyntaxLanguage::Kotlin
                     | SyntaxLanguage::Cpp => Some(language),
                     _ => None,
                 };

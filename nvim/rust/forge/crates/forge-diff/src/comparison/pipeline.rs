@@ -5,6 +5,8 @@ use crate::{engine::{DiffMatcher, EngineError}, raw::{RawDiff, PartitionError, c
 use forge_syntax::{profile::Outcome, source::SourceVersion, syntax::SyntaxError, workers::{WorkBudget, WorkStop}};
 use std::{sync::Arc, collections::BTreeMap};
 
+mod expressions;
+
 pub(crate) fn exact(source: DocumentPair<&SourceVersion>, matcher: DiffMatcher, budget: &WorkBudget) -> Result<RawDiff, EngineError> {
     let measurement = budget.profile().measure("comparison.exact");
     let stop = |reason| match reason {
@@ -54,6 +56,7 @@ pub(crate) fn analyze(context: &ComparisonContext<'_>, raw: AnalysisHandle) -> R
         matching::structural::run(context, &mut state)?;
         matching::line::run(context, &mut state)?;
         matching::token::run(context, &mut state)?;
+        expressions::resolve(context, &mut state)?;
         relationships::resolve(context, &mut state)?;
     } else if matches!(context.pair, DocumentPair::Both(_, _)) {
         use forge_syntax::source::SourceSide::{Old, New};

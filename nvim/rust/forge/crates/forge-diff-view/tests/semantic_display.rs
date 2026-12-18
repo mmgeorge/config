@@ -2019,7 +2019,7 @@ async fn renamed_reducer_distributes_single_line_changes_across_new_rows() {
 async fn rename_references_follow_the_reflowed_reducer_across_hunks() {
     let old = "function checkout() {\n  const lastPickup = plan.slots.reduce((latest, slot) => Math.max(latest, Date.parse(slot.date)), now)\n  const order = {\n    id,\n    request,\n    quote,\n    ...plan,\n    shipments,\n    expiresAt: lastPickup + hold,\n  }\n}\n";
     let new = "function checkout() {\n  const finalPickup = plan.slots.reduce((latest, slot) => {\n    const pickup = CarrierCalendar.pickup(slot.date, slot.cutoffHour, request.service)\n    return Math.max(latest, pickup.cutoff)\n  }, now)\n  const order = {\n    id,\n    request,\n    quote,\n    ...plan,\n    shipments,\n    reservedAt: now,\n    expiresAt: finalPickup + hold,\n  }\n}\n";
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, new).await;
     assert_changed(
         &frame,
         "  const finalPickup = plan.slots.reduce((latest, slot) => {",
@@ -2064,7 +2064,7 @@ async fn rename_references_are_optional_when_reconfiguring_a_retained_view() {
 async fn rename_references_leave_other_substitutions_on_the_same_row_visible() {
     let old = "fn total(items: &[u8]) -> usize {\n    let count = items.len();\n    record(count);\n    let total = count + 1;\n    total\n}\n";
     let new = "fn total(items: &[u8]) -> usize {\n    let size = items.len();\n    record(size);\n    let total = size + 2;\n    total\n}\n";
-    let frame = inline_frame(SyntaxLanguage::Rust, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Rust, old, new).await;
     assert_changed(&frame, "    let size = items.len();");
     assert_neutral_reference(&frame, "    record(count);", "    record(size);");
     let (removed, added) = inline_changes(source_row(&frame, "    let total = size + 2;"));
@@ -2091,7 +2091,7 @@ async fn rename_references_cover_typescript_types_and_constructors() {
     ] {
         let old = format!("{declaration}\n{reference}\n");
         let new = old.replace("Shipment", "Delivery");
-        let frame = inline_frame(SyntaxLanguage::Typescript, &old, &new).await;
+        let frame = hidden_reference_frame(SyntaxLanguage::Typescript, &old, &new).await;
         assert_changed(&frame, &declaration.replace("Shipment", "Delivery"));
         assert_neutral_reference(
             &frame,
@@ -2120,7 +2120,7 @@ async fn rename_references_cover_rust_types_and_qualified_variants() {
     ] {
         let old = format!("{declaration}\n{reference}\n");
         let new = old.replace("Shipment", "Delivery");
-        let frame = inline_frame(SyntaxLanguage::Rust, &old, &new).await;
+        let frame = hidden_reference_frame(SyntaxLanguage::Rust, &old, &new).await;
         assert_changed(&frame, &declaration.replace("Shipment", "Delivery"));
         assert_neutral_reference(
             &frame,
@@ -2134,7 +2134,7 @@ async fn rename_references_cover_rust_types_and_qualified_variants() {
 async fn rename_references_resolve_generic_parameters_inside_their_owner() {
     let old = "struct Package<Item> {\n    item: Item,\n}\n";
     let new = "struct Package<Value> {\n    item: Value,\n}\n";
-    let frame = inline_frame(SyntaxLanguage::Rust, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Rust, old, new).await;
     assert_changed(&frame, "struct Package<Value> {");
     assert_neutral_reference(&frame, "    item: Item,", "    item: Value,");
 }
@@ -2164,7 +2164,7 @@ async fn rename_references_follow_free_functions_and_methods_on_their_own_receiv
         ),
     ] {
         let new = old.replace("prepare", "calculate");
-        let frame = inline_frame(language, old, &new).await;
+        let frame = hidden_reference_frame(language, old, &new).await;
         let declaration = new.lines().find(|line| line.contains("calculate")).unwrap();
         assert_changed(&frame, declaration);
         assert_neutral_reference(
@@ -2176,10 +2176,18 @@ async fn rename_references_follow_free_functions_and_methods_on_their_own_receiv
 }
 
 #[tokio::test]
+async fn a_different_receiver_keeps_the_selector_edit_visible() {
+    let old = "package sensors\ntype Probe struct{}\ntype Meter struct{}\nfunc (p Probe) Read() int { return 0 }\nfunc measure(m Meter) int {\n    return m.Read()\n}\n";
+    let new = old.replace("Read", "Sample");
+    let frame = hidden_reference_frame(SyntaxLanguage::Go, old, &new).await;
+    assert_changed(&frame, "    return m.Sample()");
+}
+
+#[tokio::test]
 async fn rename_references_preserve_property_names_literals_and_shadowed_uses() {
     let old = "const previous = 42\nreport(previous)\nconst data = { previous }\nreport('previous')\nreport(order.previous)\nfunction select(previous, current) {\n  return previous\n}\n";
     let new = "const current = 42\nreport(current)\nconst data = { current }\nreport('current')\nreport(order.current)\nfunction select(previous, current) {\n  return current\n}\n";
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, new).await;
     assert_neutral_reference(&frame, "report(previous)", "report(current)");
     assert_changed(&frame, "const data = { current }");
     assert_changed(&frame, "report('current')");
@@ -2193,7 +2201,7 @@ async fn rename_references_do_not_guess_between_identical_function_bodies() {
         "function first() { return 1 }\nfunction second() { return 1 }\nconst value = first()\n";
     let new =
         "function left() { return 1 }\nfunction right() { return 1 }\nconst value = right()\n";
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, new).await;
     assert_changed(&frame, "const value = right()");
 }
 
@@ -2201,7 +2209,7 @@ async fn rename_references_do_not_guess_between_identical_function_bodies() {
 async fn rename_references_inside_a_nested_booking_callback() {
     let old = "class OrderService {\n  checkout() {\n    using booking = reserve()\n    return booking.commit((plan) => {\n      const lastPickup = plan.slots.reduce((latest, slot) => Math.max(latest, Date.parse(slot.date)), now)\n      const order = {\n        shipments: plan.slots.map((slot) => slot.id),\n        expiresAt: lastPickup + hold,\n      }\n      return order\n    })\n  }\n}\n";
     let new=old.replace("lastPickup","finalPickup").replace("Math.max(latest, Date.parse(slot.date))","{\n        const pickup = calendar.lookup(slot)\n        return Math.max(latest, pickup.cutoff)\n      }");
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, &new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, &new).await;
     assert_neutral_reference(
         &frame,
         "        expiresAt: lastPickup + hold,",
@@ -2214,7 +2222,7 @@ async fn rename_references_respect_destructured_parameters() {
     let old =
         "const count = 1\nrecord(count)\nfunction read({ count, size }) {\n  return count\n}\n";
     let new = "const size = 1\nrecord(size)\nfunction read({ count, size }) {\n  return size\n}\n";
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, new).await;
     assert_neutral_reference(&frame, "record(count)", "record(size)");
     assert_changed(&frame, "  return size");
 }
@@ -2223,7 +2231,7 @@ async fn rename_references_respect_destructured_parameters() {
 async fn rename_references_keep_independent_scopes_separate() {
     let old = "function first(value: number) {\n  return value + 1\n}\nfunction second(value: number) {\n  return value + 2\n}\n";
     let new = "function first(price: number) {\n  return price + 1\n}\nfunction second(cost: number) {\n  return cost + 2\n}\n";
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, new).await;
     assert_neutral_reference(&frame, "  return value + 1", "  return price + 1");
     assert_neutral_reference(&frame, "  return value + 2", "  return cost + 2");
 }
@@ -2256,7 +2264,7 @@ async fn rename_references_follow_explicitly_qualified_variants_and_fields() {
         let closing = "}\n".repeat(scope.matches('{').count() - scope.matches('}').count());
         let old = format!("{scope}\n{usage}\n{closing}");
         let new = old.replace("Queued", "Pending");
-        let frame = inline_frame(language, &old, &new).await;
+        let frame = hidden_reference_frame(language, &old, &new).await;
         assert_changed(
             &frame,
             &scope.lines().next().unwrap().replace("Queued", "Pending"),
@@ -2269,7 +2277,7 @@ async fn rename_references_follow_explicitly_qualified_variants_and_fields() {
 async fn rename_references_handle_recursive_types_without_masking_the_declaration() {
     let old = "interface Branch { next?: Branch }\nfunction visit(node: Branch) {}\n";
     let new = old.replace("Branch", "Tree");
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, &new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, &new).await;
     assert_changed(&frame, "interface Tree { next?: Tree }");
     assert_neutral_reference(
         &frame,
@@ -2282,7 +2290,7 @@ async fn rename_references_handle_recursive_types_without_masking_the_declaratio
 async fn rename_references_respect_type_and_value_namespaces() {
     let old = "type Key = string\nconst Key = 2\nfunction lookup(id: Key) {\n  return Key + 1\n}\n";
     let new = "type Id = string\nconst Key = 2\nfunction lookup(id: Id) {\n  return Id + 1\n}\n";
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, new).await;
     assert_neutral_reference(
         &frame,
         "function lookup(id: Key) {",
@@ -2295,7 +2303,7 @@ async fn rename_references_respect_type_and_value_namespaces() {
 async fn rename_references_keep_reordered_arguments_and_new_captures_visible() {
     let old = "const base = 1\nconst rate = 2\nsend(base, rate)\nfunction f(price: number) {\n  return base + price\n}\n";
     let new = "const price = 1\nconst tax = 2\nsend(tax, price)\nfunction f(price: number) {\n  return price + price\n}\n";
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, new).await;
     assert_changed(&frame, "send(tax, price)");
     assert_changed(&frame, "  return price + price");
 }
@@ -2304,7 +2312,7 @@ async fn rename_references_keep_reordered_arguments_and_new_captures_visible() {
 async fn rename_references_leave_rust_shorthand_and_macros_visible() {
     let old = "fn ship() {\n    let quantity = 1;\n    send(quantity);\n    log!(quantity);\n    let item = Item { quantity };\n}\n";
     let new = old.replace("quantity", "amount");
-    let frame = inline_frame(SyntaxLanguage::Rust, old, &new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Rust, old, &new).await;
     assert_neutral_reference(&frame, "    send(quantity);", "    send(amount);");
     assert_changed(&frame, "    log!(amount);");
     assert_changed(&frame, "    let item = Item { amount };");
@@ -2314,7 +2322,7 @@ async fn rename_references_leave_rust_shorthand_and_macros_visible() {
 async fn rename_references_keep_byte_offsets_around_repeated_unicode_uses() {
     let old = "const coût = 3\nrecord(coût, 10, coût, 20)\n";
     let new = "const price = 3\nrecord(price, 11, price, 25)\n";
-    let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
+    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, new).await;
     let (red, green) = inline_changes(source_row(&frame, "record(price, 11, price, 25)"));
     assert_eq!(red, ["10", "20"]);
     assert_eq!(green, ["11", "25"]);
@@ -2454,12 +2462,30 @@ async fn inline_view(
     old: &str,
     new: &str,
 ) -> forge_diff_view::source_projection::SourceDiffProjection {
+    configured_view(language, old, new, false).await
+}
+
+async fn hidden_reference_frame(
+    language: SyntaxLanguage,
+    old: &str,
+    new: &str,
+) -> Vec<forge_buffer::block::BufferBlock> {
+    source_frame(&configured_view(language, old, new, true).await)
+}
+
+async fn configured_view(
+    language: SyntaxLanguage,
+    old: &str,
+    new: &str,
+    hide_rename_references: bool,
+) -> forge_diff_view::source_projection::SourceDiffProjection {
     use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
     let (diff, before, after) = analysis(language, old, new).await;
     let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .reconfigure(DiffViewOptions {
             tree_sitter_diff: true,
+            hide_rename_references,
             ..Default::default()
         })
         .unwrap();

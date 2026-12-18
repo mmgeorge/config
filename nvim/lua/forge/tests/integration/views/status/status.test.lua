@@ -3111,7 +3111,7 @@ T["Status requests neutral delimiters independently of Tree-sitter"] = function(
   local opening = vim.tbl_filter(function(item) return item.spec.params.operation == "comparison" end, host.requests)[1]
   eq((opening.spec.params.diff_view or {}).hide_delimiter_changes, true)
   eq(opening.spec.params.diff_view.disable_extractions, true)
-  eq(opening.spec.params.diff_view.hide_rename_references, false)
+  eq(opening.spec.params.diff_view.hide_rename_references, nil)
 end
 
 T["Status queues the rename toggle and preserves subsequent cursor movement"] = function()
@@ -3122,7 +3122,7 @@ T["Status queues the rename toggle and preserves subsequent cursor movement"] = 
   local lines = { "const finalPickup = 1", "return finalPickup" }
   local state, take, go, host = review_status("unstaged", lines, true)
   local opening = vim.tbl_filter(function(item) return item.spec.params.operation == "comparison" end, host.requests)[1]
-  eq(opening.spec.params.diff_view.hide_rename_references, nil)
+  eq(opening.spec.params.diff_view.hide_rename_references, true)
   keymap.invoke("<leader>w")
   local context = take("diff_view")
   keymap.invoke("<leader>N")

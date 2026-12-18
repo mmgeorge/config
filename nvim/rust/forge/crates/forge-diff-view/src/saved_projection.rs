@@ -200,6 +200,7 @@ impl SavedDiffProjection {
     /// Display complete file pairs without first converting them to a unified patch.
     pub fn from_pairs(
         pairs: Vec<(String, String, DocumentPair<forge_syntax::source::SourceVersion>)>,
+        hide_rename_references: bool,
     ) -> Self {
         let file = pairs.into_iter().enumerate().map(|(index, (old, new, source))| {
             let change = if source.old().text() == source.new_side().text() {
@@ -229,7 +230,10 @@ impl SavedDiffProjection {
         Self {
             text: Arc::new(String::new()),
             file,
-            options: DiffViewOptions { tree_sitter_diff: true, compact_context: true, ..Default::default() },
+            options: DiffViewOptions {
+                tree_sitter_diff: true, compact_context: true, hide_rename_references,
+                ..Default::default()
+            },
         }
     }
 

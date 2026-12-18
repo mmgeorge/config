@@ -96,6 +96,7 @@ pub(super) struct Reference {
     pub(super) declaration: Option<usize>,
     /// Separate value, type and member namespaces.
     pub(super) namespace: Namespace,
+    pub(super) shorthand: bool,
 }
 
 /// Namespace used when resolving a binding.

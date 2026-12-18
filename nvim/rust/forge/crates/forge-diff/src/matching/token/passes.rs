@@ -165,7 +165,7 @@ pub(crate) fn refine(context: &ComparisonContext<'_>, state: &mut ComparisonStat
         let decision = &state.decisions.hunks[index];
         let paired = paired_syntax[index] || decision.structural.is_some()
             || decision.replacement.as_ref().is_some_and(|r| !r.pairs.is_empty());
-        let mut emit = |a: Range<usize>, b: Range<usize>| -> Result<(), ComparisonError> {
+        let mut emit = |previous: &mut (usize, usize), a: Range<usize>, b: Range<usize>| -> Result<(), ComparisonError> {
             let first = before + a.start;
             let second = after + b.start;
             if first > previous.0 || second > previous.1 {
@@ -176,7 +176,8 @@ pub(crate) fn refine(context: &ComparisonContext<'_>, state: &mut ComparisonStat
                 }
                 state.spans.push(Span::Retained(context.location(Old, old_gap), context.location(New, new_gap)));
             }
-            previous = (before + a.end, after + b.end);
+            *previous = (before + a.end, after + b.end);
+            if a.is_empty() && b.is_empty() { return Ok(()); }
             let old = context.location(Old, shifted(&a, before));
             let new = context.location(New, shifted(&b, after));
             if paired && !a.is_empty() && !b.is_empty() {
@@ -193,9 +194,20 @@ pub(crate) fn refine(context: &ComparisonContext<'_>, state: &mut ComparisonStat
             let (a, b) = &state.affected.gaps[index];
             let old_range = a.bytes.start - before..a.bytes.end - before;
             let new_range = b.bytes.start - after..b.bytes.end - after;
-            emit(old_range, new_range)?;
+            emit(&mut previous, old_range, new_range)?;
+        } else if let Some(parts) = state.affected.reordered.get(&index) {
+            // Flush context before crossing original positions. Every slice
+            // consumes a disjoint part of each input, including separators.
+            emit(&mut previous, 0..0, 0..0)?;
+            for (a, b) in parts {
+                previous = (before + a.start, after + b.start);
+                crate::intraline::token_edits(&old[a.clone()], &new[b.clone()], |x, y| {
+                    emit(&mut previous, shifted(&x, a.start), shifted(&y, b.start))
+                })?;
+                emit(&mut previous, a.end..a.end, b.end..b.end)?;
+            }
         } else {
-            crate::intraline::token_edits(old, new, emit)?;
+            crate::intraline::token_edits(old, new, |a, b| emit(&mut previous, a, b))?;
         }
     }
     if previous.0 < left.len() || previous.1 < right.len() {
