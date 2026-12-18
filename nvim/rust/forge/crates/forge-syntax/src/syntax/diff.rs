@@ -1,5 +1,6 @@
 //! Statement alignment and whole syntax units for source comparisons. All coordinates are source-relative.
 use super::ParsedSource;
+use super::normalized::{Kind, classify};
 use crate::workers::WorkBudget;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -8,7 +9,7 @@ use tree_sitter::Node;
 pub struct DiffToken<'a> {
     /// Identifier roles can change when destructuring removes a receiver.
     /// Compare these by spelling inside the already matched syntax unit.
-    pub kind: Option<u16>,
+    pub kind: Option<Kind>,
     /// Keep a call's arguments inside their own initializer when its target changes.
     pub in_initializer_call: bool,
     /// Distinguish delimiters belonging to different nested expressions.
@@ -19,7 +20,7 @@ pub struct DiffToken<'a> {
 }
 
 pub struct DiffUnit<'a> {
-    pub kind: u16,
+    pub kind: Kind,
     pub subject: &'a str,
     /// Callee text segments separated by argument lists inside the receiver.
     pub initializer_call: Option<Vec<&'a str>>,
@@ -43,7 +44,8 @@ pub fn delimiters_only(text: &str) -> bool {
         .all(|c| c.is_whitespace() || "(){}[],;".contains(c))
 }
 
-type SiblingIndex<'tree, 'source> = HashMap<(u16, Option<&'source str>), Option<Node<'tree>>>;
+type SiblingIndex<'tree, 'source> =
+    HashMap<(Kind, Option<&'source str>, Option<&'tree str>), Option<Node<'tree>>>;
 
 fn children<'tree, 'source>(
     parent: Node<'tree>,
@@ -57,10 +59,14 @@ fn children<'tree, 'source>(
         if child.child_count() == 0 || child.is_error() {
             continue;
         }
-        let key = (
-            child.kind_id(),
-            subject(child).map(|key| &source[key.byte_range()]),
-        );
+        let kind = classify(binding(child).unwrap_or(child));
+        if kind == Kind::Unknown {
+            continue;
+        }
+        // A function's parameter list and its body can both be anonymous
+        // expression wrappers. Keep their grammar roles distinct during descent.
+        let name = subject(child).map(|key| &source[key.byte_range()]);
+        let key = (kind, name, name.is_none().then(|| child.kind()));
         index
             .entry(key)
             .and_modify(|value| *value = None)
@@ -70,18 +76,22 @@ fn children<'tree, 'source>(
 }
 
 impl ParsedSource {
-    /// Get the name and final signature row of an unambiguous multiline callable starting here.
-    pub fn callable_signature_tail(&self, row: usize) -> Option<(String, usize)> {
-        let declarations = self.declarations();
+    fn callable_at(&self, row: usize) -> Option<&super::SourceDeclaration> {
+        let declarations = self.declaration_slice();
         let first = declarations.partition_point(|entry| entry.range_start_line <= row);
         let mut candidates = declarations[first..].iter()
             .take_while(|entry| entry.range_start_line == row + 1)
             .filter(|entry| entry.callable && entry.syntax_valid);
         let entry = candidates.next()?;
-        if candidates.next().is_some() { return None; }
+        candidates.next().is_none().then_some(entry)
+    }
+
+    /// Get the name and final signature row of an unambiguous multiline callable starting here.
+    pub fn callable_signature_tail(&self, row: usize) -> Option<(&str, usize)> {
+        let entry = self.callable_at(row)?;
         let body = entry.body_bytes.as_ref()?;
         let last = self.line.partition_point(|offset| *offset <= body.start) - 1;
-        (last > row).then(|| (entry.name.clone(), last))
+        (last > row).then_some((entry.name.as_str(), last))
     }
 
     /// Locate a named field's value starting on the same row as its key.
@@ -317,6 +327,15 @@ impl ParsedSource {
                 if unchanged {
                     continue;
                 }
+                // An anonymous callback can occupy the same argument slot while
+                // binding different names. Its inner statements cannot anchor
+                // the enclosing replacement until the parameters correspond.
+                if is_callback(a)
+                    && callback_parameters(a, self.source().text())
+                        != callback_parameters(b, after.source().text())
+                {
+                    continue;
+                }
                 if a.start_position().row != a.end_position().row
                     || b.start_position().row != b.end_position().row
                 {
@@ -452,13 +471,7 @@ impl ParsedSource {
 
     /// Get the complete signature through its body opener, without consuming a body statement.
     pub fn signature_unit(&self, row: usize, limit: usize) -> Option<DiffUnit<'_>> {
-        let declarations = self.declarations();
-        let first = declarations.partition_point(|entry| entry.range_start_line <= row);
-        let mut candidates = declarations[first..].iter()
-            .take_while(|entry| entry.range_start_line == row + 1)
-            .filter(|entry| entry.callable && entry.syntax_valid);
-        let declaration = candidates.next()?;
-        if candidates.next().is_some() { return None; }
+        let declaration = self.callable_at(row)?;
         let start = *self.line.get(row)?;
         let body = declaration.body_bytes.as_ref()?.start;
         if body >= limit { return None; }
@@ -544,7 +557,7 @@ impl ParsedSource {
                                 | "shorthand_property_identifier"
                                 | "shorthand_property_identifier_pattern"
                         ))
-                        .then(|| item.kind_id()),
+                        .then(|| classify(item)),
                         punctuation_owner: punctuation_owner(item)
                             .map(|owner| &source[owner.byte_range()]),
                         in_initializer_call: initializer.as_ref()
@@ -564,7 +577,7 @@ impl ParsedSource {
                 }
             }
             units.push(DiffUnit {
-                kind: node.kind_id(),
+                kind: classify(binding(node).unwrap_or(node)),
                 subject,
                 initializer_call: initializer.map(|(_, target)| target),
                 callback: callback(node, source),
@@ -624,23 +637,23 @@ pub(super) fn callback<'a>(node: Node<'_>, source: &'a str) -> Option<(&'a str, 
     let function = call.child_by_field_name("function")?;
     let arguments = call.child_by_field_name("arguments")?;
     let mut cursor = arguments.walk();
-    let mut callbacks = arguments.named_children(&mut cursor).filter(|child| {
-        matches!(
-            child.kind(),
-            "arrow_function" | "closure_expression" | "function_expression"
-        )
-    });
+    let mut callbacks = arguments.named_children(&mut cursor).filter(|child| is_callback(*child));
     let callback = callbacks.next()?;
     if callbacks.next().is_some() {
         return None;
     }
+    Some((&source[function.byte_range()], callback_parameters(callback, source)?))
+}
+
+fn is_callback(node: Node<'_>) -> bool {
+    matches!(node.kind(), "arrow_function" | "closure_expression" | "function_expression")
+}
+
+fn callback_parameters<'a>(callback: Node<'_>, source: &'a str) -> Option<&'a str> {
     let parameters = callback
         .child_by_field_name("parameters")
         .or_else(|| callback.child_by_field_name("parameter"))?;
-    Some((
-        &source[function.byte_range()],
-        &source[parameters.byte_range()],
-    ))
+    source.get(parameters.byte_range())
 }
 
 fn binding(mut node: Node<'_>) -> Option<Node<'_>> {
@@ -659,8 +672,12 @@ fn binding(mut node: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// Call targets, declared names and conditions survive changes to arguments or bodies.
-fn subject(node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn subject(node: Node<'_>) -> Option<Node<'_>> {
     let node = binding(node)?;
+    if node.kind() == "assignment_statement" {
+        let variables = node.named_child(0)?;
+        return (variables.named_child_count() == 1).then(|| variables.named_child(0)).flatten();
+    }
     [
         "function",
         "name",

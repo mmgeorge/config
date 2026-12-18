@@ -1,7 +1,6 @@
 use crate::protocol::settings::{
     FeatureReport, ProviderPreference, SettingsReceipt, SettingsState,
 };
-use forge_diff::cache::CacheLimits;
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_syntax::syntax::SourceAnalysis;
@@ -166,8 +165,8 @@ pub(super) fn service() -> SessionFixture {
 }
 
 pub(super) fn service_with(providers: &forge_test::provider::MockProvider) -> SessionFixture {
-    let diff = DiffEngine::new(CacheLimits::default(), 1);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 1);
     SessionFixture::new(
         providers.source(),
         Arc::new(RepositoryStore::default()),

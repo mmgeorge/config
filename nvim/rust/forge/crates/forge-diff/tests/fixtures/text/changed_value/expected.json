@@ -1,0 +1,56 @@
+{
+  "before": "before\ncolor = blue\nafter\n",
+  "after": "before\ncolor = green\nafter\n",
+  "rows": [
+    [
+      1,
+      1,
+      "="
+    ],
+    [
+      2,
+      2,
+      "~"
+    ],
+    [
+      3,
+      3,
+      "="
+    ]
+  ],
+  "removed": {
+    "line": 2,
+    "start": 8,
+    "end": 12,
+    "text": "blue"
+  },
+  "inserted": {
+    "line": 2,
+    "start": 8,
+    "end": 13,
+    "text": "green"
+  },
+  "split": [
+    [
+      1,
+      1,
+      "="
+    ],
+    [
+      2,
+      null,
+      "-"
+    ],
+    [
+      null,
+      2,
+      "+"
+    ],
+    [
+      3,
+      3,
+      "="
+    ]
+  ],
+  "copy": "color = green"
+}

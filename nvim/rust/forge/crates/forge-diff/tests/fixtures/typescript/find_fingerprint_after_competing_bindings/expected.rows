@@ -1,0 +1,15 @@
+- 20 +     {+const normalized = new Map<string, ReturnClaim>()+}
+- 21 +     {+for (const claim of claims) {+}
+- 22 +       {+const claimKey = JSON.stringify([claim.sku, claim.reason])+}
+- 23 +       {+const quantity = claim.quantity + (normalized.get(claimKey)?.quantity ?? 0)+}
+- 24 +       {+if (!Number.isSafeInteger(quantity) || quantity < 1) {+}
+- 25 +         {+throw new OrderError("invalid_return_quantity", 422, `Invalid return quantity for ${claim.sku}`)+}
+- 26 +       {+}+}
+- 27 +       {+normalized.set(claimKey, { ...claim, quantity })+}
+- 28 +     {+}+}
+- 29 +     {+const requested = [...normalized.values()].sort((left, right) =>+}
+- 30 +       {+left.sku.localeCompare(right.sku) || left.reason.localeCompare(right.reason),+}
+- 31 +     {+)+}
+20 32 ~     const fingerprint = JSON.stringify([-claims-]{+requested+})
+- 43 +     {+// Keep the first request's receipt order even if a replay lists its lines differently.+}
+31 44 ~     const lines = ReturnSettlement.settle(order, [-claims-]{+[...normalized.values()]+}, now)

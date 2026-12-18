@@ -1,6 +1,6 @@
 //! Document-owned diff controls with atomic publication of prepared presentations.
 
-use forge_diff::visibility::DiffVisibility;
+use forge_diff::DiffVisibility;
 
 pub mod action;
 pub mod anchor;
@@ -14,8 +14,8 @@ pub mod source;
 pub mod suggestion;
 
 /// Get the common delivery budget for one interactive file page.
-pub fn page_limits() -> forge_diff::display::ChunkLimits {
-    forge_diff::display::ChunkLimits {
+pub fn page_limits() -> forge_diff::ChunkLimits {
+    forge_diff::ChunkLimits {
         rows: 128,
         ..Default::default()
     }

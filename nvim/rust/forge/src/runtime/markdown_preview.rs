@@ -256,8 +256,6 @@ mod tests {
     /// Use the captured Rust source language for the replacement in a Status card.
     #[tokio::test]
     async fn suggestion_highlights_the_replacement_in_the_selected_language() {
-        use forge_diff::{cache::CacheLimits, engine::DiffEngine};
-        use forge_syntax::syntax::SourceAnalysis;
 
         let context = SuggestionContext {
             pages: 1,
@@ -272,8 +270,7 @@ mod tests {
         )
         .unwrap();
         apply_suggestion(&mut rendered, Some(&context), None).unwrap();
-        let diff = DiffEngine::new(CacheLimits::default(), 1);
-        let syntax = SourceAnalysis::new(diff.analysis_pool());
+        let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
         markdown_code_decorate(
             &mut rendered.block,
             &rendered.code,

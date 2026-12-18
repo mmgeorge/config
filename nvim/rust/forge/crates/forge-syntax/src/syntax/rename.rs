@@ -5,12 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use tree_sitter::Node;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Space {
-    Type,
-    Value,
-    Member,
-}
+use super::normalized::{Namespace as Space, Reference};
+use super::service::stop_error;
+use crate::profile::Outcome;
+use crate::workers::WorkBudget;
 
 /// One use of a paired declaration. Both versions share the old declaration's byte offset.
 #[derive(Clone, Debug)]
@@ -30,7 +28,15 @@ pub struct RenameReferences {
 
 impl RenameReferences {
     /// Match lexical owners before pairing bindings. Leave unsupported syntax visible.
-    pub fn between(before: &ParsedSource, after: &ParsedSource) -> Self {
+    /// Owners are byte ranges on the original side. Empty means all owners.
+    pub fn between(
+        before: &ParsedSource,
+        after: &ParsedSource,
+        owners: &[Range<usize>],
+        budget: &WorkBudget,
+    ) -> Result<Self, super::SyntaxError> {
+        budget.check().map_err(stop_error)?;
+        let timer = budget.profile.measure("syntax.rename");
         if before.language() != after.language()
             || !matches!(
                 before.language(),
@@ -39,29 +45,49 @@ impl RenameReferences {
             || before.root_node().has_error()
             || after.root_node().has_error()
         {
-            return Self::default();
+            timer.finish(Outcome::Fallback, 0, 0);
+            return Ok(Self::default());
         }
-        let left = Index::scan(before);
-        let right = Index::scan(after);
+        let left = Index::scopes(before, budget)?;
+        let right = Index::scopes(after, budget)?;
+        let ordered = owners.windows(2).all(|w| w[0].end <= w[1].start);
+        let affected = |bytes: &Range<usize>| {
+            if owners.is_empty() {
+                return true;
+            }
+            if ordered {
+                let first = owners.partition_point(|span| span.end <= bytes.start);
+                return owners.get(first).is_some_and(|span| span.start < bytes.end);
+            }
+            owners.iter().any(|span| span.start < bytes.end && bytes.start < span.end)
+        };
         let mut old = HashMap::new();
         let mut new = HashMap::new();
         let mut pending = vec![(0, 0)];
         while let Some((a, b)) = pending.pop() {
-            let l = &left.scopes[a];
-            let r = &right.scopes[b];
+            budget.check().map_err(stop_error)?;
+            if !affected(&left[a].bytes) {
+                continue;
+            }
+            let l = left[a].borrow(before);
+            let r = right[b].borrow(after);
             for (key, child) in &l.anonymous {
                 if let (Some(i), Some(Some(j))) = (child, r.anonymous.get(key)) {
                     pending.push((*i, *j));
                 }
             }
-            let removed = l.unmatched(r, left.text);
-            let added = r.unmatched(l, right.text);
+            let removed = l.unmatched(&r, before, budget)?;
+            let added = if removed.is_empty() {
+                HashMap::new()
+            } else {
+                r.unmatched(&l, after, budget)?
+            };
             for (key, entry) in &l.declarations {
                 let Some(first) = entry else { continue };
                 let Some(Some(second)) = r.declarations.get(key) else {
                     continue;
                 };
-                if first.node.kind() == second.node.kind()
+                if first.kind == second.kind
                     && let (Some(i), Some(j)) = (first.inner, second.inner)
                 {
                     pending.push((i, j))
@@ -71,20 +97,26 @@ impl RenameReferences {
                 let (Some(first), Some(Some(second))) = (first, added.get(&shape)) else {
                     continue;
                 };
-                old.insert(first.name.id(), first.name.start_byte());
-                new.insert(second.name.id(), first.name.start_byte());
+                if !affected(&first.node.byte_range()) {
+                    continue;
+                }
+                old.insert((first.space, first.name.start_byte()), first.name.start_byte());
+                new.insert((second.space, second.name.start_byte()), first.name.start_byte());
                 if let (Some(i), Some(j)) = (first.inner, second.inner) {
                     pending.push((i, j))
                 }
             }
         }
         if old.is_empty() {
-            return Self::default();
+            timer.finish(Outcome::Completed, 0, 0);
+            return Ok(Self::default());
         }
-        Self {
-            old: left.references(&old),
-            new: right.references(&new),
-        }
+        let result = Self {
+            old: Index::references(before, &old, budget)?,
+            new: Index::references(after, &new, budget)?,
+        };
+        timer.finish(Outcome::Completed, old.len(), 0);
+        Ok(result)
     }
 
     /// Get the uses on a zero-based line in source order.
@@ -159,6 +191,7 @@ impl<'a> Declaration<'a> {
 
 #[derive(Default)]
 struct Scope<'a> {
+    bytes: Range<usize>,
     parent: Option<usize>,
     receiver: Option<usize>,
     implemented_type: Option<&'a str>,
@@ -166,22 +199,101 @@ struct Scope<'a> {
     anonymous: HashMap<(u16, &'a str), Option<usize>>,
 }
 
-impl<'a> Scope<'a> {
-    // Keep collisions as explicit blockers so lookup cannot fall through to an outer name.
-    fn unmatched(
+struct BorrowedScope<'a> {
+    declarations: HashMap<(Space, &'a str), Option<&'a Binding>>,
+    anonymous: HashMap<(u16, &'a str), Option<usize>>,
+}
+
+impl BorrowedScope<'_> {
+    // Only unmatched names need native declaration shapes. Duplicate keys block pairing.
+    fn unmatched<'a>(
         &self,
-        other: &Scope<'a>,
-        text: &'a str,
-    ) -> HashMap<Shape<'a>, Option<Declaration<'a>>> {
+        other: &Self,
+        source: &'a ParsedSource,
+        budget: &WorkBudget,
+    ) -> Result<HashMap<Shape<'a>, Option<Declaration<'a>>>, super::SyntaxError> {
         let mut shapes = HashMap::new();
         for (key, entry) in &self.declarations {
+            budget.check().map_err(stop_error)?;
             if !other.declarations.contains_key(key)
-                && let Some(decl) = entry
+                && let Some(binding) = entry
             {
-                unique(&mut shapes, decl.shape(text), *decl)
+                let decl = binding.resolve(source, key.0)?;
+                unique(&mut shapes, decl.shape(source.source().text()), decl);
             }
         }
-        shapes
+        Ok(shapes)
+    }
+}
+
+/// Persist only offsets and scope edges. Each comparison borrows the spellings
+/// and resolves native nodes for the affected owners from the immutable root.
+pub(super) struct ScopeRecord {
+    bytes: Range<usize>,
+    declarations: Vec<(Space, Range<usize>, Option<Binding>)>,
+    anonymous: Vec<(u16, Range<usize>, Option<usize>)>,
+}
+
+struct Binding {
+    name: Range<usize>,
+    bytes: Range<usize>,
+    kind: u16,
+    inner: Option<usize>,
+}
+
+impl Binding {
+    fn resolve<'a>(
+        &self,
+        source: &'a ParsedSource,
+        space: Space,
+    ) -> Result<Declaration<'a>, super::SyntaxError> {
+        let mut node = source.root_node().descendant_for_byte_range(self.bytes.start, self.bytes.end)
+            .ok_or(super::SyntaxError::WorkerFailed)?;
+        while node.kind_id() != self.kind || node.byte_range() != self.bytes {
+            node = node.parent().ok_or(super::SyntaxError::WorkerFailed)?;
+        }
+        let name = node.descendant_for_byte_range(self.name.start, self.name.end)
+            .ok_or(super::SyntaxError::WorkerFailed)?;
+        Ok(Declaration { node, name, space, inner: self.inner })
+    }
+}
+
+impl ScopeRecord {
+    fn freeze(scope: Scope<'_>, text: &str) -> Self {
+        // Every nonempty key is a subslice of this exact source allocation.
+        let range = |name: &str| {
+            if name.is_empty() {
+                return 0..0;
+            }
+            let offset = name.as_ptr().addr() - text.as_ptr().addr();
+            offset..offset + name.len()
+        };
+        Self {
+            bytes: scope.bytes,
+            declarations: scope.declarations.into_iter().map(|((space, name), decl)| {
+                let binding = decl.map(|d| Binding {
+                    name: d.name.byte_range(),
+                    bytes: d.node.byte_range(),
+                    kind: d.node.kind_id(),
+                    inner: d.inner,
+                });
+                (space, range(name), binding)
+            }).collect(),
+            anonymous: scope.anonymous.into_iter()
+                .map(|((kind, key), child)| (kind, range(key), child)).collect(),
+        }
+    }
+
+    fn borrow<'a>(&'a self, source: &'a ParsedSource) -> BorrowedScope<'a> {
+        let text = source.source().text();
+        BorrowedScope {
+            declarations: self.declarations.iter().map(|(space, name, binding)| {
+                ((*space, &text[name.clone()]), binding.as_ref())
+            }).collect(),
+            anonymous: self.anonymous.iter().map(|(kind, key, child)| {
+                ((*kind, &text[key.clone()]), *child)
+            }).collect(),
+        }
     }
 }
 
@@ -195,7 +307,30 @@ struct Index<'a> {
 }
 
 impl<'a> Index<'a> {
-    fn scan(source: &'a ParsedSource) -> Self {
+    fn scopes(
+        source: &'a ParsedSource,
+        budget: &WorkBudget,
+    ) -> Result<&'a [ScopeRecord], super::SyntaxError> {
+        let timer = budget.profile.measure("syntax.cache.symbols");
+        let mut outcome = Outcome::Hit;
+        let scopes = source.scopes.get_or_try_init(|| {
+            outcome = Outcome::Completed;
+            let index = Self::scan(source, budget)?;
+            index.index_references(source, budget)?;
+            let mut records = Vec::with_capacity(index.scopes.len());
+            for scope in index.scopes {
+                budget.check().map_err(stop_error)?;
+                records.push(ScopeRecord::freeze(scope, index.text));
+            }
+            Ok::<_, super::SyntaxError>(records.into_boxed_slice())
+        })?;
+        timer.finish(outcome, scopes.len(), 0);
+        Ok(scopes)
+    }
+
+    fn scan(source: &'a ParsedSource, budget: &WorkBudget) -> Result<Self, super::SyntaxError> {
+        let timer = budget.profile.measure("syntax.symbols");
+        let need_uses = source.references.get().is_none();
         let text = source.source().text();
         let mut index = Self {
             text,
@@ -205,8 +340,10 @@ impl<'a> Index<'a> {
             uses: Vec::new(),
             implementations: HashMap::new(),
         };
+        index.scopes[0].bytes = 0..text.len();
         let mut work = vec![(source.root_node(), 0)];
         while let Some((node, scope)) = work.pop() {
+            budget.check().map_err(stop_error)?;
             let kind = node.kind();
             if matches!(
                 kind,
@@ -232,14 +369,15 @@ impl<'a> Index<'a> {
             if matches!(
                 kind,
                 "identifier" | "type_identifier" | "field_identifier" | "property_identifier"
-            ) && !index.names.contains(&node.id())
+            ) && need_uses && !index.names.contains(&node.id())
             {
                 index.uses.push((node, scope));
             }
             let mut cursor = node.walk();
             work.extend(node.named_children(&mut cursor).map(|child| (child, inner)));
         }
-        index
+        timer.finish(Outcome::Completed, index.scopes.len(), text.len());
+        Ok(index)
     }
 
     fn enter(&mut self, node: Node<'a>, scope: usize) -> usize {
@@ -352,6 +490,7 @@ impl<'a> Index<'a> {
                 self.scopes[scope].receiver
             };
             self.scopes.push(Scope {
+                bytes: node.byte_range(),
                 parent: Some(scope),
                 receiver,
                 ..Default::default()
@@ -439,28 +578,57 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn references(&self, paired: &HashMap<usize, usize>) -> BTreeMap<usize, Vec<RenameReference>> {
+    fn index_references(
+        &self,
+        source: &ParsedSource,
+        budget: &WorkBudget,
+    ) -> Result<(), super::SyntaxError> {
+        let timer = budget.profile.measure("syntax.references");
+        let mut status = Outcome::Hit;
+        let uses = source.references.get_or_try_init(|| {
+            status = Outcome::Completed;
+            let mut references = Vec::new();
+            for &(node, scope) in self.uses.iter().rev() {
+                budget.check().map_err(stop_error)?;
+                if let Some(decl) = self.resolve(node, scope) {
+                    references.push(Reference {
+                        bytes: node.byte_range(),
+                        owner: scope,
+                        declaration: Some(decl.name.start_byte()),
+                        namespace: decl.space,
+                    });
+                }
+            }
+            budget.check().map_err(stop_error)?;
+            Ok::<_, super::SyntaxError>(references.into())
+        })?;
+        timer.finish(status, uses.len(), 0);
+        Ok(())
+    }
+
+    fn references(
+        source: &ParsedSource,
+        paired: &HashMap<(Space, usize), usize>,
+        budget: &WorkBudget,
+    ) -> Result<BTreeMap<usize, Vec<RenameReference>>, super::SyntaxError> {
+        let uses = source.references.get().expect("scope index includes references");
+        let scopes = source.scopes.get().expect("scope index is ready");
         let mut rows = BTreeMap::<usize, Vec<RenameReference>>::new();
-        let names: HashSet<_> = self
-            .scopes
-            .iter()
-            .flat_map(|scope| scope.declarations.values().flatten())
-            .filter(|d| paired.contains_key(&d.name.id()))
-            .map(|d| &self.text[d.name.byte_range()])
-            .collect();
-        for &(node, scope) in self.uses.iter().rev() {
-            if names.contains(&self.text[node.byte_range()])
-                && let Some(symbol) = self.resolve(node, scope)
-                && let Some(&declaration) = paired.get(&symbol.name.id())
+        for usage in uses.iter() {
+            budget.check().map_err(stop_error)?;
+            debug_assert!(scopes[usage.owner].bytes.contains(&usage.bytes.start));
+            if let Some(offset) = usage.declaration
+                && let Some(&declaration) = paired.get(&(usage.namespace, offset))
             {
-                let point = node.start_position();
-                rows.entry(point.row).or_default().push(RenameReference {
-                    columns: point.column..node.end_position().column,
+                let row = source.line.partition_point(|&start| start <= usage.bytes.start) - 1;
+                let start = source.line[row];
+                rows.entry(row).or_default().push(RenameReference {
+                    columns: usage.bytes.start - start..usage.bytes.end - start,
                     declaration,
-                })
+                });
             }
         }
-        rows
+        Ok(rows)
     }
 
     fn lookup(

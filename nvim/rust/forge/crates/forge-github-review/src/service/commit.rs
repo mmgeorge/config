@@ -163,10 +163,6 @@ impl ReviewService {
             }
             document.comparison().cloned()
         };
-        let diff = self
-            .diff
-            .clone()
-            .context("review diff service is unavailable")?;
         let admission = self
             .job_admission
             .clone()
@@ -230,7 +226,7 @@ impl ReviewService {
                     }
                     document.diff_view.committed()
                 };
-                view = prepare_commit_view(diff.analysis_pool(), view, options).await?;
+                view = prepare_commit_view(service.analysis.clone().context("review analysis unavailable")?, view, options).await?;
                 let mut document = owner.document.lock().expect("review document poisoned");
                 ensure!(
                     document.comparison() == comparison.as_ref(),

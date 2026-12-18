@@ -1,17 +1,18 @@
 //! Demand-loaded source detail rows share exact coordinates with the Full presentation.
 
+use crate::cursor::{DisplayCursor, DisplayGap};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::presentation::RowChange;
 use forge_diff::cache::AnalysisHandle;
-use forge_diff::display::{
-    ChunkLimits, DisplayChunk, DisplayCursor, DisplayGap, DisplayHunk, DisplayRow, DisplayState,
+use forge_diff::{
+    ChunkLimits, DisplayChunk, DisplayHunk, DisplayRow, DisplayState,
 };
-use forge_diff::raw::{RawDiff, RawHunkId};
-use forge_diff::semantic_view::SourceComparison;
-use forge_diff::visibility::DiffVisibility;
+use forge_diff::{RawDiff, RawHunkId};
+use forge_diff::SourceComparison;
+use forge_diff::DiffVisibility;
 use forge_syntax::source::{SourceCoordinate, SourceError, SourceIdentity, SourceSide};
 use forge_syntax::syntax::{HighlightedSource, SyntaxFamily};
 
@@ -94,8 +95,8 @@ impl SourceViewCursor {
         declaration: Option<usize>,
         visibility: DiffVisibility,
     ) -> Result<Self, SourceError> {
-        if diff.source().old.identity() != comparison.source.old.identity()
-            || diff.source().new.identity() != comparison.source.new.identity()
+        if diff.source().old().identity() != comparison.source.old().identity()
+            || diff.source().new_side().identity() != comparison.source.new_side().identity()
         {
             return Err(SourceError::InconsistentIdentity);
         }
@@ -158,16 +159,13 @@ impl SourceViewCursor {
         }
         if structural && let [Some(before), Some(after)] = &self.full_syntax {
             self.cursor
-                .enable_structural_matching(before, after, self.comparison.clone());
+                .enable_structural_matching(before, after);
         }
     }
 
     /// Share the file's reference analysis across rebuilt Full cursors.
-    pub(crate) fn hide_rename_references(
-        &mut self,
-        renames: Arc<forge_diff::rename::RenameComparison>,
-    ) {
-        self.cursor.hide_rename_references(renames);
+    pub(crate) fn hide_rename_references(&mut self) {
+        self.cursor.hide_rename_references();
     }
 
     /// Return a bounded batch, retaining continuation when a filtered batch is empty.
@@ -333,7 +331,7 @@ impl SourceViewCursor {
                     // Matched units may reflow an unchanged signature line onto
                     // a new raw row. Keep its context only for a surviving edit.
                     let Some(unit) = &row.comparison.structural else { return false };
-                    if unit.change != forge_diff::structural::Change::Preserved
+                    if unit.change != forge_diff::StructuralChange::Preserved
                         || !selection.intersects(&unit.old, &unit.new)
                         || !row.new_coordinate().is_some_and(|c| selection.filters.content_visible(
                             self.full_syntax[1].as_ref(), c.line, &row.text))
@@ -414,9 +412,9 @@ impl DeclarationSignature {
             .get(index)
             .ok_or(SourceError::InconsistentMetadata)?;
         let (inventory, source, position) = if let Some(index) = change.after {
-            (&comparison.after, &comparison.source.new, index)
+            (&comparison.after, comparison.source.new_side(), index)
         } else if let Some(index) = change.before {
-            (&comparison.before, &comparison.source.old, index)
+            (&comparison.before, comparison.source.old(), index)
         } else {
             return Err(SourceError::InconsistentMetadata);
         };
@@ -444,10 +442,10 @@ impl DeclarationSignature {
             && change.before.zip(change.after).is_some_and(|(old, new)| {
                 let old = &comparison.before.declaration[old];
                 let new = &comparison.after.declaration[new];
-                comparison.source.old.text()[old.signature_bytes.clone()]
+                comparison.source.old().text()[old.signature_bytes.clone()]
                     .lines()
                     .take(old.range_start_line - old.start_line)
-                    .ne(comparison.source.new.text()[new.signature_bytes.clone()]
+                    .ne(comparison.source.new_side().text()[new.signature_bytes.clone()]
                         .lines()
                         .take(new.range_start_line - new.start_line))
             });
@@ -480,7 +478,7 @@ impl DeclarationSignature {
 
 /// Classify a declaration by side presence, including detail-only modifications.
 pub(crate) fn declaration_row_change(
-    change: &forge_diff::semantic_view::DeclarationChange,
+    change: &forge_diff::DeclarationChange,
 ) -> RowChange {
     match (change.before, change.after) {
         (None, Some(_)) => RowChange::Added,

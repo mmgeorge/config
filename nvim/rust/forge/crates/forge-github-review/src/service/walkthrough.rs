@@ -481,13 +481,13 @@ fn resolve(file: &RetainedFile, entry: AuthoredComment) -> Result<WalkthroughSte
         (
             WalkthroughSide::Before,
             file.old_syntax.as_ref(),
-            &file.diff.source().old,
+            file.diff.source().old(),
         )
     } else {
         (
             WalkthroughSide::After,
             file.new_syntax.as_ref(),
-            &file.diff.source().new,
+            file.diff.source().new_side(),
         )
     };
     let changed = |symbol: &SourceSymbol| {

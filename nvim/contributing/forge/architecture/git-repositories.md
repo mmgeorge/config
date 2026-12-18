@@ -49,6 +49,8 @@ LFS display sources carry `Representation::DisplayOnly`, so their analysis ident
 
 ## Statistics and caches
 
+The statistics reader asks the comparison engine for counts and an optional opaque reference to exact edits. It can retain a result only when spare capacity exists. A later read verifies the worktree stamp and conversion inputs before the view can reuse those bytes. Eviction releases cache ownership while active readers keep their reservations.
+
 Statistics compare only changed sides with the pinned `gix-imara-diff` histogram algorithm, and counts and display hunks come from the same comparison. Each repository keeps a count cache of at most 8,192 entries and 4 MiB, keyed by object IDs, modes, and worktree metadata, so an edit that preserves time and size can leave stale counts. `RepositoryStore` and `DiffEngine` share one `AnalysisStore` of at most 4,096 entries, 128 MiB of sources, and 64 MiB of results. Explicit analysis may exceed those budgets and returns a live handle without caching. Cache entries never authorize a mutation.
 
 ## Linked checkouts

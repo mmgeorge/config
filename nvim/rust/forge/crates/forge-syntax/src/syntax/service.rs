@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use tokio::sync::watch;
 
+use crate::profile::{Outcome, Profile};
 use crate::source::{SourceIdentity, SourceVersion};
 use crate::workers::{AnalysisPool, WorkBudget, WorkPriority, WorkStop, WorkTicket};
 
@@ -32,7 +33,7 @@ enum Stage {
 
 #[derive(Clone)]
 enum Work {
-    Parse,
+    Parse(Option<Root>),
     Highlight(Root),
     Declarations(Root),
 }
@@ -40,7 +41,7 @@ enum Work {
 impl Work {
     fn stage(&self) -> Stage {
         match self {
-            Self::Parse => Stage::Parse,
+            Self::Parse(_) => Stage::Parse,
             Self::Highlight(_) => Stage::Highlight,
             Self::Declarations(_) => Stage::Declarations,
         }
@@ -60,6 +61,8 @@ pub struct ParseRequest {
 pub struct SyntaxUsage {
     pub source_bytes: usize,
     pub root_trees: usize,
+    pub normalized_units: usize,
+    pub references: usize,
     pub outlines: usize,
     pub highlights: usize,
     pub signatures: usize,
@@ -132,9 +135,33 @@ impl SourceAnalysis {
         })
     }
 
+    /// Share admission with workers using this syntax cache.
+    pub fn pool(&self) -> Arc<AnalysisPool> {
+        Arc::clone(&self.pool)
+    }
+
+    /// Open a new profiling operation on the service collector.
+    pub fn profile(&self) -> Profile {
+        self.pool.profile()
+    }
+
+    /// Reuse a compatible full root when computing a new immutable version.
+    pub async fn update(
+        self: &Arc<Self>,
+        previous: Arc<ParsedSource>,
+        request: ParseRequest,
+    ) -> Result<Root, SyntaxError> {
+        if previous.language() != request.language
+            || previous.source_identity().representation != request.source.identity().representation
+        {
+            return self.parse(request).await;
+        }
+        self.stage(request, Work::Parse(Some(previous))).await
+    }
+
     /// Acquire an immutable full-document root without presentation queries.
     pub async fn parse(self: &Arc<Self>, request: ParseRequest) -> Result<Root, SyntaxError> {
-        self.stage(request, Work::Parse).await
+        self.stage(request, Work::Parse(None)).await
     }
 
     /// Prepare structural results on the analysis pool for asynchronous readers.
@@ -168,7 +195,18 @@ impl SourceAnalysis {
         language: SyntaxLanguage,
         budget: &WorkBudget,
     ) -> Result<Root, SyntaxError> {
+        self.parse_claim(source, language, budget, None)
+    }
+
+    fn parse_claim(
+        &self,
+        source: SourceVersion,
+        language: SyntaxLanguage,
+        budget: &WorkBudget,
+        previous: Option<Root>,
+    ) -> Result<Root, SyntaxError> {
         budget.check().map_err(stop_error)?;
+        let probe = budget.profile.measure("syntax.inline");
         let key = ParseKey {
             source: source.identity(),
             language,
@@ -179,6 +217,8 @@ impl SourceAnalysis {
                 return Err(SyntaxError::Closed);
             }
             if let Some(root) = state.cache.get(&key) {
+                drop(state);
+                probe.finish(Outcome::Hit, 1, 0);
                 return Ok(root);
             }
             if let Some(claim) = state.claims.get(&key).and_then(std::sync::Weak::upgrade) {
@@ -190,8 +230,13 @@ impl SourceAnalysis {
                 claim
             }
         };
+        let mut status = Outcome::Joined;
         let root = claim.get_or_try_init(|| {
-            let root = Arc::new(parse(source, language, budget)?);
+            status = Outcome::Completed;
+            let root = Arc::new(match previous {
+                Some(old) => super::tree::reparse(&old, source, budget)?,
+                None => parse(source, language, budget)?,
+            });
             let mut state = self.state.lock().expect("syntax state poisoned");
             budget.check().map_err(stop_error)?;
             if state.closed {
@@ -201,6 +246,7 @@ impl SourceAnalysis {
             Ok(root)
         })?;
         budget.check().map_err(stop_error)?;
+        probe.finish(status, 1, 0);
         Ok(root.clone())
     }
 
@@ -209,6 +255,13 @@ impl SourceAnalysis {
         request: ParseRequest,
         operation: Work,
     ) -> Result<Root, SyntaxError> {
+        let profile = self.profile();
+        let timer = profile.measure(match operation.stage() {
+            Stage::Parse => "syntax.cache.parse",
+            Stage::Highlight => "syntax.cache.highlight",
+            Stage::Declarations => "syntax.cache.declarations",
+        });
+        let mut status = Outcome::Completed;
         loop {
             if request.deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err(SyntaxError::Deadline);
@@ -216,7 +269,12 @@ impl SourceAnalysis {
             let changed = self.pool.admission_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let work = self.analyze_admitted(request.clone(), operation.clone());
+            let work = self.analyze_admitted(
+                request.clone(),
+                operation.clone(),
+                &profile,
+                &mut status,
+            );
             let outcome = match request.deadline {
                 Some(end) => tokio::time::timeout_at(end.into(), work)
                     .await
@@ -238,7 +296,14 @@ impl SourceAnalysis {
                         changed.await;
                     }
                 }
-                result => return result,
+                result => {
+                    timer.finish(match &result {
+                        Ok(_) => status,
+                        Err(SyntaxError::Deadline | SyntaxError::Closed) => Outcome::Cancelled,
+                        Err(_) => Outcome::Failed,
+                    }, 1, 0);
+                    return result;
+                }
             }
         }
     }
@@ -247,6 +312,8 @@ impl SourceAnalysis {
         self: &Arc<Self>,
         request: ParseRequest,
         operation: Work,
+        profile: &Profile,
+        status: &mut Outcome,
     ) -> Result<Root, SyntaxError> {
         let input = ParseKey {
             source: request.source.identity(),
@@ -264,12 +331,14 @@ impl SourceAnalysis {
             let ready = match &operation {
                 Work::Declarations(root) => root.declaration.get().map(|_| root.clone()),
                 Work::Highlight(root) => root.highlights.get().map(|_| root.clone()),
-                Work::Parse => state.cache.get(&input),
+                Work::Parse(_) => state.cache.get(&input),
             };
             if let Some(result) = ready {
+                *status = Outcome::Hit;
                 return Ok(result);
             }
             if let Some(job) = state.job.get(&key) {
+                *status = Outcome::Joined;
                 job.consumer
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         (count > 0).then(|| count + 1)
@@ -285,7 +354,9 @@ impl SourceAnalysis {
                 )
             } else {
                 // Keep retained source ownership separate from worker concurrency admission.
-                let budget = WorkBudget::new(0, request.deadline);
+                *status = Outcome::Completed;
+                let mut budget = WorkBudget::new(0, request.deadline);
+                budget.profile = profile.child();
                 let permit = self
                     .pool
                     .reserve(request.priority, budget.clone())
@@ -324,11 +395,12 @@ impl SourceAnalysis {
                         .highlights
                         .get_or_try_init(|| super::highlight::prepare(&root, &budget).map(Arc::new))
                         .map(|_| root.clone()),
-                    Work::Parse => {
-                        completion
-                            .engine
-                            .parse_inline(request.source, request.language, &budget)
-                    }
+                    Work::Parse(previous) => completion.engine.parse_claim(
+                        request.source,
+                        request.language,
+                        &budget,
+                        previous,
+                    ),
                 };
                 completion.publish(result);
             });

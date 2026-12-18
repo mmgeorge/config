@@ -7,12 +7,12 @@ use crate::error::{Context, Result};
 use forge_diff::{
     cache::AnalysisHandle,
     edit::{EditDirection, EditSelection, HunkLineSelection},
-    raw::{RawDiff, RawHunkId},
-    semantic_view::SourceComparison,
-    visibility::DiffVisibility,
+    RawDiff, RawHunkId,
+    SourceComparison,
+    DiffVisibility,
 };
 use forge_syntax::{
-    source::SourceCoordinate,
+    source::SourceSide,
     syntax::HighlightedSource,
     workers::{WorkBudget, WorkPriority},
 };
@@ -24,13 +24,7 @@ use forge_buffer::{
 };
 use forge_git::snapshot::ObservedPath;
 
-/// A physical source row and any deletion it represents in the same raw hunk.
-#[derive(Clone)]
-pub(crate) struct ChangedRow {
-    pub hunk: RawHunkId,
-    pub coordinate: SourceCoordinate,
-    pub replacement: Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
-}
+use forge_diff_view::layout::EditTarget;
 
 /// Per-hunk scopes prevent a raw selection from broadening another declaration's edits.
 #[derive(Clone, Default)]
@@ -62,7 +56,16 @@ impl ChangeSelection {
     }
 
     /// Select one published changed row from its raw hunk.
-    pub fn include_line(&mut self, row: &ChangedRow) {
+    pub fn include_line(&mut self, row: &EditTarget) {
+        if let (Some(id), Some((old, new))) = (row.displaced, &row.replacement) {
+            for line in old.clone() {
+                self.line.entry(id).or_default().include(SourceSide::Old, line);
+            }
+            for line in new.clone() {
+                self.line.entry(row.hunk).or_default().include(SourceSide::New, line);
+            }
+            return;
+        }
         let selection = self.line.entry(row.hunk).or_default();
         if let Some((old, new)) = &row.replacement {
             selection.include_replacement(old.clone(), new.clone());
@@ -87,10 +90,10 @@ impl ChangeSelection {
                 for hunk in analysis.hunks().iter().filter(|h| edits.contains(&h.id)) {
                     let selected = self.line.entry(hunk.id).or_default();
                     for line in hunk.old_lines.clone() {
-                        selected.include(forge_syntax::source::SourceSide::Old, line);
+                        selected.include(SourceSide::Old, line);
                     }
                     for line in hunk.new_lines.clone() {
-                        selected.include(forge_syntax::source::SourceSide::New, line);
+                        selected.include(SourceSide::New, line);
                     }
                 }
             }
@@ -178,7 +181,7 @@ pub(crate) struct SelectedSource {
     pub(crate) block: HashMap<BlockId, Vec<TargetRange>>,
     pub(crate) row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the captured body revision.
-    pub(crate) changed_row: Arc<HashMap<BlockId, ChangedRow>>,
+    pub(crate) changed_row: Arc<HashMap<BlockId, EditTarget>>,
     pub(crate) hunk: Arc<HashMap<RawHunkId, TargetId>>,
     pub(crate) group: Vec<(crate::document::DisplayGroupTarget, Vec<RawHunkId>)>,
 }
@@ -229,8 +232,8 @@ impl SelectedSource {
             crate::source::diff_language(&self.observed.change.path, analysis.source())
         {
             for (source, syntax) in [
-                (&analysis.source().old, &mut self.old_syntax),
-                (&analysis.source().new, &mut self.new_syntax),
+                (analysis.source().old(), &mut self.old_syntax),
+                (analysis.source().new_side(), &mut self.new_syntax),
             ] {
                 if syntax.is_none() {
                     *syntax = Some(
@@ -255,8 +258,7 @@ impl SelectedSource {
         let old = self.old_syntax.clone();
         let new = self.new_syntax.clone();
         let permit = service
-            .diff
-            .analysis_pool()
+            .syntax.pool()
             .reserve(
                 WorkPriority::Foreground,
                 WorkBudget::new(

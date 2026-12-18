@@ -7,7 +7,7 @@ use forge_buffer::{
     change::ChangeLine,
     identity::{DocumentId, DocumentRevision, FoldId, InputSequence, TargetId},
 };
-use forge_diff::display::{DisplayHunk, DisplayRow};
+use forge_diff::{DisplayHunk, DisplayRow};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DiffViewInstanceId(pub String);

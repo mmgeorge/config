@@ -1,6 +1,10 @@
 //! Shared comparisons retain admission until native work exits, independently of waiting callers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, BTreeMap, BTreeSet};
+use crate::source::{DocumentPair, Document, DocumentId, PairId, Snapshot, LoadError};
+use crate::comparison::{Comparison, ComparisonError, DiffOptions, MatchingMode, Diff, Input, CachePolicy,
+    pipeline, state::ComparisonContext, store::{self, ComparisonKey, ComparisonStore}};
+use forge_syntax::profile::{Profile, Outcome};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,31 +12,27 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
 use crate::cache::{
-    AnalysisBytes, AnalysisHandle, AnalysisKey, AnalysisReservation, AnalysisStore, CacheError,
-    CacheLimits, CacheUsage, MatcherKey,
+    AnalysisBytes, AnalysisHandle, AnalysisKey, AnalysisStore, CacheError,
+    CacheUsage, MatcherKey,
 };
-use crate::declaration_change::DeclarationPartition;
-use crate::raw::{PartitionError, RawDiff, RawHunk, compute_hunks, compute_partitioned_hunks};
-use forge_syntax::source::{Representation, SourceError, SourcePair};
-use forge_syntax::syntax::{HighlightedSource, LanguageCapability, ParsedSource, SyntaxError};
+use crate::raw::{RawDiff, RawHunk, compute_anchored_hunks};
+use forge_syntax::source::{Representation, SourceError, SourceVersion};
+use forge_syntax::syntax::{LanguageCapability, ParsedSource, SyntaxError};
 use forge_syntax::workers::{
-    AnalysisPool, PoolError, PoolLimits, PoolUsage, WorkBudget, WorkPriority, WorkStop, WorkTicket,
+    AnalysisPool, PoolError, PoolUsage, WorkBudget, WorkPriority, WorkStop, WorkTicket,
 };
 
-pub const MAX_ANALYSIS_CONSUMERS: usize = 64;
+pub(crate) const MAX_ANALYSIS_CONSUMERS: usize = 64;
 
-/// Owns exact immutable sources and the caller's scheduling priority for their shared comparison.
 #[derive(Clone)]
-pub struct DiffRequest {
-    pub source: SourcePair,
-    pub priority: WorkPriority,
-    /// Requested comparison strategy.
-    pub matcher: DiffMatcher,
+pub(crate) enum DiffRequest {
+    Local(DocumentPair<SourceVersion>),
+    Overlay(Arc<[Arc<Diff>]>),
 }
 
 /// Select line matching or declare the syntax snapshots used to partition it.
 #[derive(Clone)]
-pub enum DiffMatcher {
+pub(crate) enum DiffMatcher {
     /// Match lines across the complete comparison.
     Lines,
     /// Match within declaration boundaries from the exact source pair.
@@ -46,14 +46,14 @@ pub enum DiffMatcher {
 
 impl DiffMatcher {
     fn for_source(
-        source: &SourcePair,
+        source: &DocumentPair<SourceVersion>,
         old: Option<Arc<ParsedSource>>,
         new: Option<Arc<ParsedSource>>,
     ) -> Self {
         match (old, new) {
             (Some(old), Some(new))
-                if old.source_identity() == source.old.identity()
-                    && new.source_identity() == source.new.identity()
+                if old.source_identity() == source.old().identity()
+                    && new.source_identity() == source.new_side().identity()
                     && old.language() == new.language()
                     && old.source_identity().representation != Representation::DisplayOnly
                     && new.source_identity().representation != Representation::DisplayOnly
@@ -65,7 +65,7 @@ impl DiffMatcher {
         }
     }
 
-    fn normalize(self, source: &SourcePair) -> Self {
+    fn normalize(self, source: &DocumentPair<SourceVersion>) -> Self {
         match self {
             Self::Lines => Self::Lines,
             Self::Declarations { old, new } => Self::for_source(source, Some(old), Some(new)),
@@ -82,6 +82,8 @@ impl DiffMatcher {
 
 #[derive(Clone, Debug)]
 pub enum EngineError {
+    InvalidRange,
+    Load(LoadError),
     Busy,
     ConsumerLimit,
     Closed,
@@ -98,6 +100,7 @@ pub enum EngineError {
 impl PartialEq for EngineError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Load(left), Self::Load(right)) => left == right,
             (Self::Pool(left), Self::Pool(right)) => left == right,
             (Self::Cache(left), Self::Cache(right)) => left == right,
             (Self::Partition(left), Self::Partition(right)) => left == right,
@@ -118,6 +121,7 @@ impl std::fmt::Display for EngineError {
 impl std::error::Error for EngineError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Load(error) => Some(error),
             Self::WorkerResultClosed(source) => Some(source),
             _ => None,
         }
@@ -138,10 +142,11 @@ pub struct EngineShutdown {
 }
 
 type ComputeDiff =
-    dyn Fn(SourcePair, DiffMatcher, &WorkBudget) -> Result<RawDiff, EngineError> + Send + Sync;
+    dyn Fn(DocumentPair<SourceVersion>, DiffMatcher, &WorkBudget) -> Result<RawDiff, EngineError> + Send + Sync;
 
 pub struct DiffEngine {
     syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
+    comparisons: ComparisonStore,
     state: Mutex<EngineState>,
     completed: Notify,
     max_jobs: usize,
@@ -150,14 +155,15 @@ pub struct DiffEngine {
 }
 
 struct EngineState {
-    cache: Arc<AnalysisStore>,
-    job: HashMap<AnalysisKey, Arc<AnalysisJob>>,
+    job: HashMap<Arc<ComparisonKey>, Arc<AnalysisJob>>,
     closed: bool,
 }
 
 struct AnalysisJob {
     consumer: AtomicUsize,
-    result: watch::Sender<Option<Result<AnalysisHandle, EngineError>>>,
+    retaining: AtomicUsize,
+    profile: Profile,
+    result: watch::Sender<Option<Result<Arc<Diff>, EngineError>>>,
     schedule: Mutex<AnalysisSchedule>,
 }
 
@@ -167,78 +173,182 @@ struct AnalysisSchedule {
 }
 
 struct AnalysisInterest {
+    retention: CachePolicy,
     job: Arc<AnalysisJob>,
     pool: Arc<AnalysisPool>,
 }
 
 struct AnalysisWork {
     // Drop input bytes before the completion guard releases their reservation.
-    source: SourcePair,
-    matcher: DiffMatcher,
+    request: DiffRequest,
     completion: AnalysisCompletion,
 }
 
 struct AnalysisCompletion {
     engine: Arc<DiffEngine>,
-    key: AnalysisKey,
+    key: Arc<ComparisonKey>,
     job: Arc<AnalysisJob>,
-    reservation: Option<AnalysisReservation>,
+    published: bool,
     budget: WorkBudget,
 }
 
+impl From<LoadError> for EngineError {
+    fn from(error: LoadError) -> Self { Self::Load(error) }
+}
+
+impl From<ComparisonError> for EngineError {
+    fn from(error: ComparisonError) -> Self {
+        match error {
+            ComparisonError::Analysis(error) => error,
+            ComparisonError::Load(error) => Self::Load(error),
+            ComparisonError::InvalidRange => Self::InvalidRange,
+        }
+    }
+}
+
 impl DiffEngine {
-    /// Share the runtime's parser with document and broker owners.
-    pub fn source_analysis(&self) -> Arc<forge_syntax::syntax::SourceAnalysis> {
-        self.syntax.clone()
-    }
-
-    /// Shares native admission with syntax analysis without starting another worker pool.
-    pub fn analysis_pool(&self) -> Arc<AnalysisPool> {
-        Arc::clone(&self.pool)
-    }
-
-    pub fn new(cache_limits: CacheLimits, max_jobs: usize) -> Arc<Self> {
-        Self::with_cache(Arc::new(AnalysisStore::new(cache_limits)), max_jobs)
-    }
-
-    pub fn with_cache(cache: Arc<AnalysisStore>, max_jobs: usize) -> Arc<Self> {
-        let pool = Arc::new(AnalysisPool::new(PoolLimits {
-            workers: max_jobs.min(
-                std::thread::available_parallelism()
-                    .map_or(1, |count| count.get().saturating_sub(1).clamp(1, 4)),
-            ),
-            jobs: max_jobs,
-        }));
+    pub fn new(
+        cache: Arc<AnalysisStore>, syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
+        pool: Arc<AnalysisPool>, max_jobs: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(EngineState {
-                cache,
-                job: HashMap::new(),
-                closed: false,
-            }),
-            completed: Notify::new(),
-            max_jobs,
-            syntax: forge_syntax::syntax::SourceAnalysis::new(pool.clone()),
-            pool,
-            compute: Arc::new(compute_comparison),
+            comparisons: ComparisonStore { budget: cache },
+            state: Mutex::new(EngineState { job: HashMap::new(), closed: false }),
+            completed: Notify::new(), max_jobs, syntax, pool, compute: Arc::new(compute_comparison),
         })
     }
 
-    /// Coalesces exact source identities and runs native comparison off the async executor.
-    ///
-    /// At most 64 callers can wait on one analysis. Additional callers receive `ConsumerLimit`.
-    /// Temporary capacity pressure waits without holding native or cache admission. A matching
-    /// job that lost its final consumer must exit before a replacement can acquire admission.
-    /// Higher-priority consumers promote an existing queued job without changing its source
-    /// identity or reserving duplicate work. Observed priority is never lowered for that job.
-    pub async fn compare(
-        self: &Arc<Self>,
-        request: DiffRequest,
-    ) -> Result<AnalysisHandle, EngineError> {
+    pub fn prepare(
+        self: &Arc<Self>, before: Snapshot, after: Snapshot,
+        pairs: Vec<(PairId, DocumentPair)>, options: DiffOptions,
+    ) -> Result<Comparison, LoadError> {
+        let mut members = BTreeMap::new();
+        let mut left = BTreeSet::new();
+        let mut right = BTreeSet::new();
+        for (id, pair) in pairs {
+            use forge_syntax::source::SourceSide;
+            if members.insert(id, pair).is_some()
+                || pair.side(SourceSide::Old).is_some_and(|old| !before.documents().contains_key(old) || !left.insert(*old))
+                || pair.side(SourceSide::New).is_some_and(|new| !after.documents().contains_key(new) || !right.insert(*new))
+            {
+                return Err(LoadError::Invalid);
+            }
+        }
+        Ok(Comparison {
+            engine: self.clone(), before, after, pairs: Arc::new(members), options,
+            retention: CachePolicy::Retain, roots: Default::default(),
+        })
+    }
+
+    pub async fn compare_documents(
+        self: &Arc<Self>, before: Document, after: Document, options: DiffOptions,
+    ) -> Result<Diff, ComparisonError> {
+        let id = DocumentId(0);
+        self.prepare(Snapshot::new(vec![(id, before)], None)?, Snapshot::new(vec![(id, after)], None)?,
+            vec![(PairId(0), DocumentPair::Both(id, id))], options)?
+            .analyze(&[PairId(0)], WorkPriority::Visible).await
+    }
+
+    pub fn update(
+        self: &Arc<Self>, previous: &Comparison, before: Snapshot, after: Snapshot,
+        pairs: Vec<(PairId, DocumentPair)>,
+    ) -> Result<Comparison, LoadError> {
+        if !Arc::ptr_eq(self, &previous.engine) {
+            return Err(LoadError::Invalid);
+        }
+        let next = self.prepare(before, after, pairs, previous.options)?.with_cache_policy(previous.retention);
+        let previous = previous.roots.lock().expect("comparison roots poisoned");
+        next.roots.lock().expect("comparison roots poisoned").extend(
+            next.pairs.keys().filter_map(|id| previous.get(id).map(|roots| (*id, roots.clone()))),
+        );
+        Ok(next)
+    }
+
+    /// Inline callers already hold worker admission. Never wait on the same pool.
+    pub fn analyze_inline(input: Input<'_>, budget: &WorkBudget) -> Result<Diff, ComparisonError> {
+        budget.check().map_err(engine_stop)?;
+        let options = DiffOptions { mode: MatchingMode::Lines, ..Default::default() };
+        let mut result = match input {
+            Input::Exact(pair) => {
+                let raw = pipeline::exact(pair, DiffMatcher::Lines, budget)?;
+                let membership = pair.map(|_| DocumentId(0));
+                Diff {
+                    files: Arc::new(BTreeMap::from([(PairId(0), AnalysisHandle::owned(raw, None))])),
+                    membership: Arc::new(BTreeMap::from([(PairId(0), membership)])),
+                    ..Diff::default()
+                }
+            }
+            Input::Anchored(pair, anchors) => {
+                let raw = compute_anchored_hunks(pair.map(Clone::clone), anchors).map_err(EngineError::Partition)?;
+                let context = ComparisonContext { syntax: [None, None], budget, options, pair: pair.map(|_| DocumentId(0)) };
+                pipeline::analyze(&context, AnalysisHandle::owned(raw, None))?
+            }
+            Input::Documents(pair, options) => {
+                use forge_syntax::source::SourceSide;
+                let languages = [SourceSide::Old, SourceSide::New].map(|side| pair.side(side).and_then(|doc| doc.language));
+                let source = match pair {
+                    DocumentPair::Both(a, b) => DocumentPair::Both(a.loaded()?.clone(), b.loaded()?.clone()),
+                    DocumentPair::Created(b) => DocumentPair::Created(b.loaded()?.clone()),
+                    DocumentPair::Deleted(a) => DocumentPair::Deleted(a.loaded()?.clone()),
+                };
+                analyze_local(None, source, &languages, options, budget)?
+            }
+            Input::Fragment(before, after) => {
+                let version = |lines: &[&str]| {
+                    let mut text = lines.join("\n");
+                    if !lines.is_empty() { text.push('\n'); }
+                    SourceVersion::new(text.into_bytes(), Representation::Raw).map_err(EngineError::Partition)
+                };
+                analyze_local(None, DocumentPair::Both(version(before)?, version(after)?), &[None, None], options, budget)?
+            }
+        };
+        result.attach(None, false)?;
+        budget.check().map_err(engine_stop)?;
+        Ok(result)
+    }
+
+    pub(crate) async fn refresh_root(
+        &self, previous: Arc<ParsedSource>, source: &SourceVersion,
+        priority: WorkPriority,
+    ) -> Result<(), EngineError> {
+        let request = forge_syntax::syntax::ParseRequest {
+            language: previous.language(), source: source.clone(), priority, deadline: None,
+        };
+        match self.syntax.update(previous, request).await {
+            Ok(_) | Err(SyntaxError::Language(_) | SyntaxError::Query(_)) => Ok(()),
+            Err(SyntaxError::Cancelled) => Err(EngineError::Cancelled),
+            Err(SyntaxError::Deadline) => Err(EngineError::Deadline),
+            Err(SyntaxError::Closed) => Err(EngineError::Closed),
+            Err(SyntaxError::Pool(error)) => Err(EngineError::Pool(error)),
+            Err(_) => Err(EngineError::WorkerFailed),
+        }
+    }
+
+    pub(crate) fn profile(&self) -> Profile {
+        self.syntax.profile()
+    }
+
+    pub(crate) fn cached(&self, key: &ComparisonKey) -> Result<Option<Arc<Diff>>, EngineError> {
+        self.check_open()?;
+        Ok(self.comparisons.budget.comparison(key))
+    }
+
+    pub(crate) fn check_open(&self) -> Result<(), EngineError> {
+        if self.state.lock().expect("diff engine state poisoned").closed {
+            return Err(EngineError::Closed);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn schedule(
+        self: &Arc<Self>, key: Arc<ComparisonKey>, request: DiffRequest,
+        priority: WorkPriority, retention: CachePolicy, profile: &Profile,
+    ) -> Result<Arc<Diff>, EngineError> {
         loop {
             let changed = self.pool.admission_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            match self.compare_admitted(request.clone()).await {
+            match self.compare_admitted(key.clone(), request.clone(), priority, retention, profile).await {
                 Err(EngineError::Busy) if self.max_jobs > 0 => changed.await,
                 Err(EngineError::Pool(PoolError::Busy)) => changed.await,
                 result => return result,
@@ -246,54 +356,25 @@ impl DiffEngine {
         }
     }
 
-    /// Compare exact sources with their registered declaration strategy when both handles agree.
-    pub async fn compare_with_syntax(
-        self: &Arc<Self>,
-        source: SourcePair,
-        old: Option<HighlightedSource>,
-        new: Option<HighlightedSource>,
-        priority: WorkPriority,
-    ) -> Result<AnalysisHandle, EngineError> {
-        let matcher = DiffMatcher::for_source(
-            &source,
-            old.map(HighlightedSource::into_root),
-            new.map(HighlightedSource::into_root),
-        );
-        self.compare(DiffRequest {
-            source,
-            priority,
-            matcher,
-        })
-        .await
-    }
-
     async fn compare_admitted(
-        self: &Arc<Self>,
-        request: DiffRequest,
-    ) -> Result<AnalysisHandle, EngineError> {
-        let DiffRequest {
-            source,
-            priority,
-            matcher,
-        } = request;
-        let matcher = matcher.normalize(&source);
-        let key = AnalysisKey {
-            old: source.old.identity(),
-            new: source.new.identity(),
-            matcher: matcher.key(),
-        };
+        self: &Arc<Self>, key: Arc<ComparisonKey>, request: DiffRequest,
+        priority: WorkPriority, retention: CachePolicy, profile: &Profile,
+    ) -> Result<Arc<Diff>, EngineError> {
+        let lookup = profile.measure("comparison.cache");
+        let retain = usize::from(retention == CachePolicy::Retain);
         // Admit one immutable job or join its existing consumers.
         let (interest, mut result, work) = {
             let mut state = self.state.lock().expect("diff engine state poisoned");
             if state.closed {
                 return Err(EngineError::Closed);
             }
-            if let Some(handle) = state.cache.get(key) {
+            if let Some(handle) = self.comparisons.budget.comparison(&key) {
+                drop(state);
+                lookup.finish(Outcome::Hit, 1, 0);
                 return Ok(handle);
             }
             if let Some(job) = state.job.get(&key) {
-                drop(source);
-                drop(matcher);
+                drop(request);
                 job.consumer
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |consumer| {
                         (consumer > 0 && consumer < MAX_ANALYSIS_CONSUMERS).then(|| consumer + 1)
@@ -305,8 +386,10 @@ impl DiffEngine {
                             EngineError::ConsumerLimit
                         }
                     })?;
+                job.retaining.fetch_add(retain, Ordering::AcqRel);
                 (
                     AnalysisInterest {
+                        retention,
                         job: Arc::clone(job),
                         pool: Arc::clone(&self.pool),
                     },
@@ -317,9 +400,12 @@ impl DiffEngine {
                 if state.job.len() >= self.max_jobs {
                     return Err(EngineError::Busy);
                 }
-                let bytes = reservation_bytes(&source);
-                let reservation = state.cache.reserve(bytes).map_err(EngineError::Cache)?;
-                let budget = WorkBudget::new(bytes.source, None);
+                let bytes = match &request {
+                    DiffRequest::Local(source) => reservation_bytes(source).source,
+                    DiffRequest::Overlay(_) => 0,
+                };
+                let mut budget = WorkBudget::new(bytes, None);
+                budget.profile = profile.child();
                 let permit = self
                     .pool
                     .reserve(priority, budget.clone())
@@ -327,26 +413,28 @@ impl DiffEngine {
                 let (sender, receiver) = watch::channel(None);
                 let job = Arc::new(AnalysisJob {
                     consumer: AtomicUsize::new(1),
+                    retaining: AtomicUsize::new(retain),
+                    profile: budget.profile(),
                     result: sender,
                     schedule: Mutex::new(AnalysisSchedule {
                         priority,
                         ticket: permit.ticket(),
                     }),
                 });
-                state.job.insert(key, Arc::clone(&job));
+                state.job.insert(key.clone(), Arc::clone(&job));
                 let work = AnalysisWork {
-                    source,
-                    matcher,
+                    request,
                     completion: AnalysisCompletion {
                         engine: Arc::clone(self),
                         key,
                         job: Arc::clone(&job),
-                        reservation: Some(reservation),
+                        published: false,
                         budget,
                     },
                 };
                 (
                     AnalysisInterest {
+                        retention,
                         job,
                         pool: Arc::clone(&self.pool),
                     },
@@ -355,6 +443,9 @@ impl DiffEngine {
                 )
             }
         };
+        let disposition = if work.is_some() { Outcome::Completed } else { Outcome::Joined };
+        lookup.finish(disposition, 1, 0);
+        let waiting = interest.job.profile.child().measure("comparison.wait");
         if let Some((permit, work)) = work {
             permit.submit(move |_| work.run());
         }
@@ -379,6 +470,7 @@ impl DiffEngine {
                     .ticket
                     .clone();
                 ticket.completed().await;
+                waiting.finish(if outcome.is_ok() { disposition } else { Outcome::Failed }, 1, 0);
                 drop(interest);
                 return outcome;
             }
@@ -426,7 +518,7 @@ impl DiffEngine {
         let state = self.state.lock().expect("diff engine state poisoned");
         EngineUsage {
             active_jobs: state.job.len(),
-            cache: state.cache.usage(),
+            cache: self.comparisons.budget.usage(),
             pool: self.pool.usage(),
         }
     }
@@ -434,6 +526,9 @@ impl DiffEngine {
 
 impl Drop for AnalysisInterest {
     fn drop(&mut self) {
+        if self.retention == CachePolicy::Retain {
+            self.job.retaining.fetch_sub(1, Ordering::AcqRel);
+        }
         if self.job.consumer.fetch_sub(1, Ordering::AcqRel) == 1 {
             let ticket = self
                 .job
@@ -449,51 +544,60 @@ impl Drop for AnalysisInterest {
 
 impl AnalysisWork {
     fn run(mut self) {
-        let outcome = if self.completion.job.consumer.load(Ordering::Acquire) == 0 {
-            drop(self.source);
-            drop(self.matcher);
-            Err(EngineError::Cancelled)
-        } else {
-            (self.completion.engine.compute)(self.source, self.matcher, &self.completion.budget)
+        let job = &self.completion;
+        let budget = &job.budget;
+        let result = match budget.check() {
+            Err(reason) => Err(engine_stop(reason)),
+            Ok(()) => match self.request {
+                DiffRequest::Local(source) => analyze_local(
+                    Some(&job.engine), source, &job.key.languages, job.key.options, budget,
+                ),
+                DiffRequest::Overlay(locals) => store::assemble(&job.key, &locals, budget),
+            },
         };
-        let outcome = match self.completion.budget.check() {
-            Ok(()) => outcome,
-            Err(reason) => {
-                drop(outcome);
-                Err(match reason {
-                    WorkStop::Cancelled => EngineError::Cancelled,
-                    WorkStop::Deadline => EngineError::Deadline,
-                })
-            }
-        };
+        let outcome = result.and_then(|mut diff| {
+            budget.check().map_err(engine_stop)?;
+            let overlay = job.key.members.len() > 1 || job.key.members[0].0 != PairId(0)
+                || job.key.members[0].1 != job.key.members[0].1.map(|_| DocumentId(0));
+            diff.attach(Some(&job.engine.comparisons.budget), overlay)?;
+            Ok(Arc::new(diff))
+        });
         self.completion.publish(outcome);
     }
 }
 
 impl AnalysisCompletion {
-    fn publish(&mut self, outcome: Result<RawDiff, EngineError>) {
-        let Some(reservation) = self.reservation.take() else {
-            return;
+    fn publish(&mut self, outcome: Result<Arc<Diff>, EngineError>) {
+        if self.published { return; }
+        self.published = true;
+        let interval = self.budget.profile().measure("comparison.publish");
+        let mut state = self.engine.state.lock().expect("diff engine state poisoned");
+        let result = if self.job.consumer.load(Ordering::Acquire) == 0 {
+            Err(EngineError::Cancelled)
+        } else {
+            self.budget.check().map_err(engine_stop).and(outcome)
         };
-        let mut state = self
-            .engine
-            .state
-            .lock()
-            .expect("diff engine state poisoned");
-        let outcome = match outcome {
-            Ok(diff) if self.job.consumer.load(Ordering::Acquire) > 0 => state
-                .cache
-                .insert(self.key, reservation, diff)
-                .map_err(EngineError::Cache),
-            discarded => {
-                let error = discarded.err().unwrap_or(EngineError::Cancelled);
-                drop(reservation);
-                Err(error)
-            }
+        let mut evicted = 0;
+        if let Ok(diff) = &result
+            && self.job.retaining.load(Ordering::Acquire) > 0
+        {
+            let priority = self.job.schedule.lock().expect("analysis schedule poisoned").priority;
+            evicted = self.engine.comparisons.budget.publish(
+                self.key.clone(), diff.clone(), priority == WorkPriority::Speculative,
+            );
+        }
+        let status = match &result {
+            Ok(_) => Outcome::Completed,
+            Err(EngineError::Cancelled) => Outcome::Cancelled,
+            Err(_) => Outcome::Failed,
         };
-        self.job.result.send_replace(Some(outcome));
+        self.job.result.send_replace(Some(result));
         state.job.remove(&self.key);
+        drop(state);
         self.engine.completed.notify_waiters();
+        if self.budget.profile.enabled() {
+            interval.finish(status, evicted, self.engine.comparisons.budget.usage().bytes.result);
+        }
     }
 }
 
@@ -508,34 +612,18 @@ impl Drop for AnalysisCompletion {
     }
 }
 
-/// Compute the same exact comparison as body demand without inserting it in the diff cache.
-/// Run on an admitted analysis worker with the worker's cancellation budget.
-pub fn compare_transient(
-    source: SourcePair,
-    old: Option<&HighlightedSource>,
-    new: Option<&HighlightedSource>,
-    budget: &WorkBudget,
-) -> Result<RawDiff, EngineError> {
-    let matcher = DiffMatcher::for_source(
-        &source,
-        old.cloned().map(HighlightedSource::into_root),
-        new.cloned().map(HighlightedSource::into_root),
-    );
-    compute_comparison(source, matcher, budget)
-}
-
-pub fn reservation_bytes(source: &SourcePair) -> AnalysisBytes {
-    let source_bytes = source.old.retained_bytes()
-        + if source.old.shares_bytes(&source.new) {
+pub(crate) fn reservation_bytes(source: &DocumentPair<SourceVersion>) -> AnalysisBytes {
+    let source_bytes = source.old().retained_bytes()
+        + if source.old().shares_bytes(source.new_side()) {
             0
         } else {
-            source.new.retained_bytes()
+            source.new_side().retained_bytes()
         };
-    let lines = source.old.newline().line_count + source.new.newline().line_count;
-    let hunk_capacity = if source.old.identity().content_hash == source.new.identity().content_hash
+    let lines = source.old().newline().line_count + source.new_side().newline().line_count;
+    let hunk_capacity = if source.old().identity().content_hash == source.new_side().identity().content_hash
     {
         0
-    } else if source.old.bytes().is_empty() || source.new.bytes().is_empty() {
+    } else if source.old().bytes().is_empty() || source.new_side().bytes().is_empty() {
         1
     } else {
         lines.max(4).next_power_of_two()
@@ -547,30 +635,62 @@ pub fn reservation_bytes(source: &SourcePair) -> AnalysisBytes {
 }
 
 fn compute_comparison(
-    source: SourcePair,
+    source: DocumentPair<SourceVersion>,
     matcher: DiffMatcher,
     budget: &WorkBudget,
 ) -> Result<RawDiff, EngineError> {
-    budget.check().map_err(engine_stop)?;
-    let DiffMatcher::Declarations { old, new } = matcher else {
-        return Ok(compute_hunks(source));
-    };
-    let partition =
-        DeclarationPartition::for_sources(&old, &new, budget).map_err(|error| match error {
-            SyntaxError::Cancelled => EngineError::Cancelled,
-            SyntaxError::Deadline => EngineError::Deadline,
-            _ => EngineError::WorkerFailed,
-        })?;
-    budget.check().map_err(engine_stop)?;
-    match partition {
-        Some(partition) => {
-            compute_partitioned_hunks(source, &partition, budget).map_err(|error| match error {
-                PartitionError::Source(error) => EngineError::Partition(error),
-                PartitionError::Stopped(reason) => engine_stop(reason),
-            })
+    pipeline::exact(source.as_ref(), matcher, budget)
+}
+
+fn analyze_local(
+    engine: Option<&DiffEngine>, source: DocumentPair<SourceVersion>,
+    languages: &[Option<forge_syntax::syntax::SyntaxLanguage>], options: DiffOptions,
+    budget: &WorkBudget,
+) -> Result<Diff, EngineError> {
+    use forge_syntax::source::SourceSide;
+    let pair = source.as_ref().map(|_| DocumentId(0));
+    let mut roots = [None, None];
+    if options.mode == MatchingMode::Automatic
+        && source.old().identity().content_hash != source.new_side().identity().content_hash
+        && !source.display_only()
+    {
+        for (index, side) in [SourceSide::Old, SourceSide::New].into_iter().enumerate() {
+            let (Some(version), Some(language)) = (source.side(side), languages[index]) else { continue };
+            let parsed = match engine {
+                Some(engine) => engine.syntax.parse_inline(version.clone(), language, budget),
+                None => ParsedSource::standalone(version.clone(), language, budget),
+            };
+            roots[index] = match parsed {
+                Ok(root) => Some(root),
+                Err(SyntaxError::Cancelled) => return Err(EngineError::Cancelled),
+                Err(SyntaxError::Deadline) => return Err(EngineError::Deadline),
+                Err(SyntaxError::Closed) => return Err(EngineError::Closed),
+                Err(SyntaxError::Pool(error)) => return Err(EngineError::Pool(error)),
+                Err(_) => None,
+            };
         }
-        None => Ok(compute_hunks(source)),
     }
+    let matcher = DiffMatcher::for_source(&source, roots[0].clone(), roots[1].clone()).normalize(&source);
+    let key = AnalysisKey {
+        source: source.as_ref().map(|side| side.identity()),
+        matcher: matcher.key(),
+    };
+    let resident = engine.and_then(|engine| engine.comparisons.budget.get(key));
+    let mut handle = if let Some(handle) = resident {
+        handle
+    } else {
+        let raw = match engine {
+            Some(engine) => (engine.compute)(source, matcher, budget)?,
+            None => compute_comparison(source, matcher, budget)?,
+        };
+        let charge = engine.map(|engine| engine.comparisons.budget.live(AnalysisBytes {
+            source: raw.retained_source_bytes(), result: raw.retained_result_bytes(),
+        }, 1)).transpose().map_err(EngineError::Cache)?;
+        AnalysisHandle::owned(raw, charge)
+    };
+    handle.remember_roots(roots.each_ref().map(|root| root.as_ref().map(Arc::downgrade).unwrap_or_default()));
+    let context = ComparisonContext { syntax: [roots[0].as_deref(), roots[1].as_deref()], budget, options, pair };
+    Ok(pipeline::analyze(&context, handle)?)
 }
 
 fn engine_stop(reason: WorkStop) -> EngineError {
@@ -587,7 +707,7 @@ mod tests {
 
     use super::*;
     use forge_syntax::source::SourceVersion;
-    use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
+    use forge_syntax::syntax::SyntaxLanguage;
 
     #[tokio::test]
     async fn worker_result_channel_failure_retains_its_source_type() {
@@ -602,38 +722,23 @@ mod tests {
         );
     }
 
-    fn pair(before: &str, after: &str) -> SourcePair {
-        let version = |text: &str| {
-            SourceVersion::new(text.as_bytes().to_owned(), Representation::Raw).unwrap()
-        };
-        SourcePair {
-            old: version(before),
-            new: version(after),
-        }
+    fn pair(before: &str, after: &str) -> DocumentPair<SourceVersion> {
+        let version = |text: &str| SourceVersion::new(text.as_bytes().to_owned(), Representation::Raw).unwrap();
+        DocumentPair::Both(version(before), version(after))
     }
 
-    async fn handles(
-        engine: &Arc<DiffEngine>,
-        source: &SourcePair,
-        language: SyntaxLanguage,
-    ) -> (HighlightedSource, HighlightedSource) {
-        let syntax = SourceAnalysis::new(engine.analysis_pool());
-        let request = |source| ParseRequest {
-            source,
-            language,
-            priority: WorkPriority::Visible,
-            deadline: None,
-        };
-        let (old, new) = tokio::join!(
-            syntax.analyze(request(source.old.clone())),
-            syntax.analyze(request(source.new.clone()))
-        );
-        (old.unwrap(), new.unwrap())
+    fn request(engine: &Arc<DiffEngine>, source: &DocumentPair<SourceVersion>, language: Option<SyntaxLanguage>) -> Comparison {
+        let snapshot = |version: &SourceVersion| Snapshot::new(
+            vec![(DocumentId(0), Document::from_source(version.clone(), language))], None,
+        ).unwrap();
+        engine.prepare(snapshot(source.old()), snapshot(source.new_side()),
+            vec![(PairId(0), DocumentPair::Both(DocumentId(0), DocumentId(0)))],
+            DiffOptions::default()).unwrap()
     }
 
     #[tokio::test]
     async fn declaration_requests_coalesce_and_reuse_an_empty_partition_fallback() {
-        let mut engine = DiffEngine::new(Default::default(), 4);
+        let (mut engine, _) = crate::test_support::standalone(Default::default(), 4);
         let count = Arc::new(AtomicUsize::new(0));
         let count_worker = Arc::clone(&count);
         let (allow, allowed) = mpsc::channel();
@@ -645,15 +750,8 @@ mod tests {
             compute_comparison(source, matcher, budget)
         });
         let source = pair("const old = 1;\n", "const new = 2;\n");
-        let (before, after) = handles(&engine, &source, SyntaxLanguage::Typescript).await;
-        let compare = || {
-            engine.compare_with_syntax(
-                source.clone(),
-                Some(before.clone()),
-                Some(after.clone()),
-                WorkPriority::Visible,
-            )
-        };
+        let comparison = request(&engine, &source, Some(SyntaxLanguage::Typescript));
+        let compare = || comparison.analyze_one(WorkPriority::Visible);
         let mut first = Box::pin(compare());
         let mut joining = Box::pin(compare());
         for pending in [&mut first, &mut joining] {
@@ -669,26 +767,15 @@ mod tests {
         let cached = compare().await.unwrap();
         assert_eq!(count.load(Ordering::Relaxed), 1);
 
-        let lines = engine
-            .compare(DiffRequest {
-                source: source.clone(),
-                priority: WorkPriority::Visible,
-                matcher: DiffMatcher::Lines,
-            })
-            .await
-            .unwrap();
+        let lines = request(&engine, &source, None).analyze_one(WorkPriority::Visible).await.unwrap();
         assert_eq!(cached.hunks()[0].id, lines.hunks()[0].id);
-        let (before, after) = handles(&engine, &source, SyntaxLanguage::Javascript).await;
-        engine
-            .compare_with_syntax(source, Some(before), Some(after), WorkPriority::Visible)
-            .await
-            .unwrap();
+        request(&engine, &source, Some(SyntaxLanguage::Javascript)).analyze_one(WorkPriority::Visible).await.unwrap();
         assert_eq!(count.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
     async fn cancelling_partition_work_does_not_publish_an_analysis() {
-        let mut engine = DiffEngine::new(Default::default(), 4);
+        let (mut engine, _) = crate::test_support::standalone(Default::default(), 4);
         let (entered, entry) = tokio::sync::oneshot::channel();
         let entered = Mutex::new(Some(entered));
         let (allow, allowed) = mpsc::channel();
@@ -697,6 +784,7 @@ mod tests {
             let DiffMatcher::Declarations { old, new } = matcher else {
                 panic!("syntax should select a declaration comparison");
             };
+            use crate::{declaration_change::DeclarationPartition, raw::{PartitionError, compute_partitioned_hunks}};
             let partition = DeclarationPartition::between(&old, &new, budget)
                 .unwrap()
                 .unwrap();
@@ -708,23 +796,13 @@ mod tests {
             })
         });
         let source = pair("fn a() { old(); }\n", "fn a() { new(); }\n");
-        let key = AnalysisKey {
-            old: source.old.identity(),
-            new: source.new.identity(),
-            matcher: MatcherKey::Declarations(SyntaxLanguage::Rust),
-        };
-        let (old, new) = handles(&engine, &source, SyntaxLanguage::Rust).await;
-        let mut pending = Box::pin(engine.compare_with_syntax(
-            source,
-            Some(old),
-            Some(new),
-            WorkPriority::Visible,
-        ));
+        let comparison = request(&engine, &source, Some(SyntaxLanguage::Rust));
+        let mut pending = Box::pin(comparison.analyze_one(WorkPriority::Visible));
         tokio::select! {
             _ = &mut pending => panic!("the admitted worker still holds its result"),
             entered = entry => entered.unwrap(),
         };
-        let ticket = engine.state.lock().unwrap().job[&key]
+        let ticket = engine.state.lock().unwrap().job.values().next().unwrap()
             .schedule
             .lock()
             .unwrap()
@@ -733,6 +811,6 @@ mod tests {
         drop(pending);
         allow.send(()).unwrap();
         ticket.completed().await;
-        assert!(engine.state.lock().unwrap().cache.get(key).is_none());
+        assert_eq!(engine.usage().cache.cached_entries, 0);
     }
 }

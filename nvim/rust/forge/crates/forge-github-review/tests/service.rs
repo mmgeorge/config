@@ -396,8 +396,8 @@ async fn review_frame(
 }
 
 fn analysis_service(remote: &TestRemote) -> ReviewService {
-    let diff = forge_diff::engine::DiffEngine::new(Default::default(), 2);
-    let syntax = forge_syntax::syntax::SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     ReviewService::with_engines(github(remote), Arc::default(), diff, syntax)
 }
 
@@ -591,12 +591,10 @@ async fn normal_viewed_command_moves_only_the_selected_raw_hunk() {
 /// `source_highlight` marks, because the editor draws rendered Markdown itself.
 #[tokio::test]
 async fn pr_description_keeps_syntax_highlights_without_rendered_mode_marks() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine};
-    use forge_syntax::syntax::SourceAnalysis;
     let remote = remote();
     remote.state.lock().unwrap().body = Some("## Heading\n- item with **bold** text".into());
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
     let opened = service.open_pr(remote.clone(), target()).await.unwrap();
     let frame = service
@@ -833,7 +831,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
         identity::{InputSequence, ViewId},
         input::DocumentInput,
     };
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::view::DiffPresentation;
     use forge_github::review_api::ReviewPage;
     let remote = remote_with_header();
@@ -994,10 +992,8 @@ async fn notes_review() -> (
     DocumentId,
     Arc<forge_diff::engine::DiffEngine>,
 ) {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine};
     use forge_github::review_api::ReviewPage;
     use forge_github_review::service::ReviewSectionKind;
-    use forge_syntax::syntax::SourceAnalysis;
     let remote = remote();
     let directory = remote.recovery.path().to_path_buf();
     forge_git::test_support::init_repository(&directory);
@@ -1033,8 +1029,8 @@ async fn notes_review() -> (
             complete: true,
         },
     ]);
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     let service =
         ReviewService::with_engines(github(&remote), Arc::default(), diff.clone(), syntax);
     let document = open_sections(
@@ -1250,7 +1246,7 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
     );
     assert!(rows.contains(&"Title:       Newer local title"));
     assert!(rows.contains(&"Additional body row"));
-    assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
+    assert_eq!(diff.usage().pool.admitted_jobs, 0);
 }
 
 #[tokio::test]
@@ -2145,10 +2141,8 @@ async fn comment_refresh_conflict_requires_revision_checked_resolution() {
 
 #[tokio::test]
 async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine};
     use forge_github::review_api::ReviewPage;
     use forge_github_review::service::ReviewSectionKind;
-    use forge_syntax::syntax::SourceAnalysis;
     let remote = remote();
     let directory = remote.recovery.path().to_path_buf();
     use forge_git::test_support::{
@@ -2198,8 +2192,8 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
             complete: true,
         },
     ]);
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     let service = ReviewService::with_engines(
         github(&remote),
         Arc::default(),
@@ -2247,7 +2241,7 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
         Some("src/new.rs")
     );
     assert_eq!(diff.usage().active_jobs, 0);
-    assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
+    assert_eq!(diff.usage().pool.admitted_jobs, 0);
     assert_eq!(syntax.usage().active_jobs, 0);
     let rendered = review_frame(&service, &document).await;
     assert!(rendered.patch.is_none());
@@ -3633,11 +3627,10 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
         identity::{InputSequence, ViewId},
         input::DocumentInput,
     };
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine, visibility::DiffVisibility};
+    use forge_diff::DiffVisibility;
     use forge_diff_view::view::DiffPresentation;
     use forge_github::review_api::ReviewPage;
     use forge_github_review::service::ReviewSectionKind;
-    use forge_syntax::syntax::SourceAnalysis;
     let remote = remote_with_header();
     let source = |public: &str, private: &str| {
         format!("pub fn visible() {{\n    {public}();\n}}\nfn hidden() {{\n    {private}();\n}}\n")
@@ -3706,8 +3699,8 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
             complete: true,
         },
     ]);
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     let service = ReviewService::with_engines(
         github(&remote),
         Arc::default(),
@@ -3876,7 +3869,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     )
     .await;
     assert!(remote.inline_creation.lock().unwrap().is_empty());
-    assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
+    assert_eq!(diff.usage().pool.admitted_jobs, 0);
     assert_eq!(syntax.usage().active_jobs, 0);
     forge_test_support::protocol::assert_matches_recording_with_commits(
         "review-commit-semantic.json",

@@ -38,12 +38,38 @@ pub struct ForgeRuntime {
     pub requests: Arc<crate::host::RequestTaskStore>,
 }
 
+struct DiffProfiler;
+
+impl forge_syntax::profile::ProfileSink for DiffProfiler {
+    fn enabled(&self) -> bool {
+        tracing::enabled!(target: "forge::diff::profile", tracing::Level::TRACE)
+    }
+
+    fn time_rules(&self) -> bool {
+        tracing::enabled!(target: "forge::diff::rule_timing", tracing::Level::TRACE)
+    }
+
+    fn record(&self, sample: forge_syntax::profile::Measurement) {
+        tracing::trace!(target: "forge::diff::profile",
+            operation = sample.operation, parent = sample.parent, phase = sample.phase,
+            outcome = ?sample.outcome, elapsed_ns = sample.elapsed.as_nanos() as u64,
+            items = sample.items, bytes = sample.bytes, calls = sample.invocations);
+    }
+}
+
 impl ForgeRuntime {
     pub fn new() -> Result<Self> {
         let repositories = Arc::new(RepositoryStore::default());
         let writes = repository_write::RepositoryWriteGateway::new(Arc::clone(&repositories))?;
-        let diff = DiffEngine::with_cache(Arc::clone(&repositories.analysis), 4);
-        let syntax = diff.source_analysis();
+        let pool = Arc::new(forge_syntax::workers::AnalysisPool::new(
+            forge_syntax::workers::PoolLimits {
+                workers: std::thread::available_parallelism()
+                    .map_or(1, |count| count.get().saturating_sub(1).clamp(1, 4)),
+                jobs: 4,
+            },
+        ).with_profiler(Arc::new(DiffProfiler)));
+        let syntax = forge_syntax::syntax::SourceAnalysis::new(pool.clone());
+        let diff = DiffEngine::new(repositories.analysis.clone(), syntax.clone(), pool.clone(), 4);
         let status = forge_git_status::StatusService::new(
             Arc::clone(&repositories),
             Arc::clone(&diff),
@@ -80,7 +106,7 @@ impl ForgeRuntime {
         let issues = forge_github_issues::issue_service::IssueDocumentService::new(
             github.clone(),
             forge_buffer::edit::EditBudget::default(),
-            diff.analysis_pool(),
+            pool,
         );
         let github_remote = Arc::new(GithubClient::new("gh".into())?);
         Ok(Self {

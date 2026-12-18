@@ -1,9 +1,10 @@
+use forge_diff_view::cursor::{DisplayCursor};
+use forge_diff::source::DocumentPair;
 use crate::error::Result;
-use forge_diff::cache::{AnalysisBytes, AnalysisCache, AnalysisKey, CacheLimits};
-use forge_diff::display::DisplayHunk;
-use forge_diff::display::{ChunkLimits, DisplayCursor, DisplayRow, DisplayState, RowKind};
+use forge_diff::DisplayHunk;
+use forge_diff::{ChunkLimits, DisplayRow, DisplayState, RowKind};
 use forge_syntax::source::{
-    Representation, SourceCoordinate, SourcePair, SourceSide, SourceVersion,
+    Representation, SourceCoordinate, SourceSide, SourceVersion,
 };
 use forge_syntax::syntax::{DeclarationFilter, HunkContext, SyntaxPoint, SyntaxRange};
 
@@ -63,7 +64,7 @@ pub(super) struct FileDiff {
     pub hunk: Vec<ReviewHunk>,
     pub gaps: std::collections::HashMap<(usize, usize), ReviewGap>,
     /// Matched callable ownership used by review-only modification styling.
-    pub alignment: forge_diff::declaration_change::DeclarationAlignment,
+    pub alignment: forge_diff::DeclarationAlignment,
 }
 
 impl FileDiff {
@@ -135,18 +136,18 @@ impl FileDiff {
         let new = after
             .map(|source| source.declaration.text.as_str())
             .unwrap_or_default();
-        let source = SourcePair {
-            old: SourceVersion::new(old.as_bytes().to_vec(), Representation::DisplayOnly)?,
-            new: SourceVersion::new(new.as_bytes().to_vec(), Representation::DisplayOnly)?,
-        };
+        let source = DocumentPair::Both(
+            SourceVersion::new(old.as_bytes().to_vec(), Representation::DisplayOnly)?,
+            SourceVersion::new(new.as_bytes().to_vec(), Representation::DisplayOnly)?,
+        );
         let alignment = super::review_alignment::compare(path, destination, before, after)?;
-        let diff = if alignment.anchors.is_empty() {
-            forge_diff::raw::compute_hunks(source)
-        } else {
-            forge_diff::raw::compute_anchored_hunks(source, &alignment.anchors)?
-        };
+        let handle = forge_diff::engine::DiffEngine::analyze_inline(
+            forge_diff::comparison::Input::Anchored(source.as_ref(), &alignment.anchors),
+            &forge_syntax::workers::WorkBudget::new(source.old().bytes().len() + source.new_side().bytes().len(), None),
+        ).map_err(|error| crate::error::PlanReviewError::Callback(Box::new(error)))?
+            .handle(forge_diff::source::PairId(0)).expect("anchored input contains one pair");
         let mut result = Self {
-            changes: forge_diff_view::presentation::file_review::RawChangeIndex::new(&diff),
+            changes: forge_diff_view::presentation::file_review::RawChangeIndex::new(&handle),
             old_path: before.map(|_| path.into()),
             new_path: after.map(|_| destination.into()),
             hunk: Vec::new(),
@@ -159,26 +160,6 @@ impl FileDiff {
         let new_context = after
             .map(|source| DeclarationContext::new(destination, source))
             .transpose()?;
-        let bytes = AnalysisBytes {
-            source: diff.retained_source_bytes(),
-            result: diff.retained_result_bytes(),
-        };
-        let mut cache = AnalysisCache::new(CacheLimits {
-            entries: 1,
-            source_bytes: bytes.source,
-            result_bytes: bytes.result,
-        });
-        let key = AnalysisKey {
-            matcher: forge_diff::cache::MatcherKey::Lines,
-            old: diff.source().old.identity(),
-            new: diff.source().new.identity(),
-        };
-        let reservation = cache
-            .reserve(bytes)
-            .map_err(crate::error::PlanReviewError::from)?;
-        let handle = cache
-            .insert(key, reservation, diff)
-            .map_err(crate::error::PlanReviewError::from)?;
         let mut cursor = DisplayCursor::new(handle, 3).with_context(|side, row| match side {
             SourceSide::Old => old_context.as_ref()?.at(row),
             SourceSide::New => new_context.as_ref()?.at(row),
@@ -311,7 +292,7 @@ impl FileDiff {
                 rows.push(DisplayRow {
                     group_index: self.hunk.len(),
                     text: "...".into(),
-                    source: forge_diff::display::DisplaySource::Gap,
+                    source: forge_diff::DisplaySource::Gap,
                     raw_id: None,
                     comparison: Default::default(),
                 });
@@ -324,7 +305,7 @@ impl FileDiff {
             rows.push(DisplayRow {
                 group_index: self.hunk.len(),
                 text: lines[line].into(),
-                source: forge_diff::display::DisplaySource::Context(coordinate),
+                source: forge_diff::DisplaySource::Context(coordinate),
                 raw_id: None,
                 comparison: Default::default(),
             });
@@ -345,7 +326,7 @@ impl FileDiff {
 }
 
 pub(super) enum ReviewGap {
-    Pair(forge_diff::display::DisplayGap),
+    Pair(forge_diff_view::cursor::DisplayGap),
     Excerpt {
         side: SourceSide,
         range: std::ops::Range<usize>,
@@ -368,7 +349,7 @@ impl FileDiff {
         files: &super::review_files::ReviewFiles,
         filter: DeclarationFilter,
     ) -> Result<ExpandedRows> {
-        use forge_diff::display::DisplaySource;
+        use forge_diff::DisplaySource;
         let mut expanded = ExpandedRows::default();
         let mut before = Vec::new();
         let mut after = Vec::new();
@@ -527,7 +508,7 @@ impl FileDiff {
                         expanded.extra.insert(index, format!("gap:{}", control.id));
                         hunk.row.push(DisplayRow {
                             group_index: group,
-                            text: String::new(),
+                            text: Default::default(),
                             source: DisplaySource::Gap,
                             raw_id: None,
                             comparison: Default::default(),

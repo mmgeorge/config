@@ -1,5 +1,6 @@
 //! Pin local Git revisions for response links and project their text hunks.
 
+use forge_diff::source::DocumentPair;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -9,15 +10,15 @@ use std::{
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{identity::BlockId, width::WidthProfile};
 use forge_diff::{
-    display::RowKind,
-    engine::{DiffEngine, DiffMatcher, DiffRequest},
+    RowKind,
+    engine::DiffEngine,
     patch::UnifiedPatch,
 };
 use forge_git::{RepositoryPath, revision::pinned, store::RepositoryStore};
 use forge_markdown::markdown::{LinkedDiffFence, MarkdownRenderer};
 use forge_session_view::source_excerpt::LinkedDiffMap;
 use forge_syntax::{
-    source::{Representation, SourcePair, SourceVersion},
+    source::{Representation, SourceVersion},
     workers::WorkPriority,
 };
 
@@ -145,19 +146,13 @@ impl Reader<'_> {
                             Representation::GitCanonical,
                         )
                     };
-                    let raw = self
-                        .engine
-                        .compare(DiffRequest {
-                            source: SourcePair {
-                                old: source(old)?,
-                                new: source(new)?,
-                            },
-                            matcher: DiffMatcher::Lines,
-                            priority: WorkPriority::Visible,
-                        })
+                    let raw = DocumentPair::Both(
+                                source(old)?,
+                                source(new)?,
+                            ).prepare(&self.engine, [None, None]).analyze_one(WorkPriority::Visible)
                         .await?;
                     let mut patch = Vec::new();
-                    forge_diff::unified::write_unified(
+                    forge_diff::write_unified(
                         &raw,
                         &old_header,
                         &new_header,

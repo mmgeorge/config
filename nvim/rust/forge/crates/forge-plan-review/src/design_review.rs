@@ -8,8 +8,8 @@ use forge_buffer::block::{
 use forge_buffer::identity::{BlockId, EditSequence, FoldId, RegionRevision, TargetId};
 use forge_buffer::text::BufferText;
 use forge_buffer::width::{LayoutWidth, WidthProfile};
-use forge_diff::display::{DisplayRow, DisplaySource, RowCoordinates, RowKind};
-use forge_diff::intraline::proposed_emphasis;
+use forge_diff::{DisplayRow, DisplaySource, RowCoordinates, RowKind};
+
 use forge_diff_view::file_header::FileChange;
 use forge_diff_view::presentation::{FoldPolicy, RowChange};
 use forge_syntax::source::SourceSide;
@@ -1152,10 +1152,8 @@ fn rows(
                     std::borrow::Cow::Borrowed(row)
                 };
                 if let Some(behavior) = behavior.filter(|_| prefix_width > 0) {
-                    display
-                        .to_mut()
-                        .text
-                        .replace_range(behavior.column..behavior.column + prefix_width, "");
+                    let (prefix, rest) = display.text.split_at(behavior.column);
+                    display.to_mut().text = [prefix, &rest[prefix_width..]].concat().into();
                 }
                 let baseline = signature_replacements.get(&(coordinate.side, line));
                 let change = if let Some(old) = baseline.filter(|_| side == "proposed") {
@@ -1202,7 +1200,7 @@ fn rows(
                     .get(&(source_path.clone(), side.into()))
                     .filter(|_| !walkthrough_reveal)
                     .and_then(|visibility| visibility.replacement.get(&line))
-                    .filter(|replacement| **replacement != display.text)
+                    .filter(|replacement| **replacement != display.text.as_str())
                 {
                     apply_visibility_replacement(display.to_mut(), replacement);
                 }
@@ -1668,7 +1666,7 @@ fn inspection_row<'row>(
     }
     std::borrow::Cow::Owned(DisplayRow {
         group_index: row.group_index,
-        text: body.map_or(&row.text, |body| &body.declaration).clone(),
+        text: body.map_or_else(|| row.text.clone(), |body| body.declaration.as_str().into()),
         source: row.source,
         raw_id: row.raw_id,
         comparison: Default::default(),
@@ -1693,8 +1691,7 @@ fn apply_visibility_replacement(display: &mut DisplayRow, replacement: &str) {
     } else if let Some(inline) = &mut display.comparison.inline {
         inline.retain(|removed| removed.column <= retained);
     }
-    display.text.clear();
-    display.text.push_str(replacement);
+    display.text = replacement.into();
 }
 
 /// Paint the proposed signature with both gutters and its own changed byte ranges.
@@ -1705,7 +1702,7 @@ fn paired_signature_row(
     let old_line = baseline.old_coordinate()?.line;
     let new_line = proposed.new_coordinate()?.line;
     let (emphasis, emphasis_fallback) =
-        match proposed_emphasis(Default::default(), &baseline.text, &proposed.text) {
+        match forge_diff::engine::DiffEngine::paired_emphasis(&baseline.text, &proposed.text) {
             Ok(spans) => (spans, None),
             Err(reason) => (Vec::new(), Some(reason)),
         };
@@ -1720,7 +1717,7 @@ fn paired_signature_row(
         text,
         source: DisplaySource::Diff(RowCoordinates::Context { old_line, new_line }),
         raw_id,
-        comparison: forge_diff::intraline::LineComparison {
+        comparison: forge_diff::LineComparison {
             whole_line_change: false,
             structural: None,
             inline: None,
@@ -3022,7 +3019,7 @@ mod tests {
     #[test]
     fn walkthrough_reunites_a_signature_with_its_detached_doc_comment() -> crate::error::Result<()>
     {
-        use forge_diff::display::{DisplayHunk, DisplayRow, DisplaySource};
+        use forge_diff::{DisplayHunk, DisplayRow, DisplaySource};
         use forge_syntax::source::{SourceCoordinate, SourceSide};
 
         let path = "worker.rs";

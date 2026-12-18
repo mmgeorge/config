@@ -1,0 +1,23 @@
+16 15 ~     metro: { mileage: [-28-]{+31+}, economyDays: 1, priorityDays: 1, acceptsCold: false, carrier: "[-Harbor-]{+Café+} Courier" },
+17 16 ~     regional: { mileage: [-115-]{+121+}, economyDays: 3, priorityDays: 2, acceptsCold: false, carrier: "[-Harbor-]{+Café+} Courier" },
+15 17 ~     remote: { mileage: [-330-]{+342+}, economyDays: [-5-]{+6+}, priorityDays: [-3-]{+4+}, acceptsCold: false, carrier: "Longhaul" },
+21 21 ~     regional: { mileage: [-63-]{+66+}, economyDays: [-2-]{+3+}, priorityDays: [-1-]{+2+}, acceptsCold: true, carrier: "North Cold" },
+25 25 ~     remote: { mileage: [-240-]{+235+}, economyDays: [-4-]{+5+}, priorityDays: 3, acceptsCold: false, carrier: "[-Longhaul-]{+Cedar Freight+}" },
+- 49 +     {+const sameDayHandoff = slot.cutoffHour < 17+}
+- 51 +     {+const consolidationDays = sameDayHandoff || zone === "metro" ? 0 : 1+}
+50 52 ~     const arrival = CarrierCalendar.advance(slot.date, transit{+ + consolidationDays+}, service)
+- 90 +       {+const normalized = handoff.carrier.normalize("NFD").replaceAll(/\p{M}/gu, "")+}
+88 91 ~       const prefix = [-handoff.carrier-]{+normalized+}.replaceAll(/[^a-z]/gi, "").slice(0, 4).toUpperCase()
+- 128 +     {+const responses = await Promise.allSettled(this.pending)+}
+125 129 ~     const approvals{+: CarrierAcceptance[]+} = [-await Promise.all(this.pending)-]{+[]+}
+- 130 +     {+const rejected: unknown[] = []+}
+- 131 +     {+for (const response of responses) {+}
+- 132 +       {+if (response.status === "fulfilled") {+}
+- 133 +         {+approvals.push(response.value)+}
+- 134 +       {+} else {+}
+- 135 +         {+rejected.push(response.reason)+}
+- 136 +       {+}+}
+- 137 +     {+}+}
+- 138 +     {+if (rejected.length > 0) {+}
+- 139 +       {+throw new AggregateError(rejected, "One or more carriers declined the handoff")+}
+- 140 +     {+}+}

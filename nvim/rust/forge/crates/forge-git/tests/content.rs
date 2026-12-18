@@ -66,14 +66,14 @@ async fn local_lfs_diff_uses_shared_and_configured_storage_without_filters() {
             else {
                 panic!("expected hydrated text")
             };
-            assert_eq!(source.old.text(), "const value = 1;\n");
-            assert_eq!(source.new.text(), "const value = 2;\n");
+            assert_eq!(source.old().text(), "const value = 1;\n");
+            assert_eq!(source.new_side().text(), "const value = 2;\n");
             assert_eq!(
-                source.old.identity().representation,
+                source.old().identity().representation,
                 Representation::DisplayOnly
             );
             assert_eq!(
-                source.new.identity().representation,
+                source.new_side().identity().representation,
                 Representation::DisplayOnly
             );
         }
@@ -206,7 +206,7 @@ async fn empty_lfs_payload_and_missing_side_render_as_empty_text() {
     else {
         panic!("expected empty text")
     };
-    assert!(source.old.text().is_empty() && source.new.text().is_empty());
+    assert!(source.old().text().is_empty() && source.new_side().text().is_empty());
 }
 
 async fn read_source(

@@ -6,17 +6,15 @@ use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
 };
-use forge_diff::{cache::CacheLimits, engine::DiffEngine};
 use forge_git::store::RepositoryStore;
 use forge_source_view::error::Result;
 use forge_source_view::source_document::SourceDocumentService;
-use forge_syntax::syntax::SourceAnalysis;
 
 /// Check continuation and view retirement across the first source page boundary.
 #[tokio::test]
 async fn source_paging_preserves_rows_and_retires_view_sequences() -> Result<()> {
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     let service = SourceDocumentService::new(Arc::new(RepositoryStore::default()), diff, syntax);
     let id = DocumentId("paged-source".into());
     let text = "line\n".repeat(256) + "last";

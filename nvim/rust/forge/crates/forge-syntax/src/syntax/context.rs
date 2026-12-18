@@ -57,7 +57,11 @@ impl HighlightedSource {
         if names.is_empty() {
             return None;
         }
-        let root = self.highlights.tree.get(selected.tree)?.root_node();
+        let root = if selected.tree == 0 {
+            self.root_node()
+        } else {
+            self.highlights.tree.get(selected.tree - 1)?.root_node()
+        };
         let mut node = row_node(root, &self.line, self.source().text(), row)?;
         let target_parent = node.parent();
         let mut before = BTreeSet::new();

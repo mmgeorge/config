@@ -7,7 +7,7 @@ use forge_buffer::{
     input::DocumentInput,
     patch::BufferPatch,
 };
-use forge_diff::{engine::DiffEngine, saved_source::SavedDiffSource, visibility::DiffVisibility};
+use forge_diff::{engine::DiffEngine, saved_source::SavedDiffSource, DiffVisibility};
 use forge_diff_view::{
     saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
     view::{DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewState},
@@ -77,7 +77,7 @@ impl SourceDocumentService {
             let prepared = async {
                 let input_bytes = source.text.len();
                 let (original, model) =
-                    saved_worker(diff.analysis_pool(), input_bytes, move || {
+                    saved_worker(syntax.pool(), input_bytes, move || {
                         let original =
                             SourceVersion::from_shared(source.text.clone(), Representation::Raw)?;
                         Ok((
@@ -95,7 +95,7 @@ impl SourceDocumentService {
                         });
                     }
                 };
-                let (object, model) = saved_worker(diff.analysis_pool(), 0, move || {
+                let (object, model) = saved_worker(syntax.pool(), 0, move || {
                     Ok((model.identity(), model))
                 })
                 .await?;
@@ -442,7 +442,7 @@ async fn prepare_saved(
             })?,
         None => None,
     };
-    saved_worker(diff.analysis_pool(), 512 * 1024, move || {
+    saved_worker(syntax.pool(), 512 * 1024, move || {
         if let Some(analysis) = prepared_source {
             model.install(&analysis.key, analysis.projection, analysis.diagnostic)?;
         }

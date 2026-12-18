@@ -9,7 +9,7 @@ use forge_buffer::{
     identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId},
     text::BufferText,
 };
-use forge_diff::{cache::AnalysisHandle, raw::RawHunkId};
+use forge_diff::{cache::AnalysisHandle, RawHunkId};
 use forge_git::{
     repository::RepositoryState,
     snapshot::{
@@ -88,7 +88,7 @@ pub(crate) struct FileTarget {
     /// Owning display heading for changed lines and omitted context.
     pub row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the published body.
-    pub changed_row: Arc<HashMap<BlockId, crate::selection::ChangedRow>>,
+    pub changed_row: Arc<HashMap<BlockId, forge_diff_view::layout::EditTarget>>,
     pub projection: SourceProjection,
     pub source_view: Option<forge_diff_view::source_projection::SourceDiffProjection>,
     pub old_syntax: Option<HighlightedSource>,
@@ -436,7 +436,7 @@ impl StatusDocument {
             revision: DocumentRevision(0),
             diff_view: forge_diff_view::view::DiffViewState::new(
                 forge_diff_view::view::DiffCapabilities::Source,
-                forge_diff::visibility::DiffVisibility::All,
+                forge_diff::DiffVisibility::All,
             ),
             repository,
             observed_head,

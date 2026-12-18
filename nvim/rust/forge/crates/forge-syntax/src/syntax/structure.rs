@@ -227,24 +227,40 @@ impl ParsedSource {
             .expect("unbounded declaration extraction cannot be stopped")
     }
 
+    pub(super) fn declaration_slice(&self) -> &[SourceDeclaration] {
+        self.declaration.get().unwrap_or_else(|| {
+            self.extract_list(false, &WorkBudget::new(0, None))
+                .expect("unbounded declaration extraction cannot be stopped")
+        })
+    }
+
     /// Extract declarations under the current worker budget and publish only complete results.
     pub fn declarations_with_budget(
         &self,
         budget: &WorkBudget,
     ) -> Result<Arc<[SourceDeclaration]>, SyntaxError> {
-        self.extract_list(false, budget)
+        let timer = budget.profile.measure("syntax.declarations");
+        let hit = self.declaration.get().is_some();
+        let declarations = self.extract_list(false, budget)?;
+        use crate::profile::Outcome;
+        timer.finish(
+            if hit { Outcome::Hit } else { Outcome::Completed },
+            declarations.len(),
+            0,
+        );
+        Ok(Arc::clone(declarations))
     }
 
     /// Include the plan-only patterns without changing the source declaration list.
     pub(super) fn signatures(&self) -> Result<Arc<[SourceDeclaration]>, SyntaxError> {
-        self.extract_list(true, &super::tree::budget())
+        self.extract_list(true, &super::tree::budget()).cloned()
     }
 
     fn extract_list(
         &self,
         signatures: bool,
         budget: &WorkBudget,
-    ) -> Result<Arc<[SourceDeclaration]>, SyntaxError> {
+    ) -> Result<&Arc<[SourceDeclaration]>, SyntaxError> {
         budget.check().map_err(super::service::stop_error)?;
         let slot = if signatures {
             &self.signatures
@@ -264,6 +280,6 @@ impl ParsedSource {
             Ok::<_, SyntaxError>(declarations.into())
         })?;
         budget.check().map_err(super::service::stop_error)?;
-        Ok(entries.clone())
+        Ok(entries)
     }
 }

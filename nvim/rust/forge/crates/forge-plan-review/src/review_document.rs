@@ -10,7 +10,7 @@ use forge_buffer::input::DocumentInput;
 use forge_buffer::patch::BufferSnapshot;
 use forge_buffer::view::DocumentViews;
 use forge_buffer::width::WidthProfile;
-use forge_diff::visibility::DiffVisibility;
+use forge_diff::DiffVisibility;
 use forge_diff_view::view::{DiffCapabilities, DiffPresentation, DiffViewOptions};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -3598,7 +3598,7 @@ mod tests {
         assert_eq!((progress.step, progress.total), (0, 6));
 
         let syntax = forge_syntax::syntax::SourceAnalysis::new(
-            forge_diff::engine::DiffEngine::new(Default::default(), 1).analysis_pool(),
+            std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })),
         );
         let action = |sequence, action: &str, block: &BlockId, row| -> Result<_> {
             let reviews = review_store.document.lock().unwrap();

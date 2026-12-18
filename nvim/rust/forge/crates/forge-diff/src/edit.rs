@@ -1,5 +1,6 @@
 //! Captured byte replacements survive unrelated local edits without selecting a new diff hunk.
 
+use crate::source::DocumentPair;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -10,7 +11,7 @@ use std::{
 use crate::raw::{RawDiff, RawHunk, RawHunkId, compute_hunks};
 use crate::semantic_view::{DeclarationInventory, SourceComparison};
 use crate::visibility::DiffVisibility;
-use forge_syntax::source::{SourceError, SourcePair, SourceSide, SourceVersion};
+use forge_syntax::source::{SourceError, SourceSide, SourceVersion};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EditDirection {
@@ -148,8 +149,8 @@ impl EditSelection {
         let selected: HashSet<_> = selected.iter().copied().collect();
         let pair = analysis.source();
         let (before, source) = match direction {
-            EditDirection::Forward => (&pair.old, &pair.new),
-            EditDirection::Reverse => (&pair.new, &pair.old),
+            EditDirection::Forward => (pair.old(), pair.new_side()),
+            EditDirection::Reverse => (pair.new_side(), pair.old()),
         };
         let replacement: Vec<_> = analysis
             .hunks()
@@ -185,8 +186,8 @@ impl EditSelection {
     ) -> Result<Self, EditError> {
         let pair = analysis.source();
         let before = match direction {
-            EditDirection::Forward => &pair.old,
-            EditDirection::Reverse => &pair.new,
+            EditDirection::Forward => pair.old(),
+            EditDirection::Reverse => pair.new_side(),
         };
         let mut edit = Self {
             before: before.clone(),
@@ -223,8 +224,8 @@ impl EditSelection {
         declaration: Option<&[&str]>,
         visibility: DiffVisibility,
     ) -> Result<Self, EditError> {
-        if comparison.source.old.identity() != analysis.source().old.identity()
-            || comparison.source.new.identity() != analysis.source().new.identity()
+        if comparison.source.old().identity() != analysis.source().old().identity()
+            || comparison.source.new_side().identity() != analysis.source().new_side().identity()
         {
             return Err(EditError::DifferentSource);
         }
@@ -249,8 +250,8 @@ impl EditSelection {
         let mut found = 0;
         let mut replacement = Vec::new();
         let before = match direction {
-            EditDirection::Forward => &analysis.source().old,
-            EditDirection::Reverse => &analysis.source().new,
+            EditDirection::Forward => analysis.source().old(),
+            EditDirection::Reverse => analysis.source().new_side(),
         };
         for hunk in analysis
             .hunks()
@@ -280,14 +281,14 @@ impl EditSelection {
                 EditDirection::Forward => (
                     old,
                     new,
-                    &analysis.source().new,
+                    analysis.source().new_side(),
                     hunk.old_bytes.clone(),
                     hunk.new_bytes.clone(),
                 ),
                 EditDirection::Reverse => (
                     new,
                     old,
-                    &analysis.source().old,
+                    analysis.source().old(),
                     hunk.new_bytes.clone(),
                     hunk.old_bytes.clone(),
                 ),
@@ -308,13 +309,13 @@ impl EditSelection {
                         before.identity().representation,
                     )
                     .map_err(EditError::Source)?;
-                    let scoped = compute_hunks(SourcePair {
-                        old: baseline,
-                        new: source,
-                    });
+                    let scoped = compute_hunks(DocumentPair::Both(
+                        baseline,
+                        source,
+                    ));
                     replacement.extend(scoped.hunks().iter().map(|hunk| ByteReplacement {
                         range: range.start + hunk.old_bytes.start..range.start + hunk.old_bytes.end,
-                        source: scoped.source().new.clone(),
+                        source: scoped.source().new_side().clone(),
                         replacement: hunk.new_bytes.clone(),
                     }));
                 }
@@ -519,7 +520,7 @@ impl EditSelection {
 }
 
 fn line_replacements(
-    pair: &SourcePair,
+    pair: &DocumentPair<forge_syntax::source::SourceVersion>,
     hunk: &RawHunk,
     selected: &HunkLineSelection,
     direction: EditDirection,
@@ -546,8 +547,8 @@ fn line_replacements(
             run.old_lines.end = old_end;
             run.new_lines.end = new_end;
             for (source, lines, bytes) in [
-                (&pair.old, &run.old_lines, &mut run.old_bytes),
-                (&pair.new, &run.new_lines, &mut run.new_bytes),
+                (pair.old(), &run.old_lines, &mut run.old_bytes),
+                (pair.new_side(), &run.new_lines, &mut run.new_bytes),
             ] {
                 bytes.end = bytes.start
                     + source.bytes()[bytes.clone()]
@@ -568,25 +569,25 @@ fn line_replacements(
 }
 
 fn selected_run(
-    pair: &SourcePair,
+    pair: &DocumentPair<forge_syntax::source::SourceVersion>,
     hunk: &RawHunk,
     selected: &HunkLineSelection,
     direction: EditDirection,
 ) -> Result<Vec<ByteReplacement>, EditError> {
     let (before, baseline, outgoing, source, incoming, inserts) = match direction {
         EditDirection::Forward => (
-            &pair.old,
+            pair.old(),
             (&hunk.old_bytes, hunk.old_lines.start),
             &selected.old,
-            &pair.new,
+            pair.new_side(),
             (&hunk.new_bytes, hunk.new_lines.start),
             &selected.new,
         ),
         EditDirection::Reverse => (
-            &pair.new,
+            pair.new_side(),
             (&hunk.new_bytes, hunk.new_lines.start),
             &selected.new,
-            &pair.old,
+            pair.old(),
             (&hunk.old_bytes, hunk.old_lines.start),
             &selected.old,
         ),
@@ -724,13 +725,13 @@ fn scoped_runs<'source>(
 ) -> Vec<ScopedRun<'source>> {
     let (source, bytes, first) = if old_side {
         (
-            &analysis.source().old,
+            analysis.source().old(),
             &hunk.old_bytes,
             hunk.old_lines.start,
         )
     } else {
         (
-            &analysis.source().new,
+            analysis.source().new_side(),
             &hunk.new_bytes,
             hunk.new_lines.start,
         )

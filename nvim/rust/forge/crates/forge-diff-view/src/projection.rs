@@ -7,7 +7,7 @@ use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::text::BufferText;
 use std::sync::Arc;
 
-use forge_diff::display::{DisplayHunk, DisplayRow};
+use forge_diff::{DisplayHunk, DisplayRow};
 use forge_syntax::syntax::{
     HighlightedSource, ParseRequest, SourceAnalysis, SyntaxCapture, SyntaxFamily, SyntaxLanguage,
 };
@@ -541,7 +541,7 @@ pub fn append_display_row(
     let (category, emphasis) = match (change, &display.comparison.structural) {
         (Some(explicit), _) => (explicit, explicit.style().3),
         (None, Some(unit)) => {
-            use forge_diff::structural::Change;
+            use forge_diff::StructuralChange as Change;
             let style = match unit.change {
                 Change::Removed => RowChange::Removed,
                 Change::Added => RowChange::Added,
@@ -674,7 +674,7 @@ pub fn append_display_row(
                 column: removed.column,
             },
             chunk: vec![TextChunk {
-                text: removed.text.clone(),
+                text: removed.text.as_str().to_owned(),
                 capture: "ForgeInlineRemovedText".into(),
             }],
             priority: 101,
@@ -718,7 +718,7 @@ pub fn append_display_row(
         if muted.is_some() {
             // Bound extra marks on pathological lines using the existing span budget.
             let text = &display.text[range.clone()];
-            let limit = forge_diff::intraline::IntralinePolicy::default().output_spans;
+            let limit = forge_diff::LineComparison::SPAN_LIMIT;
             if text.split_whitespace().nth(limit).is_some() {
                 highlight(
                     range.end - text.trim_start().len(),

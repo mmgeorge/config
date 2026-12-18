@@ -4,6 +4,10 @@ A comment posted twice, or a description overwritten by a stale save, is visible
 
 [GitHub services](github-and-review.md) covers the remote queue and uncertainty scopes. [Buffers and rendering](buffers-and-rendering.md) covers editable regions.
 
+## Comparing a file
+
+Review loads the pinned base and head versions and obtains syntax from the shared service. The engine compares that pair before the view builds its first page. Remote comments keep their original commit, file and side coordinates even when the view shows a combined row or an extracted helper.
+
 ## Creating a pull request
 
 Forge refreshes the selected base branch from `origin` when configured and stops if that fetch fails. The host prepares draft fields from the pinned base and head. It checks for merge conflicts with `git merge-tree --write-tree --quiet` and compares the merge-base and head trees to reject an empty comparison before push. The merge check can write unreferenced Git objects.

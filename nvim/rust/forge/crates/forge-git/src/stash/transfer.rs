@@ -1,5 +1,6 @@
 //! Prepare both sides of a stash transfer in temporary indexes before publishing either side.
 
+use forge_diff::source::DocumentPair;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -10,7 +11,7 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use forge_diff::edit::EditSelection;
-use forge_syntax::source::{Representation, SourceIdentity, SourcePair};
+use forge_syntax::source::{Representation, SourceIdentity};
 use gix::{ObjectId, bstr::ByteSlice};
 
 use super::{
@@ -35,7 +36,7 @@ const LIMITS: CommandLimits = CommandLimits {
 #[derive(Clone, Debug)]
 pub struct StashLines {
     /// Both displayed canonical source versions.
-    pub source: SourcePair,
+    pub source: DocumentPair<forge_syntax::source::SourceVersion>,
     /// Change that enters the destination.
     pub forward: EditSelection,
     /// Change that leaves the origin.
@@ -477,9 +478,9 @@ impl Scratch<'_> {
                 );
                 if let Some(lines) = &path.lines {
                     ensure!(
-                        source_identity(self.local, old.as_ref())? == lines.source.old.identity()
+                        source_identity(self.local, old.as_ref())? == lines.source.old().identity()
                             && source_identity(self.local, new.as_ref())?
-                                == lines.source.new.identity(),
+                                == lines.source.new_side().identity(),
                         "stash selection changed for {}",
                         path.path.display_label()
                     );

@@ -1,0 +1,15 @@
+17 17 ~ const baseFreight: Record<Zone, number> = { metro: [-550-]{+575+}, regional: [-850-]{+890+}, remote: [-1500-]{+1625+} }
+21 21 ~   static readonly economy = new FreightTariff("economy", [-2500-]{+3000+}, [-125-]{+140+})
+22 22 ~   static readonly priority = new FreightTariff("priority", [-2000-]{+2200+}, [-160-]{+185+})
+57 56 ~     const chilled = parcel.chilledCount > 0 ? [-650-]{+675+} {++ Math.max(0, parcel.chilledCount - 6) * 45+} : 0
+56 57 ~     const oversize = Math.ceil(excess / [-500-]{+600+}) * this.excessRate
+59 59 ~       ? [-240-]{+260+} + Math.max(0, parcel.fragileCount - [-1-]{+2+}) * [-75-]{+90+}
+- 61 +     {+const remoteFuel = request.zone === "remote" ? Math.ceil(base * 0.08) : 0+}
+61 62 ~     const handling = oversize + chilled + fragile{+ + remoteFuel+}
+64 65 ~       const threshold = request.tier === "contract" ? [-6500-]{+7000+} : [-9000-]{+9500+}
+65 66 ~       const qualifies = request.zone === "metro" && parcel.merchandise >= threshold{+ && parcel.chilledCount === 0+}
+- 71 +     {+const islandTransfer = parcel.weight >= 12_000 && request.zone === "remote" ? 250 : 0+}
+70 72 ~     const priority = request.zone === "remote" ? [-975-]{+1050+} : [-725-]{+790+}
+71 - -     [-const eligibleForCredit = request.tier === "contract" && parcel.merchandise >= 12_000-]
+72 73 ~     const credit = [-eligibleForCredit-]{+request.tier === "contract" && parcel.merchandise >= 14_000+} ? [-300-]{+375+} : 0
+73 74 ~     return base + {+priority ++} handling + [-priority-]{+islandTransfer+} - credit

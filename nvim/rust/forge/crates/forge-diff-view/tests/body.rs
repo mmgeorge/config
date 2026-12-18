@@ -1,9 +1,10 @@
+use forge_diff_view::cursor::{DisplayCursor};
+use forge_diff::source::DocumentPair;
 use forge_diff::test_support::retain;
 
 use forge_diff::body::BodyKind;
-use forge_diff::display::{ChunkLimits, DisplayCursor, DisplayState};
-use forge_diff::raw::{compute_hunks, patch_body};
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_diff::{ChunkLimits, DisplayState};
+use forge_syntax::source::{Representation, SourceVersion};
 
 #[test]
 fn full_file_preview_delivers_every_line_beyond_former_cutoff_without_losing_raw_actions() {
@@ -19,10 +20,10 @@ fn full_file_preview_delivers_every_line_beyond_former_cutoff_without_losing_raw
                 } else {
                     (content, Vec::new())
                 };
-                let raw = retain(compute_hunks(SourcePair {
-                    old: SourceVersion::new(old, Representation::GitCanonical).unwrap(),
-                    new: SourceVersion::new(new, Representation::GitCanonical).unwrap(),
-                }));
+                let raw = retain(DocumentPair::Both(
+                    SourceVersion::new(old, Representation::GitCanonical).unwrap(),
+                    SourceVersion::new(new, Representation::GitCanonical).unwrap(),
+                ).exact());
                 let original = raw.hunks().to_vec();
                 let mut cursor = DisplayCursor::new(raw.clone(), 3);
                 {
@@ -35,7 +36,7 @@ fn full_file_preview_delivers_every_line_beyond_former_cutoff_without_losing_raw
                         }
                         if line_count > 0 {
                             assert!(
-                                !patch_body(&raw, raw.hunks()[0].id)
+                                !raw.patch(&[raw.hunks()[0].id])
                                     .unwrap()
                                     .bytes
                                     .is_empty()

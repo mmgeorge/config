@@ -199,7 +199,7 @@ pub(super) fn extract_declarations(
     budget.check().map_err(stop_error)?;
     let registry = LanguageQueries::of(language);
     let (Some(query), Some(spec)) = (
-        registry.get(LanguageCapability::Declarations),
+        registry.measured(LanguageCapability::Declarations, budget),
         LanguageSpec::of(language),
     ) else {
         return Ok(Vec::new());

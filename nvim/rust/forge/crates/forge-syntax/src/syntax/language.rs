@@ -13,6 +13,8 @@ pub enum LanguageCapability {
     DiffFilters,
     /// Identify lexical owners, bindings, and calls eligible for extraction matching.
     DiffExtractions,
+    /// Capture semantic units and parent roles.
+    Normalized,
     /// Identify declarations, signatures, and extents.
     Declarations,
     /// Extract module and import evidence.
@@ -25,9 +27,10 @@ pub enum LanguageCapability {
 
 impl LanguageCapability {
     /// Enumerate the query kinds used by the registry.
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::DiffFilters,
         Self::DiffExtractions,
+        Self::Normalized,
         Self::Declarations,
         Self::Imports,
         Self::References,
@@ -39,6 +42,7 @@ impl LanguageCapability {
         match self {
             Self::DiffFilters => "diff_filters",
             Self::DiffExtractions => "diff_extractions",
+            Self::Normalized => "normalized",
             Self::Declarations => "declarations",
             Self::Imports => "imports",
             Self::References => "references",
@@ -127,6 +131,31 @@ impl LanguageQueries {
             .iter()
             .position(|candidate| *candidate == language)
             .expect("linked grammar is registered")]
+    }
+
+    /// Distinguish a resident query from a first compilation.
+    pub(super) fn measured(
+        &self,
+        capability: LanguageCapability,
+        budget: &crate::workers::WorkBudget,
+    ) -> Option<&CompiledQuery> {
+        use crate::profile::Outcome;
+        if !budget.profile.enabled() {
+            return self.get(capability);
+        }
+        let timer = budget.profile.measure("syntax.query");
+        let slot = LanguageCapability::ALL.iter().position(|item| *item == capability)?;
+        let hit = self.query[slot].get().is_some();
+        let query = self.get(capability);
+        let status = if hit {
+            Outcome::Hit
+        } else if query.is_some() {
+            Outcome::Completed
+        } else {
+            Outcome::Fallback
+        };
+        timer.finish(status, usize::from(query.is_some()), 0);
+        query
     }
 
     /// Compile a registered capability once and report an invalid query once.

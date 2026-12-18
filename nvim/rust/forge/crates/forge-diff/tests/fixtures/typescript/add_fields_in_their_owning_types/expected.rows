@@ -1,0 +1,5 @@
+- 47 +   {+handling: Handling+}
+- 48 +   {+taxExempt: boolean+}
+- 73 +   {+priorityReserve?: number+}
+- 92 +   {+reservedAt: number+}
+- 167 +   {+trackingNumber?: string+}

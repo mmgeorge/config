@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::failure::{Context, Result, ensure};
-use forge_diff::{display::RowKind, patch::UnifiedPatch};
+use forge_diff::{RowKind, patch::UnifiedPatch};
 use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 
 /// Own the temp directory shared by a Copilot process and its file-change decoder.

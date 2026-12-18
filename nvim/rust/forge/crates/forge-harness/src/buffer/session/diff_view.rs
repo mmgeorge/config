@@ -18,7 +18,7 @@ use forge_buffer::{
     identity::{BlockId, FoldId},
     node::NodeKind,
 };
-use forge_diff::{engine::DiffEngine, visibility::DiffVisibility};
+use forge_diff::{engine::DiffEngine, DiffVisibility};
 use forge_diff_view::{
     saved_projection::{
         SavedDiffProjection, SavedDiffTarget, SavedExpansionState, SavedPatchPresentation,
@@ -776,7 +776,7 @@ async fn prepare_diff(
                     let text = Arc::clone(text);
                     let checkpoint = checkpoint.clone();
                     let data_root = data_root.to_owned();
-                    worker(diff.analysis_pool(), text.len(), move || {
+                    worker(syntax.pool(), text.len(), move || {
                         let saved = crate::buffer::saved_diff::capture(
                             &data_root,
                             checkpoint.as_ref(),
@@ -794,7 +794,7 @@ async fn prepare_diff(
                         diff,
                     )
                     .await?;
-                    worker(diff.analysis_pool(), saved.text.len(), move || {
+                    worker(syntax.pool(), saved.text.len(), move || {
                         prepare_model(saved)
                     })
                     .await?
@@ -806,7 +806,7 @@ async fn prepare_diff(
                         reads,
                     )
                     .await?;
-                    worker(diff.analysis_pool(), saved.text.len(), move || {
+                    worker(syntax.pool(), saved.text.len(), move || {
                         prepare_model(saved)
                     })
                     .await?
@@ -818,7 +818,7 @@ async fn prepare_diff(
                         reads,
                     )
                     .await?;
-                    worker(diff.analysis_pool(), saved.text.len(), move || {
+                    worker(syntax.pool(), saved.text.len(), move || {
                         prepare_model(saved)
                     })
                     .await?
@@ -877,7 +877,7 @@ async fn prepare_diff(
     }
 
     // Apply the request to an independent model before publishing its rendered rows.
-    let mut model = worker(diff.analysis_pool(), 0, move || {
+    let mut model = worker(syntax.pool(), 0, move || {
         let mut model = Arc::unwrap_or_clone(model);
         for analysis in analysis {
             model.install(&analysis.key, analysis.projection, analysis.diagnostic)?;
@@ -899,7 +899,7 @@ async fn prepare_diff(
     })
     .await?;
     model.highlight_demanded_hunks(syntax).await;
-    worker(diff.analysis_pool(), 0, move || {
+    worker(syntax.pool(), 0, move || {
         let frame = model.render(&format!("{}:shared", id.0))?;
         let mut block = frame.block;
         native_nodes(&mut block, &id, &frame.target);

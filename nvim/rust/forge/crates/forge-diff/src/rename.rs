@@ -3,66 +3,16 @@ use crate::intraline::{IntralinePolicy, LineComparison, compare_tokens, hunk_lin
 use crate::line_matching::align_lines;
 use crate::raw::RawDiff;
 use crate::structural::{Change, StructuralRow};
-use forge_syntax::source::{SourceIdentity, SourceSide};
-use forge_syntax::syntax::{HighlightedSource, RenameReference, RenameReferences, SyntaxLanguage};
+use forge_syntax::source::SourceSide;
+use forge_syntax::syntax::{RenameReference, RenameReferences};
 use std::fmt::Write;
-use std::sync::OnceLock;
 
-/// Share one lazy reference analysis across a file's pages and presentation changes.
-#[derive(Default)]
-pub struct RenameComparison {
-    analysis: OnceLock<Analysis>,
-}
-
-struct Analysis {
-    sources: [SourceIdentity; 2],
-    language: SyntaxLanguage,
-    references: RenameReferences,
-}
-
-impl RenameComparison {
-    /// Refine inline comparisons only for the exact sources that supplied the syntax trees.
-    pub fn apply(
-        &self,
-        diff: &RawDiff,
-        index: usize,
-        before: &HighlightedSource,
-        after: &HighlightedSource,
-        rows: &mut Option<Vec<LineComparison>>,
-    ) {
-        let Some(hunk) = diff.hunks().get(index) else {
-            return;
-        };
-        let sources = [diff.source().old.identity(), diff.source().new.identity()];
-        if hunk.old_lines.is_empty()
-            || hunk.new_lines.is_empty()
-            || sources != [before.source_identity(), after.source_identity()]
-            || before.language() != after.language()
-        {
-            return;
-        }
-        let analysis = self.analysis.get_or_init(|| Analysis {
-            sources,
-            language: before.language(),
-            references: RenameReferences::between(before, after),
-        });
-        if analysis.sources == sources
-            && analysis.language == before.language()
-            && analysis
-                .references
-                .intersects(hunk.old_lines.clone(), hunk.new_lines.clone())
-        {
-            project(diff, index, &analysis.references, rows);
-        }
-    }
-}
-
-/// Replace only verified line pairs. Keep a structural unit's selection indivisible.
-fn project(
+/// Refine only source rows which contain a proven reference.
+pub(crate) fn project(
     diff: &RawDiff,
     index: usize,
     references: &RenameReferences,
-    rows: &mut Option<Vec<LineComparison>>,
+    rows: &mut crate::comparison::state::HunkDecision,
 ) {
     let policy = IntralinePolicy::default();
     let Ok((old, new)) = hunk_lines(diff, index, policy) else {
@@ -83,11 +33,11 @@ fn project(
         .map(|(text, line)| key(text, references.line(SourceSide::New, line)))
         .collect::<Vec<_>>();
     let pairs = align_lines(
-        &before.iter().map(String::as_str).collect::<Vec<_>>(),
-        &after.iter().map(String::as_str).collect::<Vec<_>>(),
+        &before.iter().map(|line| line.as_ref()).collect::<Vec<_>>(),
+        &after.iter().map(|line| line.as_ref()).collect::<Vec<_>>(),
     );
-    let structural = rows.is_some();
-    let mut output = rows
+    let structural = rows.structural.is_some();
+    let mut output = rows.structural
         .clone()
         .unwrap_or_else(|| vec![LineComparison::default(); old.len() + new.len()]);
     let (removed, added) = output.split_at_mut(old.len());
@@ -137,6 +87,7 @@ fn project(
         if matched {
             for (l, r) in first.iter().zip(second) {
                 if !emphasize(
+                    diff.source().old(),
                     &previous[i..l.columns.start],
                     &current[j..r.columns.start],
                     i,
@@ -152,6 +103,7 @@ fn project(
             changed = true;
         }
         if !emphasize(
+            diff.source().old(),
             &previous[i..],
             &current[j..],
             i,
@@ -184,13 +136,14 @@ fn project(
         *right = comparison;
     }
     if changed {
-        *rows = Some(output)
+        rows.renamed = Some(output)
     }
 }
 
 // Synthetic names only guide line alignment. Always compare the actual intervening source.
-fn key(text: &str, uses: &[RenameReference]) -> String {
-    let mut result = String::new();
+fn key<'a>(text: &'a str, uses: &[RenameReference]) -> std::borrow::Cow<'a, str> {
+    if uses.is_empty() { return text.into(); }
+    let mut result = String::with_capacity(text.len());
     let mut offset = 0;
     for usage in uses {
         result.push_str(&text[offset..usage.columns.start]);
@@ -198,10 +151,11 @@ fn key(text: &str, uses: &[RenameReference]) -> String {
         offset = usage.columns.end;
     }
     result.push_str(&text[offset..]);
-    result
+    result.into()
 }
 
 fn emphasize(
+    source: &forge_syntax::source::SourceVersion,
     old: &str,
     new: &str,
     old_offset: usize,
@@ -221,7 +175,7 @@ fn emphasize(
         remaining,
         &mut Vec::new(),
         &mut row.spans,
-        Some(removals),
+        Some((source, removals)),
     )
     .is_err()
     {

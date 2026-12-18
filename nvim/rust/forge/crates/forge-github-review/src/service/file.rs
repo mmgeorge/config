@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use crate::error::{Context, Result, ReviewDocumentError, ensure};
@@ -7,10 +8,10 @@ use forge_buffer::{
     identity::{BlockId, DocumentId, TargetId},
     text::BufferText,
 };
-use forge_diff::{cache::AnalysisHandle, engine::DiffRequest};
+use forge_diff::cache::AnalysisHandle;
 use forge_git::{RepositoryPath, revision::pinned};
 use forge_syntax::{
-    source::{Representation, SourcePair, SourceVersion},
+    source::{Representation, SourceVersion},
     syntax::{HighlightedSource, ParseRequest, SyntaxLanguage},
     workers::{WorkBudget, WorkPriority},
 };
@@ -73,6 +74,8 @@ pub(super) struct LocalMergeBase {
 
 #[derive(Clone)]
 pub(crate) struct RetainedFile {
+    /// Limit comment anchors if neither exact alignment matches the published sides.
+    remote_lines: Option<Arc<[Vec<usize>; 2]>>,
     pub commit: Option<String>,
     pub identity: ReviewComparisonIdentity,
     pub summary: ReviewFileAnalysis,
@@ -466,7 +469,7 @@ impl ReviewService {
                 .cloned()
                 .context("file is not in the observed PR page")?;
             document.file_loading.insert(path.clone());
-            (identity, source)
+            (identity, Arc::new(source))
         };
         let service = self.clone();
         let rollback = owner.clone();
@@ -549,7 +552,7 @@ impl ReviewService {
                     syntax_diagnostic: None,
                     more: false,
                 };
-                analyze_file(
+                analyze_with_patch(
                     &diff,
                     &syntax,
                     identity,
@@ -559,6 +562,7 @@ impl ReviewService {
                         new.map_or_else(Vec::new, |blob| blob.bytes),
                     ],
                     None,
+                    Some(source.clone()),
                     &mut timing,
                 )
                 .await
@@ -580,7 +584,7 @@ impl ReviewService {
                     .is_some_and(|projection| projection.options() != options)
                 {
                     observed = prepare_file_view(
-                        diff.analysis_pool(),
+                        service.analysis.clone().context("review analysis unavailable")?,
                         observed,
                         FileViewChange::Options(options),
                     )
@@ -589,7 +593,7 @@ impl ReviewService {
                 let mut document = owner.document.lock().expect("review document poisoned");
                 document.file_loading.remove(&path);
                 ensure!(
-                    document.file_source(&path) == Some(&source),
+                    document.file_source(&path) == Some(source.as_ref()),
                     "PR file list changed during source projection"
                 );
                 let mut delivery = publish_file(&mut document, observed)?;
@@ -651,9 +655,44 @@ pub(super) async fn analyze_file(
     commit: Option<String>,
     timing: &mut ReviewDiffTiming,
 ) -> Result<RetainedFile> {
+    analyze_with_patch(diff, syntax, identity, summary, [old_bytes, new_bytes], commit, None, timing).await
+}
+
+/// Accept a published layout only when every hunk and every intervening
+/// unchanged region agrees with the pinned source pair.
+fn published_lines(
+    patch: &str,
+    source: &DocumentPair<SourceVersion>,
+) -> Option<[Vec<usize>; 2]> {
+    let text = format!("--- a/source\n+++ b/source\n{patch}");
+    let parsed = forge_diff::patch::UnifiedPatch::parse(&text).ok()?;
+    let [file] = parsed.file.as_slice() else { return None };
+    if !file.matches_source(source) { return None; }
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+    for row in file.hunk.iter().flat_map(|hunk| &hunk.row) {
+        match row.coordinates() {
+            forge_diff::RowCoordinates::Removed { old_line } => removed.push(old_line),
+            forge_diff::RowCoordinates::Added { new_line } => added.push(new_line),
+            forge_diff::RowCoordinates::Context { .. } => {}
+        }
+    }
+    Some([removed, added])
+}
+
+async fn analyze_with_patch(
+    diff: &Arc<forge_diff::engine::DiffEngine>,
+    syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
+    identity: ReviewComparisonIdentity,
+    summary: ReviewFileAnalysis,
+    [old_bytes, new_bytes]: [Vec<u8>; 2],
+    commit: Option<String>,
+    remote: Option<Arc<super::ReviewFileSource>>,
+    timing: &mut ReviewDiffTiming,
+) -> Result<RetainedFile> {
     let diff_started = Instant::now();
     let path = summary.path.clone();
-    let pool = diff.analysis_pool();
+    let pool = syntax.pool();
     let permit = pool
         .reserve(
             WorkPriority::Foreground,
@@ -664,48 +703,31 @@ pub(super) async fn analyze_file(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     permit.submit(move |_| {
         let pair = (|| {
-            Ok::<_, ReviewDocumentError>(SourcePair {
-                old: SourceVersion::new(old_bytes, Representation::GitCanonical)?,
-                new: SourceVersion::new(new_bytes, Representation::GitCanonical)?,
-            })
+            let source = DocumentPair::Both(
+                SourceVersion::new(old_bytes, Representation::GitCanonical)?,
+                SourceVersion::new(new_bytes, Representation::GitCanonical)?,
+            );
+            let published = remote.as_ref().and_then(|file| file.patch.as_deref())
+                .and_then(|text| published_lines(text, &source));
+            Ok::<_, ReviewDocumentError>((source, published))
         })();
         let _ = sender.send(pair);
     });
     let source = receiver.await.context("source validation worker ended");
     ticket.completed().await;
-    let source = source??;
-    let analysis = diff
-        .compare(DiffRequest {
-            matcher: forge_diff::engine::DiffMatcher::Lines,
-            source: source.clone(),
-            priority: WorkPriority::Foreground,
-        })
-        .await
-        .map_err(ReviewDocumentError::DiffAnalysis)?;
+    let (source, published) = source??;
+    let (mut old_syntax, mut new_syntax) = (None, None);
+    let mut summary = summary;
     timing.diff_us += diff_started.elapsed().as_micros() as u64;
-    let mut result = RetainedFile {
-        commit,
-        identity,
-        summary,
-        diff: analysis,
-        old_syntax: None,
-        new_syntax: None,
-        rows: ReviewRows::default(),
-        target: Arc::default(),
-        changes: Arc::default(),
-        source_anchor: Arc::default(),
-        source_projection: None,
-        view_revision: 0,
-    };
     let syntax_started = Instant::now();
     if let Some(language) = SyntaxLanguage::for_path(&path) {
         for (source, target) in [
-            (source.old, &mut result.old_syntax),
-            (source.new, &mut result.new_syntax),
+            (source.old(), &mut old_syntax),
+            (source.new_side(), &mut new_syntax),
         ] {
             match syntax
                 .analyze(ParseRequest {
-                    source,
+                    source: source.clone(),
                     language,
                     priority: WorkPriority::Foreground,
                     deadline: None,
@@ -714,13 +736,52 @@ pub(super) async fn analyze_file(
             {
                 Ok(handle) => *target = Some(handle),
                 Err(error) => {
-                    result.summary.syntax_diagnostic =
+                    summary.syntax_diagnostic =
                         Some(format!("native syntax unavailable: {error:?}"))
                 }
             }
         }
     }
     timing.syntax_us += syntax_started.elapsed().as_micros() as u64;
+    let diff_started = Instant::now();
+    // GitHub addresses PR comments by the original line diff. Partitioning
+    // those edits by declaration can turn unchanged context into a deletion
+    // when a function is extracted. Keep syntax for display on both paths.
+    let mut analysis = source.prepare(diff, [old_syntax.as_ref(), new_syntax.as_ref()]).analyze_one(WorkPriority::Foreground)
+        .await
+        .map_err(ReviewDocumentError::DiffAnalysis)?;
+    let mut remote_lines = None;
+    if let Some([removed, added]) = published {
+        let agrees = |handle: &AnalysisHandle| {
+            handle.hunks().iter().flat_map(|h| h.old_lines.clone()).eq(removed.iter().copied())
+                && handle.hunks().iter().flat_map(|h| h.new_lines.clone()).eq(added.iter().copied())
+        };
+        if !agrees(&analysis) {
+            let lines = analysis.source().clone().prepare(diff, [None, None])
+                .analyze_one(WorkPriority::Foreground).await.map_err(ReviewDocumentError::DiffAnalysis)?;
+            if agrees(&lines) {
+                analysis = lines;
+            } else {
+                remote_lines = Some(Arc::new([removed, added]));
+            }
+        }
+    }
+    timing.diff_us += diff_started.elapsed().as_micros() as u64;
+    let mut result = RetainedFile {
+        remote_lines,
+        commit,
+        identity,
+        summary,
+        diff: analysis,
+        old_syntax,
+        new_syntax,
+        rows: ReviewRows::default(),
+        target: Arc::default(),
+        changes: Arc::default(),
+        source_anchor: Arc::default(),
+        source_projection: None,
+        view_revision: 0,
+    };
     let projection_started = Instant::now();
     let permit = pool
         .reserve(WorkPriority::Foreground, WorkBudget::new(512 * 1024, None))
@@ -856,7 +917,7 @@ fn project_rows(file: &mut RetainedFile, start: usize) -> Result<()> {
             SourceDiffElement::Row(display) => file
                 .commit
                 .is_none()
-                .then(|| inline_anchor(&revision, &path, display))
+                .then(|| inline_anchor(&revision, &path, display, file.remote_lines.as_deref()))
                 .flatten()
                 .map(|anchor| super::thread_projection::ReviewTarget::InlineComment { anchor }),
             SourceDiffElement::Declaration(signature) => Some(match &file.commit {
@@ -947,10 +1008,11 @@ fn project_rows(file: &mut RetainedFile, start: usize) -> Result<()> {
 fn inline_anchor(
     revision: &str,
     path: &str,
-    display: &forge_diff::display::DisplayRow,
+    display: &forge_diff::DisplayRow,
+    remote_lines: Option<&[Vec<usize>; 2]>,
 ) -> Option<crate::comments::CommentAnchor> {
     use crate::comments::CommentSide;
-    use forge_diff::display::{DisplaySource, RowCoordinates};
+    use forge_diff::{DisplaySource, RowCoordinates};
     let (line, side) = match display.source {
         DisplaySource::Diff(RowCoordinates::Added { new_line }) => (new_line, CommentSide::Right),
         DisplaySource::Diff(RowCoordinates::Removed { old_line }) => (old_line, CommentSide::Left),
@@ -958,6 +1020,13 @@ fn inline_anchor(
         | DisplaySource::Context(_)
         | DisplaySource::Gap => return None,
     };
+    if let Some([left, right]) = remote_lines {
+        let valid = match side {
+            CommentSide::Left => left,
+            CommentSide::Right => right,
+        };
+        valid.binary_search(&line).ok()?;
+    }
     Some(crate::comments::CommentAnchor {
         revision: revision.to_owned(),
         path: path.to_owned(),

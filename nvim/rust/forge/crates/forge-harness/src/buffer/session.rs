@@ -7365,7 +7365,8 @@ mod tests {
                 let mut owner = SessionPresentation::new("session".into());
                 owner.initialize(vec![initial])?;
                 owner.open(document.clone(), view.clone(), WidthProfile::default())?;
-                let diff = DiffEngine::new(Default::default(), 2);
+                let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+                let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
                 Ok(Self {
                     data,
                     workspace,
@@ -7374,7 +7375,7 @@ mod tests {
                     view,
                     sequence: 0,
                     presentation: Arc::new(Mutex::new(owner)),
-                    syntax: SourceAnalysis::new(diff.analysis_pool()),
+                    syntax,
                     diff,
                     repositories: Arc::new(forge_git::store::RepositoryStore::default()),
                 })

@@ -129,7 +129,7 @@ pub enum GitError {
     ReadAdmission(#[from] crate::read_pool::ReadAdmissionError),
     /// A Git patch could not be decoded or encoded.
     #[error("{0}")]
-    Patch(#[from] forge_diff::raw::PatchError),
+    Patch(#[from] forge_diff::PatchError),
     /// A Git edit could not be applied.
     #[error("{0}")]
     Edit(#[from] forge_diff::edit::EditError),

@@ -10,7 +10,7 @@ use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::text::BufferText;
 
 use crate::file_header::FileChange;
-use forge_diff::display::{DisplayHunk, DisplayRow, RowKind};
+use forge_diff::{DisplayHunk, DisplayRow, RowKind};
 use forge_diff::patch::PatchHunk;
 
 use forge_syntax::syntax::HighlightedSource;
@@ -329,7 +329,7 @@ impl DiffPresenter {
         &self,
         id: BlockId,
         signature: &crate::source_view::DeclarationSignature,
-        diff: &forge_diff::raw::RawDiff,
+        diff: &forge_diff::RawDiff,
         old: Option<&HighlightedSource>,
         new: Option<&HighlightedSource>,
     ) -> Result<BufferBlock, ContractError> {
@@ -356,7 +356,7 @@ impl DiffPresenter {
             let source_line = signature.origin.line + row;
             let marker = name_line == Some(source_line + 1);
             let old_side = signature.origin.side == forge_syntax::source::SourceSide::Old;
-            let range = |h: &forge_diff::raw::RawHunk| {
+            let range = |h: &forge_diff::RawHunk| {
                 if old_side {
                     h.old_lines.clone()
                 } else {
@@ -563,7 +563,7 @@ impl DiffPresenter {
 
 /// Normalizes a saved patch once, preserving all supplied context and original coordinates.
 pub fn patch_rows(hunk: &PatchHunk<'_>) -> (DisplayHunk, Vec<DisplayRow>) {
-    let emphasis = forge_diff::intraline::patch_emphasis(Default::default(), &hunk.row);
+    let emphasis = hunk.comparisons();
     let rows = hunk
         .row
         .iter()
@@ -571,7 +571,7 @@ pub fn patch_rows(hunk: &PatchHunk<'_>) -> (DisplayHunk, Vec<DisplayRow>) {
         .map(|(row, comparison)| DisplayRow {
             group_index: 0,
             text: row.text.trim_end_matches('\r').into(),
-            source: forge_diff::display::DisplaySource::Diff(row.coordinates()),
+            source: forge_diff::DisplaySource::Diff(row.coordinates()),
             raw_id: None,
             comparison,
         })

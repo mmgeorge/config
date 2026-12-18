@@ -1,6 +1,6 @@
 use crate::error::Result;
-use forge_diff::declaration_change::{DeclarationAlignment, DeclarationBoundary};
-use forge_diff::display::{DisplayRow, RowKind};
+use forge_diff::{DeclarationAlignment, DeclarationBoundary};
+use forge_diff::{DisplayRow, RowKind};
 use forge_syntax::source::SourceSide;
 use std::collections::HashMap;
 
@@ -88,8 +88,7 @@ pub(super) fn signature_replacements<'diff>(
         };
     }
 
-    let mut old_matches = HashMap::new();
-    let mut new_matches = HashMap::new();
+    let mut candidates = Vec::new();
     for proposed in after.callables(new_path)? {
         let heading = after.declaration_row[&(proposed.line as usize - 1)];
         let Some(baseline) = diff
@@ -120,31 +119,14 @@ pub(super) fn signature_replacements<'diff>(
                 continue;
             };
             if removed.raw_id == added.raw_id && removed.raw_id.is_some() {
-                record_match(&mut old_matches, old, new);
-                record_match(&mut new_matches, new, old);
+                candidates.push((old, new));
             }
         }
     }
 
-    for (old, new) in old_matches {
-        if let Some(new) = new
-            && new_matches.get(&new) == Some(&Some(old))
-        {
-            pairs.insert((SourceSide::Old, old), new_rows[&new]);
-            pairs.insert((SourceSide::New, new), old_rows[&old]);
-        }
+    for (old, new) in DeclarationAlignment::unique_rows(candidates) {
+        pairs.insert((SourceSide::Old, old), new_rows[&new]);
+        pairs.insert((SourceSide::New, new), old_rows[&old]);
     }
     Ok(pairs)
-}
-
-/// Keep split or merged signature rows in the raw diff when a match is ambiguous.
-fn record_match(matches: &mut HashMap<usize, Option<usize>>, line: usize, partner: usize) {
-    matches
-        .entry(line)
-        .and_modify(|matched| {
-            if *matched != Some(partner) {
-                *matched = None;
-            }
-        })
-        .or_insert(Some(partner));
 }

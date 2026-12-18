@@ -1,14 +1,15 @@
+use forge_diff_view::cursor::{DisplayCursor};
+use forge_diff::source::DocumentPair;
 use forge_diff::test_support::retain;
 
 use forge_diff::cache::AnalysisHandle;
-use forge_diff::display::{ChunkLimits, DisplayCursor, DisplayRow, DisplayState};
-use forge_diff::raw::compute_hunks;
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_diff::{ChunkLimits, DisplayRow, DisplayState};
+use forge_syntax::source::{Representation, SourceVersion};
 
 #[test]
 fn combined_rows_preserve_pure_deletions_and_fall_back_together() {
     let source = diff("send(茶, x)\n", "send(茶)\n");
-    let mut cursor = DisplayCursor::new(source, 3);
+    let mut cursor = DisplayCursor::new(source.clone(), 3);
     cursor.enable_inline_replacements();
     let mut limited = cursor.clone();
     let rows = drain(
@@ -23,6 +24,8 @@ fn combined_rows_preserve_pure_deletions_and_fall_back_together() {
     assert_eq!(deleted.len(), 1);
     assert_eq!(deleted[0].column, "send(茶".len());
     assert_eq!(deleted[0].text, ", x");
+    let original = source.source().old().text();
+    assert!(std::ptr::eq(deleted[0].text.as_str(), &original["send(茶".len()..original.len() - 2]));
     let separate = drain(
         &mut limited,
         ChunkLimits {
@@ -50,7 +53,7 @@ fn paired_rows_survive_decoration_limits_and_a_missing_final_newline() {
     assert!(rows[2].comparison.spans.is_empty());
     assert_eq!(
         rows[2].comparison.fallback,
-        Some(forge_diff::intraline::FallbackReason::DecorationLimit)
+        Some(forge_diff::FallbackReason::DecorationLimit)
     );
     assert_eq!(rows[1].raw_id, rows[2].raw_id);
     assert!(rows[1].new_coordinate().is_none());
@@ -66,20 +69,20 @@ fn paired_rows_charge_terminators_only_for_source_admission() {
     let rows = drain(&mut DisplayCursor::new(source, 3), Default::default());
     assert_eq!(
         rows[0].comparison.fallback,
-        Some(forge_diff::intraline::FallbackReason::ByteLimit)
+        Some(forge_diff::FallbackReason::ByteLimit)
     );
     assert_eq!(rows[0].comparison.counterpart, None);
     let patch = format!("@@ -1 +1 @@\n-{old}\n+{new}\n");
     let hunk = forge_diff::patch::PatchHunk::parse_at_header(&patch).unwrap();
-    let saved = forge_diff::intraline::patch_emphasis(Default::default(), &hunk.row);
+    let saved = hunk.comparisons();
     assert_eq!(saved[0].counterpart, Some(0));
 }
 
 fn diff(old: &str, new: &str) -> AnalysisHandle {
-    retain(compute_hunks(SourcePair {
-        old: SourceVersion::new(old.as_bytes().to_vec(), Representation::Raw).unwrap(),
-        new: SourceVersion::new(new.as_bytes().to_vec(), Representation::Raw).unwrap(),
-    }))
+    retain(DocumentPair::Both(
+        SourceVersion::new(old.as_bytes().to_vec(), Representation::Raw).unwrap(),
+        SourceVersion::new(new.as_bytes().to_vec(), Representation::Raw).unwrap(),
+    ).exact())
 }
 
 fn drain(cursor: &mut DisplayCursor, limits: ChunkLimits) -> Vec<DisplayRow> {
@@ -196,10 +199,26 @@ fn compact_context_preserves_changed_spans_across_insertions_and_deletions() {
                             .strip_suffix('\n')
                             .map(|text| text.strip_suffix('\r').unwrap_or(text))
                             .unwrap_or(line);
-                        assert_eq!(row.text, text);
+                        assert_eq!(row.text.as_str(), text);
                     }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn paged_unicode_rows_share_the_original_bytes() {
+    let diff = diff("茶\r\n😄a\n", "茶\r\n😁a\n");
+    let rows = drain(
+        &mut DisplayCursor::new(diff.clone(), 3).with_line_context(),
+        ChunkLimits { rows: 1, ..Default::default() },
+    );
+    let before = diff.source().old().text();
+    let after = diff.source().new_side().text();
+    assert_eq!(rows.len(), 3);
+    for (row, original) in rows.iter().zip([&before[..3], &before[5..10], &after[5..10]]) {
+        assert!(std::ptr::eq(row.text.as_str(), original));
+        assert!(std::ptr::eq(row.clone().text.as_str(), original));
     }
 }

@@ -1,0 +1,47 @@
+13 12 ~   { sku: "CHEESE", price: [-2180-]{+2250+}, weight: 350, handling: "chilled" },
+14 13 ~   { sku: "CIDER", price: [-1250-]{+1325+}, weight: [-880-]{+910+}, handling: "chilled" },
+- 14 +   {+{ sku: "TRUFFLE", price: 2600, weight: 180, handling: "chilled" },+}
+12 15 ~   { sku: "BLANKET", price: [-4200-]{+4450+}, weight: 1420, handling: "standard" },
+15 16 ~   { sku: "COCOA", price: [-1450-]{+1480+}, weight: 320, handling: "standard" },
+17 17 ~   { sku: "MAP", price: [-900-]{+925+}, weight: 120, handling: "standard" },
+20 18 ~   { sku: "TEA", price: [-950-]{+990+}, weight: [-160-]{+150+}, handling: "standard" },
+19 19 ~   { sku: "THERMOS", price: [-3400-]{+3500+}, weight: [-580-]{+610+}, handling: "standard" },
+16 20 ~   { sku: "LANTERN", price: [-2850-]{+2950+}, weight: [-480-]{+470+}, handling: "fragile" },
+18 21 ~   { sku: "MUG", price: [-1350-]{+1400+}, weight: [-310-]{+315+}, handling: "fragile" },
+32 33 =       stock: new Map([
+- 34 ~         ["MAP", [-30-]{+32+}],
+- 35 =         ["COCOA", 24],
+- 36 ~         ["BLANKET", [-5-]{+6+}],
+- 37 ~         ["MUG", [-12-]{+18+}],
+- 38 ~         ["LANTERN", [-8-]{+7+}],
+- 39 =         ["TEA", 24],
+- 40 =       ]),
+38 46 =       stock: new Map([
+- 47 +         {+["TRUFFLE", 8],+}
+- 48 ~         ["CHEESE", [-15-]{+16+}],
+- 49 ~         ["CIDER", [-10-]{+12+}],
+- 50 =         ["BLANKET", 10],
+- 51 =         ["LANTERN", 4],
+- 52 =         ["THERMOS", 12],
+- 53 =       ]),
+44 59 =       stock: new Map([
+- 60 ~         ["MAP", [-18-]{+20+}],
+- 61 ~         ["THERMOS", [-8-]{+9+}],
+- 62 =         ["BLANKET", 12],
+- 63 =         ["MUG", 6],
+- 64 ~         ["TEA", [-35-]{+30+}],
+- 65 +         {+["COCOA", 12],+}
+- 66 =       ]),
+- 71 +     {+const priorityReserve = id === "ridge" ? 3 : 2+}
+51 74 ~       { warehouse: id, date: "2026-12-15", cutoffHour: [-17-]{+18+}, parcelWeight: 28000, chilledUnits: [-18-]{+16+}, capacity: 8, {+priorityReserve,+} booked: 0 },
+53 - -       [-{ warehouse: id, date: "2026-12-17", cutoffHour: 16, parcelWeight: 28000, chilledUnits: 18, capacity: 9, booked: 0 },-]
+55 77 ~       { warehouse: id, date: "2026-12-18", cutoffHour: [-17-]{+18+}, parcelWeight: 28000, chilledUnits: [-18-]{+16+}, capacity: 14, {+priorityReserve,+} booked: 0 },
+56 - -       [-{ warehouse: id, date: "2026-12-19", cutoffHour: 15, parcelWeight: 18000, chilledUnits: 8, capacity: 4, booked: 0 },-]
+57 78 ~       { warehouse: id, date: "2026-12-21", cutoffHour: [-13-]{+14+}, parcelWeight: [-18000-]{+20000+}, chilledUnits: [-8-]{+9+}, capacity: [-7-]{+8+}, {+priorityReserve,+} booked: 0 },
+58 - -       [-{ warehouse: id, date: "2026-12-22", cutoffHour: 13, parcelWeight: 18000, chilledUnits: 8, capacity: 7, booked: 0 },-]
+- 79 +       {+{ warehouse: id, date: "2026-12-22", cutoffHour: 14, parcelWeight: 20000, chilledUnits: 9, capacity: 8, priorityReserve, booked: 0 },+}
+- 80 +       {+{ warehouse: id, date: "2026-12-22", cutoffHour: 18, parcelWeight: 28000, chilledUnits: 16, capacity: 12, priorityReserve, booked: 0 },+}
+59 81 ~       { warehouse: id, date: "2026-12-23", cutoffHour: [-13-]{+14+}, parcelWeight: [-18000-]{+20000+}, chilledUnits: [-8-]{+9+}, capacity: [-7-]{+8+}, {+priorityReserve,+} booked: 0 },
+61 83 ~       { warehouse: id, date: "2026-12-28", cutoffHour: [-15-]{+16+}, parcelWeight: [-18000-]{+20000+}, chilledUnits: [-8-]{+10+}, capacity: [-10-]{+11+}, booked: 0 },
+62 84 ~       { warehouse: id, date: "2026-12-29", cutoffHour: [-15-]{+16+}, parcelWeight: [-18000-]{+20000+}, chilledUnits: [-8-]{+10+}, capacity: [-10-]{+11+}, booked: 0 },
+63 85 ~       { warehouse: id, date: "2026-12-30", cutoffHour: [-15-]{+16+}, parcelWeight: [-18000-]{+20000+}, chilledUnits: [-8-]{+10+}, capacity: [-10-]{+11+}, booked: 0 },

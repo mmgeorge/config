@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use std::{
     fs::OpenOptions,
     io,
@@ -8,7 +9,7 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use forge_diff::body::DiffContent;
-use forge_syntax::source::{Representation, SourceIdentity, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceIdentity, SourceVersion};
 
 use super::{
     ContentRequest, ContentResult, ContentSource, WorktreeConversion, conversion::ConversionSession,
@@ -230,7 +231,7 @@ impl RepositoryState {
                             DiffContent::MissingPayload { before, after }
                         }
                         (Side::Text(old), Side::Text(new)) => {
-                            DiffContent::Text(SourcePair { old, new })
+                            DiffContent::Text(DocumentPair::Both( old, new ))
                         }
                     })
                 },

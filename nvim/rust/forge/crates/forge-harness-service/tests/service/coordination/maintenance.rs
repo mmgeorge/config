@@ -38,6 +38,10 @@ async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()
 #[tokio::test]
 async fn automatic_compaction_waits_for_fresh_context_usage() -> Result<()> {
     let mut test = Test::new().await?;
+    // Let startup commit the provider binding before configuring the session.
+    test.chat("Open without reporting context usage").await?;
+    test.wait_idle().await?;
+    assert!(test.store.list_compaction(&test.session)?.is_empty());
     test.client
         .rpc(
             Some(&test.session),

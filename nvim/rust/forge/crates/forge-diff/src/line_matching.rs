@@ -14,7 +14,7 @@ pub struct LinePair {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Subject<'a> {
+pub(crate) enum Subject<'a> {
     Call(&'a str),
     Binding(&'a str),
     Declaration(&'a str),
@@ -22,15 +22,15 @@ enum Subject<'a> {
     Record(&'a str, &'a str),
 }
 
-struct Line<'a> {
-    content: &'a str,
-    subject: Option<Subject<'a>>,
+pub(crate) struct Line<'a> {
+    pub(crate) content: &'a str,
+    pub(crate) subject: Option<Subject<'a>>,
     words: Vec<usize>,
     occurrences: Vec<Occurrence>,
 }
 
 impl<'a> Line<'a> {
-    fn parse(text: &'a str, dictionary: &mut HashMap<&'a str, usize>) -> Self {
+    pub(crate) fn parse(text: &'a str, dictionary: &mut HashMap<&'a str, usize>) -> Self {
         let mut words = Vec::new();
         let mut occurrences = Vec::new();
         for word in text
@@ -73,6 +73,10 @@ impl<'a> Line<'a> {
     }
 
     fn score(&self, other: &Self) -> usize {
+        crate::matching::line::rules::evaluate(self, other)
+    }
+
+    pub(crate) fn similarity(&self, other: &Self) -> usize {
         // Literal agreement after indentation is stronger than token overlap.
         // Delimiter-only rows still need structural evidence.
         if !self.words.is_empty() && self.content == other.content {
@@ -120,13 +124,21 @@ impl<'a> Line<'a> {
         if declaration && 3 * shared < total {
             return 20_000 / 3;
         }
+        // Numeric arguments next to delimiters participate in the expression,
+        // even when every literal changes and ordinary word overlap is low.
+        if 3 * shared < total && self.subject.is_none() && other.subject.is_none()
+            && self.content.starts_with(['?', ':']) && self.shares_ordered_words(other)
+            && same_delimited_operands(self.content, other.content)
+        {
+            return 20_000 / 3;
+        }
         if 3 * shared < total || (!same_subject && !self.shares_ordered_words(other)) {
             return 0;
         }
         2 * shared * 10_000 / total
     }
 
-    fn shares_ordered_words(&self, other: &Self) -> bool {
+    pub(crate) fn shares_ordered_words(&self, other: &Self) -> bool {
         // A later distinct word can follow any earlier match if its last
         // occurrence follows the earliest partner seen so far.
         let mut earliest = None;
@@ -152,6 +164,33 @@ impl<'a> Line<'a> {
     }
 }
 
+/// Match identifier and punctuation runs exactly. Only standalone numeric
+/// operands may differ, never the suffix of a name such as `record2`.
+fn same_delimited_operands(left: &str, right: &str) -> bool {
+    fn runs(mut text: &str) -> impl Iterator<Item = &str> {
+        std::iter::from_fn(move || {
+            let first = text.chars().next()?;
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let in_word = word(first);
+            let end = text.find(|c| word(c) != in_word).unwrap_or(text.len());
+            let (part, rest) = text.split_at(end);
+            text = rest;
+            Some(part)
+        })
+    }
+    let mut after = runs(right);
+    let mut nested = false;
+    for before in runs(left) {
+        let Some(next) = after.next() else { return false };
+        if before == next {
+            nested |= before.contains(['(', '[']);
+        } else if !before.bytes().all(|b| b.is_ascii_digit()) || !next.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    nested && after.next().is_none()
+}
+
 struct Occurrence {
     id: usize,
     first: usize,
@@ -162,7 +201,7 @@ struct Occurrence {
 /// Find changed pairs shared by every optimal alignment, in source order.
 /// Reject one-sided, invalid and over-budget runs before indexing their text.
 /// An empty result means no pair has enough evidence.
-pub fn match_lines(
+pub(crate) fn match_lines(
     policy: IntralinePolicy,
     old: &[&str],
     new: &[&str],
@@ -175,26 +214,10 @@ pub fn match_lines(
 
 /// Align admitted lines, including those equal after reference normalization.
 pub(crate) fn align_lines(old: &[&str], new: &[&str]) -> Vec<LinePair> {
-    let mut dictionary = HashMap::new();
-    let mut before: Vec<_> = old
-        .iter()
-        .map(|line| Line::parse(line, &mut dictionary))
-        .collect();
-    let mut after: Vec<_> = new
-        .iter()
-        .map(|line| Line::parse(line, &mut dictionary))
-        .collect();
-    recognize_records(old, new, &mut before, &mut after);
-    demote_repeated_declarations(&mut before);
-    demote_repeated_declarations(&mut after);
-    let mut scores = candidate_scores(&before, &after, dictionary.len());
-    score_property_renames(&before, &after, &mut scores);
-    let mut pairs = align(&scores, before.len(), after.len());
-    pairs.retain(|pair| unique(&before, pair.old) && unique(&after, pair.new));
-    pairs
+    crate::matching::line::passes::resolve(old, new, &Default::default())
 }
 
-fn score_property_renames(old: &[Line<'_>], new: &[Line<'_>], scores: &mut [usize]) {
+pub(crate) fn score_property_renames(old: &[Line<'_>], new: &[Line<'_>], scores: &mut [usize]) {
     fn keys<'a>(lines: &[Line<'a>]) -> HashSet<&'a str> {
         lines.iter().filter_map(|line| match line.subject {
             Some(Subject::Key(key)) => Some(key),
@@ -248,8 +271,14 @@ fn unmatched_properties<'a>(
         };
         let value = tail.trim_start().strip_prefix(':')?.trim().trim_end_matches(',').trim_end();
         if matches!(value, "" | "true" | "false" | "null") { return None; }
-        let letters: Vec<_> = key.chars().flat_map(char::to_lowercase).collect();
-        let mut grams: Vec<_> = letters.array_windows::<3>().copied().collect();
+        let mut letters = key.chars().flat_map(char::to_lowercase);
+        let mut grams = Vec::new();
+        if let (Some(mut a), Some(mut b)) = (letters.next(), letters.next()) {
+            for c in letters {
+                grams.push([a, b, c]);
+                (a, b) = (b, c);
+            }
+        }
         grams.sort_unstable();
         Some((index, grams, Line::parse(value, dictionary)))
     }).collect()
@@ -268,7 +297,7 @@ fn key_similarity(left: &[[char; 3]], right: &[[char; 3]]) -> usize {
     if shared == 0 || 4 * shared < total { 0 } else { 20_000 * shared / total }
 }
 
-fn demote_repeated_declarations(lines: &mut [Line<'_>]) {
+pub(crate) fn demote_repeated_declarations(lines: &mut [Line<'_>]) {
     let mut names = HashMap::new();
     for line in lines.iter() {
         if let Some(Subject::Declaration(name)) = line.subject {
@@ -286,7 +315,7 @@ fn demote_repeated_declarations(lines: &mut [Line<'_>]) {
 
 // A quoted field can distinguish similar records when multiple distinct
 // values survive on both sides. One edited string alone proves no identity.
-fn recognize_records<'a>(
+pub(crate) fn recognize_records<'a>(
     old: &[&'a str],
     new: &[&'a str],
     before: &mut [Line<'a>],
@@ -300,7 +329,7 @@ fn recognize_records<'a>(
     else {
         return;
     };
-    let name = fields[0].0;
+    let Some(&(name, _)) = fields.first() else { return };
     if fields.iter().any(|field| field.0 != name) {
         return;
     }
@@ -319,7 +348,7 @@ fn recognize_records<'a>(
     }
 }
 
-fn record_field(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn record_field(text: &str) -> Option<(&str, &str)> {
     let body = text.trim_start().strip_prefix('{')?;
     for field in body.split(',') {
         let (key, value) = field.split_once(':')?;
@@ -363,14 +392,17 @@ fn subject(text: &str) -> Option<Subject<'_>> {
     }
 }
 
-fn unique(lines: &[Line<'_>], index: usize) -> bool {
+pub(crate) fn unique(lines: &[Line<'_>], index: usize) -> bool {
     let line = &lines[index];
+    // Once a record key identifies a collection, its other fields are payload.
+    // Changes to that payload cannot break a tie between duplicate keys.
+    let record = matches!(line.subject, Some(Subject::Record(..)));
     !lines.iter().enumerate().any(|(position, other)| {
-        position != index && other.subject == line.subject && other.words == line.words
+        position != index && other.subject == line.subject && (record || other.words == line.words)
     })
 }
 
-fn candidate_scores(old: &[Line<'_>], new: &[Line<'_>], vocabulary: usize) -> Vec<usize> {
+pub(crate) fn candidate_scores(old: &[Line<'_>], new: &[Line<'_>], vocabulary: usize) -> Vec<usize> {
     // The 64-row admission limit lets each word's posting list fit in one mask.
     let mut postings = vec![0_u64; vocabulary];
     for (index, line) in old.iter().enumerate() {
@@ -393,7 +425,7 @@ fn candidate_scores(old: &[Line<'_>], new: &[Line<'_>], vocabulary: usize) -> Ve
     scores
 }
 
-fn align(scores: &[usize], rows: usize, columns: usize) -> Vec<LinePair> {
+pub(crate) fn align(scores: &[usize], rows: usize, columns: usize) -> Vec<LinePair> {
     if scores.iter().all(|&score| score == 0) {
         return Vec::new();
     }
@@ -435,4 +467,18 @@ fn align(scores: &[usize], rows: usize, columns: usize) -> Vec<LinePair> {
     }
     pairs.reverse();
     pairs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LinePair, align_lines};
+
+    #[test]
+    fn continuation_retains_numeric_arguments_beside_delimiters() {
+        let before = ["? 5 + rate(2, item.amount - 1) * 9"];
+        let after = ["? 8 + rate(3, item.amount - 4) * 12"];
+        assert_eq!(align_lines(&before, &after), [LinePair { old: 0, new: 0 }]);
+        assert!(align_lines(&before, &["? 8 + rate(3, item.other - 4) * 12"]).is_empty());
+        assert!(align_lines(&before, &["? 8 + rate(3, item.amount + 4) * 12"]).is_empty());
+    }
 }

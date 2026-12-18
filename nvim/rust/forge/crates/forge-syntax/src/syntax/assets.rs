@@ -225,6 +225,18 @@ macro_rules! diff_filters {
 }
 
 pub(crate) const QUERY_ASSET: &[QueryAsset] = &[
+    QueryAsset { language: "ecma", kind: "normalized", origin: "forge",
+        #[cfg(test)] path: "query/forge/ecma/normalized.scm", text: include_str!("../../query/forge/ecma/normalized.scm") },
+    QueryAsset { language: "typescript", kind: "normalized", origin: "forge",
+        #[cfg(test)] path: "query/forge/typescript/normalized.scm", text: include_str!("../../query/forge/typescript/normalized.scm") },
+    QueryAsset { language: "javascript", kind: "normalized", origin: "forge",
+        #[cfg(test)] path: "query/forge/javascript/normalized.scm", text: include_str!("../../query/forge/javascript/normalized.scm") },
+    QueryAsset { language: "tsx", kind: "normalized", origin: "forge",
+        #[cfg(test)] path: "query/forge/tsx/normalized.scm", text: include_str!("../../query/forge/tsx/normalized.scm") },
+    QueryAsset { language: "rust", kind: "normalized", origin: "forge",
+        #[cfg(test)] path: "query/forge/rust/normalized.scm", text: include_str!("../../query/forge/rust/normalized.scm") },
+    QueryAsset { language: "lua", kind: "normalized", origin: "forge",
+        #[cfg(test)] path: "query/forge/lua/normalized.scm", text: include_str!("../../query/forge/lua/normalized.scm") },
     QueryAsset { language: "ecma", kind: "diff_extractions", origin: "forge",
         #[cfg(test)] path: "query/forge/ecma/diff_extractions.scm", text: include_str!("../../query/forge/ecma/diff_extractions.scm") },
     QueryAsset { language: "javascript", kind: "diff_extractions", origin: "forge",

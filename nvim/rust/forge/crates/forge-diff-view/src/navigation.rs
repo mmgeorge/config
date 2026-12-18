@@ -2,9 +2,9 @@
 
 use forge_buffer::block::{BufferBlock, SourceLine, SourceNeighbor};
 use forge_diff::{
-    display::{DisplayRow, DisplaySource},
+    DisplayRow, DisplaySource,
     patch::{PatchFile, PatchRow},
-    raw::RawDiff,
+    RawDiff,
 };
 use forge_syntax::source::SourceSide;
 use std::{collections::HashMap, sync::OnceLock};
@@ -80,12 +80,12 @@ impl FileNavigation {
         // Revealed context may fall outside the original patch. Build the index
         // only when an ambiguous line actually needs captured evidence.
         if target.context.as_ref().is_none_or(|neighbors| !neighbors.is_empty())
-            || row.kind() != forge_diff::display::RowKind::Context
+            || row.kind() != forge_diff::RowKind::Context
             || self.context.contains_key(&(SourceSide::New, target.line - 1))
         {
             return;
         }
-        let source = diff.source().new.text();
+        let source = diff.source().new_side().text();
         let offsets = self.revealed_offsets.get_or_init(|| {
             std::iter::once(0).chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|offset| offset + 1)).collect()
         });

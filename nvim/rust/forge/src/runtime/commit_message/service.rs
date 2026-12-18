@@ -305,7 +305,6 @@ impl GenerationService {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use forge_diff::cache::CacheLimits;
     use forge_harness::session::SessionStore;
 
     /// Commit and PR requests complete in isolated sessions and verify their Git evidence.
@@ -320,8 +319,8 @@ mod tests {
         std::fs::write(workspace.join("change.txt"), "new content")?;
         let data = directory.path().join("data");
         let repositories = Arc::new(RepositoryStore::default());
-        let diff = DiffEngine::new(CacheLimits::default(), 1);
-        let syntax = SourceAnalysis::new(diff.analysis_pool());
+        let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
+        let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 1);
         let harness = HarnessService::new(
             forge_providers::catalog(),
             repositories.clone(),

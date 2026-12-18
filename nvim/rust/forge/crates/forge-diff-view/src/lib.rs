@@ -1,7 +1,9 @@
 //! Present comparison results and saved patches as versioned buffer blocks.
 
 pub mod code;
+pub mod cursor;
 pub mod file_header;
+pub mod layout;
 pub mod navigation;
 mod outline_groups;
 pub mod presentation;

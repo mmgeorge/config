@@ -1,7 +1,9 @@
+use forge_diff_view::cursor::{DisplayCursor};
+use forge_diff::source::DocumentPair;
 use super::*;
 use forge_buffer::block::{BlockMetadata, SourceAnchor};
 use forge_diff::{
-    display::{ChunkLimits, DisplayCursor, DisplayState},
+    ChunkLimits, DisplayState,
     engine::DiffEngine,
 };
 use forge_diff_view::{
@@ -13,7 +15,7 @@ use forge_git::{
     snapshot::{PathState, WorktreeStamp},
 };
 use forge_syntax::{
-    source::{Representation, SourcePair, SourceSide, SourceVersion},
+    source::{Representation, SourceSide, SourceVersion},
     syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage},
     workers::WorkPriority,
 };
@@ -160,7 +162,7 @@ impl WalkthroughService {
         &self,
         parent: &DocumentId,
         input: DocumentInput,
-        diff: &Arc<DiffEngine>,
+        syntax: &Arc<SourceAnalysis>,
     ) -> Result<ReviewDelivery> {
         let owner = self.get(parent)?;
         let (request, identity, operation, gap) = {
@@ -217,7 +219,7 @@ impl WalkthroughService {
             annotation.input.insert(input.view.clone(), input.sequence);
             (request, identity, operation, gap)
         };
-        let pool = diff.analysis_pool();
+        let pool = syntax.pool();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _operation = operation.lock().await;
@@ -424,7 +426,7 @@ impl WalkthroughService {
                 } else {
                     change.source.clone()
                 };
-                Some(SourcePair { old, new })
+                Some(DocumentPair::Both( old, new ))
             } else {
                 None
             }
@@ -442,13 +444,13 @@ impl WalkthroughService {
             if let Some(language) = SyntaxLanguage::for_path(&change.path.display_label()) {
                 let (old, new) = tokio::join!(
                     syntax.analyze(ParseRequest {
-                        source: pair.old.clone(),
+                        source: pair.old().clone(),
                         language,
                         priority: WorkPriority::Visible,
                         deadline: None
                     }),
                     syntax.analyze(ParseRequest {
-                        source: pair.new.clone(),
+                        source: pair.new_side().clone(),
                         language,
                         priority: WorkPriority::Visible,
                         deadline: None
@@ -467,13 +469,7 @@ impl WalkthroughService {
                     )?,
                 }
             }
-            let analysis = diff
-                .compare_with_syntax(
-                    pair,
-                    old_syntax.clone(),
-                    new_syntax.clone(),
-                    WorkPriority::Visible,
-                )
+            let analysis = pair.prepare(&diff, [old_syntax.as_ref(), new_syntax.as_ref()]).analyze_one(WorkPriority::Visible)
                 .await?;
             let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
             excerpt.projection = Some(SourceDiffProjection::new(

@@ -6,7 +6,6 @@ use forge_buffer::{
 };
 use forge_diff::engine::DiffEngine;
 use forge_git::{store::RepositoryStore, writer::GitWriteService};
-use forge_syntax::syntax::SourceAnalysis;
 
 use forge_git::test_support::{init_repository, set_config, set_identity, stage_and_commit};
 
@@ -36,8 +35,8 @@ pub(crate) async fn fixture() -> (
         .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
         .unwrap();
     let store = Arc::new(RepositoryStore::default());
-    let diff = DiffEngine::with_cache(Arc::clone(&store.analysis), 4);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 4, jobs: 4 })));
+    let diff = forge_diff::engine::DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), syntax.pool(), 4);
     let writer = Arc::new(GitWriteService::new(Arc::clone(&store)));
     let service = StatusService::new(store, Arc::clone(&diff), syntax, Arc::clone(&writer));
     (directory, service, diff, writer)

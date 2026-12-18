@@ -1,4 +1,5 @@
 //! Compare captured text without consulting a live file or granting Git actions.
+use forge_diff::source::DocumentPair;
 use std::sync::Arc;
 
 use forge_buffer::ContractError;
@@ -17,7 +18,7 @@ use forge_buffer::{
     region::{Boundary, RegionLayout},
     width::WidthProfile,
 };
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceVersion};
 
 /// Embed a completed reply's validated replacement at its Markdown fence.
 pub fn project(
@@ -114,15 +115,15 @@ impl super::source::ComparisonSource for SuggestionSource<'_> {
         let end = usize::try_from(edit.end_line - edit.first_line)
             .map_err(|_| ContractError("source end overflow"))?;
         let original = &edit.original;
-        let source = SourcePair {
-            old: version(original.iter())?,
-            new: version(
+        let source = DocumentPair::Both(
+            version(original.iter())?,
+            version(
                 original[..start]
                     .iter()
                     .chain(&edit.replacement)
                     .chain(&original[end + 1..]),
             )?,
-        };
+        );
         Ok(Some(super::source::Comparison {
             source,
             line_offset,
@@ -156,8 +157,8 @@ impl SuggestionPages {
         )?;
         let identity = format!(
             "{:?}/{:?}/{}",
-            comparison.source.old.identity(),
-            comparison.source.new.identity(),
+            comparison.source.old().identity(),
+            comparison.source.new_side().identity(),
             comparison.line_offset
         );
         let version = FileVersion {

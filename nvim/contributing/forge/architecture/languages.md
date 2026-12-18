@@ -1,9 +1,9 @@
 # Languages and syntax
 
-Status uses `ParsedSource::diff_units` to inspect complete statements in
-an admitted raw replacement. It reads byte ranges from the existing root
-and leaves injected syntax and highlighting unchanged. The diff engine owns
-matching, fallback and the projection onto physical source rows.
+Forge shares an immutable parse across structural comparisons, declaration
+inspection and highlighting. The syntax service describes each source
+independently. The diff engine decides which units correspond, then
+the presentation layer projects those matches onto source rows.
 
 A language feature can work in one consumer and silently fail in another, because Forge's language support is several independent capabilities rather than one switch. Tree-sitter supplies syntax analysis, declaration projection, token coordinates, and highlighting. No language server parses or validates a virtual plan.
 
@@ -15,6 +15,7 @@ A language feature can work in one consumer and silently fail in another, becaus
 | --- | --- | --- |
 | Native syntax rendering | `forge-syntax/src/syntax/assets.rs` and grammar dependencies | Highlight and injection captures |
 | Enclosing diff context | `query/forge/<language>/diff_context.scm` | Named scopes around changed lines, including TypeScript and TSX type aliases |
+| Normalized diff units | `query/forge/<language>/normalized.scm` | Syntax categories, parent roles, subjects and original UTF-8 byte ranges |
 | Diff filter classification | `query/forge/<language>/diff_filters.scm` | `@filter.import` for import statements and `@filter.type` for type declarations |
 | Diff presentation evidence | `diff_filters.scm` | `@diff.policy` declares indentation and signature-suffix behavior. `@diff.movable_method` identifies methods eligible for unchanged-move matching. |
 | Extracted helpers | `query/forge/<language>/diff_extractions.scm` | Lexical containers, callable boundaries, bindings, and call targets. A language without this query shows ordinary edits. |
@@ -71,6 +72,16 @@ after the `function` keyword in a named declaration.
 
 The Rust navigation boundary uses one-based lines and zero-based UTF-8 byte columns. The Lua adapter converts columns to each client's position encoding, and source digests guard both directions. An LSP result describes current project source, and cannot prove that a changed virtual signature type-checks.
 
+## Normalized syntax
+
+`ParsedSource::units` runs the language's normalized query on first demand. JavaScript and TypeScript inherit shared ECMAScript patterns, and TSX inherits TypeScript patterns. Rust and Lua supply their own captures. A pattern binds its subject and child roles to the enclosing unit in the same match. A nested call therefore keeps its own target. The syntax crate fills in leaf and parameter roles using the grammar's fields.
+
+Units form a preorder array. A parent index points back to the owner and `subtree_end` points just past the last descendant. The engine can skip an unchanged subtree in one step. Each unit refers to the original source by a half-open byte range. Missing or damaged nodes leave unresolved ranges, and an unavailable query yields an empty array. The engine can still compare the original text in either case.
+
 ## Syntax analysis
 
 Native rendering and structural queries analyze complete sources without byte, line, capture, or decoration limits. The shared worker pool bounds concurrent jobs and propagates cancellation and deadlines. The syntax cache keeps up to 4,096 roots. Each root builds its declaration and import outline on first use. Commit prompt previews, commit generation, and transcript excerpts share that outline for the same source and grammar. Eviction releases cache ownership while live views retain their results. Closing source admission wakes waiters and leaves pool shutdown to the runtime. See [Git repositories](git-repositories.md#statistics-and-caches) for the shared analysis cache budgets.
+
+`SourceAnalysis::update` looks up the successor by exact content, representation and grammar. A cache hit returns the existing root. A miss can reuse a compatible predecessor by editing a private tree copy at UTF-8 boundaries. Tree-sitter counts columns in bytes and starts a new row after LF, including in CRLF input. Each successor owns fresh lazy indexes so shifted offsets never leak into the previous result.
+
+Attach a collector with `AnalysisPool::with_profiler` before sharing the pool. The `syntax.cache.*` phases report caller outcomes. Count actual parses with `syntax.parse`, `syntax.reparse` and `syntax.embedded`. The `syntax.edit` phase counts removed and inserted bytes. Query acquisition, normalization, declarations, lexical scopes, references and highlighting have separate measurements. Child operation IDs link worker activity to callers. Elapsed intervals can overlap, so adding them would double-count time. Measurements contain fixed labels and numerical data only.

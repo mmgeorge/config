@@ -1892,6 +1892,7 @@ pub struct BrokerRuntime {
     pub(crate) session_messages: Arc<session_message::SessionMessageRouter>,
     repositories: Arc<forge_git::store::RepositoryStore>,
     diff: Arc<forge_diff::engine::DiffEngine>,
+    syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
     workspace_kind: WorkspaceKind,
     pub(crate) provider_features: crate::settings::ProviderFeatures,
     provider_launch_by_id: HashMap<crate::provider::ProviderId, ProviderLaunch>,
@@ -2007,6 +2008,7 @@ impl BrokerRuntime {
         workspace_kind: WorkspaceKind,
         repositories: Arc<forge_git::store::RepositoryStore>,
         diff: Arc<forge_diff::engine::DiffEngine>,
+        syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
         check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
     ) -> Result<Arc<Self>> {
         let data_root = PathBuf::from(&request.data_root);
@@ -2041,6 +2043,7 @@ impl BrokerRuntime {
             session_messages: Arc::default(),
             repositories,
             diff,
+            syntax,
             workspace_kind,
             provider_features: crate::settings::SettingsStore::read_only(&data_root)?
                 .provider_features()?
@@ -2595,12 +2598,19 @@ impl HarnessBroker {
         clock: Box<dyn Clock>,
     ) -> Result<Self> {
         let workspace_kind = crate::workspace::resolve(Path::new(&request.workspace))?;
+        let repositories = Arc::new(forge_git::store::RepositoryStore::default());
+        let pool = Arc::new(forge_syntax::workers::AnalysisPool::new(
+            forge_syntax::workers::PoolLimits { workers: 4, jobs: 4 },
+        ));
+        let syntax = forge_syntax::syntax::SourceAnalysis::new(pool.clone());
+        let diff = forge_diff::engine::DiffEngine::new(repositories.analysis.clone(), syntax.clone(), pool, 4);
         let runtime = BrokerRuntime::initialize(
             providers,
             &request,
             workspace_kind,
-            Arc::new(forge_git::store::RepositoryStore::default()),
-            forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 4),
+            repositories,
+            diff,
+            syntax,
             Arc::new(crate::checks::LocalCheckCommands),
         )?;
         Self::initialize_with_runtime_and_clock(
@@ -3057,7 +3067,7 @@ impl HarnessBroker {
         )?;
         let mut plan_file = PlanFileStore::new(&data_root, &session.workspace)?;
         plan_file.analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::new(Some(
-            runtime.diff.source_analysis(),
+            runtime.syntax.clone(),
         )));
         let plan_file = Arc::new(plan_file);
         let questions = Arc::new(crate::question::QuestionController::open_for_workspace(

@@ -13,7 +13,7 @@ use forge_buffer::{
     view::DocumentViews,
     width::WidthProfile,
 };
-use forge_diff::visibility::DiffVisibility;
+use forge_diff::DiffVisibility;
 use forge_diff_view::view::{DiffCapabilities, DiffViewState};
 use forge_git::{
     content::{ContentOrigin, ContentSource, WorktreeConversion},

@@ -90,6 +90,7 @@ pub(super) struct Highlights {
     pub(super) capture: Vec<SyntaxCapture>,
     index: Vec<CaptureIndex>,
     injection: Vec<SyntaxInjection>,
+    /// Injected trees only. Capture index zero refers to the original root.
     pub(super) tree: Vec<Tree>,
 }
 
@@ -153,12 +154,13 @@ impl HighlightedSource {
         &self.highlights.injection
     }
     pub fn tree_count(&self) -> usize {
-        self.highlights.tree.len()
+        self.highlights.tree.len() + 1
     }
 }
 
 /// Collect captures from the existing root and parse only injected ranges.
 pub(super) fn prepare(root: &ParsedSource, budget: &WorkBudget) -> Result<Highlights, SyntaxError> {
+    let timer = budget.profile.measure("syntax.highlight");
     let mut session = ParseSession {
         parsed: Highlights {
             source: root.source().clone(),
@@ -175,6 +177,11 @@ pub(super) fn prepare(root: &ParsedSource, budget: &WorkBudget) -> Result<Highli
     session.parse_language(root.language(), &[])?;
     session.parsed.index = capture_index(&session.parsed.capture);
     budget.check().map_err(stop_error)?;
+    timer.finish(
+        crate::profile::Outcome::Completed,
+        session.parsed.capture.len(),
+        root.source().bytes().len(),
+    );
     Ok(session.parsed)
 }
 
@@ -254,16 +261,22 @@ impl ParseSession<'_> {
         }
         self.active_injection.push((language, included.to_vec()));
         let budget = self.budget;
-        let tree = if self.parsed.tree.is_empty() {
-            self.root.clone()
+        let embedded = if self.active_injection.len() == 1 {
+            None
         } else {
-            parse_tree(&self.parsed.source, language, included, budget)?
+            Some(parse_tree(&self.parsed.source, language, included, budget)?)
         };
-        let tree_index = self.parsed.tree.len();
-        self.parsed.tree.push(tree.clone());
+        let tree = embedded.as_ref().unwrap_or(self.root);
+        let tree_index = if embedded.is_some() { self.parsed.tree.len() + 1 } else { 0 };
         let mut injection: Vec<(usize, String, Vec<SyntaxRange>)> = Vec::new();
         for (family, kind) in PARSE_QUERY {
-            let query = language_query(language, kind)?;
+            let query = language_query(language, kind, budget)?;
+            let timer = budget.profile.measure(match family {
+                SyntaxFamily::Highlight => "syntax.captures",
+                SyntaxFamily::Injection => "syntax.injections",
+                SyntaxFamily::Context => "syntax.context",
+            });
+            let start = self.parsed.capture.len();
             let mut cursor = QueryCursor::new();
             cursor.set_match_limit(u32::MAX);
             let mut query_progress = |_: &tree_sitter::QueryCursorState| {
@@ -438,6 +451,14 @@ impl ParseSession<'_> {
                     collect(matched, matched.captures())?;
                 }
             }
+            timer.finish(
+                crate::profile::Outcome::Completed,
+                self.parsed.capture.len() - start,
+                0,
+            );
+        }
+        if let Some(tree) = embedded {
+            self.parsed.tree.push(tree);
         }
         for (_, name, mut range) in injection {
             range.sort_by_key(|range| range.start_byte);
@@ -451,7 +472,11 @@ impl ParseSession<'_> {
             if let Some(injected) = injected {
                 let included: Vec<_> = range.iter().copied().map(native_range).collect();
                 if language == injected
-                    && included == self.parsed.tree[tree_index].included_ranges()
+                    && included == if tree_index == 0 {
+                        self.root.included_ranges()
+                    } else {
+                        self.parsed.tree[tree_index - 1].included_ranges()
+                    }
                 {
                     continue;
                 }
@@ -519,7 +544,13 @@ impl ParseSession<'_> {
     }
 }
 
-fn language_query(language: SyntaxLanguage, kind: &str) -> Result<Arc<LanguageQuery>, SyntaxError> {
+fn language_query(
+    language: SyntaxLanguage,
+    kind: &str,
+    budget: &WorkBudget,
+) -> Result<Arc<LanguageQuery>, SyntaxError> {
+    use crate::profile::Outcome;
+    let timer = budget.profile.measure("syntax.highlight_query");
     type Slot = OnceLock<Result<Arc<LanguageQuery>, SyntaxError>>;
     static QUERY: OnceLock<Vec<[Slot; 3]>> = OnceLock::new();
     let cache = QUERY.get_or_init(|| {
@@ -537,8 +568,10 @@ fn language_query(language: SyntaxLanguage, kind: &str) -> Result<Arc<LanguageQu
         "injections" => 1,
         _ => 2,
     };
-    cache[index][family]
+    let mut status = Outcome::Hit;
+    let result = cache[index][family]
         .get_or_init(|| {
+            status = Outcome::Completed;
             let query = CompiledQuery::new(&language.grammar(), &source(language.name(), kind))?;
             let names = query
                 .query
@@ -548,7 +581,9 @@ fn language_query(language: SyntaxLanguage, kind: &str) -> Result<Arc<LanguageQu
                 .collect();
             Ok(Arc::new(LanguageQuery { query, names }))
         })
-        .clone()
+        .clone();
+    timer.finish(if result.is_ok() { status } else { Outcome::Failed }, 1, 0);
+    result
 }
 
 fn node_range(node: Node<'_>) -> SyntaxRange {

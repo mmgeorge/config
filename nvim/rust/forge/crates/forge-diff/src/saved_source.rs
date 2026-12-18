@@ -1,6 +1,6 @@
 //! Immutable source evidence for saved multi-file diffs, independent of source acquisition.
 
-use forge_syntax::source::SourcePair;
+use crate::source::DocumentPair;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -14,5 +14,5 @@ pub struct SavedDiffSource {
 pub struct SavedFileSource {
     pub old_path: Option<String>,
     pub new_path: Option<String>,
-    pub source: Result<SourcePair, String>,
+    pub source: Result<DocumentPair<forge_syntax::source::SourceVersion>, String>,
 }

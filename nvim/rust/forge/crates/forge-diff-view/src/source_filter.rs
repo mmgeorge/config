@@ -1,6 +1,6 @@
 //! Membership checks on source edits, independent of body pagination.
 
-use forge_diff::{raw::RawDiff, semantic_view::SourceComparison, visibility::DiffVisibility};
+use forge_diff::{cache::AnalysisHandle, SourceComparison, DiffVisibility};
 use forge_syntax::{
     source::SourceError,
     syntax::{HighlightedSource, SyntaxFamily},
@@ -58,7 +58,7 @@ impl SourceFilters {
     /// Find a surviving declaration or changed source row without preparing display pages.
     pub fn matches(
         self,
-        diff: &RawDiff,
+        diff: &AnalysisHandle,
         old: Option<&HighlightedSource>,
         new: Option<&HighlightedSource>,
         options: DiffViewOptions,
@@ -67,7 +67,7 @@ impl SourceFilters {
     }
 
     pub(crate) fn selection(
-        self, diff: &RawDiff, old: Option<&HighlightedSource>, new: Option<&HighlightedSource>,
+        self, diff: &AnalysisHandle, old: Option<&HighlightedSource>, new: Option<&HighlightedSource>,
         options: DiffViewOptions,
     ) -> Result<EditSelection, SourceError> {
         let mut selection = EditSelection::default();
@@ -80,52 +80,29 @@ impl SourceFilters {
     }
 
     fn visit(
-        self, diff: &RawDiff, old: Option<&HighlightedSource>, new: Option<&HighlightedSource>,
+        self, diff: &AnalysisHandle, old: Option<&HighlightedSource>, new: Option<&HighlightedSource>,
         options: DiffViewOptions, mut stop: impl FnMut(usize, usize) -> bool,
     ) -> Result<bool, SourceError> {
         let comparison = (options.visibility == DiffVisibility::Public)
             .then(|| SourceComparison::analyze(diff, old, new))
             .transpose()?;
-        let renames = forge_diff::rename::RenameComparison::default();
         for (index, hunk) in diff.hunks().iter().enumerate() {
-            let structural = if options.tree_sitter_diff
-                && let (Some(before), Some(after)) = (old, new)
-            {
-                let mut rows = forge_diff::structural::compare(
-                    diff,
-                    index,
-                    before,
-                    after,
-                    comparison.as_ref(),
-                );
-                if options.hide_rename_references
-                    && options.visibility == DiffVisibility::All
-                {
-                    renames.apply(diff, index, before, after, &mut rows);
-                }
-                rows
-            } else {
-                None
-            };
-            let pairs = if structural.is_none()
-                && (self.modified != self.adds || self.modified != self.deletes)
-            {
-                let syntax = old.zip(new).filter(|_| options.tree_sitter_diff).map(|(a, b)| [a, b]);
-                forge_diff::intraline::source_hunk_pairs(diff, index, syntax)
-            } else {
-                Vec::new()
-            };
+            let structural = options.tree_sitter_diff.then(|| {
+                diff.structural_rows(index, options.hide_rename_references
+                    && options.visibility == DiffVisibility::All)
+            }).flatten();
+            let pairs = diff.replacement(index).map_or(&[][..], |row| row.pairs.as_slice());
             for (side, (syntax, source, lines, bytes, hidden)) in [
                 (
                     old,
-                    &diff.source().old,
+                    diff.source().old(),
                     &hunk.old_lines,
                     &hunk.old_bytes,
                     self.deletes,
                 ),
                 (
                     new,
-                    &diff.source().new,
+                    diff.source().new_side(),
                     &hunk.new_lines,
                     &hunk.new_bytes,
                     self.adds,
@@ -142,7 +119,7 @@ impl SourceFilters {
                 for (line, text) in lines.clone().zip(source.text()[bytes.clone()].lines()) {
                     let paired = partners.next_if_eq(&(line - lines.start)).is_some();
                     let hidden = if let Some(rows) = &structural {
-                        use forge_diff::structural::Change;
+                        use forge_diff::StructuralChange as Change;
                         let index =
                             line - lines.start + if old_side { 0 } else { hunk.old_lines.len() };
                         match rows[index].structural.as_ref().map(|row| row.change) {
@@ -193,7 +170,7 @@ impl SourceFilters {
                 || self.lines[1].range(new.clone()).next().is_some()
         }
 
-        pub(crate) fn includes(&self, row: &forge_diff::display::DisplayRow) -> bool {
+        pub(crate) fn includes(&self, row: &forge_diff::DisplayRow) -> bool {
             row.old_coordinate().is_some_and(|c| self.admits(c.side, c.line))
                 || row.new_coordinate().is_some_and(|c| self.admits(c.side, c.line))
         }

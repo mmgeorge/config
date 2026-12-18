@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -6,13 +7,13 @@ use std::sync::{
 
 use crate::error::{Context, Result, ensure};
 use crate::tools::ControlToolResult;
-use forge_diff::engine::{DiffEngine, DiffRequest};
+use forge_diff::engine::DiffEngine;
 use forge_git::RepositoryPath;
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
 use forge_git::repository::RepositoryState;
 use forge_git::snapshot::{ChangeKind, HeadState, PathRecord, PathState};
 use forge_git::store::RepositoryStore;
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::workers::WorkPriority;
 
 #[derive(serde::Serialize)]
@@ -474,13 +475,7 @@ impl RepositoryToolScope {
             }
         };
         self.check()?;
-        let analysis = self
-            .diff
-            .compare(DiffRequest {
-                matcher: forge_diff::engine::DiffMatcher::Lines,
-                source: SourcePair { old, new },
-                priority: WorkPriority::Foreground,
-            })
+        let analysis = DocumentPair::Both( old, new ).prepare(&self.diff, [None, None]).analyze_one(WorkPriority::Foreground)
             .await
             .map_err(|error| {
                 crate::error::HarnessError::Rejected(format!(
@@ -494,10 +489,10 @@ impl RepositoryToolScope {
                 old_lines: [hunk.old_lines.start, hunk.old_lines.end],
                 new_lines: [hunk.new_lines.start, hunk.new_lines.end],
                 removed: std::str::from_utf8(
-                    &analysis.source().old.bytes()[hunk.old_bytes.clone()],
+                    &analysis.source().old().bytes()[hunk.old_bytes.clone()],
                 )?
                 .to_owned(),
-                added: std::str::from_utf8(&analysis.source().new.bytes()[hunk.new_bytes.clone()])?
+                added: std::str::from_utf8(&analysis.source().new_side().bytes()[hunk.new_bytes.clone()])?
                     .to_owned(),
             };
             hunks.push(value);
@@ -507,8 +502,8 @@ impl RepositoryToolScope {
             origin: relocation_value(path),
             state: "ready",
             hunks,
-            old_identity: hex::encode(analysis.source().old.identity().content_hash),
-            new_identity: hex::encode(analysis.source().new.identity().content_hash),
+            old_identity: hex::encode(analysis.source().old().identity().content_hash),
+            new_identity: hex::encode(analysis.source().new_side().identity().content_hash),
         });
         Ok(record)
     }

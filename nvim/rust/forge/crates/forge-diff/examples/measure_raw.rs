@@ -1,81 +1,91 @@
-use std::hint::black_box;
-use std::time::Instant;
+mod support;
 
-use forge_diff::declaration_change::DeclarationPartition;
-use forge_diff::engine::DiffEngine;
-use forge_diff::raw::{compute_hunks, compute_partitioned_hunks};
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
-use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
-use forge_syntax::workers::{WorkBudget, WorkPriority};
+use forge_diff::comparison::{CachePolicy, DiffOptions, MatchingMode, MatchingScope};
+use forge_diff::source::{Document, DocumentId, DocumentPair, PairId, Snapshot};
+use forge_syntax::syntax::ParseRequest;
+use forge_syntax::workers::WorkPriority;
+use std::{sync::Arc, time::Instant};
+use support::{Events, Report, Settings, services};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let partitioned = std::env::args().skip(1).any(|arg| arg == "--partitioned");
-    let mode = if partitioned { "declarations" } else { "lines" };
-    let diff = DiffEngine::new(Default::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
-    let budget = WorkBudget::new(0, None);
-    let ordinary = (0..5000)
-        .map(|line| format!("fn value_{line}() -> usize {{\n    {line}\n}}\n"))
-        .collect::<String>();
-    let edited = ordinary.replace("    2500\n", "    7\n");
-    let repeated = "same line\n".repeat(5000);
-    let repeated_edit = format!(
-        "{}changed\n{}",
-        "same line\n".repeat(2500),
-        "same line\n".repeat(2499)
-    );
-    for (name, old, new) in [
-        ("unique_single_change", ordinary, edited),
-        ("repeated_single_change", repeated, repeated_edit),
-        (
-            "all_lines_changed",
-            "old line\n".repeat(5000),
-            "new line\n".repeat(5000),
-        ),
-    ] {
-        let source = SourcePair {
-            old: SourceVersion::new(old.into_bytes(), Representation::GitCanonical).unwrap(),
-            new: SourceVersion::new(new.into_bytes(), Representation::GitCanonical).unwrap(),
+    let settings = Settings::read();
+    let priority = WorkPriority::Foreground;
+    for case in settings.fixtures() {
+        let cross = case.name == "move_between_files";
+        let snapshot = |first, second| {
+            let mut docs = vec![(DocumentId(0), Document::from_source(first, case.language))];
+            if cross {
+                docs.push((DocumentId(1), Document::from_source(second, case.language)));
+            }
+            Snapshot::new(docs, None).unwrap()
         };
-        let syntax_pair = if partitioned {
-            let request = |source| ParseRequest {
-                source,
-                language: SyntaxLanguage::Rust,
-                priority: WorkPriority::Foreground,
-                deadline: None,
+        let old = snapshot(case.before.clone(), case.after.clone());
+        let new = snapshot(case.after.clone(), case.before.clone());
+        let ids = if cross { vec![PairId(0), PairId(1)] } else { vec![PairId(0)] };
+        let pairs = || ids.iter().map(|id| {
+            let key = DocumentId(id.0);
+            (*id, DocumentPair::Both(key, key))
+        }).collect();
+        for path in ["cold", "disabled", "parser_warm", "warm", "transient", "update",
+            "reverse", "join", "lines", "refresh"] {
+            if !path.contains(&settings.path) { continue; }
+            let options = DiffOptions {
+                mode: if path == "lines" { MatchingMode::Lines } else { MatchingMode::Automatic },
+                scope: if cross { MatchingScope::Snapshot } else { MatchingScope::Document },
             };
-            let (old, new) = tokio::join!(
-                syntax.analyze(request(source.old.clone())),
-                syntax.analyze(request(source.new.clone())),
-            );
-            Some((old.unwrap(), new.unwrap()))
-        } else {
-            None
-        };
-        let mut sample = Vec::with_capacity(25);
-        let mut hunk_count = 0;
-        for _ in 0..25 {
-            let start = Instant::now();
-            let input = black_box(source.clone());
-            let partition = syntax_pair
-                .as_ref()
-                .and_then(|(old, new)| DeclarationPartition::between(old, new, &budget).unwrap());
-            let result = black_box(match partition {
-                Some(partition) => compute_partitioned_hunks(input, &partition, &budget).unwrap(),
-                None => compute_hunks(input),
-            });
-            sample.push(start.elapsed().as_micros());
-            hunk_count = result.hunks().len();
+            let mut report = Report::default();
+            for sample in 0..settings.samples {
+                let events = Arc::new(Events::default());
+                let startup = Instant::now();
+                let (engine, syntax) = services((path != "disabled").then(|| events.clone()));
+                let startup_time = startup.elapsed();
+                let prepare = |left, right| engine.prepare(left, right, pairs(), options).unwrap();
+                let mut request = prepare(old.clone(), new.clone());
+                match path {
+                    "parser_warm" => if let Some(language) = case.language {
+                        for source in [&case.before, &case.after] {
+                            syntax.parse(ParseRequest {
+                                source: source.clone(), language, priority, deadline: None,
+                            }).await.unwrap();
+                        }
+                    },
+                    "warm" | "refresh" | "reverse" | "update" => {
+                        let previous = if path == "update" {
+                            prepare(old.clone(), old.clone())
+                        } else { request.clone() };
+                        previous.analyze(&ids, priority).await.unwrap();
+                        request = match path {
+                            "reverse" => prepare(new.clone(), old.clone()),
+                            "refresh" | "update" => engine.update(&previous, old.clone(), new.clone(), pairs()).unwrap(),
+                            _ => previous,
+                        };
+                    }
+                    "transient" => request = request.with_cache_policy(CachePolicy::Transient),
+                    _ => {}
+                }
+                events.drain();
+                let started = Instant::now();
+                let result = if path == "join" {
+                    let (first, second) = tokio::join!(
+                        request.analyze(&ids, priority), request.analyze(&ids, priority)
+                    );
+                    std::hint::black_box(second.unwrap());
+                    first.unwrap()
+                } else {
+                    request.analyze(&ids, priority).await.unwrap()
+                };
+                events.timed("driver.compare", started, result.matches().len(), 0);
+                events.duration("driver.service_setup", startup_time, 1, 0);
+                for id in &ids {
+                    let raw = result.document(*id).unwrap();
+                    assert!(!raw.hunks().is_empty());
+                }
+                let bytes = engine.usage().cache.bytes;
+                events.duration("driver.retained", Default::default(), result.relationships().len(), bytes.source + bytes.result);
+                report.sample(&case.name, path, sample, &events);
+            }
+            report.finish(&case.name, path);
         }
-        sample.sort_unstable();
-        println!(
-            "{{\"fixture\":\"{name}\",\"matcher\":\"{mode}\",\"samples\":25,\"old_bytes\":{},\"new_bytes\":{},\"hunks\":{hunk_count},\"p50_us\":{},\"p95_us\":{},\"max_us\":{}}}",
-            source.old.bytes().len(),
-            source.new.bytes().len(),
-            sample[12],
-            sample[23],
-            sample[24]
-        );
     }
 }

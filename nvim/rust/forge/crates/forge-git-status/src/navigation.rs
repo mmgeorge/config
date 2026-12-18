@@ -7,7 +7,7 @@ use crate::{
     protocol::{StatusLocation, file_target},
 };
 use forge_buffer::{block::TextPosition, identity::TargetId};
-use forge_diff::raw::RawHunk;
+use forge_diff::RawHunk;
 use forge_syntax::source::SourceSide;
 
 pub(crate) enum Destination {

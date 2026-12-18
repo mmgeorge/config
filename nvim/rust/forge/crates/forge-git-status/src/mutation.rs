@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -13,9 +14,8 @@ use forge_diff::{
     body::BodyKind,
     cache::AnalysisHandle,
     edit::{AppliedEdit, EditDirection, EditSelection},
-    engine::DiffRequest,
-    raw::{RawHunkId, compute_hunks},
-    visibility::DiffVisibility,
+    RawHunkId,
+    DiffVisibility,
 };
 use forge_git::{
     RepositoryPath, WorktreeId,
@@ -30,7 +30,7 @@ use forge_git::{
     },
 };
 use forge_syntax::{
-    source::{Representation, SourceCoordinate, SourcePair, SourceSide, SourceVersion},
+    source::{Representation, SourceCoordinate, SourceSide, SourceVersion},
     syntax::{HighlightedSource, ParseRequest},
     workers::WorkPriority,
 };
@@ -165,7 +165,7 @@ struct MutationTarget {
     stage: bool,
     edit: Option<EditSelection>,
     after_exists: bool,
-    source: Option<SourcePair>,
+    source: Option<DocumentPair<forge_syntax::source::SourceVersion>>,
 }
 
 #[derive(Clone)]
@@ -188,7 +188,7 @@ impl ProjectedIndex {
     /// Project a partial review as if the intermediate source were the index.
     pub(crate) fn review(
         mut original: ObservedPath,
-        source: SourcePair,
+        source: DocumentPair<forge_syntax::source::SourceVersion>,
         cursor: SourceVersion,
     ) -> Self {
         let (base, index) = object_state(&original.change);
@@ -203,8 +203,8 @@ impl ProjectedIndex {
             original,
             index: IndexSource::Captured(cursor),
             mode,
-            worktree: Some(source.new),
-            head: Some(source.old),
+            worktree: Some(source.new_side().clone()),
+            head: Some(source.old().clone()),
         }
     }
 
@@ -230,22 +230,22 @@ impl ProjectedIndex {
     }
 
     /// Get the source pair when both endpoints of a projected section are in memory.
-    pub(crate) fn captured_sources(&self, section: StatusSection) -> Option<SourcePair> {
+    pub(crate) fn captured_sources(&self, section: StatusSection) -> Option<DocumentPair<forge_syntax::source::SourceVersion>> {
         let index = match &self.index {
             IndexSource::Captured(source) => source.clone(),
             IndexSource::Head => self.head.clone()?,
             IndexSource::Worktree => self.worktree.clone()?,
         };
         if section == StatusSection::Staged {
-            Some(SourcePair {
-                old: self.head.clone()?,
-                new: index,
-            })
+            Some(DocumentPair::Both(
+                self.head.clone()?,
+                index,
+            ))
         } else {
-            Some(SourcePair {
-                old: index,
-                new: self.worktree.clone()?,
-            })
+            Some(DocumentPair::Both(
+                index,
+                self.worktree.clone()?,
+            ))
         }
     }
 
@@ -282,7 +282,7 @@ impl ProjectedIndex {
         observed.change.unstaged = if matches!(self.index, IndexSource::Worktree)
             || self
                 .captured_sources(StatusSection::Unstaged)
-                .is_some_and(|source| source.old.identity() == source.new.identity())
+                .is_some_and(|source| source.old().identity() == source.new_side().identity())
         {
             ChangeKind::Unchanged
         } else if observed.change.worktree_mode.is_none_or(|mode| mode == 0) {
@@ -354,7 +354,7 @@ impl ProjectedIndex {
         service: &StatusService,
         repository: &Arc<forge_git::repository::RepositoryState>,
         section: StatusSection,
-    ) -> Result<(SourcePair, BodyKind)> {
+    ) -> Result<(DocumentPair<forge_syntax::source::SourceVersion>, BodyKind)> {
         let head = match &self.original.change.state {
             PathState::Tracked { head, .. } if head.mode != 0 && !head.object.is_null() => {
                 Some(ContentSource::Object(head.object))
@@ -394,7 +394,7 @@ impl ProjectedIndex {
                 }
             };
             (
-                SourcePair { old, new: index },
+                DocumentPair::Both( old, index ),
                 head.is_some(),
                 self.mode != 0,
             )
@@ -414,7 +414,7 @@ impl ProjectedIndex {
                 }
             };
             (
-                SourcePair { old: index, new },
+                DocumentPair::Both( index, new ),
                 self.mode != 0,
                 self.original.change.worktree_mode.is_some(),
             )
@@ -1327,16 +1327,16 @@ impl StatusService {
                         .or_else(|| {
                             projected
                                 .captured_sources(StatusSection::Staged)
-                                .map(|pair| SourcePair {
-                                    old: pair.new.clone(),
-                                    new: pair.new,
-                                })
+                                .map(|pair| DocumentPair::Both(
+                                    pair.new_side().clone(),
+                                    pair.new_side().clone(),
+                                ))
                         })
                 && let Some(selected) = edit.take()
             {
                 edit = Some(rebase(
                     selected,
-                    &pair.old,
+                    pair.old(),
                     &source.observed.change.path,
                     &state.transition,
                 )?);
@@ -1498,18 +1498,18 @@ impl StatusService {
                 prediction
                     .head_source
                     .entry(path.clone())
-                    .or_insert_with(|| analysis.source().old.clone());
+                    .or_insert_with(|| analysis.source().old().clone());
             } else {
                 prediction
                     .worktree_source
                     .entry(path.clone())
-                    .or_insert_with(|| analysis.source().new.clone());
+                    .or_insert_with(|| analysis.source().new_side().clone());
                 let (head, index) = object_state(&source.observed.change);
                 if head == index {
                     prediction
                         .head_source
                         .entry(path.clone())
-                        .or_insert_with(|| analysis.source().old.clone());
+                        .or_insert_with(|| analysis.source().old().clone());
                 }
             }
         }
@@ -1520,9 +1520,9 @@ impl StatusService {
                 .or_insert_with(|| selected.observed.clone());
             if let Some(source) = &selected.source {
                 let candidate = if selected.section == StatusSection::Staged {
-                    &source.new
+                    source.new_side()
                 } else {
-                    &source.old
+                    source.old()
                 };
                 let (_, index) =
                     object_state(&prediction.confirmed[&selected.observed.change.path].change);
@@ -1747,13 +1747,7 @@ impl StatusService {
                             continue;
                         }
                         if let Some(source) = projected.captured_sources(section) {
-                            let analysis = self
-                                .diff
-                                .compare(DiffRequest {
-                                    matcher: forge_diff::engine::DiffMatcher::Lines,
-                                    source,
-                                    priority: WorkPriority::Foreground,
-                                })
+                            let analysis = source.prepare(&self.diff, [None, None]).analyze_one(WorkPriority::Foreground)
                                 .await
                                 .map_err(|error| {
                                     crate::StatusError::external(
@@ -1862,8 +1856,8 @@ impl StatusService {
                     continue;
                 };
                 if file.projection.analysis().is_some_and(|analysis| {
-                    analysis.source().old.identity() == source.old.identity()
-                        && analysis.source().new.identity() == source.new.identity()
+                    analysis.source().old().identity() == source.old().identity()
+                        && analysis.source().new_side().identity() == source.new_side().identity()
                 }) && file.body.is_some()
                 {
                     continue;
@@ -1878,16 +1872,9 @@ impl StatusService {
                         })
                         .cloned()
                 };
-                let old_syntax = cached(&source.old);
-                let new_syntax = cached(&source.new);
-                let analysis = self
-                    .diff
-                    .compare_with_syntax(
-                        source,
-                        old_syntax.clone(),
-                        new_syntax.clone(),
-                        WorkPriority::Foreground,
-                    )
+                let old_syntax = cached(source.old());
+                let new_syntax = cached(source.new_side());
+                let analysis = source.prepare(&self.diff, [old_syntax.as_ref(), new_syntax.as_ref()]).analyze_one(WorkPriority::Foreground)
                     .await
                     .map_err(|error| {
                         crate::StatusError::external("compare optimistic Status diff", error)
@@ -2083,19 +2070,12 @@ impl StatusService {
                     }
                 };
                 let ((old, old_diagnostic), (new, new_diagnostic)) = tokio::join!(
-                    parse(source.old.clone(), old),
-                    parse(source.new.clone(), new)
+                    parse(source.old().clone(), old),
+                    parse(source.new_side().clone(), new)
                 );
                 let diagnostic = old_diagnostic.into_iter().chain(new_diagnostic).collect();
                 let prepared = async {
-                    let analysis = service
-                        .diff
-                        .compare_with_syntax(
-                            source,
-                            old.clone(),
-                            new.clone(),
-                            WorkPriority::Visible,
-                        )
+                    let analysis = source.prepare(&service.diff, [old.as_ref(), new.as_ref()]).analyze_one(WorkPriority::Visible)
                         .await
                         .map_err(|error| {
                             crate::StatusError::external("compare Status context diff", error)
@@ -2167,8 +2147,8 @@ impl StatusService {
         let file = entry.get();
         if file.generation != generation
             || file.projection.analysis().is_none_or(|current| {
-                current.source().old.identity() != analysis.source().old.identity()
-                    || current.source().new.identity() != analysis.source().new.identity()
+                current.source().old().identity() != analysis.source().old().identity()
+                    || current.source().new_side().identity() != analysis.source().new_side().identity()
             })
         {
             return Ok(());
@@ -2447,9 +2427,9 @@ impl StatusService {
                     } else {
                         target.source.as_ref().map(|source| {
                             if target.stage {
-                                source.new.clone()
+                                source.new_side().clone()
                             } else {
-                                source.old.clone()
+                                source.old().clone()
                             }
                         })
                     };
@@ -2725,7 +2705,7 @@ fn move_collapsed_section(
         // Record its zero counts without submitting a diff for every unstaged file.
         for side in [StatusSection::Staged, StatusSection::Unstaged] {
             if let Some(pair) = projection.captured_sources(side) {
-                if pair.old.identity() != pair.new.identity() {
+                if pair.old().identity() != pair.new_side().identity() {
                     return Ok(None);
                 }
                 let zero = LineStats::Exact {
@@ -2917,9 +2897,9 @@ fn preserve_identity(
         EditDirection::Forward
     };
     let destination = if direction == EditDirection::Reverse {
-        &after.source().new
+        after.source().new_side()
     } else {
-        &after.source().old
+        after.source().old()
     };
     let mut correspondence = HashMap::new();
     let mut failures = Vec::new();
@@ -3234,10 +3214,10 @@ fn write_action(target: &[MutationTarget]) -> Result<GitWriteAction> {
         let path = target.observed.change.path.clone();
         if let Some(selection) = &target.edit {
             let applied = selection.apply()?;
-            let analysis = compute_hunks(SourcePair {
-                old: selection.before().clone(),
-                new: applied.after().clone(),
-            });
+            let analysis = DocumentPair::Both(
+                selection.before().clone(),
+                applied.after().clone(),
+            ).exact();
             let selected = analysis.hunks().iter().map(|hunk| hunk.id).collect();
             let before_exists = object_state(&target.observed.change).1.mode != 0;
             action.push(GitWriteAction::Patch {
@@ -3343,16 +3323,16 @@ impl IndexPrediction<'_> {
         };
         if let Some(source) = &target.source {
             if target.section == StatusSection::Staged {
-                projection.head = Some(source.old.clone());
+                projection.head = Some(source.old().clone());
                 if projection.worktree.is_none()
                     && target.observed.change.unstaged == ChangeKind::Unchanged
                 {
-                    projection.worktree = Some(source.new.clone());
+                    projection.worktree = Some(source.new_side().clone());
                 }
             } else {
-                projection.worktree = Some(source.new.clone());
+                projection.worktree = Some(source.new_side().clone());
                 if projection.head.is_none() && head_state == index_state {
-                    projection.head = Some(source.old.clone());
+                    projection.head = Some(source.old().clone());
                 }
             }
         }
@@ -3423,24 +3403,23 @@ mod tests {
             (generation + 1, analysis.source().clone(), false),
             (
                 generation,
-                SourcePair {
-                    old: version(b"previous bytes\n"),
-                    new: analysis.source().new.clone(),
-                },
+                DocumentPair::Both(
+                    version(b"previous bytes\n"),
+                    analysis.source().new_side().clone(),
+                ),
                 false,
             ),
             (
                 generation,
-                SourcePair {
-                    old: analysis.source().old.clone(),
-                    new: version(b"later bytes\n"),
-                },
+                DocumentPair::Both(
+                    analysis.source().old().clone(),
+                    version(b"later bytes\n"),
+                ),
                 false,
             ),
             (generation, analysis.source().clone(), true),
         ] {
-            let comparison = diff
-                .compare_with_syntax(source, None, None, WorkPriority::Visible)
+            let comparison = source.prepare(&diff, [None, None]).analyze_one(WorkPriority::Visible)
                 .await
                 .unwrap();
             service

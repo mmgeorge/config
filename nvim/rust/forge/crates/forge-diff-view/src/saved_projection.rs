@@ -1,5 +1,6 @@
 //! Shared multi-file saved diffs retain canonical sources and demand each body independently.
 
+use forge_diff::source::DocumentPair;
 use crate::file_header::FileChange;
 use crate::navigation::FileNavigation;
 use crate::presentation::{
@@ -17,11 +18,11 @@ use forge_buffer::{
     identity::{BlockId, FoldId, TargetId},
     text::BufferText,
 };
-use forge_diff::display::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowCoordinates, RowKind};
+use forge_diff::{ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, RowCoordinates, RowKind};
 use forge_diff::engine::{DiffEngine, EngineError};
 use forge_diff::patch::{PatchFile, PatchHunk, UnifiedPatch};
 use forge_diff::saved_source::SavedDiffSource;
-use forge_syntax::source::{SourcePair, SourceSide};
+use forge_syntax::source::{SourceSide};
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
 use sha2::{Digest, Sha256};
@@ -86,7 +87,7 @@ struct SavedSourceRows {
 #[derive(Clone)]
 enum SavedFileContent {
     Source {
-        source: SourcePair,
+        source: DocumentPair<forge_syntax::source::SourceVersion>,
         projection: Option<Box<SourceDiffProjection>>,
         diagnostic: Option<String>,
     },
@@ -330,7 +331,7 @@ impl SavedDiffProjection {
             hash.update(file.key.as_bytes());
             match file.content.as_ref() {
                 SavedFileContent::Source { source, .. } => {
-                    for source in [&source.old, &source.new] {
+                    for source in [source.old(), source.new_side()] {
                         let identity = source.identity();
                         hash.update(identity.content_hash);
                         hash.update(format!("{:?}", identity.representation).as_bytes());
@@ -420,7 +421,7 @@ impl SavedDiffProjection {
     }
 
     /// Return immutable source input only until its native analysis has been installed.
-    pub fn pending_source(&self, key: &str) -> Option<SourcePair> {
+    pub fn pending_source(&self, key: &str) -> Option<DocumentPair<forge_syntax::source::SourceVersion>> {
         use crate::view::source::ComparisonSource;
         let Ok(content) = self.content(key);
         content.map(|comparison| comparison.source)
@@ -459,8 +460,8 @@ impl SavedDiffProjection {
         let mut diagnostic = None;
         if let Some(language) = self.path(key).and_then(SyntaxLanguage::for_path) {
             for (source, target) in [
-                (source.old.clone(), &mut before),
-                (source.new.clone(), &mut after),
+                (source.old().clone(), &mut before),
+                (source.new_side().clone(), &mut after),
             ] {
                 match syntax
                     .analyze(ParseRequest {
@@ -479,8 +480,7 @@ impl SavedDiffProjection {
                 }
             }
         }
-        let analysis = diff
-            .compare_with_syntax(source, before.clone(), after.clone(), priority)
+        let analysis = source.prepare(&diff, [before.as_ref(), after.as_ref()]).analyze_one(priority)
             .await?;
         Ok(Some(SavedFileAnalysis {
             key: key.into(),
@@ -505,8 +505,8 @@ impl SavedDiffProjection {
             return Err(ContractError("saved file has no complete sources"));
         };
         let compared = projection.analysis().source();
-        if source.old.identity() != compared.old.identity()
-            || source.new.identity() != compared.new.identity()
+        if source.old().identity() != compared.old().identity()
+            || source.new_side().identity() != compared.new_side().identity()
         {
             return Err(ContractError(
                 "saved analysis belongs to different captured sources",

@@ -1,9 +1,9 @@
+use forge_diff::source::DocumentPair;
 use std::{collections::HashMap, sync::Arc};
 
 use forge_diff::{
     edit::{EditDirection, EditSelection},
-    raw::compute_hunks,
-    visibility::DiffVisibility,
+    DiffVisibility,
 };
 use forge_git::{
     snapshot::{HeadState, PathState},
@@ -11,7 +11,7 @@ use forge_git::{
         GitWriteAction, RestoreBranchIndex, RestoreIndexChange, RestoreIndexPath, TargetCompletion,
     },
 };
-use forge_syntax::source::{Representation, SourcePair};
+use forge_syntax::source::{Representation};
 
 use crate::{
     StatusInput, StatusLocation, StatusSection, StatusSelection, StatusService, StatusSnapshot,
@@ -200,7 +200,7 @@ async fn capture(
 fn reverse_selection(
     file: &FileTarget,
     selected: &ChangeSelection,
-    source: &SourcePair,
+    source: &DocumentPair<forge_syntax::source::SourceVersion>,
 ) -> Result<EditSelection> {
     let analysis = file
         .projection
@@ -219,21 +219,21 @@ fn reverse_selection(
             EditDirection::Reverse,
         )?
         .context("selected diff contains no text edits")?;
-    if edit.before().identity() == source.new.identity() {
+    if edit.before().identity() == source.new_side().identity() {
         return Ok(edit);
     }
     ensure!(
         file.section == StatusSection::Staged
-            && analysis.source().old.identity() == source.old.identity()
+            && analysis.source().old().identity() == source.old().identity()
             && edit.before().identity().representation == Representation::GitCanonical,
         "selected diff is not a canonical index source"
     );
 
     // Translate Viewed coordinates through the unviewed edge without broadening the edit.
-    let remainder = compute_hunks(SourcePair {
-        old: edit.before().clone(),
-        new: source.new.clone(),
-    });
+    let remainder = DocumentPair::Both(
+        edit.before().clone(),
+        source.new_side().clone(),
+    ).exact();
     let raw = remainder
         .hunks()
         .iter()

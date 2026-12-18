@@ -1,10 +1,11 @@
+use forge_diff::source::DocumentPair;
 use forge_buffer::block::TextPosition;
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
     patch::BufferSnapshot,
 };
-use forge_diff::{cache::CacheLimits, engine::DiffEngine};
+use forge_diff::{engine::DiffEngine};
 use forge_git::{RepositoryPath, store::RepositoryStore};
 use forge_source_view::error::Result;
 use forge_source_view::source_document::SourceDocumentService;
@@ -13,8 +14,8 @@ use std::sync::Arc;
 
 fn saved_documents() -> (SourceDocumentService, Arc<DiffEngine>, Arc<SourceAnalysis>) {
     let store = Arc::new(RepositoryStore::default());
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     let service = SourceDocumentService::new(store, diff.clone(), syntax.clone());
     (service, diff, syntax)
 }
@@ -82,7 +83,7 @@ async fn repeated_lines_need_distinctive_neighbors_on_their_own_side() -> Result
 #[tokio::test]
 async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
     use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
-    use forge_syntax::source::{Representation, SourcePair};
+    use forge_syntax::source::{Representation};
     let (service, _, _) = saved_documents();
     let id = DocumentId("captured-gap".into());
     let middle = (1..=36).map(|i| format!("row {i}\n")).collect::<String>();
@@ -90,10 +91,10 @@ async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
         text: Arc::new("diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n@@ -38 +38 @@\n-end\n+last\n".into()),
         file: vec![SavedFileSource {
             old_path: Some("file.txt".into()), new_path: Some("file.txt".into()),
-            source: Ok(SourcePair {
-                old: SourceVersion::new(format!("old\n{middle}end\n").into_bytes(), Representation::Raw)?,
-                new: SourceVersion::new(format!("new\n{middle}last\n").into_bytes(), Representation::Raw)?,
-            }),
+            source: Ok(DocumentPair::Both(
+                SourceVersion::new(format!("old\n{middle}end\n").into_bytes(), Representation::Raw)?,
+                SourceVersion::new(format!("new\n{middle}last\n").into_bytes(), Representation::Raw)?,
+            )),
         }],
         diagnostic: None,
     };
@@ -165,7 +166,7 @@ async fn historical_markdown_keeps_original_rows() -> Result<()> {
 
 #[tokio::test]
 async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options() -> Result<()> {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::view::DiffPresentation;
     let (service, diff, syntax) = saved_documents();
     let id = DocumentId("saved-control".into());
@@ -243,7 +244,7 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
         });
     }
     assert_eq!(syntax.usage().active_jobs, 0);
-    assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
+    assert_eq!(diff.usage().pool.admitted_jobs, 0);
     forge_test_support::protocol::assert_matches_recording(
         "saved-diff-controls.json",
         &SavedControls {
@@ -256,7 +257,7 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
 
 #[tokio::test]
 async fn empty_diff_can_change_visibility_without_starting_analysis() -> Result<()> {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     let (service, diff, syntax) = saved_documents();
     let empty = service.open_diff_text(
         DocumentId("empty-control".into()),
@@ -275,7 +276,7 @@ async fn empty_diff_can_change_visibility_without_starting_analysis() -> Result<
         DiffVisibility::Public
     );
     assert_eq!(syntax.usage().active_jobs, 0);
-    assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
+    assert_eq!(diff.usage().pool.admitted_jobs, 0);
     Ok(())
 }
 
@@ -298,6 +299,6 @@ async fn plain_text_rejects_diff_controls_without_mutating_the_snapshot() -> Res
         plain.snapshot
     );
     assert_eq!(syntax.usage().active_jobs, 0);
-    assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
+    assert_eq!(diff.usage().pool.admitted_jobs, 0);
     Ok(())
 }

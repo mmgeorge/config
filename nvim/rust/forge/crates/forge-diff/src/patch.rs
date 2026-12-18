@@ -1,5 +1,6 @@
 //! Saved unified patches retain partial source coordinates without inventing complete files.
 
+use crate::source::DocumentPair;
 use std::borrow::Cow;
 use std::fmt;
 use std::iter::Peekable;
@@ -204,15 +205,15 @@ impl PatchFile<'_> {
 
     /// Verify complete source coverage without reconstructing a file from sparse patch fragments.
     /// Both hunk bytes and all unchanged gaps must match. Memory use is constant in source length.
-    pub fn matches_source(&self, source: &forge_syntax::source::SourcePair) -> bool {
+    pub fn matches_source(&self, source: &DocumentPair<forge_syntax::source::SourceVersion>) -> bool {
         if self.binary
-            || (self.old_path.is_none() && !source.old.bytes().is_empty())
-            || (self.new_path.is_none() && !source.new.bytes().is_empty())
+            || (self.old_path.is_none() && !source.old().bytes().is_empty())
+            || (self.new_path.is_none() && !source.new_side().bytes().is_empty())
         {
             return false;
         }
-        let mut old = source.old.text().split_inclusive('\n');
-        let mut new = source.new.text().split_inclusive('\n');
+        let mut old = source.old().text().split_inclusive('\n');
+        let mut new = source.new_side().text().split_inclusive('\n');
         let mut old_position = 0;
         let mut new_position = 0;
         for hunk in &self.hunk {
@@ -275,6 +276,11 @@ pub struct PatchHunk<'source> {
 }
 
 impl<'source> PatchHunk<'source> {
+    /// Compare replacement runs while preserving patch coordinates.
+    pub fn comparisons(&self) -> Vec<crate::LineComparison> {
+        crate::intraline::patch_emphasis(Default::default(), &self.row)
+    }
+
     /// Read one previously indexed hunk from a patch slice starting at its header.
     pub fn parse_at_header(source: &'source str) -> Result<Self, PatchParseError> {
         let mut lines = source.split_terminator('\n').peekable();
@@ -412,10 +418,10 @@ fn display_hunk(
             forge_syntax::source::Representation::DisplayOnly,
         )
     };
-    let diff = crate::raw::compute_hunks(forge_syntax::source::SourcePair {
-        old: source(&old)?,
-        new: source(&new)?,
-    });
+    let diff = crate::raw::compute_hunks(DocumentPair::Both(
+        source(&old)?,
+        source(&new)?,
+    ));
     let mut old_position = 0;
     let mut new_position = 0;
     let mut line_ending_changes = 0;

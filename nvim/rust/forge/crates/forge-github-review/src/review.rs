@@ -292,7 +292,7 @@ impl ReviewDocument {
         Ok(Self {
             diff_view: forge_diff_view::view::DiffViewState::new(
                 forge_diff_view::view::DiffCapabilities::Source,
-                forge_diff::visibility::DiffVisibility::All,
+                forge_diff::DiffVisibility::All,
             ),
             views: forge_buffer::view::DocumentViews::default(),
             input: BTreeMap::new(),

@@ -184,8 +184,8 @@ Forge aligns statements before computing exact edits. Within paired scopes,
 unique siblings match by syntax kind and subject. A leading keyword can identify
 a statement such as `return` when its entire operand changes. Ordered whole-line
 boundaries keep a shared blank line from splitting a matched declaration.
-The source cursor reuses both exact Tree-sitter roots. With structural display
-enabled, it compares complete units inside each edit using a histogram diff over
+The source cursor reads retained structural decisions. The engine uses
+both exact Tree-sitter roots to compare complete units using a histogram diff over
 leaf kinds and text. Tokens inside a call that initializes a binding also
 carry its call target. For a chained call, the target retains the receiver
 and method names but excludes the arguments of calls in the receiver. An edit
@@ -295,6 +295,18 @@ both rows remain accessible. Scoped views using line matching and side-specific 
 keep separate rows. Raw hunk identities and Git totals stay unchanged.
 
 ## Analysis engine
+
+The runtime injects the shared store, syntax service and worker pool into the engine. A snapshot can mix loaded documents and deferred readers. Preparing a comparison validates pair membership without reading files. Analyzing a list of pair ids loads only those pairs. Document scope is the default. Snapshot scope adds a separate relationship search over the requested membership, so including a competing declaration can invalidate a move without changing either local result.
+
+Exact edits establish unchanged anchors. The affected-region pass trims equal UTF-8 prefixes and suffixes and walks the normalized index, jumping to the exclusive end of unchanged subtrees. Structural matching establishes owners, line alignment resolves gaps and token matching records changed spans. Relationship analysis links displaced declarations, renames and extractions. The result exposes original locations, counterpart queries and exact edits independently of the view.
+
+Borrow source text during matching. Display rows and inline deletions that outlive a borrow keep a shared snapshot and a UTF-8 byte range through `SourceText`. Retaining a row keeps its source allocation alive. Derive each range from the snapshot that supplied the slice, since a cached parse can have identical bytes in a different allocation. Synthetic labels and final buffer payloads own their text. Range-only callers skip deletion text entirely.
+
+The trace target `forge::diff::profile` records phase intervals and aggregate rule counts. Each `rule.<stage>.<name>` records evaluations. The `.weight` and `.veto` counters record positive contributions and rejections before conflict resolution. Enable `forge::diff::rule_timing` at trace level alongside the profile target to sample individual rule durations. The default zero duration for these counters means timing was disabled. Compare the same workload with timing off to assess the overhead.
+
+The pipeline in `forge-diff/src/comparison/pipeline.rs` fixes the order of the stages. Each matching directory groups its passes and rules. Add a pass for a new dependency or traversal. Add a rule to an existing pass when it can use the same indexed candidates. For instance, `matching/structural/collection.rs` handles unique keyed entries during reflow. The relationship stage separately handles displaced rows, whole blocks and opt-in cross-document searches. A block can move across raw edits, and its internal line alignment still uses the shared line matcher.
+
+The view cursor reads those decisions for each page. Splitting a replacement changes the visible rows while preserving the edit ids. In `forge-diff-view/src/layout.rs`, `SourceDiffProjection::source_edits` resolves the raw owner of each side. Status uses both owners for a displaced replacement and only the visible side for each split row. A supplied patch only establishes correspondence inside its recorded runs. Saved history uses complete sources only after verifying them. See [Building and testing](../building-and-testing.md) for the profiling drivers.
 
 `ForgeRuntime` owns one `DiffEngine` with four job slots on an `AnalysisPool` of at most four threads. Requests check the cache and join matching in-flight work before reserving a job, and one analysis serves at most 64 waiting callers. Dropping the last waiter removes queued work, while running native work finishes and its result is discarded. Foreground, visible, and speculative queues keep FIFO order, and a foreground consumer promotes matching queued work. Priority never interrupts running code, because the histogram algorithm has no cancellation checkpoint.
 

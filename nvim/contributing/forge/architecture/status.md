@@ -6,6 +6,8 @@ Staging the wrong hunk, or discarding an edit the user made a moment ago, loses 
 
 ## Status documents
 
+Listing paths does not parse repository files. Expansion prepares the captured pair and asks the shared engine for its analysis. File filters can use transient retention, which lets them reuse an existing result without evicting another file on a miss. A combined row keeps the original coordinates needed for each side of a write. Validate each raw target against the displayed generation before applying a selection.
+
 Status and GitHub PR Head share the commit summary formatter in `forge-diff-view`. Each reference keeps its complete object ID for actions alongside the display chunks. Status aligns the branch columns across Head, Merge and Push.
 
 Status reads issue numbers and the branch prefix from `.forge.json`. An issue edit replaces only the `issues` property in the captured syntax tree, preserving other tools' settings and the source of legacy check definitions. The Git writer compares the saved file with the captured bytes before replacing it.

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use forge_diff::cache::AnalysisHandle;
-use forge_diff::raw::RawDiff;
+use forge_diff::RawDiff;
 use forge_syntax::source::SourceVersion;
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SourceOutline, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
@@ -139,8 +139,8 @@ pub(super) async fn prompt(
         let (old, new) = if document {
             (Arc::default(), Arc::default())
         } else {
-            let old = outline(&file.path, &analysis.source().old, syntax, deadline).await;
-            let new = outline(&file.path, &analysis.source().new, syntax, deadline).await;
+            let old = outline(&file.path, analysis.source().old(), syntax, deadline).await;
+            let new = outline(&file.path, analysis.source().new_side(), syntax, deadline).await;
             (old, new)
         };
         emit_file(&mut writer, file, &old, &new, document);
@@ -232,8 +232,8 @@ async fn outline(
 }
 
 fn rows(analysis: &RawDiff) -> Vec<DiffRow<'_>> {
-    let old: Vec<_> = analysis.source().old.text().lines().collect();
-    let new: Vec<_> = analysis.source().new.text().lines().collect();
+    let old: Vec<_> = analysis.source().old().text().lines().collect();
+    let new: Vec<_> = analysis.source().new_side().text().lines().collect();
     let mut rows = Vec::new();
     let mut old_position = 0;
     let mut new_position = 0;

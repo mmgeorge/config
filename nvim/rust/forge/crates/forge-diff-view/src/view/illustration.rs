@@ -6,7 +6,7 @@ use std::ops::Range;
 use forge_buffer::ContractError;
 use forge_buffer::block::{BlockMetadata, Decoration, Gutter, TextPosition, TextRange};
 use forge_buffer::text::BufferText;
-use forge_diff::intraline::{IntralineResult, compare_replacement};
+use forge_diff::{IntralineResult, engine::DiffEngine};
 use forge_markdown::markdown::{MarkdownCode, MarkdownCodeRow, RenderedMarkdown};
 use forge_syntax::syntax::SyntaxLanguage;
 
@@ -253,8 +253,8 @@ fn emphasize(
     }
     let left: Vec<_> = removed.iter().map(|(_, text)| *text).collect();
     let right: Vec<_> = added.iter().map(|(_, text)| *text).collect();
-    let comparison = compare_replacement(Default::default(), &left, &right);
-    if let IntralineResult::Emphasis { old, new } = comparison.emphasis {
+    let comparison = DiffEngine::fragment_emphasis(&left, &right);
+    if let IntralineResult::Emphasis { old, new } = comparison {
         for (rows, ranges, change) in [
             (removed, old, RowChange::Removed),
             (added, new, RowChange::Added),

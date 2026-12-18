@@ -194,3 +194,9 @@ wkid
 dups
 
 llvm
+
+wgsl
+
+hlsl
+
+glsl

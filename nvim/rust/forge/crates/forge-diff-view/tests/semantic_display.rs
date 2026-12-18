@@ -1,3 +1,5 @@
+use forge_diff_view::cursor::{DisplayCursor};
+use forge_diff::source::DocumentPair;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -6,15 +8,6 @@ async fn extracted_blank_runs_follow_the_presented_neighbors() {
     let old = "function run(data) {\n  const values = data.map(item => {\n    if (!item.ready) {\n      throw new Error('not ready')\n    }\n    const price = item.price * item.count\n    return format(price, item.id)\n  })\n  consume(values)\n}\n";
     let new = "function run(data) {\n  const values = prepare(data)\n  consume(values)\n}\nfunction prepare(data) {\n  if (!data) {\n    throw new Error('missing data')\n  }\n\n  const result = []\n  for (const item of data) {\n    if (!item.ready) {\n      throw new Error('not ready')\n    }\n\n   \n    const price = item.price * item.amount\n\n    result.push(format(price, item.id))\n  }\n  return result\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Javascript, old, new).await;
-    let diff = forge_diff::engine::DiffEngine::new(Default::default(), 2)
-        .compare_with_syntax(
-            diff.source().clone(),
-            Some(before.clone()),
-            Some(after.clone()),
-            WorkPriority::Foreground,
-        )
-        .await
-        .unwrap();
     let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .reconfigure(DiffViewOptions {
@@ -135,15 +128,6 @@ async fn unchanged_reordered_methods_leave_only_the_independent_edit() {
     let old = format!("export class WarehouseHold {{\n{commit}\n\n{dispose}\n}}\n\nconst count = 1\n");
     let new = format!("export class WarehouseHold {{\n{dispose}\n\n{commit}\n}}\n\nconst count = 2\n");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, &old, &new).await;
-    let diff = forge_diff::engine::DiffEngine::new(Default::default(), 2)
-        .compare_with_syntax(
-            diff.source().clone(),
-            Some(before.clone()),
-            Some(after.clone()),
-            WorkPriority::Foreground,
-        )
-        .await
-        .unwrap();
     let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .reconfigure(DiffViewOptions {
@@ -410,7 +394,7 @@ async fn structural_collapse_separates_deleted_properties_from_the_separator() {
 
 #[tokio::test]
 async fn structural_details_survive_semantic_visibility_and_context_changes() {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "export function dispatch() {\n  events.push({ id, name })\n}\nfunction privateHelper() {\n  hidden(1)\n}\n";
@@ -509,24 +493,23 @@ async fn structural_matching_is_optional_and_keeps_formatting_only_edits_visible
 
 use forge_buffer::block::{BufferBlock, DiffGap, GapDirection, GapExpansion};
 use forge_diff::cache::AnalysisHandle;
-use forge_diff::display::{
-    ChunkLimits, DisplayCursor, DisplayRow, DisplayState, RowKind, group_hunks,
+use forge_diff::{
+    ChunkLimits, DisplayRow, DisplayState, RowKind, group_hunks,
 };
-use forge_diff::raw::compute_hunks;
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::{AnalysisPool, PoolLimits, WorkPriority};
 
 #[tokio::test]
 async fn scoped_edits_rebase_independent_symbols_from_the_same_raw_hunk() {
     use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff::semantic_view::SourceComparison;
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::DiffVisibility;
     let old = "pub fn visible() { old_public(); }\nfn hidden() { old_private(); }\n";
     let new = old
         .replace("old_public", "new_public_longer")
         .replace("old_private", "new_private_longer");
-    let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, &new).await;
+    let (diff, before, after) = shared_hunk_analysis(old, &new).await;
     assert_eq!(diff.hunks().len(), 1);
     let comparison = SourceComparison::analyze(&diff, Some(&before), Some(&after)).unwrap();
     let public = EditSelection::capture_scoped(
@@ -558,15 +541,15 @@ async fn scoped_edits_rebase_independent_symbols_from_the_same_raw_hunk() {
 async fn scoped_edits_union_declarations_and_combine_disjoint_regions_without_expanding_selection()
 {
     use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff::semantic_view::SourceComparison;
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::DiffVisibility;
     let old = "pub fn first() { first_old(); }\npub fn second() { second_old(); }\npub fn third() { third_old(); }\n\n\n\n\npub fn distant() { distant_old(); }\n";
     let new = old
         .replace("first_old", "first_new")
         .replace("second_old", "second_new")
         .replace("third_old", "third_new")
         .replace("distant_old", "distant_new");
-    let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, &new).await;
+    let (diff, before, after) = shared_hunk_analysis(old, &new).await;
     assert_eq!(diff.hunks().len(), 2);
     let comparison = SourceComparison::analyze(&diff, Some(&before), Some(&after)).unwrap();
     let first = EditSelection::capture_scoped(
@@ -602,8 +585,8 @@ async fn scoped_edits_union_declarations_and_combine_disjoint_regions_without_ex
 #[tokio::test]
 async fn public_edits_preserve_private_bytes_in_shared_raw_hunks_and_invert_exactly() {
     use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff::semantic_view::SourceComparison;
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::DiffVisibility;
     for newline in ["\n", "\r\n"] {
         for private_first in [false, true] {
             let public = "pub fn visible() { old_public(); }";
@@ -617,7 +600,7 @@ async fn public_edits_preserve_private_bytes_in_shared_raw_hunks_and_invert_exac
             let new = old
                 .replace("old_public", "new_public")
                 .replace("old_private", "new_private");
-            let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
+            let (diff, before, after) = shared_hunk_analysis(&old, &new).await;
             assert_eq!(diff.hunks().len(), 1);
             let comparison = SourceComparison::analyze(&diff, Some(&before), Some(&after)).unwrap();
             let selected = [diff.hunks()[0].id];
@@ -654,8 +637,8 @@ async fn public_edits_preserve_private_bytes_in_shared_raw_hunks_and_invert_exac
 #[tokio::test]
 async fn public_creation_and_deletion_preserve_unselected_private_declarations() {
     use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff::semantic_view::SourceComparison;
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::DiffVisibility;
     let source = "pub fn visible() { public_body(); }\nfn hidden() { private_body(); }\n";
     for (old, new, expected) in [
         ("", source, "pub fn visible() { public_body(); }\n"),
@@ -680,7 +663,7 @@ async fn public_creation_and_deletion_preserve_unselected_private_declarations()
 
 #[tokio::test]
 async fn source_projection_visibility_is_independent_and_unknown_changes_remain_available() {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::source_projection::SourceDiffProjection;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let (diff, before, after) = analysis(
@@ -891,7 +874,7 @@ async fn hiding_removals_keeps_the_context_of_surviving_method_edits() {
 
 #[tokio::test]
 async fn public_and_expanded_semantic_changes_retain_callback_context() {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "export class Store {\n  load() {\n    watch(async (value) => {\n      prepare();\n      prepare();\n      prepare();\n      prepare();\n      consume(value);\n    });\n  }\n}\n";
@@ -1428,7 +1411,7 @@ async fn alternating_gap_expansion_preserves_hunks_and_appends_only_compact_page
                     row.group_index,
                     row.old_coordinate().unwrap().line,
                     row.new_coordinate().unwrap().line,
-                    row.text.clone(),
+                    row.text.as_str().to_owned(),
                 ));
             }
             Ok(())
@@ -1495,7 +1478,7 @@ fn narrow_gap_controls_preserve_spacing_as_the_count_shrinks() {
 
 #[tokio::test]
 async fn declaration_gap_is_scoped_to_the_open_body_and_the_exact_comparison() {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = format!(
@@ -1586,7 +1569,7 @@ async fn full_gap_excludes_an_unrelated_declaration_between_edits() {
 
 #[tokio::test]
 async fn public_gaps_do_not_bridge_filtered_edits_or_unchanged_private_bodies() {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::source_projection::SourceDiffProjection;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = format!(
@@ -1801,8 +1784,8 @@ async fn structural_reflow_preserves_existing_properties_and_return() {
 async fn structural_destructuring_preserves_identifiers_in_the_result() {
     let old = "const tracking = new Map(approvals.map((entry) => [entry.warehouse, entry.trackingNumber]))\n";
     let new = "const tracking = new Map(approvals.map(({ warehouse, trackingNumber }) => [warehouse, trackingNumber]))\n";
-    let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-    let rows = forge_diff::structural::compare(&diff, 0, &before, &after, None).unwrap();
+    let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
+    let rows = diff.structural_rows(0, false).unwrap();
     let deleted: Vec<_> = rows[1]
         .inline
         .as_ref()
@@ -3021,8 +3004,8 @@ fn source_frame(
 
 #[tokio::test]
 async fn semantic_tree_assigns_nested_edits_once_and_keeps_local_bindings_in_function_details() {
-    use forge_diff::semantic_view::SourceComparison;
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::source_view::SourceViewCursor;
     let old = "import { item } from './old';\nexport class Store {\n  value() {\n    const count = 1;\n    function nested() { return 3; }\n    return count;\n  }\n  private hidden() { return 5; }\n}\n";
     let new = old
@@ -3111,8 +3094,8 @@ fn drain_source(cursor: &mut forge_diff_view::source_view::SourceViewCursor) -> 
 
 #[tokio::test]
 async fn source_visibility_keeps_public_bodies_imports_and_both_sides_of_visibility_transitions() {
-    use forge_diff::semantic_view::SourceComparison;
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::DiffVisibility;
     let old = "use crate::Old;\npub fn value() {\n    old_public();\n}\nfn hidden() {\n    old_private();\n}\n";
     let new = "use crate::New;\npub fn value() {\n    new_public();\n}\nfn hidden() {\n    new_private();\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
@@ -3207,37 +3190,55 @@ impl std::fmt::Display for Worker {
     assert_eq!(resolved("absent"), None);
 }
 
+async fn highlighted_pair(
+    language: SyntaxLanguage,
+    old: &str,
+    new: &str,
+) -> (Arc<SourceAnalysis>, HighlightedSource, HighlightedSource) {
+    let engine = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
+        workers: 1,
+        jobs: 2,
+    })));
+    let request = |text: &str| ParseRequest {
+        source: SourceVersion::new(text.as_bytes().to_vec(), Representation::Raw).unwrap(),
+        language,
+        priority: WorkPriority::Foreground,
+        deadline: None,
+    };
+    let before = engine.analyze(request(old)).await.unwrap();
+    let after = engine.analyze(request(new)).await.unwrap();
+    (engine, before, after)
+}
+
+/// Scoped edits must also work when the input supplies no declaration boundaries.
+async fn shared_hunk_analysis(
+    old: &str,
+    new: &str,
+) -> (AnalysisHandle, HighlightedSource, HighlightedSource) {
+    use forge_diff::{comparison::Input, engine::DiffEngine, source::PairId};
+    use forge_syntax::workers::WorkBudget;
+
+    let (_, before, after) = highlighted_pair(SyntaxLanguage::Rust, old, new).await;
+    let source = DocumentPair::Both(before.source(), after.source());
+    let diff = DiffEngine::analyze_inline(Input::Anchored(source, &[]), &WorkBudget::new(0, None))
+        .unwrap();
+    (diff.handle(PairId(0)).unwrap(), before, after)
+}
+
 async fn analysis(
     language: SyntaxLanguage,
     old: &str,
     new: &str,
 ) -> (AnalysisHandle, HighlightedSource, HighlightedSource) {
-    let source = SourcePair {
-        old: SourceVersion::new(old.as_bytes().to_vec(), Representation::Raw).unwrap(),
-        new: SourceVersion::new(new.as_bytes().to_vec(), Representation::Raw).unwrap(),
-    };
-    let engine = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
-        workers: 1,
-        jobs: 2,
-    })));
-    let mut syntax = Vec::new();
-    for source in [source.old.clone(), source.new.clone()] {
-        syntax.push(
-            engine
-                .analyze(ParseRequest {
-                    source,
-                    language,
-                    priority: WorkPriority::Foreground,
-                    deadline: None,
-                })
-                .await
-                .unwrap(),
-        );
-    }
-    let new = syntax.pop().unwrap();
-    let old = syntax.pop().unwrap();
+    let (engine, old, new) = highlighted_pair(language, old, new).await;
+    let source = DocumentPair::Both(old.source().clone(), new.source().clone());
+    let diff = forge_diff::engine::DiffEngine::new(
+        Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        engine.clone(), engine.pool(), 2,
+    );
     (
-        forge_diff::test_support::retain(compute_hunks(source)),
+        source.prepare(&diff, [Some(&old), Some(&new)])
+            .analyze_one(WorkPriority::Visible).await.unwrap(),
         old,
         new,
     )
@@ -3365,8 +3366,8 @@ async fn semantic_windows_merge_and_shared_boundaries_render_once_in_typescript_
             assert_eq!(cursor.context_label(1), Some(header));
             let rows = drain(&mut cursor, 1);
             assert_eq!(rows, drain(&mut make_cursor(), 256));
-            assert_eq!(rows.iter().filter(|row| row.text == header).count(), 1);
-            assert_eq!(rows.iter().filter(|row| row.text == "}").count(), 1);
+            assert_eq!(rows.iter().filter(|row| row.text.as_str() == header).count(), 1);
+            assert_eq!(rows.iter().filter(|row| row.text.as_str() == "}").count(), 1);
             for select in [
                 |row: &DisplayRow| row.old_coordinate(),
                 |row: &DisplayRow| row.new_coordinate(),

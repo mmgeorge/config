@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -17,7 +18,7 @@ use forge_buffer::{
     identity::{BlockId, DocumentId, DocumentRevision, TargetId},
     patch::{BufferPatch, BufferSnapshot},
 };
-use forge_diff::engine::{DiffEngine, DiffRequest};
+use forge_diff::engine::DiffEngine;
 use forge_diff_view::{projection::optional_syntax, source_filter::SourceFilters};
 use forge_git::{
     snapshot::LineStats,
@@ -429,7 +430,7 @@ impl StatusService {
         checkout: Option<&str>,
         file: u64,
         generation: u64,
-    ) -> Result<(PathBuf, forge_syntax::source::SourcePair)> {
+    ) -> Result<(PathBuf, DocumentPair<forge_syntax::source::SourceVersion>)> {
         let owner = self.get(id)?;
         let document = owner.lock().await;
         ensure!(
@@ -527,13 +528,7 @@ impl StatusService {
         // against their captured endpoints on the shared diff worker.
         let mut counts = Vec::with_capacity(partial.len());
         for (target, source) in partial {
-            let analysis = self
-                .diff
-                .compare(DiffRequest {
-                    matcher: forge_diff::engine::DiffMatcher::Lines,
-                    source,
-                    priority: WorkPriority::Visible,
-                })
+            let analysis = source.prepare(&self.diff, [None, None]).analyze_one(WorkPriority::Visible)
                 .await
                 .map_err(|error| crate::StatusError::external("count partial review", error))?;
             let lines = analysis.line_counts();
@@ -687,12 +682,12 @@ impl StatusService {
                     && filters.adds
                     && filters.deletes
                     && filters.modified
-                    && source.old.identity() != source.new.identity()
+                    && source.old().identity() != source.new_side().identity()
                 {
                     return Ok((false, None));
                 }
-                if source.old.bytes().is_empty() || source.new.bytes().is_empty() {
-                    let counts = forge_diff::raw::compute_counts(&source);
+                if source.old().bytes().is_empty() || source.new_side().bytes().is_empty() {
+                    let counts = forge_diff::compute_counts(&source);
                     counted.push((target, counts.added, counts.deleted));
                     if let Some(matches) =
                         filters.full_counts(options, counts.added, counts.deleted)
@@ -704,30 +699,24 @@ impl StatusService {
                 if diagnostic.is_some() {
                     return Ok((true, diagnostic));
                 }
-                let bytes = forge_diff::engine::reservation_bytes(&source);
+                let analysis = source.prepare(&self.diff, [old.as_ref(), new.as_ref()])
+                    .with_cache_policy(forge_diff::comparison::CachePolicy::Transient)
+                    .analyze_one(WorkPriority::Visible).await
+                    .map_err(|error| crate::StatusError::external("compare Status sources", error))?;
+                let bytes = analysis.retained_source_bytes() + analysis.retained_result_bytes();
                 let permit = self
-                    .diff
-                    .analysis_pool()
+                    .syntax.pool()
                     .reserve(
                         WorkPriority::Visible,
-                        WorkBudget::new(bytes.source + bytes.result, None),
+                        WorkBudget::new(bytes, None),
                     )
                     .map_err(|error| {
                         crate::StatusError::external("admit Status file filter", error)
                     })?;
                 let ticket = permit.ticket();
                 let (sender, receiver) = tokio::sync::oneshot::channel();
-                permit.submit(move |budget| {
+                permit.submit(move |_| {
                     let result = (|| {
-                        let analysis = forge_diff::engine::compare_transient(
-                            source,
-                            old.as_ref(),
-                            new.as_ref(),
-                            &budget,
-                        )
-                        .map_err(|error| {
-                            crate::StatusError::external("compare Status sources", error)
-                        })?;
                         Ok::<_, crate::StatusError>((
                             filters.matches(&analysis, old.as_ref(), new.as_ref(), options)?,
                             analysis.line_counts(),
@@ -1491,13 +1480,7 @@ impl StatusService {
             drop(document);
             for (id, record, section, _) in &missing {
                 let (source, _) = sources(&self.store, &repository, record, *section).await?;
-                let analysis = self
-                    .diff
-                    .compare(DiffRequest {
-                        matcher: forge_diff::engine::DiffMatcher::Lines,
-                        source,
-                        priority: WorkPriority::Visible,
-                    })
+                let analysis = source.prepare(&self.diff, [None, None]).analyze_one(WorkPriority::Visible)
                     .await
                     .map_err(|error| {
                         crate::StatusError::external("analyze discard selection", error)
@@ -1707,7 +1690,7 @@ impl StatusService {
         drop(document);
         if action.is_empty() {
             if private_path.is_empty()
-                && visibility == forge_diff::visibility::DiffVisibility::Public
+                && visibility == forge_diff::DiffVisibility::Public
             {
                 return Ok(StatusAction::Projection(None));
             }
@@ -2104,14 +2087,7 @@ impl StatusService {
             }
         };
         let (old_syntax, new_syntax, diagnostic) = self.source_syntax(record, &source).await;
-        let analysis = self
-            .diff
-            .compare_with_syntax(
-                source,
-                old_syntax.clone(),
-                new_syntax.clone(),
-                WorkPriority::Visible,
-            )
+        let analysis = source.prepare(&self.diff, [old_syntax.as_ref(), new_syntax.as_ref()]).analyze_one(WorkPriority::Visible)
             .await
             .map_err(|error| crate::StatusError::external("compare Status sources", error))?;
         ensure!(
@@ -2155,7 +2131,7 @@ impl StatusService {
     async fn source_syntax(
         &self,
         record: &forge_git::snapshot::PathRecord,
-        source: &forge_syntax::source::SourcePair,
+        source: &DocumentPair<forge_syntax::source::SourceVersion>,
     ) -> (
         Option<HighlightedSource>,
         Option<HighlightedSource>,
@@ -2168,7 +2144,7 @@ impl StatusService {
             optional_syntax(
                 &self.syntax,
                 ParseRequest {
-                    source: source.old.clone(),
+                    source: source.old().clone(),
                     language,
                     priority: WorkPriority::Visible,
                     deadline: None,
@@ -2177,7 +2153,7 @@ impl StatusService {
             optional_syntax(
                 &self.syntax,
                 ParseRequest {
-                    source: source.new.clone(),
+                    source: source.new_side().clone(),
                     language,
                     priority: WorkPriority::Visible,
                     deadline: None,

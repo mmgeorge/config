@@ -1,0 +1,16 @@
+7 7 ~ const horizonByService = { economy: [-9-]{+8+}, priority: [-6-]{+7+} }
+- 21 +       {+const reserve = slot.priorityReserve ?? 0+}
+- 22 +       {+if (reserve < 0 || reserve > slot.capacity) {+}
+- 23 +         {+throw new Error(`Invalid priority allotment for ${key}`)+}
+- 24 +       {+}+}
+32 36 ~       if (slot.date < today || slot.date > lastPickup[- || slot.booked >= slot.capacity-]) {
+- 51 +       {+const hoursUntilCutoff = (window.cutoff - now) / 3_600_000+}
+- 52 +       {+const remaining = slot.capacity - slot.booked+}
+- 53 +       {+const priorityReserve = request.service === "economy" && hoursUntilCutoff > 4+}
+- 54 +         {+? slot.priorityReserve ?? 0+}
+- 55 +         {+: 0+}
+- 56 +       {+const departures = remaining - priorityReserve+}
+- 57 +       {+if (departures <= 0) {+}
+- 58 +         {+continue+}
+- 59 +       {+}+}
+47 60 ~       available.push({ slot, warehouse, route{+, departures+} })

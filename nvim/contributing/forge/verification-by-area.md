@@ -6,6 +6,10 @@ Run Rust filters as `cargo nextest run --cargo-profile dev --locked -p <package>
 
 On Windows, run `resolution::tests::` in `forge-shell` to check the names submitted for PowerShell discovery and the handling of missing names. For the native check, run `cargo run --profile dev --locked -p forge-shell --example powershell_resolution` from `nvim/rust/forge` outside Harness. It uses the installed interpreter to resolve the percent alias, a module-qualified command and Git, and checks that unquoted format placeholders fail. The automated tests use a fixed command catalog so interpreter startup time cannot change the result.
 
+## Source comparison fixtures
+
+Use a behavior name under `forge-diff/tests/fixtures/<language>/`. Keep complete before and after declarations or files, independently authored `expected.diff` correspondence and `expected.rows` presentation. The shared `cases.json` maps the imported examples to their original path and Git ranges. Review both original files when updating expectations. Run the comparison suites in `forge-diff` and `forge-diff-view` and check staging separately in `forge-git-status`. The view suite checks one-row and normal pages.
+
 ## Summary
 
 | Area | Rust filters (`forge-harness` unless noted) | Editor fixtures |

@@ -1,0 +1,153 @@
+//! Cross-grammar roles and immutable successor analysis.
+use forge_syntax::profile::{Measurement, Outcome, ProfileSink};
+use forge_syntax::source::{Representation, SourceSide, SourceVersion};
+use forge_syntax::syntax::normalized::{Kind, Role};
+use forge_syntax::syntax::{ParseRequest, RenameReferences, SourceAnalysis, SyntaxLanguage};
+use forge_syntax::workers::{AnalysisPool, PoolLimits, WorkBudget, WorkPriority};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Events(Mutex<Vec<Measurement>>);
+
+impl ProfileSink for Events {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn record(&self, measurement: Measurement) {
+        self.0.lock().unwrap().push(measurement);
+    }
+}
+
+fn pool() -> AnalysisPool {
+    AnalysisPool::new(PoolLimits { workers: 1, jobs: 4 })
+}
+
+fn request(language: SyntaxLanguage, text: &str) -> ParseRequest {
+    ParseRequest {
+        source: SourceVersion::new(text.as_bytes().to_vec(), Representation::Raw).unwrap(),
+        language,
+        priority: WorkPriority::Foreground,
+        deadline: None,
+    }
+}
+
+#[tokio::test]
+async fn normalized_roles_preserve_ranges() {
+    let service = SourceAnalysis::new(Arc::new(pool()));
+    let budget = WorkBudget::new(0, None);
+    let ecma = "// café\nfunction run(x) { const y = send(x); return y; }";
+    for (language, text) in [
+        (SyntaxLanguage::Rust, "// café\nfn run(x: i32) { let y = send(x); return y; }"),
+        (SyntaxLanguage::Javascript, ecma),
+        (SyntaxLanguage::Typescript, ecma),
+        (SyntaxLanguage::Tsx, ecma),
+        (SyntaxLanguage::Lua, "-- café\nfunction run(x) local y = send(x) return y end"),
+    ] {
+        let root = service.parse(request(language, text)).await.unwrap();
+        let units = root.units(&budget).unwrap();
+        assert!(Arc::ptr_eq(&units, &root.units(&budget).unwrap()));
+        assert!(units.iter().any(|unit| unit.kind == Kind::Comment
+            && text[unit.bytes.clone()].contains("café")));
+        for (index, unit) in units.iter().enumerate() {
+            assert!(text.get(unit.bytes.clone()).is_some());
+            assert!(index < unit.subtree_end && unit.subtree_end <= units.len());
+            if let Some(parent) = unit.parent {
+                assert!(parent < index && index < units[parent].subtree_end);
+                assert!(units[parent].bytes.start <= unit.bytes.start);
+                assert!(unit.bytes.end <= units[parent].bytes.end);
+            }
+        }
+        let owner = |kind, name: &str| {
+            units.iter().position(|u| u.kind == kind
+                && u.subject.as_ref().is_some_and(|r| &text[r.clone()] == name))
+                .unwrap_or_else(|| panic!("missing {kind:?} in {language:?}: {units:?}"))
+        };
+        let function = owner(Kind::Function, "run");
+        let binding = owner(Kind::Binding, "y");
+        let call = owner(Kind::Call, "send");
+        assert!(binding > function && binding < units[function].subtree_end);
+        assert!(call > binding && call < units[binding].subtree_end);
+        for (role, name) in [(Role::Name, "run"), (Role::Target, "send"), (Role::Argument, "x")] {
+            assert!(units.iter().any(|u| u.role == role && &text[u.bytes.clone()] == name),
+                "missing {role:?} in {language:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn edited_tree_matches_fresh_root() {
+    let events = Arc::new(Events::default());
+    let service = SourceAnalysis::new(Arc::new(pool().with_profiler(events.clone())));
+    let budget = WorkBudget::new(0, None);
+    let input = |text| request(SyntaxLanguage::Rust, text);
+    let original = "fn café() {\r\n    send(\"π\");\r\n}\r\n";
+    let expanded = "fn café() {\r\n    send(\"ρ\");\r\n    send(\"東京\");\r\n}\r\n";
+    let reduced = "fn café() {\r\n    send(\"東\");\r\n}\r\n";
+    let mut previous = service.parse(input(original)).await.unwrap();
+    for text in [expanded, reduced] {
+        let old = previous.units(&budget).unwrap();
+        let original_units = old.to_vec();
+        let next = service.update(previous.clone(), input(text)).await.unwrap();
+        let actual = service.analyze(input(text)).await.unwrap();
+        let fresh = SourceAnalysis::new(Arc::new(pool())).analyze(input(text)).await.unwrap();
+        assert_eq!(actual.units(&budget).unwrap(), fresh.units(&budget).unwrap());
+        assert_eq!(actual.declarations(), fresh.declarations());
+        let spans = |source: &forge_syntax::syntax::HighlightedSource| {
+            source.captures().iter().map(|c| (c.name.clone(), c.range, c.priority))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans(&actual), spans(&fresh));
+        assert!(Arc::ptr_eq(&next, &actual.into_root()));
+        assert_eq!(previous.units(&budget).unwrap().as_ref(), original_units.as_slice());
+        previous = next;
+    }
+    let events = events.0.lock().unwrap();
+    assert_eq!(events.iter().filter(|e| e.phase == "syntax.parse").count(), 1);
+    assert_eq!(events.iter().filter(|e| e.phase == "syntax.reparse"
+        && e.outcome == Outcome::Incremental).count(), 2);
+    assert!(events.iter().any(|e| e.phase == "syntax.cache.parse" && e.outcome == Outcome::Hit));
+}
+
+#[tokio::test]
+async fn cached_rename_scopes_respect_the_selected_owner() {
+    let events = Arc::new(Events::default());
+    let service = SourceAnalysis::new(Arc::new(pool().with_profiler(events.clone())));
+    let mut budget = WorkBudget::new(0, None);
+    budget.profile = service.profile();
+    let before = "fn a() { let old = 1; send(old); }\nfn b() { let old = 2; send(old); }\n";
+    let after = before.replace("old", "new");
+    let left = service.parse(request(SyntaxLanguage::Rust, before)).await.unwrap();
+    let right = service.parse(request(SyntaxLanguage::Rust, &after)).await.unwrap();
+    let split = before.find("fn b").unwrap();
+    for (row, owner) in [(0, 0..split), (1, split..before.len())] {
+        let references = RenameReferences::between(&left, &right, &[owner], &budget).unwrap();
+        for side in [SourceSide::Old, SourceSide::New] {
+            let uses = references.line(side, row);
+            assert_eq!(uses.len(), 1);
+            assert!(references.line(side, 1 - row).is_empty());
+            let text = if side == SourceSide::Old { before } else { &after };
+            let line = text.lines().nth(row).unwrap();
+            assert_eq!(uses[0].columns.start, line.find("send(").unwrap() + 5);
+        }
+    }
+    let events = events.0.lock().unwrap();
+    assert_eq!(events.iter().filter(|e| e.phase == "syntax.symbols").count(), 2);
+    assert_eq!(events.iter().filter(|e| e.phase == "syntax.references").count(), 2);
+}
+
+#[tokio::test]
+async fn unsupported_syntax_retains_text() {
+    let service = SourceAnalysis::new(Arc::new(pool()));
+    let budget = WorkBudget::new(0, None);
+    let text = "# π\r\nunstructured text\r\n";
+    let plain = service.parse(request(SyntaxLanguage::Markdown, text)).await.unwrap();
+    assert!(plain.units(&budget).unwrap().is_empty());
+    assert_eq!(plain.source().text(), text);
+    let damaged = "function ok() {}\nconst missing = ;\n";
+    let root = service.parse(request(SyntaxLanguage::Typescript, damaged)).await.unwrap();
+    let units = root.units(&budget).unwrap();
+    assert!(units.iter().any(|u| u.kind == Kind::Unknown));
+    assert!(units.iter().any(|u| u.kind == Kind::Function));
+    assert_eq!(root.source().text(), damaged);
+}

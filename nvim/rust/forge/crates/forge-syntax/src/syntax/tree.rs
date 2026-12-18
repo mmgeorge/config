@@ -1,7 +1,9 @@
 use once_cell::sync::OnceCell;
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use tree_sitter::{ParseOptions, Parser, Range, Tree};
+use tree_sitter::{InputEdit, ParseOptions, Parser, Point, Range, Tree};
+
+use crate::profile::Outcome;
 
 use crate::source::{SourceIdentity, SourceVersion};
 use crate::workers::WorkBudget;
@@ -11,6 +13,9 @@ use super::{SyntaxError, SyntaxLanguage};
 
 /// Immutable full-document parse and its successful projections.
 pub struct ParsedSource {
+    normalized: OnceCell<Arc<[super::normalized::Unit]>>,
+    pub(super) references: OnceCell<Arc<[super::normalized::Reference]>>,
+    pub(super) scopes: OnceCell<Box<[super::rename::ScopeRecord]>>,
     pub(super) projections: Arc<super::projections::Projections>,
     source: SourceVersion,
     language: SyntaxLanguage,
@@ -29,6 +34,27 @@ pub struct ParsedSource {
 }
 
 impl ParsedSource {
+    /// Query semantic units once per successful full-document analysis.
+    pub fn units(
+        &self,
+        budget: &WorkBudget,
+    ) -> Result<Arc<[super::normalized::Unit]>, SyntaxError> {
+        budget.check().map_err(stop_error)?;
+        let timer = budget.profile.measure("syntax.cache.units");
+        let mut status = if self.normalized.get().is_some() {
+            Outcome::Hit
+        } else {
+            Outcome::Joined
+        };
+        let units = self.normalized.get_or_try_init(|| {
+            status = Outcome::Completed;
+            super::normalized::collect(self, budget)
+        })?;
+        budget.check().map_err(stop_error)?;
+        timer.finish(status, units.len(), 0);
+        Ok(Arc::clone(units))
+    }
+
     /// Parse directly for a standalone caller without a runtime.
     pub fn standalone(
         source: SourceVersion,
@@ -40,6 +66,8 @@ impl ParsedSource {
 
     pub(super) fn account(&self, usage: &mut super::SyntaxUsage) {
         usage.root_trees += 1;
+        usage.normalized_units += self.normalized.get().map_or(0, |units| units.len());
+        usage.references += self.references.get().map_or(0, |uses| uses.len());
         usage.outlines += usize::from(self.outline.get().is_some());
         usage.highlights += usize::from(self.highlights.get().is_some());
         usage.signatures += usize::from(self.signatures.get().is_some());
@@ -48,7 +76,7 @@ impl ParsedSource {
         usage.protected_ranges += usize::from(self.protected.get().is_some());
         self.projections.account(usage);
         if let Some(highlights) = self.highlights.get() {
-            usage.injected_trees += highlights.tree.len().saturating_sub(1);
+            usage.injected_trees += highlights.tree.len();
             usage.captures += highlights.capture.len();
         }
         usage.declaration_indexes += usize::from(self.projections.index.get().is_some());
@@ -117,6 +145,9 @@ fn from_tree(source: SourceVersion, language: SyntaxLanguage, tree: Tree) -> Par
         )
         .collect();
     ParsedSource {
+        normalized: OnceCell::new(),
+        references: OnceCell::new(),
+        scopes: OnceCell::new(),
         projections: Arc::default(),
         projection: Default::default(),
         protected: OnceCell::new(),
@@ -142,6 +173,67 @@ pub(super) fn parse_tree(
     included: &[Range],
     budget: &WorkBudget,
 ) -> Result<Tree, SyntaxError> {
+    parse_native(source, language, included, None, budget)
+}
+
+/// Compute a single contiguous edit and apply it only to a private tree.
+pub(super) fn reparse(
+    previous: &ParsedSource,
+    source: SourceVersion,
+    budget: &WorkBudget,
+) -> Result<ParsedSource, SyntaxError> {
+    budget.check().map_err(stop_error)?;
+    let timer = budget.profile.measure("syntax.edit");
+    let before = previous.source().text();
+    let after = source.text();
+    let start = crate::source::common_prefix_bytes(before, after);
+    budget.check().map_err(stop_error)?;
+    let suffix = crate::source::common_suffix_bytes(&before[start..], &after[start..]);
+    let end = before.len() - suffix;
+    let new_end = after.len() - suffix;
+    let point = |offset| {
+        let row = previous.line.partition_point(|&line| line <= offset) - 1;
+        Point::new(row, offset - previous.line[row])
+    };
+    let start_position = point(start);
+    let inserted = &after[start..new_end];
+    let new_end_position = match inserted.rfind('\n') {
+        Some(last) => Point::new(
+            start_position.row + inserted.bytes().filter(|&b| b == b'\n').count(),
+            inserted.len() - last - 1,
+        ),
+        None => Point::new(start_position.row, start_position.column + inserted.len()),
+    };
+    let mut edited = previous.tree.clone();
+    edited.edit(&InputEdit {
+        start_byte: start,
+        old_end_byte: end,
+        new_end_byte: new_end,
+        start_position,
+        old_end_position: point(end),
+        new_end_position,
+    });
+    timer.finish(Outcome::Completed, 1, end - start + inserted.len());
+    budget.check().map_err(stop_error)?;
+    let tree = parse_native(&source, previous.language, &[], Some(&edited), budget)?;
+    budget.check().map_err(stop_error)?;
+    Ok(from_tree(source, previous.language, tree))
+}
+
+fn parse_native(
+    source: &SourceVersion,
+    language: SyntaxLanguage,
+    included: &[Range],
+    previous: Option<&Tree>,
+    budget: &WorkBudget,
+) -> Result<Tree, SyntaxError> {
+    let timer = budget.profile.measure(if previous.is_some() {
+        "syntax.reparse"
+    } else if included.is_empty() {
+        "syntax.parse"
+    } else {
+        "syntax.embedded"
+    });
     let mut parser = Parser::new();
     parser
         .set_language(&language.grammar())
@@ -160,7 +252,7 @@ pub(super) fn parse_tree(
     let tree = parser
         .parse_with_options(
             &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
-            None,
+            previous,
             Some(ParseOptions::new().progress_callback(&mut progress)),
         )
         .ok_or_else(|| {
@@ -170,6 +262,18 @@ pub(super) fn parse_tree(
                 .map(stop_error)
                 .unwrap_or(SyntaxError::WorkerFailed)
         })?;
+    if budget.profile.enabled() {
+        let bytes = if included.is_empty() {
+            bytes.len()
+        } else {
+            included.iter().map(|range| range.end_byte - range.start_byte).sum()
+        };
+        timer.finish(
+            if previous.is_some() { Outcome::Incremental } else { Outcome::Completed },
+            tree.root_node().descendant_count(),
+            bytes,
+        );
+    }
     Ok(tree)
 }
 

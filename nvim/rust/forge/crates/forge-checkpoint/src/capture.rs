@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use crate::error::{Context, Result};
 use crate::objects::ObjectStore;
 use std::collections::BTreeMap;
@@ -6,14 +7,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use forge_diff::engine::{DiffEngine, DiffRequest};
-use forge_diff::unified::{write_file_header, write_unified};
+use forge_diff::engine::DiffEngine;
+use forge_diff::{write_file_header, write_unified};
 use forge_git::coordinator::AdmissionGuard;
 use forge_git::mutation::{MutationScope, OperationCompletion, OperationId};
 use forge_git::read_pool::{BlockingReadPool, ReadCancellation};
 use forge_git::repository::RepositoryState;
 use forge_git::store::RepositoryStore;
-use forge_syntax::source::{Representation, SourceError, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceError, SourceVersion};
 use forge_syntax::workers::WorkPriority;
 
 use super::manifest::ResolvedFile;
@@ -676,10 +677,10 @@ pub fn text_patch(
         Some((_, content)) => SourceVersion::from_shared(content, Representation::Raw),
         None => Ok(SourceVersion::empty(Representation::Raw)),
     };
-    let diff = forge_diff::raw::compute_hunks(SourcePair {
-        old: version(before)?,
-        new: version(after)?,
-    });
+    let diff = DocumentPair::Both(
+        version(before)?,
+        version(after)?,
+    ).exact();
     write_unified(&diff, &old, &new, 3, &mut output)?;
     Ok(String::from_utf8(output)?)
 }
@@ -760,12 +761,7 @@ async fn checkpoint_diff_matching(
                 continue;
             }
         };
-        let diff = engine
-            .compare(DiffRequest {
-                matcher: forge_diff::engine::DiffMatcher::Lines,
-                source: pair,
-                priority: WorkPriority::Foreground,
-            })
+        let diff = pair.prepare(&engine, [None, None]).analyze_one(WorkPriority::Foreground)
             .await
             .map_err(|error| {
                 crate::CheckpointError::external("compare checkpoint sources", error)
@@ -778,7 +774,7 @@ async fn checkpoint_diff_matching(
 #[derive(Debug)]
 enum CheckpointSource {
     IdenticalBytes,
-    Text(SourcePair),
+    Text(DocumentPair<forge_syntax::source::SourceVersion>),
     Binary,
     UnsupportedEncoding,
 }
@@ -817,7 +813,7 @@ async fn checkpoint_source(
                 cancellation.check()?;
                 let new = SourceVersion::new(after_content, Representation::Raw);
                 match (old, new) {
-                    (Ok(old), Ok(new)) => Ok(CheckpointSource::Text(SourcePair { old, new })),
+                    (Ok(old), Ok(new)) => Ok(CheckpointSource::Text(DocumentPair::Both( old, new ))),
                     (Err(SourceError::Binary), _) | (_, Err(SourceError::Binary)) => {
                         Ok(CheckpointSource::Binary)
                     }

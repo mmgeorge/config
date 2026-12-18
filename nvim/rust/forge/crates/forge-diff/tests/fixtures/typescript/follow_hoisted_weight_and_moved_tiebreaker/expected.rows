@@ -1,0 +1,11 @@
+- 19 +   {+departures: number+}
+- 41 +       {+|| right.departures - left.departures+}
+39 42 =       || left.route.mileage - right.route.mileage
+103 91 =     const requiredWeight = lines.reduce((total, { line, product }) => total + line.quantity * product.weight, 0)
+90 93 ~       const direct = {+primary.slot.parcelWeight >= requiredWeight+}
+- 94 ~         {+?+} new ParcelPacking([primary]).pack(lines)
+- 95 +         {+: undefined+}
+211 - -     [-const supported = Math.min(stock, weightLimit)-]
+212 215 ~     if ([-supported-]{+stock+} <= 0{+ || weightLimit <= 0+}) {
+216 219 ~       return Math.min([-supported-]{+stock, weightLimit+}, parcel.chilledLeft)
+218 221 ~     return [-supported-]{+Math.min(stock, weightLimit)+}

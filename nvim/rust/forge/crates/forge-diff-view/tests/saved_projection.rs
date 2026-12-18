@@ -1,15 +1,15 @@
+use forge_diff::source::DocumentPair;
 use std::sync::Arc;
 
-use forge_diff::display::ChunkLimits;
-use forge_diff::raw::compute_hunks;
+use forge_diff::ChunkLimits;
 use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
-use forge_diff::visibility::DiffVisibility;
+use forge_diff::DiffVisibility;
 use forge_diff_view::saved_projection::{
     SavedDiffProjection, SavedDiffProjectionError, SavedDiffTarget, SavedPatchPresentation,
 };
 use forge_diff_view::source_projection::SourceDiffProjection;
 use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::{AnalysisPool, PoolLimits, WorkPriority};
 
@@ -243,7 +243,7 @@ async fn analyzed_projection() -> SavedDiffProjection {
     assert!(model.pending_source(&key).is_some());
     let syntax = syntax_service();
     let mut parsed = Vec::new();
-    for source in [source.old.clone(), source.new.clone()] {
+    for source in [source.old().clone(), source.new_side().clone()] {
         parsed.push(
             syntax
                 .analyze(ParseRequest {
@@ -262,7 +262,7 @@ async fn analyzed_projection() -> SavedDiffProjection {
         .install(
             &key,
             SourceDiffProjection::new(
-                forge_diff::test_support::retain(compute_hunks(source)),
+                forge_diff::test_support::retain(source.exact()),
                 Some(before),
                 Some(after),
                 Default::default(),
@@ -387,14 +387,14 @@ async fn saved_projection_retains_expansion_across_visibility_and_presentation_c
     assert!(!model.render("test").unwrap().block[0].metadata.section[0].open);
 }
 
-fn pair(before: &str, after: &str) -> SourcePair {
-    SourcePair {
-        old: SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
-        new: SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
-    }
+fn pair(before: &str, after: &str) -> DocumentPair<forge_syntax::source::SourceVersion> {
+    DocumentPair::Both(
+        SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
+        SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
+    )
 }
 
-fn captured(text: String, source: SourcePair) -> SavedDiffSource {
+fn captured(text: String, source: DocumentPair<forge_syntax::source::SourceVersion>) -> SavedDiffSource {
     SavedDiffSource {
         text: Arc::new(text),
         file: vec![SavedFileSource {

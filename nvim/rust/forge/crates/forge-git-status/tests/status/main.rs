@@ -598,8 +598,11 @@ async fn fixture() -> (
 
 fn status_service() -> (StatusService, Arc<RepositoryStore>, Arc<GitWriteService>) {
     let store = Arc::new(RepositoryStore::default());
-    let diff = DiffEngine::with_cache(Arc::clone(&store.analysis), 4);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let pool = Arc::new(forge_syntax::workers::AnalysisPool::new(
+        forge_syntax::workers::PoolLimits { workers: 4, jobs: 4 },
+    ));
+    let syntax = SourceAnalysis::new(pool.clone());
+    let diff = DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), pool, 4);
     let writer = Arc::new(GitWriteService::new(Arc::clone(&store)));
     let service = StatusService::new(
         Arc::clone(&store),
@@ -1681,6 +1684,193 @@ async fn status_gap_rejects_stale_requests_and_expands_from_both_ends() {
 }
 
 #[tokio::test]
+async fn plain_text_value_edit_has_one_combined_target() {
+    use forge_git::test_support::{git, stage_and_commit};
+    use forge_git_status::StatusSelection;
+
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let original = include_bytes!("../../../forge-diff/tests/fixtures/text/changed_value/before.txt");
+    let revised = include_bytes!("../../../forge-diff/tests/fixtures/text/changed_value/after.txt");
+    fs::write(root.join("sample.txt"), original).unwrap();
+    stage_and_commit(root, &["sample.txt"], "before");
+    fs::write(root.join("sample.txt"), revised).unwrap();
+    let snapshot = service
+        .open(DocumentId("paired".into()), root.to_owned())
+        .await
+        .unwrap();
+    let loaded = service
+        .demand(input(&snapshot, "sample.txt", 1, "demand"))
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let record = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged));
+    let changed: Vec<_> = loaded.block.iter().filter(|row| {
+        row.metadata.gutter.iter().any(|g| g.chunk.iter().any(|chunk| chunk.text == "~"))
+    }).collect();
+    assert_eq!(changed.len(), 1);
+    let combined = changed[0];
+    assert_eq!(combined.text.row(0), Some("color = green"));
+    assert!(!rows(&loaded).contains(&"color = blue"));
+    let anchor = combined.metadata.source_anchor.as_ref().unwrap();
+    assert_eq!((&anchor.before, &anchor.after), (&Some(1..2), &Some(1..2)));
+    let position = TextPosition { row: 0, column: 0 };
+    let original_target = combined.target_at(position).unwrap();
+    assert_eq!(combined.metadata.replacement_target.as_ref(), Some(&combined.id));
+    service.source_section(captured(
+        &snapshot,
+        body_location(record, &loaded, combined, 0),
+        2,
+        "toggle_replacement",
+    )).await.unwrap();
+
+    let split = body(&service, &snapshot, record).await;
+    let pair = split.block.windows(2).find(|pair| {
+        pair[0].text.row(0) == Some("color = blue")
+            && pair[1].text.row(0) == Some("color = green")
+    }).expect("old and new rows in source order");
+    assert_eq!(pair[1].id, combined.id);
+    for row in pair {
+        assert_eq!(row.metadata.replacement_target.as_ref(), Some(&combined.id));
+        assert_eq!(row.target_at(position), Some(original_target));
+    }
+    service.source_section(captured(
+        &snapshot,
+        body_location(record, &split, &pair[1], 0),
+        3,
+        "toggle_replacement",
+    )).await.unwrap();
+    let restored = body(&service, &snapshot, record).await;
+    assert_eq!(rows(&restored), rows(&loaded));
+    let row = restored.block.iter().find(|row| row.id == combined.id).unwrap();
+    assert_eq!(row.target_at(position), Some(original_target));
+    assert_eq!(row.metadata.source_anchor.as_ref(), Some(anchor));
+    assert_eq!(git(root, &["show", ":sample.txt"]), original.as_slice());
+    let target = vec![body_location(record, &restored, row, 0)];
+    let command = captured(&snapshot, target[0].clone(), 4, "stage");
+    let forge_git_status::StatusAction::Accepted(_, ticket) = service
+        .act(command, Some(StatusSelection { target }))
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted selection")
+    };
+    ticket.finish().await.unwrap();
+    assert_eq!(git(root, &["show", ":sample.txt"]), revised.as_slice());
+}
+
+#[tokio::test]
+async fn selecting_displaced_edits_preserves_neighbors() {
+    use forge_git::test_support::git;
+    use forge_git_status::{StatusAction, StatusSelection};
+
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    let path = root.join("prepare.ts");
+    let steps = (1..=10)
+        .map(|number| format!("  prepareStep({number})\n"))
+        .collect::<String>();
+    let old = "  const fee = amount * 2";
+    let new = "  const fee = amount * 30";
+    let before = format!(
+        "export function prepare(amount: number) {{\n{old}\n{steps}  return fee\n}}\n"
+    );
+    let moved = format!(
+        "export function prepare(amount: number) {{\n{steps}{new}\n  return fee\n}}\n"
+    );
+    // Both endpoints share their display groups with edits outside the selected move.
+    let worktree = moved
+        .replace("prepareStep(2)", "prepareStep(200)")
+        .replace("prepareStep(9)", "prepareStep(900)");
+    fs::write(&path, &before).unwrap();
+    stage_and_commit(root, &["prepare.ts"], "before moving fee calculation");
+    fs::write(&path, &worktree).unwrap();
+    let id = DocumentId("displaced-edits".into());
+    service.open_with_view(
+        id.clone(),
+        root.to_owned(),
+        forge_diff_view::view::DiffViewOptions {
+            tree_sitter_diff: true,
+            ..Default::default()
+        },
+    ).await.unwrap();
+
+    let mut sequence = 0;
+    for (action, section, expected) in [
+        ("stage", StatusSection::Unstaged, &moved),
+        ("unstage", StatusSection::Staged, &before),
+    ] {
+        let snapshot = service.snapshot(&id).await.unwrap();
+        let record = file(&snapshot, "prepare.ts", Some(section));
+        sequence += 1;
+        service.demand(captured(
+            &snapshot,
+            StatusLocation::File { id: record.id },
+            sequence,
+            "demand",
+        )).await.unwrap();
+        let mut loaded = body(&service, &snapshot, record).await;
+        // A combined move exposes both raw endpoints when split.
+        if let Some(combined) = loaded.block.iter().find(|block| {
+            block.text.row(0) == Some(new) && block.metadata.replacement_target.is_some()
+        }) {
+            sequence += 1;
+            service.source_section(captured(
+                &snapshot,
+                body_location(record, &loaded, combined, 0),
+                sequence,
+                "toggle_replacement",
+            )).await.unwrap();
+            loaded = body(&service, &snapshot, record).await;
+        }
+        let endpoint = |text: &str| {
+            let block = loaded.block.iter().find(|block| block.text.row(0) == Some(text))
+                .unwrap_or_else(|| panic!("missing {text} in {:?}", rows(&loaded)));
+            body_location(record, &loaded, block, 0)
+        };
+        let removed = endpoint(old);
+        let added = endpoint(new);
+        let StatusLocation::Body { target: Some(left), .. } = &removed else {
+            panic!("missing raw removal target")
+        };
+        let StatusLocation::Body { target: Some(right), .. } = &added else {
+            panic!("missing raw addition target")
+        };
+        assert_ne!(left, right);
+
+        if action == "stage" {
+            let mut stale = added.clone();
+            let mut mismatched = added.clone();
+            if let StatusLocation::Body { generation, .. } = &mut stale {
+                *generation += 1;
+            }
+            if let StatusLocation::Body { target, .. } = &mut mismatched {
+                *target = Some(left.clone());
+            }
+            for unsafe_endpoint in [stale, mismatched] {
+                sequence += 1;
+                let selection = StatusSelection { target: vec![removed.clone(), unsafe_endpoint] };
+                let command = captured(&snapshot, removed.clone(), sequence, action);
+                assert!(service.act(command, Some(selection)).await.is_err());
+                assert_eq!(git(root, &["show", ":prepare.ts"]), before.as_bytes());
+            }
+        }
+        sequence += 1;
+        let command = captured(&snapshot, removed.clone(), sequence, action);
+        let selection = StatusSelection { target: vec![removed, added] };
+        let StatusAction::Accepted(_, ticket) = service.act(command, Some(selection)).await.unwrap()
+        else {
+            panic!("expected {action} to accept both raw edits")
+        };
+        ticket.finish().await.unwrap();
+        assert_eq!(git(root, &["show", ":prepare.ts"]), expected.as_bytes());
+        assert_eq!(git(root, &["show", ":sample.txt"]), b"old\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), worktree);
+    }
+}
+
+#[tokio::test]
 async fn paired_rows_stage_only_the_selected_modification() {
     use forge_git::test_support::{git, stage_and_commit};
     use forge_git_status::StatusSelection;
@@ -2557,7 +2747,7 @@ async fn semantic_status_fixture(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixture() {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::view::DiffPresentation;
     let (directory, service, initial, _, _) = semantic_status_fixture(false).await;
     let revision = head_commit(directory.path()).to_string();
@@ -2698,7 +2888,7 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn comparison_inherits_semantic_visibility_from_status() {
-    use forge_diff::visibility::DiffVisibility;
+    use forge_diff::DiffVisibility;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let (directory, service, _, _, _) = semantic_status_fixture(false).await;
     let options = DiffViewOptions {

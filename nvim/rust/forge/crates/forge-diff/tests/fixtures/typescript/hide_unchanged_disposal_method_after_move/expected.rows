@@ -1,0 +1,2 @@
+133 133 ~     for (const { warehouse, slot, route{+, departures+} } of this.schedule.candidates(this.warehouse, request, now)) {
+144 - -       [-const departures = slot.capacity - slot.booked-]

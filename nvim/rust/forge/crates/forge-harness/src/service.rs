@@ -1169,6 +1169,7 @@ impl SessionRuntime {
             let providers = self.source.clone();
             let repositories = Arc::clone(&self.repositories);
             let diff = Arc::clone(&self.diff);
+            let syntax = Arc::clone(&self.syntax);
             let check_commands = self.check_commands.clone();
             tokio::task::spawn_blocking(move || {
                 BrokerRuntime::initialize(
@@ -1177,6 +1178,7 @@ impl SessionRuntime {
                     workspace_kind,
                     repositories,
                     diff,
+                    syntax,
                     check_commands,
                 )
             })

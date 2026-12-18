@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::line_matching::{LinePair, match_lines};
+use crate::line_matching::LinePair;
 use crate::raw::RawDiff;
 use imara_diff::{Algorithm, Diff, InternedInput};
 
@@ -41,7 +41,7 @@ pub struct InlineRemoval {
     /// Reflow may put a deletion on a row with no one-to-one counterpart.
     pub old_line: Option<usize>,
     pub old_column: usize,
-    pub text: String,
+    pub text: forge_syntax::source::SourceText,
 }
 
 /// One source row's partner and character ranges. A partner can exist without spans.
@@ -68,7 +68,23 @@ pub struct Replacement {
     pub pairs: Vec<LinePair>,
     /// Character diff for both sides, or the run's fallback reason.
     pub emphasis: IntralineResult,
-    pub(crate) removal: Vec<Vec<InlineRemoval>>,
+    pub removal: Vec<Vec<InlineRemoval>>,
+}
+
+impl LineComparison {
+    pub const SPAN_LIMIT: usize = 256;
+}
+
+impl crate::engine::DiffEngine {
+    /// Compare borrowed runs without adding synthetic line endings to the input budget.
+    pub fn fragment_emphasis(old: &[&str], new: &[&str]) -> IntralineResult {
+        compare_replacement(Default::default(), old, new).emphasis
+    }
+
+    /// A declaration anchor already proves identity. Only the proposed text is visible.
+    pub fn paired_emphasis(old: &str, new: &str) -> Result<Vec<Range<usize>>, FallbackReason> {
+        proposed_emphasis(Default::default(), old, new)
+    }
 }
 
 impl Default for IntralinePolicy {
@@ -76,7 +92,7 @@ impl Default for IntralinePolicy {
         Self {
             line_pairs: 64,
             input_bytes: 16 * 1024,
-            output_spans: 256,
+            output_spans: LineComparison::SPAN_LIMIT,
         }
     }
 }
@@ -109,44 +125,15 @@ impl IntralinePolicy {
     }
 }
 
-/// Match one raw hunk without character indexing or display pagination.
-/// Apply the same byte and line limits as source rendering, including terminators.
-pub fn hunk_pairs(diff: &RawDiff, index: usize) -> Vec<LinePair> {
-    source_hunk_pairs(diff, index, None)
-}
-
-/// Get the same line partners used by the inline presenter without computing emphasis.
-pub fn source_hunk_pairs(
-    diff: &RawDiff,
-    index: usize,
-    syntax: Option<[&forge_syntax::syntax::HighlightedSource; 2]>,
-) -> Vec<LinePair> {
-    let policy = IntralinePolicy::default();
-    let Ok((old, new)) = hunk_lines(diff, index, policy) else {
-        return Vec::new();
-    };
-    source_pairs(policy, diff, index, &old, &new, syntax).unwrap_or_default()
-}
-
-/// Compare an entire source hunk once, before the cursor splits its rows across pages.
-pub(crate) fn compare_hunk(diff: &RawDiff, index: usize, syntax: Option<&[forge_syntax::syntax::HighlightedSource; 2]>) -> Replacement {
-    let policy = IntralinePolicy::default();
-    hunk_lines(diff, index, policy)
-        .and_then(|(old, new)| {
-            let pairs = source_pairs(policy, diff, index, &old, &new, syntax.map(|pair| [&pair[0], &pair[1]]))?;
-            Ok(emphasized_pairs(policy, &old, &new, pairs))
-        })
-        .unwrap_or_else(|reason| Replacement {
-            removal: Vec::new(), pairs: Vec::new(), emphasis: IntralineResult::LineStyle(reason),
-        })
-}
-
-fn source_pairs(
+pub(crate) fn source_pairs(
     policy: IntralinePolicy, diff: &RawDiff, index: usize, old: &[&str], new: &[&str],
-    syntax: Option<[&forge_syntax::syntax::HighlightedSource; 2]>,
+    syntax: Option<[&forge_syntax::syntax::ParsedSource; 2]>,
+    profile: &forge_syntax::profile::Profile,
 ) -> Result<Vec<LinePair>, FallbackReason> {
     let hunk = &diff.hunks()[index];
-    let mut pairs = match_lines(policy, old, new)?;
+    policy.validate(old, new)?;
+    let mut pairs = crate::matching::line::passes::resolve(old, new, profile);
+    pairs.retain(|pair| old[pair.old] != new[pair.new]);
     if let Some([before, after]) = syntax {
         let mut candidates = Vec::new();
         for (reverse, named, bare, fields, values, names, originals) in [
@@ -188,7 +175,11 @@ fn source_pairs(
             let partner = if let Some(h) = diff.hunks().get(open_index).filter(|h| h.old_lines.contains(&open)) {
                 // Openers can belong to a different raw hunk. Only use its text
                 // alignment here, never recursively infer another closer.
-                let matched = opener_pairs.entry(open_index).or_insert_with(|| hunk_pairs(diff, open_index));
+                let matched = opener_pairs.entry(open_index).or_insert_with(|| {
+                    hunk_lines(diff, open_index, policy)
+                        .and_then(|(a, b)| crate::matching::line::align(&a, &b, policy))
+                        .unwrap_or_default()
+                });
                 matched.iter().find(|p| p.old == open - h.old_lines.start).map(|p| h.new_lines.start + p.new)
             } else {
                 Some(diff.opposite_line(open, forge_syntax::source::SourceSide::Old))
@@ -226,7 +217,7 @@ fn insert_ordered(pairs: &mut Vec<LinePair>, candidate: LinePair) {
 ///
 /// Each replacement uses the same admission limits as raw diffs. Unpaired or over-budget runs
 /// retain line backgrounds with empty emphasis ranges. Returned indices match the source rows.
-pub fn patch_emphasis(
+pub(crate) fn patch_emphasis(
     policy: IntralinePolicy,
     rows: &[crate::patch::PatchRow<'_>],
 ) -> Vec<LineComparison> {
@@ -286,25 +277,25 @@ pub fn patch_emphasis(
 }
 
 /// Match both sides and discard only the spans if the character diff exceeds its budget.
-pub fn compare_replacement(policy: IntralinePolicy, old: &[&str], new: &[&str]) -> Replacement {
-    match match_lines(policy, old, new) {
-        Ok(pairs) => emphasized_pairs(policy, old, new, pairs),
-        Err(reason) => Replacement {
-            removal: Vec::new(),
-            pairs: Vec::new(),
-            emphasis: IntralineResult::LineStyle(reason),
-        },
-    }
+fn compare_replacement(policy: IntralinePolicy, old: &[&str], new: &[&str]) -> Replacement {
+    crate::comparison::pipeline::fragments(old, new, policy)
 }
 
-fn emphasized_pairs(policy: IntralinePolicy, old: &[&str], new: &[&str], pairs: Vec<LinePair>) -> Replacement {
-    let mut removal = vec![Vec::new(); new.len()];
-    let emphasis = emphasize(policy, old, new, &pairs, &mut removal);
+pub(crate) fn emphasized_pairs(
+    policy: IntralinePolicy,
+    source: Option<&forge_syntax::source::SourceVersion>,
+    old: &[&str],
+    new: &[&str],
+    pairs: Vec<LinePair>,
+) -> Replacement {
+    let mut removal = source.map_or_else(Vec::new, |_| vec![Vec::new(); new.len()]);
+    let emphasis = emphasize(policy, source, old, new, &pairs, &mut removal);
     Replacement { emphasis, pairs, removal }
 }
 
 fn emphasize(
     policy: IntralinePolicy,
+    source: Option<&forge_syntax::source::SourceVersion>,
     old: &[&str],
     new: &[&str],
     pairs: &[LinePair],
@@ -320,7 +311,7 @@ fn emphasize(
             &mut remaining,
             &mut removed[pair.old],
             &mut added[pair.new],
-            Some(&mut removal[pair.new]),
+            source.map(|snapshot| (snapshot, &mut removal[pair.new])),
         ) {
             return IntralineResult::LineStyle(reason);
         }
@@ -333,7 +324,7 @@ fn emphasize(
 
 /// Get new-side ranges for a pair already established by declaration identity.
 /// Apply the same input and two-sided output budgets as for inferred pairs.
-pub fn proposed_emphasis(
+fn proposed_emphasis(
     policy: IntralinePolicy,
     old: &str,
     new: &str,
@@ -363,10 +354,10 @@ pub(crate) fn hunk_lines(
         return Err(FallbackReason::ByteLimit);
     }
     Ok((
-        diff.source().old.text()[hunk.old_bytes.clone()]
+        diff.source().old().text()[hunk.old_bytes.clone()]
             .lines()
             .collect(),
-        diff.source().new.text()[hunk.new_bytes.clone()]
+        diff.source().new_side().text()[hunk.new_bytes.clone()]
             .lines()
             .collect(),
     ))
@@ -378,8 +369,48 @@ pub(crate) fn compare_tokens(
     remaining_spans: &mut usize,
     removed: &mut Vec<Range<usize>>,
     added: &mut Vec<Range<usize>>,
-    mut removal: Option<&mut Vec<InlineRemoval>>,
+    mut removal: Option<(&forge_syntax::source::SourceVersion, &mut Vec<InlineRemoval>)>,
 ) -> Result<(), FallbackReason> {
+    token_edits(old, new, |range, revised| {
+        use crate::matching::token::rules;
+        // A replacement can also introduce a distinct field or operand.
+        // Preserve exact edit coordinates in token_edits and partition only
+        // the displayed emphasis, charging each resulting fragment.
+        let split = rules::property_insert(new, &revised).or_else(|| {
+            let (literal, operator) = rules::extended_literal(&old[range.clone()], &new[revised.clone()])?;
+            Some((revised.start..revised.start + literal, revised.start + operator..revised.end))
+        });
+        let count = usize::from(!range.is_empty()) + usize::from(!revised.is_empty())
+            + usize::from(split.as_ref().is_some_and(|(a, _)| !a.is_empty()));
+        *remaining_spans = remaining_spans.checked_sub(count).ok_or(FallbackReason::SpanLimit)?;
+        if !range.is_empty() {
+            if let Some((source, removal)) = &mut removal {
+                let text = &old[range.clone()];
+                removal.push(InlineRemoval {
+                    column: revised.start,
+                    old_line: None,
+                    old_column: range.start,
+                    text: source.view(text).ok_or(FallbackReason::InvalidLine)?,
+                });
+            }
+            removed.push(range);
+        }
+        if let Some((first, second)) = split {
+            if !first.is_empty() { added.push(first); }
+            added.push(second);
+        } else if !revised.is_empty() {
+            added.push(revised);
+        }
+        Ok(())
+    })
+}
+
+/// Visit edits in order without copying source text for comparison-only callers.
+pub(crate) fn token_edits<E>(
+    old: &str,
+    new: &str,
+    mut visit: impl FnMut(Range<usize>, Range<usize>) -> Result<(), E>,
+) -> Result<(), E> {
     let old_offset = token_offsets(old);
     let new_offset = token_offsets(new);
     let mut input = InternedInput::<&str>::default();
@@ -395,27 +426,17 @@ pub(crate) fn compare_tokens(
     );
     let comparison = Diff::compute(Algorithm::Histogram, &input);
     for hunk in comparison.hunks() {
-        let count = usize::from(!hunk.before.is_empty()) + usize::from(!hunk.after.is_empty());
-        let Some(remaining) = remaining_spans.checked_sub(count) else {
-            return Err(FallbackReason::SpanLimit);
-        };
-        *remaining_spans = remaining;
-        if !hunk.before.is_empty() {
-            let range =
-                old_offset[hunk.before.start as usize]..old_offset[hunk.before.end as usize];
-            if let Some(removal) = removal.as_deref_mut() {
-                removal.push(InlineRemoval {
-                    column: new_offset[hunk.after.start as usize],
-                    old_line: None,
-                    old_column: range.start,
-                    text: old[range.clone()].to_owned(),
-                });
-            }
-            removed.push(range);
+        let mut range = old_offset[hunk.before.start as usize]..old_offset[hunk.before.end as usize];
+        let mut revised = new_offset[hunk.after.start as usize]..new_offset[hunk.after.end as usize];
+        // A field key identifies the complete entry, even when its spelling shares a suffix.
+        if !old[range.end..].trim_start().starts_with(':')
+            && !new[revised.end..].trim_start().starts_with(':')
+            && let Some((left, right)) = crate::matching::token::rules::identifier_prefix(&old[range.clone()], &new[revised.clone()])
+        {
+            range.end = range.start + left.len();
+            revised.end = revised.start + right.len();
         }
-        if !hunk.after.is_empty() {
-            added.push(new_offset[hunk.after.start as usize]..new_offset[hunk.after.end as usize]);
-        }
+        visit(range, revised)?;
     }
     Ok(())
 }
@@ -434,4 +455,94 @@ fn token_offsets(text: &str) -> Vec<usize> {
     }
     offsets.push(text.len());
     offsets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::line_matching::match_lines;
+
+    #[test]
+    fn changed_literal_and_inserted_shorthand_have_separate_spans() {
+        let before = "{ quantity: 3, pending: 0 }";
+        let after = "{ quantity: 5, réserve, pending: 0 }";
+        let spans = proposed_emphasis(Default::default(), before, after).unwrap();
+        assert_eq!(spans.into_iter().map(|range| &after[range]).collect::<Vec<_>>(), ["5", "réserve,"]);
+        assert_eq!(proposed_emphasis(IntralinePolicy { output_spans: 2, ..Default::default() },
+            before, after), Err(FallbackReason::SpanLimit));
+    }
+
+    #[test]
+    fn renamed_key_keeps_shared_component_in_emphasis() {
+        let before = "{ firstName: user }";
+        let after = "{ lastName: user }";
+        let spans = proposed_emphasis(Default::default(), before, after).unwrap();
+        assert_eq!(spans.into_iter().map(|range| &after[range]).collect::<Vec<_>>(), ["lastName"]);
+    }
+
+    #[test]
+    fn intraline_retains_pairs_when_span_overflow_discards_the_batch() {
+        let policy = IntralinePolicy {
+            output_spans: 3,
+            ..Default::default()
+        };
+        let old = ["open(1)", "close(1)"];
+        let new = ["open(2)", "close(2)"];
+        assert_eq!(match_lines(policy, &old, &new).unwrap().len(), 2);
+        assert_eq!(
+            compare_replacement(policy, &old, &new).emphasis,
+            IntralineResult::LineStyle(FallbackReason::SpanLimit)
+        );
+    }
+
+    #[test]
+    fn intraline_admission_precedes_candidate_selection() {
+        let policy = IntralinePolicy {
+            line_pairs: 1,
+            input_bytes: 6,
+            output_spans: 1,
+        };
+        assert_eq!(
+            match_lines(policy, &[], &["x"]),
+            Err(FallbackReason::UnpairedLines)
+        );
+        assert_eq!(
+            match_lines(policy, &["x"], &["y", "z"]),
+            Err(FallbackReason::PairLimit)
+        );
+        assert_eq!(
+            match_lines(policy, &["a()"], &["ab()"]),
+            Err(FallbackReason::ByteLimit)
+        );
+        assert_eq!(
+            match_lines(policy, &["a()"], &["\0"]),
+            Err(FallbackReason::InvalidLine)
+        );
+        assert_eq!(
+            proposed_emphasis(policy, "a()", "b()"),
+            Err(FallbackReason::SpanLimit)
+        );
+        let ranges = proposed_emphasis(Default::default(), "a()", "b()").unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 0..1);
+    }
+
+    #[test]
+    fn intraline_indexes_the_last_allowed_row_without_truncating_longer_runs() {
+        let mut old = ["noise()"; 64];
+        old[63] = "quota = 4";
+        let new = ["quota = 8"];
+        assert_eq!(
+            match_lines(Default::default(), &old, &new).unwrap(),
+            [LinePair { old: 63, new: 0 }]
+        );
+        let policy = IntralinePolicy {
+            line_pairs: 65,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_lines(policy, &old, &["quota = 8"; 65]),
+            Err(FallbackReason::PairLimit)
+        );
+    }
 }

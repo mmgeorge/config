@@ -6,6 +6,8 @@ A late response that overwrites newer text, or a refresh that moves the cursor w
 
 ## Document ownership
 
+Diff documents hold immutable analysis handles. The view owns folds, filters, context and pagination. The presenter places virtual removals beside the revised text and computes byte offsets after visibility substitutions. A buffer row can carry several original edit targets, each of which stays local to its source file.
+
 `crates/forge-buffer` owns generated text, document revisions, editable regions, targets, folds and width measurement. Its `edit` module tracks region revisions, pending saves and merges for issue and pull request documents. Status and standalone source documents share `delivery::BodyState` and each service controls its own transitions. `forge-markdown` lays out Markdown and identifies suggestion fences. A consumer supplies the operation that turns a validated suggestion into diff blocks. A rendered Markdown block carries real text rows, styles, link targets, and byte ranges that map displayed text to its authored source. Opening a non-Harness view never creates a Harness session.
 
 `forge/buffer.lua` owns each physical buffer replica: its metadata namespace, applied revision, changedtick, block sequence, and editable owner. Patch preflight checks the base revision, changedtick, decoration handles, disjoint edits, row coverage, and metadata boundaries before anything is written. Application runs synchronously on the main loop, and the revision advances only after text, metadata, and row counts succeed. A partial API failure marks the replica desynchronized rather than claiming rollback, and snapshot recovery validates the complete candidate before replacing text.

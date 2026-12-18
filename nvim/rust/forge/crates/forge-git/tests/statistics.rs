@@ -2,7 +2,6 @@ use forge_git::test_support as support;
 
 use std::sync::Arc;
 
-use forge_diff::engine::{DiffEngine, DiffRequest};
 use forge_git::{snapshot::LineStats, store::RepositoryStore};
 use forge_syntax::workers::WorkPriority;
 use support::{
@@ -112,16 +111,12 @@ async fn display_reuses_the_worktree_analysis_until_the_source_changes() {
     let prepared = both.analysis[0].as_ref().unwrap();
     let retained = prepared.load(&repository, &store).await.unwrap().unwrap();
     assert_eq!(
-        retained.source().new.bytes(),
+        retained.source().new_side().bytes(),
         b"original\nstaged\nworktree\n"
     );
-    let engine = DiffEngine::with_cache(Arc::clone(&store.analysis), 1);
-    let displayed = engine
-        .compare(DiffRequest {
-            matcher: forge_diff::engine::DiffMatcher::Lines,
-            source: retained.source().clone(),
-            priority: WorkPriority::Visible,
-        })
+    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
+    let engine = forge_diff::engine::DiffEngine::new(Arc::clone(&store.analysis), syntax_engine.clone(), syntax_engine.pool(), 1);
+    let displayed = retained.source().clone().prepare(&engine, [None, None]).analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     assert!(std::ptr::eq(&*retained, &*displayed));

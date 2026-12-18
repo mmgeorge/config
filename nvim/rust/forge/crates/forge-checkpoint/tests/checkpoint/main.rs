@@ -4,7 +4,6 @@ use forge_checkpoint::{
     CheckpointRecord, GitCheckpoint, ObjectLease, ObjectStore, RestorePreview, checkpoint_diff,
     object_path,
 };
-use forge_diff::engine::DiffEngine;
 use forge_git::{store::RepositoryStore, test_support::git};
 use std::{fs, path::Path, sync::Arc};
 
@@ -341,7 +340,7 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits()
     let diff = checkpoint_diff(
         &objects,
         &repositories.reads,
-        &DiffEngine::new(Default::default(), 1),
+        &{ let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 }))); forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 1) },
         &initial,
         &changed,
     )
@@ -388,7 +387,8 @@ async fn checkpoint_equivalence_survives_committing_unchanged_worktree()
         .capture(&objects, &repositories, "checks", 3)
         .await?;
     assert!(dirty.equivalent(&committed, &objects)?);
-    let engine = DiffEngine::new(Default::default(), 1);
+    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
+    let engine = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax_engine.clone(), syntax_engine.pool(), 1);
     assert_eq!(
         checkpoint_diff(&objects, &repositories.reads, &engine, &dirty, &committed).await?,
         "",
@@ -417,7 +417,8 @@ async fn checkpoint_diff_preserves_empty_file_additions_and_deletions() -> Resul
     let after = checkpoint
         .capture(&objects, &repositories, "empty", 2)
         .await?;
-    let engine = DiffEngine::new(Default::default(), 1);
+    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
+    let engine = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax_engine.clone(), syntax_engine.pool(), 1);
     let addition = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
     let deletion = checkpoint_diff(&objects, &repositories.reads, &engine, &after, &before).await?;
     assert!(addition.contains("new file mode 100644\n"), "{addition}");
@@ -450,7 +451,8 @@ async fn checkpoint_diff_preserves_mode_only_changes() -> Result<()> {
     let after = checkpoint
         .capture(&objects, &repositories, "mode", 2)
         .await?;
-    let engine = DiffEngine::new(Default::default(), 1);
+    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
+    let engine = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax_engine.clone(), syntax_engine.pool(), 1);
     let diff = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
     assert!(
         diff.contains("old mode 100644\nnew mode 100755\n"),

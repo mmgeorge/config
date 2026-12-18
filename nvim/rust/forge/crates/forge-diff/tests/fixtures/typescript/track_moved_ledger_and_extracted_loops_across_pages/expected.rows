@@ -1,0 +1,146 @@
+1 1 ~ import type { Order, {+OrderEvent,+} OrderRequest } from "./model.ts"
+- 5 + {+import { DispatchRiskPolicy } from "./dispatch-risk.ts"+}
+- 6 + {+import type { DispatchRisk } from "./dispatch-risk.ts"+}
+- 24 +   {+missedUnits: number+}
+- 25 +   {+pickBySku: { sku: string; quantity: number }[]+}
+- 33 +     {+risk: DispatchRisk+}
+- 34 +     {+grams: number+}
+- 49 +   {+warehouseActivity: WarehouseActivity[]+}
+- 50 + {+}+}
+- 51 +
+- 52 + {+/** Parcel scans used to compare activity across warehouses. */+}
+- 53 + {+export type WarehouseActivity = {+}
+- 54 +   {+warehouse: string+}
+- 55 +   {+dispatched: number+}
+- 56 +   {+delivered: number+}
+129 83 =   /** Summarize lifecycle events for the network by their recorded UTC day. */
+130 84 =   private ledger(window: ReportWindow, journal: OrderJournal): LedgerDay[] {
+131 85 =     const ledger = new Map<string, LedgerDay>()
+- 86 +     {+const activity = new Map<string, Map<string, WarehouseActivity>>()+}
+132 87 =     for (const { date, event } of journal.between(window.from, window.through)) {
+133 88 =       const day = ledger.get(date) ?? OperationsReporter.createLedgerDay(date)
+134 89 =       switch (event.effect) {
+135 90 =         case "reserved":
+136 91 =           day.reservations += 1
+137 92 =           break
+138 93 =         case "cancelled":
+139 94 =           day.cancellations += 1
+140 95 =           break
+141 96 =         case "expired":
+142 97 =           day.expirations += 1
+143 98 =           break
+144 99 =         case "dispatched":
+145 100 =           day.dispatches += 1
+146 101 =           break
+147 102 =         case "delivered":
+148 103 =           day.deliveries += 1
+149 104 =           break
+150 105 =         case "refunded":
+151 106 =           day.refundCount += 1
+152 107 =           day.refundedCents += event.refund ?? 0
+153 108 =           break
+154 109 =       }
+155 110 =       ledger.set(date, day)
+- 111 +       {+OperationsReporter.recordWarehouseScan(activity, date, event)+}
+156 112 =     }
+157 113 ~     return [...ledger.values()].sort((left, right) => left.date.localeCompare(right.date)){+.map((day) => {+}
+- 114 +       {+const byWarehouse = activity.get(day.date)+}
+- 115 +       {+day.warehouseActivity = [...(byWarehouse?.values() ?? [])]+}
+- 116 +         {+.sort((left, right) => left.warehouse.localeCompare(right.warehouse))+}
+- 117 +       {+return day+}
+- 118 +     {+})+}
+158 119 =   }
+128 120 =
+- 121 +   {+/** Count physical handoff and delivery scans by day and warehouse. */+}
+- 122 +   {+private static recordWarehouseScan(+}
+- 123 +     {+activity: Map<string, Map<string, WarehouseActivity>>,+}
+- 124 +     {+date: string,+}
+- 125 +     {+event: OrderEvent,+}
+- 126 +   {+): void {+}
+- 127 +     {+if (!event.warehouse || (event.effect !== "dispatched" && event.effect !== "delivered")) {+}
+- 128 +       {+return+}
+- 129 +     {+}+}
+- 130 +     {+const byWarehouse = activity.get(date) ?? new Map<string, WarehouseActivity>()+}
+- 131 +     {+const warehouse = event.warehouse+}
+- 132 +     {+const counts = byWarehouse.get(warehouse) ?? { warehouse, dispatched: 0, delivered: 0 }+}
+- 133 +     {+if (event.effect === "dispatched") {+}
+- 134 +       {+counts.dispatched += 1+}
+- 135 +     {+} else {+}
+- 136 +       {+counts.delivered += 1+}
+- 137 +     {+}+}
+- 138 +     {+byWarehouse.set(warehouse, counts)+}
+- 139 +     {+activity.set(date, byWarehouse)+}
+- 140 +   {+}+}
+- 141 +
+- 145 +     {+const pickCounts = new Map<string, Map<string, number>>()+}
+- 163 +           {+missedUnits: 0,+}
+- 164 +           {+pickBySku: [],+}
+92 - -         [-const timeLeft = pickup.cutoff - now-]
+- 168 +         {+const counts = pickCounts.get(key) ?? new Map<string, number>()+}
+- 169 +         {+const pick = OperationsReporter.countPicks(order, slot.warehouse, catalog, counts)+}
+- 170 +         {+const { chilledUnits, fragileUnits, grams, units } = pick+}
+- 171 +         {+const risk = DispatchRiskPolicy.assess({+}
+- 172 +           {+service: order.request.service,+}
+- 173 +           {+now,+}
+- 174 +           {+cutoff: pickup.cutoff,+}
+- 175 +           {+chilledUnits,+}
+- 176 +         {+})+}
+93 177 ~         const urgent = [-timeLeft <= 60 * 60_000-]{+risk !== "routine"+}
+- 179 +         {+row.chilledUnits += chilledUnits+}
+- 180 +         {+row.fragileUnits += fragileUnits+}
+102 181 =         row.orderCount += 1
+- 183 +         {+if (risk === "missed") row.missedUnits += units+}
+109 189 =           urgent,
+- 190 +           {+risk,+}
+- 191 +           {+grams,+}
+- 195 +         {+pickCounts.set(key, counts)+}
+126 199 ~     return [-rows-]{+OperationsReporter.rankManifests(manifest, pickCounts)+}
+127 200 =   }
+- 201 +
+- 202 +   {+/** Count stock picks and parcel handling totals for the warehouse. */+}
+- 203 +   {+private static countPicks(+}
+- 204 +     {+order: Order,+}
+- 205 +     {+warehouse: string,+}
+- 206 +     {+catalog: ProductCatalog,+}
+- 207 +     {+counts: Map<string, number>,+}
+- 208 +   {+): { chilledUnits: number; fragileUnits: number; grams: number; units: number } {+}
+- 209 +     {+let chilledUnits = 0+}
+- 210 +     {+let fragileUnits = 0+}
+- 211 +     {+let grams = 0+}
+94 212 =     let units = 0
+95 213 =     for (const pick of order.allocations) {
+96 214 ~       if (pick.warehouse !== [-slot.-]warehouse) {
+- 215 =         continue
+- 216 =       }
+97 217 =       const product = catalog.require(pick.sku)
+- 218 +       {+const quantity = pick.quantity+}
+98 219 ~       if (product[-?-].handling === "chilled") {
+- 220 ~         [-row.-]chilledUnits += [-pick.-]quantity
+- 221 =       }
+99 222 ~       if (product[-?-].handling === "fragile") {
+- 223 ~         [-row.-]fragileUnits += [-pick.-]quantity
+- 224 =       }
+- 225 +       {+grams += quantity * product.weight+}
+100 226 ~       units += [-pick.-]quantity
+- 227 +       {+counts.set(pick.sku, (counts.get(pick.sku) ?? 0) + quantity)+}
+101 228 =     }
+- 229 +     {+return { chilledUnits, fragileUnits, grams, units }+}
+- 230 +   {+}+}
+- 231 +
+- 232 +   {+/** Finalize pick order and sort the manifests by their cutoff. */+}
+- 233 +   {+private static rankManifests(+}
+- 234 +     {+manifest: Map<string, DispatchManifest>,+}
+- 235 +     {+pickCounts: Map<string, Map<string, number>>,+}
+- 236 +   {+): DispatchManifest[] {+}
+118 237 ~     [-for (const row of rows) {-]{+const rows = [...manifest].map(([key, row]) => {+}
+- 238 +       {+const counts = pickCounts.get(key) ?? new Map<string, number>()+}
+- 239 +       {+row.pickBySku = [...counts]+}
+- 240 +         {+.sort(([leftSku, leftCount], [rightSku, rightCount]) =>+}
+- 241 +           {+rightCount - leftCount || leftSku.localeCompare(rightSku),+}
+- 242 +         {+)+}
+- 243 +         {+.map(([sku, quantity]) => ({ sku, quantity }))+}
+120 245 ~         [-Number(right.urgent) - Number(left.urgent)-]{+DispatchRiskPolicy.rank(left.risk) - DispatchRiskPolicy.rank(right.risk)+}
+- 250 +       {+return row+}
+125 251 ~     }{+)+}
+117 252 ~     [-const rows =-]{+return+} [-[...manifest.values()]-]{+rows+}.sort(OperationsReporter.compareManifest)
+- 266 +       {+warehouseActivity: [],+}

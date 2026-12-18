@@ -5,6 +5,12 @@
     "revision": "42fc28ba918343ebfd5565147a42a26580579482"
   },
   "file": [
+    { "path": "query/forge/ecma/normalized.scm", "origin": "Forge", "sha256": "d7e66432c138fc2b8ae02baacd11627ff70a1cd65093513c64f35ba8dea58a27" },
+    { "path": "query/forge/typescript/normalized.scm", "origin": "Forge", "sha256": "079ad9f4db2ab6b2e8066ec981c980bb3d9dbeb1155f5f17a6549baf6696cf3a" },
+    { "path": "query/forge/javascript/normalized.scm", "origin": "Forge", "sha256": "26f6b37dcbf96f3b8adb47665cc457275beb36cb79c138fb9e5c8f9e694eb37c" },
+    { "path": "query/forge/tsx/normalized.scm", "origin": "Forge", "sha256": "4005262cb792c982cc97218b384dbd4d41a1b8fdd08374a7c1e45ecf3cd49460" },
+    { "path": "query/forge/rust/normalized.scm", "origin": "Forge", "sha256": "4c232b732e2fb28e7010921ef200ec9deb0f6f72456e4addb9403166e117cf4b" },
+    { "path": "query/forge/lua/normalized.scm", "origin": "Forge", "sha256": "6a8949b7e76b5acf080d302b653bb0810e4d31984798a674e079d958e3e06ac8" },
     { "path": "query/forge/ecma/diff_extractions.scm", "origin": "Forge", "sha256": "a7c81bd66c221d225b588b77f7b2fb0ba215f54444d7af84f9645d462ea3e718" },
     { "path": "query/forge/javascript/diff_extractions.scm", "origin": "Forge", "sha256": "26f6b37dcbf96f3b8adb47665cc457275beb36cb79c138fb9e5c8f9e694eb37c" },
     { "path": "query/forge/rust/diff_extractions.scm", "origin": "Forge", "sha256": "45139154402a2a58bfbd6e8e74430575337f7526b714723f56f66c322c13db48" },

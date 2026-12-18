@@ -1,21 +1,20 @@
 //! Page a captured comparison with file-relative display coordinates.
+use crate::cursor::{DisplayCursor};
+use forge_diff::source::DocumentPair;
 use forge_buffer::{ContractError, block::BufferBlock, identity::BlockId};
 
 use crate::file_header::FileChange;
 use crate::presentation::DiffPresenter;
-use forge_diff::cache::{AnalysisBytes, AnalysisCache, AnalysisKey, MatcherKey};
-use forge_diff::display::{
-    DisplayCursor, DisplayHunk, DisplaySource, DisplayState, RowCoordinates,
+use forge_diff::{
+    DisplayHunk, DisplaySource, DisplayState, RowCoordinates,
 };
-use forge_diff::raw::compute_hunks;
-use forge_syntax::source::SourcePair;
 
 use super::{
     model::{FilePlacement, FileVersion, Membership, NodeRef, ViewStamp},
     source::{DiffContent, DiffFailure, Matching},
 };
 use forge_buffer::region::{BlockSpan, Boundary, RegionEdit, RegionLayout};
-use forge_diff::display::ChunkLimits;
+use forge_diff::ChunkLimits;
 
 #[derive(Clone)]
 pub struct PageRequest {
@@ -81,8 +80,8 @@ impl DiffProjection for CapturedComparison {
                 || state.offset != comparison.line_offset
                 || state.source
                     != (
-                        comparison.source.old.identity(),
-                        comparison.source.new.identity(),
+                        comparison.source.old().identity(),
+                        comparison.source.new_side().identity(),
                     )
             {
                 return Err(DiffFailure::Superseded);
@@ -123,7 +122,7 @@ pub trait PageCursor {
     type Page;
     fn prepare(
         &mut self,
-        limits: forge_diff::display::ChunkLimits,
+        limits: forge_diff::ChunkLimits,
     ) -> Result<Self::Page, ContractError>;
 }
 
@@ -138,7 +137,7 @@ impl PageCursor for crate::source_projection::SourceDiffProjection {
 
     fn prepare(
         &mut self,
-        limits: forge_diff::display::ChunkLimits,
+        limits: forge_diff::ChunkLimits,
     ) -> Result<PreparedExtent, ContractError> {
         let start = self.append_start();
         self.demand(limits)?;
@@ -156,7 +155,7 @@ pub struct ComparisonProjection {
         forge_syntax::source::SourceIdentity,
         forge_syntax::source::SourceIdentity,
     ),
-    counts: forge_diff::raw::LineCounts,
+    counts: forge_diff::LineCounts,
     cursor: DisplayCursor,
     presenter: DiffPresenter,
     offset: usize,
@@ -179,34 +178,23 @@ impl ComparisonProjection {
     /// Compare two immutable excerpts which start at the same zero-based line.
     pub fn new(
         identity: BlockId,
-        source: SourcePair,
+        source: DocumentPair<forge_syntax::source::SourceVersion>,
         offset: usize,
     ) -> Result<Self, ContractError> {
         let lines = source
-            .old
+            .old()
             .newline()
             .line_count
-            .max(source.new.newline().line_count);
+            .max(source.new_side().newline().line_count);
         offset
             .checked_add(lines)
             .ok_or(ContractError("source range overflow"))?;
-        let key = AnalysisKey {
-            old: source.old.identity(),
-            new: source.new.identity(),
-            matcher: MatcherKey::Lines,
-        };
-        let identities = (source.old.identity(), source.new.identity());
-        let diff = compute_hunks(source);
-        let mut cache = AnalysisCache::new(Default::default());
-        let reservation = cache
-            .reserve(AnalysisBytes {
-                source: diff.retained_source_bytes(),
-                result: diff.retained_result_bytes(),
-            })
-            .map_err(|_| ContractError("comparison accounting overflow"))?;
-        let analysis = cache
-            .insert(key, reservation, diff)
-            .map_err(|_| ContractError("invalid captured analysis"))?;
+        let identities = (source.old().identity(), source.new_side().identity());
+        let analysis = forge_diff::engine::DiffEngine::analyze_inline(
+            forge_diff::comparison::Input::Anchored(source.as_ref(), &[]),
+            &forge_syntax::workers::WorkBudget::new(source.old().bytes().len() + source.new_side().bytes().len(), None),
+        ).map_err(|_| ContractError("invalid captured analysis"))?
+            .handle(forge_diff::source::PairId(0)).ok_or(ContractError("missing captured analysis"))?;
         Ok(Self {
             source: identities,
             counts: analysis.line_counts(),
@@ -242,7 +230,7 @@ impl PageCursor for ComparisonProjection {
     /// Emit only the new rows and each hunk heading at its first occurrence.
     fn prepare(
         &mut self,
-        limits: forge_diff::display::ChunkLimits,
+        limits: forge_diff::ChunkLimits,
     ) -> Result<Option<Vec<BufferBlock>>, ContractError> {
         if self.complete {
             return Ok(None);

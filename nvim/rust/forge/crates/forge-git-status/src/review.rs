@@ -6,7 +6,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use forge_diff::{edit::EditDirection, visibility::DiffVisibility};
+use forge_diff::{edit::EditDirection, DiffVisibility};
 use forge_git::{
     RepositoryPath,
     repository::RepositoryState,
@@ -213,9 +213,9 @@ impl StatusService {
                 )
                 .await?;
                 let visible_endpoint = if file.section == StatusSection::Staged {
-                    (&analysis.source().old, &source.old)
+                    (analysis.source().old(), source.old())
                 } else {
-                    (&analysis.source().new, &source.new)
+                    (analysis.source().new_side(), source.new_side())
                 };
                 ensure!(
                     visible_endpoint.0.identity() == visible_endpoint.1.identity(),
@@ -239,10 +239,10 @@ impl StatusService {
                     continue;
                 }
                 let cursor = edit.apply()?.after().clone();
-                if cursor.identity() == source.old.identity() {
+                if cursor.identity() == source.old().identity() {
                     (None, None)
                 } else {
-                    let intermediate = (cursor.identity() != source.new.identity())
+                    let intermediate = (cursor.identity() != source.new_side().identity())
                         .then(|| Arc::from(cursor.text()));
                     let partial = intermediate.is_some().then(|| {
                         Arc::new(ProjectedIndex::review(original.clone(), source, cursor))
@@ -353,7 +353,7 @@ impl StatusService {
                     .await?;
                     let cursor = SourceVersion::new(
                         intermediate.as_bytes().to_vec(),
-                        source.old.identity().representation,
+                        source.old().identity().representation,
                     )
                     .map_err(|error| {
                         crate::StatusError::external("load branch review source", error)

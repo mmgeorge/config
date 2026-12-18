@@ -1,12 +1,13 @@
+use forge_diff::source::DocumentPair;
 use forge_diff::line_mapping::LineMapping;
-use forge_diff::raw::{PatchError, RawDiff, compute_hunks, patch_body};
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_diff::{PatchError, RawDiff};
+use forge_syntax::source::{Representation, SourceVersion};
 
-fn pair(old: &[u8], new: &[u8], representation: Representation) -> SourcePair {
-    SourcePair {
-        old: SourceVersion::new(old.to_vec(), representation).unwrap(),
-        new: SourceVersion::new(new.to_vec(), representation).unwrap(),
-    }
+fn pair(old: &[u8], new: &[u8], representation: Representation) -> DocumentPair<forge_syntax::source::SourceVersion> {
+    DocumentPair::Both(
+        SourceVersion::new(old.to_vec(), representation).unwrap(),
+        SourceVersion::new(new.to_vec(), representation).unwrap(),
+    )
 }
 
 #[test]
@@ -37,14 +38,14 @@ fn discussion_ranges_follow_survivors_across_independent_edits_to_both_edges() {
 
 fn reconstruct(diff: &RawDiff, reverse: bool) -> Vec<u8> {
     let source = if reverse {
-        &diff.source().new
+        diff.source().new_side()
     } else {
-        &diff.source().old
+        diff.source().old()
     };
     let target = if reverse {
-        &diff.source().old
+        diff.source().old()
     } else {
-        &diff.source().new
+        diff.source().new_side()
     };
     let mut output = source.bytes().to_vec();
     for hunk in diff.hunks().iter().rev() {
@@ -71,9 +72,9 @@ fn applying_and_reversing_raw_hunks_reconstruct_exact_canonical_bytes() {
     }
     for old in &fixture {
         for new in &fixture {
-            let diff = compute_hunks(pair(old, new, Representation::GitCanonical));
+            let diff = pair(old, new, Representation::GitCanonical).exact();
             assert_eq!(
-                forge_diff::raw::compute_counts(diff.source()),
+                forge_diff::compute_counts(diff.source()),
                 diff.line_counts()
             );
             assert_eq!(reconstruct(&diff, false), *new);
@@ -88,36 +89,36 @@ fn applying_and_reversing_raw_hunks_reconstruct_exact_canonical_bytes() {
 
 #[test]
 fn patch_bodies_preserve_crlf_and_missing_final_newline_markers() {
-    let diff = compute_hunks(pair(
+    let diff = pair(
         b"before\r\nlast",
         b"after\r\nfinal",
         Representation::GitCanonical,
-    ));
+    ).exact();
     assert_eq!(diff.hunks().len(), 1);
-    assert_eq!(patch_body(&diff, diff.hunks()[0].id).unwrap().bytes,
+    assert_eq!(diff.patch(&[diff.hunks()[0].id]).unwrap().bytes,
         b"-before\r\n-last\n\\ No newline at end of file\n+after\r\n+final\n\\ No newline at end of file\n");
-    let newline_only = compute_hunks(pair(b"same", b"same\n", Representation::GitCanonical));
+    let newline_only = pair(b"same", b"same\n", Representation::GitCanonical).exact();
     assert_eq!(newline_only.hunks().len(), 1);
     assert_eq!(reconstruct(&newline_only, false), b"same\n");
 }
 
 #[test]
 fn patch_body_rejects_foreign_hunks_and_noncanonical_sources() {
-    let first = compute_hunks(pair(b"old", b"new", Representation::GitCanonical));
-    let other = compute_hunks(pair(b"old", b"different", Representation::GitCanonical));
+    let first = pair(b"old", b"new", Representation::GitCanonical).exact();
+    let other = pair(b"old", b"different", Representation::GitCanonical).exact();
     assert_eq!(
-        patch_body(&other, first.hunks()[0].id),
+        other.patch(&[first.hunks()[0].id]),
         Err(PatchError::UnknownHunk)
     );
     for representation in [Representation::Raw, Representation::DisplayOnly] {
-        let diff = compute_hunks(pair(b"old", b"new", representation));
+        let diff = pair(b"old", b"new", representation).exact();
         assert_eq!(
-            patch_body(&diff, diff.hunks()[0].id),
+            diff.patch(&[diff.hunks()[0].id]),
             Err(PatchError::NonCanonicalSource)
         );
         assert_ne!(diff.hunks()[0].id, first.hunks()[0].id);
     }
-    let repeated = compute_hunks(pair(b"old", b"new", Representation::GitCanonical));
+    let repeated = pair(b"old", b"new", Representation::GitCanonical).exact();
     assert_eq!(first.hunks(), repeated.hunks());
 }
 
@@ -126,10 +127,10 @@ fn identical_bytes_across_representations_have_no_hunks() {
     let raw = SourceVersion::new(b"same\n".to_vec(), Representation::Raw).unwrap();
     for representation in [Representation::GitCanonical, Representation::DisplayOnly] {
         let converted = SourceVersion::new(b"same\n".to_vec(), representation).unwrap();
-        let comparison = compute_hunks(SourcePair {
-            old: raw.clone(),
-            new: converted,
-        });
+        let comparison = DocumentPair::Both(
+            raw.clone(),
+            converted,
+        ).exact();
         assert!(comparison.hunks().is_empty());
     }
 }

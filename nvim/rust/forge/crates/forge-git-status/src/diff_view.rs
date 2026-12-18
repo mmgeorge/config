@@ -6,7 +6,7 @@ use forge_buffer::{
     document::BufferDocument,
     identity::{BlockId, DocumentId, DocumentRevision, TargetId},
 };
-use forge_diff::{cache::AnalysisHandle, raw::RawHunkId};
+use forge_diff::{cache::AnalysisHandle, RawHunkId};
 use forge_diff_view::{
     source_projection::{SourceDiffElement, SourceDiffProjection},
     view::{DiffPresentation, DiffViewAction, DiffViewOptions, DiffViewRequest},
@@ -57,7 +57,7 @@ struct PreparedSource {
     raw_target: Arc<HashMap<RawHunkId, TargetId>>,
     group: HashMap<usize, DisplayGroupTarget>,
     source: HashMap<BlockId, BlockSource>,
-    changed_row: HashMap<BlockId, crate::selection::ChangedRow>,
+    changed_row: HashMap<BlockId, forge_diff_view::layout::EditTarget>,
     row_group: HashMap<BlockId, TargetId>,
     retained: usize,
     append: bool,
@@ -518,8 +518,7 @@ impl StatusService {
         let retained =
             work.analysis.retained_source_bytes() + work.analysis.retained_result_bytes();
         let permit = self
-            .diff
-            .analysis_pool()
+            .syntax.pool()
             .reserve(WorkPriority::Visible, WorkBudget::new(retained, None))
             .map_err(|error| {
                 crate::StatusError::external("admit Status source presentation", error)
@@ -548,9 +547,9 @@ impl SourcePreparation {
             .source_view
             .as_ref()
             .filter(|projection| {
-                projection.analysis().source().old.identity() == analysis.source().old.identity()
-                    && projection.analysis().source().new.identity()
-                        == analysis.source().new.identity()
+                projection.analysis().source().old().identity() == analysis.source().old().identity()
+                    && projection.analysis().source().new_side().identity()
+                        == analysis.source().new_side().identity()
             })
             .cloned();
         let group_target = file
@@ -593,7 +592,7 @@ impl SourcePreparation {
                 SourceDiffProjection::new(self.analysis, self.old, self.new, Default::default())
             })
             .with_inline_replacements();
-        let limits = forge_diff::display::ChunkLimits::MAX;
+        let limits = forge_diff::ChunkLimits::MAX;
         use forge_diff_view::view::projection::PageCursor;
         let mut start = 0;
         let restored_rows = match &change {
@@ -761,34 +760,16 @@ impl SourcePreparation {
                             }
                         }
                     }
-                    if let Some((identity, coordinate)) = row.raw_id.zip(coordinate) {
-                        changed_row.insert(
-                            block.id.clone(),
-                            crate::selection::ChangedRow {
-                                hunk: identity,
-                                coordinate,
-                                replacement: row
-                                    .comparison
-                                    .structural
-                                    .as_ref()
-                                    .map(|unit| (unit.old.clone(), unit.new.clone()))
-                                    .or_else(|| {
-                                        let old = row
-                                            .comparison
-                                            .inline
-                                            .as_ref()
-                                            .and(row.comparison.counterpart)?;
-                                        Some((old..old + 1, coordinate.line..coordinate.line + 1))
-                                    }),
-                            },
-                        );
+                    let mut contributions = row.raw_id.map_or_else(|| group.clone(), |id| vec![id]);
+                    if let Some(target) = projection.source_edits(row) {
+                        contributions.extend(target.displaced);
+                        changed_row.insert(block.id.clone(), target);
                         if let Some(heading) = &group_action {
                             row_group.insert(block.id.clone(), TargetId::clone(heading));
                         }
                     }
                     (
-                        row.raw_id
-                            .map_or_else(|| group.clone(), |identity| vec![identity]),
+                        contributions,
                         owner,
                         coordinate,
                     )
@@ -805,7 +786,9 @@ impl SourcePreparation {
                 }
             };
             if !raw.is_empty() {
-                let target = if scope.is_none()
+                let target = if raw_identity.is_some() && raw.len() > 1 {
+                    TargetId(format!("action:{}", block.id.0))
+                } else if scope.is_none()
                     && let Some(identity) = raw_identity
                 {
                     if let Some(target) = raw_target.get(&identity) {
@@ -873,8 +856,8 @@ impl SourcePreparation {
             use sha2::{Digest, Sha256};
             let mut digest = Sha256::new();
             for identity in [
-                analysis.source().old.identity(),
-                analysis.source().new.identity(),
+                analysis.source().old().identity(),
+                analysis.source().new_side().identity(),
             ] {
                 digest.update(identity.content_hash);
             }
@@ -964,10 +947,10 @@ impl PreparedSource {
             file.generation == self.generation
                 && file.body.as_ref().map(BufferDocument::revision) == self.base
                 && file.projection.analysis().is_some_and(|analysis| {
-                    analysis.source().old.identity()
-                        == self.projection.analysis().source().old.identity()
-                        && analysis.source().new.identity()
-                            == self.projection.analysis().source().new.identity()
+                    analysis.source().old().identity()
+                        == self.projection.analysis().source().old().identity()
+                        && analysis.source().new_side().identity()
+                            == self.projection.analysis().source().new_side().identity()
                 })
         })
     }

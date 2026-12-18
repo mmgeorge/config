@@ -1,10 +1,11 @@
 //! Exact-source declaration changes retain raw edit identity independently of display mode.
 
+use crate::source::DocumentPair;
 use crate::declaration_change::{DeclarationBoundary, declaration_evidence, match_declarations};
 use crate::display::DisplayRow;
 use crate::raw::{RawDiff, RawHunkId};
 use crate::visibility::DiffVisibility;
-use forge_syntax::source::{SourceError, SourcePair};
+use forge_syntax::source::{SourceError};
 use forge_syntax::syntax::{DeclarationVisibility, HighlightedSource, SourceDeclaration};
 use forge_syntax::workers::WorkBudget;
 use std::collections::BTreeSet;
@@ -45,7 +46,7 @@ pub struct SourceDeclarationNode {
 /// Immutable analysis reusable across visibility, presentation, and fold changes.
 /// Unrecognized regions remain in the retained raw comparison and are never inferred unchanged.
 pub struct SourceComparison {
-    pub source: SourcePair,
+    pub source: DocumentPair<forge_syntax::source::SourceVersion>,
     pub before: DeclarationInventory,
     pub after: DeclarationInventory,
     pub change: Vec<DeclarationChange>,
@@ -94,15 +95,15 @@ impl SourceComparison {
         old: Option<&HighlightedSource>,
         new: Option<&HighlightedSource>,
     ) -> Result<Self, SourceError> {
-        for (syntax, source) in [(old, &diff.source().old), (new, &diff.source().new)] {
+        for (syntax, source) in [(old, diff.source().old()), (new, diff.source().new_side())] {
             if syntax.is_some_and(|syntax| syntax.source_identity() != source.identity()) {
                 return Err(SourceError::InconsistentIdentity);
             }
         }
         let mut before = DeclarationInventory::from_syntax(old);
         let mut after = DeclarationInventory::from_syntax(new);
-        let classified = (old.is_some() || diff.source().old.bytes().is_empty())
-            && (new.is_some() || diff.source().new.bytes().is_empty());
+        let classified = (old.is_some() || diff.source().old().bytes().is_empty())
+            && (new.is_some() || diff.source().new_side().bytes().is_empty());
         if !classified {
             return Ok(Self {
                 source: diff.source().clone(),
@@ -482,15 +483,15 @@ fn classify(
     let signature_changed = match (old, new) {
         (Some(old), Some(new)) => {
             old.visibility != new.visibility
-                || diff.source().old.bytes()[old.signature_bytes.clone()]
-                    != diff.source().new.bytes()[new.signature_bytes.clone()]
+                || diff.source().old().bytes()[old.signature_bytes.clone()]
+                    != diff.source().new_side().bytes()[new.signature_bytes.clone()]
         }
         _ => unmatched_changed,
     };
     let details_changed = match (old, new) {
         (Some(old), Some(new)) => {
-            diff.source().old.bytes()[old.detail_bytes.clone()]
-                != diff.source().new.bytes()[new.detail_bytes.clone()]
+            diff.source().old().bytes()[old.detail_bytes.clone()]
+                != diff.source().new_side().bytes()[new.detail_bytes.clone()]
         }
         (Some(entry), None) | (None, Some(entry)) => {
             unmatched_changed && !entry.detail_bytes.is_empty()

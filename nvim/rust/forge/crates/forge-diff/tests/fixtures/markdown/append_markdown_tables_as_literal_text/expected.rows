@@ -1,0 +1,20 @@
+- 62 +
+- 63 + {+## Holiday capacity revision+}
+- 64 +
+- 65 + {+Priority allotments protect late-day windows until four hours before cutoff. The capacity report shows departures available to the requested service. Late regional and remote handoffs add a consolidation day, and operations reports group parcels by cutoff pressure with an SKU-level pick list.+}
+- 66 +
+- 67 + {+Quotes apply the seasonal freight rates and exclude chilled groceries from merchandise tax. Refunds use the tax recorded on each original line. Holiday discretionary returns have a longer window, and chilled products require a delivery claim. Repeating a batch with the same key and equivalent claim quantities replays the original receipts.+}
+- 68 +
+- 69 + {+## Diff viewing cases+}
+- 70 +
+- 71 + {+Compare the working tree to the baseline with `git diff`. Using `-U0` helps identify which rows belong to one raw replacement.+}
+- 72 +
+- 73 + {+| Case | Where to look | Expected correspondence |+}
+- 74 + {+| --- | --- | --- |+}
+- 75 + {+| Equal line counts and shifted counterpart | `src/freight.ts`, priority charge | The old `priority` declaration matches the second new row. `islandTransfer` is an addition |+}
+- 76 + {+| Unequal lines | `src/pricing.ts`, taxable merchandise | The one-row account discount expands to a two-row replacement. The final tax assignment loop also expands |+}
+- 77 + {+| Similar records | `src/fixtures.ts`, late December departures | The dates distinguish changes to otherwise nearly identical records. The December 17 row is removed |+}
+- 78 + {+| Reordered records with a new entry | `src/fixtures.ts`, product catalog | SKUs identify likely counterparts. An ordered matcher may leave moved SKUs unpaired |+}
+- 79 + {+| UTF-8 inline text | `src/routing.ts`, carrier lanes | Reordered rows retain byte-correct spans around `Café Courier` where a pair is chosen |+}
+- 80 + {+| Move and rewrite across pages | `src/operations-report.ts`, ledger and manifest | The ledger changes position. The manifest gains urgency and per-SKU counts |+}
+- 81 + {+| Pure addition | `src/dispatch-risk.ts` | All 50 rows are additions |+}

@@ -180,7 +180,7 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
         WalkthroughRequest::ReviewInput { document, input } => Response::success(
             request.id,
             host.walkthrough
-                .review_input(&document, input, &host.diff)
+                .review_input(&document, input, &host.syntax)
                 .await?,
         )?,
         WalkthroughRequest::AnnotationSnapshot {

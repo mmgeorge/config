@@ -1,14 +1,15 @@
+use forge_diff::source::DocumentPair;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::{Context, Result, bail, ensure};
-use forge_diff::engine::{DiffEngine, DiffRequest};
+use forge_diff::engine::DiffEngine;
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
 use forge_git::repository::RepositoryState;
 use forge_git::snapshot::{ChangeKind, PathState};
 use forge_git::store::RepositoryStore;
 use forge_harness::provider::TextGeneration;
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::syntax::SourceAnalysis;
 use forge_syntax::workers::WorkPriority;
 
@@ -252,12 +253,7 @@ pub async fn collect(
             continue;
         };
         diff_pairs += 1;
-        let analysis = diff
-            .compare(DiffRequest {
-                matcher: forge_diff::engine::DiffMatcher::Lines,
-                source: SourcePair { old, new },
-                priority: WorkPriority::Speculative,
-            })
+        let analysis = DocumentPair::Both( old, new ).prepare(&diff, [None, None]).analyze_one(WorkPriority::Speculative)
             .await
             .map_err(crate::HostError::Diff)
             .map_err(|error| error.context("commit comparison failed"))?;
@@ -397,8 +393,8 @@ mod tests {
         std::fs::write(root.join("excluded.txt"), "status ignored value\n").unwrap();
         std::fs::write(root.join("git-ignored.txt"), "git ignored value\n").unwrap();
         let store = RepositoryStore::default();
-        let diff = DiffEngine::with_cache(Arc::clone(&store.analysis), 4);
-        let syntax = SourceAnalysis::new(diff.analysis_pool());
+        let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 4, jobs: 4 })));
+        let diff = forge_diff::engine::DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), syntax.pool(), 4);
         let mut request = GenerationInput {
             workspace: root.to_string_lossy().into_owned(),
             comparison: Comparison::Status,

@@ -5,8 +5,8 @@ use forge_buffer::{
     change::{ChangeLine, ChangeRange, ChangeScope, ChangeTarget},
     identity::BlockId,
 };
-use forge_diff::display::DisplayRow;
-use forge_diff::raw::{RawDiff, RawHunkId};
+use forge_diff::DisplayRow;
+use forge_diff::{RawDiff, RawHunkId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -80,7 +80,7 @@ impl RawChangeIndex {
         let Some(id) = row.raw_id else {
             return ChangeTarget::Context;
         };
-        use forge_diff::display::{DisplaySource, RowCoordinates};
+        use forge_diff::{DisplaySource, RowCoordinates};
         let line = match row.source {
             DisplaySource::Diff(RowCoordinates::Added { new_line }) => ChangeLine::After(new_line),
             DisplaySource::Diff(RowCoordinates::Removed { old_line }) => {

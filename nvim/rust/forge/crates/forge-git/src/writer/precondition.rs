@@ -787,9 +787,9 @@ fn validate_patch_target(
         direction,
         PatchDirection::Unstage | PatchDirection::DiscardStaged
     ) {
-        target.analysis.source().new.identity()
+        target.analysis.source().new_side().identity()
     } else {
-        target.analysis.source().old.identity()
+        target.analysis.source().old().identity()
     };
     validate_content(
         local,
@@ -811,7 +811,7 @@ fn validate_patch_target(
         let head = read_head(local)?;
         if !head_contains(repository, &target.path, &head, check)? {
             ensure!(
-                target.analysis.source().old.identity()
+                target.analysis.source().old().identity()
                     == SourceIdentity::from_bytes(b"", Representation::GitCanonical),
                 "patch HEAD source is missing"
             );
@@ -833,7 +833,7 @@ fn validate_patch_target(
             ensure!(output.status.success(), "patch base is unavailable in HEAD");
             ensure!(
                 SourceIdentity::from_bytes(&output.stdout, Representation::GitCanonical)
-                    == target.analysis.source().old.identity(),
+                    == target.analysis.source().old().identity(),
                 "patch HEAD source changed"
             );
         }
@@ -849,7 +849,7 @@ fn validate_patch_target(
                 path: target.path.clone(),
                 conversion: WorktreeConversion::GitCanonical,
             },
-            target.analysis.source().new.identity(),
+            target.analysis.source().new_side().identity(),
             check,
         )?;
     }

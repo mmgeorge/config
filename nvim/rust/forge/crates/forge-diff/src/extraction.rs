@@ -3,7 +3,7 @@ use crate::intraline::{InlineRemoval, IntralinePolicy, LineComparison};
 use crate::raw::{RawDiff, RawHunkId};
 use crate::structural::{Change, StructuralRow};
 use forge_syntax::source::SourceCoordinate;
-use forge_syntax::syntax::{DiffToken, ExtractionCandidate, HighlightedSource};
+use forge_syntax::syntax::{DiffToken, ExtractionCandidate, ParsedSource};
 use imara_diff::{Algorithm, Diff, InternedInput};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -24,18 +24,18 @@ pub struct Extraction {
     pub moved: BTreeMap<usize, LineComparison>,
 }
 
-pub fn detect(
+pub(crate) fn detect(
     diff: &RawDiff,
-    before: &HighlightedSource,
-    after: &HighlightedSource,
+    before: &ParsedSource,
+    after: &ParsedSource,
 ) -> Vec<Extraction> {
-    if before.source_identity() != diff.source().old.identity()
-        || after.source_identity() != diff.source().new.identity()
+    if before.source_identity() != diff.source().old().identity()
+        || after.source_identity() != diff.source().new_side().identity()
         || diff.source().display_only()
         || !diff
             .hunks()
             .iter()
-            .any(|h| h.old_lines.len() > 1 && h.new_lines.len() == 1)
+            .any(|h| h.old_lines.len() > 1 && h.new_lines.len() <= 1)
     {
         return Vec::new();
     }
@@ -53,8 +53,8 @@ pub fn detect(
 
 fn align(
     diff: &RawDiff,
-    before: &HighlightedSource,
-    after: &HighlightedSource,
+    before: &ParsedSource,
+    after: &ParsedSource,
     candidate: ExtractionCandidate<'_>,
 ) -> Option<Extraction> {
     let ExtractionCandidate {
@@ -70,11 +70,20 @@ fn align(
         diff.hunks()
             .get(diff.hunks().partition_point(|h| h.new_lines.end <= line))
     };
-    let site = find(call)?;
+    let invocation = find(call)?;
+    let site = if invocation.old_lines.is_empty() {
+        let index = diff.hunks().partition_point(|h| h.old_lines.end <= original.lines.start);
+        let deletion = diff.hunks().get(index)?;
+        if !deletion.new_lines.is_empty() || deletion.new_lines.start != call + 2
+            || invocation.old_lines.start + 1 != deletion.old_lines.start
+            || after.source_row(call + 1) != Some("") { return None; }
+        deletion
+    } else { invocation };
     let helper = find(destination.lines.start)?;
     // The link must never pull another declaration into a write. Allow only
     // whitespace or documentation preceding the helper in its insertion.
     let mut edits = vec![site.id, helper.id];
+    if invocation.id != site.id { edits.push(invocation.id); }
     let mut source_start = original.lines.start;
     let comments = &original.leading_comments;
     if !comments.is_empty() {
@@ -94,7 +103,7 @@ fn align(
         }
     }
     if site.old_lines != original.lines && site.old_lines != (source_start..original.lines.end)
-        || site.new_lines != (call..call + 1)
+        || invocation.new_lines != (call..call + 1)
         || !helper.old_lines.is_empty()
         || helper.new_lines.start > destination.lines.start
         || helper.new_lines.end < destination.lines.end
@@ -225,7 +234,7 @@ fn align(
         .start
         .max(helper.new_lines.start);
     if source_start < original.lines.start {
-        crate::structural::compare_comments(
+        crate::matching::structural::compare_comments(
             before,
             after,
             source_start..original.lines.start,
@@ -249,10 +258,34 @@ fn align(
         let trimmed = new_text.trim_start();
         let mut original = source.trim_start();
         let mut old_column = source.len() - original.len();
+        let mut target = new_text;
         if fragments[&old] > 1 {
             // A statement may split into a guard and a throw, or an object
             // into many properties. Compare only the matching fragment.
             let prefix = trimmed.trim_end_matches(['{', ',']).trim_end();
+            if original.starts_with("return {")
+                && trimmed.ends_with(',')
+                && let Some(opener) = line.checked_sub(1)
+                && let Some(head) = after.source_row(opener)
+                && head.trim_end().ends_with("({")
+                && let Some((closing, _)) = after.delimiter_partner(opener, head.rfind('{')?)
+                && closing > line && closing < destination.lines.end
+                && !used.contains(&old)
+            {
+                let opening = crate::matching::structural::moved_line(
+                    before.source(),
+                    source[..source.find('{')?].trim_end(),
+                    &head[..head.rfind('{')?],
+                    old,
+                    opener,
+                    &mut remaining,
+                )?;
+                moved.insert(opener, opening);
+                used.insert(old);
+            }
+            if !prefix.is_empty() && trimmed != prefix {
+                target = new_text.get(..new_text.len() - trimmed.len() + prefix.len())?;
+            }
             if let Some(offset) = original.find(prefix)
                 && !prefix.is_empty()
             {
@@ -271,7 +304,7 @@ fn align(
             continue;
         }
         let mut comparison =
-            crate::structural::moved_line(original, new_text, old, line, &mut remaining)?;
+            crate::matching::structural::moved_line(before.source(), original, target, old, line, &mut remaining)?;
         comparison.counterpart = used.insert(old).then_some(old);
         for removal in comparison.inline.iter_mut().flatten() {
             removal.old_column += old_column;
@@ -285,6 +318,21 @@ fn align(
         destination.lines.clone(),
         &mut moved,
     );
+    // A callback lowered into a loop keeps its block closer. The old call's
+    // extra closing parenthesis belongs at the end of the new loop.
+    if let Some(last) = original.lines.end.checked_sub(1)
+        && let Some(old_text) = before.source_row(last)
+        && old_text.trim_start().starts_with("})")
+        && let Some(first) = moved.range(destination.lines.clone()).next().map(|(&line, _)| line)
+        && let Some(opener) = first.checked_sub(1)
+        && let Some(head) = after.source_row(opener)
+        && head.trim_start().starts_with("for (")
+        && let Some((end, _)) = after.delimiter_partner(opener, head.rfind('{')?)
+        && end < destination.lines.end
+        && let Some(new_text) = after.source_row(end)
+    {
+        moved.insert(end, crate::matching::structural::moved_line(before.source(), old_text, new_text, last, end, &mut remaining)?);
+    }
     // The raw insertion fills interior blanks. Keep that background only
     // where both neighbors still display as additions after alignment.
     let mut previous = destination.lines.start;
@@ -326,8 +374,8 @@ fn align(
 // A newly inserted helper owns its outer braces. Nested blocks instead
 // follow their matched opening rows, even when they end on a separate page.
 fn align_closing_delimiters(
-    before: &HighlightedSource,
-    after: &HighlightedSource,
+    before: &ParsedSource,
+    after: &ParsedSource,
     original: Range<usize>,
     destination: Range<usize>,
     moved: &mut BTreeMap<usize, LineComparison>,
@@ -351,6 +399,14 @@ fn align_closing_delimiters(
         let Some(opening) = moved.get(&owner.start.0) else {
             continue;
         };
+        // The original return expression supplies the object fields. The
+        // enclosing call is new and owns its closing parenthesis.
+        if opening.counterpart.and_then(|row| before.source_row(row))
+            .is_some_and(|text| text.trim_start().starts_with("return {"))
+            && after.source_row(owner.start.0).is_some_and(|text| text.trim_end().ends_with("({"))
+        {
+            continue;
+        }
         let counterpart = opening
             .counterpart
             .and_then(|start| closings.remove(&(start, after.source_row(line)?.trim())));

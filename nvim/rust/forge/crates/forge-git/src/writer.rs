@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use std::{
     collections::{BTreeMap, HashSet},
     io::Write,
@@ -11,8 +12,7 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use forge_diff::edit::{EditDirection, EditSelection};
-use forge_diff::raw::{RawDiff, RawHunkId, compute_hunks, patch_body};
-use forge_syntax::source::SourcePair;
+use forge_diff::{RawDiff, RawHunkId};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -1029,8 +1029,8 @@ impl GitWriteAction {
                 "compound discard paths differ"
             );
             ensure!(
-                staged.analysis.source().new.identity()
-                    == unstaged.analysis.source().old.identity(),
+                staged.analysis.source().new_side().identity()
+                    == unstaged.analysis.source().old().identity(),
                 "compound discard index sources differ"
             );
             validate_patch_selection(staged, PatchDirection::DiscardStaged)?;
@@ -1874,7 +1874,7 @@ fn validate_patch_selection(target: &PatchTarget, direction: PatchDirection) -> 
             !target.selected[..index].contains(identity),
             "duplicate selected hunk"
         );
-        patch_body(&target.analysis, *identity)?;
+        target.analysis.patch(&[*identity])?;
     }
     if let Some(scoped) = &target.scoped {
         ensure!(!scoped.is_empty(), "scoped patch has no remaining changes");
@@ -1896,26 +1896,26 @@ fn encode_patch(target: &PatchTarget, before_exists: bool, after_exists: bool) -
         .as_ref()
         .map(|selection| {
             let applied = selection.apply()?;
-            let source = if selection.before().identity() == target.analysis.source().old.identity()
+            let source = if selection.before().identity() == target.analysis.source().old().identity()
             {
-                SourcePair {
-                    old: selection.before().clone(),
-                    new: applied.after().clone(),
-                }
+                DocumentPair::Both(
+                    selection.before().clone(),
+                    applied.after().clone(),
+                )
             } else {
-                SourcePair {
-                    old: applied.after().clone(),
-                    new: selection.before().clone(),
-                }
+                DocumentPair::Both(
+                    applied.after().clone(),
+                    selection.before().clone(),
+                )
             };
-            Ok::<_, forge_diff::edit::EditError>(compute_hunks(source))
+            Ok::<_, forge_diff::edit::EditError>(source.exact())
         })
         .transpose()?;
     let analysis = scoped.as_ref().unwrap_or(&target.analysis);
     let before_exists =
-        before_exists || scoped.is_some() && !analysis.source().old.bytes().is_empty();
+        before_exists || scoped.is_some() && !analysis.source().old().bytes().is_empty();
     let after_exists =
-        after_exists || scoped.is_some() && !analysis.source().new.bytes().is_empty();
+        after_exists || scoped.is_some() && !analysis.source().new_side().bytes().is_empty();
     let mut output = Vec::new();
     output.extend_from_slice(b"--- ");
     if before_exists {
@@ -1943,7 +1943,7 @@ fn encode_patch(target: &PatchTarget, before_exists: bool, after_exists: bool) -
             hunk.new_lines.start + usize::from(!hunk.new_lines.is_empty()),
             hunk.new_lines.len()
         )?;
-        output.extend_from_slice(&patch_body(analysis, hunk.id)?.bytes);
+        output.extend_from_slice(&analysis.patch(&[hunk.id])?.bytes);
     }
     Ok(output)
 }

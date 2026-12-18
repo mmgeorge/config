@@ -90,9 +90,9 @@ fn same_path_and_different_formatting_widths_do_not_alias() -> Result<()> {
 
 #[test]
 fn plan_repairs_never_authorize_invalid_repository_capture() -> Result<()> {
-    let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
     let cache = Arc::new(PlanAnalysisCache {
-        runtime: Some(diff.source_analysis()),
+        runtime: Some(syntax),
         ..Default::default()
     });
     cache.run(|| {

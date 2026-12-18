@@ -5,12 +5,10 @@ use forge_buffer::{
     input::DocumentInput,
     patch::BufferSnapshot,
 };
-use forge_diff::{cache::CacheLimits, engine::DiffEngine};
 use forge_git::{
     store::RepositoryStore,
     test_support::{init_repository, set_identity, stage_and_commit},
 };
-use forge_syntax::syntax::SourceAnalysis;
 use forge_walkthrough::error::{Context, Result};
 use forge_walkthrough::walkthrough::WalkthroughService;
 
@@ -78,8 +76,8 @@ async fn annotated_source_keeps_file_coordinates_in_a_local_excerpt() -> Result<
         .await?;
     assert_eq!(change.path.raw(), b"src/main.rs");
     assert_eq!(change.row, 4);
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
+    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     service
         .project_review(&input, &annotation, &mut change, &diff, &syntax)
         .await?;

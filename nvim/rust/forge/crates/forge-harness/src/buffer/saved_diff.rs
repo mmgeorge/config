@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use super::projection::SavedCheckpoint;
 use crate::error::{Context, Result, ensure};
 use crate::{checkpoint::CheckpointRecord, storage::objects::ObjectStore};
@@ -5,7 +6,7 @@ use forge_diff::{
     patch::UnifiedPatch,
     saved_source::{SavedDiffSource, SavedFileSource},
 };
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceVersion};
 use std::{path::Path, sync::Arc};
 
 type CheckpointPair = (CheckpointRecord, CheckpointRecord, ObjectStore);
@@ -99,17 +100,17 @@ fn capture_sources(
         .file
         .iter()
         .map(|file| {
-            let source = (|| -> Result<SourcePair> {
+            let source = (|| -> Result<DocumentPair<forge_syntax::source::SourceVersion>> {
                 let captured = captured
                     .as_ref()
                     .context("complete captured sources are unavailable")?;
                 let (before, after, objects) = captured.as_ref().map_err(|failure| {
                     crate::error::HarnessError::Rejected(format!("{failure:#}"))
                 })?;
-                Ok(SourcePair {
-                    old: read_source(before, objects, file.old_path.as_deref())?,
-                    new: read_source(after, objects, file.new_path.as_deref())?,
-                })
+                Ok(DocumentPair::Both(
+                    read_source(before, objects, file.old_path.as_deref())?,
+                    read_source(after, objects, file.new_path.as_deref())?,
+                ))
             })()
             .map_err(|failure| format!("{failure:#}"));
             SavedFileSource {
@@ -198,8 +199,8 @@ mod tests {
         };
         let source = capture(data.path(), Some(&checkpoint), patch.to_owned());
         let source = source.file[0].source.as_ref().unwrap();
-        assert_eq!(source.old.bytes(), before_text);
-        assert_eq!(source.new.bytes(), after_text);
+        assert_eq!(source.old().bytes(), before_text);
+        assert_eq!(source.new_side().bytes(), after_text);
         let mut foreign = checkpoint.clone();
         foreign.session_id = "foreign-session".into();
         let rejected = capture(data.path(), Some(&foreign), patch.to_owned());

@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::error::{Result, ensure};
-use forge_diff::cache::{AnalysisHandle, AnalysisKey};
+use forge_diff::{cache::AnalysisHandle, PreparedEdits};
 
 use crate::{
     content::{ContentOrigin, ConversionIdentity},
@@ -16,7 +16,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct PreparedAnalysis {
     pub(crate) generation: Option<crate::repository::RepositoryGeneration>,
-    key: AnalysisKey,
+    key: PreparedEdits,
     worktree: Option<WorktreeProof>,
 }
 
@@ -29,7 +29,7 @@ struct WorktreeProof {
 }
 
 impl PreparedAnalysis {
-    pub(crate) fn new(key: AnalysisKey, origin: ContentOrigin) -> Self {
+    pub(crate) fn new(key: PreparedEdits, origin: ContentOrigin) -> Self {
         let worktree = match origin {
             ContentOrigin::Worktree {
                 worktree,
@@ -93,7 +93,7 @@ impl PreparedAnalysis {
         {
             return Ok(None);
         }
-        let Some(analysis) = store.analysis.get(self.key) else {
+        let Some(analysis) = self.key.load(&store.analysis) else {
             return Ok(None);
         };
         let Some(proof) = self.worktree.clone() else {

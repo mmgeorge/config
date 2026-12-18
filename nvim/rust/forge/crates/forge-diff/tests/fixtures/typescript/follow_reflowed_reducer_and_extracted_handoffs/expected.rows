@@ -1,0 +1,68 @@
+- 8 + {+import type { CarrierHandoff } from "./routing.ts"+}
+22 23 ~ const holdByTier = { guest: [-20-]{+25+}, member: [-30-]{+40+}, contract: [-60-]{+75+} }
+91 92 ~       const [-last-]{+final+}Pickup = plan.slots.reduce((latest, slot) => {
+- 93 +         {+const pickup = CarrierCalendar.pickup(slot.date, slot.cutoffHour, request.service)+}
+- 94 ~         {+return+} Math.max(latest, [-Date.parse(slot.date)-]{+pickup.cutoff+})
+- 95 =       }, now)
+- 102 +         {+reservedAt: now,+}
+98 103 =         expiresAt: finalPickup + hold,
+141 146 =     if (waiting.length === 0) {
+- 147 =       return structuredClone(current)
+- 148 =     }
+- 149 +
+144 150 ~     const handoffs = [-<inline>-]{+this.prepareHandoffs(current, waiting, now)+}
+164 162 ~     const tracking = new Map(approvals.map(([-entry-]{+{ warehouse, trackingNumber }+}) => [[-entry.-]warehouse, [-entry.-]trackingNumber]))
+169 167 =       events.push({
+- 168 =         orderId: id,
+- 169 =         occurredAt: now,
+- 170 =         effect: "dispatched",
+- 171 =         warehouse: shipment.warehouse,
+- 172 +         {+trackingNumber,+}
+- 173 =       })
+172 176 =     if (events.length === 0) {
+- 177 =       return structuredClone(latest)
+- 178 =     }
+- 180 +     {+const snapshot = this.publish(order, events)+}
+174 181 =     if (order.state === "dispatched") {
+- 182 =       this.yard.finish(id, "consume")
+- 183 =     }
+175 184 ~     return [-this.publish(order, events)-]{+snapshot+}
+196 205 =       events.push({
+- 206 =         orderId: id,
+- 207 =         occurredAt: now,
+- 208 =         effect: "delivered",
+- 209 =         warehouse: shipment.warehouse,
+- 210 +         {+trackingNumber: shipment.trackingNumber,+}
+- 211 =       })
+- 227 +       {+reservedAt: order.reservedAt,+}
+143 304 ~   /** Validate [-the entire request-]{+all selected pickups+} before [-starting carrier work-]{+opening futures with the carrier+}. */
+- 305 +   {+private prepareHandoffs(order: ActiveOrder, waiting: Shipment[], now: number): CarrierHandoff[] {+}
+- 306 +     {+if (now < order.reservedAt) {+}
+- 307 +       {+throw new OrderError("dispatch_too_early", 409, "Dispatch cannot precede checkout")+}
+- 308 +     {+}+}
+- 309 +
+- 310 +     {+const handoffs: CarrierHandoff[] = []+}
+- 311 +     {+const today = CarrierCalendar.dateKey(now)+}
+- 312 +     {+for (const shipment of waiting) {+}
+145 313 ~       const slot = [-current-]{+order+}.slots.find((entry) => entry.warehouse === shipment.warehouse)
+146 314 =       if (!slot) {
+- 315 =         throw new Error(`Missing booked slot for ${shipment.warehouse}`)
+- 316 =       }
+147 317 ~       if (slot.date > [-CarrierCalendar.dateKey(now)-]{+today+}) {
+148 318 =         throw new OrderError("dispatch_too_early", 409, `${shipment.warehouse} is scheduled for a later date`)
+149 319 =       }
+- 320 +
+150 321 ~       const route = CarrierRoutes.offer(slot, [-current-]{+order+}.request.zone, [-current-]{+order+}.request.service)
+151 322 =       if (!route) {
+- 323 =         throw new Error(`Missing carrier for ${shipment.warehouse}`)
+- 324 =       }
+152 325 ~       [-return-]{+handoffs.push(+}{
+- 326 ~         orderId: {+order.+}id,
+- 327 =         warehouse: shipment.warehouse,
+- 328 =         pickupDate: slot.date,
+- 329 =         carrier: route.carrier,
+- 330 =       })
+153 331 ~     }[-)-]
+- 332 +     {+return handoffs+}
+- 333 +   {+}+}
+- 334 +

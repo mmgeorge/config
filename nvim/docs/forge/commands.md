@@ -820,6 +820,8 @@ displayed diff.
 
 ## Diff controls
 
+A combined replacement shows both line numbers. Removed text appears inline with strikethrough, while copying the revised line yields only the new source. Splitting exposes the original lines and keeps their separate navigation targets.
+
 Rendered hunk headings show `@@ +added -removed`. Counts exclude unchanged
 context, including folded lines. Raw Git patch text keeps its original ranges.
 

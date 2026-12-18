@@ -25,6 +25,7 @@ Two grammars have their own process. The repository-owned Algorithm grammar live
 2. **Update the dependency.** Change the crate version or Git revision and refresh the lockfile. For a local exception, copy only the manifest-listed files and license from one pinned revision. Never hand-edit generated parser tables.
 3. **Check the runtime mapping.** Verify the Rust language entry point and `SyntaxLanguage` mapping. Update the Tree-sitter runtime only when required, then verify every grammar against it.
 4. **Reconcile queries and extraction.** Compare `node-types.json` and grammar fields with the native queries and Neovim overrides. Review the declaration recordings for changed names, signatures, visibility, and extents.
+   Check `normalized.scm` against each inheriting grammar. Run the syntax crate's query compilation and reachability cases, then the normalized tests for ownership, UTF-8 ranges and incremental equivalence. Review affected diff fixtures against their expected source spans before changing expectations.
 5. **Refresh hashes.** Update only entries whose bytes changed, then run the command below from the repository root outside Harness. The script names the asset if a file is missing or its digest differs.
 
    ```nu

@@ -1,6 +1,7 @@
 //! Source bytes retain their representation and newline state independently of generated rows.
 
 use std::fmt;
+use std::ops::{Deref, Range};
 use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
@@ -52,17 +53,129 @@ pub struct SourceVersion {
     newline: NewlineMetadata,
 }
 
-#[derive(Clone, Debug)]
-pub struct SourcePair {
-    pub old: SourceVersion,
-    pub new: SourceVersion,
+/// Length of the common prefix in bytes, rounded back to a whole scalar.
+pub fn common_prefix_bytes(before: &str, after: &str) -> usize {
+    let bytes = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
+    before.floor_char_boundary(bytes)
 }
 
-impl SourcePair {
-    /// Identify display bytes that must never be reused as a canonical patch.
-    pub fn display_only(&self) -> bool {
-        self.old.representation == Representation::DisplayOnly
-            || self.new.representation == Representation::DisplayOnly
+/// Pass the remaining slices after removing the common prefix to prevent overlap.
+pub fn common_suffix_bytes(before: &str, after: &str) -> usize {
+    let bytes = before.bytes().rev().zip(after.bytes().rev()).take_while(|(a, b)| a == b).count();
+    before.len() - before.ceil_char_boundary(before.len() - bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_edges_stop_at_complete_scalars() {
+        for (left, right, a, b) in [
+            ("茶😄尾", "茶😁尾", "😄", "😁"),
+            ("aé尾", "a©尾", "é", "©"),
+            ("é", "éé", "", "é"),
+            ("e\u{301}", "é", "e\u{301}", "é"),
+        ] {
+            let prefix = common_prefix_bytes(left, right);
+            let suffix = common_suffix_bytes(&left[prefix..], &right[prefix..]);
+            assert_eq!(&left[prefix..left.len() - suffix], a);
+            assert_eq!(&right[prefix..right.len() - suffix], b);
+        }
+    }
+}
+
+/// Immutable text that can outlive a page cursor without copying its source bytes.
+/// Equality and debug output describe only the visible slice.
+#[derive(Clone)]
+pub struct SourceText(TextStorage);
+
+#[derive(Clone)]
+enum TextStorage {
+    Snapshot(Arc<String>, Range<usize>),
+    Fragment(Arc<str>),
+}
+
+impl Default for SourceText {
+    fn default() -> Self {
+        Self(TextStorage::Fragment(Arc::default()))
+    }
+}
+
+impl SourceText {
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            TextStorage::Snapshot(content, bytes) => &content[bytes.clone()],
+            TextStorage::Fragment(text) => text,
+        }
+    }
+
+    /// Keep the prefix in the allocation that supplied the text. A cached syntax
+    /// tree may refer to a different allocation of the same source version.
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.len() {
+            return;
+        }
+        assert!(self.is_char_boundary(len));
+        match &mut self.0 {
+            TextStorage::Snapshot(_, bytes) => bytes.end = bytes.start + len,
+            TextStorage::Fragment(text) => *text = text[..len].into(),
+        }
+    }
+
+    /// The comparison cache accounts for shared snapshots separately.
+    pub fn fragment_bytes(&self) -> usize {
+        match &self.0 {
+            TextStorage::Snapshot(..) => 0,
+            TextStorage::Fragment(text) => text.len() + 2 * size_of::<usize>(),
+        }
+    }
+}
+
+impl Deref for SourceText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for SourceText {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for SourceText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for SourceText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SourceText {}
+
+impl PartialEq<&str> for SourceText {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl From<String> for SourceText {
+    fn from(text: String) -> Self {
+        let bytes = 0..text.len();
+        Self(TextStorage::Snapshot(Arc::new(text), bytes))
+    }
+}
+
+impl From<&str> for SourceText {
+    fn from(text: &str) -> Self {
+        Self(TextStorage::Fragment(text.into()))
     }
 }
 
@@ -158,6 +271,20 @@ impl SourceVersion {
             return Err(SourceError::InconsistentMetadata);
         }
         Ok(source)
+    }
+
+    /// Like string indexing, requires a valid UTF-8 byte range in this source.
+    pub fn slice(&self, bytes: Range<usize>) -> SourceText {
+        let _ = &self.content[bytes.clone()];
+        SourceText(TextStorage::Snapshot(Arc::clone(&self.content), bytes))
+    }
+
+    /// Retain a substring returned by a parser or line iterator over this snapshot.
+    pub fn view(&self, text: &str) -> Option<SourceText> {
+        let start = text.as_ptr().addr().checked_sub(self.content.as_ptr().addr())?;
+        let bytes = start..start.checked_add(text.len())?;
+        self.content.get(bytes.clone())?;
+        Some(SourceText(TextStorage::Snapshot(Arc::clone(&self.content), bytes)))
     }
 
     pub fn bytes(&self) -> &[u8] {

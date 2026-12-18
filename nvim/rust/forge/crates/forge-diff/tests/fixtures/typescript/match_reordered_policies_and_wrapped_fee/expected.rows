@@ -1,0 +1,11 @@
+12 11 ~   damaged: { days: [-14-]{+21+}, fee: () => 0 },
+13 13 ~   incorrect: { days: [-60-]{+45+}, fee: () => 0 },
+19 19 ~   return Math.floor(merchandise * {+(order.request.tier === "member" ? 750 :+} 1250{+)+} / 10_000)
+- 38 +     {+const holidayExtension = order.deliveredAt >= Date.parse("2026-12-15")+}
+- 39 +       {+&& order.deliveredAt < Date.parse("2027-01-01")+}
+- 43 +       {+if (line.handling === "chilled" && claim.reason === "unwanted") {+}
+- 44 +         {+throw new OrderError("nonreturnable_item", 422, `Chilled item ${claim.sku} requires a delivery claim`)+}
+- 45 +       {+}+}
+- 48 +       {+const extension = holidayExtension && claim.reason === "unwanted" ? 15 : 0+}
+- 49 +       {+const deadline = (policy.days + extension) * day+}
+43 50 ~       if (age < 0 || age > [-policy.days * day-]{+deadline+}) {

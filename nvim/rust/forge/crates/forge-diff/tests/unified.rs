@@ -1,15 +1,15 @@
+use forge_diff::source::DocumentPair;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use forge_diff::raw::compute_hunks;
-use forge_diff::unified::{write_file_header, write_unified};
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_diff::{write_file_header, write_unified};
+use forge_syntax::source::{Representation, SourceVersion};
 
 fn unified_patch(before: &str, after: &str) -> Vec<u8> {
-    let diff = compute_hunks(SourcePair {
-        old: SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
-        new: SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
-    });
+    let diff = DocumentPair::Both(
+        SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
+        SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
+    ).exact();
     let mut patch = Vec::new();
     write_file_header("a/source name 雪.txt", "b/source name 雪.txt", &mut patch).unwrap();
     if before.is_empty() {

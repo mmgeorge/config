@@ -1,10 +1,11 @@
 //! Translate saved source selections through edits to the same file.
 
+use crate::source::DocumentPair;
 use std::ops::Range;
 
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceVersion};
 
-use crate::raw::{RawDiff, RawHunk, compute_hunks};
+use crate::raw::{RawDiff, RawHunk};
 
 /// A shared comparison from an immutable snapshot to the current file.
 pub struct LineMapping {
@@ -16,7 +17,7 @@ impl LineMapping {
     pub fn new(original: &str, current: &str) -> Self {
         let comparison = normalized_source(original)
             .zip(normalized_source(current))
-            .map(|(old, new)| compute_hunks(SourcePair { old, new }));
+            .map(|(old, new)| DocumentPair::Both(old, new).exact());
         Self { comparison }
     }
 
@@ -35,11 +36,11 @@ impl LineMapping {
     pub fn translate(&self, [first, last]: [u64; 2]) -> Option<[u64; 2]> {
         let diff = self.comparison.as_ref()?;
         let selected = usize::try_from(first.checked_sub(1)?).ok()?..usize::try_from(last).ok()?;
-        if selected.is_empty() || selected.end > diff.source().old.newline().line_count {
+        if selected.is_empty() || selected.end > diff.source().old().newline().line_count {
             return None;
         }
         let mapped = project(diff, selected);
-        let start = mapped.start.min(diff.source().new.newline().line_count - 1);
+        let start = mapped.start.min(diff.source().new_side().newline().line_count - 1);
         Some([
             u64::try_from(start + 1).ok()?,
             u64::try_from(mapped.end.max(start + 1)).ok()?,
@@ -87,7 +88,7 @@ fn destination(hunks: &[RawHunk], index: usize, line: usize) -> Range<usize> {
 }
 
 fn unique_move(diff: &RawDiff, hunk: &RawHunk, selected: Range<usize>) -> Option<Range<usize>> {
-    let old = diff.source().old.text();
+    let old = diff.source().old().text();
     let mut pattern = String::from("\n");
     pattern.extend(
         old[hunk.old_bytes.clone()]
@@ -98,7 +99,7 @@ fn unique_move(diff: &RawDiff, hunk: &RawHunk, selected: Range<usize>) -> Option
     if pattern.trim().is_empty() || unique_start(old, &pattern)? != selected.start {
         return None;
     }
-    let start = unique_start(diff.source().new.text(), &pattern)?;
+    let start = unique_start(diff.source().new_side().text(), &pattern)?;
     Some(start..start + selected.len())
 }
 

@@ -1,5 +1,6 @@
 //! Exact change ranges retain source identity independently of display context and truncation.
 
+use crate::source::DocumentPair;
 use std::fmt;
 use std::ops::Range;
 
@@ -7,7 +8,7 @@ use imara_diff::{Algorithm, Diff, InternedInput};
 use sha2::{Digest, Sha256};
 
 use crate::declaration_change::DeclarationPartition;
-use forge_syntax::source::{Representation, SourceError, SourcePair};
+use forge_syntax::source::{Representation, SourceError};
 use forge_syntax::workers::{WorkBudget, WorkStop};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -36,7 +37,7 @@ pub struct LineAnchor {
 
 #[derive(Clone, Debug)]
 pub struct RawDiff {
-    source: SourcePair,
+    source: DocumentPair<forge_syntax::source::SourceVersion>,
     hunk: Vec<RawHunk>,
 }
 
@@ -70,6 +71,24 @@ impl fmt::Display for PatchError {
 impl std::error::Error for PatchError {}
 
 impl RawDiff {
+    /// Serialize selected edits in original source order, rejecting unrelated ids.
+    pub fn patch(&self, selected: &[RawHunkId]) -> Result<PatchBody, PatchError> {
+        let mut ids: std::collections::HashSet<_> = selected.iter().copied().collect();
+        if ids.len() != selected.len() {
+            return Err(PatchError::UnknownHunk);
+        }
+        let mut bytes = Vec::new();
+        for hunk in self.hunks() {
+            if ids.remove(&hunk.id) {
+                append_body(self, hunk, &mut bytes)?;
+            }
+        }
+        if !ids.is_empty() {
+            return Err(PatchError::UnknownHunk);
+        }
+        Ok(PatchBody { bytes })
+    }
+
     /// Locate a source boundary on the other side, using the start of an edit for interior lines.
     pub fn opposite_line(&self, line: usize, side: forge_syntax::source::SourceSide) -> usize {
         let ranges = |hunk: &RawHunk| match side {
@@ -107,7 +126,7 @@ impl RawDiff {
                 .sum(),
         }
     }
-    pub fn source(&self) -> &SourcePair {
+    pub fn source(&self) -> &DocumentPair<forge_syntax::source::SourceVersion> {
         &self.source
     }
 
@@ -120,18 +139,18 @@ impl RawDiff {
     }
 
     pub fn retained_source_bytes(&self) -> usize {
-        self.source.old.retained_bytes()
-            + if self.source.old.shares_bytes(&self.source.new) {
+        self.source.old().retained_bytes()
+            + if self.source.old().shares_bytes(self.source.new_side()) {
                 0
             } else {
-                self.source.new.retained_bytes()
+                self.source.new_side().retained_bytes()
             }
     }
 }
 
 /// Computes one pinned histogram result. Empty-side changes bypass tokenization and comparison.
-pub fn compute_hunks(source: SourcePair) -> RawDiff {
-    if source.old.identity() == source.new.identity() {
+pub(crate) fn compute_hunks(source: DocumentPair<forge_syntax::source::SourceVersion>) -> RawDiff {
+    if source.old().identity() == source.new_side().identity() {
         return RawDiff {
             source,
             hunk: Vec::new(),
@@ -140,8 +159,8 @@ pub fn compute_hunks(source: SourcePair) -> RawDiff {
     if let Some(result) = synthetic_hunk(source.clone()) {
         return result;
     }
-    let old_offset = line_offsets(source.old.bytes());
-    let new_offset = line_offsets(source.new.bytes());
+    let old_offset = line_offsets(source.old().bytes());
+    let new_offset = line_offsets(source.new_side().bytes());
     let comparison = compare_lines(&source);
     let hunk = comparison
         .hunks()
@@ -162,20 +181,20 @@ pub fn compute_hunks(source: SourcePair) -> RawDiff {
 
 /// Run the pinned histogram matcher between ordered semantic boundaries.
 /// Anchors partition matching only. All hunk bytes and coordinates remain in the original sources.
-pub fn compute_anchored_hunks(
-    source: SourcePair,
+pub(crate) fn compute_anchored_hunks(
+    source: DocumentPair<forge_syntax::source::SourceVersion>,
     anchors: &[LineAnchor],
 ) -> Result<RawDiff, SourceError> {
-    compare_ranges(source, anchors, || Ok(()))
+    compare_ranges(source, anchors, &[], || Ok(()))
 }
 
 /// Diff declaration ranges, checking the worker budget between ranges.
-pub fn compute_partitioned_hunks(
-    source: SourcePair,
+pub(crate) fn compute_partitioned_hunks(
+    source: DocumentPair<forge_syntax::source::SourceVersion>,
     partition: &DeclarationPartition,
     budget: &WorkBudget,
 ) -> Result<RawDiff, PartitionError> {
-    compare_ranges(source, &partition.anchors, || {
+    compare_ranges(source, &partition.anchors, &partition.extraction_calls, || {
         budget.check().map_err(PartitionError::Stopped)
     })
 }
@@ -196,12 +215,13 @@ impl From<SourceError> for PartitionError {
 }
 
 fn compare_ranges<Error: From<SourceError>>(
-    source: SourcePair,
+    source: DocumentPair<forge_syntax::source::SourceVersion>,
     anchors: &[LineAnchor],
+    extraction_calls: &[usize],
     mut check: impl FnMut() -> Result<(), Error>,
 ) -> Result<RawDiff, Error> {
-    let old_offset = line_offsets(source.old.bytes());
-    let new_offset = line_offsets(source.new.bytes());
+    let old_offset = line_offsets(source.old().bytes());
+    let new_offset = line_offsets(source.new_side().bytes());
     let end = LineAnchor {
         old: old_offset.len() - 1,
         new: new_offset.len() - 1,
@@ -217,9 +237,26 @@ fn compare_ranges<Error: From<SourceError>>(
         {
             return Err(SourceError::InconsistentMetadata.into());
         }
-        let before = &source.old.bytes()[old_offset[previous.old]..old_offset[boundary.old]];
-        let after = &source.new.bytes()[new_offset[previous.new]..new_offset[boundary.new]];
+        let before = &source.old().bytes()[old_offset[previous.old]..old_offset[boundary.old]];
+        let after = &source.new_side().bytes()[new_offset[previous.new]..new_offset[boundary.new]];
         if before == after {
+            previous = boundary;
+            continue;
+        }
+        // A separator between paired declarations stays with its preceding
+        // sibling when the inserted group supplies its own trailing separator.
+        if matches!(before, b"\n" | b"\r\n")
+            && after.starts_with(before) && after.ends_with(before)
+        {
+            let old = boundary.old;
+            let new = previous.new + 1;
+            hunk.push(make_hunk(
+                &source,
+                old_offset[old]..old_offset[old],
+                new_offset[new]..new_offset[boundary.new],
+                old..old,
+                new..boundary.new,
+            ));
             previous = boundary;
             continue;
         }
@@ -241,18 +278,58 @@ fn compare_ranges<Error: From<SourceError>>(
         }
         previous = boundary;
     }
+    if !extraction_calls.is_empty() {
+        align_separators(&source, &old_offset, &new_offset, &mut hunk, extraction_calls);
+    }
     Ok(RawDiff { source, hunk })
 }
 
+/// Keep the trailing separator when a documented multiline operation becomes
+/// a single statement bracketed by blank lines. The statement and the deleted
+/// operation remain independent exact edits, so neither owns the separator.
+fn align_separators(
+    source: &DocumentPair<forge_syntax::source::SourceVersion>,
+    old: &[usize],
+    new: &[usize],
+    edits: &mut [RawHunk],
+    extraction_calls: &[usize],
+) {
+    let mut i = 0;
+    while i + 2 < edits.len() {
+        let [prefix, statement, trailing] = &edits[i..i + 3] else { unreachable!() };
+        let a = prefix.old_lines.start;
+        let b = statement.new_lines.start;
+        let end = statement.old_lines.end;
+        if a > 0 && b > 0 && extraction_calls.binary_search(&b).is_ok() && prefix.new_lines.is_empty() && !prefix.old_lines.is_empty()
+            && prefix.new_lines.start == b && prefix.old_lines.end == statement.old_lines.start
+            && statement.old_lines.len() > 1 && statement.new_lines.len() == 1
+            && trailing.old_lines == (end..end) && trailing.new_lines == (b + 1..b + 2)
+            && (i == 0 || edits[i - 1].old_lines.end < a && edits[i - 1].new_lines.end < b)
+            && matches!(&source.old().bytes()[old[a - 1]..old[a]], b"\n" | b"\r\n")
+            && source.old().bytes()[old[a - 1]..old[a]] == source.new_side().bytes()[trailing.new_bytes.clone()]
+        {
+            let exact = |left: Range<usize>, right: Range<usize>| make_hunk(
+                source, old[left.start]..old[left.end], new[right.start]..new[right.end], left, right,
+            );
+            edits[i] = exact(a - 1..a - 1, b - 1..b);
+            edits[i + 1] = exact(a - 1..a - 1, b..b + 1);
+            edits[i + 2] = exact(a..end, b + 2..b + 2);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Counts exact changes without constructing display hunks or their byte ranges and hashes.
-pub fn compute_counts(source: &SourcePair) -> LineCounts {
-    if source.old.bytes() == source.new.bytes() {
+pub fn compute_counts(source: &DocumentPair<forge_syntax::source::SourceVersion>) -> LineCounts {
+    if source.old().bytes() == source.new_side().bytes() {
         return LineCounts::default();
     }
-    if source.old.bytes().is_empty() || source.new.bytes().is_empty() {
+    if source.old().bytes().is_empty() || source.new_side().bytes().is_empty() {
         return LineCounts {
-            added: source.new.newline().line_count as u64,
-            deleted: source.old.newline().line_count as u64,
+            added: source.new_side().newline().line_count as u64,
+            deleted: source.old().newline().line_count as u64,
         };
     }
     let comparison = compare_lines(source);
@@ -265,60 +342,46 @@ pub fn compute_counts(source: &SourcePair) -> LineCounts {
     }
 }
 
-fn compare_lines(source: &SourcePair) -> Diff {
-    let input = InternedInput::new(source.old.bytes(), source.new.bytes());
+fn compare_lines(source: &DocumentPair<forge_syntax::source::SourceVersion>) -> Diff {
+    let input = InternedInput::new(source.old().bytes(), source.new_side().bytes());
     let mut comparison = Diff::compute(Algorithm::Histogram, &input);
     comparison.postprocess_lines(&input);
     comparison
 }
 
 /// Returns an exact added/deleted result only when at least one source side is empty.
-pub fn synthetic_hunk(source: SourcePair) -> Option<RawDiff> {
-    if !source.old.bytes().is_empty() && !source.new.bytes().is_empty() {
+pub fn synthetic_hunk(source: DocumentPair<forge_syntax::source::SourceVersion>) -> Option<RawDiff> {
+    if !source.old().bytes().is_empty() && !source.new_side().bytes().is_empty() {
         return None;
     }
-    let hunk = if source.old.bytes().is_empty() && source.new.bytes().is_empty() {
+    let hunk = if source.old().bytes().is_empty() && source.new_side().bytes().is_empty() {
         Vec::new()
     } else {
         vec![make_hunk(
             &source,
-            0..source.old.bytes().len(),
-            0..source.new.bytes().len(),
-            0..source.old.newline().line_count,
-            0..source.new.newline().line_count,
+            0..source.old().bytes().len(),
+            0..source.new_side().bytes().len(),
+            0..source.old().newline().line_count,
+            0..source.new_side().newline().line_count,
         )]
     };
     Some(RawDiff { source, hunk })
 }
 
 /// Extracts complete canonical changes. The Git owner must still verify mutation preconditions.
-pub fn patch_body(diff: &RawDiff, identity: RawHunkId) -> Result<PatchBody, PatchError> {
-    if diff.source.old.identity().representation != Representation::GitCanonical
-        || diff.source.new.identity().representation != Representation::GitCanonical
+fn append_body(diff: &RawDiff, hunk: &RawHunk, bytes: &mut Vec<u8>) -> Result<(), PatchError> {
+    if diff.source.old().identity().representation != Representation::GitCanonical
+        || diff.source.new_side().identity().representation != Representation::GitCanonical
     {
         return Err(PatchError::NonCanonicalSource);
     }
-    let hunk = diff
-        .hunk
-        .iter()
-        .find(|hunk| hunk.id == identity)
-        .ok_or(PatchError::UnknownHunk)?;
-    let mut bytes = Vec::new();
-    append_patch_lines(
-        &mut bytes,
-        b'-',
-        &diff.source.old.bytes()[hunk.old_bytes.clone()],
-    );
-    append_patch_lines(
-        &mut bytes,
-        b'+',
-        &diff.source.new.bytes()[hunk.new_bytes.clone()],
-    );
-    Ok(PatchBody { bytes })
+    append_patch_lines(bytes, b'-', &diff.source.old().bytes()[hunk.old_bytes.clone()]);
+    append_patch_lines(bytes, b'+', &diff.source.new_side().bytes()[hunk.new_bytes.clone()]);
+    Ok(())
 }
 
 fn make_hunk(
-    source: &SourcePair,
+    source: &DocumentPair<forge_syntax::source::SourceVersion>,
     old_bytes: Range<usize>,
     new_bytes: Range<usize>,
     old_lines: Range<usize>,
@@ -326,7 +389,7 @@ fn make_hunk(
 ) -> RawHunk {
     let mut digest = Sha256::new();
     digest.update(b"forge-raw-hunk-v1");
-    for identity in [source.old.identity(), source.new.identity()] {
+    for identity in [source.old().identity(), source.new_side().identity()] {
         digest.update(identity.content_hash);
         digest.update([match identity.representation {
             Representation::Raw => 0,
@@ -344,8 +407,8 @@ fn make_hunk(
     }
     let mut change = Sha256::new();
     for bytes in [
-        &source.old.bytes()[old_bytes.clone()],
-        &source.new.bytes()[new_bytes.clone()],
+        &source.old().bytes()[old_bytes.clone()],
+        &source.new_side().bytes()[new_bytes.clone()],
     ] {
         change.update((bytes.len() as u64).to_le_bytes());
         change.update(bytes);

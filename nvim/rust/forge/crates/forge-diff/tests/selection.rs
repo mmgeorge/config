@@ -1,14 +1,13 @@
+use forge_diff::source::DocumentPair;
 use forge_diff::cache::CacheLimits;
-use forge_diff::declaration_change::DeclarationPartition;
+use forge_diff::DeclarationPartition;
 use forge_diff::edit::{EditDirection, EditError, EditSelection, HunkLineSelection};
-use forge_diff::engine::{DiffEngine, DiffMatcher, DiffRequest};
 use forge_diff::patch::UnifiedPatch;
-use forge_diff::raw::RawDiff;
-use forge_diff::raw::compute_hunks;
-use forge_diff::raw::{LineAnchor, compute_partitioned_hunks};
-use forge_diff::semantic_view::SourceComparison;
-use forge_diff::visibility::DiffVisibility;
-use forge_syntax::source::{Representation, SourcePair};
+use forge_diff::RawDiff;
+use forge_diff::LineAnchor;
+use forge_diff::SourceComparison;
+use forge_diff::DiffVisibility;
+use forge_syntax::source::{Representation};
 use forge_syntax::source::{SourceSide, SourceVersion};
 use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkBudget;
@@ -19,20 +18,14 @@ async fn extraction_links(
     language: SyntaxLanguage,
     old: &str,
     new: &str,
-) -> Vec<forge_diff::extraction::Extraction> {
-    let engine = DiffEngine::new(CacheLimits::default(), 4);
+) -> Vec<forge_diff::Extraction> {
+    let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(old, new);
-    let (before, after) = syntax(&engine.source_analysis(), &source, language).await;
-    let diff = engine
-        .compare_with_syntax(
-            source,
-            Some(before.clone()),
-            Some(after.clone()),
-            WorkPriority::Visible,
-        )
+    let (before, after) = syntax(&syntax_engine, &source, language).await;
+    let diff = source.prepare(&engine, [Some(&before), Some(&after)]).analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
-    forge_diff::extraction::detect(&diff, &before, &after)
+    diff.extractions().to_vec()
 }
 
 #[tokio::test]
@@ -230,7 +223,7 @@ async fn extraction_requires_a_unique_new_helper_and_shared_body() {
   }
 }
 "#;
-    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     for (before_text, after_text, expected) in [
         (old.to_owned(), new.to_owned(), true),
         (
@@ -262,21 +255,15 @@ async fn extraction_requires_a_unique_new_helper_and_shared_body() {
     ] {
         let source = sources(&before_text, &after_text);
         let (before, after) = syntax(
-            &engine.source_analysis(),
+            &syntax_engine,
             &source,
             SyntaxLanguage::Typescript,
         )
         .await;
-        let diff = engine
-            .compare_with_syntax(
-                source,
-                Some(before.clone()),
-                Some(after.clone()),
-                WorkPriority::Visible,
-            )
+        let diff = source.prepare(&engine, [Some(&before), Some(&after)]).analyze_one(WorkPriority::Visible)
             .await
             .unwrap();
-        let links = forge_diff::extraction::detect(&diff, &before, &after);
+        let links = diff.extractions();
         assert_eq!(
             links.len(),
             usize::from(expected),
@@ -312,11 +299,11 @@ async fn extraction_requires_a_unique_new_helper_and_shared_body() {
             assert_eq!(link.moved[&16].inline.as_ref().unwrap()[0].text, "current");
             assert_eq!(
                 link.moved[&18].structural.as_ref().unwrap().change,
-                forge_diff::structural::Change::Preserved
+                forge_diff::StructuralChange::Preserved
             );
             assert_eq!(
                 link.moved[&19],
-                forge_diff::intraline::LineComparison::default(),
+                forge_diff::LineComparison::default(),
                 "new brace around preserved throw uses ordinary delimiter emphasis"
             );
             assert_eq!(
@@ -347,21 +334,15 @@ async fn extraction_requires_a_unique_new_helper_and_shared_body() {
 async fn syntax_alignment_precedes_blank_lines_and_round_trips_both_sources() {
     let old = "function dispatch() {\r\n  if (!ready) return current\r\n\r\n  // validate\r\n  const handoffs = waiting.map((shipment) => {\r\n    return shipment.id\r\n  })\r\n  use(handoffs)\r\n}\r\n";
     let new = "function dispatch() {\r\n  if (!ready) {\r\n    return current\r\n  }\r\n\r\n  const handoffs = prepare(current, waiting)\r\n\r\n  use(handoffs)\r\n}";
-    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(old, new);
     let (before, after) = syntax(
-        &engine.source_analysis(),
+        &syntax_engine,
         &source,
         SyntaxLanguage::Typescript,
     )
     .await;
-    let diff = engine
-        .compare_with_syntax(
-            source,
-            Some(before.clone()),
-            Some(after.clone()),
-            WorkPriority::Visible,
-        )
+    let diff = source.prepare(&engine, [Some(&before), Some(&after)]).analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     let index = diff
@@ -370,12 +351,12 @@ async fn syntax_alignment_precedes_blank_lines_and_round_trips_both_sources() {
         .position(|h| h.old_lines.contains(&4) && h.new_lines.contains(&5))
         .expect("one write hunk for the matched declaration");
     let hunk = &diff.hunks()[index];
-    let rows = forge_diff::structural::compare(&diff, index, &before, &after, None).unwrap();
+    let rows = diff.structural_rows(index, false).unwrap();
     let row = &rows[hunk.old_lines.len() + 5 - hunk.new_lines.start];
     let unit = row.structural.as_ref().unwrap();
     assert_eq!(unit.old, 4..7);
     assert_eq!(unit.new, 5..6);
-    assert_eq!(unit.change, forge_diff::structural::Change::Added);
+    assert_eq!(unit.change, forge_diff::StructuralChange::Added);
     assert_eq!(row.counterpart, None);
     let selected = EditSelection::capture(&diff, &[hunk.id], EditDirection::Forward).unwrap();
     let expected = format!(
@@ -416,19 +397,19 @@ const LUA_BEFORE: &str = "function a() end\n\ndo\n  prepare()\nend\n\nfunction b
 const LUA_AFTER: &str =
     "function a() end\n\nlocal function helper()\n  prepare()\nend\n\nfunction b() end\n";
 
-fn sources(old: &str, new: &str) -> SourcePair {
+fn sources(old: &str, new: &str) -> DocumentPair<forge_syntax::source::SourceVersion> {
     let version = |source: &str| {
         SourceVersion::new(source.as_bytes().to_owned(), Representation::Raw).unwrap()
     };
-    SourcePair {
-        old: version(old),
-        new: version(new),
-    }
+    DocumentPair::Both(
+        version(old),
+        version(new),
+    )
 }
 
 async fn syntax(
     engine: &std::sync::Arc<SourceAnalysis>,
-    source: &SourcePair,
+    source: &DocumentPair<forge_syntax::source::SourceVersion>,
     language: SyntaxLanguage,
 ) -> (HighlightedSource, HighlightedSource) {
     let request = |source| ParseRequest {
@@ -438,16 +419,15 @@ async fn syntax(
         deadline: None,
     };
     let (old, new) = tokio::join!(
-        engine.analyze(request(source.old.clone())),
-        engine.analyze(request(source.new.clone()))
+        engine.analyze(request(source.old().clone())),
+        engine.analyze(request(source.new_side().clone()))
     );
     (old.unwrap(), new.unwrap())
 }
 
 #[tokio::test]
 async fn partition_bounds_every_hunk_and_reproduces_the_new_source() {
-    let engine = DiffEngine::new(CacheLimits::default(), 4);
-    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let budget = WorkBudget::new(0, None);
     for (old, new, language) in [
         (BEFORE, AFTER, SyntaxLanguage::Rust),
@@ -458,7 +438,8 @@ async fn partition_bounds_every_hunk_and_reproduces_the_new_source() {
         let partition = DeclarationPartition::between(&before, &after, &budget)
             .unwrap()
             .unwrap();
-        let raw = compute_partitioned_hunks(source, &partition, &budget).unwrap();
+        let raw = source.prepare(&engine, [Some(&before), Some(&after)])
+            .analyze_one(WorkPriority::Visible).await.unwrap();
         for hunk in raw.hunks() {
             for anchor in &partition.anchors {
                 assert!(!(hunk.old_lines.start < anchor.old && anchor.old < hunk.old_lines.end));
@@ -473,17 +454,10 @@ async fn partition_bounds_every_hunk_and_reproduces_the_new_source() {
 
 #[tokio::test]
 async fn extract_function_keeps_moved_lines_out_of_context() {
-    let engine = DiffEngine::new(CacheLimits::default(), 4);
-    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(BEFORE, AFTER);
     let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
-    let raw = engine
-        .compare_with_syntax(
-            source.clone(),
-            Some(old.clone()),
-            Some(new.clone()),
-            WorkPriority::Visible,
-        )
+    let raw = source.clone().prepare(&engine, [Some(&old), Some(&new)]).analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     assert_eq!(
@@ -493,12 +467,7 @@ async fn extract_function_keeps_moved_lines_out_of_context() {
             .collect::<Vec<_>>(),
         [(2..6, 2..3), (8..8, 5..12)]
     );
-    let lines = engine
-        .compare(DiffRequest {
-            source,
-            priority: WorkPriority::Visible,
-            matcher: DiffMatcher::Lines,
-        })
+    let lines = source.prepare(&engine, [None, None]).analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     assert_ne!(raw.line_counts(), lines.line_counts());
@@ -506,18 +475,11 @@ async fn extract_function_keeps_moved_lines_out_of_context() {
 
 #[tokio::test]
 async fn scoped_extraction_can_apply_only_the_new_helper() {
-    let engine = DiffEngine::new(CacheLimits::default(), 4);
-    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let after = AFTER.replace("\n\nfn helper", "\nfn helper");
     let source = sources(BEFORE, &after);
     let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
-    let raw = engine
-        .compare_with_syntax(
-            source,
-            Some(old.clone()),
-            Some(new.clone()),
-            WorkPriority::Visible,
-        )
+    let raw = source.prepare(&engine, [Some(&old), Some(&new)]).analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     let comparison = SourceComparison::analyze(&raw, Some(&old), Some(&new)).unwrap();
@@ -540,17 +502,10 @@ async fn scoped_extraction_can_apply_only_the_new_helper() {
 
 #[tokio::test]
 async fn an_unpaired_lua_function_cannot_claim_a_block_opener() {
-    let engine = DiffEngine::new(CacheLimits::default(), 4);
-    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(LUA_BEFORE, LUA_AFTER);
     let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Lua).await;
-    let raw = engine
-        .compare_with_syntax(
-            source,
-            Some(old.clone()),
-            Some(new.clone()),
-            WorkPriority::Visible,
-        )
+    let raw = source.prepare(&engine, [Some(&old), Some(&new)]).analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     assert_eq!(raw.hunks().len(), 1);
@@ -577,8 +532,7 @@ async fn an_unpaired_lua_function_cannot_claim_a_block_opener() {
 async fn repeated_and_reordered_siblings_are_only_paired_in_order() {
     let old = "fn same() {}\nfn a() {}\nfn b() {}\nfn same() {}\n";
     let new = "fn same() {}\nfn b() {}\nfn a() {}\nfn same() {}\n";
-    let engine = DiffEngine::new(Default::default(), 4);
-    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let (_, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(old, new);
     let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
     let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
@@ -591,8 +545,7 @@ async fn repeated_and_reordered_siblings_are_only_paired_in_order() {
 
 #[tokio::test]
 async fn anchors_follow_valid_declaration_boundaries_without_overlapping_siblings() {
-    let engine = DiffEngine::new(Default::default(), 4);
-    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let (_, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     for (language, before, after, expected) in [
         (
             SyntaxLanguage::Rust,
@@ -643,10 +596,10 @@ async fn anchors_follow_valid_declaration_boundaries_without_overlapping_sibling
 }
 
 fn comparison(before: &str, after: &str) -> RawDiff {
-    compute_hunks(SourcePair {
-        old: SourceVersion::new(before.as_bytes().to_vec(), Representation::GitCanonical).unwrap(),
-        new: SourceVersion::new(after.as_bytes().to_vec(), Representation::GitCanonical).unwrap(),
-    })
+    DocumentPair::Both(
+        SourceVersion::new(before.as_bytes().to_vec(), Representation::GitCanonical).unwrap(),
+        SourceVersion::new(after.as_bytes().to_vec(), Representation::GitCanonical).unwrap(),
+    ).exact()
 }
 
 #[test]
@@ -757,7 +710,7 @@ fn pending_edits_survive_insertions_and_rollback_without_new_hunk_ids() {
     let rebased = second.rebase_over(&applied).unwrap();
     assert_eq!(
         rebased.apply().unwrap().after().bytes(),
-        analysis.source().new.bytes()
+        analysis.source().new_side().bytes()
     );
     let reverted = applied.inverse().apply().unwrap();
     assert_eq!(

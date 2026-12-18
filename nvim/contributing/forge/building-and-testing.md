@@ -36,6 +36,22 @@ crates keep the workspace's development settings.
 
 For an explicit release build, use `rust-build-release` or `:ForgeBuildRelease`. Set `vim.g.forge_build_profile = "release"` before Forge loads to select `target/release`; the default is `dev`.
 
+## Profiling diffs
+
+Outside Harness, run the examples from the repository root. Inside Harness, use only configured checks. When no profiling check exists, report which distributions remain unmeasured.
+
+```nu
+cd nvim/rust/forge
+cargo run --locked --release -p forge-diff --example measure_raw -- --fixture single_change --samples 25
+cargo run --locked --release -p forge-diff-view --example measure_projection -- --fixture changed_value --samples 25
+```
+
+Omit `--fixture` for generated inputs and all committed source pairs. Both `--fixture` and `--path` select by substring. The comparison paths are `cold`, `disabled`, `parser_warm`, `warm`, `transient`, `update`, `refresh`, `reverse`, `join` and `lines`. Compare cold and disabled timings for collector overhead. The join path races two callers. Confirm actual sharing from the joined outcome. The move scenario explicitly enables snapshot matching in the comparison driver.
+
+Projection paths combine `cold` or `warm` with `_page` or `_one`. Both start from a completed comparison. Warm runs redraw an already delivered first page. The driver times remaining demand, rendering, block serialization and filtering separately. Only rows with an available replacement produce split and restore samples.
+
+Each JSON line records settings, a measurement or a summary. Keep the same Cargo profile, platform, fixture, worker count and sample count for both revisions. Measure process startup externally on the built executable. Service setup excludes process startup and process-wide query caches can survive across samples. Each summary aggregates elapsed nanoseconds per sample by phase and outcome, then reports the median, p95 and maximum across samples containing that phase. Overlapping worker intervals can exceed wall time. Use `driver.compare` for wall time and `driver.retained` for cache bytes. A missing phase has no measured value.
+
 ## Tests
 
 Put Rust behavior tests under the owning crate's `tests/` directory. Exercise

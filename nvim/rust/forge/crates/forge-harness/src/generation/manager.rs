@@ -737,6 +737,7 @@ impl BackgroundManager {
             crate::workspace::WorkspaceKind::Git(PathBuf::from(&request.context.workspace)),
             Arc::clone(&self.repositories),
             Arc::clone(&self.diff),
+            Arc::clone(&self.syntax),
             Arc::new(crate::checks::LocalCheckCommands),
         )?;
         // Publish the presentation with the new session before a viewer can open it.

@@ -220,7 +220,7 @@ impl SourceDocumentService {
             diff_view: (kind == "diff").then(|| {
                 forge_diff_view::view::DiffViewState::new(
                     forge_diff_view::view::DiffCapabilities::Source,
-                    forge_diff::visibility::DiffVisibility::All,
+                    forge_diff::DiffVisibility::All,
                 )
             }),
             buffer: BufferDocument::new(id.clone(), Vec::new())?,

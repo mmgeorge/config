@@ -34,11 +34,11 @@ pub fn write_unified(
     write_path(after_header, output)?;
     output.write_all(b"\n")?;
     let mut old = SourceLines {
-        remaining: diff.source().old.text().split_inclusive('\n'),
+        remaining: diff.source().old().text().split_inclusive('\n'),
         position: 0,
     };
     let mut new = SourceLines {
-        remaining: diff.source().new.text().split_inclusive('\n'),
+        remaining: diff.source().new_side().text().split_inclusive('\n'),
         position: 0,
     };
     for group in group_hunks(diff, context) {

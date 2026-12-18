@@ -15,6 +15,7 @@ mod cache;
 mod configuration;
 mod context;
 mod diff;
+pub mod normalized;
 mod rename;
 pub use rename::{RenameReference, RenameReferences};
 mod extraction;

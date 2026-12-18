@@ -1,5 +1,6 @@
 //! Retained source presentations publish headings before demand-loaded implementation rows.
 
+use crate::cursor::{DisplayGap};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
@@ -21,13 +22,13 @@ use crate::projection::{GapExtent, gap_block, number_width};
 use crate::source_view::{DeclarationSignature, SourceViewCursor};
 use crate::view::{DiffPresentation, DiffViewOptions};
 use forge_diff::cache::AnalysisHandle;
-use forge_diff::display::{
-    ChunkLimits, DisplayGap, DisplayHunk, DisplayRow, DisplaySource, DisplayState, RowCoordinates,
+use forge_diff::{
+    ChunkLimits, DisplayHunk, DisplayRow, DisplaySource, DisplayState, RowCoordinates,
 };
-use forge_diff::extraction::{Extraction, detect};
-use forge_diff::intraline::LineComparison;
-use forge_diff::semantic_view::{SourceComparison, SourceDeclarationNode};
-use forge_diff::visibility::DiffVisibility;
+use forge_diff::Extraction;
+use forge_diff::LineComparison;
+use forge_diff::{SourceComparison, SourceDeclarationNode};
+use forge_diff::DiffVisibility;
 use forge_syntax::source::SourceSide;
 use forge_syntax::syntax::HighlightedSource;
 
@@ -44,9 +45,6 @@ pub enum SourceDiffElement<'source> {
 pub struct SourceDiffProjection {
     diff: AnalysisHandle,
     inline_replacements: bool,
-    extractions: Arc<std::sync::OnceLock<Vec<Extraction>>>,
-    moved_comments: Arc<std::sync::OnceLock<BTreeMap<usize, LineComparison>>>,
-    renames: Arc<forge_diff::rename::RenameComparison>,
     old_syntax: Option<HighlightedSource>,
     new_syntax: Option<HighlightedSource>,
     comparison: Option<Arc<SourceComparison>>,
@@ -92,13 +90,39 @@ struct SplitPart<'a> {
     strike_wrapper: bool,
 }
 
+fn compact_reflow(row: &DisplayRow) -> Option<LineComparison> {
+    let unit = row.comparison.structural.as_ref()?;
+    if unit.old.len() != 1 || unit.new.len() <= 1 || row.new_coordinate().is_none() {
+        return None;
+    }
+    let punctuation = |text: &str| match text.trim() {
+        "{" | "}" => true,
+        "," => row.text.contains(':'),
+        _ => false,
+    };
+    if !row.comparison.spans.iter().any(|range| punctuation(&row.text[range.clone()]))
+        && !(row.comparison.spans.is_empty() && punctuation(&row.text))
+    {
+        return None;
+    }
+    let mut comparison = row.comparison.clone();
+    comparison.spans.retain(|range| !punctuation(&row.text[range.clone()]));
+    if comparison.spans.is_empty() && comparison.inline.as_ref().is_none_or(Vec::is_empty)
+        && (!row.comparison.spans.is_empty() || punctuation(&row.text))
+    {
+        comparison.structural.as_mut()?.change = forge_diff::StructuralChange::Preserved;
+        comparison.whole_line_change = false;
+    }
+    (comparison != row.comparison).then_some(comparison)
+}
+
 fn removed_wrapper(
     comparison: &LineComparison, old: &HighlightedSource, new: &HighlightedSource,
     new_line: usize,
 ) -> bool {
     let Some(parts) = comparison.inline.as_deref() else { return false };
     if parts.len() != 2 || !comparison.spans.is_empty() { return false; }
-    let position = |part: &forge_diff::intraline::InlineRemoval| {
+    let position = |part: &forge_diff::InlineRemoval| {
         (part.text.len() == 1).then_some((part.old_line.or(comparison.counterpart)?, part.old_column))
     };
     let (Some(a), Some(b)) = (position(&parts[0]), position(&parts[1])) else { return false };
@@ -206,7 +230,7 @@ impl OutlineRows {
     fn finish(
         mut self,
         blocks: &mut Vec<BufferBlock>,
-        diff: &forge_diff::raw::RawDiff,
+        diff: &forge_diff::RawDiff,
     ) -> Result<(), ContractError> {
         while !self.before.is_empty() || !self.after.is_empty() {
             let take_old = match (self.before.front(), self.after.front()) {
@@ -293,9 +317,6 @@ impl SourceDiffProjection {
             ))),
             diff,
             inline_replacements: false,
-            extractions: Default::default(),
-            moved_comments: Default::default(),
-            renames: Default::default(),
             expanded_calls: Default::default(),
             split_lines: Default::default(),
             old_syntax,
@@ -337,6 +358,17 @@ impl SourceDiffProjection {
 
     /// Change options on a disposable candidate. Discard it if any step fails.
     pub(crate) fn configure(&mut self, options: DiffViewOptions) -> Result<(), ContractError> {
+        let phase = self.diff.profile().measure("view.visibility");
+        let result = self.apply_options(options);
+        phase.finish(if result.is_ok() {
+            forge_syntax::profile::Outcome::Completed
+        } else {
+            forge_syntax::profile::Outcome::Failed
+        }, self.diff.hunks().len(), 0);
+        result
+    }
+
+    fn apply_options(&mut self, options: DiffViewOptions) -> Result<(), ContractError> {
         if options == self.options {
             return Ok(());
         }
@@ -495,7 +527,7 @@ impl SourceDiffProjection {
     pub fn navigation_scope(&self, owner: &str) -> String {
         let mut hash = Sha256::new();
         hash.update(owner.as_bytes());
-        for source in [&self.diff.source().old, &self.diff.source().new] {
+        for source in [self.diff.source().old(), self.diff.source().new_side()] {
             let identity = source.identity();
             hash.update(identity.content_hash);
             hash.update(format!("{:?}", identity.representation).as_bytes());
@@ -668,7 +700,7 @@ impl SourceDiffProjection {
     pub fn declaration_hunks(
         &self,
         identity: &str,
-    ) -> Result<Vec<forge_diff::raw::RawHunkId>, ContractError> {
+    ) -> Result<Vec<forge_diff::RawHunkId>, ContractError> {
         let comparison = self
             .comparison
             .as_ref()
@@ -689,7 +721,7 @@ impl SourceDiffProjection {
             (&comparison.after, change.after, false),
         ] {
             if let Some(index) = index {
-                region.extend(forge_diff::semantic_view::intersecting_edits(
+                region.extend(forge_diff::intersecting_edits(
                     &self.diff,
                     &inventory.declaration[index].source_bytes,
                     old,
@@ -731,7 +763,7 @@ impl SourceDiffProjection {
                     && self.options.hide_rename_references
                     && self.options.visibility == DiffVisibility::All
                 {
-                    page.cursor.hide_rename_references(self.renames.clone());
+                    page.cursor.hide_rename_references();
                 }
             }
             page.demand(limits);
@@ -1054,12 +1086,12 @@ impl SourceDiffProjection {
             }
             let (source, token) = if let Some(next) = change.after {
                 (
-                    &comparison.source.new,
+                    comparison.source.new_side(),
                     comparison.after.declaration[next].source_bytes.start,
                 )
             } else {
                 (
-                    &comparison.source.old,
+                    comparison.source.old(),
                     comparison.before.declaration[change.before.expect("old declaration")]
                         .source_bytes
                         .start,
@@ -1254,14 +1286,7 @@ impl SourceDiffProjection {
             return None;
         }
         let line = row.new_coordinate()?.line;
-        let before = self.old_syntax.as_ref()?;
-        let after = self.new_syntax.as_ref()?;
-        if !crate::source_filter::is_comment_row(after, line, &row.text) {
-            return None;
-        }
-        self.moved_comments
-            .get_or_init(|| forge_diff::structural::moved_comments(&self.diff, before, after))
-            .get(&line)
+        self.diff.moved_comment(line)
     }
 
     /// The displayed comparison can differ from the raw row used for staging.
@@ -1287,11 +1312,7 @@ impl SourceDiffProjection {
         if !self.full_structural() || self.options.disable_extractions {
             return &[];
         }
-        self.extractions
-            .get_or_init(|| match (&self.old_syntax, &self.new_syntax) {
-                (Some(old), Some(new)) => detect(&self.diff, old, new),
-                _ => Vec::new(),
-            })
+        self.diff.extractions()
     }
 
     pub fn toggle_extraction(&mut self, line: usize) -> Result<(), ContractError> {
@@ -1313,6 +1334,7 @@ impl SourceDiffProjection {
 
     /// Toggle a retained combined row without advancing the source cursor.
     pub fn toggle_replacement(&mut self, line: usize) -> Result<(), ContractError> {
+        let phase = self.diff.profile().measure("view.split");
         let (original, comparison) = self.active_pages().find_map(|page| {
             page.row.from(0).find_map(|row| {
                 (row.new_coordinate()?.line == line).then_some(())?;
@@ -1329,16 +1351,17 @@ impl SourceDiffProjection {
             };
             Arc::make_mut(&mut self.split_lines).insert(line, split);
         }
+        phase.finish(forge_syntax::profile::Outcome::Completed, 1, 0);
         Ok(())
     }
 
     fn replacement<'a>(&'a self, row: &'a DisplayRow) -> Option<&'a LineComparison> {
         self.paired_row(row).filter(|comparison| !comparison.structural.as_ref()
-            .is_some_and(|unit| unit.change == forge_diff::structural::Change::Preserved))
+            .is_some_and(|unit| unit.change == forge_diff::StructuralChange::Preserved))
     }
 
     fn paired_row<'a>(&'a self, row: &'a DisplayRow) -> Option<&'a LineComparison> {
-        use forge_diff::structural::Change;
+        use forge_diff::StructuralChange as Change;
         let line = row.new_coordinate()?.line;
         if !self.inline_replacements
             || row.raw_id.is_none()
@@ -1370,16 +1393,16 @@ impl SourceDiffProjection {
         let text = self
             .old_syntax
             .as_ref()
-            .and_then(|syntax| syntax.source_row(old_line))
+            .and_then(|syntax| syntax.source().view(syntax.source_row(old_line)?))
             .or_else(|| {
-                self.diff.source().old.text()[hunk.old_bytes.clone()]
-                    .lines()
-                    .nth(old_line - hunk.old_lines.start)
+                let source = self.diff.source().old();
+                let line = source.text()[hunk.old_bytes.clone()].lines().nth(old_line - hunk.old_lines.start)?;
+                source.view(line)
             })
             .ok_or(ContractError("replacement original is missing"))?;
         Ok(DisplayRow {
             group_index,
-            text: text.to_owned(),
+            text,
             source: DisplaySource::Diff(RowCoordinates::Removed { old_line }),
             raw_id: Some(hunk.id),
             comparison: Default::default(),
@@ -1504,7 +1527,7 @@ impl SourceDiffProjection {
                 };
                 let call = links.iter().find(|link| Some(link.call) == line);
                 // Keep the original coordinates for navigation, selection and writes.
-                let presentation = split
+                let mut presentation = split
                     .is_none()
                     .then(|| self.comparison_override(row))
                     .flatten()
@@ -1512,6 +1535,28 @@ impl SourceDiffProjection {
                         comparison: comparison.clone(),
                         ..row.clone()
                     });
+                if self.options.compact_context && split.is_none() {
+                    let display = presentation.as_ref().unwrap_or(row);
+                    if let Some(line) = line
+                        && forge_syntax::syntax::delimiters_only(&row.text)
+                        && let Some(owner) = self.new_syntax.as_ref().and_then(|source| source.delimiter_owner(line))
+                        && owner.end.0 == line
+                        && let Some(opening) = links.iter().find_map(|link| link.moved.get(&owner.start.0))
+                        && let Some(old) = opening.counterpart
+                        && display.comparison.counterpart.is_none()
+                    {
+                        let comparison = LineComparison {
+                            structural: Some(forge_diff::StructuralRow {
+                                old: old..old + 1, new: owner.start.0..line + 1,
+                                change: forge_diff::StructuralChange::Preserved,
+                            }),
+                            ..Default::default()
+                        };
+                        presentation = Some(DisplayRow { comparison, ..row.clone() });
+                    } else if let Some(comparison) = compact_reflow(display) {
+                        presentation = Some(DisplayRow { comparison, ..row.clone() });
+                    }
+                }
                 let mut rendered = presenter.row_with_syntax(
                     match split {
                         Some(part) if line.is_some() => part.combined.clone(),
@@ -1654,7 +1699,7 @@ impl SourceDiffProjection {
                 if !single && gap.remaining > 0 {
                     let marker = DisplayRow {
                         group_index: row.group_index,
-                        text: String::new(),
+                        text: Default::default(),
                         source: DisplaySource::Gap,
                         raw_id: None,
                         comparison: Default::default(),

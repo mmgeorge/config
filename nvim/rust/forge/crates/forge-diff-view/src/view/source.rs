@@ -1,9 +1,10 @@
 //! Acquire evidence from the immutable owner selected by the document.
+use forge_diff::source::DocumentPair;
 use super::model::*;
 use crate::saved_projection::SavedPatchPresentation;
-use forge_diff::raw::LineAnchor;
+use forge_diff::LineAnchor;
 use forge_diff::saved_source::SavedDiffSource;
-use forge_syntax::source::{SourceCoordinate, SourcePair, SourceVersion};
+use forge_syntax::source::{SourceCoordinate, SourceVersion};
 use forge_syntax::syntax::SyntaxLanguage;
 use std::{ops::Range, sync::Arc};
 
@@ -29,7 +30,7 @@ pub enum DiffContent {
 
 #[derive(Clone)]
 pub struct Comparison {
-    pub source: SourcePair,
+    pub source: DocumentPair<forge_syntax::source::SourceVersion>,
     pub line_offset: usize,
     pub language: Option<SyntaxLanguage>,
     pub matching: Matching,

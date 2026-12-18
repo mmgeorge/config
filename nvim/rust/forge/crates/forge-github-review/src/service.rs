@@ -951,7 +951,7 @@ impl ReviewService {
         diff: Arc<forge_diff::engine::DiffEngine>,
         syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
     ) -> Self {
-        let mut service = Self::with_analysis(github, diff.analysis_pool());
+        let mut service = Self::with_analysis(github, syntax.pool());
         service.repositories = repositories;
         service.diff = Some(diff);
         service.syntax = Some(syntax);

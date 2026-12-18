@@ -69,6 +69,7 @@ pub struct PoolShutdown {
 /// Shares cancellation and an optional cooperative deadline with one native job.
 #[derive(Clone)]
 pub struct WorkBudget {
+    pub profile: crate::profile::Profile,
     input_bytes: usize,
     deadline: WorkDeadline,
     cancelled: Arc<AtomicBool>,
@@ -111,6 +112,7 @@ pub struct WorkPermit {
 /// Closing admission drains accepted work. Dropping the pool never waits for running native code.
 /// Worker threads retain accepted jobs and their input charges until completion.
 pub struct AnalysisPool {
+    sink: Option<Arc<dyn crate::profile::ProfileSink>>,
     shared: Arc<PoolShared>,
     worker: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -149,11 +151,17 @@ struct WorkLease {
 }
 
 impl WorkBudget {
+    /// Observe work under the admitted job's operation.
+    pub fn profile(&self) -> crate::profile::Profile {
+        self.profile.clone()
+    }
+
     pub fn new(input_bytes: usize, deadline: Option<Instant>) -> Self {
         Self {
             input_bytes,
             deadline: deadline.map_or(WorkDeadline::Unbounded, WorkDeadline::At),
             cancelled: Arc::new(AtomicBool::new(false)),
+            profile: Default::default(),
         }
     }
 
@@ -167,6 +175,7 @@ impl WorkBudget {
             input_bytes,
             deadline: WorkDeadline::Signal(expired),
             cancelled: Arc::new(AtomicBool::new(false)),
+            profile: Default::default(),
         }
     }
 
@@ -183,8 +192,20 @@ impl WorkBudget {
 }
 
 impl AnalysisPool {
+    /// Install the host collector before sharing the pool.
+    pub fn with_profiler(mut self, sink: Arc<dyn crate::profile::ProfileSink>) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// Sample collector interest once for this request.
+    pub fn profile(&self) -> crate::profile::Profile {
+        crate::profile::Profile::start(self.sink.as_ref())
+    }
+
     pub fn new(limits: PoolLimits) -> Self {
         Self {
+            sink: None,
             shared: Arc::new(PoolShared {
                 limits,
                 state: Mutex::new(PoolState {
@@ -219,8 +240,11 @@ impl AnalysisPool {
     pub fn reserve(
         &self,
         priority: WorkPriority,
-        budget: WorkBudget,
+        mut budget: WorkBudget,
     ) -> Result<WorkPermit, PoolError> {
+        if !budget.profile.enabled() {
+            budget.profile = self.profile();
+        }
         budget.check().map_err(PoolError::Stopped)?;
         let mut state = self.shared.state.lock().expect("analysis pool poisoned");
         if state.closed {
@@ -419,9 +443,22 @@ impl WorkPermit {
     pub fn submit(self, task: impl FnOnce(WorkBudget) + Send + 'static) -> WorkTicket {
         let shared = Arc::clone(&self.lease.shared);
         let ticket = self.ticket();
+        let profile = &self.lease.record.budget.profile;
+        let task: Box<dyn FnOnce(WorkBudget) + Send> = if profile.enabled() {
+            let queued = profile.measure("worker.queue");
+            Box::new(move |budget: WorkBudget| {
+                use crate::profile::Outcome;
+                queued.finish(Outcome::Completed, 1, budget.input_bytes);
+                let running = budget.profile.measure("worker.run");
+                task(budget);
+                running.finish(Outcome::Completed, 1, 0);
+            })
+        } else {
+            Box::new(task)
+        };
         shared.state.lock().expect("analysis pool poisoned").queue[self.priority as usize]
             .push_back(WorkItem {
-                task: Box::new(task),
+                task,
                 lease: self.lease,
             });
         shared.ready.notify_one();

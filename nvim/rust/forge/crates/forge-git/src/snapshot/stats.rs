@@ -1,10 +1,9 @@
+use forge_diff::source::DocumentPair;
 use std::time::Instant;
 
 use crate::error::Result;
-use forge_diff::cache::{AnalysisKey, AnalysisStore};
-use forge_diff::engine::reservation_bytes;
-use forge_diff::raw::{compute_counts, compute_hunks};
-use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_diff::{cache::AnalysisStore, CountSource, count_changes};
+use forge_syntax::source::{Representation, SourceVersion};
 
 use super::count_cache::{
     CountEntry, CountInput, CountStamp, LineStatsCache, MAX_COUNT_BYTES, MAX_COUNT_ENTRIES,
@@ -156,49 +155,32 @@ pub(crate) fn collect(
                 Some(gix::objs::compute_hash(
                     local.object_hash(),
                     gix::objs::Kind::Blob,
-                    source.new.bytes(),
+                    source.new_side().bytes(),
                 )?)
             };
-            timing.source_bytes += source.old.bytes().len() + source.new.bytes().len();
+            timing.source_bytes += source.old().bytes().len() + source.new_side().bytes().len();
             let started = Instant::now();
-            let key = retain.then(|| AnalysisKey {
-                matcher: forge_diff::cache::MatcherKey::Lines,
-                old: source.old.identity(),
-                new: source.new.identity(),
-            });
-            let cached = key.and_then(|key| analysis.and_then(|cache| cache.get(key)));
-            let (counts, retained) = if let Some(cached) = cached {
+            let fast = source.old().bytes().is_empty()
+                || source.new_side().bytes().is_empty()
+                || source.old().bytes() == source.new_side().bytes();
+            let (counts, outcome) = count_changes(source, analysis.filter(|_| retain))
+                .map_err(|error| crate::GitError::external("publish statistics cache", error))?;
+            if matches!(outcome, CountSource::Hit(_)) {
                 timing.cache_hits += 1;
-                (cached.line_counts(), true)
+            } else if fast {
+                timing.fast_count_pairs += 1;
             } else {
-                let fast = source.old.bytes().is_empty()
-                    || source.new.bytes().is_empty()
-                    || source.old.bytes() == source.new.bytes();
-                if fast {
-                    timing.fast_count_pairs += 1
-                } else {
-                    timing.compared_pairs += 1
-                }
-                let reservation = analysis
-                    .filter(|_| retain)
-                    .and_then(|cache| cache.try_reserve(reservation_bytes(&source)).ok());
-                if let (Some(cache), Some(reservation)) = (analysis, reservation) {
-                    let diff = compute_hunks(source);
-                    let counts = diff.line_counts();
-                    cache
-                        .insert(
-                            key.expect("retained analysis has an identity"),
-                            reservation,
-                            diff,
-                        )
-                        .map_err(|error| {
-                            crate::GitError::external("publish statistics cache", error)
-                        })?;
+                timing.compared_pairs += 1;
+            }
+            let key = match outcome {
+                CountSource::Hit(key) => Some(key),
+                CountSource::Retained(key) => {
                     timing.cache_retained += 1;
-                    (counts, true)
-                } else {
+                    Some(key)
+                }
+                CountSource::Transient => {
                     timing.cache_skipped += 1;
-                    (compute_counts(&source), false)
+                    None
                 }
             };
             timing.diff_us += started.elapsed().as_micros();
@@ -215,11 +197,8 @@ pub(crate) fn collect(
                     blob,
                 });
             }
-            if retained {
-                path.analysis[usize::from(staged)] = Some(PreparedAnalysis::new(
-                    key.expect("retained analysis has an identity"),
-                    origin,
-                ));
+            if let Some(key) = key {
+                path.analysis[usize::from(staged)] = Some(PreparedAnalysis::new(key, origin));
             }
             if count_cache.is_some() {
                 let entry = CountEntry {
@@ -284,7 +263,7 @@ fn source_pair(
     empty: &SourceVersion,
     index_content: &mut Option<Option<FileContent>>,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<(SourcePair, ContentOrigin)>> {
+) -> Result<Option<(DocumentPair<forge_syntax::source::SourceVersion>, ContentOrigin)>> {
     let old = match &record.state {
         PathState::Tracked { head, index, .. } => {
             if index_content.is_none() {
@@ -318,10 +297,10 @@ fn source_pair(
     };
     Ok(new.map(|new| {
         (
-            SourcePair {
-                old: old.source,
-                new: new.source,
-            },
+            DocumentPair::Both(
+                old.source,
+                new.source,
+            ),
             new.origin,
         )
     }))

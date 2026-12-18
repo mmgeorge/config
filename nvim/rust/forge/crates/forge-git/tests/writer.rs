@@ -1,6 +1,6 @@
+use forge_diff::source::DocumentPair;
 use forge_diff::{
     edit::{EditDirection, EditSelection},
-    raw::compute_hunks,
 };
 use forge_git::{
     RepositoryPath,
@@ -16,7 +16,6 @@ use forge_git::{
         TargetCompletion, WriteOutcome,
     },
 };
-use forge_syntax::source::SourcePair;
 use std::{collections::HashSet, sync::Arc};
 
 async fn fixture() -> (
@@ -399,21 +398,21 @@ fn scoped_patch_target(old: &str, new: &str, replacement: &str, reverse: bool) -
     let source = |text: &str| {
         SourceVersion::new(text.as_bytes().to_vec(), Representation::GitCanonical).unwrap()
     };
-    let analysis = compute_hunks(SourcePair {
-        old: source(old),
-        new: source(new),
-    });
-    let payload = compute_hunks(if reverse {
-        SourcePair {
-            old: source(replacement),
-            new: source(new),
-        }
+    let analysis = DocumentPair::Both(
+        source(old),
+        source(new),
+    ).exact();
+    let payload = (if reverse {
+        DocumentPair::Both(
+            source(replacement),
+            source(new),
+        )
     } else {
-        SourcePair {
-            old: source(old),
-            new: source(replacement),
-        }
-    });
+        DocumentPair::Both(
+            source(old),
+            source(replacement),
+        )
+    }).exact();
     let scoped = EditSelection::capture(
         &payload,
         &payload

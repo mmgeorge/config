@@ -112,10 +112,10 @@ impl Source {
             )
             .await?;
         let (side, version) = match self.side {
-            Side::Old if !pair.old.bytes().is_empty() => (Side::Old, pair.old),
-            Side::New if !pair.new.bytes().is_empty() => (Side::New, pair.new),
-            Side::Old => (Side::New, pair.new),
-            Side::New => (Side::Old, pair.old),
+            Side::Old if !pair.old().bytes().is_empty() => (Side::Old, pair.old().clone()),
+            Side::New if !pair.new_side().bytes().is_empty() => (Side::New, pair.new_side().clone()),
+            Side::Old => (Side::New, pair.new_side().clone()),
+            Side::New => (Side::Old, pair.old().clone()),
         };
         Ok((workspace, side, version))
     }

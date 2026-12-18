@@ -1,0 +1,18 @@
+68 68 ~         minimum: [-3500-]{+3800+},
+70 70 ~         message: "WINTER10 requires [-3500-]{+3800+} cents of merchandise",
+71 71 ~       }, (subtotal) => Math.min([-1800-]{+2100+}, Math.floor(subtotal / 10))),
+- 72 +       {+CampaignFactory.rule({+}
+- 73 +         {+code: "CEDAR7",+}
+- 74 +         {+minimum: 6500,+}
+- 75 +         {+eligibility: (request) => request.zone !== "metro" && request.service === "economy",+}
+- 76 +         {+message: "CEDAR7 requires economy delivery outside the metro zone",+}
+- 77 +       {+}, () => 700),+}
+74 80 ~         minimum: [-5000-]{+5500+},
+75 81 ~         eligibility: (request) => request.zone === "regional"{+ && request.preference !== "shortest"+},
+76 82 ~         message: "RIDGE5 requires a regional order [-with 5000 cents of merchandise-]{+that can use the Ridge lane+}",
+78 - -       [-CampaignFactory.rule({-]
+79 - -         [-code: "WEEKENDER",-]
+80 - -         [-minimum: 6000,-]
+81 - -         [-eligibility: (request) => request.service === "economy" && request.zone !== "remote",-]
+82 - -         [-message: "WEEKENDER requires an economy order outside the remote zone",-]
+83 - -       [-}, () => 750),-]

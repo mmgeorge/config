@@ -1,3 +1,4 @@
+use forge_diff::source::DocumentPair;
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -8,7 +9,7 @@ use forge_git::{
     snapshot::{ChangeKind, ObjectState, PathRecord, PathState},
     store::RepositoryStore,
 };
-use forge_syntax::{source::SourcePair, syntax::SyntaxLanguage};
+use forge_syntax::{syntax::SyntaxLanguage};
 
 use crate::StatusSection;
 
@@ -99,11 +100,11 @@ pub(crate) async fn sources(
     repository: &Arc<RepositoryState>,
     record: &PathRecord,
     section: StatusSection,
-) -> Result<(SourcePair, BodyKind)> {
+) -> Result<(DocumentPair<forge_syntax::source::SourceVersion>, BodyKind)> {
     let selected = selection(record, section)?;
     let old = acquire_source(store, repository, selected.old).await?;
     let new = acquire_source(store, repository, selected.new).await?;
-    Ok((SourcePair { old, new }, selected.kind))
+    Ok((DocumentPair::Both( old, new ), selected.kind))
 }
 
 fn object(state: &ObjectState) -> Option<ContentSource> {
@@ -121,7 +122,7 @@ fn kind(change: ChangeKind) -> BodyKind {
 /// Select syntax only for complete editable sources, never expanded LFS display content.
 pub(crate) fn diff_language(
     path: &forge_git::RepositoryPath,
-    source: &SourcePair,
+    source: &DocumentPair<forge_syntax::source::SourceVersion>,
 ) -> Option<SyntaxLanguage> {
     if source.display_only() {
         return None;
