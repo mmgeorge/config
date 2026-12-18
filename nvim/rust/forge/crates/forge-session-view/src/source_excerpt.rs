@@ -634,8 +634,7 @@ fn embed_comparisons(
             priority: 110,
         });
         if result.is_ok() {
-            forge_diff_view::view::illustration::decorate(rendered, &code)?;
-            rendered.code.push(code);
+            forge_diff_view::view::illustration::embed(rendered, code)?;
         }
         inserted = true;
     }

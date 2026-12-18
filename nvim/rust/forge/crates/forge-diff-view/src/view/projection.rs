@@ -209,9 +209,10 @@ impl ComparisonProjection {
         let identities = (source.old().identity(), source.new_side().identity());
         let counts = analysis.line_counts();
         let mut cursor = DisplayCursor::new(analysis, 3);
+        cursor.enable_inline_replacements();
         if let [Some(old), Some(new)] = syntax {
             cursor = cursor.with_syntax_context(Some(old), Some(new));
-            cursor.enable_inline_replacements();
+            cursor.enable_structural_matching(old, new);
         } else {
             cursor = cursor.with_line_context();
         }
@@ -280,6 +281,9 @@ impl PageCursor for ComparisonProjection {
             }
             for row in rows.iter_mut() {
                 shift_source(&mut row.source, self.offset);
+                if let Some(line) = &mut row.comparison.counterpart {
+                    *line += self.offset;
+                }
             }
             blocks.push(presenter.rows(
                 BlockId(format!("{}:rows:{position}", self.identity.0)),

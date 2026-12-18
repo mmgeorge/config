@@ -18,55 +18,32 @@ fn render(text: &str) -> RenderedMarkdown {
         &WidthProfile::default(),
     )
     .unwrap();
-    illustration::project(&mut rendered);
+    illustration::project(&mut rendered).unwrap();
     rendered.block.validate().unwrap();
     rendered
 }
 
 #[test]
-fn illustrative_changes_keep_literal_signs_and_emphasize_changed_bytes() {
+fn illustrative_changes_merge_and_emphasize_changed_bytes() {
     let reply = "```diff\n- const café = 5\n+ const café = 8\n```";
     let rendered = render(reply);
     let block = rendered.block;
     assert_eq!(
         block.text.wire_rows(),
-        ["diff", "- const café = 5", "+ const café = 8"]
+        ["diff", "~ const café = 8"]
     );
     assert!(block.metadata.target.is_empty());
-    for (row, background, inline, value) in [
-        (1, "ForgeDeleteBg", "ForgeInlineDeleteBg", "5"),
-        (2, "ForgeAddBg", "ForgeInlineAddBg", "8"),
-    ] {
-        assert!(
-            block
-                .metadata
-                .decoration
-                .iter()
-                .any(|span| span.range.start.row == row && span.capture == background)
-        );
-        let span = block
-            .metadata
-            .visible_decoration
-            .iter()
-            .find(|span| span.capture == inline)
-            .unwrap();
-        assert_eq!(span.range.start.row, row);
-        assert_eq!(
-            &block.text.row(row).unwrap()[span.range.start.column..span.range.end.column],
-            value
-        );
-        let segment = block
-            .metadata
-            .markdown_segment
-            .iter()
-            .find(|segment| segment.display.start.row == row)
-            .unwrap();
-        assert_eq!(&reply[segment.source.clone()], block.text.row(row).unwrap());
-    }
+    let removed = block.metadata.gutter.iter().find(|g| g.chunk[0].capture == "ForgeInlineRemovedText").unwrap();
+    assert_eq!(removed.chunk[0].text, "5");
+    let span = block.metadata.visible_decoration.iter().find(|s| s.capture == "ForgeInlineAddBg").unwrap();
+    assert_eq!(span.range.start, removed.position);
+    assert_eq!(&block.text.row(1).unwrap()[span.range.start.column..span.range.end.column], "8");
+    let segment = block.metadata.markdown_segment.iter().find(|s| s.display.start.row == 1).unwrap();
+    assert_eq!(&reply[segment.source.clone()], "+ const café = 8");
 }
 
 #[tokio::test]
-async fn illustrative_typescript_highlights_both_sides_after_the_literal_sign() {
+async fn illustrative_typescript_highlights_merged_source_after_the_sign() {
     let mut rendered = render("```diff:typescript\n- const value = 5\n+ const value = 8\n```");
     let engine = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
         workers: 1,
@@ -82,18 +59,25 @@ async fn illustrative_typescript_highlights_both_sides_after_the_literal_sign() 
     .unwrap();
     rendered.block.validate().unwrap();
     assert_eq!(rendered.block.text.row(0), Some("diff:typescript"));
-    for row in [1, 2] {
-        assert!(
-            rendered
-                .block
-                .metadata
-                .visible_decoration
-                .iter()
-                .any(|span| span.capture.ends_with(".typescript")
-                    && span.range.start.row == row
-                    && span.range.start.column == 2)
-        );
-    }
+    assert_eq!(rendered.block.text.row(1), Some("~ const value = 8"));
+    assert!(rendered.block.metadata.visible_decoration.iter().any(|span| {
+        span.capture.ends_with(".typescript")
+            && span.range.start.row == 1
+            && span.range.start.column == 2
+    }));
+}
+
+#[test]
+fn illustrative_merge_preserves_both_numbers_and_following_fences() {
+    let rendered = render(
+        "```diff:rust\n@@ -31 +52 @@\n-#[derive(Debug)]\n+#[derive(Debug, Copy)]\n```\n\n```suggestion 8-8\nmint()\n```",
+    );
+    let gutter = rendered.block.metadata.gutter.iter().find(|g| g.chunk.len() > 2).unwrap();
+    assert_eq!(gutter.chunk[0].text.trim(), "31");
+    assert_eq!(gutter.chunk[2].text.trim(), "52");
+    assert_eq!(rendered.block.text.row(gutter.position.row), Some("~#[derive(Debug, Copy)]"));
+    let start = rendered.suggestion_fence[0].rows.start;
+    assert_eq!(rendered.block.text.row(start), Some("mint()"));
 }
 
 #[test]

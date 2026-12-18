@@ -17,7 +17,41 @@ globs:
 - **Active voice:** Name the acting component (`DraftStore::save` invalidates the cache, not "the cache is invalidated on save"). When the owner is unknown, trace the call path or say so. Use passive voice when the actor is irrelevant or the recipient deserves the emphasis.
 - **Self-contained artifacts:** Write commit messages, code comments, and documentation for readers who have not seen this conversation, without referring to the prompt, requester, or agent.
 - Never use ;
-- Avoid the word "inventory" as a catch all. Be specific.
+
+## Use plain terms
+
+In replies, documentation, comments, and new identifiers, prefer plain terms when they're equally precise. Keep established technical terms when they fit the context. For example, use "orthogonal projection" in linear algebra, but call a UI view a "view". Do not use "inventory" as a catch-all for any list.
+
+The table suggests alternatives, not words to ban.
+
+| Term | Possible alternatives |
+| --- | --- |
+| Projection | View, summary, snapshot |
+| Inventory | List, registry, collection |
+| Surface (noun) | API, interface, view, controls |
+| Surface (verb) | Show, return, report, expose |
+| Hydrate | Load, populate, restore |
+| Materialize | Create, build, compute |
+| Orchestrate | Run, coordinate, schedule |
+| Reconcile | Compare, merge, synchronize |
+| Canonical | Primary, standard, authoritative |
+| Artifact | File, output, document, binary |
+| Boundary | Interface, module, API |
+| Seam | Interface, extension point, test hook |
+| Plumbing | Implementation, wiring, integration |
+| Payload | Request, response, message, data |
+| Shape | Structure, type, format, schema |
+| Lifecycle | Creation, execution, cleanup |
+| Path | Operation, workflow, code branch |
+| Lane | Queue, thread, channel |
+| Slice | Subset, section, feature |
+| Primitive | Type, function, operation |
+| Affordance | Control, action, button, shortcut |
+| Emit | Send, return, write, publish |
+| Consume | Read, receive, use |
+| Drive | Run, trigger, control |
+| Land | Merge, apply, implement |
+| Thread through | Pass, forward, propagate |
 
 # Formatting
 

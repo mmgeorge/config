@@ -1607,7 +1607,8 @@ removed and added lines in their original order. Expand the response to read
 the surrounding context.
 
 In main chat, diff examples keep their Markdown fence label, such as `diff` or `diff:rust`.
-Forge colors changes and emphasizes changed spans. A language such as
+Forge combines matched replacements on `~` rows and shows removed text inline.
+Unpaired lines keep their `+` or `-` markers. A language such as
 `diff:typescript` also enables syntax highlighting. Valid unified hunk headers
 supply the old and new line numbers. Informal examples omit those numbers.
 
