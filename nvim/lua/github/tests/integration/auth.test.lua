@@ -1,0 +1,68 @@
+local MiniTest = require("mini.test")
+local eq = MiniTest.expect.equality
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local T = MiniTest.new_set()
+
+local function open(hosts)
+  local job = {}
+  stub(vim.fn, "executable", function(name) return name == "gh" and 1 or 0 end)
+  stub(vim.fn, "jobstart", function(command, options)
+    job.command, job.exit = command, options.on_exit
+    return 1
+  end)
+  stub(require("github.gh"), "_backend", {
+    system_async = function(_, _, callback)
+      callback({ code = 0, stdout = vim.json.encode({ hosts = hosts }) })
+    end,
+    open_url = function(url)
+      job.url = url
+      return true
+    end,
+  })
+  require("plugins.github")[1].init()
+  vim.cmd.GithubAuth()
+  job.buffer = vim.api.nvim_get_current_buf()
+  return job
+end
+
+local function press(key)
+  vim.api.nvim_feedkeys(vim.keycode(key), "mx", false)
+end
+
+T["refresh requests only missing scopes and updates the host in place"] = function()
+  local account = { state = "success", login = "fern", scopes = "repo, admin:org" }
+  local job = open({ ["orchard.example"] = { account }, ["vine.example"] = { { state = "error" } } })
+  eq(vim.api.nvim_buf_get_lines(job.buffer, 0, 3, false), {
+    "  !  orchard.example   fern", "  ✗  vine.example   Not authenticated", "  +  Add host",
+  })
+  eq(vim.fn.getline(5), "  Missing: read:project")
+  press("<CR>")
+  eq(job.command, { "gh", "auth", "refresh", "--hostname", "orchard.example", "--scopes", "read:project" })
+  account.scopes = "repo, admin:org, project"
+  job.exit(1, 0)
+  assert(vim.wait(1000, function() return vim.api.nvim_get_current_buf() == job.buffer end))
+  eq(vim.fn.getline(1), "  ✓  orchard.example   fern")
+  press("q")
+  eq(vim.api.nvim_buf_is_valid(job.buffer), false)
+end
+
+T["add host starts browser login with all required permissions"] = function()
+  stub(vim.ui, "input", function(_, callback) callback("garden.example") end)
+  local job = open(vim.empty_dict())
+  eq(vim.fn.getline(1), "  +  Add host")
+  press("<CR>")
+  eq(job.command, { "gh", "auth", "login", "--hostname", "garden.example", "--scopes",
+    "repo,read:org,read:project", "--web", "--git-protocol", "ssh" })
+end
+
+T["environment override opens settings instead of refreshing"] = function()
+  local job = open({ ["farm.example"] = { {
+    state = "success", login = "elm", tokenSource = "GH_ENTERPRISE_TOKEN", scopes = "repo, read:org",
+  } } })
+  eq(vim.fn.getline(5), "  GH_ENTERPRISE_TOKEN overrides gh. Update or remove it.")
+  press("<CR>")
+  eq(job.url, "https://farm.example/settings/tokens")
+  eq(job.command, nil)
+end
+
+return T

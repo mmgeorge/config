@@ -20,6 +20,12 @@ The host saves each page and its cursor together so an interrupted initial sync 
 
 ## GitHub pickers
 
+The [authentication picker](../../../lua/github/auth.lua) reads active accounts
+and scopes from `gh auth status`. It runs login and refresh in an editor
+terminal so GitHub CLI owns browser authorization and credential storage.
+The picker reads status again when the command exits. It does not change
+the editor's environment or keep its own host list.
+
 The repository issue picker reads synchronized data. Review requests and the user's open pull requests use the editor's asynchronous `gh` adapter. Selection opens a read-only preview using the issue or [review document](pull-request-review.md#review-documents) renderer. A new selection supersedes outstanding replies without replacing unsaved editor state.
 
 Each PR tab loads its search results before requesting the latest commits and CI results in a single GraphQL query. The picker matches replies by PR URL so pinning a row or switching repositories cannot attach a result to another PR with the same number.

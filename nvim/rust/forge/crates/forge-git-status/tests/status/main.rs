@@ -913,6 +913,7 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
     for (sequence, section, action, expected_pointer, expected_text) in [
         (1, StatusSection::Staged, "unstage", &old, b"old\n"),
         (2, StatusSection::Unstaged, "stage", &new, b"new\n"),
+        (3, StatusSection::Staged, "discard", &old, b"old\n"),
     ] {
         let _ = file(&snapshot, asset, Some(section));
         let _ = file(&snapshot, "sample.txt", Some(section));
@@ -943,7 +944,8 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
             expected_pointer.as_bytes()
         );
         assert_eq!(git(root, &["show", ":sample.txt"]), expected_text);
-        assert_eq!(std::fs::read(root.join(asset)).unwrap(), new.as_bytes());
+        let worktree = if action == "discard" { &old } else { &new };
+        assert_eq!(std::fs::read(root.join(asset)).unwrap(), worktree.as_bytes());
         snapshot = service.snapshot(&id).await.unwrap();
     }
 }
@@ -1182,12 +1184,6 @@ async fn hydrated_lfs_displays_payload_diff_without_line_writes() {
             target: vec![hunk.location.clone()],
         };
         assert!(service.act(hunk, Some(selection)).await.is_err());
-        let error = service
-            .act(input(&snapshot, "sample.spec.ts", 4, "discard"), None)
-            .await
-            .err()
-            .expect("discard must still reject LFS files");
-        assert!(error.to_string().contains("LFS"), "{error:#}");
         assert_eq!(
             std::fs::read_to_string(root.join("sample.spec.ts")).unwrap(),
             content

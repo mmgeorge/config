@@ -18,7 +18,7 @@ Status combines HEAD-to-index and index-to-worktree changes with untracked paths
 
 A read names its source explicitly, whether a Git object, index stage, working file or supplied snapshot. Worktree reads can preserve raw bytes or apply Git's canonical conversions. Missing, binary and unsupported content remain distinguishable from an empty text file.
 
-LFS previews use hydrated bytes or verified local objects. They never download missing objects or run external filters. The preview is display-only because the index stores a pointer. Whole-file staging and unstaging use Git's path operations.
+LFS previews use hydrated bytes or verified local objects. They never download missing objects or run external filters. The preview is display-only because the index stores a pointer. Whole-file staging, unstaging and discard use Git's path operations so Git handles the configured filters.
 
 ## Statistics and caches
 

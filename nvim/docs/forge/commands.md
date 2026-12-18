@@ -691,8 +691,8 @@ comparison. Those counts can change when matching by declaration exposes moved l
 
 LFS files show a muted `lfs` label instead of line counts. Expand a locally
 available text payload to review its changes as one group. `S` and `U` on that
-group act on the whole file. Visual line writes and discard are not supported
-for LFS payloads. Forge does not download missing objects.
+group act on the whole file. Discard works on whole files and sections.
+Visual line writes remain unavailable. Previews never download missing objects.
 
 Expanding a binary file shows its before and after sizes in decimal MB, the
 size difference, and the percentage change when the original size is nonzero.
@@ -731,6 +731,21 @@ keep their own line-number settings when opened from Status or Harness.
 
 In **Ignored changes**, ForgeStatus labels untracked files `New` and tracked files
 deleted from the worktree `Deleted`.
+
+## GitHub authentication
+
+Run `:GithubAuth` to check the active account on each host known to GitHub CLI.
+Use `j` and `k` to select a row. Press `Enter` on **Add host** and type a
+hostname to start browser sign-in with SSH. GitHub CLI stores the credentials.
+
+`✓` means the account has `repo`, `read:org` and `read:project`. `!` marks
+missing or unverifiable scopes. Press `Enter` to refresh permissions or to
+sign in again on a `✗` row. The picker rechecks hosts after authorization.
+Press `r` to recheck manually and `q` or `Esc` to close.
+
+If an environment variable supplies the token, `Enter` opens the host's token
+settings instead. Update the token or remove the override and start Neovim
+from a fresh shell before refreshing CLI permissions.
 
 ## GitHub pickers
 

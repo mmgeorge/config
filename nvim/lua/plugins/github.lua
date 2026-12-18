@@ -3,6 +3,10 @@ return {
     "pwntester/octo.nvim",
     cmd = "Octo",
     init = function()
+      vim.api.nvim_create_user_command("GithubAuth", function()
+        require("github.auth").open()
+      end, { desc = "Add GitHub hosts and refresh GitHub CLI permissions" })
+
       vim.api.nvim_create_user_command("GithubPRCreate", function()
         require("github.open_pr").open()
       end, {

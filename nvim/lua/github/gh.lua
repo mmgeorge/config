@@ -212,6 +212,37 @@ local function as_string(value)
   return type(value) == "string" and value or ""
 end
 
+---@class GithubAuthEntry
+---@field login? string
+---@field state string
+---@field tokenSource? string
+---@field scopes? string
+
+---@param callback fun(hosts: table<string, GithubAuthEntry>?, failure?: string)
+function M.auth_status_async(callback)
+  system_text_async({ "gh", "auth", "status", "--active", "--json", "hosts" }, nil, nil, function(result)
+    if result.code ~= 0 then
+      callback(nil, "gh auth status failed: " .. result.stderr)
+      return
+    end
+    local ok, status = pcall(vim.json.decode, result.stdout)
+    local hosts = {}
+    if not ok or type(status) ~= "table" or type(status.hosts) ~= "table" then
+      callback(nil, "Invalid JSON response from gh auth status")
+      return
+    end
+    for hostname, accounts in pairs(status.hosts) do
+      local entry = type(accounts) == "table" and accounts[1]
+      if type(hostname) ~= "string" or type(entry) ~= "table" or type(entry.state) ~= "string" then
+        callback(nil, "Invalid host entry from gh auth status")
+        return
+      end
+      hosts[hostname:lower()] = entry
+    end
+    callback(hosts)
+  end)
+end
+
 ---@param value any
 ---@return integer
 local function as_integer(value)
