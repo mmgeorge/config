@@ -1422,22 +1422,6 @@ impl StatusService {
         );
         let selected = selected_files(&document, &input, selection.as_ref(), &target)?;
         let mut selected: Vec<_> = selected.into_iter().collect();
-        if input.action == "discard" {
-            let repository = Arc::clone(&document.repository);
-            let sources = selected
-                .iter()
-                .flat_map(|(id, _)| document.file[id].record.source_paths().cloned())
-                .collect();
-            drop(document);
-            crate::source::ensure_non_lfs(&self.store, &repository, sources).await?;
-            document = owner.lock().await;
-            document._admission.check()?;
-            ensure!(
-                document.revision == input.revision
-                    && document.input.get(&input.view) == Some(&input.sequence),
-                "discard input changed while checking LFS attributes"
-            );
-        }
         selected.sort_by(|(left, _), (right, _)| {
             document.file[left]
                 .record

@@ -130,7 +130,7 @@ pub(crate) fn diff_language(
     SyntaxLanguage::for_path(&path.display_label())
 }
 
-/// Reject selected stash transfers and discards that touch an LFS path.
+/// Reject selected stash transfers that touch an LFS path.
 pub(crate) async fn ensure_non_lfs(
     store: &RepositoryStore,
     repository: &Arc<RepositoryState>,

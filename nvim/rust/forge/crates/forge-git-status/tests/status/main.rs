@@ -944,8 +944,12 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
             expected_pointer.as_bytes()
         );
         assert_eq!(git(root, &["show", ":sample.txt"]), expected_text);
-        let worktree = if action == "discard" { &old } else { &new };
-        assert_eq!(std::fs::read(root.join(asset)).unwrap(), worktree.as_bytes());
+        let worktree = if action == "discard" {
+            git(root, &["cat-file", "--filters", "HEAD:asset.ts"])
+        } else {
+            new.as_bytes().to_vec()
+        };
+        assert_eq!(std::fs::read(root.join(asset)).unwrap(), worktree);
         snapshot = service.snapshot(&id).await.unwrap();
     }
 }
