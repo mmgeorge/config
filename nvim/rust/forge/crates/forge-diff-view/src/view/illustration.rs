@@ -1,90 +1,27 @@
 //! Display literal patch rows with the same captures and replacement matching as DiffView.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use forge_buffer::ContractError;
 use forge_buffer::block::{BlockMetadata, Decoration, Gutter, TextPosition, TextRange};
-use forge_buffer::text::BufferText;
 use forge_diff::{IntralineResult, engine::DiffEngine};
 use forge_markdown::markdown::{MarkdownCode, MarkdownCodeRow, RenderedMarkdown};
 use forge_syntax::syntax::SyntaxLanguage;
 
 use crate::presentation::{RowChange, summary_columns};
 
-/// Style populated diff examples while preserving their body rows and source mappings.
+/// Style populated diff bodies without changing Markdown fences or source mappings.
 /// Leave empty fences for the repository link resolver.
-pub fn project(rendered: &mut RenderedMarkdown) -> Result<(), ContractError> {
-    let mut headers = HashMap::new();
+pub fn project(rendered: &mut RenderedMarkdown) {
     let mut syntax = Vec::new();
     for code in &rendered.code {
-        let Some(first) = code.row.first() else {
-            continue;
-        };
-        let title = if code.language == "diff" {
-            "Illustrative diff".to_owned()
-        } else if let Some(language) = code
-            .language
-            .strip_prefix("diff:")
-            .filter(|name| !name.is_empty())
-        {
-            format!("Illustrative diff · {language}")
-        } else {
-            continue;
-        };
-        if let Some(row) = first.position.row.checked_sub(1) {
-            headers.insert(row, title);
+        let is_diff = code.language == "diff"
+            || code.language.strip_prefix("diff:").is_some_and(|name| !name.is_empty());
+        if is_diff && !code.row.is_empty() {
+            decorate_rows(&mut rendered.block.metadata, &mut syntax, code);
         }
-        decorate_rows(&mut rendered.block.metadata, &mut syntax, code);
-    }
-    if headers.is_empty() {
-        return Ok(());
     }
     rendered.code.extend(syntax);
-
-    // Use the info span to retain Markdown container prefixes such as a quote bar.
-    let block = &mut rendered.block;
-    let mut replacements = HashMap::new();
-    for span in &block.metadata.decoration {
-        let start = span.range.start;
-        if span.capture == "RenderMarkdownCodeInfo"
-            && let Some(title) = headers.get(&start.row)
-        {
-            let prefix = block
-                .text
-                .row(start.row)
-                .and_then(|line| line.get(..start.column))
-                .ok_or(ContractError("invalid diff fence header"))?;
-            replacements.insert(start.row, format!("{prefix}{title}"));
-        }
-    }
-    block.text = BufferText::from_rows(
-        block
-            .text
-            .rows()
-            .enumerate()
-            .map(|(row, text)| replacements.get(&row).map_or(text, String::as_str)),
-    )?;
-    block.metadata.decoration.retain_mut(|span| {
-        if let Some(header) = replacements.get(&span.range.start.row) {
-            if span.capture.starts_with("ForgeMarkdownCodeIcon:") {
-                return false;
-            }
-            if matches!(
-                span.capture.as_str(),
-                "RenderMarkdownCodeInfo" | "RenderMarkdownCodeBorder"
-            ) {
-                span.range.end.column = header.len();
-            }
-        }
-        true
-    });
-    for segment in &mut block.metadata.markdown_segment {
-        if let Some(header) = replacements.get(&segment.display.start.row) {
-            segment.display.end.column = header.len();
-        }
-    }
-    Ok(())
 }
 
 /// Decorate an already placed patch body without changing its heading or introducing actions.

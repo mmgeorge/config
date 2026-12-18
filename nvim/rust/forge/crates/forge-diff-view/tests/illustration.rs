@@ -18,7 +18,7 @@ fn render(text: &str) -> RenderedMarkdown {
         &WidthProfile::default(),
     )
     .unwrap();
-    illustration::project(&mut rendered).unwrap();
+    illustration::project(&mut rendered);
     rendered.block.validate().unwrap();
     rendered
 }
@@ -30,7 +30,7 @@ fn illustrative_changes_keep_literal_signs_and_emphasize_changed_bytes() {
     let block = rendered.block;
     assert_eq!(
         block.text.wire_rows(),
-        ["Illustrative diff", "- const café = 5", "+ const café = 8"]
+        ["diff", "- const café = 5", "+ const café = 8"]
     );
     assert!(block.metadata.target.is_empty());
     for (row, background, inline, value) in [
@@ -81,10 +81,7 @@ async fn illustrative_typescript_highlights_both_sides_after_the_literal_sign() 
     .await
     .unwrap();
     rendered.block.validate().unwrap();
-    assert_eq!(
-        rendered.block.text.row(0),
-        Some("Illustrative diff · typescript")
-    );
+    assert_eq!(rendered.block.text.row(0), Some("diff:typescript"));
     for row in [1, 2] {
         assert!(
             rendered
@@ -104,7 +101,7 @@ fn illustrative_body_cannot_claim_a_repository_link() {
     let rendered = render(
         "```diff src/lib.rs@main#L2-L3\n- old\n+ new\n```\n\n```diff src/lib.rs@main#L4-L5\n```",
     );
-    assert_eq!(rendered.block.text.row(0), Some("Illustrative diff"));
+    assert_eq!(rendered.block.text.row(0), Some("diff src/lib.rs@main#L2-L3"));
     assert!(rendered.link.is_empty());
     assert_eq!(rendered.linked_diff.len(), 1);
     let link = &rendered.linked_diff[0];

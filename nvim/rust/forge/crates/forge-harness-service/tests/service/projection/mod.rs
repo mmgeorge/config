@@ -113,9 +113,7 @@ async fn signed_response_preview_survives_reopening() -> Result<()> {
             .filter(|block| block.text.row(0) == Some(changes[0]))
             .collect();
         assert_eq!(answers.len(), 2, "{}", text(&frame));
-        for (answer, (sequence, language)) in
-            answers.iter().zip([(1, "Illustrative diff"), (2, "text")])
-        {
+        for (answer, (sequence, language)) in answers.iter().zip([(1, "diff"), (2, "text")]) {
             assert_eq!(answer.text.wire_rows(), changes);
             let id = &answer.metadata.node.as_ref().context("response node")?.id;
             transcript

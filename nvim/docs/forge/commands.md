@@ -1600,7 +1600,7 @@ For a signed example in a `diff`, `diff:language` or `text` fence, the preview f
 removed and added lines in their original order. Expand the response to read
 the surrounding context.
 
-In main chat, **Illustrative diff** labels an example written by the agent.
+In main chat, diff examples keep their Markdown fence label, such as `diff` or `diff:rust`.
 Forge colors changes and emphasizes changed spans. A language such as
 `diff:typescript` also enables syntax highlighting. Valid unified hunk headers
 supply the old and new line numbers. Informal examples omit those numbers.
