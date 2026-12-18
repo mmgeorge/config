@@ -145,6 +145,7 @@ return {
       vim.api.nvim_set_hl(0, "RenderMarkdownH5Bg", { link = "DiffChange" })
       vim.api.nvim_set_hl(0, "@markup.strong.markdown_inline", { fg = colors.white, bold = true })
       vim.api.nvim_set_hl(0, "@markup.italic.markdown_inline", { italic = true })
+      vim.api.nvim_set_hl(0, "@markup.strikethrough.markdown_inline", { strikethrough = true })
 
 
       -- Tabline
