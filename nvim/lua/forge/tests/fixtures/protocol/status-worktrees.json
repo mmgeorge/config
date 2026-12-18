@@ -1,5 +1,10 @@
 {
   "root": "/ferrous",
+  "worktree": {
+    "branch_prefix": "garden/",
+    "setup": ["seed"],
+    "symlink_paths": { ".plants": "plants" }
+  },
   "source": "/ferrous/team/previous",
   "bases": [
     {

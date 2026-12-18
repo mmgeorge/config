@@ -341,7 +341,7 @@ checkouts underneath it. For example, `D:/code/ferrous/main` and
 `D:/code/ferrous/mmgeorge/topic` share `D:/code/ferrous/.bare`.
 
 Press `wn` in `:ForgeStatus` to choose a local or remote base branch. The picker preselects
-local `main`, then local `master` if there is no `main`. Edit the new branch
+the first available local branch in this order: `main`, `trunk`, `master`. Edit the new branch
 name and press Enter. The bottom border previews the checkout path as you type.
 Slashes in the branch name create subdirectories under the repository root.
 Cancel the picker or dismiss the name prompt in Normal mode to leave Git unchanged.
@@ -359,16 +359,17 @@ tab creates a tracking branch without the remote prefix. If that local name
 already exists, select it on **Local** instead.
 
 In `wn` and `wb`, press `Tab` to switch between **Local** and **Remote**.
-`p` pins or unpins a branch in both pickers. On **Local** only, `J` deletes
-the branch without touching any remote. For a checked-out branch, Forge shows
-the path and push status before asking to remove the worktree and branch.
+`p` pins or unpins a branch in both pickers. On **Local**, press `J` to
+review deletion. For a checked-out branch, press `b` to remove both the
+worktree and local branch, `y` to remove only the worktree, or `n` to cancel.
+For a branch without a checkout, `y` deletes the local branch and `n` cancels.
+Neither picker deletes remote branches.
 One warning shows up to four unpushed commits with short IDs and subjects,
 then `...and N more`. It lists local changes, whether the branch will be
 deleted, and any WezTerm switch. Confirming removal of the current
 checkout switches to another worktree from the same repository already open
 in WezTerm. If none is open, Forge leaves the checkout intact.
-If no locally known remote branch contains the tip, press `y` to delete
-or `n` to cancel. Forge does not fetch before checking.
+Forge checks locally known remote branches without fetching.
 
 Once you confirm, the picker hides the row while Git removes the worktree
 or branch. If deletion fails, the row reappears. If Git removed the checkout
@@ -472,6 +473,30 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
 end)
 ```
 
+Set your default branch prefix in `/config` → **Worktree**. Press Enter to
+edit and Enter again to save. Clear the field for no prefix.
+
+For repository overrides, edit `.forge/config.toml` beside `.bare`, not in
+the branch being checked out. This is trusted configuration: `setup` runs
+with your editor's permissions. Each supplied value replaces the corresponding
+Lua repository setting. Terminal `layout` stays in Lua.
+
+```toml
+[worktree]
+default_branch = "main"
+branch_prefix = "team/"
+setup = ["pnpm", "install", "--frozen-lockfile"]
+
+[worktree.symlink_paths]
+".screenshots" = "screenshots"
+".forge" = ".forge"
+```
+
+After copying files, Forge links each top-level checkout name on the left
+to the existing directory under the shared root on the right. It uses
+directory junctions on Windows. An existing link to the same target is
+reusable. A missing target or conflicting destination stops setup.
+
 Set defaults in your Neovim configuration. Each entry applies to every checkout
 of that exact repository. All settings are optional.
 
@@ -501,14 +526,14 @@ require("forge").setup({
 
 `default_branch` accepts a branch name or a full ref such as
 `refs/remotes/origin/main`. If a configured name is missing or ambiguous,
-choose a base explicitly. Without `branch_prefix`, the prompt uses the same
-repository prefix as `bc`.
+choose a base explicitly. Without `branch_prefix`, the prompt uses the
+legacy repository prefix from `.forge.json`, then your **Worktree** preference.
 
 `copy_paths` is optional. **Forge copies nothing by default.** After Git
 creates the checkout, `wn` or `wb` copies the listed files and directories to the
 same relative paths before running `setup`. The source is the registered
-`main` checkout, falling back to `master`, regardless of your selected base.
-If neither is checked out, Forge skips copying. It also skips missing sources
+`main` checkout, falling back to `trunk` then `master`, regardless of your selected base.
+If none is checked out, Forge skips copying. It also skips missing sources
 and existing destinations. `wo` never copies files.
 
 Use literal checkout-relative paths. Forge rejects traversal, Git metadata
@@ -525,8 +550,8 @@ their tabs and splits.
 
 `wn` and `wb` run `setup` only for new checkouts, before opening the editor.
 Forge runs the argument list directly in the new checkout. It expands leading
-`~/` in roots and arguments and inherits the editor environment. Project
-settings cannot supply a setup command. Unconfigured repositories skip setup.
+`~/` in roots and arguments and inherits the editor environment.
+Unconfigured repositories skip setup.
 The command receives these additional variables.
 
 | Variable | Value |

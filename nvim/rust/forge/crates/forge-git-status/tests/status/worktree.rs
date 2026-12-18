@@ -289,6 +289,12 @@ async fn linked_picker_omits_bare_storage_tags_symbolic_aliases_and_prunable_ent
     let missing = fixture.root.join("missing");
     add_detached_worktree(&fixture.bare, &missing, fixture.main);
     fs::remove_dir_all(missing)?;
+    fs::create_dir(fixture.root.join(".forge"))?;
+    fs::write(
+        fixture.root.join(".forge/config.toml"),
+        "[providers.example]\n[worktree]\nbranch_prefix = 'garden/'\nsetup = ['seed']\n\
+         [worktree.symlink_paths]\n'.plants' = 'plants'\n",
+    )?;
     let mut list = worktree::branches(&fixture.store, nested.clone()).await?;
     assert_eq!(list.source, nested);
     assert_eq!(list.root, fixture.root);

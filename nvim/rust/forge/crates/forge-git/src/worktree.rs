@@ -28,6 +28,9 @@ pub use remove::{Removal, Remove};
 /// Choices captured for a Status worktree picker.
 #[derive(Debug, Serialize)]
 pub struct WorktreeList {
+    /// Creation options from the shared root, never from the selected branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<CreationSettings>,
     /// Canonical parent of the shared .bare directory.
     pub root: PathBuf,
     /// Canonical linked checkout or the shared root for a picker opened there.
@@ -41,6 +44,41 @@ pub struct WorktreeList {
     pub checkouts: Vec<Checkout>,
     /// Picker details by canonical checkout path, separate from verification inputs.
     pub revisions: BTreeMap<PathBuf, CheckoutRevision>,
+}
+
+/// Configure new linked checkouts independently of the editor layout.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreationSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symlink_paths: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup: Option<Vec<String>>,
+}
+
+impl CreationSettings {
+    fn read(root: &Path) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Config {
+            worktree: Option<CreationSettings>,
+        }
+
+        let path = root.join(".forge/config.toml");
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(GitError::external(format!("read {}", path.display()), error)),
+        };
+        let config: Config = toml::from_str(&text)
+            .map_err(|error| GitError::external(format!("parse {}", path.display()), error))?;
+        Ok(config.worktree)
+    }
 }
 
 /// Local commit details captured when listing a registered checkout.
@@ -523,6 +561,11 @@ async fn list_choices(
                 *cache.lock().unwrap_or_else(|error| error.into_inner()) = current;
             }
             Ok(WorktreeList {
+                worktree: if include_tips {
+                    CreationSettings::read(&layout.root)?
+                } else {
+                    None
+                },
                 bases,
                 tips,
                 checkouts,

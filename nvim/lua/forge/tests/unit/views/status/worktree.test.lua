@@ -36,6 +36,8 @@ local function fixture(settings, key)
   options.worktree.repositories[key or "~/code/ferrous/"] = settings
   config.setup(options)
   flow.host:defer(method)
+  stub(require("forge.views.status.worktree_sync"), "refresh", function() end)
+  stub(require("forge.integrations.gh"), "open_pulls_async", function() end)
   stub(package.loaded, "forge.views.status.status_context", { lookup_pr = function() end })
   stub(package.loaded, "forge.views.status.worktree_terminal", {
     check = function() return flow.unavailable end,
@@ -69,12 +71,16 @@ local function fixture(settings, key)
   function flow.list(action)
     flow.start(action)
     local request = flow.host:take(method)
-    eq(request.spec.params, { operation = "worktree_list", workspace = source })
+    eq(request.spec.params, { operation = action == "open" and "worktree_list" or "worktree_branches", workspace = source })
+    flow.repository.tips = {}
+    for index, base in ipairs(flow.repository.bases) do
+      flow.repository.tips[base.reference] = { committed_at = 1700000000 - index, subject = base.reference }
+    end
     request:reply(flow.repository)
-    return flow.picker.page_list[1]
+    return flow.picker.page_list[flow.picker.initial_page or 1]
   end
   function flow.select(index)
-    local page = flow.picker.page_list[1]
+    local page = flow.picker.page_list[flow.picker.initial_page or 1]
     flow.picker.on_confirm({ option = page.option_list[index or page.selected_index] })
   end
   function flow.create()
@@ -86,14 +92,17 @@ local function fixture(settings, key)
   return flow
 end
 
-T["uses main before master regardless of list order and accepts an explicit remote base"] = function()
+T["uses main then trunk then master and accepts an explicit remote base"] = function()
   local flow = fixture()
+  table.insert(flow.repository.bases, { reference = "refs/heads/trunk", commit = "e" })
   eq(flow.list().selected_index, 3)
   table.remove(flow.repository.bases, 3)
+  eq(flow.list().selected_index, 3)
+  table.remove(flow.repository.bases)
   eq(flow.list().selected_index, 2)
   local config = require("forge.infra.config")
   config.options.worktree.repositories["~/code/ferrous"] = { default_branch = "refs/remotes/origin/dev" }
-  eq(flow.list().selected_index, 3)
+  eq(flow.list().selected_index, 1)
   flow.select()
   eq(flow.prefix, "project/")
   flow.submit("team/topic")
@@ -105,11 +114,11 @@ end
 
 T["does not guess a missing or ambiguous configured branch"] = function()
   local flow = fixture({ default_branch = "origin/dev" })
-  eq(flow.list().selected_index, 4)
+  eq(flow.list().selected_index, 1)
   table.insert(flow.repository.bases, { reference = "refs/heads/origin/dev", commit = "e" })
-  eq(flow.list().selected_index, 0)
+  eq(flow.list().selected_index, nil)
   flow.repository.bases = { flow.repository.bases[1] }
-  eq(flow.list().selected_index, 0)
+  eq(flow.list().selected_index, nil)
 end
 
 T["creation and setup use the captured checkout and exact trusted root"] = function()

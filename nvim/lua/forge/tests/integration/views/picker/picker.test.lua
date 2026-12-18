@@ -1330,10 +1330,24 @@ end
 T["settings_header_shows_each_category_and_highlights_the_current_one"] = function()
   local picker = open_settings()
   local instance = picker._state_for_test()
-  local title = "Settings · Models · Workflow · Permissions · Tools · Providers · System"
+  local title = "Settings · Models · Workflow · Permissions · Tools · Providers · System · Worktree"
   eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { title, "Models" })
   keymap.invoke("<Tab>", { buffer = instance.buf })
   eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { title, "Workflow" })
+end
+
+T["worktree prefix survives reopening settings"] = function()
+  local directory = temp.directory("preferences")
+  local stdpath = vim.fn.stdpath
+  stub(vim.fn, "stdpath", function(kind) return kind == "state" and directory or stdpath(kind) end)
+  local picker = open_settings()
+  select_field("branch-prefix")
+  local instance = picker._state_for_test()
+  keymap.invoke("<CR>", { buffer = instance.buf })
+  local editor = assert(instance.field_editor)
+  vim.api.nvim_buf_set_lines(editor.buffer, 0, -1, false, { "orchard/" })
+  keymap.invoke("<CR>", { buffer = editor.buffer })
+  eq(require("forge.shared.worktree_preferences").prefix(), "orchard/")
 end
 
 T["jumplist_restores_focus_and_applies_all_model_options"] = function()

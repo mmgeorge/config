@@ -71,7 +71,7 @@ end
 function FieldInput.open(parent_window, frame, context, callbacks)
   local input = context.field.input
   local choice = input and input.kind == "choice" or false
-  local minimum_width = input and input.maximum and #tostring(input.maximum) or 1
+  local minimum_width = input and input.kind == "text" and 24 or input and input.maximum and #tostring(input.maximum) or 1
   if choice then
     assert(input.values and #input.values > 0, "choice input requires ordered values")
     for _, value in ipairs(input.values) do minimum_width = math.max(minimum_width, vim.fn.strdisplaywidth(value)) end

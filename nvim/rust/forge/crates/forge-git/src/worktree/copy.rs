@@ -16,7 +16,7 @@ use crate::{
     writer::{GitWriteAction, GitWriteService},
 };
 
-/// Copy selected paths from a registered main or master checkout into a new checkout.
+/// Copy selected paths from a registered main, trunk or master checkout.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopyPaths {
@@ -72,7 +72,7 @@ impl CopyPaths {
             checkouts.contains(&self.checkout),
             "destination branch or commit changed before copying"
         );
-        let source = ["main", "master"].into_iter().find_map(|branch| {
+        let source = ["main", "trunk", "master"].into_iter().find_map(|branch| {
             checkouts.iter().find(|entry| {
                 entry.path != self.checkout.path && entry.branch.as_deref() == Some(branch)
             })

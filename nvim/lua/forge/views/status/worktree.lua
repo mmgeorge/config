@@ -18,7 +18,7 @@ local function repository_key(path)
 end
 
 ---@return ForgeWorktreeConfig?
-local function settings_for(root)
+local function settings_for(root, project)
   local key = repository_key(root)
   local selected
   for path, settings in pairs(config.options.worktree.repositories) do
@@ -30,7 +30,14 @@ local function settings_for(root)
       selected = settings
     end
   end
-  return selected or {}
+  if not project then return selected or {} end
+  local merged = vim.tbl_extend("force", selected or {}, project)
+  local ok, failure = pcall(config.validate_worktree, { repositories = { [root] = merged } })
+  if not ok then
+    notifications.error("Invalid .forge/config.toml: " .. tostring(failure), "ForgeStatus")
+    return
+  end
+  return merged
 end
 
 ---@param bases ForgeWorktreeBase[]
@@ -38,7 +45,9 @@ end
 local function selected_base(bases, default_branch)
   local positions = {}
   for index, base in ipairs(bases) do positions[base.reference] = index end
-  if not default_branch then return positions["refs/heads/main"] or positions["refs/heads/master"] end
+  if not default_branch then
+    return positions["refs/heads/main"] or positions["refs/heads/trunk"] or positions["refs/heads/master"]
+  end
   if default_branch:match("^refs/") then return positions[default_branch] or 0 end
   local local_branch = positions["refs/heads/" .. default_branch]
   local remote_branch = positions["refs/remotes/" .. default_branch]
@@ -137,13 +146,38 @@ local function available()
   return true
 end
 
+local function link_directories(root, destination, links)
+  for name, source in pairs(links) do
+    local target = vim.fs.joinpath(root, source)
+    local link = vim.fs.joinpath(destination, name)
+    local stat = vim.uv.fs_lstat(target)
+    if not stat or stat.type ~= "directory" then return "Expected a shared directory: " .. target end
+    local existing = vim.uv.fs_lstat(link)
+    if existing then
+      if existing.type ~= "link" or repository_key(link) ~= repository_key(target) then
+        return "Refusing to overwrite " .. link
+      end
+    else
+      local ok, failure = vim.uv.fs_symlink(target, link, { dir = true, junction = vim.fn.has("win32") == 1 })
+      if not ok then return failure end
+    end
+  end
+end
+
 ---@param repository ForgeWorktreeList
 ---@param checkout ForgeCheckout
 ---@param settings ForgeWorktreeConfig
 local function prepare(repository, checkout, settings)
-  local command = settings.setup and vim.tbl_map(expand_home, settings.setup)
+  local function initialize(current)
+    local failure = link_directories(repository.root, current.path, settings.symlink_paths or {})
+    if failure then
+      retry(repository, current, "Link", failure, initialize)
+      return
+    end
+    setup(repository, current, settings.setup and vim.tbl_map(expand_home, settings.setup))
+  end
   if not settings.copy_paths or #settings.copy_paths == 0 then
-    setup(repository, checkout, command)
+    initialize(checkout)
     return
   end
   local finish = progress(checkout.path, "Copying files into ")
@@ -161,7 +195,7 @@ local function prepare(repository, checkout, settings)
       return
     end
     ---@cast current ForgeCheckout
-    setup(repository, current, command)
+    initialize(current)
   end)
 end
 
@@ -229,7 +263,7 @@ local function branch_picker(repository, window, alive, selected, title, confirm
           end
           pending = base.reference
           require("forge.views.status.worktree_picker").remove_for_branch(repository, checkout,
-            function() return not closed and alive() end, hide, function(removed)
+            function() return not closed and alive() end, hide, function(removed, delete_branch)
               pending = nil
               if not removed then
                 hidden = nil
@@ -239,7 +273,12 @@ local function branch_picker(repository, window, alive, selected, title, confirm
               checked_out[base.reference] = nil
               if current == checkout.branch then current = nil end
               repository.checkouts = vim.tbl_filter(function(item) return item ~= checkout end, repository.checkouts)
-              remove(base, result.confirmation)
+              if delete_branch then
+                remove(base, result.confirmation)
+              else
+                hidden = nil
+                refresh()
+              end
             end)
           return
         end
@@ -357,7 +396,7 @@ local function branch_picker(repository, window, alive, selected, title, confirm
 end
 
 local function choose_base(repository, prefix, window, alive)
-  local settings = settings_for(repository.root)
+  local settings = settings_for(repository.root, repository.worktree)
   if not settings then return end
   local selected = selected_base(repository.bases, settings.default_branch)
   if selected == 0 then
@@ -367,7 +406,7 @@ local function choose_base(repository, prefix, window, alive)
   branch_picker(repository, window, alive, default and default.reference, "Base branch", function(result)
       picker.close(false)
       if not alive() then return end
-      local initial = settings.branch_prefix or prefix
+      local initial = settings.branch_prefix or prefix or require("forge.shared.worktree_preferences").prefix()
       require("forge.views.status.dialogs").branch_name(initial, function(name)
         if not name or not alive() then return end
         local branch = vim.trim(name)
@@ -383,7 +422,7 @@ local function choose_base(repository, prefix, window, alive)
 end
 
 local function choose_branch(repository, window, alive)
-  local settings = settings_for(repository.root)
+  local settings = settings_for(repository.root, repository.worktree)
   if not settings then return end
   branch_picker(repository, window, alive, nil, "Worktree from branch", function(result)
       picker.close(false)
@@ -423,7 +462,7 @@ function M.pick(action, info, window, alive)
   alive = alive or function()
     return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == buffer
   end
-  local prefix = info.branch_prefix or ""
+  local prefix = info.branch_prefix
   local operation = action == "open" and "worktree_list" or "worktree_branches"
   rpc.repository_status_context({ operation = operation, workspace = info.workspace }, function(repository, failure)
     if not alive() or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_win_get_buf(window) ~= buffer then return end

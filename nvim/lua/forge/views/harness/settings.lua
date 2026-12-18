@@ -2,6 +2,7 @@ local M = {}
 local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local duration = require("forge.views.harness.duration")
+local worktree = require("forge.shared.worktree_preferences")
 local threshold = require("forge.views.harness.compaction_threshold")
 local model_options = require("forge.views.harness.model_options")
 local notifications = require("forge.infra.notifications")
@@ -18,9 +19,11 @@ local configuration_category_list = {
   { id = "tools", title = "Tools" },
   { id = "providers", title = "Providers" },
   { id = "system", title = "System" },
+  { id = "worktree", title = "Worktree" },
 }
 
 local configuration_field_description = {
+  ["branch-prefix"] = "Default prefix for new worktree branches. Repository settings override it. Leave blank for none.",
   ["tui-test"] = "Automatically approve tui-test commands, subject to saved denies.",
   ["main-provider"] = "Provider for this chat. Switching starts a new chat or resumes one from that provider.",
   ["main-model"] = "Used for chat, planning, and execution.",
@@ -818,7 +821,8 @@ function M.open(state, host, resume_state, defaults)
         return { id = id, kind = kind, value = value, label = label,
           description = defaults and id == "main-provider" and "Default provider for new chats. Existing chats keep their provider." or nil,
           disabled_reason = disabled, muted = muted,
-          input = kind == "input" and { kind = "choice", values = duration.choices(), initial = duration.selection(active[id]) } or nil }
+          input = id == "branch-prefix" and { kind = "text" }
+            or kind == "input" and { kind = "choice", values = duration.choices(), initial = duration.selection(active[id]) } or nil }
       end
       local catalog_disabled = not main_catalog.model_list and (main_catalog.failure or "Loading models")
         or #main_catalog.model_list == 0 and "The provider advertised no concrete models." or nil
@@ -897,6 +901,9 @@ function M.open(state, host, resume_state, defaults)
           previous_field = "<C-Left>", next_field = "<C-Right>",
         },
         page_list = configuration_pages({
+            row("worktree", "branch-prefix", "New worktrees", "Branch prefix", {
+              field("branch-prefix", "input", worktree.prefix(), nil),
+            }),
             row("models", "main-model", "Main model", "Model", main),
             row("models", "jumplist", "Main model", "Jumplist", {
               field("jumplist", "action", "Edit…", nil, not capability.model_selection and "Model selection is unavailable" or catalog_disabled),
@@ -985,6 +992,13 @@ function M.open(state, host, resume_state, defaults)
           if not current() then complete("This session is no longer active.") return end
           if pending then complete("Another setting is being saved. Try again.") return end
           local id = context.field.id
+          if id == "branch-prefix" then
+            local prefix = tostring(value)
+            local failure = worktree.save(prefix)
+            if not failure then context.field.value = prefix end
+            complete(failure)
+            return
+          end
           local setting
           if id == "approval_timeout" or id == "tool_timeout" then
             setting = duration.parse(value)

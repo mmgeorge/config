@@ -3506,6 +3506,30 @@ T["prefix edits preview without taking focus and cancel restores the checkout"] 
   assert(vim.wait(1000, visible))
 end
 
+T["new checkout links shared directories before running repository setup"] = function()
+  local flow = worktree_picker()
+  local root = temp.directory("garden")
+  local destination = root .. "/topic"
+  vim.fn.mkdir(destination)
+  vim.fn.mkdir(root .. "/plants")
+  flow.repository.root = root
+  stub(require("forge.views.status.worktree_terminal"), "preflight", function(done) done() end)
+  require("forge.views.status.worktree").pick("new", { workspace = root, branch_prefix = "old/" }, vim.api.nvim_get_current_win())
+  flow.request():reply(flow.repository)
+  keymap.invoke("<CR>")
+  eq(vim.api.nvim_get_current_line(), "garden/")
+  buffer.set(0, "garden/topic")
+  keymap.invoke("<CR>")
+  local request = flow.request()
+  local observed
+  stub(vim.fn, "executable", function(program) return program == "seed" and 1 or 0 end)
+  stub(vim, "system", function(command, options)
+    observed = { command, options.cwd, vim.uv.fs_realpath(destination .. "/.plants") }
+  end)
+  request:reply({ path = destination, branch = "garden/topic", commit = flow.repository.bases[1].commit })
+  eq(observed, { { "seed" }, destination, vim.uv.fs_realpath(root .. "/plants") })
+end
+
 T["checked out branch deletion waits for worktree removal"] = function()
   local flow = worktree_picker()
   require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
@@ -3519,10 +3543,11 @@ T["checked out branch deletion waits for worktree removal"] = function()
   flow.request():reply(preview)
   local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
   eq(text:find("Untracked  local", 1, true) ~= nil, true)
-  eq(text:find("Delete local branch: main", 1, true) ~= nil, true)
+  eq(text:find("Local branch: main", 1, true) ~= nil, true)
+  eq(text:find("[b] worktree + branch", 1, true) ~= nil, true)
   eq(text:find("Pushed tip", 1, true) ~= nil, true)
   eq(text:find(flow.repository.checkouts[1].path, 1, true) ~= nil, true)
-  keymap.invoke("y")
+  keymap.invoke("b")
   local removal = flow.request()
   eq(removal.spec.params.operation, "worktree_remove")
   eq(removal.spec.params.confirmation, preview.confirmation)
@@ -3533,6 +3558,25 @@ T["checked out branch deletion waits for worktree removal"] = function()
   eq(deletion.spec.params.confirmation, base.commit)
   eq(buffer.find_row(list, "main"), nil)
   deletion:fail("Branch moved")
+  eq(buffer.find_row(list, "main") ~= nil, true)
+end
+
+T["branch picker keeps the local branch when y removes its checkout"] = function()
+  local flow = worktree_picker()
+  require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+  flow.request():reply(flow.repository)
+  local list = assert(require("forge.views.picker")._state_for_test()).buf
+  keymap.invoke("J")
+  flow.request():reply({ state = "confirm", changes = {}, confirmation = flow.repository.bases[1].commit })
+  flow.request():reply(mock_client.recording("worktree-confirm.json"))
+  eq(buffer.find_row(0, "[y] worktree only") ~= nil, true)
+  keymap.invoke("y")
+  local removal = flow.request()
+  eq(removal.spec.params.operation, "worktree_remove")
+  eq(buffer.find_row(list, "main"), nil)
+  local count = #flow.host.requests
+  removal:reply(mock_client.recording("worktree-removed.json"))
+  eq(#flow.host.requests, count)
   eq(buffer.find_row(list, "main") ~= nil, true)
 end
 

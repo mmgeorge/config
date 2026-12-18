@@ -303,7 +303,7 @@ local M = {}
 ---@alias ForgeCheckout {path:string, branch?:string, commit:string}
 ---@alias ForgeWorktreeRevision {committed_at:integer, subject:string, upstream?:ForgeWorktreeBase}
 ---@alias ForgeWorktreeRemoval {state:"removed"}|{state:"confirm",changes:string[],confirmation:string}
----@alias ForgeWorktreeList {root:string, source:string, bases:ForgeWorktreeBase[], checkouts:ForgeCheckout[], revisions:table<string, ForgeWorktreeRevision>, tips?:table<string, ForgeWorktreeRevision>}
+---@alias ForgeWorktreeList {root:string, source:string, bases:ForgeWorktreeBase[], checkouts:ForgeCheckout[], revisions:table<string, ForgeWorktreeRevision>, tips?:table<string, ForgeWorktreeRevision>, worktree?:ForgeWorktreeConfig}
 
 ---@alias ForgeRepoContextRequest
 ---| {operation:"worktree_list"|"worktree_branches", workspace:string}

@@ -1235,6 +1235,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "windows",
 ]
 

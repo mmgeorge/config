@@ -5,13 +5,15 @@ local popup_window = require("forge.infra.popup_window")
 ---@param lines string[]
 ---@param on_yes fun()
 ---@param on_no? fun()
----@param options? {title?: string, min_width?: integer, origin?: ForgePopupOrigin}
+---@param options? {title?: string, min_width?: integer, origin?: ForgePopupOrigin, yes_label?:string, extra?:{key:string, label:string, callback:fun()}}
 ---@return integer buffer
 function M.open(lines, on_yes, on_no, options)
   options = options or {}
   local body = vim.list_extend({}, lines)
   body[#body + 1] = ""
-  body[#body + 1] = "  [y] yes    [n] no"
+  local extra = options.extra
+  local prefix = extra and ("  [%s] %s  "):format(extra.key, extra.label) or ""
+  body[#body + 1] = prefix .. "  [y] " .. (options.yes_label or "yes") .. "    [n] no"
   local width = options.min_width or 32
   for _, line in ipairs(body) do width = math.max(width, vim.fn.strdisplaywidth(line) + 4) end
   local origin = options.origin or popup_window.capture_origin()
@@ -23,17 +25,21 @@ function M.open(lines, on_yes, on_no, options)
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, body)
   vim.bo[buffer].modifiable = false
   local finished = false
-  local function finish(accepted)
+  local function finish(callback)
     if finished then return end
     finished = true
     popup_window.close(window)
-    if accepted then on_yes() elseif on_no then on_no() end
+    if callback then callback() end
   end
-  vim.keymap.set("n", "y", function() finish(true) end, { buffer = buffer, nowait = true, silent = true })
+  local function bind(key, callback)
+    vim.keymap.set("n", key, function() finish(callback) end, { buffer = buffer, nowait = true, silent = true })
+  end
+  if extra then bind(extra.key, extra.callback) end
+  bind("y", on_yes)
   for _, key in ipairs({ "n", "q", "<Esc>" }) do
-    vim.keymap.set("n", key, function() finish(false) end, { buffer = buffer, nowait = true, silent = true })
+    bind(key, on_no)
   end
-  vim.api.nvim_create_autocmd("BufLeave", { buffer = buffer, once = true, callback = function() finish(false) end })
+  vim.api.nvim_create_autocmd("BufLeave", { buffer = buffer, once = true, callback = function() finish(on_no) end })
   return buffer
 end
 

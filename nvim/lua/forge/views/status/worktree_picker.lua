@@ -147,17 +147,23 @@ local function remove(repository, entry, alive, begin, finish, confirmation, del
     local lines = { "Warning: This will delete " .. target .. ".",
       "Checked out: " .. vim.fn.strtrans(entry.checkout.path) }
     if entry.checkout.branch then
-      lines[#lines + 1] = (deleting_branch and "Delete local branch: " or "Keep local branch: ")
+      lines[#lines + 1] = (deleting_branch and "Local branch: " or "Keep local branch: ")
         .. vim.fn.strtrans(entry.checkout.branch)
     end
     if alternative then lines[#lines + 1] = "Switch to " .. vim.fn.strtrans(alternative.path) end
     lines[#lines + 1] = "Local changes and ignored files will be discarded."
     for _, change in ipairs(result.changes) do lines[#lines + 1] = vim.fn.strtrans(change) end
-    require("forge.infra.confirm").open(lines, function()
+    local function accept(delete_branch)
       if alive() then
-        remove(repository, entry, alive, begin, finish, result.confirmation, deleting_branch, alternative, switch)
+        remove(repository, entry, alive, begin, function() finish(delete_branch) end,
+          result.confirmation, delete_branch, alternative, switch)
       end
-    end, finish, { title = "Delete worktree?" })
+    end
+    require("forge.infra.confirm").open(lines, function() accept(false) end, finish, {
+      title = "Delete worktree?",
+      yes_label = deleting_branch and "worktree only" or "yes",
+      extra = deleting_branch and { key = "b", label = "worktree + branch", callback = function() accept(true) end } or nil,
+    })
   end)
 end
 
@@ -165,16 +171,18 @@ end
 ---@param checkout ForgeCheckout
 ---@param alive fun():boolean
 ---@param begin fun()
----@param finish fun(removed:boolean)
+---@param finish fun(removed:boolean, delete_branch:boolean)
 function M.remove_for_branch(repository, checkout, alive, begin, finish)
   for _, entry in ipairs(entries(repository)) do
     if entry.checkout == checkout then
-      remove(repository, entry, alive, begin, function() finish(entry.removed == true) end, nil, true)
+      remove(repository, entry, alive, begin, function(delete_branch)
+        finish(entry.removed == true, delete_branch == true)
+      end, nil, true)
       return
     end
   end
   notifications.error("Checkout no longer listed", "ForgeStatus")
-  finish(false)
+  finish(false, false)
 end
 
 ---Give a quick WezTerm reply a chance to group rows before the first frame.

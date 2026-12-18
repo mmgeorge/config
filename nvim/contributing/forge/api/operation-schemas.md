@@ -298,6 +298,11 @@ Producer: [nvim/lua/forge/source_document.lua:23](../../../../nvim/lua/forge/sou
 
 ## repository.status.context / StatusContextRequest / worktree_branches
 
+The optional `worktree` object contains the shared `.forge/config.toml`
+creation settings: `branch_prefix` and `default_branch` strings, `copy_paths`
+and `setup` string arrays, and a `symlink_paths` map from checkout names to
+shared directory names. Omitted fields leave editor defaults in effect.
+
 Send `workspace` as for `worktree_list`. The response also includes `tips`
 keyed by full branch reference with `committed_at` and `subject` for each tip.
 The host omits `tips` when there are no branches.
