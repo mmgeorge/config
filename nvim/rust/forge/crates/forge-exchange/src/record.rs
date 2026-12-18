@@ -3963,6 +3963,7 @@ impl Exchange {
 
     pub fn input_waits_in_status(&self, input: &ExchangeInput) -> bool {
         if self.is_finished()
+            || self.is_child_result_input(input)
             || matches!(&input.intent, InputIntent::User { content }
             if content.is_question_reply() || input.is_check_result())
         {

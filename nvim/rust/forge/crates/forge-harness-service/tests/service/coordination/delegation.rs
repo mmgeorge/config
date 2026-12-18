@@ -6,6 +6,82 @@ use crate::descriptor;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::provider::{EventFixtureProvider, call_tool, native_result};
 
+/// Keep a child report out of status while the parent provider holds its native echo.
+#[tokio::test(start_paused = true)]
+async fn acknowledged_child_report_stays_out_of_steering_status() -> Result<()> {
+    use crate::projection::{Transcript, text};
+
+    let providers = crate::MockProvider::default();
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let release = finish.clone();
+    let receipts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let accepted = receipts.clone();
+    let parent = EventFixtureProvider::new(descriptor(), move |request, _, start, _| {
+        let release = release.clone();
+        let accepted = accepted.clone();
+        async move {
+            start.observed(1).await?;
+            call_tool(&request, "agent_spawn", worker("Check the tides")).await?;
+            release.notified().await;
+            let mut coverage = request.input_coverage();
+            coverage.append(&mut accepted.lock().unwrap());
+            Ok(forge_provider_api::TurnResult::new(
+                TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
+                },
+                2,
+                None,
+                coverage,
+                Vec::new(),
+                None,
+            )
+            .expect("distinct steering receipts"))
+        }
+    });
+    let (sender, mut steers) = tokio::sync::mpsc::unbounded_channel();
+    parent.with_steering(move |request| {
+        let receipts = receipts.clone();
+        let sender = sender.clone();
+        async move {
+            let receipt = request.delivery.receipt().expect("journaled steer");
+            let covered = forge_provider_api::CoveredInput::new(
+                receipt.id().clone(),
+                receipt.attempt_id()?,
+            );
+            receipts.lock().unwrap().push(covered);
+            let _ = sender.send(request.scope.exchange_id);
+            Ok(())
+        }
+    });
+    providers.session(parent.with_models(vec![forge_test::model("mock-model")]));
+    let mut test = open(Test::new().provider(providers), 1).await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let mut children = test.providers.hold_children();
+    let opening = test.submit("Plan a route").await?;
+    let child = children.recv().await.context("missing child")?;
+    child.release().await?;
+    let exchange_id = steers.recv().await.context("missing child report")?;
+    test.client
+        .submit(&test.session, "route", "Avoid ferries")
+        .await?;
+    while !test
+        .store
+        .load_exchange(exchange_id.as_str())?
+        .is_some_and(|exchange| exchange.has_input_node("route"))
+    {
+        tokio::task::yield_now().await;
+    }
+    let revision = transcript.snapshot().await?.revision;
+    tokio::time::advance(Duration::from_millis(64)).await;
+    let status = text(&transcript.sync(revision).await?.status);
+    assert!(status.contains("Avoid ferries"), "{status}");
+    assert!(!status.contains("Child results"), "{status}");
+    tokio::time::resume();
+    finish.notify_one();
+    test.settled(&opening).await?;
+    test.shutdown().await
+}
+
 /// The provider reports a usable checkpoint but refuses to copy its conversation.
 #[tokio::test]
 async fn failed_native_copy_does_not_admit_a_fresh_child() -> Result<()> {

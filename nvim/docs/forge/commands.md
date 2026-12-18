@@ -2375,7 +2375,11 @@ A prompt Harness refuses before it reaches the provider, such as a bare `/read` 
 typed answer while a question needs its own reply, stays in the queue marked failed with
 the reason. No turn runs or fails and the provider is not restarted; edit, retry, or
 remove the entry there.
-Forge sends a steer immediately. If the provider reads it within 64 ms,
+
+Forge shows child results in the agent summary and keeps them out of
+**Steering active turn**, even when it delivers them to the active turn.
+
+Forge sends your steer immediately. If the provider reads it within 64 ms,
 it goes straight to the transcript. Otherwise it appears above queued follow-ups
 in the status split under **Steering active turn**. Pending steers keep their
 order even if the provider acknowledges them out of order. Each message stays
