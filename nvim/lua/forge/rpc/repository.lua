@@ -303,12 +303,13 @@ local M = {}
 ---@alias ForgeCheckout {path:string, branch?:string, commit:string}
 ---@alias ForgeWorktreeRevision {committed_at:integer, subject:string, upstream?:ForgeWorktreeBase}
 ---@alias ForgeWorktreeRemoval {state:"removed"}|{state:"confirm",changes:string[],confirmation:string}
----@alias ForgeWorktreeList {root:string, source:string, bases:ForgeWorktreeBase[], checkouts:ForgeCheckout[], revisions:table<string, ForgeWorktreeRevision>}
+---@alias ForgeWorktreeList {root:string, source:string, bases:ForgeWorktreeBase[], checkouts:ForgeCheckout[], revisions:table<string, ForgeWorktreeRevision>, tips?:table<string, ForgeWorktreeRevision>}
 
 ---@alias ForgeRepoContextRequest
----| {operation:"worktree_list", workspace:string}
+---| {operation:"worktree_list"|"worktree_branches", workspace:string}
 ---| {operation:"worktree_remove", root:string, source:string, checkout:ForgeCheckout, confirmation?:string}
----| {operation:"worktree_create", workspace:string, root:string, source:string, base:ForgeWorktreeBase, branch:string}
+---| {operation:"branch_delete", root:string, source:string, base:ForgeWorktreeBase, confirmation?:string}
+---| {operation:"worktree_create", workspace:string, root:string, source:string, base:ForgeWorktreeBase, branch:string, mode?:"local"|"remote"}
 ---| {operation:"worktree_copy", root:string, checkout:ForgeCheckout, copy_paths:string[]}
 ---| {operation:"worktree_verify", workspace:string, root:string, source:string, checkout:ForgeCheckout}
 ---| {operation:"action", input:ForgeRepoStatusInput}

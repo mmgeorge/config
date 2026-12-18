@@ -270,7 +270,8 @@ end
 ---@param input string?
 ---@param cwd string?
 ---@param cb ForgeGhTextCallback
-local function system_text_async(command, input, cwd, cb)
+---@param deadline_ms? integer
+local function system_text_async(command, input, cwd, cb, deadline_ms)
   local provider = M._provider
   if provider and provider.system_async then
     provider.system_async(command, input, cb, cwd)
@@ -279,7 +280,7 @@ local function system_text_async(command, input, cwd, cb)
 
   local completed = false
   local process
-  local command_timeout_ms = timeout_ms
+  local command_timeout_ms = deadline_ms or timeout_ms
 
   ---@param result ForgeGhAsyncResult
   local function finish(result)
@@ -1604,6 +1605,55 @@ function M.browse_pr_changes(pr, fragment)
   local url = pr.url:gsub("/$", "") .. "/changes"
   if fragment and fragment ~= "" then url = url .. "#" .. fragment end
   return M.browse_url(url)
+end
+
+---@class ForgeOpenPull
+---@field number integer
+---@field title string
+---@field headRefName string
+---@field headRefOid string
+---@field isDraft boolean
+---@field isCrossRepository boolean
+
+---@param cwd string
+---@param done fun(pulls:ForgeOpenPull[]?, failure?:string)
+function M.open_pulls_async(cwd, done)
+  local query = [[query($owner:String!, $name:String!, $endCursor:String) {
+    repository(owner:$owner, name:$name) {
+      pullRequests(first:100, after:$endCursor, states:[OPEN]) {
+        nodes { number title headRefName headRefOid isDraft isCrossRepository }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }]]
+  local command = { "gh", "api", "graphql", "--paginate", "--slurp", "-F", "owner={owner}",
+    "-F", "name={repo}", "-f", "query=" .. query }
+  system_text_async(command, nil, cwd, function(result)
+    if result.code ~= 0 then
+      done(nil, result.output ~= "" and result.output or ("gh exited " .. result.code))
+      return
+    end
+    local ok, pulls = pcall(function()
+      local pages = vim.json.decode(result.stdout)
+      assert(vim.islist(pages) and #pages > 0, "Missing GitHub PR pages")
+      local items = {}
+      for _, page in ipairs(pages) do
+        assert(not page.errors, vim.inspect(page.errors))
+        local nodes = page.data.repository.pullRequests.nodes
+        assert(vim.islist(nodes), "Missing GitHub PR list")
+        for _, item in ipairs(nodes) do
+          assert(type(item.number) == "number" and type(item.title) == "string"
+            and type(item.headRefName) == "string" and type(item.headRefOid) == "string"
+            and type(item.isDraft) == "boolean" and type(item.isCrossRepository) == "boolean",
+            "Invalid GitHub PR summary")
+          items[#items + 1] = item
+        end
+      end
+      return items
+    end)
+    if not ok then done(nil, tostring(pulls)) return end
+    done(pulls)
+  end, math.max(timeout_ms, 30000))
 end
 
 return M

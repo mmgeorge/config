@@ -9,6 +9,8 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field page_list ForgePickerPage[] Pages in display order.
 ---@field page_navigation? "tabs" Optional horizontal category navigation.
 ---@field show_page_counter? boolean Reserve the right edge of the title for the current page and total.
+---@field header_right? string
+---@field header_right_hl? string Highlight the right header without coloring counters.
 ---@field show_close_hint? boolean Include the primary close binding in the list footer.
 ---@field wrap_pages? boolean Wrap category navigation at the first and last pages.
 ---@field size_ratio? number Fixed fraction of host width and height, including borders; centers the popup.

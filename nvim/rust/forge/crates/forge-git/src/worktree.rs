@@ -18,9 +18,11 @@ use crate::{
 };
 
 mod copy;
+mod delete;
 mod remove;
 
 pub use copy::CopyPaths;
+pub use delete::DeleteBranch;
 pub use remove::{Removal, Remove};
 
 /// Choices captured for a Status worktree picker.
@@ -32,6 +34,9 @@ pub struct WorktreeList {
     pub source: PathBuf,
     /// Local and remote branches, excluding symbolic aliases.
     pub bases: Vec<Base>,
+    /// Branch picker metadata keyed by full ref, separate from write inputs.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tips: BTreeMap<String, CheckoutRevision>,
     /// Registered checkouts with a live working directory and a born HEAD.
     pub checkouts: Vec<Checkout>,
     /// Picker details by canonical checkout path, separate from verification inputs.
@@ -39,7 +44,7 @@ pub struct WorktreeList {
 }
 
 /// Local commit details captured when listing a registered checkout.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CheckoutRevision {
     /// HEAD committer time in Unix seconds.
     pub committed_at: i64,
@@ -110,6 +115,19 @@ pub struct Checkout {
     pub commit: String,
 }
 
+/// Branch to attach to a new checkout.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchMode {
+    /// Create a new branch at the pinned commit.
+    #[default]
+    New,
+    /// Attach the selected local branch without resetting it.
+    Local,
+    /// Create a local branch tracking the selected remote reference.
+    Remote,
+}
+
 /// Request to create a linked checkout from a picker selection.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +140,10 @@ pub struct Create {
     pub source: PathBuf,
     /// Selected branch and commit.
     pub base: Base,
-    /// New local branch name, also the path relative to the shared parent.
+    /// Select how Git attaches the branch.
+    #[serde(default)]
+    pub mode: BranchMode,
+    /// Local branch name, also the path relative to the shared parent.
     pub branch: String,
 }
 
@@ -177,7 +198,7 @@ impl Create {
             "source Git registration changed"
         );
 
-        // Reject stale or ambiguous names before passing only the pinned object to Git.
+        // Reject stale or ambiguous names before invoking Git.
         ensure!(
             is_branch(self.base.reference.as_bytes()),
             "select a local or remote branch"
@@ -206,11 +227,22 @@ impl Create {
         let name = format!("refs/heads/{}", self.branch);
         ensure!(!self.branch.starts_with('-'), "invalid branch name");
         gix::validate::reference::branch_name(name.as_bytes().as_bstr())?;
-        ensure!(
-            repository.try_find_reference(name.as_str())?.is_none(),
-            "branch {} already exists",
-            self.branch
-        );
+        match self.mode {
+            BranchMode::Local => ensure!(self.base.reference == name, "local branch mismatch"),
+            BranchMode::Remote | BranchMode::New => {
+                if matches!(self.mode, BranchMode::Remote) {
+                    ensure!(
+                        self.base.reference.starts_with("refs/remotes/"),
+                        "select a remote branch"
+                    );
+                }
+                ensure!(
+                    repository.try_find_reference(name.as_str())?.is_none(),
+                    "branch {} already exists",
+                    self.branch
+                );
+            }
+        }
         let path = RepositoryPath::new(self.branch.as_bytes().to_vec())?;
         let destination = validate_path(&self.root, &path)?;
         let destination_key = path_key(&destination);
@@ -433,6 +465,20 @@ impl Layout {
 
 /// Capture choices on the shared blocking read pool without invoking a shell.
 pub async fn list(store: &RepositoryStore, workspace: PathBuf) -> Result<WorktreeList> {
+    list_choices(store, workspace, false).await
+}
+
+/// Load activity and subject together for each distinct branch tip.
+pub async fn branches(store: &RepositoryStore, workspace: PathBuf) -> Result<WorktreeList> {
+    list_choices(store, workspace, true).await
+}
+
+async fn list_choices(
+    store: &RepositoryStore,
+    workspace: PathBuf,
+    include_tips: bool,
+) -> Result<WorktreeList> {
+    let cache = store.branch_tips.clone();
     store
         .reads
         .submit(workspace.capacity(), move |cancellation| {
@@ -451,8 +497,34 @@ pub async fn list(store: &RepositoryStore, workspace: PathBuf) -> Result<Worktre
                     Ok(())
                 },
             )?;
+            let bases = layout.bases(&mut check)?;
+            let mut tips = BTreeMap::new();
+            if include_tips {
+                let mut current = std::collections::HashMap::new();
+                {
+                    let previous = cache.lock().unwrap_or_else(|error| error.into_inner());
+                    for base in &bases {
+                        if let Some(revision) = previous.get(&base.commit) {
+                            current.insert(base.commit.clone(), revision.clone());
+                        }
+                    }
+                }
+                for base in &bases {
+                    check()?;
+                    let revision = match current.entry(base.commit.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let target = gix::ObjectId::from_hex(base.commit.as_bytes())?;
+                            entry.insert(CheckoutRevision::read(&layout.repository, target, None)?)
+                        }
+                    };
+                    tips.insert(base.reference.clone(), revision.clone());
+                }
+                *cache.lock().unwrap_or_else(|error| error.into_inner()) = current;
+            }
             Ok(WorktreeList {
-                bases: layout.bases(&mut check)?,
+                bases,
+                tips,
                 checkouts,
                 revisions,
                 root: layout.root,

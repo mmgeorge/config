@@ -83,6 +83,7 @@
 ---@field pr ForgeKeymap
 ---@field branch_create ForgeKeymap
 ---@field worktree_new ForgeKeymap
+---@field worktree_branch ForgeKeymap
 ---@field worktree_open ForgeKeymap
 ---@field browse ForgeKeymap
 ---@field walkthrough ForgeKeymap
@@ -181,6 +182,9 @@
 ---@field add_after ForgeKeymap
 ---@field delete_entry ForgeKeymap
 ---@field toggle_pin ForgeKeymap
+---@field pull_branch ForgeKeymap
+---@field edit_prefixes ForgeKeymap
+---@field toggle_prefixes ForgeKeymap
 ---@field toggle_read ForgeKeymap
 ---@field mark_done ForgeKeymap
 ---@field show_done ForgeKeymap
@@ -413,6 +417,7 @@ M.defaults = {
       pr = "ogp",
       branch_create = "bc",
       worktree_new = "wn",
+      worktree_branch = "wb",
       worktree_open = "wo",
       browse = "b",
       walkthrough = "ow",
@@ -516,6 +521,9 @@ M.defaults = {
       add_after = "A",
       delete_entry = "J",
       toggle_pin = "p",
+      pull_branch = "P",
+      edit_prefixes = "<C-f>",
+      toggle_prefixes = "F",
       toggle_read = "<Space>",
       mark_done = "a",
       show_done = "A",

@@ -73,6 +73,7 @@ impl Fixture {
                 commit: self.remote.to_string(),
             },
             branch: branch.into(),
+            mode: Default::default(),
         }
     }
 
@@ -288,7 +289,7 @@ async fn linked_picker_omits_bare_storage_tags_symbolic_aliases_and_prunable_ent
     let missing = fixture.root.join("missing");
     add_detached_worktree(&fixture.bare, &missing, fixture.main);
     fs::remove_dir_all(missing)?;
-    let mut list = worktree::list(&fixture.store, nested.clone()).await?;
+    let mut list = worktree::branches(&fixture.store, nested.clone()).await?;
     assert_eq!(list.source, nested);
     assert_eq!(list.root, fixture.root);
     assert_eq!(list.checkouts[0].path, fixture.source);
@@ -315,6 +316,63 @@ async fn linked_picker_omits_bare_storage_tags_symbolic_aliases_and_prunable_ent
             (&fixture.remote.to_string(), 'b'),
         ],
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn writer_previews_pushed_checkout_before_branch_deletion() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut request = worktree::DeleteBranch {
+        root: fixture.root.clone(),
+        source: fixture.source.clone(),
+        base: Base { reference: "refs/heads/main".into(), commit: fixture.main.to_string() },
+        confirmation: None,
+    };
+    let preview = request.clone().run(&fixture.store, &fixture.writer).await?;
+    let Removal::Confirm { changes, confirmation } = preview else { panic!("missing preview") };
+    assert_eq!(changes, ["Pushed tip"]);
+    request.confirmation = Some(confirmation);
+    assert!(request.run(&fixture.store, &fixture.writer).await.is_err());
+    assert_eq!(head_commit(&fixture.source), fixture.main);
+    Ok(())
+}
+
+#[tokio::test]
+async fn writer_requires_consent_for_unpublished_branch() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut tip = fixture.main;
+    for i in 1..=6 {
+        tip = write_commit(&fixture.bare, write_index_tree(&fixture.bare), &[tip], &format!("local {i}"));
+    }
+    set_reference(&fixture.bare, "refs/heads/topic", tip);
+    let mut request = worktree::DeleteBranch {
+        root: fixture.root.clone(),
+        source: fixture.source.clone(),
+        base: Base { reference: "refs/heads/topic".into(), commit: tip.to_string() },
+        confirmation: None,
+    };
+    let preview = request.clone().run(&fixture.store, &fixture.writer).await?;
+    let Removal::Confirm { confirmation, changes } = preview else { panic!("deleted unpublished branch") };
+    assert_eq!(changes[0], "Unpushed commits: 6");
+    assert!(changes[1].ends_with("local 6"));
+    assert!(changes[4].ends_with("local 3"));
+    assert_eq!(changes[5], "  ...and 2 more");
+    request.confirmation = Some(confirmation);
+    request.run(&fixture.store, &fixture.writer).await?;
+    assert!(!fixture.bare.join("refs/heads/topic").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn writer_attaches_an_existing_local_branch_without_resetting_it() -> Result<()> {
+    let fixture = Fixture::new()?;
+    set_reference(&fixture.bare, "refs/heads/topic", fixture.remote);
+    let mut request = fixture.create("topic");
+    request.mode = forge_git::worktree::BranchMode::Local;
+    request.base.reference = "refs/heads/topic".into();
+    let checkout = request.run(&fixture.store, &fixture.writer).await?;
+    assert_eq!(head_commit(&checkout.path), fixture.remote);
+    assert_eq!(checkout.branch.as_deref(), Some("topic"));
     Ok(())
 }
 
@@ -474,10 +532,11 @@ async fn removal_keeps_the_branch_and_refuses_the_invoking_checkout() -> Result<
     let mut current = fixture.removal();
     current.source = fixture.source.clone();
     assert!(current.run(&fixture.store, &fixture.writer).await.is_err());
-    let removed = fixture
-        .removal()
-        .run(&fixture.store, &fixture.writer)
-        .await?;
+    let mut request = fixture.removal();
+    let Removal::Confirm { confirmation, .. } = request.clone().run(&fixture.store, &fixture.writer).await?
+    else { panic!("removed clean checkout without confirmation") };
+    request.confirmation = Some(confirmation);
+    let removed = request.run(&fixture.store, &fixture.writer).await?;
     assert!(matches!(removed, Removal::Removed));
     forge_test_support::protocol::assert_matches_recording("worktree-removed.json", &removed);
     assert!(!fixture.source.exists());
@@ -511,6 +570,7 @@ async fn removal_requires_consent_for_exact_staged_unstaged_and_untracked_change
     assert_eq!(
         changes.as_slice(),
         [
+            "Pushed tip",
             "Untracked  local",
             "Staged Added  tracked",
             "Unstaged Modified  tracked"

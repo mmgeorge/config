@@ -340,6 +340,41 @@ name and press Enter. The bottom border previews the checkout path as you type.
 Slashes in the branch name create subdirectories under the repository root.
 Cancel the picker or dismiss the name prompt in Normal mode to leave Git unchanged.
 
+Both `wn` and `wb` show **Activity**, **Branch** and **HEAD** (short commit ID
+and subject). Pinned branches come first. Each group sorts by newest commit
+time, then by branch name. Highlighted local branches already have a checkout.
+`*` marks the current checkout in `wo` and its local branch in `wb` and `wn`.
+Activity dates omit the year until the first anniversary, then show `Last Year`
+or the number of completed years.
+
+Press `wb` in `:ForgeStatus` to open a branch. The **Local** tab opens first.
+Forge reuses the branch's checkout or creates one if needed. The **Remote**
+tab creates a tracking branch without the remote prefix. If that local name
+already exists, select it on **Local** instead.
+
+In `wn` and `wb`, press `Tab` to switch between **Local** and **Remote**.
+`p` pins or unpins a branch in both pickers. On **Local** only, `J` deletes
+the branch without touching any remote. For a checked-out branch, Forge shows
+the path and push status before asking to remove the worktree and branch.
+One warning shows up to four unpushed commits with short IDs and subjects,
+then `...and N more`. It lists local changes, whether the branch will be
+deleted, and any WezTerm switch. Confirming removal of the current
+checkout switches to another worktree from the same repository already open
+in WezTerm. If none is open, Forge leaves the checkout intact.
+If no locally known remote branch contains the tip, press `y` to delete
+or `n` to cancel. Forge does not fetch before checking.
+
+Press `Ctrl-F` in `wb`, `wn` or `wo` to edit the repository's shared filters.
+For detached worktrees, `wo` matches the repository-relative checkout path.
+Enter one literal prefix per line. The list updates as you type even when
+filtering was off. Closing the editor restores the previous toggle. Press
+`Ctrl-S` to save or `Ctrl-C` to restore the saved filters. A branch
+must match at least one prefix unless pinned. Remote names do not count,
+so `team/` matches `origin/team/topic`. The right side of the header shows
+`Filters: On` in salmon or `Filters: Off` before any counters.
+Press `F` to toggle filtering without erasing the list.
+To clear it, delete all lines and save.
+
 Press `wo` in `:ForgeStatus` to choose an existing checkout by branch and path.
 Run `:ForgeWorktreeOpen` or press `og` with the current window's working
 directory at the shared root (`D:/code/ferrous`) or inside a linked checkout
@@ -350,11 +385,29 @@ Highlight a checkout to preview its read-only ForgeStatus snapshot above
 the list. The preview shows branch, upstream and PR information, changed files and
 recent commits. When you move through the list or search, the previous snapshot
 stays visible until the next one is ready.
-The picker shows the branch name or detached path alongside the short HEAD
+The picker shows the branch name or relative checkout path alongside the short HEAD
 revision and commit subject. **Activity**
 uses the HEAD commit time. Only the highlighted checkout needs a status scan.
-Forge fills the PR column in the background using the same lookup and labels
-as Status. Checkouts with a matching WezTerm workspace appear first, directly
+The space before **HEAD** shows a salmon `↓` when a local branch is behind
+or has diverged from its upstream. The pickers share a background `git fetch --all`
+and a bulk tracking check. Opening a picker refreshes results older than
+60 seconds. Remote and detached rows stay blank.
+
+Press `P` in `wo` or on **Local** in `wb` and `wn` to fast-forward the
+selected branch from its upstream. Forge skips dirty checkouts and never
+rebases, stashes or creates a merge commit. Branches without a checkout
+update without switching your current branch. Lowercase `p` still pins.
+`◉` pulses during the pull. If Git cannot proceed, the dialog explains
+why. Press `y` to dismiss it.
+
+The PR column reserves 30% of the picker width even when empty, so other
+columns stay in place as titles load. A gray `D` marks drafts.
+`wo`, `wb` and `wn` share one background lookup for all open PRs in the
+repository. They display cached results immediately and refresh on open
+after 60 seconds. Failed requests keep the last results. Status still checks
+the current branch separately, including closed PRs.
+
+Checkouts with a matching WezTerm workspace appear first, directly
 below the column headers. When both groups are visible, a blank row and an
 **Inactive** heading separate them. Forge queries WezTerm once each time the picker
 opens and waits up to 100 ms to show the groups together. When a pane has
@@ -374,11 +427,11 @@ Use these keys in the worktree picker.
 | `Enter` | Open the selected checkout. |
 
 Forge remembers pins and archives locally by checkout path. Archiving leaves
-files and workspaces untouched. **`J` immediately removes a clean checkout.**
+files and workspaces untouched. `J` asks once even for a clean checkout.
 For uncommitted changes, review the listed paths and press `y` to discard
 them or `n` to cancel. Git also removes ignored files in the directory.
 Save any editor buffers first. Forge cannot see unsaved edits in other editors
-and leaves WezTerm panes open. It refuses to remove the invoking checkout.
+and leaves WezTerm panes open.
 
 On opening, Forge selects the checkout's Neovim pane, opens an editor
 tab if needed, or creates a workspace named `repo:branch`. Detached workspaces
@@ -442,7 +495,7 @@ choose a base explicitly. Without `branch_prefix`, the prompt uses the same
 repository prefix as `bc`.
 
 `copy_paths` is optional. **Forge copies nothing by default.** After Git
-creates the checkout, `wn` copies the listed files and directories to the
+creates the checkout, `wn` or `wb` copies the listed files and directories to the
 same relative paths before running `setup`. The source is the registered
 `main` checkout, falling back to `master`, regardless of your selected base.
 If neither is checked out, Forge skips copying. It also skips missing sources
@@ -460,7 +513,7 @@ Neovim. Extra tabs and splits start `cmd.exe` on Windows or `/bin/sh` on
 macOS. With no layout, Forge opens a single editor pane. Existing workspaces keep
 their tabs and splits.
 
-Only `wn` runs `setup`, once after Git succeeds and before opening the editor.
+`wn` and `wb` run `setup` only for new checkouts, before opening the editor.
 Forge runs the argument list directly in the new checkout. It expands leading
 `~/` in roots and arguments and inherits the editor environment. Project
 settings cannot supply a setup command. Unconfigured repositories skip setup.

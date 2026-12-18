@@ -3374,12 +3374,15 @@ local function worktree_picker()
   local picker = require("forge.views.picker")
   local host = mock_client.new()
   local flow = { repository = mock_client.recording("status-worktrees.json"), host = host }
+  stub(require("forge.views.status.worktree_sync"), "refresh", function(_, done) flow.sync = done end)
   local terminal = require("forge.views.status.worktree_terminal")
   stub(terminal, "check", function() end)
   stub(terminal, "workspaces", function(done) flow.workspaces = done end)
   local github = require("forge.integrations.gh")
-  stub(github, "prs_for_branch_async", function(_, branch, _, done) flow.lookup = done end)
-  stub(github, "pr_async", function(_, number, _, done) flow.number, flow.detail = number, done end)
+  stub(github, "open_pulls_async", function(_, done)
+    flow.lookups = (flow.lookups or 0) + 1
+    flow.lookup = done
+  end)
   stub(github, "current_pr_async", function(_, done) done({ ok = true }) end)
   stub(require("forge.integrations.datetime"), "now", function() return 1700000120 end)
   local method = require("forge.rpc").repository_status_context
@@ -3411,6 +3414,232 @@ local function worktree_picker()
   function flow.close() picker.close(false) end
   MiniTest.finally(function() pcall(flow.close) end)
   return flow
+end
+
+T["worktree branch picker starts local and switches to remote"] = function()
+  local flow = worktree_picker()
+  require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+  flow.request():reply(flow.repository)
+  local buffer = assert(require("forge.views.picker")._state_for_test()).buf
+  local function text()
+    return table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n")
+  end
+  eq(text():find("main", 1, true) ~= nil, true)
+  eq(text():find("origin/main", 1, true), nil)
+  vim.api.nvim_feedkeys(vim.keycode("<Tab>"), "mx", false)
+  eq(text():find("origin/main", 1, true) ~= nil, true)
+end
+
+T["branch pins carry from wb to wn and only local branches offer deletion"] = function()
+  local flow = worktree_picker()
+  local function show(action)
+    require("forge.views.status.worktree").pick(action, { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+    flow.request():reply(flow.repository)
+    return assert(require("forge.views.picker")._state_for_test())
+  end
+  show("branch")
+  vim.api.nvim_feedkeys("p", "mx", false)
+  flow.close()
+  local active = show("new")
+  eq(active.spec.page_list[1].option_list[1].pinned, true)
+  eq(vim.fn.maparg("J", "n") ~= "", true)
+  vim.api.nvim_feedkeys(vim.keycode("<Tab>"), "mx", false)
+  eq(vim.fn.maparg("J", "n"), "")
+end
+
+T["saved prefixes keep pins visible and ignore remote names"] = function()
+  local flow = worktree_picker()
+  table.insert(flow.repository.bases, { reference = "refs/remotes/origin/garden/fern", commit = "abc" })
+  flow.repository.tips["refs/remotes/origin/garden/fern"] = { committed_at = 1700000020, subject = "Plant fern" }
+  local function show()
+    require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+    flow.request():reply(flow.repository)
+    local buffer = assert(require("forge.views.picker")._state_for_test()).buf
+    return function(name)
+      return table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n"):find(name, 1, true) ~= nil
+    end
+  end
+  show()
+  keymap.invoke("p")
+  local picker_layer = vim.api.nvim_win_get_config(0).zindex
+  keymap.invoke("<C-f>")
+  eq(vim.api.nvim_win_get_config(0).zindex > picker_layer, true)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "garden/", "orchard/" })
+  keymap.invoke("<C-s>")
+  flow.close()
+  local visible = show()
+  eq(visible("main"), true)
+  vim.api.nvim_feedkeys(vim.keycode("<Tab>"), "mx", false)
+  eq(visible("origin/main"), false)
+  eq(visible("origin/garden/fern"), true)
+  keymap.invoke("F")
+  eq(visible("origin/main"), true)
+  keymap.invoke("F")
+  flow.close()
+  local checkout = flow.open()
+  local function rows()
+    return table.concat(vim.api.nvim_buf_get_lines(checkout, 0, -1, false), "\n")
+  end
+  eq(rows():find("main", 1, true), nil)
+  keymap.invoke("F")
+  eq(rows():find("main", 1, true) ~= nil, true)
+  keymap.invoke("<C-f>")
+  eq(rows():find("main", 1, true), nil)
+  keymap.invoke("<C-c>")
+  assert(vim.wait(1000, function() return rows():find("main", 1, true) ~= nil end))
+end
+
+T["prefix edits preview without taking focus and cancel restores the checkout"] = function()
+  local flow = worktree_picker()
+  local list = flow.open()
+  local function visible()
+    return table.concat(vim.api.nvim_buf_get_lines(list, 0, -1, false), "\n"):find("main", 1, true) ~= nil
+  end
+  eq(visible(), true)
+  keymap.invoke("<C-f>")
+  local editor = vim.api.nvim_get_current_win()
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "orchard/" })
+  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = vim.api.nvim_get_current_buf() })
+  eq(visible(), false)
+  eq(vim.api.nvim_get_current_win(), editor)
+  keymap.invoke("<C-c>")
+  assert(vim.wait(1000, visible))
+end
+
+T["checked out branch deletion waits for worktree removal"] = function()
+  local flow = worktree_picker()
+  require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+  flow.request():reply(flow.repository)
+  keymap.invoke("J")
+  local base = flow.repository.bases[1]
+  flow.request():reply({ state = "confirm", changes = { "Pushed tip: " .. base.commit }, confirmation = base.commit })
+  local preview = mock_client.recording("worktree-confirm.json")
+  flow.request():reply(preview)
+  local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+  eq(text:find("Untracked  local", 1, true) ~= nil, true)
+  eq(text:find("Delete local branch: main", 1, true) ~= nil, true)
+  eq(text:find("Pushed tip", 1, true) ~= nil, true)
+  eq(text:find(flow.repository.checkouts[1].path, 1, true) ~= nil, true)
+  keymap.invoke("y")
+  local removal = flow.request()
+  eq(removal.spec.params.operation, "worktree_remove")
+  eq(removal.spec.params.confirmation, preview.confirmation)
+  removal:reply(mock_client.recording("worktree-removed.json"))
+  local deletion = flow.request()
+  eq(deletion.spec.params.operation, "branch_delete")
+  eq(deletion.spec.params.confirmation, base.commit)
+end
+
+T["branch rows show newest HEAD first before pinning"] = function()
+  local flow = worktree_picker()
+  table.insert(flow.repository.bases, { reference = "refs/heads/zenith", commit = "123456789" })
+  flow.repository.tips["refs/heads/zenith"] = { committed_at = 1700000050, subject = "Survey stars" }
+  require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+  local request = flow.request()
+  eq(request.spec.params.operation, "worktree_branches")
+  request:reply(flow.repository)
+  local function rows()
+    return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+  end
+  eq(rows():find("1234567 Survey stars", 1, true) < rows():find("aaaaaaa main", 1, true), true)
+  require("forge.views.picker").move_selection(1)
+  keymap.invoke("p")
+  eq(rows():find("aaaaaaa main", 1, true) < rows():find("1234567 Survey stars", 1, true), true)
+end
+
+T["branch pickers share an outstanding checkout lookup and reuse its result"] = function()
+  local flow = worktree_picker()
+  flow.open()
+  flow.close()
+  local function show(action)
+    require("forge.views.status.worktree").pick(action, { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+    flow.request():reply(flow.repository)
+    isolation.drain_scheduled_work()
+    return assert(require("forge.views.picker")._state_for_test()).buf
+  end
+  local list = show("branch")
+  flow.lookup({ { number = 12, title = "Plant bulbs", isDraft = true, headRefName = "main", headRefOid = "abc" } })
+  eq(buffer.find_row(list, "D Plant bulbs") ~= nil, true)
+  eq(buffer.find_row(list, "#12"), nil)
+  flow.close()
+  eq(buffer.find_row(show("new"), "Plant bulbs") ~= nil, true)
+  eq(flow.lookups, 1)
+end
+
+T["checkout activity uses completed years and marks the current branch"] = function()
+  local flow = worktree_picker()
+  local repo = flow.repository
+  repo.source = repo.checkouts[1].path
+  local function date(year, day)
+    return os.time({ year = year, month = 11, day = day, hour = 12 })
+  end
+  repo.revisions[repo.source].committed_at = date(2022, 15)
+  repo.revisions[repo.checkouts[2].path].committed_at = date(2022, 14)
+  local list = flow.open()
+  local row = assert(buffer.find_row(list, "*main"))
+  eq(buffer.find_row(list, "November 15"), row)
+  eq(buffer.find_row(list, "Last Year") ~= nil, true)
+  flow.close()
+  repo.revisions[repo.source].committed_at = date(2021, 14)
+  eq(buffer.find_row(flow.open(), "2 Years") ~= nil, true)
+end
+
+T["upstream refresh marks a behind branch without moving HEAD"] = function()
+  local flow = worktree_picker()
+  local list = flow.open()
+  isolation.drain_scheduled_work()
+  local function position()
+    local line = buffer.line(list, buffer.find_row(list, "aaaaaaa"))
+    return vim.fn.strdisplaywidth(line:match("^(.-)aaaaaaa"))
+  end
+  local before = position()
+  eq(buffer.find_row(list, "↓"), nil)
+  flow.sync({ main = flow.repository.checkouts[1].commit })
+  eq(buffer.find_row(list, "↓"), buffer.find_row(list, "aaaaaaa"))
+  eq(position(), before)
+end
+
+T["pull pulses immediately and stops before showing a dismissible failure"] = function()
+  local flow = worktree_picker()
+  local list = flow.open()
+  local complete
+  stub(vim, "system", function(_, _, callback) complete = callback end)
+  keymap.invoke("P")
+  eq(buffer.find_row(list, "◉") ~= nil, true)
+  complete({ code = 1, signal = 0, stderr = "Tracking branch unavailable" })
+  isolation.drain_scheduled_work()
+  eq(buffer.find_row(list, "◉"), nil)
+  local dialog = vim.api.nvim_get_current_buf()
+  eq(buffer.find_row(dialog, "Tracking branch unavailable") ~= nil, true)
+  eq(buffer.find_row(dialog, "[n]"), nil)
+  keymap.invoke("y")
+  eq(vim.api.nvim_get_current_buf(), list)
+end
+
+T["current checkout switches to another open worktree only after removal"] = function()
+  local flow = worktree_picker()
+  local other = flow.repository.checkouts[2]
+  flow.repository.source = flow.repository.checkouts[1].path
+  local switched = false
+  stub(require("forge.views.status.worktree_terminal"), "alternative", function(_, _, done)
+    done(other, function() switched = true end)
+  end)
+  flow.open()
+  keymap.invoke("J")
+  flow.request():reply(mock_client.recording("worktree-confirm.json"))
+  eq(buffer.find_row(0, "Warning: This will delete your current worktree") ~= nil, true)
+  eq(buffer.find_row(0, "Untracked  local") ~= nil, true)
+  keymap.invoke("n")
+  eq(switched, false)
+  keymap.invoke("J")
+  flow.request():reply(mock_client.recording("worktree-confirm.json"))
+  keymap.invoke("y")
+  local removal = flow.request()
+  eq(removal.spec.params.source, other.path)
+  eq(switched, false)
+  removal:reply(mock_client.recording("worktree-removed.json"))
+  eq(switched, true)
+  eq(require("forge.views.picker").is_open(), false)
 end
 
 local function worktree_preview_window()
@@ -3485,7 +3714,8 @@ T["a quick workspace reply groups the first frame before starting the preview"] 
   eq(worktree_preview_window(), nil)
   flow.workspaces(function(_, checkout) return checkout.branch == nil end)
   local list = picker._state_for_test().buf
-  eq(buffer.find_row(list, "[detached]"), buffer.find_row(list, "Activity") + 1)
+  eq(buffer.find_row(list, "[detached]"), nil)
+  eq(buffer.find_row(list, "team/previous"), buffer.find_row(list, "Activity") + 1)
   local request = flow.preview()
   eq(request.spec.params.workspace, flow.repository.checkouts[2].path)
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
@@ -3557,13 +3787,12 @@ T["worktree search and selection survive workspace grouping and the Status PR lo
   vim.api.nvim_exec_autocmds("TextChangedI", { buffer = flow.active.search_buf })
   flow.workspaces(function(_, checkout) return checkout.branch == nil end)
   isolation.drain_scheduled_work()
-  flow.lookup({ ok = true, prs = { { number = 8, state = "CLOSED" }, { number = 4, state = "OPEN" } } })
-  eq(flow.number, 4)
-  flow.detail({ ok = true, pr = { number = 4, title = "Open review" } })
+  flow.lookup({ { number = 4, title = "Open review", headRefName = "main", headRefOid = "abc" } })
   eq(buffer.find_row(list, "Open review") ~= nil, true)
+  eq(buffer.find_row(list, "#4"), nil)
   eq(buffer.find_row(preview, "Open review") ~= nil, true)
   eq(vim.api.nvim_get_current_win(), flow.active.search_win)
-  eq(buffer.find_row(list, "[detached]"), nil)
+  eq(buffer.find_row(list, "team/previous"), nil)
   eq(buffer.find_row(list, "Inactive"), nil)
   eq(buffer.find_row(list, "aaaaaaa"), buffer.find_row(list, "Activity") + 1)
   eq(buffer.text(flow.active.search_buf), "origin/main")
@@ -3589,7 +3818,7 @@ T["worktree picker recognizes a WezTerm workspace when Neovim reports no directo
   eq(buffer.find_row(list, "aaaaaaa"), header + 1)
   eq(buffer.line(list, header + 2), "")
   eq(buffer.line(list, header + 3), "  Inactive")
-  eq(buffer.find_row(list, "[detached]"), header + 4)
+  eq(buffer.find_row(list, "team/previous"), header + 4)
 end
 
 T["worktree pins and archives survive reopening and keep the active section first"] = function()
@@ -3597,7 +3826,7 @@ T["worktree pins and archives survive reopening and keep the active section firs
   local list = flow.open()
   keymap.invoke("<Down>")
   keymap.invoke("p")
-  eq(buffer.find_row(list, "[detached]") < buffer.find_row(list, "aaaaaaa"), true)
+  eq(buffer.find_row(list, "team/previous") < buffer.find_row(list, "aaaaaaa"), true)
   keymap.invoke("A")
   eq(buffer.find_row(list, "aaaaaaa"), nil)
   flow.close()
@@ -3614,7 +3843,7 @@ T["worktree pins and archives survive reopening and keep the active section firs
   eq(buffer.find_row(list, "^  2 minutes ago", { pattern = true }) ~= nil, true)
   eq(buffer.find_row(list, "aaaaaaa"), buffer.find_row(list, "Activity") + 1)
   eq(buffer.find_row(list, "aaaaaaa") < buffer.find_row(list, "Inactive"), true)
-  eq(buffer.find_row(list, "Inactive") < buffer.find_row(list, "[detached]"), true)
+  eq(buffer.find_row(list, "Inactive") < buffer.find_row(list, "team/previous"), true)
 end
 
 T["worktree deletion shows all changes and sends consent only on yes"] = function()
@@ -3641,7 +3870,7 @@ T["worktree deletion shows all changes and sends consent only on yes"] = functio
   eq(confirmed.spec.params.checkout, flow.repository.checkouts[1])
   confirmed:reply(mock_client.recording("worktree-removed.json"))
   eq(buffer.find_row(list, "aaaaaaa"), nil)
-  eq(buffer.find_row(list, "[detached]") ~= nil, true)
+  eq(buffer.find_row(list, "team/previous") ~= nil, true)
 end
 
 T["the WezTerm handler switches to the selected editor once from the originating pane"] = function()

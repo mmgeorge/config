@@ -421,8 +421,12 @@ enum StatusContextRequest {
     WorktreeList {
         workspace: PathBuf,
     },
+    WorktreeBranches {
+        workspace: PathBuf,
+    },
     WorktreeCreate(worktree::Create),
     WorktreeRemove(worktree::Remove),
+    BranchDelete(worktree::DeleteBranch),
     WorktreeCopy(worktree::CopyPaths),
     WorktreeVerify {
         workspace: PathBuf,
@@ -799,6 +803,10 @@ impl HostRouter {
             RoutedMethod::RepositoryStatusContext => {
                 let params: StatusContextRequest = request.take_params()?;
                 let response = match params {
+                    StatusContextRequest::WorktreeBranches { workspace } => Response::success(
+                        request.id,
+                        worktree::branches(&self.host.repositories, workspace).await?,
+                    )?,
                     StatusContextRequest::WorktreeList { workspace } => Response::success(
                         request.id,
                         worktree::list(&self.host.repositories, workspace).await?,
@@ -808,6 +816,10 @@ impl HostRouter {
                         create
                             .run(&self.host.repositories, &self.host.writes.writer)
                             .await?,
+                    )?,
+                    StatusContextRequest::BranchDelete(delete) => Response::success(
+                        request.id,
+                        delete.run(&self.host.repositories, &self.host.writes.writer).await?,
                     )?,
                     StatusContextRequest::WorktreeRemove(remove) => Response::success(
                         request.id,

@@ -103,14 +103,17 @@ Resolve or act on context from a status document.
 or shared root as `source`, `bases` with full ref and commit, and live `checkouts`.
 The `revisions` map keys each checkout's HEAD `committed_at` (Unix seconds),
 `subject` and optional `upstream` (full ref and commit) by path. `worktree_create`
-adds a new branch at the selected commit and returns the verified checkout.
+returns the verified checkout. It creates a branch at the selected commit by
+default, attaches an existing branch in `local` mode or creates a tracking
+branch in `remote` mode.
 `worktree_copy` copies configured paths from a linked `main` or `master`
 checkout and returns the verified destination. It skips existing paths.
 `worktree_verify` returns the selected checkout if its registration, branch and
 commit still match. `worktree_remove` returns `state = "removed"` on success
 or `state = "confirm"` with `changes` (strings) and an opaque `confirmation`
-for a dirty checkout. A stale selection or changed preview fails the write.
-Only `issues`, `worktree_create`, `worktree_copy` and `worktree_remove` write repository state.
+for every checkout. The preview includes push status and local changes.
+A stale selection or changed preview fails the write.
+Only `issues`, `branch_delete`, `worktree_create`, `worktree_copy` and `worktree_remove` write repository state.
 
 Target resolution checks the captured status identity and freshness. Unknown context roles, changed targets, unavailable commits, and Git/write failures fail explicitly. Source results belong to their new document and must be closed through the source-document API. These operations do not generate text with a provider or emit request progress.
 

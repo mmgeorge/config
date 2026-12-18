@@ -3,11 +3,28 @@ local markers = require("forge.views.picker.markers")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 local rpc = require("forge.rpc")
-local status_context = require("forge.views.status.status_context")
-local status_render = require("forge.status_render")
+local pulls = require("forge.views.status.worktree_pr")
+local sync = require("forge.views.status.worktree_sync")
 local terminal = require("forge.views.status.worktree_terminal")
 
 local M = {}
+
+---@param name string
+---@param commit string
+---@param revision ForgeWorktreeRevision
+---@param checked_out? boolean
+function M.columns(name, commit, revision, checked_out)
+  local activity = datetime.relative(revision.committed_at)
+  local head = commit:sub(1, 7)
+  local columns = { activity, name, " ", head .. " " .. vim.fn.strtrans(revision.subject) }
+  local segments = {
+    { { activity, "ForgeStatusDate" } },
+    { { name, checked_out and "ForgePickerSelected" or "ForgeStatusBranch" } },
+    {},
+    { { head, "ForgeStatusObjectId" } },
+  }
+  return columns, segments
+end
 
 ---@class ForgeWorktreeEntry
 ---@field checkout ForgeCheckout
@@ -17,7 +34,7 @@ local M = {}
 ---@field archived boolean
 ---@field active? boolean
 ---@field workspace_error? boolean
----@field pr? {state:string,text:string}
+---@field pr? {state:string,text:string,draft?:boolean}
 ---@field removing? boolean
 ---@field removed? boolean
 
@@ -51,34 +68,50 @@ end
 local function option(entry, repository)
   local checkout, revision = entry.checkout, entry.revision
   local path = vim.fn.strtrans(checkout.path)
-  local name = checkout.branch or ("[detached] " .. vim.fn.strtrans(checkout.path:sub(#repository.root + 2)))
-  if checkout.path == repository.source then name = name .. " (current)" end
+  local name = checkout.branch or vim.fn.strtrans(checkout.path:sub(#repository.root + 2))
+  if checkout.path == repository.source then name = "*" .. name end
   local upstream = revision.upstream
   local head = checkout.commit:sub(1, 7)
   local remote = upstream and upstream.commit:sub(1, 7) or ""
   local reference = upstream and upstream.reference:gsub("^refs/remotes/", "") or ""
-  local pr = status_render.pr_chunks(entry.pr or { state = "fetching", text = "" })
-  local activity = datetime.relative(revision.committed_at)
+  local columns, segments = M.columns(name, checkout.commit, revision)
+  columns[3], segments[3] = sync.column(repository.root, checkout.branch, checkout.commit)
+  columns[5], segments[5] = pulls.column(entry.pr)
   local subject = vim.fn.strtrans(revision.subject)
   local section = entry.workspace_error and "Workspace status unavailable" or nil
   if entry.active ~= nil then section = entry.active and "Active" or "Inactive" end
   return {
     id = checkout.path, value = checkout, pinned = entry.pinned, section = section,
-    label = (checkout.branch or "[detached]") .. "  " .. path,
+    label = checkout.branch and (checkout.branch .. "  " .. path) or path,
     search_text = table.concat({ name, path, head, remote, reference, subject }, " "),
-    columns = { activity, name, head .. " " .. subject, pr[1][1] },
-    column_segments = {
-      [1] = { { activity, "ForgeStatusDate" } },
-      [2] = { { name, "ForgeStatusBranch" } },
-      [3] = { { head, "ForgeStatusObjectId" } },
-      [4] = pr,
-    },
+    columns = columns, column_segments = segments,
   }
 end
 
-local function remove(repository, entry, alive, finish, confirmation)
+local function remove(repository, entry, alive, finish, confirmation, deleting_branch, alternative, switch)
+  if entry.checkout.path == repository.source and not alternative then
+    terminal.alternative(repository, entry.checkout, function(other, activate, failure)
+      if not alive() then return end
+      if not other then
+        finish()
+        notifications.warn(failure, "ForgeStatus")
+        return
+      end
+      remove(repository, entry, alive, finish, nil, deleting_branch, other, activate)
+    end)
+    return
+  end
+  if alternative then
+    for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.bo[buffer].modified and vim.startswith(vim.api.nvim_buf_get_name(buffer), entry.checkout.path .. "/") then
+        finish()
+        notifications.warn("Save modified buffers before removing this worktree.", "ForgeStatus")
+        return
+      end
+    end
+  end
   rpc.repository_status_context({
-    operation = "worktree_remove", root = repository.root, source = repository.source,
+    operation = "worktree_remove", root = repository.root, source = alternative and alternative.path or repository.source,
     checkout = entry.checkout, confirmation = confirmation,
   }, function(result, failure)
     if not result then
@@ -91,17 +124,53 @@ local function remove(repository, entry, alive, finish, confirmation)
       entry.removed = true
       markers.set(entry.marker, "pinned", false)
       markers.set(entry.marker, "archived", false)
+      if alternative then
+        repository.source = alternative.path
+        if alive() then picker.close(false) end
+        local cwd = vim.fn.getcwd()
+        if cwd == entry.checkout.path or vim.startswith(cwd, entry.checkout.path .. "/") or cwd == "" then
+          vim.api.nvim_set_current_dir(alternative.path)
+        end
+        switch()
+      end
       finish()
       return
     end
     if not alive() then return end
-    local lines = { "Delete checkout and discard changes? [y/n] The branch will be kept.",
-      vim.fn.strtrans(entry.checkout.path), "" }
+    if confirmation then
+      finish()
+      notifications.error("Checkout changed. Review it again before deleting.", "ForgeStatus")
+      return
+    end
+    local target = alternative and "your current worktree" or "this worktree"
+    local lines = { "Warning: This will delete " .. target .. ".",
+      "Checked out: " .. vim.fn.strtrans(entry.checkout.path) }
+    if entry.checkout.branch then
+      lines[#lines + 1] = (deleting_branch and "Delete local branch: " or "Keep local branch: ")
+        .. vim.fn.strtrans(entry.checkout.branch)
+    end
+    if alternative then lines[#lines + 1] = "Switch to " .. vim.fn.strtrans(alternative.path) end
+    lines[#lines + 1] = "Local changes and ignored files will be discarded."
     for _, change in ipairs(result.changes) do lines[#lines + 1] = vim.fn.strtrans(change) end
     require("forge.infra.confirm").open(lines, function()
-      if alive() then remove(repository, entry, alive, finish, result.confirmation) end
-    end, finish, { title = "Delete worktree" })
+      if alive() then remove(repository, entry, alive, finish, result.confirmation, deleting_branch, alternative, switch) end
+    end, finish, { title = "Delete worktree?" })
   end)
+end
+
+---@param repository ForgeWorktreeList
+---@param checkout ForgeCheckout
+---@param alive fun():boolean
+---@param finish fun(removed:boolean)
+function M.remove_for_branch(repository, checkout, alive, finish)
+  for _, entry in ipairs(entries(repository)) do
+    if entry.checkout == checkout then
+      remove(repository, entry, alive, function() finish(entry.removed == true) end, nil, true)
+      return
+    end
+  end
+  notifications.error("Checkout no longer listed", "ForgeStatus")
+  finish(false)
 end
 
 ---Give a quick WezTerm reply a chance to group rows before the first frame.
@@ -116,8 +185,15 @@ function M.open(repository, window, parent_alive, select_checkout)
   local archived, closed = false, false
   local function alive() return not closed and parent_alive() end
   local preview = require("forge.views.status.worktree_preview").new(window, alive)
-  local refresh, next_pr, cancel_pr
-  local looking_up = false
+  local refresh, cancel_pr, cancel_sync
+  local filters = require("forge.views.status.branch_filters").load(repository.root, function()
+    refresh()
+  end)
+  if not filters then return end
+  local function visible(entry)
+    local name = entry.checkout.branch or entry.checkout.path:sub(#repository.root + 2)
+    return not entry.removed and entry.archived == archived and filters.matches(name, entry.pinned)
+  end
   local removing = false
   local rows = {}
   local function toggle(context, flag)
@@ -131,10 +207,6 @@ function M.open(repository, window, parent_alive, select_checkout)
   local function delete(context)
     local entry = context.option and by_path[context.option.id]
     if not entry or removing then return end
-    if entry.checkout.path == repository.source then
-      notifications.warn("Cannot remove the current worktree.", "ForgeStatus")
-      return
-    end
     removing, entry.removing = true, true
     remove(repository, entry, alive, function()
       removing, entry.removing = false, false
@@ -153,22 +225,44 @@ function M.open(repository, window, parent_alive, select_checkout)
     rows = {}
     table.sort(list, before)
     for _, entry in ipairs(list) do
-      if not entry.removed and entry.archived == archived then
+      if visible(entry) then
         local row = option(entry, repository)
         options[#options + 1] = row
         rows[row.id] = row
       end
     end
+    local right, highlight = filters.header()
     return {
       owner = "worktrees", title = archived and "Open worktree · Archived" or "Open worktree",
+      action_list = filters.actions, header_right = right, header_right_hl = highlight,
       host = { control_win = window, window_list = windows }, width_ratio = 1, height_ratio = 0.6,
       placement = "bottom",
       page_list = { {
-        id = "checkout", option_list = options, column_headers = { "Activity", "Name", "HEAD", "PR" },
+        id = "checkout", option_list = options, column_headers = { "Activity", "Name", " ", "HEAD", "PR" },
+        fixed_column = pulls.fixed_column,
         section_dividers = list[1] and list[1].active ~= nil,
         search = { start_in_normal = true, preserve_sections = true, show_hint = true },
         wrap_selection = false, empty_text = "No matching worktrees", confirm_description = "Open selected worktree",
         action_list = {
+          { command = "pull_branch", show_hint = "after_help", callback = function(context)
+            local entry = context.option and by_path[context.option.id]
+            if not entry or removing then return end
+            local target = entry.checkout
+            if not target.branch then sync.failure("No branch to pull") return end
+            sync.pull(repository, target.branch, target.commit, "worktree_list", function(updated)
+              if not alive() or entry.removed then return end
+              for _, checkout in ipairs(updated.checkouts) do
+                if checkout.path == target.path then
+                  entry.checkout, entry.revision = checkout, updated.revisions[checkout.path]
+                  entry.pr = pulls.lookup(repository.root, checkout.branch, checkout.commit)
+                  preview.close()
+                  refresh()
+                  return
+                end
+              end
+              notifications.error("Checkout disappeared after pull", "ForgeStatus")
+            end)
+          end },
           { command = "toggle_pin", desc = "Pin or unpin selected worktree",
             show_hint = "after_help", callback = function(context) toggle(context, "pinned") end },
           { command = "archive_entry", label = archived and "unarchive" or "archive",
@@ -179,7 +273,6 @@ function M.open(repository, window, parent_alive, select_checkout)
             callback = function()
               archived = not archived
               refresh()
-              vim.schedule(next_pr)
             end },
           { command = "delete_entry", desc = "Delete checkout and keep branch",
             show_hint = "after_help", callback = delete },
@@ -192,6 +285,7 @@ function M.open(repository, window, parent_alive, select_checkout)
         closed = true
         preview.close()
         if cancel_pr then cancel_pr() end
+        if cancel_sync then cancel_sync() end
       end,
       on_confirm = function(result)
         local entry = by_path[result.option.id]
@@ -204,35 +298,18 @@ function M.open(repository, window, parent_alive, select_checkout)
     if alive() then picker.update(spec()) end
   end
 
-  -- Keep the shared Status lookup off the picker open path and stop scheduling
-  -- requests as soon as the picker closes.
-  next_pr = function()
-    if not alive() or looking_up then return end
+  local function update_pulls()
+    if not alive() then return end
     for _, entry in ipairs(list) do
-      if not entry.removed and entry.archived == archived and not entry.pr then
-        looking_up = true
-        local checkout = entry.checkout
-        cancel_pr = status_context.lookup_pr(checkout.path, { branch = checkout.branch, head = checkout.commit }, alive,
-          function(_, presentation, result)
-            entry.pr = presentation
-            if result then
-              cancel_pr = nil
-              looking_up = false
-              vim.schedule(next_pr)
-            elseif presentation.state == "fetching" then
-              return
-            end
-            local row = rows[checkout.path]
-            if row then
-              preview.update_pr(entry)
-              local chunks = status_render.pr_chunks(presentation)
-              row.columns[4], row.column_segments[4] = chunks[1][1], chunks
-              picker.redraw("worktrees")
-            end
-          end)
-        return
+      local checkout = entry.checkout
+      entry.pr = pulls.lookup(repository.root, checkout.branch, checkout.commit)
+      local row = rows[checkout.path]
+      if row then
+        preview.update_pr(entry)
+        row.columns[5], row.column_segments[5] = pulls.column(entry.pr)
       end
     end
+    if next(rows) then picker.redraw("worktrees") end
   end
   local origin_buffer = vim.api.nvim_win_get_buf(window)
   local opened = false
@@ -243,8 +320,16 @@ function M.open(repository, window, parent_alive, select_checkout)
       return
     end
     opened = true
+    cancel_pr = pulls.subscribe(repository, update_pulls)
+    cancel_sync = sync.subscribe(repository, function()
+      if not alive() then return end
+      for _, row in pairs(rows) do
+        row.columns[3], row.column_segments[3] = sync.column(repository.root, row.value.branch, row.value.commit)
+      end
+      picker.redraw("worktrees")
+    end)
+    update_pulls()
     picker.open(spec())
-    vim.schedule(next_pr)
   end
 
   local deadline = vim.defer_fn(show, 100)

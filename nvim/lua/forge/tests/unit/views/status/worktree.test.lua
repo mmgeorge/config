@@ -212,7 +212,7 @@ T["opening a detached checkout verifies the path and skips copying and setup"] =
   local page = flow.list("open")
   local detached = flow.repository.checkouts[2]
   eq(page.option_list[2].id, detached.path)
-  eq(page.option_list[2].label, "[detached]  " .. detached.path)
+  eq(page.option_list[2].label, detached.path)
   flow.select(2)
   local verify = flow.host:take(method)
   eq(verify.spec.params.operation, "worktree_verify")

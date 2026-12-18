@@ -237,7 +237,13 @@ local function title_chunks(instance, width)
         right = clip_title(right, available)
       end
       chunks[#chunks + 1] = { string.rep("─", math.max(1, width - left_width - vim.fn.strdisplaywidth(right) - 2)), "FloatBorder" }
-      chunks[#chunks + 1] = { " " .. right .. " ", "ForgePickerHint" }
+      local header = instance.spec.header_right
+      if header and instance.spec.header_right_hl and vim.startswith(right, header) then
+        chunks[#chunks + 1] = { " " .. header, instance.spec.header_right_hl }
+        chunks[#chunks + 1] = { right:sub(#header + 1) .. " ", "ForgePickerHint" }
+      else
+        chunks[#chunks + 1] = { " " .. right .. " ", "ForgePickerHint" }
+      end
     end
   end
   return chunks
@@ -311,7 +317,7 @@ function Picker._border_footer(instance, page, width)
         if action.show_hint and (action.show_hint == "after_help") == after_help then
           local command = action.command and specs[action.command]
           local key = action.command and picker_keys(instance, action.command)[1] or action.key
-          add(key, action.label or (command and command.label) or action.desc or action.id or "action")
+          add(key, action.label or (command and command.label) or action.desc or action.id or "action", action.pin_hint)
         end
       end
     end
@@ -965,6 +971,7 @@ end
 ---@field input? boolean Apply this action inside the freeform editor, overriding matching input bindings.
 ---@field label? string Short label used in picker footers.
 ---@field show_hint? boolean|"after_help" Include the effective binding and label before help by default, or after help.
+---@field pin_hint? boolean Reserve footer space before optional hints.
 ---@field show_help? boolean Include this action in expanded picker help. Defaults to true.
 ---@field interrupt? boolean Interrupts the work that opened the picker; its key passes the input-settle guard.
 ---@field callback? fun(context: ForgePickerSelectionContext, picker: table) Omit to show a hint for an existing command.

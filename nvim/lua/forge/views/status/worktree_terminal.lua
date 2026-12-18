@@ -215,6 +215,32 @@ local function activate(pane, callback)
   end)
 end
 
+---@param repository ForgeWorktreeList
+---@param target ForgeCheckout
+---@param done fun(checkout?:ForgeCheckout, switch?:fun(), failure?:string)
+function M.alternative(repository, target, done)
+  list(function(panes, failure)
+    if not panes then done(nil, nil, failure) return end
+    for _, checkout in ipairs(repository.checkouts) do
+      if checkout.path ~= target.path and not vim.startswith(checkout.path, target.path .. "/") then
+        local editor, window = existing(panes, repository.root, checkout)
+        for _, pane in ipairs(panes) do
+          if pane.pane_id ~= tonumber(vim.env.WEZTERM_PANE) and (pane.pane_id == editor
+            or (not editor and pane.window_id == window and pane.workspace == workspace_name(repository.root, checkout))) then
+            done(checkout, function()
+              activate(pane.pane_id, function(reason)
+                if reason then require("forge.infra.notifications").error(reason, "ForgeStatus") end
+              end)
+            end)
+            return
+          end
+        end
+      end
+    end
+    done(nil, nil, "Open another worktree from this repository in WezTerm before removing this one.")
+  end)
+end
+
 ---Build only the configured pane geometry. Every extra pane gets a native shell.
 ---@param tabs ForgeWorktreeTab[]
 local function layout(tabs, path, editor, callback)

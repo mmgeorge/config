@@ -1,6 +1,7 @@
 {
   "state": "confirm",
   "changes": [
+    "Pushed tip",
     "Untracked  local",
     "Staged Added  tracked",
     "Unstaged Modified  tracked"

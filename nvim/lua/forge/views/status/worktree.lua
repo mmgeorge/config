@@ -165,11 +165,11 @@ local function prepare(repository, checkout, settings)
   end)
 end
 
-local function create(repository, base, branch, settings)
+local function create(repository, base, branch, settings, mode)
   local finish = progress(vim.fs.joinpath(repository.root, branch), "Creating ")
   rpc.repository_status_context({
     operation = "worktree_create", workspace = repository.source, root = repository.root,
-    source = repository.source, base = base, branch = branch,
+    source = repository.source, base = base, branch = branch, mode = mode,
   }, function(checkout, failure)
     finish()
     if not checkout then notifications.error(failure or "Missing Git worktree result", "ForgeStatus") return end
@@ -178,22 +178,177 @@ local function create(repository, base, branch, settings)
   end)
 end
 
+local function branch_picker(repository, window, alive, selected, title, confirm)
+  local markers = require("forge.views.picker.markers")
+  local function marker(id)
+    return markers.path("branches", repository_key(repository.root) .. "\n" .. id)
+  end
+  local closed, pending = false, nil
+  local spec
+  local function refresh()
+    if not closed and alive() then picker.update(spec()) end
+  end
+  local filters = require("forge.views.status.branch_filters").load(repository.root, refresh)
+  if not filters then return end
+  local function pin(context)
+    local option = context.option
+    if option and markers.set(marker(option.id), "pinned", not option.pinned) then refresh() end
+  end
+  local function remove(base, confirmation)
+    pending = base.reference
+    rpc.repository_status_context({
+      operation = "branch_delete", root = repository.root, source = repository.source,
+      base = base, confirmation = confirmation,
+    }, function(result, failure)
+      pending = nil
+      if not result then notifications.error(failure or "Missing branch deletion result", "ForgeStatus") return end
+      if result.state == "removed" then
+        markers.set(marker(base.reference), "pinned", false)
+        repository.bases = vim.tbl_filter(function(item) return item.reference ~= base.reference end, repository.bases)
+        refresh()
+      elseif not closed and alive() then
+        local checkout = vim.iter(repository.checkouts):find(function(item)
+          return item.branch and "refs/heads/" .. item.branch == base.reference
+        end)
+        if checkout then
+          if checkout.commit ~= base.commit then
+            notifications.error("Branch changed. Reopen the picker.", "ForgeStatus")
+            return
+          end
+          pending = base.reference
+          require("forge.views.status.worktree_picker").remove_for_branch(repository, checkout,
+            function() return not closed and alive() end, function(removed)
+              pending = nil
+              if not removed then return end
+              repository.checkouts = vim.tbl_filter(function(item) return item ~= checkout end, repository.checkouts)
+              remove(base, result.confirmation)
+            end)
+          return
+        end
+        local lines = { "Delete local branch?", vim.fn.strtrans(base.reference) }
+        vim.list_extend(lines, result.changes)
+        require("forge.infra.confirm").open(lines, function()
+          if not closed and alive() then remove(base, result.confirmation) end
+        end, nil, { title = "Delete branch" })
+      end
+    end)
+  end
+  local tips = repository.tips or {}
+  local checked_out = {}
+  local current
+  for _, checkout in ipairs(repository.checkouts) do
+    if checkout.branch then checked_out["refs/heads/" .. checkout.branch] = true end
+    if checkout.path == repository.source then current = checkout.branch end
+  end
+  local columns_for = require("forge.views.status.worktree_picker").columns
+  local pulls = require("forge.views.status.worktree_pr")
+  local sync = require("forge.views.status.worktree_sync")
+  local rows, unsubscribe, cancel_sync
+  local function fill(columns, segments, name, commit)
+    columns[5], segments[5] = pulls.column(pulls.lookup(repository.root, name, commit))
+  end
+  local function page(id, label, prefix)
+    local options = {}
+    for _, base in ipairs(repository.bases) do
+      if vim.startswith(base.reference, prefix) then
+        local label = base.reference:sub(#prefix + 1)
+        local name = id == "remote" and label:gsub("^[^/]+/", "") or label
+        local pinned = vim.fn.filereadable(marker(base.reference) .. ".pinned") == 1
+        if filters.matches(name, pinned) then
+          local revision = tips[base.reference]
+          local display = id == "local" and label == current and "*" .. label or label
+          local columns, segments = columns_for(display, base.commit, revision, checked_out[base.reference])
+          fill(columns, segments, name, base.commit)
+          local branch = id == "local" and name or nil
+          columns[3], segments[3] = sync.column(repository.root, branch, base.commit)
+          rows[#rows + 1] = { columns = columns, segments = segments, name = name, branch = branch, commit = base.commit }
+          options[#options + 1] = {
+            id = base.reference, label = label, value = base, pinned = pinned,
+            columns = columns, column_segments = segments, search_text = label .. " " .. columns[4],
+          }
+        end
+      end
+    end
+    table.sort(options, function(a, b)
+      if a.pinned ~= b.pinned then return a.pinned end
+      local left, right = tips[a.id].committed_at, tips[b.id].committed_at
+      if left ~= right then return left > right end
+      return a.id < b.id
+    end)
+    local index
+    for i, option in ipairs(options) do
+      if option.id == selected then index = i end
+    end
+    local actions = {
+      { command = "toggle_pin", desc = "Pin or unpin branch", show_hint = "after_help", callback = pin },
+    }
+    if id == "local" then
+      actions[#actions + 1] = { command = "pull_branch", show_hint = "after_help", callback = function(context)
+        if not context.option or pending then return end
+        local base = context.option.value
+        sync.pull(repository, context.option.label, base.commit, "worktree_branches", function(updated)
+          if closed or not alive() then return end
+          repository.bases, repository.checkouts = updated.bases, updated.checkouts
+          tips = updated.tips or {}
+          refresh()
+        end)
+      end }
+      actions[#actions + 1] = { command = "delete_entry", desc = "Delete local branch", show_hint = "after_help",
+        callback = function(context)
+          if not pending and context.option and vim.startswith(context.option.id, "refs/heads/") then
+            remove(context.option.value)
+          end
+        end }
+    end
+    return { id = id, title = label, option_list = options, selected_index = index, action_list = actions,
+      column_headers = { "Activity", "Branch", " ", "HEAD", "PR" },
+      fixed_column = pulls.fixed_column,
+      search = { start_in_normal = true }, empty_text = "No matching " .. id .. " branches" }
+  end
+  spec = function()
+    rows = {}
+    local right, highlight = filters.header()
+    return {
+      owner = "worktree-branches", title = title, host = { window_list = { window } }, page_navigation = "tabs",
+      action_list = filters.actions, header_right = right, header_right_hl = highlight, show_page_counter = true,
+      page_list = { page("local", "Local", "refs/heads/"), page("remote", "Remote", "refs/remotes/") },
+      on_dispose = function()
+        closed = true
+        unsubscribe()
+        cancel_sync()
+      end,
+      on_confirm = function(result)
+        if pending == result.option.id then return false end
+        return confirm(result)
+      end,
+    }
+  end
+  local initial = spec()
+  if initial.page_list[2].selected_index then initial.initial_page = 2 end
+  unsubscribe = pulls.subscribe(repository, function()
+    if closed or not alive() then return end
+    for _, row in ipairs(rows) do fill(row.columns, row.segments, row.name, row.commit) end
+    picker.redraw("worktree-branches")
+  end)
+  cancel_sync = sync.subscribe(repository, function()
+    if closed or not alive() then return end
+    for _, row in ipairs(rows) do
+      row.columns[3], row.segments[3] = sync.column(repository.root, row.branch, row.commit)
+    end
+    picker.redraw("worktree-branches")
+  end)
+  picker.open(initial)
+end
+
 local function choose_base(repository, prefix, window, alive)
   local settings = settings_for(repository.root)
   if not settings then return end
-  local choices = {}
-  for _, base in ipairs(repository.bases) do
-    choices[#choices + 1] = { id = base.reference, label = base.reference, value = base }
-  end
   local selected = selected_base(repository.bases, settings.default_branch)
   if selected == 0 then
     notifications.warn("Cannot uniquely match default branch " .. settings.default_branch .. ". Choose a base.", "ForgeStatus")
   end
-  picker.open({
-    title = "Base branch", host = { window_list = { window } },
-    page_list = { { id = "base", option_list = choices, selected_index = selected,
-      search = { start_in_normal = true }, empty_text = "No matching branches" } },
-    on_confirm = function(result)
+  local default = selected and repository.bases[selected]
+  branch_picker(repository, window, alive, default and default.reference, "Base branch", function(result)
       picker.close(false)
       if not alive() then return end
       local initial = settings.branch_prefix or prefix
@@ -208,8 +363,32 @@ local function choose_base(repository, prefix, window, alive)
           end
         end)
       end, repository.root)
-    end,
-  })
+  end)
+end
+
+local function choose_branch(repository, window, alive)
+  local settings = settings_for(repository.root)
+  if not settings then return end
+  branch_picker(repository, window, alive, nil, "Worktree from branch", function(result)
+      picker.close(false)
+      if not alive() then return end
+      local base = result.option.value
+      local name = base.reference:match("^refs/heads/(.+)$")
+      if name then
+        for _, checkout in ipairs(repository.checkouts) do
+          if checkout.branch == name then
+            verify(repository, checkout, open)
+            return
+          end
+        end
+      end
+      local branch = name or base.reference:match("^refs/remotes/[^/]+/(.+)$")
+      if not branch then notifications.error("Invalid remote branch: " .. base.reference, "ForgeStatus") return end
+      terminal.preflight(function(failure)
+        if failure then notifications.error(failure, "ForgeStatus") return end
+        if alive() then create(repository, base, branch, settings, name and "local" or "remote") end
+      end)
+  end)
 end
 
 local function choose_checkout(repository, window, alive)
@@ -218,7 +397,7 @@ local function choose_checkout(repository, window, alive)
   end)
 end
 
----@param action "new"|"open"
+---@param action "new"|"open"|"branch"
 ---@param info {workspace: string, branch_prefix?: string}
 ---@param window integer
 ---@param alive? fun():boolean
@@ -229,11 +408,13 @@ function M.pick(action, info, window, alive)
     return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == buffer
   end
   local prefix = info.branch_prefix or ""
-  rpc.repository_status_context({ operation = "worktree_list", workspace = info.workspace }, function(repository, failure)
+  local operation = action == "open" and "worktree_list" or "worktree_branches"
+  rpc.repository_status_context({ operation = operation, workspace = info.workspace }, function(repository, failure)
     if not alive() or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_win_get_buf(window) ~= buffer then return end
     if not repository then notifications.error(failure or "Missing worktree list", "ForgeStatus") return end
     ---@cast repository ForgeWorktreeList
     if action == "new" then choose_base(repository, prefix, window, alive)
+    elseif action == "branch" then choose_branch(repository, window, alive)
     else choose_checkout(repository, window, alive) end
   end)
 end

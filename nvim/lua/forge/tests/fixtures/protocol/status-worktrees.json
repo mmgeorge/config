@@ -11,6 +11,10 @@
       "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     }
   ],
+  "tips": {
+    "refs/heads/main": { "committed_at": 1700000000, "subject": "main" },
+    "refs/remotes/origin/main": { "committed_at": 1700000000, "subject": "remote" }
+  },
   "checkouts": [
     {
       "path": "/ferrous/main",
