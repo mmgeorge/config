@@ -4336,7 +4336,7 @@ local function respond_to_previews()
 end
 respond_to_previews()
 host:handle(rpc.session.list, function(request)
-  assert(request.spec.params.scope == 'repo')
+  assert(request.spec.params.scope == 'worktree')
   if list_failure then request:fail('list failed') return end
   request:reply(empty_list and {} or {
     { id = 'chosen', provider = 'fixture_beta', workspace = 'workspace', name = 'Chosen', created_at_ms = 1 },
@@ -4595,6 +4595,55 @@ local function session_tabs(transcript_blocks)
     termination = termination, snapshot = session_snapshot,
     controller = controller, session = session, picker = picker, host = host,
   }
+end
+
+T["session filters reach other repositories without changing the resume destination"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local current = tabs.create("current")
+  local workspace = current.session.workspace
+  local root = vim.fs.root
+  stub(vim.fs, "root", function(source, marker)
+    if source == workspace and marker == ".git" then return workspace end
+    return root(source, marker)
+  end)
+  local remote = tabs.snapshot("orchard").session
+  remote.workspace = vim.fn.tempname()
+  tabs.host:handle(rpc.session.list, function(request)
+    request:reply(request.spec.params.scope == "all" and { remote } or { current.session })
+  end)
+  tabs.controller.open_session_picker()
+  local function rows() return buffer.text(tabs.picker._state_for_test().buf) end
+  eq(rows():find("orchard", 1, true), nil)
+  keymap.invoke("<Tab>")
+  eq(rows():find("orchard", 1, true), nil)
+  keymap.invoke("<C-o>")
+  assert(rows():find("orchard", 1, true))
+  keymap.invoke("<CR>")
+  wait_until(function() return tabs.session.harness.session.id == "orchard" end, "saved session did not resume")
+  eq(tabs.session.harness.session.workspace, workspace)
+end
+
+T["non-Git session filters skip Repo and keep a live session in its workspace"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local current = tabs.create("current")
+  local workspace = current.session.workspace
+  local root = vim.fs.root
+  stub(vim.fs, "root", function(source, marker)
+    if source == workspace and marker == ".git" then return nil end
+    return root(source, marker)
+  end)
+  local remote = tabs.snapshot("orchard").session
+  remote.workspace, remote.active = vim.fn.tempname(), true
+  tabs.host:handle(rpc.session.list, function(request)
+    request:reply(request.spec.params.scope == "all" and { remote } or { current.session })
+  end)
+  tabs.controller.open_session_picker()
+  keymap.invoke("<Tab>")
+  assert(buffer.text(tabs.picker._state_for_test().buf):find("orchard", 1, true))
+  keymap.invoke("<CR>")
+  tabs.host:expect_no_request(rpc.session.resume)
+  eq(tabs.session.harness.session.id, "current")
+  assert(tabs.picker.is_open("sessions"))
 end
 
 T["discussion jumps focus the exact prompt and its working heading on resume and reuse"] = function()

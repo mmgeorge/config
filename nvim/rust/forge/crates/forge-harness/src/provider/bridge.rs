@@ -695,7 +695,13 @@ impl ProviderBridge {
                 forge_provider_api::ObservationFailure::ownership_conflict(),
             ));
         }
-        if initialized.binding.thread_id != owner.thread_id() {
+        let moved = request.input.turn().notices().iter().any(|notice| {
+            matches!(notice, forge_provider_api::forge::Notice::WorkspaceChanged { .. })
+        });
+        if initialized.binding.thread_id != owner.thread_id()
+            || (moved && request.provider_session_id.is_some()
+                && initialized.binding.provider_session_id != request.provider_session_id)
+        {
             initialized
                 .retiring
                 .store(true, std::sync::atomic::Ordering::Release);

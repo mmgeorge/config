@@ -6,6 +6,7 @@ mod notices;
 mod pending;
 mod preferences;
 mod prompts;
+mod provenance;
 mod schema;
 mod snapshots;
 mod transcript;

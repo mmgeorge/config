@@ -1986,30 +1986,32 @@ is no previous visit, Forge leaves the current session open.
 Inside Harness, `<leader>s` opens the session picker in Normal mode.
 The prompt commands `/sessions` and `/s` open the same picker.
 The picker takes up 35% of the Harness area. `/undo` opens the interaction list directly.
-Session search starts on **Workspace**; switch to **All** with `Tab`, the left/right
-arrow keys, or `Ctrl-O`. Each tab retains its own search query, and **All** includes
-the workspace path for each session. Both scopes show the number of available
-artifacts per session in the **Artifacts** column, leaving it blank for sessions
-with none.
+Session search starts on **Worktree**, which lists sessions from the current workspace.
+**Repo** lists sessions from linked worktrees of the same Git repository and appears
+only in a Git worktree. **All** lists sessions from every workspace. Switch filters
+with `Tab`, the left/right arrow keys, or `Ctrl-O`. Each tab retains its own search
+query. **Repo** and **All** show each session's last workspace path. Every filter
+shows the number of available artifacts per session in the **Artifacts** column,
+leaving it blank for sessions with none.
 The **Session** column gets 40% of the picker width. Press `/` to search by
 session name or `?` to see all shortcuts.
 Within each scope, sessions loaded in this Forge host appear first, directly
 below the column headers, including sessions whose editor views are closed.
 When both groups are visible, a blank row and an **Inactive** heading precede
-the saved sessions that are not loaded. Searching keeps this order. Both scopes hide
+the saved sessions that are not loaded. Searching keeps this order. All filters hide
 sessions with no exchanges, inherited history, or pending prompts.
 While a session is working, **Activity** shows elapsed seconds and the current
 phase, such as `12s working` or `8s planning`. A `◉` pulses in the unlabeled
 column to the right, just as it does beside the latest commentary in the timeline.
 Idle sessions leave that column blank and show how long ago the
 latest exchange closed, or when the session was created if none has closed.
-Both scopes sort each group by that timestamp, most recent first.
+Each filter sorts each group by that timestamp, most recent first.
 Press `p` to pin or unpin the selected session. The cursor moves to the next
 session in the current list, or to the previous session if you were on the last row. Pinned sessions
 show a pin icon in the unlabeled column before **Activity** and appear first
 within their own section, including in search results.
 Press `A` to archive a session. `Ctrl-A` switches between unarchived sessions and
-**Select Session · Archived** in either scope. Press `A` in the archived view to
+**Select Session · Archived** in any filter. Press `A` in the archived view to
 unarchive a session. Archived sessions keep their history. Session archival
 does not change review threads that reference their exchanges.
 A list taller than the picker scrolls with the highlighted row, and the
@@ -2048,8 +2050,11 @@ and checks, and closes its tab. Other sessions on the same host keep running.
 Termination does not undo file changes. If cleanup fails, the picker reports the
 failure and you can press `S` again. Select the inactive session to resume
 the saved conversation. Queued prompts stay paused until you resume the queue.
-A session of another worktree is history-only; open Harness from that worktree to
-resume it. `J` in Normal mode deletes the selected saved session and closes every tab that shows it.
+The tabs only filter the list. Selecting an inactive session from any tab resumes
+it in the current workspace, including when its last workspace was in a different
+repository. Terminate an active session in its original workspace before resuming
+it elsewhere. `J` in Normal mode deletes the selected saved session and closes
+every tab that shows it.
 Its row leaves the list at once and the selection moves to the next row; if Harness
 refuses the deletion, the row returns with the reason.
 The `/undo` list uses up to 30% of the Harness area and opens on the newest exchange
@@ -2073,7 +2078,11 @@ warnings alongside any later edits or HEAD changes before choosing **Restore any
 
 Choose **Conversation only** to keep current files or **Conversation and files** to restore
 the closing checkpoint of the last exchange you keep. **Before first exchange**
-uses the first exchange's opening checkpoint. Conversation-only rollback works
+uses the first exchange's opening checkpoint. After moving a session, file undo
+can use snapshots from another worktree only when the affected exchanges belong
+to the current repository. Legacy captures without repository identity can restore
+only in their original worktree. The preview names the worktree it will write to.
+Conversation-only rollback works
 without a file checkpoint. A steer the provider reads after a completed
 answer opens a new exchange without resending the prompt. If the provider did not
 record a rewind point between the two exchanges, `/undo` marks that boundary

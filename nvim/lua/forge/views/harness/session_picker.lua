@@ -74,7 +74,7 @@ local function set_activity(row, state)
 end
 
 ---@param entry table
----@param scope "repo"|"all"
+---@param scope ForgeSessionListScope
 ---@param owner_session_id? string
 ---@return table
 local function option(entry, scope, owner_session_id)
@@ -90,7 +90,7 @@ local function option(entry, scope, owner_session_id)
   local artifact_count = entry.artifact_count or 0
   local columns = { "", "", label, entry.provider or "",
     artifact_count > 0 and tostring(artifact_count) or "" }
-  if scope == "all" then columns[#columns + 1] = entry.workspace or "" end
+  if scope ~= "worktree" then columns[#columns + 1] = entry.workspace or "" end
   local row = {
     id = entry.id,
     section = entry.active and "Active" or "Inactive",
@@ -165,8 +165,8 @@ end
 local function resume_session(workspace, entry, open_mode, close)
   local current_session = session.harness.session or {}
   local already_open = session_navigation.is_open(entry.id)
-  if not already_open and not session_navigation.same_workspace(entry.workspace, workspace) then
-    notifications.warn("Cross-worktree sessions are history-only. Open Harness from that worktree to resume.", "ForgeSessions")
+  if entry.active and not session_navigation.same_workspace(entry.workspace, workspace) then
+    notifications.warn("Terminate the session in its current workspace before resuming it here.", "ForgeSessions")
     return
   end
   if not already_open and entry.provider ~= current_session.provider then
@@ -204,7 +204,7 @@ function SessionPicker.open_last()
     return
   end
   local selection, generation = session.harness_selection(), client.host_get_generation()
-  rpc.session.list({ scope = "repo", workspace = record.workspace }, function(entries, failure)
+  rpc.session.list({ scope = "worktree", workspace = record.workspace }, function(entries, failure)
     if selection ~= session.harness_selection() or generation ~= client.host_get_generation()
       or state.timeline_tab ~= vim.api.nvim_get_current_tabpage()
       or not state.session or state.session.id ~= record.id then return end
@@ -422,7 +422,7 @@ build_spec = function(instance)
       callback = function(context) terminate_session(instance, context.option and context.option.value) end,
     }
   end
-  for _, scope in ipairs({ "repo", "all" }) do
+  for _, scope in ipairs(instance.scope_list) do
     local option_list = {}
     local entry_list = instance.entry_list_by_scope[scope] or {}
     for _, is_active in ipairs({ true, false }) do
@@ -447,10 +447,10 @@ build_spec = function(instance)
       if candidate.id == instance.owner_session_id then current_index = index break end
     end
     local column_headers = { "Activity", " ", "Session", "Harness", "Artifacts" }
-    if scope == "all" then column_headers[#column_headers + 1] = "Workspace" end
+    if scope ~= "worktree" then column_headers[#column_headers + 1] = "Workspace" end
     page_list[#page_list + 1] = {
       id = scope,
-      title = scope == "repo" and "Workspace" or "All",
+      title = ({ worktree = "Worktree", repo = "Repo", all = "All" })[scope],
       column_headers = column_headers,
       section_dividers = true,
       fixed_column = { index = 3, width_ratio = 0.4 },
@@ -467,7 +467,12 @@ build_spec = function(instance)
   watch_activity(instance, running)
   local function switch_scope()
     local spec = build_spec(instance)
-    spec.initial_page = instance.scope == "repo" and 2 or 1
+    for index, scope in ipairs(instance.scope_list) do
+      if scope == instance.scope then
+        spec.initial_page = index % #instance.scope_list + 1
+        break
+      end
+    end
     picker.update(spec)
   end
   return {
@@ -481,7 +486,7 @@ build_spec = function(instance)
     wrap_pages = true,
     page_list = page_list,
     action_list = {
-      { command = "switch_scope", desc = "Switch Workspace and All sessions", callback = switch_scope },
+      { command = "switch_scope", desc = "Cycle session filters", callback = switch_scope },
     },
     on_change = function(context)
       if instance.scope ~= context.page.id then
@@ -519,8 +524,7 @@ end
 load_session_list = function(instance, refresh_only)
   instance.list_generation = instance.list_generation + 1
   local generation = instance.list_generation
-  local workspace = refresh_only and instance.workspace or vim.fn.getcwd()
-  rpc.session.list({ scope = instance.scope, workspace = workspace }, function(result, request_error)
+  rpc.session.list({ scope = instance.scope, workspace = instance.workspace }, function(result, request_error)
     if active ~= instance or generation ~= instance.list_generation
       or (refresh_only and not picker.is_open("sessions")) then return end
     if request_error then
@@ -578,11 +582,15 @@ function SessionPicker.open(host, options)
     picker.close(true)
     session_preview.close()
   end
+  local workspace = (session.harness.session and session.harness.session.workspace) or vim.fn.getcwd()
+  ---@type ForgeSessionListScope[]
+  local scope_list = vim.fs.root(workspace, ".git") and { "worktree", "repo", "all" } or { "worktree", "all" }
   local instance = {
     host = host,
     owner_state = session.harness,
     owner_session_id = session.harness.session and session.harness.session.id,
-    scope = "repo",
+    scope = "worktree",
+    scope_list = scope_list,
     show_archived = false,
     entry_list_by_scope = {},
     active_rows = {},
@@ -593,7 +601,7 @@ function SessionPicker.open(host, options)
     list_generation = 0,
     preview_generation = 0,
     manage_sessions = options.manage_sessions,
-    workspace = (session.harness.session and session.harness.session.workspace) or vim.fn.getcwd(),
+    workspace = workspace,
     include = options.include or function() return true end,
     on_cancel = options.on_cancel,
   }

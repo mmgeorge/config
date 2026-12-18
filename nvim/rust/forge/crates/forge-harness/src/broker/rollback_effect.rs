@@ -19,6 +19,7 @@ pub(crate) struct RollbackEffect {
 }
 struct RollbackPreparation {
     workspace: std::path::PathBuf,
+    repository_id: String,
     expected: CheckpointRecord,
     target: CheckpointRecord,
     exchanges: Vec<String>,
@@ -64,6 +65,7 @@ impl RollbackEffect {
                 RollbackWork::Prepare(preparation) => {
                     let RollbackPreparation {
                         workspace,
+                        repository_id,
                         expected,
                         target,
                         exchanges,
@@ -71,11 +73,12 @@ impl RollbackEffect {
                     } = *preparation;
                     let objects = self.objects.clone();
                     let preview = tokio::task::spawn_blocking(move || {
-                        let mut preview =
-                            RestorePreview::prepare(&objects, &workspace, &expected, &target)
-                                .map_err(|error| {
-                                    preparation_failure("preparing the restore preview", &error)
-                                })?;
+                        let mut preview = RestorePreview::prepare_in_repository(
+                            &objects, &workspace, &expected, &target, repository_id,
+                        )
+                        .map_err(|error| {
+                            preparation_failure("preparing the restore preview", &error)
+                        })?;
                         preview.exchange_ids = exchanges;
                         edit_range::warn(&mut preview, &objects, &target, &expected, summaries);
                         preview.save(&objects).map_err(|error| {
@@ -267,6 +270,16 @@ impl HarnessBroker {
                 let WorkspaceKind::Git(workspace) = &self.workspace_kind else {
                     return Err(RollbackFailure::PreparationFailed);
                 };
+                let repository_id = self
+                    .store
+                    .rollback_repository(
+                        workspace,
+                        history[position..]
+                            .iter()
+                            .filter(|exchange| exchange.disposition() == crate::exchange::HistoryDisposition::Current)
+                            .chain([expected_exchange, target_exchange]),
+                    )
+                    .map_err(|error| preparation_failure("validating restore origins", &error))?;
                 RollbackWork::Prepare(Box::new(RollbackPreparation {
                     summaries: history[position..]
                         .iter()
@@ -274,6 +287,7 @@ impl HarnessBroker {
                         .map(|exchange| self.store.rollback_edit_summary(&self.session.id, &exchange.id))
                         .collect(),
                     workspace: workspace.clone(),
+                    repository_id,
                     expected,
                     target,
                     exchanges,
@@ -319,6 +333,9 @@ impl HarnessBroker {
                 let journal = RestoreJournal::load(&self.store.objects, &self.session.id)
                     .map_err(|_| RollbackFailure::AuthorityUnavailable)?
                     .ok_or(RollbackFailure::JournalMissing)?;
+                if !crate::workspace::same(&journal.preview.workspace, &self.session.workspace) {
+                    return Err(RollbackFailure::StaleAuthority);
+                }
                 RollbackWork::Reverse(journal)
             }
         };

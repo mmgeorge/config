@@ -508,6 +508,8 @@ pub enum Notice {
     PermissionDenied { reason: String },
     /// The provider removed an interrupted tool-call suffix from its history.
     HistoryRepaired,
+    /// A saved conversation resumed in a different checkout.
+    WorkspaceChanged { previous: String, current: String },
     /// The user cancelled or rejected the previous plan in this conversation, so the new plan
     /// must not continue it.
     PlanAbandoned { title: String },

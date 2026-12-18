@@ -15,6 +15,7 @@ CREATE TABLE "session" (
     configuration_operation_json TEXT,
     provider_resume_json TEXT,
     auto_compaction_attempt_turn_id INTEGER REFERENCES turn(id) ON DELETE SET NULL,
+    repository_id TEXT,
     CHECK(session_type NOT IN (1, 4, 5) OR parent_id IS NOT NULL)
 );
 
@@ -79,6 +80,8 @@ CREATE TABLE "exchange" (
     history_disposition INTEGER NOT NULL DEFAULT 0 CHECK(typeof(history_disposition) = 'integer' AND history_disposition >= 0),
     rolled_back_at_ms INTEGER,
     retracted_at_ms INTEGER,
+    workspace_path TEXT,
+    repository_id TEXT,
     UNIQUE(session_id, id),
     FOREIGN KEY(session_id, opening_prompt_id) REFERENCES prompt(session_id, id) DEFERRABLE INITIALLY DEFERRED,
     FOREIGN KEY(assigning_session_id, assigning_exchange_id) REFERENCES exchange(session_id, id)

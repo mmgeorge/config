@@ -30,10 +30,14 @@ Harness commits the closing checkpoint and summary with the exchange. A complete
 
 Versioned Harness storage retains Git objects independently of the source repository and stores captured bytes by content hash. Checkpoints and plans can share objects. A version lease keeps those objects available to live owners.
 
+Historical comparisons load checkpoints from the exchange that owns them, not from the session's current worktree. The manifests retain their original capture paths even when the session moves.
+
 Session deletion records a tombstone. Explicit pruning requires exclusive access to the version. It follows surviving history, tasks, plans and recovery records before reclaiming unreferenced objects. An interrupted sweep rebuilds its marks on retry.
 
 ## Restoration
 
 Once execution settles, Harness computes the paths that differ between the expected and target checkpoints. It saves recovery copies and an immutable preview outside the worktree. Later edits or a changed HEAD trigger overwrite warnings. Applying the preview rechecks the paths and HEAD under repository reservations. Unsafe paths, missing objects and changed submodule pointers prevent restoration.
+
+File undo requires the affected exchanges and both checkpoint boundaries to belong to the destination repository. A legacy capture without a recorded repository identity can restore only in its original worktree. A restore using snapshots from a linked worktree names the destination in the preview and rechecks its repository identity before writing. Recovery stays tied to that destination.
 
 Forge replaces each file from a verified temporary file in the same directory. A journal lets recovery resume across files or reverse the operation using the saved copies. A file matching neither the original nor the target stops recovery to protect intervening edits. Pending recovery blocks new workspace work. The index, branches, commits and ignored output stay outside file undo.

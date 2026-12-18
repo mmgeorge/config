@@ -1058,6 +1058,14 @@ impl HarnessBroker {
         // names the plan, so no active-plan line is needed.
         let input = self.plan_turn_input(staged.input.clone(), staged.mode)?;
         let mut request = self.provider_request(input, staged.mode)?;
+        if let Some(previous) = self.previous_workspace.take()
+            && previous != self.session.workspace
+        {
+            request.input.push_notice(forge_provider_api::forge::Notice::WorkspaceChanged {
+                previous,
+                current: self.session.workspace.clone(),
+            });
+        }
         if let Some(configuration) = staged.task_configuration.as_ref() {
             configuration.apply(&self.session, &mut request);
         }

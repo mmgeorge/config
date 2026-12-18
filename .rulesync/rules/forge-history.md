@@ -24,6 +24,8 @@ globs:
 
 ## Persisted history
 
+- **Track migration debt.** When compatibility requires a compromise, such as leaving a column nullable even though every new row requires a value, update `nvim/contributing/forge/migration-debt.md` in the same change. Record the intended invariant, why existing data prevents it, how readers handle older rows, and what to tighten or remove at the next approved breaking format change. Review the list at that change and remove resolved entries.
+
 `storage::state::VERSION` selects `state/vN/`. The history SQLite database's `user_version` identifies the schema revision within that directory. Apply the repository's approval rules for table changes and state directory version bumps separately.
 
 - **Support upgrades, not downgrades.** Run each database with the Forge build that supports its format. The new build should keep existing history readable, but an older build does not need to read records written by the new build. If the schema and existing rows need no changes, and the new build can read them with their original meaning, do not migrate or hide history just because the older build cannot read a newly written value. Do not reopen an upgraded database with an old build.

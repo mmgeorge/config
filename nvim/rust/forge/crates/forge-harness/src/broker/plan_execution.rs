@@ -6,7 +6,7 @@ use crate::goal::GoalState;
 use crate::plan::comparison::{ExecutionComparison, Observations};
 use crate::plan::execution::SemanticProgress;
 use crate::plan::implementation_report::ReportStore;
-use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState};
+use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState, WorkspaceDesign};
 use crate::timeline::stream::TimelinePatch;
 use forge_plan::verification::ExecutionStatus;
 use serde::Serialize;
@@ -1713,6 +1713,11 @@ impl HarnessBroker {
             &plan.id,
             accepted_revision,
         )?;
+        if self.previous_workspace.is_some() {
+            accepted.design.as_ref()
+                .context("execution requires a semantic design")?
+                .check_workspace(std::path::Path::new(&self.session.workspace))?;
+        }
         Ok(Some(crate::provider::TaskInstructions::Execute(
             forge_provider_api::forge::ExecuteTask {
                 execution_id: execution.id.clone(),

@@ -9,6 +9,7 @@ enum PriorLayout {
     Original,
     FreshAgentSummary,
     MigratedAgentSummary,
+    FreshEditSummary,
 }
 
 #[expect(
@@ -38,13 +39,21 @@ fn prior_revision(root: &Path, layout: PriorLayout) -> Result<Connection> {
     let mut removed_edits = 0;
     for line in include_str!("../../src/schema.sql").split_inclusive('\n') {
         let definition = line.trim();
+        if matches!(definition, "workspace_path TEXT," | "repository_id TEXT,") {
+            continue;
+        }
         if definition.starts_with("edit_") {
             removed_edits += 1;
-            continue;
+            if !matches!(layout, PriorLayout::FreshEditSummary) {
+                continue;
+            }
         }
         if definition.starts_with("agent_") && definition.ends_with(" INTEGER,") {
             agent_columns.push(definition.trim_end_matches(','));
-            if !matches!(layout, PriorLayout::FreshAgentSummary) {
+            if !matches!(
+                layout,
+                PriorLayout::FreshAgentSummary | PriorLayout::FreshEditSummary
+            ) {
                 continue;
             }
         }
@@ -65,6 +74,7 @@ fn prior_revision(root: &Path, layout: PriorLayout) -> Result<Connection> {
     let revision = match layout {
         PriorLayout::Original => 118,
         PriorLayout::FreshAgentSummary | PriorLayout::MigratedAgentSummary => 119,
+        PriorLayout::FreshEditSummary => 120,
     };
     connection.pragma_update(None, "user_version", revision)?;
     Ok(connection)
@@ -172,7 +182,7 @@ fn edit_summary_migration_preserves_both_agent_layouts() -> Result<()> {
         )?;
         drop(prior);
         let migrated = open(root)?;
-        assert_eq!(markers(&migrated)?.0, 120);
+        assert_eq!(markers(&migrated)?.0, REVISION);
         let summary = forge_harness_storage::exchange_summary::saved(&migrated, "migration-session", 420)?
             .context("migration lost the exchange summary")?;
         assert_eq!(summary.file_changed_count, Some(2));
@@ -200,11 +210,42 @@ fn edit_summary_migration_preserves_both_agent_layouts() -> Result<()> {
 }
 
 #[test]
-fn failed_agent_summary_migration_rolls_back_schema_and_revision() -> Result<()> {
+fn workspace_provenance_migration_keeps_legacy_origins_unknown() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let prior = prior_revision(root, PriorLayout::FreshEditSummary)?;
+    insert_migration_facts(&prior)?;
+    drop(prior);
+
+    let migrated = open(root)?;
+    assert_eq!(
+        migrated.query_row(
+            "SELECT session.workspace_path, session.repository_id, exchange.workspace_path,
+                    exchange.repository_id
+             FROM exchange JOIN session ON session.id = exchange.session_id
+             WHERE exchange.id = 420 AND session.id = 'migration-session'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?,
+        (".".to_owned(), None, None, None)
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_migration_rolls_back_schema_and_revision() -> Result<()> {
     for (layout, revision) in [
         (PriorLayout::Original, 118),
         (PriorLayout::FreshAgentSummary, 119),
         (PriorLayout::MigratedAgentSummary, 119),
+        (PriorLayout::FreshEditSummary, 120),
     ] {
         assert_failed_upgrade_preserves_layout(layout, revision)?;
     }
@@ -250,7 +291,19 @@ fn assert_failed_upgrade_preserves_layout(layout: PriorLayout, revision: u32) ->
             [],
             |row| row.get::<_, u32>(0),
         )?,
-        if revision == 118 { 0 } else { 13 }
+        match revision {
+            118 => 0,
+            119 => 13,
+            _ => 18,
+        }
+    );
+    assert_eq!(
+        after.query_row(
+            "SELECT count(*) FROM pragma_table_info('exchange') WHERE name = 'repository_id'",
+            [],
+            |row| row.get::<_, u32>(0),
+        )?,
+        0
     );
     assert_eq!(
         after.query_row(
@@ -268,7 +321,7 @@ fn migration_refuses_invalid_history_and_live_owners_without_writes() -> Result<
     for invalid_schema in [false, true] {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        let current = prior_revision(root, PriorLayout::MigratedAgentSummary)?;
+        let current = prior_revision(root, PriorLayout::FreshEditSummary)?;
         insert_migration_facts(&current)?;
         if invalid_schema {
             current.execute_batch("DROP TABLE thread")?;
@@ -280,7 +333,7 @@ fn migration_refuses_invalid_history_and_live_owners_without_writes() -> Result<
         if invalid_schema {
             let error = open(root)
                 .err()
-                .context("invalid revision 119 history was admitted")?;
+                .context("invalid revision 120 history was admitted")?;
             assert!(
                 error.to_string().contains("Required table thread"),
                 "{error}"
@@ -331,7 +384,7 @@ fn partial_or_unsupported_edit_migration_is_rejected_without_writes() -> Result<
 fn read_only_open_rejects_supported_migration_input_without_writes() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let current = prior_revision(root, PriorLayout::FreshAgentSummary)?;
+    let current = prior_revision(root, PriorLayout::FreshEditSummary)?;
     insert_migration_facts(&current)?;
     drop(current);
 

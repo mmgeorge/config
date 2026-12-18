@@ -8,6 +8,10 @@ A **session** is a saved conversation with its own settings, input queue and his
 
 The owner publishes snapshots and changes to the editor. A replacement owner starts a new publication epoch. The editor uses that identity to discard late updates and refresh the [timeline](timeline.md) from the current owner.
 
+Worktree, Repo and All filter the session catalog. A preview never changes ownership. An explicit resume acquires the session lease before changing the saved workspace. Implicit lookups, including messages from another session, cannot move a conversation. An unfinished file restore must be recovered in its original checkout first.
+
+The new owner uses the destination's settings, check definitions and language services. It keeps the conversation and native provider identity. The first foreground turn tells the provider that the workspace changed. A move outside the recorded repository detaches the active task so that earlier instructions cannot authorize work in an unrelated project.
+
 ### Aside sessions
 
 An aside has its own conversation and access policy. It can inspect permitted history and send a message to its origin through the origin's normal input queue. Reading the origin's history grants no execution authority there.
@@ -39,6 +43,8 @@ A provider's completion request remains provisional until the turn settles and t
 ## Durable storage
 
 Versioned SQLite storage records sessions, exchanges, turns and their outcomes. Live execution uses the owner's in-memory state. Saved views read summaries first and load addressed details on demand. Recovery preserves committed work and distinguishes an acknowledged cancellation from an interrupted owner. Opening history does not replay incomplete tool calls.
+
+A session records its last workspace and, for Git, the identity of the common Git directory. Each exchange records its workspace and repository at admission so later session opens do not change its origin. Older exchange rows keep their origin unset when the history schema did not record it.
 
 ## Context and compaction
 

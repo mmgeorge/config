@@ -1906,6 +1906,8 @@ pub struct BrokerRuntime {
 
 /// Select the creation policy that differs from normal conversation startup.
 enum SessionStartup<'source> {
+    /// Only a user selection can move a session between workspaces.
+    Resume,
     ProviderDestination(&'source HarnessSession),
     InlineDiscussion {
         id: Uuid,
@@ -2473,6 +2475,8 @@ pub struct HarnessBroker {
     /// The session is a chat forked to another provider, so its turns ask storage whether the
     /// source conversation's `<handoff>` is still owed.
     provider_fork: bool,
+    /// Source checkout to mention on the first foreground turn after a move.
+    previous_workspace: Option<String>,
     /// Retain the exchange that an output-free cancellation removed through confirmed retraction,
     /// so the exchange owner distinguishes that removal from lost history.
     retracted_exchange_id: Option<String>,
@@ -2617,7 +2621,7 @@ impl HarnessBroker {
             request,
             runtime,
             Arc::from(clock),
-            None,
+            Some(SessionStartup::Resume),
             None,
             None,
         )
@@ -2632,9 +2636,19 @@ impl HarnessBroker {
             request,
             runtime,
             Arc::new(SystemClock),
+            Some(SessionStartup::Resume),
             None,
             None,
-            None,
+        )
+    }
+
+    /// Resolve references from other sessions without moving their execution workspace.
+    pub(crate) fn initialize_local(
+        request: InitializeRequest,
+        runtime: Arc<BrokerRuntime>,
+    ) -> Result<Self> {
+        Self::initialize_with_runtime_and_clock(
+            request, runtime, Arc::new(SystemClock), None, None, None,
         )
     }
 
@@ -2722,13 +2736,15 @@ impl HarnessBroker {
     ) -> Result<Self> {
         // A continuation takes the source's approval mode and access exactly like a provider
         // destination; only its final write differs.
+        let explicit_resume = matches!(startup, Some(SessionStartup::Resume))
+            && request.session_id.is_some() && !request.background;
         let (policy_source, discussion, continuation) = match startup {
             Some(SessionStartup::ProviderDestination(source)) => (Some(source), None, None),
             Some(SessionStartup::Continuation(source)) => (Some(source), None, Some(source)),
             Some(SessionStartup::InlineDiscussion { id, reservation }) => {
                 (None, Some((id, reservation)), None)
             }
-            None => (None, None, None),
+            Some(SessionStartup::Resume) | None => (None, None, None),
         };
         // One clock measures both the exchange's pauses and the labels the presentation renders,
         // so a label can never be measured on a different timeline than the duration it shows.
@@ -2759,10 +2775,6 @@ impl HarnessBroker {
             crate::error::ensure!(
                 selected.background == request.background,
                 "Background and interactive sessions cannot share a provider conversation"
-            );
-            crate::error::ensure!(
-                crate::workspace::same(&selected.workspace, &workspace),
-                "session uses a different workspace"
             );
             if request.background {
                 crate::error::ensure!(
@@ -2826,7 +2838,7 @@ impl HarnessBroker {
                             primary_agent_id: forge_thread_identity::primary_agent_id(&session_id),
                             id: session_id,
                             name: requested_new_session_name.unwrap_or_default().to_owned(),
-                            workspace,
+                            workspace: workspace.clone(),
                             provider: request.provider.kind.to_string(),
                             provider_session_id: None,
                             provider_checkpoint_id: None,
@@ -2877,12 +2889,40 @@ impl HarnessBroker {
                 .load_session(&session.id)?
                 .context("recovered configuration session is missing")?;
         }
+        let moved = !crate::workspace::same(&session.workspace, &workspace);
+        let mut destination_repository = None;
+        let previous = session.workspace.clone();
+        if moved {
+            crate::error::ensure!(
+                explicit_resume && session.purpose == crate::session::SessionPurpose::Conversation,
+                "session uses a different workspace"
+            );
+            Self::check_restore_journal(&store, &session.id)?;
+            destination_repository = forge_harness_storage::session::row::repository_id(&workspace)?;
+            let source_repository = store.session_repository(&session.id)?;
+            if destination_repository.is_none() || source_repository != destination_repository {
+                // The plan history remains readable, but its execution authority is local.
+                session.active_task = None;
+            }
+            session.workspace.clone_from(&workspace);
+            let preference = store.load_preference(&workspace, &session.provider)?;
+            session.access = preference.as_ref().map(|value| value.access.clone()).unwrap_or_default();
+            session.shell = preference.as_ref().map(|value| value.shell).unwrap_or_default();
+            session.approval_mode = ApprovalMode::Ask;
+        }
         if session.provider_label.is_empty() {
             session.provider_label = provider_descriptor.label.clone();
         }
         session.updated_at_ms = now_ms;
         let mut settings = crate::settings::SettingsStore::open(&data_root)?;
-        let shared = settings.get(&session.workspace, &session.id, &session.provider)?;
+        let mut shared = settings.get(
+            &session.workspace,
+            if moved { "" } else { &session.id },
+            &session.provider,
+        )?;
+        if moved && let Some(overrides) = store.destination_overrides(&session.id)? {
+            shared.desired.inherit(overrides);
+        }
         let discussion_writes = (!created_session
             && session.purpose == crate::session::SessionPurpose::InlineDiscussion)
             .then(|| {
@@ -2935,7 +2975,11 @@ impl HarnessBroker {
         startup_timing.settings_applied_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         store.lock_session(&session.id, &request.client_id)?;
         let submission_store = crate::provider::submission::SubmissionStore::open(&data_root)?;
-        if let Some((_, reservation)) = discussion {
+        if moved {
+            store.resume_workspace(
+                &session, &request.client_id, &previous, destination_repository.as_deref(),
+            )?;
+        } else if let Some((_, reservation)) = discussion {
             store.event_standalone_discussion_create(&session, reservation)?;
         } else if let Some(source) = continuation {
             // One transaction refuses a busy source and records the source as the fork parent;
@@ -3136,6 +3180,7 @@ impl HarnessBroker {
         let mut broker = Self {
             providers: runtime.providers,
             provider_fork,
+            previous_workspace: store.bind_exchange_origin(&session.id)?,
             question_model: None,
             question_discussion: false,
             question_events: None,
@@ -11289,6 +11334,13 @@ impl HarnessBroker {
             crate::error::bail!("rollback is unavailable because this session has NO CHECKPOINT")
         };
         self.require_restore_recovered()?;
+        let repository_id = self.store.rollback_repository(
+            workspace,
+            interaction[target_index..]
+                .iter()
+                .filter(|exchange| exchange.disposition() == crate::exchange::HistoryDisposition::Current)
+                .chain([expected_exchange]),
+        )?;
         let objects = self.store.objects.clone();
         let workspace = workspace.to_owned();
         let exchange_ids = interaction
@@ -11297,8 +11349,12 @@ impl HarnessBroker {
             .map(|exchange| exchange.id.clone())
             .collect();
         let preview = tokio::task::spawn_blocking(move || {
-            let mut preview = crate::checkpoint::RestorePreview::prepare(
-                &objects, &workspace, &expected, &target,
+            let mut preview = crate::checkpoint::RestorePreview::prepare_in_repository(
+                &objects,
+                &workspace,
+                &expected,
+                &target,
+                repository_id,
             )?;
             preview.exchange_ids = exchange_ids;
             preview.save(&objects)?;
@@ -11316,8 +11372,13 @@ impl HarnessBroker {
     }
 
     fn require_restore_recovered(&self) -> Result<()> {
+        Self::check_restore_journal(&self.store, &self.session.id)
+    }
+
+    /// Keep recovery attached to the checkout that owns the interrupted restore.
+    fn check_restore_journal(store: &SqliteStore, session_id: &str) -> Result<()> {
         if let Some(progress) =
-            crate::checkpoint::RestoreJournal::progress(&self.store.objects, &self.session.id)?
+            crate::checkpoint::RestoreJournal::progress(&store.objects, session_id)?
         {
             crate::error::ensure!(
                 progress.state == crate::checkpoint::RestoreState::Complete,

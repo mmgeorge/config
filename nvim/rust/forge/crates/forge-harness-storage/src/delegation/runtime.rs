@@ -74,6 +74,7 @@ pub fn admit_parent(
         allocate_exchange(
             transaction,
             ExchangeAdmission {
+                origin: &crate::admission::ExchangeOrigin::load(transaction, &parent.session_id)?,
                 session_id: &parent.session_id,
                 opened_at_ms: parent.created_at_ms,
                 opening: &opening,

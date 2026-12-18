@@ -167,9 +167,18 @@ impl SqliteStore {
         let question_id = answers
             .first()
             .map(|(id, _, _)| question::display::stored_id(&exchange.session_id, id));
+        let detached;
+        let origin = match self.owner_origin.as_ref() {
+            Some((owner, origin)) if owner == &exchange.session_id => origin,
+            _ => {
+                detached = admission::ExchangeOrigin::load(&transaction, &exchange.session_id)?;
+                &detached
+            }
+        };
         let exchange_id = admission::allocate_exchange(
             &transaction,
             ExchangeAdmission {
+                origin,
                 session_id: &exchange.session_id,
                 opened_at_ms: exchange.created_at_ms,
                 opening: &opening,
@@ -205,6 +214,11 @@ impl SqliteStore {
             exchange.id = previous_id;
             exchange.ordinal = previous_ordinal;
             return Err(error);
+        }
+        if let Some((owner, origin)) = &mut self.owner_origin
+            && owner == &exchange.session_id
+        {
+            origin.previous_workspace = None;
         }
         self.publish_resident_exchange_membership(exchange)
     }
@@ -297,6 +311,7 @@ fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<()> {
     let allocated = admission::allocate_exchange(
         connection,
         ExchangeAdmission {
+            origin: &admission::ExchangeOrigin::load(connection, &exchange.session_id)?,
             session_id: &exchange.session_id,
             opened_at_ms: exchange.created_at_ms,
             opening: &opening,

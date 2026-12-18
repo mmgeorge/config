@@ -1332,23 +1332,13 @@ impl BrokerObserver {
             .load_session(&self.session_id)?
             .context("observed session is missing")?;
 
-        let session = if params.scope == crate::protocol::session::SessionScope::All {
-            store.list_user_session(None)?
-        } else {
-            let workspace = params
+        store.list_user_session(
+            params.scope,
+            params
                 .workspace
                 .as_deref()
-                .map(crate::workspace::resolve)
-                .transpose()?
-                .map(|kind| match kind {
-                    WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => {
-                        path.to_string_lossy().into_owned()
-                    }
-                })
-                .unwrap_or_else(|| session.workspace.clone());
-            store.list_user_session(Some(&workspace))?
-        };
-        Ok(session)
+                .unwrap_or_else(|| std::path::Path::new(&session.workspace)),
+        )
     }
 
     /// Retain an authored draft and acknowledge it after the history transaction commits.

@@ -1494,7 +1494,12 @@ fn workspace_results(
         Checkpoint::Captured {
             stats: stats(files, summary.file_added_line_count, summary.file_deleted_line_count)?,
             action: TranscriptAction::CheckpointDiff {
-                source: IndexedCheckpointDiff::new(&exchange.session_id, before, after),
+                source: IndexedCheckpointDiff::new(
+                    &exchange.session_id,
+                    summary.exchange_id,
+                    before,
+                    after,
+                ),
             },
             suffix: "",
         }

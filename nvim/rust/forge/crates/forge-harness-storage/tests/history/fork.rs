@@ -696,6 +696,7 @@ impl SessionConfiguration for Settings {
 
 fn child(id: &str) -> SessionRow<(), Settings> {
     SessionRow {
+        repository_id: None,
         id: id.into(),
         workspace_path: ".".into(),
         name: id.into(),

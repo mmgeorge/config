@@ -231,7 +231,9 @@ M.resume = bind("session.resume")
 ---@type fun(session_id:string, params:{session_id:string}, callback:fun(result:{deleted:string, provider_session_preserved:boolean}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.delete = bind("session.delete")
 
----@type fun(params:{scope?:"repo"|"all", workspace?:string}, callback:fun(result:ForgeSessionRpcListEntry[]?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@alias ForgeSessionListScope "worktree"|"repo"|"all"
+
+---@type fun(params:{scope?:ForgeSessionListScope, workspace?:string}, callback:fun(result:ForgeSessionRpcListEntry[]?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.list = bind("session.list")
 
 ---@type fun(params:{session_id:string, pinned:boolean}, callback:fun(result:{pinned:boolean}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?

@@ -3,10 +3,11 @@ use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::path::Path;
 
 use super::{SessionParent, record, record::ForkRecord};
 const COLUMNS: &str = "id, workspace_path, name, session_type, parent_id,
-    task, provider, provider_thread_id, settings, deleted, created_at_ms, updated_at_ms";
+    task, provider, provider_thread_id, settings, deleted, created_at_ms, updated_at_ms, repository_id";
 
 /// Captures the provider-owned boundary used to materialize one fork.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -49,6 +50,8 @@ pub struct ForkLineage {
 pub struct SessionRow<Task, Settings> {
     pub id: String,
     pub workspace_path: String,
+    /// Hex-encoded Git common directory, absent for untracked or older sessions.
+    pub repository_id: Option<String>,
     pub name: String,
     pub parent: SessionParent,
     pub fork: Option<ForkLineage>,
@@ -81,6 +84,19 @@ pub trait SessionConfiguration: Clone + Serialize {
     type Applied: Serialize;
     fn applied(&self) -> &Self::Applied;
     fn inherit(&mut self, overrides: Option<Self::Overrides>);
+}
+
+/// Get the hex-encoded Git common directory for an existing workspace.
+///
+/// Linked worktrees share an ID. Missing and non-Git workspaces have no ID.
+/// Git discovery errors other than a missing repository are returned to the caller.
+pub fn repository_id(workspace: &str) -> Result<Option<String>> {
+    let path = Path::new(workspace);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    Ok(forge_git::discover_identity(path)?
+        .map(|identity| hex::encode(identity.common_directory.to_string_lossy().as_bytes())))
 }
 
 /// Insert an active session in the transaction that selected its fork boundary.
@@ -164,9 +180,13 @@ pub fn create_with_settings_source<Task: Serialize, Settings: SessionConfigurati
         );
         None
     };
+    let repository_id = match &session.repository_id {
+        Some(id) => Some(id.clone()),
+        None => repository_id(&session.workspace_path)?,
+    };
     let sql = format!(
         "INSERT INTO session ({COLUMNS})
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)"
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12)"
     );
     transaction
         .execute(
@@ -187,6 +207,7 @@ pub fn create_with_settings_source<Task: Serialize, Settings: SessionConfigurati
                 serde_json::to_string(&settings)?,
                 session.created_at_ms,
                 session.updated_at_ms,
+                repository_id,
             ],
         )
         .with_context(|| format!("create session {}", session.id))?;
@@ -595,6 +616,7 @@ fn read_row<Task: DeserializeOwned, Settings: DeserializeOwned>(
     Ok(SessionRow {
         id: row.get(0)?,
         workspace_path: row.get(1)?,
+        repository_id: row.get(12)?,
         name: row.get(2)?,
         parent: SessionParent::decode(row, 3, 4)?,
         fork: None,

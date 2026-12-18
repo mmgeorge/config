@@ -145,6 +145,10 @@ impl GitCheckpoint {
         preview: RestorePreview,
         resume: bool,
     ) -> Result<RestoreJournal> {
+        crate::error::ensure!(
+            crate::same_workspace(&self.workspace.to_string_lossy(), &preview.workspace),
+            "restore preview belongs to another worktree"
+        );
         // Capture journal progress before waiting for repository serialization.
         // A queued restore must never inherit a different recovery operation.
         let expected_progress = RestoreJournal::progress(&objects, &preview.session_id)?;
@@ -178,6 +182,7 @@ impl GitCheckpoint {
                     retained_preview == preview,
                     "restore preview changed while waiting for repository ownership"
                 );
+                preview.require_destination_repository()?;
                 let mut journal = if resume {
                     let journal = RestoreJournal::load(&objects, &preview.session_id)?
                         .context("restore journal is missing")?;
