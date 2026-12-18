@@ -31,13 +31,22 @@ async fn public_alias() {
         _ => None,
     }).collect();
     assert_eq!(added, ["tracking", ": tracking"]);
-    let public_key = input.after.find("code: tracking").unwrap();
-    for link in diff.relationships() {
-        if let Relationship::Rename(_, target, uses) = link {
-            assert!(!target.bytes.contains(&public_key));
-            assert!(uses.iter().all(|(_, renamed)| !renamed.bytes.contains(&public_key)));
-        }
-    }
+
+    // A shorthand names both the property and the value. Only the value follows the parameter.
+    let mut renames = diff.relationships().iter().filter_map(|link| match link {
+        Relationship::Rename(old, new, uses) => Some((old, new, uses)),
+        _ => None,
+    });
+    let (old, new, uses) = renames.next().expect("rename the local parameter");
+    assert!(renames.next().is_none());
+    let renamed = input.after.find("tracking: string").unwrap();
+    assert_eq!(old.bytes, parameter..parameter + "code".len());
+    assert_eq!(new.bytes, renamed..renamed + "tracking".len());
+    let [(shorthand, value)] = uses.as_ref() else { panic!("expected one value use: {uses:?}") };
+    let reference = input.before.find("code, copies").unwrap();
+    let target = input.after.find("code: tracking").unwrap() + "code: ".len();
+    assert_eq!(shorthand.bytes, reference..reference + "code".len());
+    assert_eq!(value.bytes, target..target + "tracking".len());
 }
 
 #[tokio::test]
@@ -55,6 +64,10 @@ async fn split_handoff() {
     assert_eq!(ranges, [(3..4, 3..3), (4..5, 3..4), (5..6, 4..4), (6..7, 4..5)]);
     assert_eq!(&input.after[calls[0].new_bytes.start..calls[3].new_bytes.end],
         "  const label = printLabel(parcel, depot)\n  const fee = calculateFee(parcel, rate)\n");
+    let extractions = diff.relationships().iter()
+        .filter(|link| matches!(link, Relationship::Extraction(..)))
+        .count();
+    assert_eq!(extractions, 2, "extract one helper per call");
     for (statement, owner, invocation) in [
         ("const route =", label..fee, "printLabel(parcel, depot)"),
         ("const label = route", label..fee, "printLabel(parcel, depot)"),
@@ -70,17 +83,19 @@ async fn split_handoff() {
             match link {
                 Relationship::Extraction(old, helper, call) if old.bytes.contains(&source) => {
                     assert!(helper.bytes.contains(&destination));
+                    assert!(owner.start <= helper.bytes.start && helper.bytes.end <= owner.end);
+                    let argument = input.after.find(invocation).unwrap();
+                    assert!(call.bytes.contains(&argument));
                     assert!(input.after[call.bytes.clone()].contains(invocation));
                     claims += 1;
                 }
                 Relationship::Move(old, new) if old.bytes.contains(&source) => {
-                    assert!(new.bytes.contains(&destination));
-                    claims += 1;
+                    panic!("duplicate move claim for {statement} at {new:?}");
                 }
                 _ => {}
             }
         }
-        assert!(claims <= 1, "duplicate destination for {statement}");
+        assert_eq!(claims, 1, "expected a unique extraction for {statement}");
     }
 }
 
@@ -204,9 +219,18 @@ async fn unicode_reflow() {
     let (before, after) = (input.before.as_str(), input.after.as_str());
     let diff = compare(before, after);
     assert_eq!(diff.document(PairId(0)).unwrap().source().new_side().text(), after);
-    assert!(diff.spans().iter().any(|span| matches!(span, Span::Added(b) if after[b.bytes.clone()].contains('水'))));
-    assert!(diff.spans().iter().any(|span| matches!(span, Span::Removed(a, Some(point))
-        if before[a.bytes.clone()].contains('茶') && point.bytes.is_empty() && after.is_char_boundary(point.bytes.start))));
+    for (old, new) in [("茶", "水"), ("3", "4")] {
+        let start = before.find(old).unwrap();
+        let target = after.find(new).unwrap();
+        let removed = diff.spans().iter().filter(|span| matches!(span,
+            Span::Removed(a, Some(point)) if a.bytes == (start..start + old.len())
+                && point.bytes == (target..target)
+        )).count();
+        assert_eq!(removed, 1, "strike only {old} at {new}");
+        assert!(diff.spans().iter().any(|span| matches!(span,
+            Span::Added(b) if b.bytes == (target..target + new.len())
+        )), "highlight only {new}");
+    }
     for span in diff.spans() {
         if let Span::Retained(a, b) = span {
             assert_eq!(before[a.bytes.clone()], after[b.bytes.clone()]);

@@ -76,8 +76,12 @@ impl Case {
         }
         assert_eq!(old[left..], new[right..], "{} suffix", self.path);
 
-        // Git aligns this brace with the end of rankManifests. The old brace belongs to ledger.
+        // Git leaves two closing braces outside its edit ranges. Keep its ranges
+        // intact and account for the syntax owners in the display expectations.
         if self.path == "src/operations-report.ts" {
+            assert!(old_lines.insert(43));
+            assert!(new_lines.insert(57));
+            assert!(self.rows.contains(&(Some(43), Some(50), '=')));
             assert!(old_lines.insert(158));
             assert!(self.rows.contains(&(Some(158), Some(119), '=')));
         }
@@ -241,7 +245,7 @@ pub(super) fn verify_index() {
             }
         }
     }
-    assert_eq!(totals, [95, 167, 424, 423]);
+    assert_eq!(totals, [95, 167, 424, 424]);
 }
 
 fn names(path: &Path) -> BTreeSet<String> {

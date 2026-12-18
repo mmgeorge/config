@@ -3,10 +3,10 @@
 10 10 ~ const parcelWeightByService = { economy: [-28_000-]{+30_000+}, priority: [-20_000-]{+22_000+} }
 - 11 + {+const holidayAccountThreshold = 9000+}
 - 55 +       {+const taxExempt = product.handling === "chilled"+}
-- 56 +       {+const subtotal = product.price * line.quantity+}
+- 56 ~       {+const subtotal = +}product.price * line.quantity
 54 57 =       lines.push({
 - 58 =         ...line,
-- 59 ~         subtotal[-: product.price * line.quantity-],
+- 59 ~         subtotal[-:-],
 - 60 +         {+taxExempt,+}
 - 61 +         {+handling: product.handling,+}
 - 62 =         discount: 0,
@@ -14,10 +14,10 @@
 - 64 =       })
 - 68 +     {+const contractCredit = request.tier === "contract" && subtotal >= holidayAccountThreshold ? 200 : 0+}
 58 69 ~     const accountDiscount = Math.floor(subtotal * tierRate[request.tier] / 10_000){+ + contractCredit+}
-- 71 +     {+const campaignDiscount = this.promotions.discount(request, promoSubtotal)+}
-60 72 ~     const discount = accountDiscount + [-this.promotions.discount(request, promoSubtotal)-]{+campaignDiscount+}
-- 76 +       {+const taxable = line.taxExempt ? 0 : line.subtotal - line.discount+}
-64 77 ~       return { sku: line.sku, weight: [-line.subtotal - line.discount-]{+taxable+} }
+- 71 ~     {+const campaignDiscount = +}this.promotions.discount(request, promoSubtotal)
+60 72 ~     const discount = accountDiscount + {+campaignDiscount+}
+- 76 ~       {+const taxable = line.taxExempt ? 0 : +}line.subtotal - line.discount
+64 77 ~       return { sku: line.sku, weight: {+taxable+} }
 - 80 +     {+const taxableMerchandise = netLines.reduce((total, line) => total + line.weight, 0)+}
 68 81 ~     const tax = Math.round([-merchandise-]{+taxableMerchandise+} * taxRate[request.zone] / 10_000)
 70 83 =     for (const line of lines) {

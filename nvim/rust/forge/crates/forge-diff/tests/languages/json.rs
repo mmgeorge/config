@@ -36,6 +36,15 @@ async fn final_newline() {
     assert_eq!(edit.old_lines.len(), 1);
     assert_eq!(edit.new_lines, edit.old_lines);
     assert!(diff.relationships().is_empty());
+
+    let [Span::Retained(old, new), Span::Removed(newline, Some(anchor))] = diff.spans() else {
+        panic!("expected only the final LF to be removed")
+    };
+    let end = input.after.len();
+    assert_eq!(old.bytes, 0..end);
+    assert_eq!(new.bytes, 0..end);
+    assert_eq!(newline.bytes, end..end + 1);
+    assert_eq!(anchor.bytes, end..end);
 }
 
 #[tokio::test]
@@ -56,9 +65,13 @@ async fn adjacent_fields() {
         }
         let [warning, critical] = diff.hunks() else { panic!("expected two independent edits") };
         assert_eq!(warning.old_lines, 2..3);
+        assert_eq!(warning.new_lines, 2..3);
+        assert_eq!(critical.old_lines, 3..4);
         assert_eq!(critical.new_lines, 3..4);
-        let selected = EditSelection::capture(&diff, &[warning.id], EditDirection::Forward).unwrap();
-        assert_eq!(selected.apply().unwrap().after().text(), input.before.replacen("18", "19", 1));
+        for (edit, old, new) in [(warning, "18", "19"), (critical, "24", "27")] {
+            let selected = EditSelection::capture(&diff, &[edit.id], EditDirection::Forward).unwrap();
+            assert_eq!(selected.apply().unwrap().after().text(), input.before.replacen(old, new, 1));
+        }
     }
 }
 

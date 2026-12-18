@@ -12,4 +12,4 @@
 70 72 ~     const priority = request.zone === "remote" ? [-975-]{+1050+} : [-725-]{+790+}
 71 - -     [-const eligibleForCredit = request.tier === "contract" && parcel.merchandise >= 12_000-]
 72 73 ~     const credit = [-eligibleForCredit-]{+request.tier === "contract" && parcel.merchandise >= 14_000+} ? [-300-]{+375+} : 0
-73 74 ~     return base + {+priority ++} handling + [-priority-]{+islandTransfer+} - credit
+73 74 ~     return base + priority + handling{+ + islandTransfer+} - credit

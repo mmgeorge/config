@@ -1,6 +1,7 @@
-use forge_diff::comparison::{Diff, Relationship, Span};
-use forge_diff::source::PairId;
+use forge_diff::comparison::{Diff, Location, Relationship, Span};
+use forge_diff::source::{DocumentId, PairId};
 use forge_diff::test_support::{ComparisonFixture, fixture, standalone};
+use forge_syntax::source::SourceSide;
 
 async fn compare(case: &str) -> (ComparisonFixture, Diff) {
     let input = fixture(case);
@@ -83,22 +84,39 @@ async fn trace_reader() {
     assert!(input.after[attribute.new_bytes.end..].starts_with("    fn read("));
 }
 
+/// Require a two-way match for the retained expression, whether linked by row or block.
+fn assert_transfer(diff: &Diff, input: &ComparisonFixture, body: &str, owner: &str, next: &str) {
+    let locate = |side, source: &str| {
+        let start = source.find(body).unwrap();
+        Location { side, document: DocumentId(0), bytes: start..start + body.len() }
+    };
+    let old = locate(SourceSide::Old, &input.before);
+    let new = locate(SourceSide::New, &input.after);
+    let destination = input.after.find(owner).unwrap()..input.after.find(next).unwrap();
+    for (from, to) in [(&old, &new), (&new, &old)] {
+        assert!(diff.counterparts(from).any(|other| {
+            other.side == to.side && other.document == to.document
+                && (to.side == SourceSide::Old || destination.contains(&other.bytes.start))
+                && other.bytes.start <= to.bytes.start && other.bytes.end >= to.bytes.end
+        }), "missing correspondence for {body} from {from:?} to {to:?}");
+    }
+    for link in diff.relationships() {
+        if let Relationship::Move(source, target) = link
+            && source.bytes.contains(&old.bytes.start)
+        {
+            assert!(destination.contains(&target.bytes.start));
+            assert!(target.bytes.contains(&new.bytes.start));
+        }
+    }
+}
+
 #[tokio::test]
 async fn trait_default() {
     let (input, diff) = compare("rust/trait_default").await;
     let body = "self.base() + stops * 15";
     assert_changed(&diff, &input, &[body], &["fn fare(&self, stops: u32) -> u32;", body],
         &["fn base(&self) -> u32;", "impl Ticket for DayPass", "fn fare(&self, _stops: u32)"]);
-    let implementation = input.after.find("impl Ticket for Single").unwrap();
-    let other = input.after.find("impl Ticket for DayPass").unwrap();
-    for link in diff.relationships() {
-        if let Relationship::Move(old, new) = link
-            && input.before[old.bytes.clone()].contains(body)
-        {
-            assert!((implementation..other).contains(&new.bytes.start));
-            assert!(input.after[new.bytes.clone()].contains(body));
-        }
-    }
+    assert_transfer(&diff, &input, body, "impl Ticket for Single", "impl Ticket for DayPass");
 }
 
 #[tokio::test]
@@ -110,14 +128,6 @@ async fn iterator_move() {
         &[docs, "fn visible", body, ".take(4)", "board.visible(now)"],
         &[docs, "fn upcoming(&self, now: u16, limit: usize)", body, ".take(limit)", "board.upcoming(now, 4)"],
         &["fn next_at", "fn last_at", "fn panel", "fn due_count"]);
-    let destination = input.after.find(docs).unwrap();
-    let panel = input.after.find("fn panel").unwrap();
-    for link in diff.relationships() {
-        if let Relationship::Move(old, new) = link
-            && input.before[old.bytes.clone()].contains(body)
-        {
-            assert!((destination..panel).contains(&new.bytes.start));
-            assert!(input.after[new.bytes.clone()].contains(body));
-        }
-    }
+    assert_transfer(&diff, &input, body, "    /// List upcoming", "fn panel");
+    assert_transfer(&diff, &input, docs, "    /// List upcoming", "fn panel");
 }

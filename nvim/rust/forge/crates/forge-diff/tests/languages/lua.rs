@@ -1,4 +1,4 @@
-use forge_diff::comparison::Span;
+use forge_diff::comparison::{Relationship, Span};
 use forge_diff::test_support::{fixture, standalone};
 
 #[tokio::test]
@@ -22,6 +22,18 @@ async fn shadowed_upvalue() {
     let presets: Vec<_> = input.after.match_indices("preset").map(|(i, _)| i..i + 6).collect();
     assert_eq!(presets.len(), 3);
     assert_eq!(added, presets);
+
+    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+        panic!("expected one rename of the module local")
+    };
+    assert_eq!(old.bytes, offsets[0]);
+    assert_eq!(new.bytes, presets[0]);
+    assert_eq!(uses.len(), 2);
+    for (before, after) in [(4, 1), (5, 2)] {
+        assert!(uses.iter().any(|(left, right)| {
+            left.bytes == offsets[before] && right.bytes == presets[after]
+        }), "missing reference at {:?}", offsets[before]);
+    }
 }
 
 #[tokio::test]

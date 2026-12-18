@@ -1,10 +1,14 @@
 //! Exercise complete documents through the same engine and source projection as Status.
 
+mod continuity;
 mod fixture;
 mod inline;
 mod markdown;
+mod movement;
+mod ownership;
 mod rust;
 mod text;
+mod transfers;
 mod typescript;
 
 use std::sync::{Arc, Mutex};

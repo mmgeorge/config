@@ -1,3 +1,4 @@
+use forge_diff::comparison::Relationship;
 use forge_diff::edit::{EditDirection, EditSelection};
 use forge_diff::source::PairId;
 use forge_diff::test_support::{fixture, standalone};
@@ -18,4 +19,19 @@ async fn lambda_shadow() {
         selected.apply().unwrap().after().text(),
         input.before.replacen("rate", "baseRate", 1)
     );
+
+    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+        panic!("expected one rename of the outer quote parameter")
+    };
+    let [(old_use, new_use)] = uses.as_ref() else {
+        panic!("expected exactly one use of the outer quote parameter")
+    };
+    let declaration = input.before.find("rate: Int").unwrap();
+    let reference = input.before.find("rate + charges").unwrap();
+    let renamed = input.after.find("baseRate: Int").unwrap();
+    let updated = input.after.find("baseRate + charges").unwrap();
+    assert_eq!(old.bytes, declaration..declaration + "rate".len());
+    assert_eq!(new.bytes, renamed..renamed + "baseRate".len());
+    assert_eq!(old_use.bytes, reference..reference + "rate".len());
+    assert_eq!(new_use.bytes, updated..updated + "baseRate".len());
 }

@@ -12,5 +12,7 @@ async fn copy_reader() {
     assert_eq!(old.bytes, 0..input.before.len());
     assert_eq!(new.bytes, old.bytes);
     assert_eq!(&input.after[copy.bytes.clone()], "\nunsigned starboard(unsigned code) {\n    return code & 0xffu;\n}\n");
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Move(..))));
+    assert!(!diff.relationships().iter().any(|link| {
+        matches!(link, Relationship::Move(..) | Relationship::Rename(..))
+    }));
 }

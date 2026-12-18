@@ -17,12 +17,27 @@ async fn shadowed_callback() {
         Span::Removed(old, _) => Some(old.bytes.start),
         _ => None,
     }).collect();
-    assert_eq!(removed, [input.before.find("prefix").unwrap(), input.before.rfind("prefix").unwrap()]);
+    let declaration = input.before.find("prefix, codes").unwrap();
+    let reference = input.before.find("prefix + code").unwrap();
+    assert_eq!(removed, [declaration, reference]);
     let added: Vec<_> = diff.spans().iter().filter_map(|span| match span {
         Span::Added(new) => Some(&input.after[new.bytes.clone()]),
         _ => None,
     }).collect();
     assert_eq!(added, ["depot", "depot"]);
+
+    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+        panic!("expected one rename of the outer route parameter")
+    };
+    let [(old_use, new_use)] = uses.as_ref() else {
+        panic!("expected exactly one use of the outer route parameter")
+    };
+    let renamed = input.after.find("depot, codes").unwrap();
+    let updated = input.after.find("depot + code").unwrap();
+    assert_eq!(old.bytes, declaration..declaration + "prefix".len());
+    assert_eq!(new.bytes, renamed..renamed + "depot".len());
+    assert_eq!(old_use.bytes, reference..reference + "prefix".len());
+    assert_eq!(new_use.bytes, updated..updated + "depot".len());
 }
 
 #[tokio::test]

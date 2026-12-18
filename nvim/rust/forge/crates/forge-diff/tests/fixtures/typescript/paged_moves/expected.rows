@@ -6,13 +6,14 @@
 - 33 +     {+risk: DispatchRisk+}
 - 34 +     {+grams: number+}
 - 49 +   {+warehouseActivity: WarehouseActivity[]+}
-- 50 + {+}+}
+43 50 = }
 - 51 +
 - 52 + {+/** Parcel scans used to compare activity across warehouses. */+}
 - 53 + {+export type WarehouseActivity = {+}
 - 54 +   {+warehouse: string+}
 - 55 +   {+dispatched: number+}
 - 56 +   {+delivered: number+}
+- 57 + {+}+}
 129 83 =   /** Summarize lifecycle events for the network by their recorded UTC day. */
 130 84 =   private ledger(window: ReportWindow, journal: OrderJournal): LedgerDay[] {
 131 85 =     const ledger = new Map<string, LedgerDay>()

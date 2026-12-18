@@ -22,11 +22,11 @@
 172 176 =     if (events.length === 0) {
 - 177 =       return structuredClone(latest)
 - 178 =     }
-- 180 +     {+const snapshot = this.publish(order, events)+}
+- 180 ~     {+const snapshot = +}this.publish(order, events)
 174 181 =     if (order.state === "dispatched") {
 - 182 =       this.yard.finish(id, "consume")
 - 183 =     }
-175 184 ~     return [-this.publish(order, events)-]{+snapshot+}
+175 184 ~     return {+snapshot+}
 196 205 =       events.push({
 - 206 =         orderId: id,
 - 207 =         occurredAt: now,

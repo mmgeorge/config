@@ -1,3 +1,4 @@
+use forge_diff::comparison::Relationship;
 use forge_diff::edit::{EditDirection, EditSelection};
 use forge_diff::source::PairId;
 use forge_diff::test_support::{fixture, standalone};
@@ -18,4 +19,19 @@ async fn span_overload() {
         selected.apply().unwrap().after().text(),
         input.before.replace("meter.add(batch)", "meter.ingest(batch)")
     );
+
+    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+        panic!("expected one rename of the span overload")
+    };
+    let [(old_use, new_use)] = uses.as_ref() else {
+        panic!("expected exactly one use of the span overload")
+    };
+    let declaration = input.before.find("add(std::span").unwrap();
+    let reference = input.before.find("add(batch)").unwrap();
+    let renamed = input.after.find("ingest(std::span").unwrap();
+    let updated = input.after.find("ingest(batch)").unwrap();
+    assert_eq!(old.bytes, declaration..declaration + "add".len());
+    assert_eq!(new.bytes, renamed..renamed + "ingest".len());
+    assert_eq!(old_use.bytes, reference..reference + "add".len());
+    assert_eq!(new_use.bytes, updated..updated + "ingest".len());
 }

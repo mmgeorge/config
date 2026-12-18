@@ -1,6 +1,6 @@
 use forge_diff::test_support::{fixture, standalone};
 use forge_diff::source::PairId;
-use forge_diff::comparison::Span;
+use forge_diff::comparison::{Relationship, Span};
 
 #[tokio::test]
 async fn nameref() {
@@ -16,4 +16,19 @@ async fn nameref() {
     let caller = input.after.find("declare -a stations").unwrap();
     assert!(diff.spans().iter().any(|span| matches!(span, Span::Retained(_, new)
         if new.bytes.contains(&caller) && new.bytes.end == input.after.len())));
+
+    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+        panic!("expected one rename of the append_station nameref")
+    };
+    let [(old_use, new_use)] = uses.as_ref() else {
+        panic!("expected exactly one use of the append_station nameref")
+    };
+    let declaration = input.before.find("local -n output").unwrap() + "local -n ".len();
+    let reference = input.before.find("output+=").unwrap();
+    let renamed = input.after.find("local -n roster").unwrap() + "local -n ".len();
+    let updated = input.after.find("roster+=").unwrap();
+    assert_eq!(old.bytes, declaration..declaration + "output".len());
+    assert_eq!(new.bytes, renamed..renamed + "roster".len());
+    assert_eq!(old_use.bytes, reference..reference + "output".len());
+    assert_eq!(new_use.bytes, updated..updated + "roster".len());
 }
