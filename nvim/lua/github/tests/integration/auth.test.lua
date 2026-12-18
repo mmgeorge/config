@@ -46,6 +46,23 @@ T["refresh requests only missing scopes and updates the host in place"] = functi
   eq(vim.api.nvim_buf_is_valid(job.buffer), false)
 end
 
+T["status icons use the shared palette without coloring host names"] = function()
+  local palette = require("theme.palette")
+  local job = open({
+    ["ash.example"] = { { state = "success", scopes = "repo, read:org, read:project" } },
+    ["birch.example"] = { { state = "success", scopes = "repo" } },
+    ["cedar.example"] = { { state = "error" } },
+  })
+  local namespace = vim.api.nvim_get_namespaces().GithubAuth
+  local marks = vim.api.nvim_buf_get_extmarks(job.buffer, namespace, 0, -1, { details = true })
+  for i, color in ipairs({ palette.green, palette.yellow, palette.red }) do
+    local mark = marks[i]
+    local icon = vim.api.nvim_buf_get_text(job.buffer, mark[2], mark[3], mark[2], mark[4].end_col, {})
+    eq(icon[1], ({ "✓", "!", "✗" })[i])
+    eq(vim.api.nvim_get_hl(0, { name = mark[4].hl_group }).fg, tonumber(color:sub(2), 16))
+  end
+end
+
 T["add host starts browser login with all required permissions"] = function()
   stub(vim.ui, "input", function(_, callback) callback("garden.example") end)
   local job = open(vim.empty_dict())

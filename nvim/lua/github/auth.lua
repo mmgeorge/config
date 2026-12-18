@@ -7,6 +7,13 @@ local required = { "repo", "read:org", "read:project" }
 local permissions = table.concat(required, ", ")
 local keys = { action = "<CR>", check = "r", close = "q", cancel = "<Esc>" }
 
+local function highlight_icons()
+  local palette = require("theme.palette")
+  api.nvim_set_hl(0, "GithubAuthReady", { fg = palette.green })
+  api.nvim_set_hl(0, "GithubAuthMissing", { fg = palette.yellow })
+  api.nvim_set_hl(0, "GithubAuthFailed", { fg = palette.red })
+end
+
 local function fail(message)
   vim.notify(message, vim.log.levels.ERROR, { title = "GitHub Authentication" })
 end
@@ -29,13 +36,13 @@ end
 ---@param entry GithubAuthEntry
 local function host_row(host, entry)
   local missing = missing_permissions(entry)
-  local icon, color, action, detail = "✓", "DiagnosticOk", "Refresh permissions", "Granted: " .. permissions
+  local icon, color, action, detail = "✓", "GithubAuthReady", "Refresh permissions", "Granted: " .. permissions
   if entry.state ~= "success" then
-    icon, color, action = "✗", "DiagnosticError", "Sign in"
+    icon, color, action = "✗", "GithubAuthFailed", "Sign in"
     detail = "Not authenticated. Required: " .. permissions
     missing = required
   elseif #missing > 0 then
-    icon, color = "!", "DiagnosticWarn"
+    icon, color = "!", "GithubAuthMissing"
     detail = (entry.scopes and "Missing: " or "Cannot verify: ") .. table.concat(missing, ", ")
   end
   local source = entry.tokenSource or ""
@@ -78,6 +85,7 @@ end
 
 function M.open()
   if vim.fn.executable("gh") ~= 1 then return fail("GitHub CLI (gh) is not installed") end
+  highlight_icons()
   local width = math.min(72, vim.o.columns - 4)
   local buffer, window = popup.open({
     title = "GitHub Authentication", filetype = "GithubAuth", cursorline = true, width = width, height = 4,
