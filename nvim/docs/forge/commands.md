@@ -369,7 +369,8 @@ One warning shows up to four unpushed commits with short IDs and subjects,
 then `...and N more`. It lists local changes, whether the branch will be
 deleted, and any WezTerm switch. Confirming removal of the current
 checkout switches to another worktree from the same repository already open
-in WezTerm. If none is open, Forge leaves the checkout intact.
+in WezTerm. Forge moves the invoking Neovim pane there so it can finish
+the removal. If none is open, Forge leaves the checkout intact.
 Forge checks locally known remote branches without fetching.
 
 Confirming worktree removal discards local files even if the preview lists
@@ -446,8 +447,11 @@ files and workspaces untouched. `J` asks once even for a clean checkout.
 Review the listed paths and press `y` to remove just the worktree, `b` to
 also delete its local branch, or `n` to cancel. Detached worktrees have no
 branch to delete. Git also removes ignored files in the directory.
-Save any editor buffers first. Forge cannot see unsaved edits in other editors
-and leaves WezTerm panes open.
+Save any editor buffers first. After confirmation, Forge closes the matching
+WezTerm workspace before asking Git to remove the checkout. This stops jobs
+and can discard unsaved edits in other panes. Closing panes requires the
+WezTerm CLI. If Forge cannot verify or close the workspace, it leaves the
+checkout intact. If Git then refuses removal, closed panes stay closed.
 
 On opening, Forge selects the checkout's Neovim pane, opens an editor
 tab if needed, or creates a workspace named `repo:branch`. Detached workspaces

@@ -3365,7 +3365,7 @@ local function linked_status_worktree()
   return root
 end
 
-local function worktree_picker()
+local function worktree_picker(use_terminal)
   vim.o.columns, vim.o.lines = 150, 46
   local timers = dofile("nvim/lua/forge/tests/support/deferred.lua").install({ 100 })
   local directory = temp.directory("picker-state")
@@ -3378,6 +3378,12 @@ local function worktree_picker()
   local terminal = require("forge.views.status.worktree_terminal")
   stub(terminal, "check", function() end)
   stub(terminal, "workspaces", function(done) flow.workspaces = done end)
+  if not use_terminal then
+    stub(terminal, "close_workspace", function(_, _, _, done)
+      flow.closing = done
+      if not flow.hold_close then done() end
+    end)
+  end
   local github = require("forge.integrations.gh")
   stub(github, "open_pulls_async", function(_, done)
     flow.lookups = (flow.lookups or 0) + 1
@@ -3532,6 +3538,7 @@ end
 
 T["checked out branch deletion waits for worktree removal"] = function()
   local flow = worktree_picker()
+  flow.hold_close = true
   require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
   flow.request():reply(flow.repository)
   local list = require("forge.views.picker")._state_for_test().buf
@@ -3551,6 +3558,9 @@ T["checked out branch deletion waits for worktree removal"] = function()
   eq(text:find("Pushed tip", 1, true) ~= nil, true)
   eq(text:find(flow.repository.checkouts[1].path, 1, true) ~= nil, true)
   keymap.invoke("y")
+  assert(flow.closing, "branch deletion skipped workspace closure")
+  eq(flow.host.requests[#flow.host.requests].spec.params.confirmation, nil)
+  flow.closing()
   local removal = flow.request()
   eq(removal.spec.params.operation, "worktree_remove")
   eq(removal.spec.params.confirmation, preview.confirmation)
@@ -3718,13 +3728,74 @@ T["pull pulses immediately and stops before showing a dismissible failure"] = fu
   eq(vim.api.nvim_get_current_buf(), list)
 end
 
-T["current checkout switches to another open worktree only after removal"] = function()
+local function removal_workspace()
+  local flow = worktree_picker(true)
+  flow.panes = {
+    { pane_id = 10, window_id = 1, workspace = "ferrous:main", cwd = "file:///ferrous/main" },
+    { pane_id = 11, window_id = 1, workspace = "ferrous:main", cwd = "file:///ferrous/main/src" },
+    { pane_id = 20, window_id = 2, workspace = "ferrous:detached:team/previous", cwd = "file:///ferrous/team/previous" },
+  }
+  flow.commands = {}
+  stub(vim, "env", { WEZTERM_PANE = "20" })
+  stub(vim.fn, "executable", function() return 1 end)
+  stub(vim.api, "nvim_ui_send", nil)
+  stub(vim, "system", function(args, _, done)
+    local action = args[4]
+    if action == "list" then
+      done({ code = 0, signal = 0, stdout = vim.json.encode(flow.panes) })
+      return
+    end
+    flow.commands[#flow.commands + 1] = action .. ":" .. args[6]
+    if action == "move-pane-to-new-tab" then
+      flow.panes[1].window_id, flow.panes[1].workspace = tonumber(args[8]), flow.panes[3].workspace
+    elseif action == "kill-pane" then
+      flow.panes = vim.tbl_filter(function(pane) return pane.pane_id ~= tonumber(args[6]) end, flow.panes)
+    end
+    done({ code = 0, signal = 0, stdout = "" })
+  end)
+  return flow
+end
+
+T["current checkout moves the editor out and closes the old workspace before Git"] = function()
+  local flow = removal_workspace()
+  vim.env.WEZTERM_PANE = "10"
+  flow.repository.source = flow.repository.checkouts[1].path
+  flow.open()
+  keymap.invoke("J")
+  flow.request():reply(mock_client.recording("worktree-confirm.json"))
+  eq(flow.commands, {})
+  keymap.invoke("y")
+  local removal = flow.request()
+  eq(flow.commands, { "activate-pane:20", "move-pane-to-new-tab:10", "activate-pane:20", "kill-pane:11" })
+  eq(flow.panes[1].workspace, flow.panes[2].workspace)
+  eq(removal.spec.params.source, flow.repository.checkouts[2].path)
+end
+
+T["a conflicting pane in the same workspace stops both closure and deletion"] = function()
+  local flow = removal_workspace()
+  flow.panes[2].cwd = "file:///another/ferrous/main"
+  local errors = notify.capture({ notifications = true })
+  local list = flow.open()
+  keymap.invoke("J")
+  flow.request():reply(mock_client.recording("worktree-confirm.json"))
+  local before = #flow.host.requests
+  keymap.invoke("y")
+  wait_until(function() return table.concat(errors:messages()):find("Cannot verify WezTerm workspace", 1, true) end,
+    "missing workspace warning")
+  eq(flow.commands, {})
+  for i = before + 1, #flow.host.requests do
+    assert(flow.host.requests[i].spec.params.operation ~= "worktree_remove")
+  end
+  assert(buffer.find_row(list, "aaaaaaa"))
+end
+
+T["current checkout waits for workspace closure before removal"] = function()
   local flow = worktree_picker()
+  flow.hold_close = true
   local other = flow.repository.checkouts[2]
   flow.repository.source = flow.repository.checkouts[1].path
-  local switched = false
   stub(require("forge.views.status.worktree_terminal"), "alternative", function(_, _, done)
-    done(other, function() switched = true end)
+    done(other, { pane_id = 12, window_id = 3, workspace = "ferrous:detached:team/previous" })
   end)
   flow.open()
   keymap.invoke("J")
@@ -3732,15 +3803,16 @@ T["current checkout switches to another open worktree only after removal"] = fun
   assert(buffer.find_row(0, "This will delete your current worktree."))
   eq(buffer.find_row(0, "Untracked  local") ~= nil, true)
   keymap.invoke("n")
-  eq(switched, false)
+  eq(flow.closing, nil)
   keymap.invoke("J")
   flow.request():reply(mock_client.recording("worktree-confirm.json"))
   keymap.invoke("y")
+  assert(flow.closing, "current checkout skipped workspace closure")
+  eq(flow.host.requests[#flow.host.requests].spec.params.confirmation, nil)
+  flow.closing()
   local removal = flow.request()
   eq(removal.spec.params.source, other.path)
-  eq(switched, false)
   removal:reply(mock_client.recording("worktree-removed.json"))
-  eq(switched, true)
   eq(require("forge.views.picker").is_open(), false)
 end
 
@@ -4005,6 +4077,7 @@ end
 
 T["worktree deletion shows all changes and sends consent only on yes"] = function()
   local flow = worktree_picker()
+  flow.hold_close = true
   local list = flow.open()
   local preview = mock_client.recording("worktree-confirm.json")
   keymap.invoke("/")
@@ -4016,12 +4089,16 @@ T["worktree deletion shows all changes and sends consent only on yes"] = functio
   flow.workspaces(function(_, checkout) return checkout.branch == "main" end)
   for _, change in ipairs(preview.changes) do eq(buffer.find_row(0, change) ~= nil, true) end
   keymap.invoke("n")
+  eq(flow.closing, nil)
   eq(vim.iter(flow.host.requests):filter(function(item)
     return item.spec.params.operation == "worktree_remove"
   end):totable(), { request })
   keymap.invoke("J", { window = flow.active.win })
   flow.request():reply(preview)
   keymap.invoke("y")
+  assert(flow.closing, "worktree deletion skipped workspace closure")
+  eq(flow.host.requests[#flow.host.requests].spec.params.confirmation, nil)
+  flow.closing()
   local confirmed = flow.request()
   eq(confirmed.spec.params.confirmation, preview.confirmation)
   eq(confirmed.spec.params.checkout, flow.repository.checkouts[1])

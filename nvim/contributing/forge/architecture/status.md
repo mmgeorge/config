@@ -54,6 +54,8 @@ The picker compares the highlighted checkout path with the source checkout, inde
 
 The standalone [WezTerm module](../../../../wezterm/forge_worktree.lua) enables native mux access for new panes and owns pane discovery, launch and focus. Older panes use the CLI.
 
+After confirmation, both pickers check live pane directories before closing a worktree workspace. For the current checkout, Forge moves the invoking pane into another open workspace so the editor can complete the Git request. The editor closes the remaining panes by ID through the WezTerm CLI and verifies that the workspace is gone before submitting the confirmed removal. An ambiguous workspace or a failed close stops deletion. A failed Git operation cannot restore closed panes.
+
 In panes configured for the native mux, Neovim sends a random request identifier through the terminal. The WezTerm handler reads and consumes a private request file scoped to the sending pane before taking action. It returns the result by rename so Neovim never reads a partial response. Focus moves on spawn, but Neovim keeps the launch pending until the destination acknowledges startup or the request fails. A failed launch can leave the new pane focused.
 
 ## Diff questions

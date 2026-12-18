@@ -150,6 +150,9 @@ local function confirm_delete(name, checkout, alternative, changes, deleting_bra
         highlights[#lines] = "DiagnosticError"
       end
     end
+    lines[#lines + 1] = "  Forge will close the worktree's WezTerm workspace first."
+    if alternative then lines[#lines + 1] = "  Your editor pane moves to the other workspace." end
+    lines[#lines + 1] = "  Other panes will stop. Save unsaved edits before continuing."
     lines[#lines + 1] = "  Local changes and ignored files will be discarded."
   end
   if #changes > 0 then
@@ -162,17 +165,17 @@ local function confirm_delete(name, checkout, alternative, changes, deleting_bra
   })
 end
 
-local function remove(repository, entry, alive, begin, finish, confirmation, branch, alternative, switch)
+local function remove(repository, entry, alive, begin, finish, confirmation, branch, alternative, destination)
   local checkout = entry.checkout
   if checkout.path == repository.source and not alternative then
-    terminal.alternative(repository, checkout, function(other, activate, failure)
+    terminal.alternative(repository, checkout, function(other, pane, failure)
       if not alive() then return end
       if not other then
         finish()
         notifications.warn(failure, "ForgeStatus")
         return
       end
-      remove(repository, entry, alive, begin, finish, nil, branch, other, activate)
+      remove(repository, entry, alive, begin, finish, nil, branch, other, pane)
     end)
     return
   end
@@ -185,11 +188,7 @@ local function remove(repository, entry, alive, begin, finish, confirmation, bra
       end
     end
   end
-  if confirmation then begin() end
-  rpc.repository_status_context({
-    operation = "worktree_remove", root = repository.root, source = alternative and alternative.path or repository.source,
-    checkout = checkout, confirmation = confirmation,
-  }, function(result, failure)
+  local function receive(result, failure)
     if not result then
       finish()
       notifications.error(failure or "Missing worktree removal result", "ForgeStatus")
@@ -208,7 +207,6 @@ local function remove(repository, entry, alive, begin, finish, confirmation, bra
         if cwd == entry.checkout.path or vim.startswith(cwd, entry.checkout.path .. "/") or cwd == "" then
           vim.api.nvim_set_current_dir(alternative.path)
         end
-        switch()
       end
       if branch then delete_branch(repository, branch, finish) else finish() end
       return
@@ -226,7 +224,7 @@ local function remove(repository, entry, alive, begin, finish, confirmation, bra
           notifications.error("Checkout changed. Review it again before deleting.", "ForgeStatus")
           return
         end
-        remove(repository, entry, alive, begin, finish, result.confirmation, selected, alternative, switch)
+        remove(repository, entry, alive, begin, finish, result.confirmation, selected, alternative, destination)
       end
     end
     confirm_delete(checkout.branch, checkout, alternative, result.changes, branch ~= nil, function(both)
@@ -238,7 +236,21 @@ local function remove(repository, entry, alive, begin, finish, confirmation, bra
         proceed(branch)
       end
     end, finish)
-  end)
+  end
+  local function submit(failure)
+    if failure then
+      finish()
+      notifications.error("Worktree not removed: " .. failure, "ForgeStatus")
+      return
+    end
+    rpc.repository_status_context({
+      operation = "worktree_remove", root = repository.root, source = alternative and alternative.path or repository.source,
+      checkout = checkout, confirmation = confirmation,
+    }, receive)
+  end
+  if not confirmation then submit() return end
+  begin()
+  terminal.close_workspace(repository.root, checkout, destination, submit)
 end
 
 ---@param repository ForgeWorktreeList

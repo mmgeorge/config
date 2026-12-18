@@ -293,27 +293,127 @@ end
 
 ---@param repository ForgeWorktreeList
 ---@param target ForgeCheckout
----@param done fun(checkout?:ForgeCheckout, switch?:fun(), failure?:string)
+---@param done fun(checkout?:ForgeCheckout, destination?:ForgeWorktreePane, failure?:string)
 function M.alternative(repository, target, done)
   list(function(panes, failure)
     if not panes then done(nil, nil, failure) return end
+    local invoking
+    for _, pane in ipairs(panes) do
+      if pane.pane_id == tonumber(vim.env.WEZTERM_PANE) then invoking = pane.workspace end
+    end
     for _, checkout in ipairs(repository.checkouts) do
       if checkout.path ~= target.path and not vim.startswith(checkout.path, target.path .. "/") then
         local editor, window = existing(panes, repository.root, checkout)
         for _, pane in ipairs(panes) do
-          if pane.pane_id ~= tonumber(vim.env.WEZTERM_PANE) and (pane.pane_id == editor
+          if pane.workspace ~= invoking and (pane.pane_id == editor
             or (not editor and pane.window_id == window and pane.workspace == workspace_name(repository.root, checkout))) then
-            done(checkout, function()
-              activate(pane.pane_id, function(reason)
-                if reason then require("forge.infra.notifications").error(reason, "ForgeStatus") end
-              end)
-            end)
+            done(checkout, pane)
             return
           end
         end
       end
     end
     done(nil, nil, "Open another worktree from this repository in WezTerm before removing this one.")
+  end)
+end
+
+-- Opening can fall back to a workspace name. Closing panes needs positive path evidence.
+local function removal_targets(panes, root, checkout)
+  local name, prefix = workspace_name(root, checkout)
+  local path = identity(checkout.path)
+  local targets, conflicts = {}, {}
+  for _, pane in ipairs(panes) do
+    local workspace, directory = pane.workspace, pane.directory
+    if vim.startswith(workspace, prefix) then
+      local known = launched[pane.pane_id]
+      if directory == path or (directory and vim.startswith(directory, path .. "/")) then
+        if workspace == name or directory == path then targets[workspace] = true end
+      elseif directory or (type(pane.cwd) == "string" and pane.cwd ~= "") then
+        conflicts[workspace] = true
+      elseif known and known.path == path and vim.uv.kill(known.pid, 0) == 0 then
+        targets[workspace] = true
+      end
+    end
+  end
+  for _, pane in ipairs(panes) do
+    local workspace = pane.workspace
+    if (workspace == name or targets[workspace]) and (not targets[workspace] or conflicts[workspace]) then
+      return nil, "Cannot verify WezTerm workspace " .. workspace .. " belongs to " .. checkout.path
+    end
+  end
+  return targets
+end
+
+---Keep the invoking editor alive to finish the confirmed write from the surviving workspace.
+---@param root string
+---@param checkout ForgeCheckout
+---@param destination ForgeWorktreePane?
+---@param done fun(failure?:string)
+function M.close_workspace(root, checkout, destination, done)
+  local source = tonumber(vim.env.WEZTERM_PANE)
+  list(function(panes, failure)
+    if not panes then done(failure) return end
+    local targets, conflict = removal_targets(panes, root, checkout)
+    if not targets then done(conflict) return end
+    local move, found = false, false
+    local pending = {}
+    for _, pane in ipairs(panes) do
+      if destination and pane.pane_id == destination.pane_id and pane.window_id == destination.window_id
+        and pane.workspace == destination.workspace and pane.directory == destination.directory then found = true end
+      if targets[pane.workspace] then
+        if pane.pane_id == source then move = true
+        else pending[pane.pane_id] = pane.workspace end
+      end
+    end
+    if destination and (not found or targets[destination.workspace]) then
+      done("The destination workspace changed. Reopen the picker.")
+      return
+    end
+    if move and not destination then done("Cannot close the invoking workspace without a destination.") return end
+    if not next(targets) and not destination then done() return end
+    if vim.fn.executable("wezterm") ~= 1 then done("Cannot find the WezTerm CLI on PATH.") return end
+
+    local deadline = vim.uv.now() + 5000
+    local function check_closed()
+      list(function(current, reason)
+        if not current then done(reason) return end
+        local remaining = false
+        for _, pane in ipairs(current) do
+          if targets[pane.workspace] then
+            if pending[pane.pane_id] ~= pane.workspace then
+              done("WezTerm workspace changed during closure: " .. pane.workspace)
+              return
+            end
+            remaining = true
+          end
+        end
+        if not remaining then done() return end
+        if vim.uv.now() >= deadline then done("WezTerm did not close the worktree workspace.") return end
+        vim.defer_fn(check_closed, 50)
+      end)
+    end
+    local function close_panes(message)
+      if message then done(message) return end
+      local ids = vim.tbl_keys(pending)
+      local function close_next(_, reason)
+        if reason then done(reason) return end
+        local id = table.remove(ids)
+        if not id then check_closed() return end
+        command({ "kill-pane", "--pane-id", tostring(id) }, close_next)
+      end
+      close_next()
+    end
+    if not destination then close_panes() return end
+    activate(destination.pane_id, function(reason)
+      if reason or not move then close_panes(reason) return end
+      command({ "move-pane-to-new-tab", "--pane-id", tostring(source), "--window-id", tostring(destination.window_id) },
+        function(_, error_message)
+          if error_message then done(error_message) return end
+          command({ "activate-pane", "--pane-id", tostring(destination.pane_id) }, function(_, diagnostic)
+            close_panes(diagnostic)
+          end)
+        end)
+    end)
   end)
 end
 
