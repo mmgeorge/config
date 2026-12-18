@@ -3711,9 +3711,9 @@ T["merged checkout lookup follows GitHub pages until the original PR head matche
     requests[#requests + 1] = command
     local first = #requests == 1
     local page = { nodes = { { headRefOid = first and string.rep("b", 40) or flow.tips.main,
-      state = first and "CLOSED" or "MERGED", title = first and "New beds" or "Grow herbs" } },
+      state = first and "CLOSED" or "MERGED", title = first and "New beds" or "Grow herbs", number = 7 } },
       pageInfo = { hasNextPage = true, endCursor = first and "next" or "unused" } }
-    reply({ code = 0, stdout = vim.json.encode({ data = { repository = { branch1 = page } } }) })
+    reply({ code = 0, stdout = vim.json.encode({ data = { repository = { nameWithOwner = "sample/garden", branch1 = page } } }) })
   end })
   lookup(flow.repository.source, flow.tips, flow.history)
   eq(#requests, 2)
@@ -4001,6 +4001,29 @@ T["workspace discovery before Git shows the current checkout first without a pre
   isolation.drain_scheduled_work()
   eq(worktree_preview_window(), nil)
   flow.host:expect_no_request(require("forge.rpc").repository_status_document)
+end
+
+T["G previews a worktree PR without changing the Enter destination"] = function()
+  local flow = worktree_picker()
+  local github = require("forge.rpc").github
+  flow.host:defer(github.review_document_open)
+  flow.host:respond(github.review_document_close, {})
+  local list = flow.open()
+  isolation.drain_scheduled_work()
+  flow.lookup({ { number = 7, title = "Grow herbs", repo = "sample/garden", headRefName = "main",
+    headRefOid = flow.repository.checkouts[1].commit } })
+  keymap.invoke("G")
+  local preview = flow.host:take(github.review_document_open)
+  eq(preview.spec.params.repository.name, "garden")
+  eq(preview.spec.params.number, 7)
+  eq(vim.api.nvim_get_current_buf(), list)
+  keymap.invoke("<CR>")
+  local request = flow.request()
+  eq(request.spec.params.operation, "worktree_verify")
+  eq(request.spec.params.checkout, flow.repository.checkouts[1])
+  preview:reply({ document = "late-garden" })
+  isolation.drain_scheduled_work()
+  flow.host:expect_no_request(github.review_document_header_load)
 end
 
 T["opening awaits checkout verification even when a fresh pane lookup finishes first"] = function()

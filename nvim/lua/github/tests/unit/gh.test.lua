@@ -13,6 +13,8 @@ T["PR statuses survive reordered search results and partial GraphQL failures"] =
   gh.set_backend({ system_async = function(_, input, callback)
     replies[#replies + 1] = callback
     local query = vim.json.decode(assert(input)).query
+    eq(query:find("reviewDecision", 1, true), nil)
+    eq(query:find("messageHeadline", 1, true), nil)
     eq(query:find(vim.json.encode(first), 1, true) ~= nil, true)
     eq(query:find(vim.json.encode(second), 1, true) ~= nil, true)
   end })
@@ -21,11 +23,11 @@ T["PR statuses survive reordered search results and partial GraphQL failures"] =
   gh.pr_status_async(nil, items, function(result, message) statuses, failure = result, message end)
   eq(#replies, 1)
   items[1], items[2] = items[2], items[1]
-  local commit = { statusCheckRollup = { state = "FAILURE" } }
-  local approved = { reviewDecision = "APPROVED", commits = { nodes = { { commit = commit } } } }
-  local response = { data = { pr1 = approved, pr2 = vim.NIL }, errors = { { message = "Access denied" } } }
+  local commit = { oid = "123456789", statusCheckRollup = { state = "FAILURE" } }
+  local pull = { headRefName = "orchard", isCrossRepository = true, commits = { nodes = { { commit = commit } } } }
+  local response = { data = { pr1 = pull, pr2 = vim.NIL }, errors = { { message = "Access denied" } } }
   replies[1]({ code = 1, stdout = vim.json.encode(response), stderr = "", output = "" })
-  eq(statuses, { [first] = { review = "Approved", ci = "Failed" } })
+  eq(statuses, { [first] = { ci = "failed", commit = "123456789", branch = "orchard", fork = true } })
   eq(failure, "Access denied")
 end
 

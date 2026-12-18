@@ -376,28 +376,55 @@ local function choose_base(repository, prefix, window, alive)
   end)
 end
 
+local function open_branch(repository, base, settings, alive)
+  local name = base.reference:match("^refs/heads/(.+)$")
+  if name then
+    for _, checkout in ipairs(repository.checkouts) do
+      if checkout.branch == name then
+        verify(repository, checkout, open)
+        return
+      end
+    end
+  end
+  local branch = name or base.reference:match("^refs/remotes/[^/]+/(.+)$")
+  if not branch then notifications.error("Invalid remote branch: " .. base.reference, "ForgeStatus") return end
+  terminal.preflight(function(failure)
+    if failure then notifications.error(failure, "ForgeStatus") return end
+    if alive() then create(repository, base, branch, settings, name and "local" or "remote") end
+  end)
+end
+
 local function choose_branch(repository, window, alive)
   local settings = settings_for(repository.root, repository.worktree)
   if not settings then return end
   branch_picker(repository, window, alive, nil, "Worktree from branch", function(result)
-      picker.close(false)
-      if not alive() then return end
-      local base = result.option.value
-      local name = base.reference:match("^refs/heads/(.+)$")
-      if name then
-        for _, checkout in ipairs(repository.checkouts) do
-          if checkout.branch == name then
-            verify(repository, checkout, open)
-            return
-          end
-        end
+    picker.close(false)
+    if alive() then open_branch(repository, result.option.value, settings, alive) end
+  end)
+end
+
+---Open a verified PR branch through the same checkout and setup flow as the branch picker.
+---@param workspace string
+---@param base ForgeWorktreeBase
+function M.open_branch(workspace, base)
+  if not available() then return end
+  local window, buffer = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  local function alive()
+    return vim.api.nvim_get_current_win() == window and vim.api.nvim_get_current_buf() == buffer
+  end
+  rpc.repository_status_context({ operation = "worktree_branches", workspace = workspace }, function(repository, failure)
+    if not alive() then return end
+    if not repository then notifications.error(failure or "Missing worktree list", "ForgeStatus") return end
+    ---@cast repository ForgeWorktreeList
+    local settings = settings_for(repository.root, repository.worktree)
+    if not settings then return end
+    for _, candidate in ipairs(repository.bases) do
+      if candidate.reference == base.reference and candidate.commit == base.commit then
+        open_branch(repository, candidate, settings, alive)
+        return
       end
-      local branch = name or base.reference:match("^refs/remotes/[^/]+/(.+)$")
-      if not branch then notifications.error("Invalid remote branch: " .. base.reference, "ForgeStatus") return end
-      terminal.preflight(function(failure)
-        if failure then notifications.error(failure, "ForgeStatus") return end
-        if alive() then create(repository, base, branch, settings, name and "local" or "remote") end
-      end)
+    end
+    notifications.error("PR branch changed. Reopen the picker.", "ForgeStatus")
   end)
 end
 

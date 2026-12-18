@@ -22,6 +22,10 @@ The host saves each page and its cursor together so an interrupted initial sync 
 
 The repository issue picker reads synchronized data. Review requests and the user's open pull requests use the editor's asynchronous `gh` adapter. Selection opens a read-only preview using the issue or [review document](pull-request-review.md#review-documents) renderer. A new selection supersedes outstanding replies without replacing unsaved editor state.
 
+Each PR tab loads its search results before requesting the latest commits and CI results in a single GraphQL query. The picker matches replies by PR URL so pinning a row or switching repositories cannot attach a result to another PR with the same number.
+
+The picker matches Git remotes to the PR's base repository before reading local branches. A branch can exist without a worktree, so the download indicator uses local refs rather than open panes. Pulls share the worktree picker's fast-forward checks. Opening a branch passes its full ref and tip to the worktree service for verification before checkout or WezTerm launch.
+
 ## Issue details and metadata
 
 The host owns the issue snapshot, published comments and saved field baselines. Neovim projects them into an editable document with a [metadata sidebar](../../../lua/github/sidebar.lua). Issues and pull requests share field pickers and comment rendering. Rendered Markdown retains source positions so links and edits address the original text even when lines wrap.

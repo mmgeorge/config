@@ -54,6 +54,8 @@ The pickers share an open PR lookup for local and remote rows. They also batch c
 
 The picker compares the highlighted checkout path with the source checkout, independent of which WezTerm workspaces are active. Selecting the source closes any preview and leaves the editor visible without opening another Status document. A late reply for a previous selection releases its document without covering the editor.
 
+The optional PR preview uses the repository and PR number from the matching GitHub result. It replaces the Status preview for that row without changing the checkout that the picker opens.
+
 The standalone [WezTerm module](../../../../wezterm/forge_worktree.lua) enables native mux access for new panes and owns pane discovery, launch and focus. Older panes use the CLI.
 
 After confirmation, both pickers check live pane directories before closing a worktree workspace. For the current checkout, Forge moves the invoking pane into another open workspace so the editor can complete the Git request. The editor closes the remaining panes by ID through the WezTerm CLI and verifies that the workspace is gone before submitting the confirmed removal. An ambiguous workspace or a failed close stops deletion. A failed Git operation cannot restore closed panes.

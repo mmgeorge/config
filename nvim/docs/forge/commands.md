@@ -447,7 +447,8 @@ Use these keys in the worktree picker.
 | `A` | Archive the checkout or restore it from the archived list. |
 | `Ctrl-a` | Switch between the regular and archived lists. |
 | `J` | Review removal of the selected worktree and optionally its local branch. |
-| `Enter` | Open the selected checkout. |
+| `G` | Toggle the selected checkout's PR Overview preview. Moving to another checkout restores the usual preview. |
+| `Enter` | Open the selected checkout, even while previewing its PR. |
 
 Forge remembers pins and archives locally by checkout path. Archiving leaves
 files and workspaces untouched. `J` asks once even for a clean checkout.
@@ -733,11 +734,31 @@ to return to the original buffer.
 | `onr` | `:GithubReview` | Open PRs requesting your review across repositories |
 | `onp` | `:GithubPR` | Your open PRs in the current repository |
 
-In issues and review requests, `Tab` switches between the repository and **All**. For issues,
+In both PR pickers, `Tab` switches between **Current** and **All Repositories**.
+`onp` starts in **Current** and `onr` starts in **All Repositories**.
+**Author** follows **Activity** in **Current**. **All Repositories** inserts
+**Repository** between **Activity** and **Author**.
+In issues, `Tab` switches between the repository and **All**. For issues,
 **All** searches across repositories for open issues involving you. Press
 `/` to search the loaded rows. The lists show the most recent activity first
-within pinned and unpinned entries. Review decisions and CI results arrive
-separately on your PRs.
+within pinned and unpinned entries.
+
+The PR pickers show comment counts under **C**. **CI** shows a green `✓`
+for success, a red `✗` for failure and a pulsing yellow `◉` for pending
+checks. The column stays blank when there are no checks. **PR** marks open PRs with
+`` and drafts with ``. **HEAD** shows only the first seven characters
+of the latest commit ID. Search by PR number even though the list omits it.
+
+In `onp` and `onr`, `Enter` opens PR Overview. The first column shows ``
+when the branch exists locally, even without a worktree. A red `↓` means
+the local branch lacks the PR tip. Press `P` to fast-forward it. Forge
+refuses to overwrite local changes or merge divergent branches.
+
+Press `G` to open the branch in WezTerm. Forge reuses an existing checkout
+or creates one using the same setup and workspace settings as `wb`. It
+looks for a matching GitHub remote in the current directory and configured
+worktree roots. For a fork, Forge uses `pr/<number>-<head branch>` so it
+does not overwrite a same-named branch in the base repository.
 
 Press `p` to pin or unpin an entry, `A` to archive or restore it, and
 `Ctrl-a` to switch between the regular and archived lists. Forge remembers
@@ -867,7 +888,7 @@ one edit.
 
 ## Pull request review
 
-Selecting a PR from `onr` always opens PR Overview (`pr-<number>`), even if
+Selecting a PR from `onr` or `onp` opens PR Overview (`pr-<number>`), even if
 you previously reviewed that PR. Start Review (`<leader>r`) switches it to the
 diff and renames it `review-<number>`. The header shows the PR,
 base and head revisions, and the number of GitHub draft comments and replies.

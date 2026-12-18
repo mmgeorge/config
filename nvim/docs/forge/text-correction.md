@@ -39,7 +39,7 @@ Space, punctuation, Tab, and an inserted newline can complete a word. Pressing B
 
 Continuing to type, moving the cursor, leaving Insert mode, switching buffers, or submitting text invalidates a pending result. Paste, generated text, completion edits, macros, undo, and redo do not independently trigger correction. A later ordinary typed delimiter can evaluate the word you are currently completing.
 
-Standalone `im` becomes `I'm` in eligible prose, including mid-sentence.
+Forge changes standalone `im` to `I'm` and `ive` to `I've` in eligible prose, including mid-sentence.
 Negative contractions always receive their missing apostrophe: `cant`, `dont`,
 `wont`, `isnt`, `arent`, `wasnt`, `werent`, `doesnt`, `didnt`, `havent`, `hasnt`,
 `hadnt`, `couldnt`, `wouldnt`, `shouldnt`, `mustnt`, and `neednt`.

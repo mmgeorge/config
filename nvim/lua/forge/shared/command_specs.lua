@@ -258,6 +258,8 @@ M.view_specs = {
     { id = "delete_entry", label = "delete", desc = "Delete selected entry", modes = "n" },
     toggle_pin,
     { id = "pull_branch", label = "pull", desc = "Fast-forward selected local branch", modes = "n" },
+    { id = "pr_worktree", label = "worktree", desc = "Open or create the selected PR's worktree", modes = "n" },
+    { id = "preview_pr", label = "PR preview", desc = "Toggle the selected worktree's PR preview", modes = "n" },
     { id = "edit_prefixes", label = "filter edit", desc = "Edit saved branch prefixes", modes = "n" },
     { id = "toggle_prefixes", label = "filter toggle", desc = "Toggle saved branch filters", modes = "n" },
     { id = "toggle_read", label = "read/unread", desc = "Mark read on GitHub or unread locally", modes = "n" },

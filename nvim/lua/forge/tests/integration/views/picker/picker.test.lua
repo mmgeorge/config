@@ -1860,6 +1860,10 @@ local function github_picker()
   end
   stub(gh, "search_review_requests_async", list)
   stub(gh, "search_open_prs_async", list)
+  stub(gh, "pr_status_async", function() end)
+  stub(require("forge.git.git_provider"), "run_git_at_root_async", function(_, _, _, done)
+    done({ ok = true, stdout = "" })
+  end)
   return mock_client.new(), require("forge.rpc").github, first
 end
 
@@ -1913,7 +1917,6 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   projects:reply({ content_id = "pr-7", projects = issue_projects() })
   sections:reply({})
   host:take(github.review_document_render):reply(delivery)
-  host:take(github.review_document_close):reply({})
   wait_until(function() return buffer.find_row(preview, "Changes (1)") end, "PR sections did not appear")
   isolation.drain_scheduled_work()
   local metadata = assert(preview_buffer("Assignees", "ForgeGithubSidebarPreview"))
@@ -1935,10 +1938,71 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   eq(vim.bo[preview].modifiable, false)
   eq(vim.api.nvim_get_current_buf(), list)
   eq(buffer.find_row(list, "alice") ~= nil, true)
+  host:expect_no_request(github.review_document_close)
   keymap.invoke("q")
+  host:take(github.review_document_close):reply({})
   eq(vim.api.nvim_get_current_buf(), origin)
   eq(vim.api.nvim_buf_is_valid(preview), false)
   eq(vim.api.nvim_buf_is_valid(metadata), false)
+end
+
+local function pr_handoff(kind)
+  local host, github = github_picker()
+  local delivery = mock_client.recording("review-semantic.json").initial
+  stub(require("forge.text"), "attach", function() end)
+  stub(require("github.repo_cache"), "ensure_metadata", function() end)
+  stub(require("github.issue_index"), "ensure_repo", function() end)
+  stub(require("forge"), "open_pr_number", function() error("Refetched a picker PR") end)
+  host:respond(github.actor_get, { login = "viewer" })
+  host:respond(github.issue_document, { content_id = "pr-7", projects = {} })
+  host:respond(require("forge.rpc").review_thread_list, {})
+  host:defer(require("forge.rpc").markdown_source_style)
+  host:respond(github.review_document_view_set, vim.NIL)
+  host:defer(github.review_document_open)
+  host:respond(github.review_document_header_load, {})
+  host:defer(github.review_document_render)
+  host:defer(github.review_document_load)
+  host:respond(github.review_document_close, {})
+  require("github.pickers")[kind]()
+  host:take(github.review_document_open):reply({ document = delivery.snapshot.document, field = delivery.field })
+  return host, github, delivery
+end
+
+T["My PRs promotes the displayed Overview buffer synchronously"] = function()
+  local host, github, delivery = pr_handoff("prs")
+  host:take(github.review_document_render):reply({ snapshot = { document = delivery.snapshot.document,
+    revision = 0, block = vim.list_slice(delivery.snapshot.block, 1, 14) }, comment = {}, inline_anchor = {} })
+  host:take(github.review_document_load):reply({})
+  host:take(github.review_document_render):reply(delivery)
+  wait_until(function() return preview_buffer("Changes (1)") end, "Overview not ready")
+  local preview = preview_buffer("Changes (1)")
+  keymap.invoke("<CR>")
+  eq(vim.api.nvim_get_current_buf(), preview)
+  eq(vim.bo.buftype, "acwrite")
+  eq(vim.bo.readonly, false)
+  assert(vim.fn.maparg("or", "n") ~= "")
+  host:expect_no_request(github.review_document_close)
+  eq(#vim.tbl_filter(function(r) return r.spec.method == require("forge.rpc").method_name(github.review_document_open) end,
+    host.requests), 1)
+end
+
+T["Review requests keep the picker visible until the selected header arrives"] = function()
+  local host, github, delivery = pr_handoff("reviews")
+  local header = host:take(github.review_document_render)
+  local list = vim.api.nvim_get_current_buf()
+  keymap.invoke("<CR>")
+  eq(vim.api.nvim_get_current_buf(), list)
+  header:reply({ snapshot = { document = delivery.snapshot.document, revision = 0,
+    block = vim.list_slice(delivery.snapshot.block, 1, 14) }, comment = {}, inline_anchor = {} })
+  local sections = host:take(github.review_document_load)
+  eq(vim.bo.buftype, "acwrite")
+  assert(buffer.find_row(0, "Initial title"))
+  local editor = vim.api.nvim_get_current_buf()
+  sections:reply({})
+  host:take(github.review_document_render):reply(delivery)
+  wait_until(function() return buffer.find_row(editor, "Changes (1)") end, "Sections did not reach Overview")
+  eq(vim.api.nvim_get_current_buf(), editor)
+  host:expect_no_request(github.review_document_close)
 end
 
 local function subject_picker(item, preview)
@@ -3039,7 +3103,7 @@ T["GitHub issue picker rejects a stale document after changing selection"] = fun
   eq(preview_buffer("Stale issue document"), nil)
 end
 
-T["Open PRs shows only the current repository and its review and CI status"] = function()
+T["My PRs shows CI and HEAD and switches from Current to All Repositories"] = function()
   local host, github = github_picker()
   host:defer(github.review_document_open)
   local gh = require("github.gh")
@@ -3047,12 +3111,117 @@ T["Open PRs shows only the current repository and its review and CI status"] = f
   stub(gh, "pr_status_async", function(_, _, callback) statuses = callback end)
   require("github.pickers").prs()
   wait_until(function() return buffer.find_row(0, "First change") end, "PR list did not load")
-  eq(buffer.find_row(0, "Repository"), nil)
+  assert(buffer.find_row(0, "Activity%s+Author%s+C%s+CI%s+PR%s+HEAD", { pattern = true }))
   eq(buffer.find_row(0, "sample/project"), nil)
   eq(buffer.find_row(0, "Second change"), nil)
-  statuses({ ["https://github.com/sample/project/pull/7"] = { review = "Approved", ci = "Passed" } })
-  eq(buffer.find_row(0, "Approved"), buffer.find_row(0, "First change"))
-  eq(buffer.find_row(0, "Passed"), buffer.find_row(0, "First change"))
+  statuses({ ["https://github.com/sample/project/pull/7"] = { ci = "passed", commit = "123456789" } })
+  eq(buffer.find_row(0, "Review"), nil)
+  eq(buffer.find_row(0, "#7"), nil)
+  assert(buffer.find_row(0, "alice%s+3%s+✓%s+ First change%s+1234567%s*$", { pattern = true }))
+  keymap.invoke("p")
+  keymap.invoke("<Tab>")
+  wait_until(function() return buffer.find_row(0, "Second change") end, "All Repositories did not load")
+  assert(buffer.find_row(0, "Activity%s+Repository%s+Author%s+C%s+CI%s+PR%s+HEAD", { pattern = true }))
+  assert(buffer.find_row(0, "sample/project%s+alice%s+3", { pattern = true }))
+  eq(buffer.find_row(0, ""), buffer.find_row(0, "sample/project"))
+  assert(buffer.find_row(0, "other/project"))
+end
+
+T["review requests keep pins while the batched CI and HEAD results arrive"] = function()
+  local host, github, first = github_picker()
+  first.is_draft = true
+  host:defer(github.review_document_open)
+  local reply
+  stub(require("github.gh"), "pr_status_async", function(_, _, done) reply = done end)
+  require("github.pickers").reviews()
+  wait_until(function() return reply ~= nil end, "Missing review status request")
+  keymap.invoke("<Down>")
+  keymap.invoke("p")
+  reply({
+    [first.url] = { ci = "running", commit = "aaaaaaa12" },
+    ["https://github.com/other/project/pull/7"] = { ci = "failed", commit = "bbbbbbb34" },
+  })
+  assert(buffer.find_row(0, "Activity%s+Repository%s+Author%s+C%s+CI%s+PR%s+HEAD", { pattern = true }))
+  local pinned = assert(buffer.find_row(0, "✗%s+ Second change%s+bbbbbbb%s*$", { pattern = true }))
+  eq(buffer.find_row(0, ""), pinned)
+  assert(pinned < assert(buffer.find_row(0, "alice%s+3%s+◉%s+ First change%s+aaaaaaa%s*$", { pattern = true })))
+  assert(require("forge.views.picker")._state_for_test().stop_animation)
+end
+
+local function local_pr_picker(local_tip, path)
+  local host, github, item = github_picker()
+  host:defer(github.review_document_open)
+  local method = require("forge.rpc").repository_status_context
+  host:defer(method)
+  local flow = { tip = local_tip, head = string.rep("a", 40), commands = {} }
+  function flow.request() return host:take(method) end
+  stub(require("github.repo_cache"), "hostname", function() return "github.com" end)
+  stub(require("github.gh"), "pr_status_async", function(_, _, reply)
+    reply({ [item.url] = { branch = "main", commit = flow.head, fork = false } })
+  end)
+  stub(require("forge.git.git_provider"), "run_git_at_root_async", function(_, args, _, done)
+    flow.commands[#flow.commands + 1] = args
+    local output = ""
+    if args[1] == "remote" then output = "origin\tgit@github.com:sample/project.git (fetch)\n"
+    elseif args[1] == "for-each-ref" and flow.tip then output = "main\t" .. flow.tip .. "\t" .. (path or "") .. "\n" end
+    done({ ok = args[1] ~= "merge-base", code = args[1] == "merge-base" and 1 or 0, stdout = output })
+  end)
+  local terminal = require("forge.views.status.worktree_terminal")
+  stub(terminal, "check", function() end)
+  stub(terminal, "preflight", function(done) done() end)
+  stub(terminal, "open", function(_, checkout) flow.opened = checkout end)
+  require("github.pickers").prs()
+  wait_until(function() return buffer.find_row(0, "First change") end, "Missing local PR")
+  return flow
+end
+
+T["G reuses a verified PR checkout in WezTerm"] = function()
+  local repository = mock_client.recording("status-worktrees.json")
+  local checkout = repository.checkouts[1]
+  local flow = local_pr_picker(checkout.commit, checkout.path)
+  assert(buffer.find_row(0, ""))
+  keymap.invoke("G")
+  local list = flow.request()
+  eq(list.spec.params.operation, "worktree_branches")
+  list:reply(repository)
+  local verify = flow.request()
+  eq(verify.spec.params.operation, "worktree_verify")
+  eq(flow.opened, nil)
+  verify:reply(checkout)
+  eq(flow.opened, checkout)
+end
+
+T["G creates a tracking worktree for a PR without a local branch"] = function()
+  local flow = local_pr_picker()
+  eq(buffer.find_row(0, ""), nil)
+  keymap.invoke("G")
+  local fetch = flow.commands[#flow.commands]
+  eq(fetch[#fetch], "refs/heads/main:refs/remotes/origin/main")
+  local repository = mock_client.recording("status-worktrees.json")
+  table.remove(repository.checkouts, 1)
+  table.remove(repository.bases, 1)
+  repository.bases[1].commit = flow.head
+  flow.request():reply(repository)
+  local request = flow.request()
+  local params = request.spec.params
+  eq({ params.operation, params.mode, params.branch, params.base }, { "worktree_create", "remote", "main", repository.bases[1] })
+  request:fail("Destination unavailable")
+end
+
+T["P fast-forwards a downloaded PR without a checkout and clears its arrow"] = function()
+  local flow = local_pr_picker(string.rep("b", 40))
+  assert(buffer.find_row(0, "↓"))
+  stub(vim.fn, "executable", function() return 1 end)
+  local fetch
+  stub(vim, "system", function(args, _, done)
+    local output = "refs/heads/main\t" .. flow.tip .. "\t\t\n"
+    if args[2] == "fetch" then fetch, flow.tip = args, flow.head end
+    done({ code = 0, signal = 0, stdout = output })
+  end)
+  keymap.invoke("P")
+  wait_until(function() return buffer.find_row(0, "") end, "Downloaded state did not refresh")
+  eq(fetch[#fetch], "refs/heads/main:refs/heads/main")
+  eq(buffer.find_row(0, "↓"), nil)
 end
 
 T["GitHub pins and archives distinguish equal PR numbers across repositories"] = function()
@@ -3077,6 +3246,12 @@ T["GitHub pins and archives distinguish equal PR numbers across repositories"] =
   keymap.invoke("<Tab>")
   wait_until(function() return buffer.find_row(0, "First change") end, "repository scope did not load")
   eq(buffer.find_row(0, "Second change"), nil)
+  isolation.drain_scheduled_work()
+  local pending = host.requests[#host.requests]
+  eq(pending.spec.method, require("forge.rpc").method_name(github.review_document_open))
+  eq(pending.spec.params.repository.owner, "sample")
+  pending:fail("Preview unavailable")
+  wait_until(function() return preview_buffer("Preview unavailable") end, "Missing preview failure")
   local opened
   stub(require("forge"), "open_pr_number", function(number, options) opened = { number, options.repo } end)
   keymap.invoke("<CR>")

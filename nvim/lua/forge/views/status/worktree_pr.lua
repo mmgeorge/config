@@ -89,25 +89,12 @@ function M.lookup(root, branch, commit, remote)
       end
     end
   end
-  if best then return { state = "open", text = best.title, draft = best.isDraft } end
+  if best then return { state = "open", text = best.title, draft = best.isDraft, repo = best.repo, number = best.number } end
   local record = not remote and entry.history[branch]
   if record and record.commit == commit and record.match then return record.match end
   if entry.index then return { state = "none", text = "" } end
 end
 
-local icons = {
-  open = { " ", "ForgeStatusOpenPR" },
-  draft = { " ", "ForgePickerHint" },
-  merged = { " ", "ForgeStatusMerged" },
-  closed = { " ", "ForgeStatusClosedPR" },
-}
-
----@param summary? {state:string,text:string,draft?:boolean}
-function M.column(summary)
-  if not summary or summary.state == "none" then return "", {} end
-  local icon = icons[summary.draft and "draft" or summary.state]
-  local title = summary.text:match("[^\n]*") or ""
-  return icon[1] .. title, { icon, { title, "ForgeStatusPR" } }
-end
+M.column = require("forge.views.picker.git_columns").pull_request
 
 return M

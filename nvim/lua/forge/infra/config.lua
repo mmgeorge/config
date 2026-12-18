@@ -184,6 +184,8 @@
 ---@field delete_entry ForgeKeymap
 ---@field toggle_pin ForgeKeymap
 ---@field pull_branch ForgeKeymap
+---@field pr_worktree ForgeKeymap
+---@field preview_pr ForgeKeymap
 ---@field edit_prefixes ForgeKeymap
 ---@field toggle_prefixes ForgeKeymap
 ---@field toggle_read ForgeKeymap
@@ -523,6 +525,8 @@ M.defaults = {
       delete_entry = "J",
       toggle_pin = "p",
       pull_branch = "P",
+      pr_worktree = "G",
+      preview_pr = "G",
       edit_prefixes = "<C-f>",
       toggle_prefixes = "F",
       toggle_read = "<Space>",

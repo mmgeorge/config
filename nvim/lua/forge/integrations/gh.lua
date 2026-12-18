@@ -1607,7 +1607,7 @@ function M.browse_pr_changes(pr, fragment)
   return M.browse_url(url)
 end
 
----@alias ForgePastPull {state:"closed"|"merged", text:string}
+---@alias ForgePastPull {state:"closed"|"merged", text:string, number:integer, repo:string}
 
 ---Find the newest closed or merged PR with the exact original branch tip.
 ---@param cwd string
@@ -1636,10 +1636,10 @@ function M.past_pulls_async(cwd, tips, done)
       end
       fields[index] = key .. ":pullRequests(states:[CLOSED,MERGED],headRefName:$" .. key
         .. ",orderBy:{field:CREATED_AT,direction:DESC},first:100" .. after
-        .. "){nodes{headRefOid state title} pageInfo{hasNextPage endCursor}}"
+        .. "){nodes{headRefOid state title number} pageInfo{hasNextPage endCursor}}"
     end
     local query = "query(" .. table.concat(variables, ",") .. "){repository(owner:$owner,name:$name){"
-      .. table.concat(fields, " ") .. "}}"
+      .. "nameWithOwner " .. table.concat(fields, " ") .. "}}"
     vim.list_extend(command, { "-f", "query=" .. query })
     system_text_async(command, nil, cwd, function(result)
       if result.code ~= 0 then done(nil, result.output ~= "" and result.output or ("gh exited " .. result.code)) return end
@@ -1653,7 +1653,8 @@ function M.past_pulls_async(cwd, tips, done)
             assert(type(pull.headRefOid) == "string" and type(pull.title) == "string"
               and (pull.state == "MERGED" or pull.state == "CLOSED"), "Invalid PR history entry")
             if pull.headRefOid == tips[item.name] then
-              matches[item.name] = { state = pull.state == "MERGED" and "merged" or "closed", text = pull.title }
+              matches[item.name] = { state = pull.state == "MERGED" and "merged" or "closed", text = pull.title,
+                number = pull.number, repo = reply.data.repository.nameWithOwner }
               break
             end
           end
@@ -1672,6 +1673,7 @@ function M.past_pulls_async(cwd, tips, done)
 end
 
 ---@class ForgeOpenPull
+---@field repo string
 ---@field number integer
 ---@field title string
 ---@field headRefName string
@@ -1684,6 +1686,7 @@ end
 function M.open_pulls_async(cwd, done)
   local query = [[query($owner:String!, $name:String!, $endCursor:String) {
     repository(owner:$owner, name:$name) {
+      nameWithOwner
       pullRequests(first:100, after:$endCursor, states:[OPEN]) {
         nodes { number title headRefName headRefOid isDraft isCrossRepository }
         pageInfo { hasNextPage endCursor }
@@ -1710,6 +1713,7 @@ function M.open_pulls_async(cwd, done)
             and type(item.headRefName) == "string" and type(item.headRefOid) == "string"
             and type(item.isDraft) == "boolean" and type(item.isCrossRepository) == "boolean",
             "Invalid GitHub PR summary")
+          item.repo = page.data.repository.nameWithOwner
           items[#items + 1] = item
         end
       end

@@ -392,6 +392,18 @@ function M.present(state, delivery)
   M.sync_markdown(state)
 end
 
+local function mount_editor(state)
+  vim.bo[state.replica.buffer].buftype = "acwrite"
+  document_window.mount(state, state.window, state.background)
+  state.background = nil
+  state.shown = true
+  retain(state)
+  state.view = M.open_view(state)
+  M.attach_fold_window(state, state.window)
+  M.resize(state)
+  if state.on_open then state.on_open(state) end
+end
+
 function M.refresh(state, callback)
   if not state.active or not state.document then return end
   state.refresh_waiter = state.refresh_waiter or {}
@@ -468,15 +480,7 @@ function M.refresh(state, callback)
         finish_close(state)
         return
       end
-      vim.bo[state.replica.buffer].buftype = "acwrite"
-      document_window.mount(state, state.window, state.background)
-      state.background = nil
-      state.shown = true
-      retain(state)
-      state.view = M.open_view(state)
-      M.attach_fold_window(state, state.window)
-      M.resize(state)
-      if state.on_open then state.on_open(state) end
+      mount_editor(state)
     end
     if applied.kind == "Applied" then M.present(state, delivery) end
     -- A snapshot the buffer already holds applies without a render, so a walkthrough that
@@ -2060,16 +2064,18 @@ end
 ---@return fun()
 function M.picker_preview(target, width, current, publish)
   local directory = target.directory
-  local state = {
-    active = true, directory = directory, explicit_repository = true, is_current = current,
-    notice = function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge review preview" }) end,
-  }
+  local state = target
+  state.explicit_repository, state.is_current = true, current
   local function close()
-    if not state.active then return end
-    if state.generation and state.generation ~= require("forge.client").host_get_generation() then
-      state.document = nil
+    if state.shown then return end
+    state.active = false
+    local document = state.document
+    state.document = nil
+    if document and state.generation == require("forge.client").host_get_generation() then
+      request(state, rpc.github.review_document_close, { document = document }, function(_, failure)
+        if failure then vim.notify(failure, vim.log.levels.ERROR, { title = "Forge review preview" }) end
+      end)
     end
-    finish_close(state, true)
   end
   local function reject(failure)
     close()
@@ -2079,18 +2085,35 @@ function M.picker_preview(target, width, current, publish)
     request(state, rpc.github.review_document_render, {
       document = state.document, width = width, overview = true,
     }, function(delivery, failure)
+      if state.shown then
+        state.initial_section_loading, state.initial_sections_complete = false, true
+        if failure then failed(state, failure) end
+        state.snapshot_required = true
+        M.refresh(state)
+        return
+      end
       if failure or not delivery or not delivery.snapshot or delivery.snapshot.document ~= state.document then
         reject(failure or "Missing native review snapshot")
         return
       end
-      if not ready then close() end
+      if not ready then state.initial_section_loading, state.initial_sections_complete = false, true end
+      if delivery.diff_view then state.diff_view = delivery.diff_view end
+      adopt_walkthrough(state, delivery.walkthrough)
       publish(delivery, nil, ready)
     end)
   end
   local function load_sections()
+    state.initial_section_loading = true
     request(state, rpc.github.review_document_load, {
       document = state.document, directory = directory,
     }, function(result, failure)
+      if state.shown then
+        state.initial_section_loading, state.initial_sections_complete = false, true
+        if failure then failed(state, failure) end
+        for _, diagnostic in ipairs(result and result.diagnostic or {}) do failed(state, diagnostic) end
+        M.refresh(state)
+        return
+      end
       if failure then reject(failure) return end
       for _, diagnostic in ipairs(result and result.diagnostic or {}) do state.notice(diagnostic) end
       render()
@@ -2118,6 +2141,7 @@ function M.open(options)
   end
   local cached = cache_key and retained[cache_key]
   if cached and cached.active and cached.replica.status ~= "Closed" and vim.api.nvim_buf_is_loaded(cached.replica.buffer) then
+    if options.take_preview then options.take_preview(true) end
     if options.overview then cached.overview_requested = true end
     cached.load_started, cached.load_id = started, tostring(started)
     cached.hidden, cached.closing = false, false
@@ -2151,7 +2175,9 @@ function M.open(options)
     return cached
   end
   if cached then finish_close(cached, true) end
-  local state = {
+  local preview = options.take_preview and options.take_preview(false)
+  local state = preview or {}
+  local attributes = {
     active = true, directory = assert(options.directory), window = window, background = background,
     mode = "overview", number = options.number or (options.target and options.target.number),
     overview_requested = options.overview,
@@ -2167,16 +2193,23 @@ function M.open(options)
     on_open = options.on_open,
     notice = options.on_error or function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge review" }) end,
   }
+  for key, value in pairs(attributes) do state[key] = value end
   state.save_field = function(region) save_field(state, region) end
   log.write("pr.open", { load_id = state.load_id, elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })
   local params = options.target and { directory = state.directory, target = vim.deepcopy(options.target) }
     or { directory = state.directory, repository = vim.deepcopy(assert(options.repository)), number = assert(options.number), initial = vim.deepcopy(options.initial) }
-  open_header(state, params, function()
-    state.replica = buffer.open(state.document, {
+  local function initialize_editor()
+    state.replica = state.replica or buffer.open(state.document, {
       filetype = "forge", notice = state.notice, source_projected = true,
       recover = function() failed(state, "Review presentation requires explicit recovery") end,
       editable = { notice = state.notice },
     })
+    if preview then
+      state.overview_requested = nil
+      state.replica.notice, state.replica.edit_options.notice = state.notice, state.notice
+      state.replica.recover = function() failed(state, "Review presentation requires explicit recovery") end
+      vim.bo[state.replica.buffer].readonly = false
+    end
     vim.bo[state.replica.buffer].buftype = "acwrite"
     vim.bo[state.replica.buffer].buflisted = true
     if state.repository then load_actor(state) end
@@ -2346,6 +2379,14 @@ function M.open(options)
     })
     vim.keymap.set("n", "gB", function() pick_mutation_recovery(state) end,
       { buffer = state.replica.buffer, desc = "Resolve review submission" })
+    if preview then
+      mount_editor(state)
+      if state.local_comment_view then state.local_comment_view.win = state.window end
+      M.sync_editing(state)
+      M.sync_dirty(state)
+      if state.save_uncertain then M.reconcile_save(state) end
+      return
+    end
     M.refresh(state, function(rendered)
       if rendered then
         field_editor.load_projects(state)
@@ -2353,7 +2394,12 @@ function M.open(options)
         if state.save_uncertain then M.reconcile_save(state) end
       end
     end)
-  end, function(failure)
+  end
+  if preview then
+    initialize_editor()
+    return state
+  end
+  open_header(state, params, initialize_editor, function(failure)
     failed(state, failure)
     finish_close(state)
   end)

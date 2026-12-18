@@ -39,8 +39,10 @@
 ---@field labels? string[]
 
 ---@class GithubGhPrStatus
----@field review string
----@field ci string
+---@field ci? "passed"|"failed"|"running"
+---@field commit string
+---@field branch string
+---@field fork boolean
 
 ---@class GithubGhDetail: GithubGhItem
 ---@field body string
@@ -576,11 +578,8 @@ function M.search_review_requests_async(cwd, callback, repo)
   search_async(cwd, pr_search_command("--review-requested", repo), "pr", callback)
 end
 
-local review_labels = {
-  APPROVED = "Approved", CHANGES_REQUESTED = "Changes requested", REVIEW_REQUIRED = "Required",
-}
-local check_labels = {
-  SUCCESS = "Passed", FAILURE = "Failed", ERROR = "Error", PENDING = "Pending", EXPECTED = "Expected",
+local check_states = {
+  SUCCESS = "passed", FAILURE = "failed", ERROR = "failed", PENDING = "running", EXPECTED = "running",
 }
 
 ---Resolve the exact search results in one request, even across repositories.
@@ -601,8 +600,8 @@ function M.pr_status_async(cwd, items, callback)
   end
   query[#query + 1] = [[}
     fragment Status on PullRequest {
-      reviewDecision
-      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      headRefName isCrossRepository
+      commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
     }]]
   local input = vim.json.encode({ query = table.concat(query, "\n") })
   system_text_async({ "gh", "api", "graphql", "--input", "-" }, input, cwd, function(result)
@@ -616,12 +615,12 @@ function M.pr_status_async(cwd, items, callback)
     local statuses = {}
     for index, url in ipairs(urls) do
       local pull_request = vim.tbl_get(decoded or {}, "data", "pr" .. index)
-      if type(pull_request) == "table" then
-        local state = vim.tbl_get(pull_request, "commits", "nodes", 1, "commit", "statusCheckRollup", "state")
-        statuses[url] = {
-          review = review_labels[pull_request.reviewDecision] or "—",
-          ci = check_labels[state] or "—",
-        }
+      local commit = type(pull_request) == "table" and vim.tbl_get(pull_request, "commits", "nodes", 1, "commit")
+      if type(commit) == "table" and type(commit.oid) == "string"
+        and type(pull_request.headRefName) == "string" and type(pull_request.isCrossRepository) == "boolean" then
+        local rollup = commit.statusCheckRollup
+        statuses[url] = { ci = type(rollup) == "table" and check_states[rollup.state] or nil, commit = commit.oid,
+          branch = pull_request.headRefName, fork = pull_request.isCrossRepository }
       else
         failure = failure or "Missing GitHub pull request status for " .. url
       end

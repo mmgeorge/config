@@ -1,8 +1,10 @@
 local gh = require("github.gh")
 local issue_index = require("github.issue_index")
 local datetime = require("forge.integrations.datetime")
+local git_columns = require("forge.views.picker.git_columns")
 local markers = require("forge.views.picker.markers")
 local picker = require("forge.views.picker")
+local pr_worktree = require("github.pr_worktree")
 local repo_cache = require("github.repo_cache")
 
 local M = {}
@@ -90,37 +92,55 @@ local function before(left, right)
   return left.id < right.id
 end
 
+local ci_icons = {
+  passed = { "✓", "DiagnosticOk" },
+  failed = { "✗", "DiagnosticError" },
+  running = { "◉", "ForgePickerRunning" },
+}
+
 local function page_rows(kind, scope, page, archived)
-  local headers = { "Activity", "#", "Title" }
-  if kind == "issues" then headers[#headers + 1] = "Labels" end
-  if kind == "prs" then
-    vim.list_extend(headers, { "Review", "CI" })
-  else
-    headers[#headers + 1] = "Author"
-  end
-  headers[#headers + 1] = "Comments"
+  local headers = kind == "issues" and { "Activity", "#", "Title", "Labels", "Author", "Comments" }
+    or { "Activity", "Author", "C", "CI", "PR", "HEAD" }
   if scope == "all" then table.insert(headers, 2, "Repository") end
+  if kind ~= "issues" then table.insert(headers, 1, " ") end
   local options = {}
   table.sort(page.entries, before)
   for _, entry in ipairs(page.entries) do
     if entry.archived == archived then
       local item = entry.item
-      local title = (item.is_draft and "Draft · " or "") .. vim.fn.strtrans(item.title)
-      local columns = { datetime.relative(item.updated_at), "#" .. item.number, title }
-      if scope == "all" then table.insert(columns, 2, item.repo) end
-      if kind == "issues" then columns[#columns + 1] = labels(item) end
-      if kind == "prs" then
-        local status = page.statuses and page.statuses[item.url]
-        columns[#columns + 1] = status and status.review or "—"
-        columns[#columns + 1] = status and status.ci or "—"
-      else
-        columns[#columns + 1] = item.author
+      local title = vim.fn.strtrans(item.title)
+      local columns, segments = {}, {}
+      local function add(text, group)
+        columns[#columns + 1] = text
+        if group then segments[#columns] = { { text, group } } end
       end
-      columns[#columns + 1] = tostring(item.comments_count)
+      if kind ~= "issues" then add(pr_worktree.column(page, item)) end
+      add(datetime.relative(item.updated_at), "ForgeStatusDate")
+      if scope == "all" then add(item.repo) end
+      if kind == "issues" then
+        add("#" .. item.number)
+        add(title)
+        add(labels(item))
+        add(item.author)
+        add(tostring(item.comments_count))
+      else
+        add(item.author, "ForgeStatusBranch")
+        add(tostring(item.comments_count), item.comments_count == 0 and "ForgePickerHint" or nil)
+        local status = page.statuses and page.statuses[item.url]
+        local icon = status and ci_icons[status.ci]
+        add(icon and icon[1] or "", icon and icon[2])
+        local pr = #columns + 1
+        columns[pr], segments[pr] = git_columns.pull_request({ state = "open", text = item.title, draft = item.is_draft })
+        if status then
+          columns[pr + 1], segments[pr + 1] = git_columns.head(status.commit)
+        else
+          add("")
+        end
+      end
       options[#options + 1] = {
         id = entry.id, label = title, pinned = entry.pinned, columns = columns,
-        search_text = item.repo .. "#" .. item.number .. " " .. table.concat(columns, " "),
-        column_segments = { [1] = { { columns[1], "ForgeStatusDate" } } },
+        search_text = item.repo .. "#" .. item.number .. (item.is_draft and " draft " or " ") .. table.concat(columns, " "),
+        column_segments = segments,
       }
     end
   end
@@ -138,6 +158,33 @@ local function open_picker(kind)
   local spec
   local function refresh()
     if not closed then view.update(spec) end
+  end
+
+  local function load_status(page, items)
+    local request = {}
+    page.request = request
+    gh.pr_status_async(cwd, items, function(statuses, failure)
+      if closed or page.request ~= request then return end
+      page.statuses = statuses
+      if failure then vim.notify(failure, vim.log.levels.ERROR, { title = "GitHub PR status" }) end
+      refresh()
+      pr_worktree.scan(cwd, items, statuses, function(repositories)
+        if closed or page.request ~= request then return end
+        page.repositories = repositories
+        refresh()
+      end)
+    end)
+  end
+
+  local function branch_action(context, action)
+    local entry = context.option and by_id[context.option.id]
+    if not entry or closed then return end
+    pr_worktree.run(pages[context.page.id], entry.item, action, function() picker.close(false) end, function()
+      if closed then return end
+      for _, page in pairs(pages) do
+        if page.items then load_status(page, page.items) end
+      end
+    end)
   end
 
   local function load(scope)
@@ -177,13 +224,9 @@ local function open_picker(kind)
         page.entries[#page.entries + 1] = entry
       end
       refresh()
-      if kind == "prs" then
-        gh.pr_status_async(cwd, items, function(statuses, failure)
-          if closed then return end
-          page.statuses = statuses
-          if failure then vim.notify(failure, vim.log.levels.ERROR, { title = "GitHub PR status" }) end
-          refresh()
-        end)
+      if kind ~= "issues" then
+        page.items = items
+        load_status(page, items)
       end
     end
 
@@ -223,22 +266,29 @@ local function open_picker(kind)
 
   function spec()
     local page_list = {}
-    for _, scope in ipairs(kind == "prs" and { "repo" } or { "repo", "all" }) do
+    for _, scope in ipairs({ "repo", "all" }) do
       local page = pages[scope]
       local headers, options = page_rows(kind, scope, page, archived)
+      local title = scope == "repo" and "Current" or "All Repositories"
+      if kind == "issues" then title = scope == "repo" and (repository or "Repository") or "All" end
       page_list[#page_list + 1] = {
-        id = scope, title = kind == "prs" and "" or scope == "repo" and (repository or "Repository") or "All",
-        column_headers = headers, fixed_column = { index = scope == "all" and 4 or 3, width_ratio = 0.4 },
+        id = scope, title = title, column_headers = headers,
+        fixed_column = kind == "issues" and { index = scope == "all" and 4 or 3, width_ratio = 0.4 } or nil,
+        right_aligned_columns = kind ~= "issues" and { [#headers - 3] = true } or nil,
         option_list = options, empty_text = page.message or "", wrap_selection = false,
         search = { start_in_normal = true, preserve_sections = true, show_hint = true },
-        confirm_description = kind == "issues" and "Open issue" or "Open pull request",
+        confirm_description = kind == "issues" and "Open issue" or "Open PR Overview",
+        action_list = kind ~= "issues" and {
+          { command = "pr_worktree", show_hint = true, callback = function(context) branch_action(context, "open") end },
+          { command = "pull_branch", show_hint = true, callback = function(context) branch_action(context, "pull") end },
+        } or nil,
       }
     end
     return {
       owner = "github-" .. kind, title = titles[kind] .. (archived and " · Archived" or ""),
       host = view.host, width_ratio = 1, size_ratio = 0.35,
       placement = "bottom", page_navigation = "tabs", wrap_pages = true, page_list = page_list,
-      keymaps = kind == "prs" and { feedback = false, switch_scope = false } or { feedback = false },
+      keymaps = { feedback = false },
       action_list = {
         { command = "switch_scope", desc = "Switch between this repository and all repositories",
           show_hint = "after_help", callback = function(context)
@@ -267,6 +317,7 @@ local function open_picker(kind)
       end,
       on_confirm = function(result)
         local item = by_id[result.option.id].item
+        if item.kind == "pr" and view.confirm(item, function() picker.close(false) end) then return false end
         picker.close(false)
         if item.kind == "pr" then
           require("forge").open_pr_number(item.number, { repo = item.repo, cwd = cwd })

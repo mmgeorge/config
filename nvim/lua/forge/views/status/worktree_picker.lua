@@ -15,13 +15,13 @@ local M = {}
 ---@param checked_out? boolean
 function M.columns(name, commit, revision, checked_out)
   local activity = datetime.relative(revision.committed_at)
-  local head = commit:sub(1, 7)
-  local columns = { activity, name, " ", head .. " " .. vim.fn.strtrans(revision.subject) }
+  local head, head_segments = require("forge.views.picker.git_columns").head(commit, revision.subject)
+  local columns = { activity, name, " ", head }
   local segments = {
     { { activity, "ForgeStatusDate" } },
     { { name, checked_out and "ForgePickerSelected" or "ForgeStatusBranch" } },
     {},
-    { { head, "ForgeStatusObjectId" } },
+    head_segments,
   }
   return columns, segments
 end
@@ -34,7 +34,7 @@ end
 ---@field archived boolean
 ---@field active? boolean
 ---@field workspace_error? boolean
----@field pr? {state:string,text:string,draft?:boolean}
+---@field pr? {state:string,text:string,draft?:boolean,repo?:string,number?:integer}
 ---@field removing? boolean
 ---@field removed? boolean
 
@@ -298,6 +298,21 @@ function M.open(repository, window, parent_alive, select_checkout, workspaces, s
   local archived, closed = false, false
   local function alive() return not closed and parent_alive() end
   local preview = require("forge.views.status.worktree_preview").new(window, alive)
+  local pull_preview, preview_entry, subject
+  local function close_pull()
+    if pull_preview then pull_preview.close() end
+    pull_preview, preview_entry, subject = nil, nil, nil
+  end
+  local function show_preview(context, windows)
+    local entry = context.option and by_path[context.option.id]
+    if pull_preview and preview_entry == entry and entry.pr and entry.pr.number == subject.number then
+      pull_preview.select(subject, context.preview_height)
+      return
+    end
+    close_pull()
+    if entry and entry.checkout.path == repository.source then entry = nil end
+    preview.select(entry, windows, context.preview_height)
+  end
   local refresh, cancel_pr, cancel_sync
   local filters = require("forge.views.status.branch_filters").load(repository.root, function()
     refresh()
@@ -363,6 +378,25 @@ function M.open(repository, window, parent_alive, select_checkout, workspaces, s
         search = { start_in_normal = true, preserve_sections = true, show_hint = true },
         wrap_selection = false, empty_text = "No matching worktrees", confirm_description = "Open selected worktree",
         action_list = {
+          { command = "preview_pr", show_hint = true, callback = function(context)
+            local entry = context.option and by_path[context.option.id]
+            if not entry then return end
+            if pull_preview then
+              close_pull()
+            else
+              local pr = entry.pr
+              if not pr or not pr.number or not pr.repo then
+                notifications.warn(pr and "No matching PR" or "PR lookup is not ready", "ForgeStatus")
+                return
+              end
+              preview.close()
+              preview_entry = entry
+              subject = { kind = "pr", number = pr.number, repo = pr.repo, title = pr.text, updated_at = "",
+                url = ("https://%s/%s/pull/%d"):format(require("github.repo_cache").hostname(), pr.repo, pr.number) }
+              pull_preview = require("github.picker_preview").new(window, windows, entry.checkout.path)
+            end
+            show_preview(context, windows)
+          end },
           { command = "pull_branch", show_hint = "after_help", callback = function(context)
             local entry = context.option and by_path[context.option.id]
             if not entry or removing then return end
@@ -398,12 +432,11 @@ function M.open(repository, window, parent_alive, select_checkout, workspaces, s
         },
       } },
       on_change = function(context)
-        local entry = context.option and by_path[context.option.id]
-        if entry and entry.checkout.path == repository.source then entry = nil end
-        preview.select(entry, windows, context.preview_height)
+        show_preview(context, windows)
       end,
       on_dispose = function()
         closed = true
+        close_pull()
         preview.close()
         if cancel_pr then cancel_pr() end
         if cancel_sync then cancel_sync() end

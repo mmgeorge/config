@@ -108,29 +108,29 @@ function M.failure(message)
   end
 end
 
----@param repository ForgeWorktreeList
+---Fast-forward a local branch from its upstream or an explicit PR ref.
+---@param root string
+---@param cwd string
+---@param path string?
 ---@param branch string
 ---@param commit string
----@param operation "worktree_list"|"worktree_branches"
----@param reload fun(updated:ForgeWorktreeList)
-function M.pull(repository, branch, commit, operation, reload)
-  if pulling[repository.root] then M.failure("Pull already in progress") return end
-  if vim.fn.executable("git") ~= 1 then M.failure("Git is not installed") return end
+---@param target {remote:string,reference:string}?
+---@param done fun(success:boolean)
+function M.fast_forward(root, cwd, path, branch, commit, target, done)
+  if pulling[root] then done(false) M.failure("Pull already in progress") return end
+  if vim.fn.executable("git") ~= 1 then done(false) M.failure("Git is not installed") return end
   local ref = "refs/heads/" .. branch
-  local path
-  for _, checkout in ipairs(repository.checkouts) do
-    if checkout.branch == branch then path = checkout.path end
-  end
-  pulling[repository.root] = branch
-  redraw(repository.root)
+  pulling[root] = branch
+  redraw(root)
   local function fail(message)
-    pulling[repository.root] = nil
-    redraw(repository.root)
+    pulling[root] = nil
+    redraw(root)
+    done(false)
     M.failure("Cannot pull " .. branch .. ": " .. message)
   end
   local function run(args, success)
     local ok, failure = pcall(vim.system, args, {
-      cwd = path or repository.source, text = true, stdout = true, stderr = true,
+      cwd = path or cwd, text = true, stdout = true, stderr = true,
       env = { GIT_TERMINAL_PROMPT = "0" },
     }, vim.schedule_wrap(function(result)
       if result.code ~= 0 or result.signal ~= 0 then
@@ -143,25 +143,28 @@ function M.pull(repository, branch, commit, operation, reload)
     if not ok then fail(tostring(failure)) end
   end
   local function finish()
-    pulling[repository.root] = nil
-    redraw(repository.root)
-    if cache[repository.root] then cache[repository.root].updated = nil end
-    rpc.repository_status_context({ operation = operation, workspace = repository.source }, function(updated, failure)
-      if not updated then notifications.error(failure or "Cannot reload worktrees", "ForgeStatus") return end
-      reload(updated)
-    end)
+    pulling[root] = nil
+    redraw(root)
+    if cache[root] then cache[root].updated = nil end
+    done(true)
   end
   run({ "git", "for-each-ref", "--format=%(refname)%09%(objectname)%09%(upstream:remotename)%09%(upstream:remoteref)", ref },
     function(output)
       local name, oid, remote, source = output:match("^([^\t]+)\t(%x+)\t([^\t]*)\t([^\n]*)$")
       if name ~= ref or oid ~= commit then fail("Branch changed since selection") return end
-      if remote == "" or not vim.startswith(source, "refs/heads/") then fail("No tracking branch") return end
+      if target then
+        remote, source = target.remote, target.reference
+      elseif remote == "" or not vim.startswith(source, "refs/heads/") then
+        fail("No tracking branch")
+        return
+      end
       if not path then
         -- A non-forced fetch refuses non-fast-forwards and checked-out destinations.
         run({ "git", "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--refmap=", "--",
           remote, source .. ":" .. ref }, finish)
         return
       end
+
       run({ "git", "symbolic-ref", "HEAD" }, function(head)
         if head ~= ref then fail("Worktree switched branches") return end
         run({ "git", "status", "--porcelain", "--untracked-files=normal" }, function(status)
@@ -171,6 +174,25 @@ function M.pull(repository, branch, commit, operation, reload)
         end)
       end)
     end)
+end
+
+---@param repository ForgeWorktreeList
+---@param branch string
+---@param commit string
+---@param operation "worktree_list"|"worktree_branches"
+---@param reload fun(updated:ForgeWorktreeList)
+function M.pull(repository, branch, commit, operation, reload)
+  local path
+  for _, checkout in ipairs(repository.checkouts) do
+    if checkout.branch == branch then path = checkout.path end
+  end
+  M.fast_forward(repository.root, repository.source, path, branch, commit, nil, function(success)
+    if not success then return end
+    rpc.repository_status_context({ operation = operation, workspace = repository.source }, function(updated, failure)
+      if not updated then notifications.error(failure or "Cannot reload worktrees", "ForgeStatus") return end
+      reload(updated)
+    end)
+  end)
 end
 
 return M

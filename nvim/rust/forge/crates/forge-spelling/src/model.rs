@@ -17,7 +17,7 @@ const HARPER_VOCABULARY: &str = include_str!("../assets/harper-3.2.0.txt");
 const UNIGRAM_CHECKSUM: &str = "5eb7d9ca29ba3aee23d11b8b3d3aa048d7e94538b468eeffd9e07f76de7d5125";
 const BIGRAM_CHECKSUM: &str = "c7775c2d4d25930146ae07de85c228330f9b8b6a81c3cc8f6fa52e10246e3de8";
 const HARPER_CHECKSUM: &str = "74ea4c41b0279cb3d59a5d7279b8d458eb4dc0984971cdc4fdd2f9aae301efdd";
-pub(crate) const MODEL_REVISION: &str = "en-US-bigram-6";
+pub(crate) const MODEL_REVISION: &str = "en-US-bigram-7";
 
 /// Own the validated immutable lexical and contextual base shared by terminology profiles.
 pub(crate) struct Model {
@@ -209,6 +209,7 @@ impl Model {
         }
         let contraction = match normalized.as_str() {
             "im" => Some("i'm"),
+            "ive" => Some("i've"),
             "cant" => Some("can't"),
             "dont" => Some("don't"),
             "wont" => Some("won't"),
