@@ -62,12 +62,13 @@ local function open_failure(path, failure)
   notifications.error(("Could not open %s\n%s\n%s"):format(path, failure, action), "ForgeStatus")
 end
 
-local function open(root, checkout, panes)
+local function open(root, checkout, panes, handoff)
   local settings = settings_for(root)
   if not settings then return end
   terminal.open(root, checkout, function(failure)
-    if failure then open_failure(checkout.path, failure) end
-  end, settings.layout, panes)
+    if failure then open_failure(checkout.path, failure)
+    elseif handoff then notifications.info("Prompt submitted in " .. checkout.path, "ForgeHarness") end
+  end, settings.layout, panes, handoff)
 end
 
 ---@param repository ForgeWorktreeList
@@ -103,12 +104,13 @@ end
 ---@param repository ForgeWorktreeList
 ---@param checkout ForgeCheckout
 ---@param command? string[]
-local function setup(repository, checkout, command)
-  if not command then open(repository.root, checkout) return end
+---@param ready fun(root:string, current:ForgeCheckout)
+local function setup(repository, checkout, command, ready)
+  if not command then ready(repository.root, checkout) return end
   local finish = progress(checkout.path, "Setting up ")
   local function failed(diagnostic)
     retry(repository, checkout, "Setup", vim.inspect(command) .. "\n" .. diagnostic,
-      function(current) setup(repository, current, command) end)
+      function(current) setup(repository, current, command, ready) end)
   end
   local program = command[1]
   if program:match("^%.%.?[/\\]") then program = vim.fs.joinpath(checkout.path, program) end
@@ -132,7 +134,7 @@ local function setup(repository, checkout, command)
         vim.trim((result.stderr or "") .. "\n" .. (result.stdout or ""))))
       return
     end
-    verify(repository, checkout, open)
+    verify(repository, checkout, ready)
   end))
   if not started then
     finish()
@@ -167,14 +169,15 @@ end
 ---@param repository ForgeWorktreeList
 ---@param checkout ForgeCheckout
 ---@param settings ForgeWorktreeConfig
-local function prepare(repository, checkout, settings)
+---@param ready fun(root:string, current:ForgeCheckout)
+local function prepare(repository, checkout, settings, ready)
   local function initialize(current)
     local failure = link_directories(repository.root, current.path, settings.symlink_paths or {})
     if failure then
       retry(repository, current, "Link", failure, initialize)
       return
     end
-    setup(repository, current, settings.setup and vim.tbl_map(expand_home, settings.setup))
+    setup(repository, current, settings.setup and vim.tbl_map(expand_home, settings.setup), ready)
   end
   if not settings.copy_paths or #settings.copy_paths == 0 then
     initialize(checkout)
@@ -191,7 +194,7 @@ local function prepare(repository, checkout, settings)
     })
     if not current then
       retry(repository, checkout, "Copy", failure or "Missing worktree copy result",
-        function(verified) prepare(repository, verified, settings) end)
+        function(verified) prepare(repository, verified, settings, ready) end)
       return
     end
     ---@cast current ForgeCheckout
@@ -199,7 +202,7 @@ local function prepare(repository, checkout, settings)
   end)
 end
 
-local function create(repository, base, branch, settings, mode)
+local function create(repository, base, branch, settings, mode, ready)
   local finish = progress(vim.fs.joinpath(repository.root, branch), "Creating ")
   rpc.repository_status_context({
     operation = "worktree_create", workspace = repository.source, root = repository.root,
@@ -208,7 +211,7 @@ local function create(repository, base, branch, settings, mode)
     finish()
     if not checkout then notifications.error(failure or "Missing Git worktree result", "ForgeStatus") return end
     ---@cast checkout ForgeCheckout
-    prepare(repository, checkout, settings)
+    prepare(repository, checkout, settings, ready or open)
   end)
 end
 
@@ -350,6 +353,41 @@ local function branch_picker(repository, window, alive, selected, title, confirm
   picker.open(initial)
 end
 
+local function branch_prefix(settings, prefix)
+  return settings.branch_prefix or prefix or require("forge.shared.worktree_preferences").prefix()
+end
+
+---Capture the current branch before releasing the originating session.
+---@param workspace string
+---@param start fun(create_branch:fun(name:string, handoff:ForgeWorktreeHandoff))
+function M.from_current(workspace, start)
+  if not available() then return end
+  rpc.repository_status_context({ operation = "worktree_branches", workspace = workspace }, function(repository, failure)
+    if not repository then notifications.error(failure or "Missing worktree list", "ForgeStatus") return end
+    ---@cast repository ForgeWorktreeList
+    local settings = settings_for(repository.root, repository.worktree)
+    if not settings then return end
+    local prefix = require("forge.git.repo_config").read(repository.source).branch_prefix
+    local initial = branch_prefix(settings, type(prefix) == "string" and prefix ~= "" and prefix or nil)
+    for _, checkout in ipairs(repository.checkouts) do
+      if checkout.path == repository.source and checkout.branch then
+        local base = { reference = "refs/heads/" .. checkout.branch, commit = checkout.commit }
+        terminal.preflight(function(reason)
+          if reason then notifications.error(reason, "ForgeStatus") return end
+          start(function(name, handoff)
+            create(repository, base, initial .. name, settings, nil, function(root, current)
+              handoff.workspace = current.path
+              open(root, current, nil, handoff)
+            end)
+          end)
+        end)
+        return
+      end
+    end
+    notifications.error("Run /worktree from a checkout on a local branch.", "ForgeHarness")
+  end)
+end
+
 local function choose_base(repository, prefix, window, alive)
   local settings = settings_for(repository.root, repository.worktree)
   if not settings then return end
@@ -361,7 +399,7 @@ local function choose_base(repository, prefix, window, alive)
   branch_picker(repository, window, alive, default and default.reference, "Base branch", function(result)
       picker.close(false)
       if not alive() then return end
-      local initial = settings.branch_prefix or prefix or require("forge.shared.worktree_preferences").prefix()
+      local initial = branch_prefix(settings, prefix)
       require("forge.views.status.dialogs").branch_name(initial, function(name)
         if not name or not alive() then return end
         local branch = vim.trim(name)

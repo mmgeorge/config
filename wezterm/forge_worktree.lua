@@ -55,7 +55,7 @@ local function dispatch(window, source, request)
   else
     error('Unknown worktree request')
   end
-  M.focus(window, source, destination, tab, pane)
+  if not request.background then M.focus(window, source, destination, tab, pane) end
   return { pane_id = pane:pane_id() }
 end
 

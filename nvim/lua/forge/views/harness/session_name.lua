@@ -6,7 +6,7 @@ local notifications = require("forge.infra.notifications")
 ---Resolve the same saved Utility selection as commit generation, including its provider.
 ---@param current fun(): boolean
 ---@param callback fun(generation?: ForgeTextGenerationConfig, failure?: string)
-local function utility_config(current, callback)
+function M.utility_config(current, callback)
   local settings = require("forge.integrations.commit_settings")
   settings.request(nil, nil, function(snapshot, failure)
     if not current() then return end
@@ -85,7 +85,7 @@ function M.rename(state, name, opening_exchange_id, refresh)
     save(vim.trim(result.text), true)
   end
   if not opening_exchange_id then progress("Generating session name…") end
-  utility_config(current, function(config, failure)
+  M.utility_config(current, function(config, failure)
     if not current() then return end
     if not config then receive(nil, failure) return end
     rpc.active.document(session_id, {

@@ -36,6 +36,7 @@ impl Drop for GenerationLease {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GenerationRequest {
+    WorktreeBranch(BranchInput),
     Generate(GenerationInput),
     Preview(GenerationInput),
     Cancel { request_id: u64 },
@@ -43,6 +44,7 @@ pub enum GenerationRequest {
 
 /// Admission registers cancellation before the host schedules asynchronous work.
 pub(crate) enum AdmittedGeneration {
+    WorktreeBranch(BranchInput, GenerationLease),
     Generate(GenerationInput, GenerationLease),
     Preview(GenerationInput),
     Cancelled,
@@ -68,6 +70,15 @@ pub enum Comparison {
     Head,
     Staged,
     LatestCommit,
+}
+
+/// Describe work for a branch without opening the source conversation.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchInput {
+    workspace: String,
+    prompt: String,
+    generation: TextGenerationConfig,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -129,6 +140,18 @@ impl GenerationService {
 
     /// Register or cancel generation in transport order before request tasks can run.
     pub(crate) fn admit(&self, id: u64, request: GenerationRequest) -> Result<AdmittedGeneration> {
+        let reserve = || -> Result<GenerationLease> {
+            let mut registry = self.cancellation.lock()
+                .expect("generation cancellation registry poisoned");
+            let cancellation = CancellationToken::new();
+            ensure!(!registry.contains_key(&id), "duplicate generation request identity");
+            registry.insert(id, cancellation.clone());
+            Ok(GenerationLease {
+                request_id: id,
+                cancellation,
+                registry: Arc::clone(&self.cancellation),
+            })
+        };
         match request {
             GenerationRequest::Cancel { request_id } => {
                 let registry = self
@@ -141,27 +164,26 @@ impl GenerationService {
                 Ok(AdmittedGeneration::Cancelled)
             }
             GenerationRequest::Generate(input) => {
-                let mut registry = self
-                    .cancellation
-                    .lock()
-                    .expect("generation cancellation registry poisoned");
-                let cancellation = CancellationToken::new();
-                ensure!(
-                    !registry.contains_key(&id),
-                    "duplicate generation request identity"
-                );
-                registry.insert(id, cancellation.clone());
-                Ok(AdmittedGeneration::Generate(
-                    input,
-                    GenerationLease {
-                        request_id: id,
-                        cancellation,
-                        registry: Arc::clone(&self.cancellation),
-                    },
-                ))
+                Ok(AdmittedGeneration::Generate(input, reserve()?))
+            }
+            GenerationRequest::WorktreeBranch(input) => {
+                ensure!(!input.prompt.trim().is_empty(), "Describe the work after /worktree");
+                Ok(AdmittedGeneration::WorktreeBranch(input, reserve()?))
             }
             GenerationRequest::Preview(input) => Ok(AdmittedGeneration::Preview(input)),
         }
+    }
+
+    /// Bound concurrent Utility work independently of the session that requested it.
+    fn permit(&self) -> Result<GenerationPermit> {
+        Ok(GenerationPermit {
+            permit: Some(
+                Arc::clone(&self.admission)
+                    .try_acquire_owned()
+                    .context("detached generation admission is full or closed")?,
+            ),
+            completed: Arc::clone(&self.completed),
+        })
     }
 
     pub(crate) async fn dispatch(
@@ -170,6 +192,26 @@ impl GenerationService {
         harness: &HarnessService,
     ) -> Result<GenerationResponse> {
         let (request, lease) = match admitted {
+            AdmittedGeneration::WorktreeBranch(input, lease) => {
+                let _permit = self.permit()?;
+                let purpose = TextGeneration::WorktreeBranch;
+                let name = harness.sessions.generate_text(
+                    input.generation,
+                    &input.workspace,
+                    purpose,
+                    &input.prompt,
+                    lease.cancellation.clone(),
+                    Some(lease.request_id),
+                ).await?;
+                return Ok(GenerationResponse {
+                    session_id: None,
+                    state: "ready".into(),
+                    message: Some(name),
+                    source_requests: 0,
+                    diff_pairs: 0,
+                    prompt: None,
+                });
+            }
             AdmittedGeneration::Generate(input, lease) => (input, Some(lease)),
             AdmittedGeneration::Preview(input) => (input, None),
             AdmittedGeneration::Cancelled => {
@@ -200,14 +242,7 @@ impl GenerationService {
             !preview || request.generation.is_none(),
             "prompt preview does not accept provider configuration"
         );
-        let _permit = Arc::new(GenerationPermit {
-            permit: Some(
-                Arc::clone(&self.admission)
-                    .try_acquire_owned()
-                    .context("detached generation admission is full or closed")?,
-            ),
-            completed: Arc::clone(&self.completed),
-        });
+        let _permit = self.permit()?;
         if let Some(generation) = request.generation.as_ref() {
             harness
                 .sessions

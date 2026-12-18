@@ -347,6 +347,18 @@ name and press Enter. The bottom border previews the checkout path as you type.
 Slashes in the branch name create subdirectories under the repository root.
 Cancel the picker or dismiss the name prompt in Normal mode to leave Git unchanged.
 
+In the Harness composer, `/worktree <prompt>` continues the same conversation
+in a new checkout based on the current local branch. After checking Git and
+WezTerm, Forge stops the source session and closes its tab without quitting
+Neovim. The Utility model names the branch with two words. Forge adds the
+same configured prefix as `wn` and runs the same copy, link and setup steps.
+Uncommitted edits stay in the original checkout unless a setup step copies them.
+
+The new WezTerm workspace opens in the background. Forge notifies you when
+the destination accepts the prompt, not when the agent finishes. If startup
+times out, check the destination before resending. If branch creation fails,
+the stopped conversation remains available in `/sessions`.
+
 Both `wn` and `wb` show **Activity**, **Branch** and **HEAD** (short commit ID
 and subject). Pinned branches come first. Each group sorts by newest commit
 time, then by branch name. Highlighted local branches already have a checkout.

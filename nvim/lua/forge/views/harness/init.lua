@@ -109,7 +109,8 @@ end
 
 ---@param target_session_id? string Explicit destination when reopening the active session.
 ---@param require_live? boolean
-function M.open(target_session_id, require_live)
+---@param activation? ForgeHarnessStartActivation
+function M.open(target_session_id, require_live, activation)
   local saved = not require_live and saved_transcript.in_tab(vim.api.nvim_get_current_tabpage())
   if saved and (not target_session_id or saved.session.id == target_session_id) then
     saved_navigation.retry(saved)
@@ -117,6 +118,10 @@ function M.open(target_session_id, require_live)
   end
   local state = session.harness
   if valid_window(state.composer_win) then
+    if activation and activation.on_error then
+      activation.on_error("Another Harness view is already open")
+      return
+    end
     -- A view whose host stopped resumes its saved session in place.
     M.reconnect(state, require_live)
     vim.api.nvim_set_current_win(state.composer_win)
@@ -130,6 +135,10 @@ function M.open(target_session_id, require_live)
   -- A reopen can run before the previous tab's WinClosed cleanup.
   local detached, failure = require("forge.views.harness.workspace").detach(state)
   if not detached then
+    if activation and activation.on_error then
+      activation.on_error(failure or "Harness presentation cleanup did not complete")
+      return
+    end
     notifications.error(failure or "Harness presentation cleanup did not complete", "ForgeHarness")
     return
   end
@@ -156,7 +165,7 @@ function M.open(target_session_id, require_live)
     end
     state.initial_snapshot_pending = true
   end
-  start(state, target_session_id, nil, require_live)
+  start(state, target_session_id, activation, require_live)
   if valid_window(state.composer_win) then vim.api.nvim_set_current_win(state.composer_win) end
 end
 

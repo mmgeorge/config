@@ -18,6 +18,7 @@ local M = {}
 ---@alias ForgeRepoStyle {generation:integer, block:ForgeGithubBufferBlock}
 
 ---@alias ForgeRepoGenerationRequest
+---| {operation:"worktree_branch", workspace:string, prompt:string, generation:ForgeTextGenerationConfig}
 ---| {operation:"generate"|"preview", workspace:string, comparison:"status"|"head"|"staged"|"latest_commit", ignored_paths?:string[], generation?:ForgeTextGenerationConfig}
 ---| {operation:"cancel", request_id:integer}
 ---@class ForgeRepoGeneration

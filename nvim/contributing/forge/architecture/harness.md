@@ -12,6 +12,14 @@ Worktree, Repo and All filter the session catalog. A preview never changes owner
 
 The new owner uses the destination's settings, check definitions and language services. It keeps the conversation and native provider identity. The first foreground turn tells the provider that the workspace changed. A move outside the recorded repository detaches the active task so that earlier instructions cannot authorize work in an unrelated project.
 
+The worktree command releases the original session before asking the isolated
+Utility provider for a branch name. Status owns checkout creation and setup.
+Only the final launch differs from an interactive open. WezTerm skips the
+workspace switch, and the new editor claims a private one-use prompt file
+instead of starting a fresh chat. It verifies the checkout and session before
+submitting through the composer. The source waits for the input response,
+not just the pane ID, and never retries an unconfirmed submission automatically.
+
 ### Aside sessions
 
 An aside has its own conversation and access policy. It can inspect permitted history and send a message to its origin through the origin's normal input queue. Reading the origin's history grants no execution authority there.
