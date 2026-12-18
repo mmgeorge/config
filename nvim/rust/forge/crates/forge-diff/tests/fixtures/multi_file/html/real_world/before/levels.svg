@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 330" role="img" aria-labelledby="title description">
+  <title id="title">North Sound · 12 May 2026</title>
+  <desc id="description">
+    Baie d’Été rises from 1.68 metres to 2.42 at 20:15 then falls to 1.77.
+    Hafenstraße has no reading at 20:20. The final harbour value is 2.08.
+  </desc>
+  <defs>
+    <circle id="measured" r="5" fill="#0b6268" />
+    <rect id="harbour" x="-5" y="-5" width="10" height="10" fill="#93431c" />
+    <path id="estimated" d="M0 -7 L7 0 0 7 -7 0 Z" fill="white" stroke="#0b6268" stroke-width="2" />
+    <path id="guide" d="M100 0 H580" stroke="#b5cccb" stroke-dasharray="4 5" />
+  </defs>
+  <rect width="660" height="330" rx="12" fill="#f6fbfa" />
+  <g font-family="system-ui, sans-serif" font-size="14" fill="#123c45">
+    <text x="20" y="22">Height (m)</text>
+    <g text-anchor="end">
+      <use href="#guide" y="40" />
+      <text x="82" y="45">2.50</text>
+      <use href="#guide" y="90" />
+      <text x="82" y="95">2.25</text>
+      <use href="#guide" y="140" />
+      <text x="82" y="145">2.00</text>
+      <use href="#guide" y="190" />
+      <text x="82" y="195">1.75</text>
+      <use href="#guide" y="240" />
+      <text x="82" y="245">1.50</text>
+    </g>
+    <g text-anchor="middle">
+      <text x="100" y="265">20:00</text>
+      <text x="180" y="265">20:05</text>
+      <text x="260" y="265">20:10</text>
+      <text x="340" y="265">20:15</text>
+      <text x="420" y="265">20:20</text>
+      <text x="500" y="265">20:25</text>
+      <text x="580" y="265">20:30</text>
+      <text x="630" y="265">UTC</text>
+    </g>
+    <g id="bay">
+      <title>Baie d’Été</title>
+      <polyline points="100,204 180,172 260,130 340,56 420,110 500,146 580,186"
+                fill="none" stroke="#0b6268" stroke-width="3" />
+      <use href="#measured" x="100" y="204" />
+      <use href="#measured" x="180" y="172" />
+      <use href="#estimated" x="260" y="130" />
+      <use href="#measured" x="340" y="56" />
+      <use href="#measured" x="420" y="110" />
+      <use href="#measured" x="500" y="146" />
+      <use href="#measured" x="580" y="186" />
+      <text x="350" y="48" font-weight="bold">2.42 m</text>
+    </g>
+    <g id="hbr">
+      <title>Hafenstraße</title>
+      <path d="M100 128 L260 108" stroke="#93431c" stroke-width="3" />
+      <use href="#harbour" x="100" y="128" />
+      <use href="#harbour" x="260" y="108" />
+      <use href="#harbour" x="580" y="124" />
+      <text x="420" y="215" text-anchor="middle" fill="#93431c">HBR offline</text>
+    </g>
+    <g transform="translate(0 302)">
+      <use href="#measured" x="65" />
+      <text x="80" y="5">BAY measured</text>
+      <use href="#estimated" x="265" />
+      <text x="280" y="5">BAY estimated</text>
+      <use href="#harbour" x="465" />
+      <text x="480" y="5">HBR measured</text>
+    </g>
+  </g>
+</svg>

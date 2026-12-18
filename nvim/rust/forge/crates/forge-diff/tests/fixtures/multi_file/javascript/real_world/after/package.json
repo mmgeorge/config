@@ -1,0 +1,8 @@
+{
+  "name": "museum-loan-registry",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "node demo.js"
+  }
+}

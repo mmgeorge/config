@@ -1,0 +1,6 @@
+name: market_preorders
+description: Reserve produce and assemble prepaid orders at a weekly farmers market.
+version: 1.0.0
+publish_to: none
+environment:
+  sdk: '>=3.5.0 <4.0.0'

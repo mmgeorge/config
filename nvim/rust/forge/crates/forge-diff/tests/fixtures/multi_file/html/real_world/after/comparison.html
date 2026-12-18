@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Compare station peaks · 12 May · North Sound</title>
+    <link rel="stylesheet" href="report.css">
+  </head>
+  <body>
+    <header>
+      <a href="index.html">Evening report</a>
+      <h1>Compare station peaks</h1>
+      <p>Measured heights on 12 May, 20:00–20:30 UTC. The dashed rule marks the local warning level.</p>
+    </header>
+    <main>
+      <template id="gauge-card">
+        <style>
+          :host {
+            display: block;
+            border-inline-start: 4px solid var(--station-color, #157473);
+            padding-inline: 1rem;
+          }
+
+          header { display: flex; gap: 1em; align-items: baseline; }
+          canvas { max-width: 100%; }
+          ::slotted([slot="station-code"]) { font-variant-numeric: tabular-nums; }
+        </style>
+        <header>
+          <slot name="station-code"></slot>
+          <h2><slot name="name">Unidentified station</slot></h2>
+        </header>
+        <canvas width="420" height="34" aria-hidden="true"></canvas>
+        <p part="status" role="status"></p>
+        <slot></slot>
+      </template>
+
+      <peak-gauge height="2.42" warning="1.8" critical="2.4">
+        <code slot="station-code">BAY</code>
+        <span slot="name" lang="fr">Baie d’Été</span>
+        <p>Peak at <time datetime="2026-05-12T20:15:00Z">20:15</time>. No gaps.</p>
+      </peak-gauge>
+
+      <peak-gauge height="2.16" warning="2.1" critical="2.9" style="--station-color: #614191">
+        <code slot="station-code">HBR</code>
+        <span slot="name" lang="de">Hafenstraße</span>
+        <p>Peak at <time datetime="2026-05-12T20:10:00Z">20:10</time>. One missing reading.</p>
+      </peak-gauge>
+
+      <noscript>The bay peaked at 2.42 m and the harbour at 2.16 m.</noscript>
+    </main>
+    <script type="module">
+      const template = document.querySelector("#gauge-card")
+
+      class PeakGauge extends HTMLElement {
+        static observedAttributes = ["height", "warning", "critical"]
+
+        constructor() {
+          super()
+          const root = this.attachShadow({ mode: "open" })
+          root.append(template.content.cloneNode(true))
+        }
+
+        connectedCallback() {
+          this.render()
+        }
+
+        attributeChangedCallback(name, previous, current) {
+          if (this.isConnected && previous !== current) this.render()
+        }
+
+        render() {
+          const level = Number(this.getAttribute("height"))
+          const warning = Number(this.getAttribute("warning"))
+          const critical = Number(this.getAttribute("critical"))
+          const severity = level >= critical ? "critical" : level >= warning ? "warning" : "normal"
+          this.shadowRoot.querySelector("[role=status]").textContent =
+            level.toFixed(2) + " m · " + severity + " · threshold " + warning.toFixed(2) + " m"
+
+          const canvas = this.shadowRoot.querySelector("canvas")
+          const context = canvas.getContext("2d")
+          if (!context) return
+
+          const scale = height => Math.min(height / 3, 1) * canvas.width
+          context.clearRect(0, 0, canvas.width, canvas.height)
+          context.fillStyle = getComputedStyle(this).borderInlineStartColor
+          context.fillRect(0, 7, scale(level), 20)
+          context.setLineDash([3, 2])
+          context.beginPath()
+          context.moveTo(scale(warning), 0)
+          context.lineTo(scale(warning), canvas.height)
+          context.stroke()
+        }
+      }
+
+      customElements.define("peak-gauge", PeakGauge)
+    </script>
+  </body>
+</html>

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="North Sound tide ledger for the evening shift on 12 May 2026.">
+    <title>North Sound · Evening tide report</title>
+    <link rel="stylesheet" href="report.css">
+    <link rel="alternate" type="text/markdown" href="../../md/integration/shift-report.md">
+    <link rel="alternate" type="text/csv" href="../../data/levels.csv">
+  </head>
+  <body>
+    <a class="skip"
+       href="#readings">Skip to the measurements</a>
+    <header>
+      <nav aria-label="Field desk">
+        <a href="index.html" aria-current="page">Evening report</a>
+        <a href="stations.html">Stations</a>
+        <a href="handover.html">Prepare handover</a>
+        <a href="../../md/integration/field-manual.md">Field manual</a>
+      </nav>
+      <h1>North Sound · Evening tide report</h1>
+      <p>
+        <time datetime="2026-05-12">12 May 2026</time> ·
+        <time datetime="2026-05-12T20:00:00Z">20:00</time>–<time datetime="2026-05-12T20:30:00Z">20:30</time>
+        <abbr title="Coordinated Universal Time">UTC</abbr>
+      </p>
+    </header>
+    <main>
+      <article aria-labelledby="overview">
+        <header>
+          <h2 id="overview">One critical reading at the bay</h2>
+          <p>
+            <span lang="fr">Baie d’Été</span> reached <mark>2.42 m</mark> at 20:15.
+            <span lang="de">Hafenstraße</span> reported an outage five minutes later.
+            Both stations finished below warning.
+          </p>
+        </header>
+        <div class="metrics">
+          <label>Reports received
+            <progress value="11" max="11">11 of 11</progress> 11/11
+          </label>
+          <label>Measured heights
+            <meter value="9" min="0" max="11">9 of 11</meter> 9/11
+          </label>
+          <a download="north-sound-2026-05-12.csv" href="../../data/levels.csv">Download CSV</a>
+        </div>
+        <figure id="plot">
+          <img src="levels.svg" width="660" height="330" alt="BAY peaks at 20:15. HBR has no value at 20:20. Exact heights follow.">
+          <figcaption>
+            Heights in metres. An open diamond indicates the estimate.
+            The harbour line stops at the last observation before the gap.
+          </figcaption>
+        </figure>
+        <section aria-labelledby="readings">
+          <h2 id="readings">Observation ledger</h2>
+          <p id="table-key">
+            A dash marks an unscheduled slot. A reported outage has its own entry.
+            <a href="stations.html#limits">View station limits</a>.
+          </p>
+          <div class="table" role="region" aria-label="Station readings" tabindex="0">
+            <table aria-describedby="table-key">
+              <caption>Heights and alarm bands by reporting slot</caption>
+              <colgroup><col></colgroup>
+              <colgroup span="2"></colgroup>
+              <colgroup span="2"></colgroup>
+              <thead>
+                <tr>
+                  <th scope="col" rowspan="2">UTC</th>
+                  <th scope="colgroup"
+                      colspan="2"><a href="stations.html#bay">BAY</a></th>
+                  <th scope="colgroup" colspan="2"><a href="stations.html#hbr">HBR</a></th>
+                </tr>
+                <tr>
+                  <th scope="col">Height (m)</th><th scope="col">Band</th>
+                  <th scope="col">Height (m)</th><th scope="col">Band</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row"><time datetime="20:00">20:00</time></th>
+                  <td>1.68</td><td>Normal</td>
+                  <td>2.06</td><td>Normal</td>
+                </tr>
+                <tr>
+                  <th scope="row"><time datetime="20:05">20:05</time></th>
+                  <td>1.84</td><td>Warning</td>
+                  <td colspan="2">—</td>
+                </tr>
+                <tr id="estimate">
+                  <th scope="row"><time datetime="20:10">20:10</time></th>
+                  <td><data value="2.05">2.05</data> <em>estimated</em></td><td>Warning</td>
+                  <td>2.16</td><td>Warning</td>
+                </tr>
+                <tr id="peak">
+                  <th scope="row"><time datetime="20:15">20:15</time></th>
+                  <td><strong>2.42</strong></td><td><mark>Critical</mark></td>
+                  <td colspan="2">—</td>
+                </tr>
+                <tr id="outage">
+                  <th scope="row"><time datetime="20:20">20:20</time></th>
+                  <td>2.15</td><td>Warning</td>
+                  <td>Offline</td><td>Unknown</td>
+                </tr>
+                <tr>
+                  <th scope="row"><time datetime="20:25">20:25</time></th>
+                  <td>1.97</td><td>Warning</td>
+                  <td colspan="2">—</td>
+                </tr>
+                <tr>
+                  <th scope="row"><time datetime="20:30">20:30</time></th>
+                  <td>1.77</td><td>Normal</td>
+                  <td>2.08</td><td>Normal</td>
+                </tr>
+              </tbody>
+              <tfoot>
+                <tr>
+                  <th scope="row">Reports</th>
+                  <td colspan="2">6 measured · 1 estimated</td>
+                  <td colspan="2">3 measured · 1 offline</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </section>
+        <footer>
+          <p>
+            <del>Eleven measurements</del> <ins>Eleven reports</ins>.
+            The <a href="../../md/integration/quality.md">quality ledger</a> explains the correction.
+          </p>
+        </footer>
+      </article>
+      <aside aria-labelledby="review">
+        <h2 id="review">Follow up at handover</h2>
+        <ol>
+          <li>Check the source of the <a href="#estimate">20:10 estimate</a>.</li>
+          <li>Request the receiver log for the <a href="#outage">20:20 outage</a>.</li>
+        </ol>
+        <a href="handover.html">Prepare notes for the overnight desk</a>
+      </aside>
+    </main>
+    <footer>
+      <address>North Sound · Field desk · Overnight channel</address>
+      <small>Register revision <a href="../../json/integration/network.json">3</a></small>
+    </footer>
+  </body>
+</html>

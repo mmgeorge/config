@@ -1,0 +1,93 @@
+/* Colour and motion tokens shared by the logbook and its printed summaries. */
+@layer field.reset, field.tokens, field.shell, field.entries, field.alerts, field.print;
+
+@property --fill {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+
+@property --bearing {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+
+@property --accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #12604f;
+}
+
+@font-face {
+  font-family: "Station Numerals";
+  src: local("Consolas"), local("Menlo"), local("DejaVu Sans Mono");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+002B-003A, U+00B0, U+2212;
+}
+
+@counter-style compass-points {
+  system: cyclic;
+  symbols: "N" "E" "S" "W";
+  suffix: " · ";
+  fallback: decimal;
+}
+
+@counter-style sample-index {
+  system: extends decimal;
+  pad: 2 "0";
+  prefix: "#";
+  suffix: "  ";
+}
+
+@layer field.tokens {
+  :root {
+    color-scheme: light dark;
+    --paper: #f8f8ef;
+    --ink: #173435;
+    --accent: #12604f;
+    --muted: #536869;
+    --alert: #952d10;
+    --edge: color-mix(in srgb, var(--ink) 20%, transparent);
+    --measure: "Station Numerals", ui-monospace, monospace;
+    --gutter: clamp(0.875rem, 1vw + 0.5rem, 2rem);
+    --panel-shadow: 0 1px 0 var(--edge), 0 0.5rem 2rem #17343514;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #102526;
+      --ink: #ecf6f4;
+      --accent: #73dac1;
+      --muted: #a6bfbc;
+      --alert: #ffac91;
+      --panel-shadow: 0 1px 0 var(--edge), 0 0.5rem 2rem #0003;
+    }
+  }
+
+  @supports (color: oklch(60% 0.15 170)) {
+    :root {
+      --edge: color-mix(in oklab, var(--ink) 24%, var(--paper));
+    }
+  }
+}
+
+@keyframes signal-arrival {
+  from {
+    opacity: 0;
+    translate: 0 0.5rem;
+  }
+  65%, 85% { opacity: 1; }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@keyframes dial-sweep {
+  0% { --bearing: 0deg; }
+  50% { --bearing: 180deg; }
+  100% { --bearing: 360deg; }
+}

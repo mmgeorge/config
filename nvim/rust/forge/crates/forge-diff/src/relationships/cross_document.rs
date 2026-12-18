@@ -9,6 +9,7 @@ struct Declaration<'a> {
     location: Location,
     name: Range<usize>,
     spelling: &'a str,
+    complete: bool,
 }
 
 pub(crate) fn cross_document(diff: &mut Diff, budget: &WorkBudget) -> Result<(), ComparisonError> {
@@ -44,12 +45,13 @@ pub(crate) fn cross_document(diff: &mut Diff, budget: &WorkBudget) -> Result<(),
             });
             let Some(hunk) = raw.hunks().get(edit) else { continue };
             let range = if *side == Old { &hunk.old_bytes } else { &hunk.new_bytes };
-            if range.start > bytes.start || range.end < bytes.end { continue; }
+            if range.start > bytes.start || range.end < name.end { continue; }
+            let complete = range.end >= bytes.end;
             let document = *pair.side(*side).ok_or(ComparisonError::InvalidRange)?;
             let location = Location { side: *side, document, bytes: bytes.clone() };
             let key = (source[bytes.start..name.start].trim(), source[name.end..bytes.end].trim());
             index.entry(key).or_default()[usize::from(*side == New)].push(Declaration {
-                pair: id, location, name: name.clone(), spelling: &source[name.clone()],
+                pair: id, location, name: name.clone(), spelling: &source[name.clone()], complete,
             });
         }
     }
@@ -58,6 +60,7 @@ pub(crate) fn cross_document(diff: &mut Diff, budget: &WorkBudget) -> Result<(),
     for ((prefix, suffix), [left, right]) in index {
         budget.check().map_err(stop)?;
         if let ([], [helper]) = (&left[..], &right[..])
+            && helper.complete
             && let Some((_, body)) = suffix.split_once('{')
             && let Some(body) = body.strip_suffix('}')
             && let Some(candidates) = calls.get(&(helper.spelling, body.trim()))
@@ -73,6 +76,8 @@ pub(crate) fn cross_document(diff: &mut Diff, budget: &WorkBudget) -> Result<(),
             if let Some((signature, _)) = suffix.split_once('{') {
                 for (side, entries) in [left, right].into_iter().enumerate() {
                     for entry in entries {
+                        // Partial candidates still compete for the same
+                        // signature, even when they cannot win on it alone.
                         by_name.entry((prefix, entry.spelling, signature)).or_default()[side].push(entry);
                     }
                 }
@@ -81,6 +86,22 @@ pub(crate) fn cross_document(diff: &mut Diff, budget: &WorkBudget) -> Result<(),
         };
         if a.pair == b.pair || diff.rows[&a.pair].languages[0] != diff.rows[&b.pair].languages[1] {
             continue;
+        }
+        // A raw edit can stop inside a declaration when its final lines
+        // align with a neighbor. Require the complete original text and
+        // reject a surviving local declaration on either side.
+        if !a.complete || !b.complete {
+            let original = &diff.files[&a.pair].source().old().text()[a.location.bytes.clone()];
+            let revised = &diff.files[&b.pair].source().new_side().text()[b.location.bytes.clone()];
+            if original != revised || a.spelling != b.spelling { continue; }
+            let retained = |entry: &Declaration<'_>, opposite| {
+                let Some(other) = diff.files[&entry.pair].source().side(opposite) else { return false };
+                other.text().contains(original)
+                    || diff.rows[&entry.pair].declarations.iter().any(|(owner, _, token)| {
+                        *owner == opposite && &other.text()[token.clone()] == entry.spelling
+                    })
+            };
+            if retained(a, New) || retained(b, Old) { continue; }
         }
         links.push(Relationship::Move(a.location.clone(), b.location.clone()));
         if a.spelling != b.spelling {
@@ -93,6 +114,7 @@ pub(crate) fn cross_document(diff: &mut Diff, budget: &WorkBudget) -> Result<(),
     for [left, right] in by_name.into_values() {
         budget.check().map_err(stop)?;
         let ([a], [b]) = (&left[..], &right[..]) else { continue };
+        if !a.complete || !b.complete { continue; }
         if a.pair != b.pair && diff.rows[&a.pair].languages[0] == diff.rows[&b.pair].languages[1] {
             links.push(Relationship::Move(a.location.clone(), b.location.clone()));
         }

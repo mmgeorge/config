@@ -1,0 +1,67 @@
+@layer palette, layout, alerts;
+
+@layer palette {
+    :root {
+        color-scheme: light dark;
+        --ink: light-dark(#143145, #e8f3f4);
+        --water: light-dark(#077579, #63d8cc);
+        --warning: light-dark(#a04800, #ffad65);
+        --rule: color-mix(in srgb, var(--ink) 22%, transparent);
+    }
+}
+
+@layer layout {
+    .station {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 0.5rem 1.25rem;
+        padding: clamp(0.75rem, 2vw, 2rem);
+        border-block-start: 1px solid var(--rule);
+        color: var(--ink);
+        container: reading / inline-size;
+
+        & > header {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+        }
+
+        & :is(time, output) {
+            font-variant-numeric: tabular-nums;
+        }
+
+        &:has(input:checked) {
+            box-shadow: inset 4px 0 var(--water);
+        }
+    }
+
+    @container reading (width < 24rem) {
+        .station > header {
+            flex-direction: column;
+            gap: 0.25rem;
+        }
+    }
+}
+
+@layer alerts {
+    [data-level="watch"] output::before {
+        content: "↑ ";
+        color: var(--warning);
+    }
+
+    [data-level="flood"] output::before {
+        content: "⚠ ";
+        color: var(--warning);
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+        [data-level="flood"] output {
+            animation: attention 1s ease-out 3 alternate;
+        }
+    }
+
+    @keyframes attention {
+        from { opacity: 0.65; }
+        to { opacity: 1; }
+    }
+}

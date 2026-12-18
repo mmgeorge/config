@@ -238,7 +238,7 @@ async fn incremental_equals_fresh() {
 
 #[tokio::test]
 async fn disjoint_scope_overlays() {
-    let (engine, _) = service(Default::default());
+    let (engine, measurements) = service(Default::default());
     let body = "fn original() { work(); }\n";
     let after = Snapshot::new(vec![
         (DocumentId(1), rust("fn helper() { work(); }\n")),
@@ -253,7 +253,9 @@ async fn disjoint_scope_overlays() {
     }).unwrap();
     let subset = [ID, PairId(1)];
     assert!(local.analyze(&subset, Visible).await.unwrap().relationships().is_empty());
+    assert!(!measurements.drain().iter().any(|event| event.phase == "relationships.cross_document"));
     let unique = scope.analyze(&subset, Visible).await.unwrap();
+    assert!(measurements.drain().iter().any(|event| event.phase == "relationships.cross_document"));
     assert!(unique.relationships().iter().any(|link| matches!(link, Relationship::Move(a, b)
         if a.document == DOC && b.document == DocumentId(1))));
     assert!(unique.relationships().iter().any(|link| matches!(link, Relationship::Rename(_, _, _))));

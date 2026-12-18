@@ -15,7 +15,7 @@ Review each language and behavior in two passes. Work read-only. Your job is to 
 
 ## First pass — predict from source
 
-Read only the assigned `case.before.<ext>` and `case.after.<ext>` under `nvim/rust/forge/crates/forge-diff/tests/fixtures/`. Read both files in full, retaining whitespace, Unicode and line endings. Ignore hints in the folder name. If you already saw relevant expectations, tests, prior findings or output, disclose that exposure and request a fresh independent prediction.
+Read only the assigned `case.before.<ext>` and `case.after.<ext>` under `nvim/rust/forge/crates/forge-diff/tests/fixtures/single_file/`. Read both files in full, retaining whitespace, Unicode and line endings. Ignore hints in the folder name. If you already saw relevant expectations, tests, prior findings or output, disclose that exposure and request a fresh independent prediction.
 
 Use one-based lines and zero-based half-open UTF-8 byte columns. Record the source snapshot or file digests. Answer each question from the two sources.
 

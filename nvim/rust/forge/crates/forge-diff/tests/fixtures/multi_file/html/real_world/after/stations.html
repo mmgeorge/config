@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>North Sound · Station register</title>
+    <link rel="stylesheet" href="report.css">
+    <link rel="author" href="../../md/integration/field-manual.md">
+    <script defer src="listen.js"></script>
+  </head>
+  <body>
+    <header>
+      <nav aria-label="Field desk">
+        <a href="index.html">Evening report</a>
+        <a href="stations.html" aria-current="page">Stations</a>
+        <a href="handover.html">Prepare handover</a>
+      </nav>
+      <h1>Station register</h1>
+      <p>
+        <a href="../../json/integration/network.json" download>North Sound · revision 3</a>
+        includes three stations and two active tide gauges.
+      </p>
+    </header>
+    <main>
+      <section id="limits" aria-labelledby="station-list">
+        <h2 id="station-list">Reporting intervals and limits</h2>
+        <p>Positions use latitude followed by longitude. All times are UTC.</p>
+        <article id="isl">
+          <h3><span lang="fr">Île du Nord</span> <small>· reserve</small> · <code>ISL</code></h3>
+          <dl>
+            <dt>Position</dt>
+            <dd>48.460° N, 4.610° W</dd>
+            <dt>Sensors</dt>
+            <dd>Wind every <time datetime="PT15M">15 minutes</time> when enabled</dd>
+            <dt>Levels on file</dt>
+            <dd>Warning at 1.50 m · critical at 2.20 m</dd>
+          </dl>
+          <details>
+            <summary>Disabled for maintenance</summary>
+            <blockquote cite="../../json/integration/network.json">
+              <p>Inspect cable at low tide</p>
+            </blockquote>
+            <p>This wind station contributes no rows to the tide ledger.</p>
+          </details>
+        </article>
+        <article id="bay" lang="en">
+          <h3><span lang="fr">Baie d’Été</span> · <code>BAY</code></h3>
+          <dl>
+            <dt>Position</dt>
+            <dd>48.381° N, 4.520° W</dd>
+            <dt>Sensors</dt>
+            <dd>Wind and tide every <time datetime="PT5M">5 minutes</time></dd>
+            <dt>Levels</dt>
+            <dd>Warning at 1.80 m · critical at 2.40 m</dd>
+          </dl>
+          <details open>
+            <summary>Seven observations starting at 20:00</summary>
+            <ol class="sequence">
+              <li><data value="1.68">1.68 m</data></li>
+              <li><data value="1.84">1.84 m</data></li>
+              <li><data value="2.05">2.05 m</data> <em>estimated</em></li>
+              <li><data value="2.42">2.42 m</data> <a href="index.html#peak">critical</a></li>
+              <li><data value="2.15">2.15 m</data></li>
+              <li><data value="1.97">1.97 m</data></li>
+              <li><data value="1.77">1.77 m</data></li>
+            </ol>
+          </details>
+        </article>
+        <article id="hbr">
+          <h3><span lang="de">Hafenstraße</span> · <code>HBR</code></h3>
+          <dl>
+            <dt>Position</dt>
+            <dd>48.410° N, 4.480° W</dd>
+            <dt>Sensors</dt>
+            <dd>Rain and tide every <time datetime="PT10M">10 minutes</time></dd>
+            <dt>Levels</dt>
+            <dd>Warning at 2.10 m · critical at 2.90 m</dd>
+          </dl>
+          <details>
+            <summary>Four observations starting at 20:00</summary>
+            <ol class="sequence">
+              <li><data value="2.06">2.06 m</data></li>
+              <li><data value="2.16">2.16 m</data></li>
+              <li><a href="index.html#outage">Offline</a></li>
+              <li><data value="2.08">2.08 m</data></li>
+            </ol>
+          </details>
+        </article>
+      </section>
+      <aside aria-labelledby="sound-key">
+        <h2 id="sound-key">Listen to the samples</h2>
+        <p>
+          Each slot lasts half a second. A higher tone means a higher reading.
+          An estimate plays twice in one slot. Silence marks the offline slot.
+        </p>
+        <p>Read each station’s list above for the equivalent numbers and quality flags.</p>
+        <div id="players"></div>
+        <noscript>Enable JavaScript to generate the local audio clips.</noscript>
+        <template id="player">
+          <figure>
+            <figcaption></figcaption>
+            <audio controls preload="metadata">
+              <source type="audio/wav">
+              Audio playback is unavailable. Refer to the station list.
+            </audio>
+          </figure>
+        </template>
+      </aside>
+    </main>
+    <footer>
+      <a href="#limits">Back to the register</a> ·
+      <a href="index.html#readings">Compare timestamps</a>
+    </footer>
+  </body>
+</html>

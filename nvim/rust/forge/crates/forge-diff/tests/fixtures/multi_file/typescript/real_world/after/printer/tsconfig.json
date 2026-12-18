@@ -1,0 +1,8 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "erasableSyntaxOnly": false,
+    "lib": ["ES2024", "ESNext.Disposable", "Decorators"]
+  },
+  "include": ["*.ts", "*.cts"]
+}

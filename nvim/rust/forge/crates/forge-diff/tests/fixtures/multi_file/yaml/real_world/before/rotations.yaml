@@ -1,0 +1,25 @@
+%YAML 1.2
+---
+shift: !!str 0012
+starts: "2026-05-12T20:00:00Z"
+duties:
+  - &review {team: survey, action: review, stations: [BAY, HBR]}
+  - {team: maintenance, action: inspect, stations: [ISL]}
+handover:
+  repeat: *review
+  note: |-
+    Compare the two peak times.
+    Record any gap longer than ten minutes.
+---
+shift: !!str 0013
+starts: "2026-05-13T06:00:00Z"
+duties:
+  - team: survey
+    action: publish
+    stations: [BAY, HBR]
+handover:
+  repeat: null
+  note: >
+    Release the morning summary after
+    the field desk accepts the log.
+...

@@ -1,0 +1,73 @@
+# Field desk configuration for the overnight shift
+name = "North Sound"
+revision = 3
+timeZone = "UTC"
+
+[contact]
+team = "Field desk"
+channel = "overnight"
+
+[shift]
+starts = 2026-05-12T20:00:00Z
+handover = 06:00:00
+inspection = 2026-05-13
+localBriefing = 2026-05-13T09:30:00
+archive = 'D:\surveys\North Sound'
+notes = """
+Check the cable log before enabling the island station.
+Attach the calibration log to the morning report.
+"""
+match = '''^(BAY|HBR|ISL)-\d{8}\.csv$'''
+
+[export]
+maxRows = 12_000
+precision = 1e-3
+qualityMask = 0b0111
+missing = 0xFFFF
+permissions = 0o640
+"content.type" = "text/csv"
+columns = [
+  "code",
+  "observed_at",
+  "height",
+  "quality",
+]
+
+[[stations]]
+code = "HBR"
+name = "Hafenstraße"
+coordinates = [48.41, -4.48]
+interval = 10
+sensors = ["rain", "tide"]
+enabled = true
+
+[stations.levels]
+warning = 2.1
+critical = 2.9
+
+[[stations]]
+code = "BAY"
+name = "Baie d’Été"
+coordinates = [48.381, -4.52]
+interval = 5
+sensors = ["wind", "tide"]
+levels = { warning = 1.8, critical = 2.4 }
+enabled = true
+
+[[stations.calibration]]
+date = 2026-02-11
+offset = -0.04
+
+[[stations.calibration]]
+date = 2026-05-10
+offset = +0.015
+
+[[stations]]
+code = "ISL"
+name = "Île du Nord"
+coordinates = [48.46, -4.61]
+interval = 15
+sensors = ["wind"]
+levels = { warning = 1.5, critical = 2.2 }
+enabled = false
+maintenance = "Inspect cable at low tide"

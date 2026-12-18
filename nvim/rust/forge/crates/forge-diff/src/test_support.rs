@@ -50,15 +50,19 @@ pub struct ComparisonFixture {
     pub language: Option<SyntaxLanguage>,
 }
 
-/// Resolve a path under the shared fixture tree, regardless of the calling crate.
+/// Resolve a path under the single-file fixtures from any test consumer.
 pub fn fixture_path(relative: &str) -> PathBuf {
     assert!(Path::new(relative).components().all(|part| matches!(part, Component::Normal(_))));
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(relative)
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/single_file").join(relative)
+}
+
+/// Native project snapshots grouped by language and behavior.
+pub fn multi_file_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multi_file")
 }
 
 /// Discover language folders for the test runner and profiling examples.
 pub fn fixture_languages() -> Vec<String> {
-    // Standalone test resources such as c_headers contain files directly.
     directories("").into_iter().filter(|name| !directories(name).is_empty()).collect()
 }
 

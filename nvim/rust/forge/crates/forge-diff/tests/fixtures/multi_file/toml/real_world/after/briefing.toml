@@ -1,0 +1,36 @@
+# Print templates share station fields but each reader has a different focus.
+[default]
+locale = "en-GB"
+width = 72
+body = """
+{station} · {observed_at} UTC
+Highest measured level: {maximum} m
+"""
+fallback = "No measured value"
+
+[formats."public.summary"]
+includeEstimates = false
+description = "Print only confirmed peaks in metres."
+columns = [
+  { name = "name", width = 22 },
+  { name = "height", width = 8, digits = 2 },
+]
+
+[formats."shift.log"]
+includeEstimates = true
+description = """\
+    Keep the latest observation, \
+    then list gaps in time order. \
+    Include equipment notes.\
+    """
+columns = [
+  { name = "code", width = 5 },
+  { name = "observed_at", width = 20 },
+  { name = "quality", width = 12 },
+  { name = "height", width = 8, digits = 2 },
+]
+
+[labels]
+"station/unknown" = "No station code"
+'notes.pending' = 'Needs a second reading'
+"日本語" = "潮位観測所"

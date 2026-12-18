@@ -1,0 +1,48 @@
+{
+  "$schema": "./network.schema.json",
+  "name": "North Sound",
+  "revision": 3,
+  "timeZone": "UTC",
+  "contact": { "team": "Field desk", "channel": "overnight" },
+  "stations": [
+    {
+      "code": "BAY",
+      "name": "Baie d’Été",
+      "coordinates": [48.381, -4.52],
+      "interval": 5,
+      "sensors": ["wind", "tide"],
+      "levels": {
+        "warning": 1.8,
+        "critical": 2.4
+      },
+      "enabled": true,
+      "maintenance": null
+    },
+    {
+      "code": "HBR",
+      "name": "Hafenstraße",
+      "coordinates": [48.41, -4.48],
+      "interval": 10,
+      "sensors": ["rain", "tide"],
+      "levels": {
+        "warning": 2.1,
+        "critical": 2.9
+      },
+      "enabled": true,
+      "maintenance": null
+    },
+    {
+      "code": "ISL",
+      "name": "Île du Nord",
+      "coordinates": [48.46, -4.61],
+      "interval": 15,
+      "sensors": ["wind"],
+      "levels": {
+        "warning": 1.5,
+        "critical": 2.2
+      },
+      "enabled": false,
+      "maintenance": "Inspect cable at low tide"
+    }
+  ]
+}

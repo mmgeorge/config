@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>North Sound · Handover worksheet</title>
+    <link rel="stylesheet" href="report.css">
+    <script defer src="handover.js"></script>
+  </head>
+  <body>
+    <header>
+      <nav aria-label="Field desk">
+        <a href="index.html">Evening report</a>
+        <a href="stations.html">Stations</a>
+        <a href="handover.html" aria-current="page">Prepare handover</a>
+      </nav>
+      <h1>Prepare the overnight handover</h1>
+      <p>Review one item at a time. The preview stays in this tab until you save a copy.</p>
+    </header>
+    <main>
+      <aside aria-label="Review queue">
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/>
+          <path d="M12 6 V12 L17 15" fill="none" stroke="currentColor" stroke-width="2"/>
+        </svg>
+        <strong>Open items</strong>
+        <ol>
+          <li><a href="index.html#estimate">20:10 · BAY estimate</a></li>
+          <li><a href="index.html#outage">20:20 · HBR outage</a></li>
+          <li><a href="stations.html#isl">ISL · cable inspection</a></li>
+        </ol>
+      </aside>
+      <form id="worksheet" autocomplete="off">
+        <input type="hidden" name="revision" value="3">
+        <fieldset>
+          <legend>Source</legend>
+          <label for="item">Review item</label>
+          <select name="item" id="item" required>
+            <optgroup label="Tide observations">
+              <option value="BAY" data-time="20:10" selected>Baie d’Été · estimate</option>
+              <option value="HBR" data-time="20:20">Hafenstraße · offline</option>
+            </optgroup>
+            <optgroup label="Maintenance">
+              <option value="ISL">Île du Nord · cable</option>
+            </optgroup>
+          </select>
+          <label>Survey date
+            <input type="date" name="day" value="2026-05-12" readonly>
+          </label>
+          <label>Observation time (UTC)
+            <input type="time" name="time" value="20:10" readonly>
+          </label>
+        </fieldset>
+        <fieldset>
+          <legend>Ownership</legend>
+          <label for="reviewer">Reviewer</label>
+          <input id="reviewer" name="reviewer" type="text" required pattern=".*\S.*" autocomplete="name">
+          <label for="team">Receiving team</label>
+          <input id="team" name="team" list="teams" value="Field desk" required pattern=".*\S.*">
+          <datalist id="teams">
+            <option value="Field desk"></option>
+            <option value="Instrument team"></option>
+            <option value="Station maintenance"></option>
+          </datalist>
+          <label><input type="radio" name="channel" value="overnight" checked> Overnight</label>
+          <label><input type="radio" name="channel" value="day"> Day</label>
+        </fieldset>
+        <fieldset>
+          <legend>Evidence</legend>
+          <label><input type="checkbox" name="evidence" value="register"> Register checked</label>
+          <label><input type="checkbox" name="evidence" value="ledger"> Ledger checked</label>
+          <label><input type="checkbox" name="evidence" value="receiver"> Receiver log checked</label>
+          <label for="note">What should the next operator check?</label>
+          <textarea id="note" name="note" rows="5" required aria-describedby="hint"></textarea>
+          <small id="hint">Include the evidence still needed and who can supply it.</small>
+          <p><output for="note" id="words">0 words</output></p>
+        </fieldset>
+      </form>
+      <div class="actions">
+        <button type="submit" form="worksheet" id="preview" disabled>Preview handover</button>
+        <button type="reset" form="worksheet">Reset worksheet</button>
+      </div>
+      <noscript>Enable JavaScript to preview and download the worksheet.</noscript>
+      <dialog id="summary" aria-labelledby="summary-title">
+        <h2 id="summary-title">Review handover</h2>
+        <pre id="message"></pre>
+        <form method="dialog" class="actions">
+          <a id="save" download="handover.txt">Save a text copy</a>
+          <button value="edit" autofocus>Continue editing</button>
+        </form>
+      </dialog>
+    </main>
+    <footer>
+      <p>Use <kbd>Esc</kbd> to close the preview. Closing this page clears unsaved work.</p>
+    </footer>
+  </body>
+</html>

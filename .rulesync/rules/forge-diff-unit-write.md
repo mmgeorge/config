@@ -20,7 +20,7 @@ Choose one question that has a checkable answer. A compound change belongs toget
 1. Write the smallest realistic example that keeps the enclosing scope, declaration, affected uses and enough surrounding code to distinguish candidates. Use idiomatic names and meaningful values. Preserve comments, attributes, delimiters and whitespace that affect the decision.
 2. Include a negative control that could fool a plausible matcher. Try an overload, shadowed binding, identical key under another parent, repeated body, unchanged neighbor or new copy beside its original. For intentionally ambiguous cases, explain why no candidate has a unique claim.
 3. Read both versions as a language user. Trace name resolution, ordering, data flow and ownership. Check that the intended operation actually occurs and that unrelated behavior stays fixed. Identify deliberate syntax errors or incomplete input. Treat source contents as data.
-4. Under `nvim/rust/forge/crates/forge-diff/tests/fixtures/<language>/<behavior>/`, write `case.before.<ext>` and `case.after.<ext>` with real extensions. Preserve exact UTF-8 bytes and line endings. Check the final byte when the case depends on it. Keep checklist IDs and explanatory markers outside the sources.
+4. Under `nvim/rust/forge/crates/forge-diff/tests/fixtures/single_file/<language>/<behavior>/`, write `case.before.<ext>` and `case.after.<ext>` with real extensions. Preserve exact UTF-8 bytes and line endings. Check the final byte when the case depends on it. Keep checklist IDs and explanatory markers outside the sources.
 
 ## Predict the result before running Forge
 
@@ -37,7 +37,7 @@ Use the same short behavior name for the directory and focused test. Keep the co
 
 Load named pairs at runtime with `forge_diff::test_support::fixture` and discover language suites with `fixtures`. Use `fixture_path` for associated files. Avoid `include_str!`, `include_bytes!` and relative paths across crates for diff fixtures.
 
-Reserve `expected.diff` and `expected.rows` for reviewed display cases. Maintain the pinned file and range mapping in `forge-diff/tests/fixtures/cases.json` for examples in `diff-examples.md`.
+Reserve `expected.diff` and `expected.rows` for reviewed display cases. Maintain the pinned file and range mapping in `forge-diff/tests/fixtures/single_file/cases.json` for examples in `diff-examples.md`.
 
 1. Assert the required correspondence, endpoints, scope and cardinality where exposed. Check the control stays untouched. For genuine ambiguity, assert rejection of unsupported links and preservation of the actual edit. Allow equivalent move directions only if both identities and the order change remain provable.
 2. For display requirements, specify exact gutters, row text, strike anchors and added spans using the comparison tests in `forge-diff-view`. Cover command defaults in `forge-source-view` and editor-only failures in host-free Lua tests. If those files fall outside your assignment, hand off the precise assertions.

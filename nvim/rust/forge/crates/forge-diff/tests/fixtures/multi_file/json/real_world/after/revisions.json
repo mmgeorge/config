@@ -1,0 +1,30 @@
+[
+  {
+    "revision": 1,
+    "at": "2026-02-11T09:00:00Z",
+    "source": "initial survey",
+    "adjustments": [
+      { "station": "HBR", "offset": 0.01, "notes": ["Quai Est · contrôle"] },
+      { "station": "BAY", "offset": -0.04, "notes": ["outer pier", "initial zero"] }
+    ]
+  },
+  {
+    "revision": 2,
+    "at": "2026-05-10T07:30:00Z",
+    "source": "calibration",
+    "adjustments": [
+      { "station": "BAY", "offset": 0.02, "notes": ["Gauge \"B\" replaced"] }
+    ]
+  },
+  {
+    "revision": 3,
+    "at": "2026-05-12T19:30:00Z",
+    "source": "desk handover",
+    "adjustments": [],
+    "labels": {
+      "review/audit": "field desk",
+      "error~margin": 2.5e-3
+    },
+    "publishedFields": ["/labels/review~1audit", "/labels/error~0margin"]
+  }
+]
