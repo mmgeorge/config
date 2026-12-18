@@ -19,6 +19,15 @@ pub struct FileNavigation {
 }
 
 impl FileNavigation {
+    pub(crate) fn from_paths(old: String, new: String) -> Self {
+        Self {
+            old: Some(old),
+            new: Some(new),
+            context: HashMap::new(),
+            revealed_offsets: OnceLock::new(),
+        }
+    }
+
     /// Determine ambiguity independently for each side of each hunk.
     pub fn from_patch(file: &PatchFile<'_>) -> Self {
         let mut context = HashMap::new();

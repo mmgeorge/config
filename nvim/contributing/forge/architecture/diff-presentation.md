@@ -4,6 +4,12 @@ Each view that rendered its own diffs would disagree about hunks, gutters, and f
 
 [Buffers and rendering](buffers-and-rendering.md) covers publication.
 
+`ForgeDiffBeforeAfter` opens a standalone read-only source document. The host
+discovers corresponding files and passes their complete source snapshots to
+the shared diff projection. File headings are available on open and each
+file's syntax and comparison are prepared when expanded. With a baseline
+revision the command uses the existing repository comparison document.
+
 Check configuration approvals adapt host-authored field diffs and helper source diffs through `forge.render.diff_component`. The shared picker accepts styled child content beneath expandable section rows, preserving diff spans through wrapping and scrolling. Approval controls remain owned by the permission picker; expanding a section never submits a decision.
 
 ## Shared presenter

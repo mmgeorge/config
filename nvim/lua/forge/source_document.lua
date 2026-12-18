@@ -317,6 +317,7 @@ function M.open(options)
   local function open_native()
   local params = options.walkthrough_input and { operation = "change", document = state.document, annotation_document = options.annotation_document, input = options.walkthrough_input, review = options.walkthrough_review }
     or options.harness_input and { operation = "open_diff", document = state.document, input = options.harness_input }
+    or options.before_after and { operation = "before_after", document = state.document, directory = options.workspace }
     or options.oid and { operation = "commit_message", document = state.document, workspace = options.workspace, oid = options.oid }
     or options.status_document and { operation = "about_message", document = state.document, text = assert(options.message, "About message is missing") }
     or { operation = "open", document = state.document, workspace = options.workspace,
@@ -375,7 +376,7 @@ function M.open(options)
         end,
         changed = function(identity, closed) source_changed(state, identity, closed) end,
         handler = {
-          open = options.harness_input and function()
+          open = (options.harness_input or options.before_after) and function()
             if state.active and not state.pending then
               require("forge.views.harness.source_actions").open_diff_line(state.replica, options.source_workspace)
             end
@@ -391,6 +392,9 @@ function M.open(options)
     if params.operation == "commit_message" then
       vim.api.nvim_buf_set_name(state.replica.buffer, "GitCommit://" .. display_revision)
       vim.bo[state.replica.buffer].filetype = "gitcommit"
+    elseif options.before_after then
+      local name = require("forge.infra.buffer_uri")("ForgeDiffBeforeAfter", options.workspace)
+      vim.api.nvim_buf_set_name(state.replica.buffer, name .. "#" .. state.replica.buffer)
     else
       local name = require("forge.infra.buffer_uri")("FileRevision", options.path, display_revision)
       vim.api.nvim_buf_set_name(state.replica.buffer, name .. "#" .. next_document)
@@ -435,6 +439,12 @@ end
 
 function M.open_harness_diff(options)
   return M.open(vim.tbl_extend("force", options, { workspace = options.session_id, path = "tool-diff", harness_input = options.input }))
+end
+
+--- Compare saved fixture pairs rooted at the editor's current directory.
+---@param directory string Absolute path to scan.
+function M.open_before_after(directory)
+  return M.open({ workspace = directory, path = "before-after", before_after = true, source_workspace = directory })
 end
 
 function M.close(state, on_closed)

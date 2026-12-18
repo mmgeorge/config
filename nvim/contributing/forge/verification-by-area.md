@@ -8,6 +8,11 @@ On Windows, run `resolution::tests::` in `forge-shell` to check the names submit
 
 ## Source comparison fixtures
 
+For manual review, run `:ForgeDiffBeforeAfter` from the fixture directory and
+expand the pair headings. To review saved tracked integration changes, pass the
+fixture's baseline revision. The `forge-source-view` integration suite covers
+recursive pair discovery and opening a second comparison independently.
+
 Use a behavior name under `forge-diff/tests/fixtures/<language>/`. Keep complete before and after declarations or files, independently authored `expected.diff` correspondence and `expected.rows` presentation. The shared `cases.json` maps the imported examples to their original path and Git ranges. Review both original files when updating expectations. Run the comparison suites in `forge-diff` and `forge-diff-view` and check staging separately in `forge-git-status`. The view suite checks one-row and normal pages.
 
 ## Summary

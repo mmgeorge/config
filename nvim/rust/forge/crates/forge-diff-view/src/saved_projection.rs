@@ -69,7 +69,7 @@ struct SavedFileProjection {
     display_path: String,
     metadata: Vec<Range<usize>>,
     change: FileChange,
-    counts: (u64, u64),
+    counts: Option<(u64, u64)>,
     expanded: bool,
     expansion: Option<SourceExpansionState>,
     restore_rows: usize,
@@ -197,6 +197,38 @@ impl crate::view::anchor::EvidenceLookup for SavedDiffProjection {
 }
 
 impl SavedDiffProjection {
+    /// Display complete file pairs without first converting them to a unified patch.
+    pub fn from_pairs(
+        pairs: Vec<(String, String, DocumentPair<forge_syntax::source::SourceVersion>)>,
+    ) -> Self {
+        let file = pairs.into_iter().enumerate().map(|(index, (old, new, source))| {
+            let change = if source.old().text() == source.new_side().text() {
+                FileChange::Unchanged
+            } else {
+                FileChange::Modified
+            };
+            Arc::new(SavedFileProjection {
+                key: format!("{index}:{:x}", Sha256::digest(format!("{old}\0{new}"))),
+                display_path: format!("{old} → {new}"),
+                path: new.clone(),
+                navigation: Arc::new(FileNavigation::from_paths(old, new)),
+                metadata: Vec::new(),
+                change,
+                counts: None,
+                expanded: index == 0,
+                expansion: None,
+                restore_rows: 0,
+                formatted: Default::default(),
+                content: Arc::new(SavedFileContent::Source {
+                    source,
+                    projection: None,
+                    diagnostic: None,
+                }),
+            })
+        }).collect();
+        Self { text: Arc::new(String::new()), file, options: DiffViewOptions::default() }
+    }
+
     /// Parse the saved patch and validate any accompanying source pairs.
     ///
     /// An invalid patch fails construction. Files whose source pair is missing or mismatched
@@ -308,7 +340,7 @@ impl SavedDiffProjection {
                 },
                 metadata: metadata_ranges(patch, &source.text),
                 path,
-                counts,
+                counts: Some(counts),
                 change: file_change(patch),
                 expanded: true,
                 expansion: None,
@@ -518,6 +550,10 @@ impl SavedDiffProjection {
         let projection = projection.into_reconfigured(self.options)?;
         let source = source.clone();
         let file = Arc::make_mut(file);
+        if file.counts.is_none() {
+            let counts = projection.analysis().line_counts();
+            file.counts = Some((counts.added, counts.deleted));
+        }
         file.expansion = None;
         file.formatted = Default::default();
         file.content = Arc::new(SavedFileContent::Source {
@@ -801,7 +837,7 @@ impl SavedDiffProjection {
                 BlockId(prefix.clone()),
                 file.change,
                 &file.display_path.replace(['\n', '\r'], " "),
-                Some(file.counts),
+                file.counts,
             )?;
             header.metadata.content_node = Some(identity.clone());
             header.metadata.section.push(DeferredSection {

@@ -11,7 +11,7 @@ return {
       { "og", "<Cmd>ForgeWorktreeOpen<CR>", desc = "Open an existing worktree in WezTerm" },
     },
     cmd = {
-      "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision",
+      "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision", "ForgeDiffBeforeAfter",
       "ForgeWorktreeOpen",
       "ForgeHarness", "ForgeHarnessNew", "ForgeHarnessLog", "ForgeConfig", "ForgeHistoryClear", "ForgePrune", "ForgePermissions", "ForgeStartupLog",
       "ForgeInline", "ForgeAsk",
@@ -205,6 +205,18 @@ return {
       local revisions = require("forge.revisions")
       revisions.setup()
       local complete_branches = revisions.values
+
+      vim.api.nvim_create_user_command("ForgeDiffBeforeAfter", function(command)
+        if command.args == "" then
+          require("forge.source_document").open_before_after(vim.fn.getcwd())
+        else
+          forge.open_branch_diff(command.args)
+        end
+      end, {
+        nargs = "?",
+        complete = complete_branches,
+        desc = "Review before/after file pairs or integration edits against a Git revision",
+      })
 
       vim.api.nvim_create_user_command("ForgeBranchDiff", function(command)
         forge.open_branch_diff(command.args)

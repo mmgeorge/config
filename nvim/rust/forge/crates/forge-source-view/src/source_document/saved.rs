@@ -19,8 +19,12 @@ use forge_syntax::{
 };
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
+
+#[path = "pairs.rs"]
+mod pairs;
 
 pub(super) struct SavedDocument {
     model: SavedDiffProjection,
@@ -48,6 +52,11 @@ enum SavedOpening {
     },
 }
 
+enum SavedInput {
+    Patch(SavedDiffSource),
+    Directory(PathBuf),
+}
+
 struct PreparedSaved {
     file: Option<String>,
     model: SavedDiffProjection,
@@ -62,6 +71,26 @@ impl SourceDocumentService {
         title: String,
         source: SavedDiffSource,
     ) -> Result<SourceOpen> {
+        self.open_saved(id, title, SavedInput::Patch(source)).await
+    }
+
+    /// Open all matching before and after snapshots underneath the selected directory.
+    pub async fn open_before_after(&self, id: DocumentId, directory: PathBuf) -> Result<SourceOpen> {
+        ensure!(directory.is_absolute(), "comparison directory must be absolute");
+        self.open_saved(
+            id,
+            "Before / After".into(),
+            SavedInput::Directory(directory),
+        )
+        .await
+    }
+
+    async fn open_saved(
+        &self,
+        id: DocumentId,
+        title: String,
+        input: SavedInput,
+    ) -> Result<SourceOpen> {
         id.validate()?;
         ensure!(!title.contains(['\0', '\n', '\r']), "invalid source title");
         ensure!(
@@ -75,15 +104,29 @@ impl SourceDocumentService {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let prepared = async {
-                let input_bytes = source.text.len();
+                let patch_fallback = matches!(&input, SavedInput::Patch(_));
+                let input_bytes = match &input {
+                    SavedInput::Patch(source) => source.text.len(),
+                    SavedInput::Directory(_) => 0,
+                };
                 let (original, model) =
                     saved_worker(syntax.pool(), input_bytes, move || {
-                        let original =
-                            SourceVersion::from_shared(source.text.clone(), Representation::Raw)?;
-                        Ok((
-                            original,
-                            SavedDiffProjection::new(source, SavedPatchPresentation::Raw),
-                        ))
+                        match input {
+                            SavedInput::Patch(source) => {
+                                let original = SourceVersion::from_shared(
+                                    source.text.clone(),
+                                    Representation::Raw,
+                                )?;
+                                Ok((
+                                    original,
+                                    SavedDiffProjection::new(source, SavedPatchPresentation::Raw),
+                                ))
+                            }
+                            SavedInput::Directory(directory) => {
+                                let model = pairs::load(&directory)?;
+                                Ok((SourceVersion::empty(Representation::Raw), Ok(model)))
+                            }
+                        }
                     })
                     .await?;
                 let model = match model {
@@ -112,10 +155,11 @@ impl SourceDocumentService {
                         object,
                         prepared: Box::new((prepared, buffer)),
                     }),
-                    Err(failure) => Ok(SavedOpening::Raw {
+                    Err(failure) if patch_fallback => Ok(SavedOpening::Raw {
                         original,
                         diagnostic: failure,
                     }),
+                    Err(failure) => Err(failure),
                 }
             }
             .await;

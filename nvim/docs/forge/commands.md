@@ -224,6 +224,7 @@ preview in place.
 | `:ForgeBranchDiff <revision>` | One branch or revision | Compare saved tracked files against that revision |
 | `:ForgeBranchDiffFile <file> <revision>` | File, then branch or revision | Open that comparison for one file |
 | `:ForgeFileRevision <file> <commit>` | File, then revision | Open a read-only historical file |
+| `:ForgeDiffBeforeAfter [revision]` | Optional integration baseline revision | Compare paired files in the current directory tree, or saved tracked changes against the revision |
 
 Press `ok` or run `:ForgeStatus` to open Status in a new tab or focus the
 existing Status tab for the current workspace. This also works from BranchDiff
@@ -589,6 +590,19 @@ settlement. Files retain their settled section even when the replacement index h
 an older timestamp, without restarting Neovim.
 
 For example, `:ForgeFileRevision README.md HEAD` opens the committed README.
+
+Run `:ForgeDiffBeforeAfter` from a fixture checkout to review pairs such as
+`case.before.rs` and `case.after.rs`. Forge searches the current Neovim working
+directory recursively and pairs files in the same directory with the same
+stem and extension. Names ending in `.before` and `.after` work too.
+Unpaired files, symbolic links and Git metadata are skipped. Use the file
+headings to open each comparison and the usual diff controls to inspect it.
+Forge reads the saved files as UTF-8 and lists identical pairs as unchanged.
+
+For integration examples, pass the baseline recorded in the case notes,
+such as `:ForgeDiffBeforeAfter fc98d1a6`. This opens the repository comparison
+against the saved tracked worktree, including staged changes. Add new
+integration sources to the index if they should appear in that comparison.
 Revision arguments use the shared revision completion source. File-specific
 commands complete the file argument before the revision argument.
 

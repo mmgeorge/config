@@ -34,6 +34,46 @@ fn control(frame: &BufferSnapshot, sequence: u64, action: &str) -> DocumentInput
 }
 
 #[tokio::test]
+async fn before_after_discovers_and_opens_nested_pairs_independently() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for name in ["a", "b", ".git"] {
+        std::fs::create_dir(root.join(name))?;
+    }
+    for (path, text) in [
+        ("a/case.before.txt", "old label\n"),
+        ("a/case.after.txt", "new label\n"),
+        ("b/case.before", "early arrival\n"),
+        ("b/case.after", "late arrival\n"),
+        ("b/orphan.before.txt", "unpaired\n"),
+        (".git/ignored.before", "old metadata\n"),
+        (".git/ignored.after", "new metadata\n"),
+    ] {
+        std::fs::write(root.join(path), text)?;
+    }
+    let (service, _, _) = saved_documents();
+    let id = DocumentId("before-after".into());
+    let opened = service.open_before_after(id.clone(), root.to_path_buf()).await?;
+    let headings = opened.snapshot.block.iter()
+        .filter(|block| !block.metadata.section.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(headings.len(), 2);
+    assert!(headings[0].text.wire_rows().join("").contains("a/case.before.txt"));
+    assert!(headings[1].text.wire_rows().join("").contains("b/case.after"));
+    assert!(headings[0].metadata.section[0].open);
+    assert!(!headings[1].metadata.section[0].open);
+    let mut expand = control(&opened.snapshot, 1, "source_expand");
+    expand.block = headings[1].id.clone();
+    service.demand(expand).await?;
+    let snapshot = service.snapshot(&id).await?;
+    assert!(snapshot.block.iter().flat_map(|block| &block.metadata.source_lines)
+        .any(|line| line.path == "b/case.after" && line.line == 1));
+    assert!(snapshot.block.iter().flat_map(|block| block.text.wire_rows())
+        .any(|line| line.contains("late arrival")));
+    Ok(())
+}
+
+#[tokio::test]
 async fn saved_patch_preserves_exact_code_rows_for_navigation() -> Result<()> {
     use forge_diff::saved_source::SavedDiffSource;
     let (service, _, _) = saved_documents();

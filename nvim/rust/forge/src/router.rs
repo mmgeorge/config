@@ -388,6 +388,10 @@ enum StatusRequest {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum SourceRequest {
+    BeforeAfter {
+        document: DocumentId,
+        directory: PathBuf,
+    },
     Open {
         document: DocumentId,
         workspace: PathBuf,
@@ -870,6 +874,10 @@ impl HostRouter {
             RoutedMethod::RepositorySourceDocument => {
                 let params: SourceRequest = request.take_params()?;
                 let response = match params {
+                    SourceRequest::BeforeAfter { document, directory } => Response::success(
+                        request.id,
+                        self.host.sources.open_before_after(document, directory).await?,
+                    )?,
                     SourceRequest::Open {
                         document,
                         workspace,

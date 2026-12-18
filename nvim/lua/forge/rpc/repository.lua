@@ -41,6 +41,7 @@ local M = {}
 
 ---@alias ForgeRepoSourceRequest
 ---| {operation:"open", document:string, workspace:string, revision:string, path:string}
+---| {operation:"before_after", document:string, directory:string}
 ---| {operation:"demand", input:ForgeDocumentInput}
 ---| {operation:"snapshot"|"close", document:string}
 ---| {operation:"close_view", document:string, view:string}
