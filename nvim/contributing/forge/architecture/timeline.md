@@ -647,6 +647,10 @@ The Thinking and Thought headings show elapsed time, tools and usage. The
 root exchange owns the net **Edits** result before **Checkpoint** and **Checks**.
 Its [reconstructed patch](checkpoints.md#change-attribution) advances at file
 commit boundaries. A commentary's nested Edits group still counts operations.
+A root exchange with reported plan draft changes also shows **Edits · plan files**.
+Live publication records the latest plan edit revision. Saved history discovers
+the fold from tool and callback path records and loads their patches on expansion.
+The fold preserves successive patches and displays paths relative to the plan directory.
 Clock refresh borrows the active section's clock and indexed running tools.
 It reads occupied tool time from the retained heading facts
 and redraws a Tools group only while one of its calls runs.

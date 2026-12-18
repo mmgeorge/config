@@ -63,6 +63,7 @@ impl RootEdits {
             root: self.owner.clone(),
             presentation: presentation.clone(),
             current: Arc::downgrade(&self.current),
+            plan_revision: self.view.plan_revision(),
         })
     }
 
@@ -76,6 +77,9 @@ impl RootEdits {
     ) {
         self.revision += 1;
         let revision = self.revision;
+        if changes.files().iter().any(forge_exchange::change::authoring_change) {
+            self.view.note_plan_edit(revision);
+        }
         let previous = self.tail.take();
         let (sender, replay) = watch::channel(None);
         self.tail = Some(replay.clone());
@@ -83,7 +87,9 @@ impl RootEdits {
         self.current = Arc::new(());
         let view = self.view.clone();
         if before.is_none() && previous.is_none() {
-            let result = incomplete();
+            let mut ledger = EditLedger::default();
+            ledger.record_ordered(&objects, None, &changes, started, revision);
+            let result = Arc::new(ledger);
             view.publish(result.view());
             sender.send_replace(Some(result));
             return;
@@ -133,6 +139,7 @@ pub(super) struct EditPublication {
     presentation: Arc<Mutex<SessionPresentation>>,
     replay: Replay,
     current: Weak<()>,
+    plan_revision: Option<usize>,
 }
 
 impl EditPublication {
@@ -143,7 +150,7 @@ impl EditPublication {
         if self.current.upgrade().is_none() {
             return Ok(None);
         }
-        presentation.update_reported_edits(&self.root, edits.view())
+        presentation.update_reported_edits(&self.root, edits.view(), self.plan_revision)
     }
 }
 

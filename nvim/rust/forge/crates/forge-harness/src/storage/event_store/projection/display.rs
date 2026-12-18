@@ -95,6 +95,7 @@ pub(in crate::storage::event_store) struct SavedExchange {
     opening: Opening,
     opening_stream_id: Option<String>,
     has_agents: bool,
+    has_plan_edits: bool,
     failure: Option<String>,
     summary: DisplaySummary,
     notices: Vec<Notice>,
@@ -173,7 +174,9 @@ enum ThoughtRowKind {
 
 impl SavedExchange {
     fn closed_record(record: records::ClosedExchange) -> Self {
-        Self::from_opening(record.opening, DisplaySummary::Closed(record.summary))
+        let mut exchange = Self::from_opening(record.opening, DisplaySummary::Closed(record.summary));
+        exchange.has_plan_edits = record.has_plan_edits;
+        exchange
     }
 
     fn from_opening(record: records::OpeningRecord, summary: DisplaySummary) -> Self {
@@ -183,6 +186,7 @@ impl SavedExchange {
             opening: record.opening,
             opening_stream_id: record.opening_stream_id,
             has_agents: record.has_agents,
+            has_plan_edits: false,
             failure: record.failure,
             summary,
             notices: Vec::new(),
@@ -1497,8 +1501,16 @@ fn workspace_results(
     } else {
         Checkpoint::Absent
     };
-    workspace::rows(renderer, exchange_id, edits, checkpoint)?
-        .into_iter()
+    let mut rows = workspace::rows(renderer, exchange_id, edits, checkpoint)?;
+    if exchange.has_plan_edits && exchange.session_id == viewing_session_id {
+        let source = crate::storage::IndexedFileChanges::plan(
+            viewing_session_id,
+            summary.exchange_id,
+            None,
+        );
+        rows.insert(0, workspace::plan_edits(renderer, exchange_id, source)?);
+    }
+    rows.into_iter()
         .map(|row| workspace::retained(row, width, exchange_id))
         .collect()
 }

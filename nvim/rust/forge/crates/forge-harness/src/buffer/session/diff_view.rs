@@ -513,7 +513,8 @@ pub(crate) async fn update(
                                     .cloned(),
                                 _ => None,
                             },
-                            edit_session: in_edit_group(open, id).then(|| session_id.clone()),
+                            edit_session: (id.0.ends_with(super::super::projection::workspace::PLAN_EDITS_SUFFIX)
+                                || in_edit_group(open, id)).then(|| session_id.clone()),
                         })
                     })
                     .collect::<Vec<_>>();

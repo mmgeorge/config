@@ -2250,11 +2250,17 @@ impl SessionPresentation {
         &mut self,
         exchange_id: &str,
         edits: Arc<forge_exchange::change::replay::ReportedEdits>,
+        plan_revision: Option<usize>,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(patch) = self.timeline.update_reported_edits(exchange_id, Arc::clone(&edits))? else {
+        let Some(patch) = self.timeline.update_reported_edits(
+            exchange_id,
+            Arc::clone(&edits),
+            plan_revision,
+        )? else {
             return Ok(None);
         };
-        if let Some(open) = self.open.as_mut()
+        if plan_revision.is_none()
+            && let Some(open) = self.open.as_mut()
             && open.agent_scope.is_none()
             && !open.saved_agent_scope
             && open.view.failure.is_none()

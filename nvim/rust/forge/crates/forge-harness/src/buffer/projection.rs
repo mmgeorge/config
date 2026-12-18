@@ -3429,9 +3429,26 @@ impl<'profile> TimelineRenderer<'profile> {
                 Checkpoint::Unavailable(reason)
             }
         };
+        let id = section.id();
+        let plan_revision = section
+            .exchange
+            .metrics
+            .live_edits
+            .as_ref()
+            .and_then(|edits| edits.plan_revision());
+        if let Some(revision) = plan_revision {
+            let source = crate::storage::IndexedFileChanges::plan(
+                &section.exchange.session_id,
+                id.parse()?,
+                Some(revision),
+            );
+            let renderer = TranscriptRenderer::new(self.content_width())?;
+            let row = workspace::plan_edits(&renderer, &id, source)?;
+            self.push_change_tree(row)?;
+        }
         for row in workspace::rows(
             &TranscriptRenderer::new(self.content_width())?,
-            &section.id(),
+            &id,
             edits.as_deref().map(workspace::Edits::resident),
             checkpoint,
         )? {

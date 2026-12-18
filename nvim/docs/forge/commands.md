@@ -1668,6 +1668,9 @@ the original files. Replacing one line twice counts as one replacement. Expand
 the Edits group under commentary to inspect each operation separately.
 An **incomplete** label means Forge could verify only part of the reported work.
 
+When an agent edits the plan draft, **Edits · plan files** opens its recorded
+patches in order. The fold appears on live turns and in saved history.
+
 **Checkpoint** compares the opening and closing workspace captures. It includes
 changes from commands, formatters, child agents and other writers. **Matches
 edits** means the captured changes agree with the reconstructed result, including

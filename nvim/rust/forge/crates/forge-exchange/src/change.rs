@@ -8,10 +8,22 @@ use std::collections::BTreeSet;
 /// Name of the state directory that holds every session's plan authoring trees.
 pub const AUTHORING_ROOT: &str = "plan-workspaces";
 
+/// Get the normalized path segment that identifies the current plan authoring tree.
+pub fn authoring_marker() -> &'static str {
+    static MARKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("/state/v{}/{AUTHORING_ROOT}/", crate::state::VERSION)
+    });
+    MARKER.as_str()
+}
+
 /// Locate a plan authoring path after the caller normalizes its separators.
 pub fn authoring_suffix(path: &str) -> Option<&str> {
-    let marker = format!("/state/v{}/{AUTHORING_ROOT}/", crate::state::VERSION);
-    path.split_once(&marker).map(|(_, suffix)| suffix)
+    path.split_once(authoring_marker()).map(|(_, suffix)| suffix)
+}
+
+/// Select reported operations that touch a plan authoring file.
+pub fn authoring_change(change: &ProviderFileChange) -> bool {
+    change_paths(change).any(|path| authoring_suffix(&path).is_some())
 }
 
 /// Omit plan authoring files from workspace totals and handoff summaries.
@@ -125,11 +137,12 @@ impl ProviderDiffBuilder {
 
     /// Render actual committed host operations separately from native tool snapshots.
     pub fn build_changes(changes: &ProviderChangeSet) -> Option<String> {
-        let mut builder = Self::default();
-        for change in changes.files() {
-            merge_change(&mut builder.projection, change);
-        }
-        builder.finish()
+        Self::from_changes(changes.files().iter())
+    }
+
+    /// Render the plan operations in this report using the standard provider diff format.
+    pub fn build_authoring_changes(changes: &ProviderChangeSet) -> Option<String> {
+        Self::from_changes(changes.files().iter().filter(|change| authoring_change(change)))
     }
 
     /// Include successful edits from each provider turn in an exchange.
@@ -157,6 +170,16 @@ impl ProviderDiffBuilder {
             render_projection(&mut output, projection);
         }
         (!output.is_empty()).then_some(output)
+    }
+
+    fn from_changes<'change>(
+        changes: impl Iterator<Item = &'change ProviderFileChange>,
+    ) -> Option<String> {
+        let mut builder = Self::default();
+        for change in changes {
+            merge_change(&mut builder.projection, change);
+        }
+        builder.finish()
     }
 }
 

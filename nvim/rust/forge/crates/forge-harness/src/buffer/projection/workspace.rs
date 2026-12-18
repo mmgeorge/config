@@ -8,6 +8,9 @@ use super::{ProjectedEntry, TranscriptAction, TranscriptRenderer};
 use crate::buffer::changes::{self, ChangeTree};
 use crate::error::{Context, Result};
 
+/// Identify the top-level fold for reported plan operations.
+pub(in crate::buffer) const PLAN_EDITS_SUFFIX: &str = ":results:plan-edits";
+
 /// Full workspace facts are independent of the reported operations.
 pub(crate) enum Checkpoint<'a> {
     Absent,
@@ -39,6 +42,19 @@ impl Edits {
             }),
         }
     }
+}
+
+/// Render a folded link to the reported plan patches for this exchange.
+pub(crate) fn plan_edits(
+    renderer: &TranscriptRenderer<'_>,
+    exchange: &str,
+    source: crate::storage::IndexedFileChanges,
+) -> Result<ChangeTree> {
+    let id = BlockId(format!("{exchange}{PLAN_EDITS_SUFFIX}"));
+    fold(
+        renderer.literal(id, "▸ Edits · plan files", 2)?,
+        TranscriptAction::ProviderChanges { source },
+    )
 }
 
 /// Build the same closed result nodes regardless of how the patch bytes are obtained.

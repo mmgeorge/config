@@ -539,7 +539,18 @@ fn saved_edits_heading_needs_only_its_summary() -> Result<()> {
          WHERE exchange_id=1",
         ["0".repeat(64)],
     )?;
-    deny_event_replay(&store)?;
+    store.connection.flush_prepared_statement_cache();
+    store.connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "session_event",
+            ..
+        }
+        | AuthAction::Read {
+            table_name: "tool_call",
+            column_name: "file_changes_json",
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
     // Inspect the interactive transcript. The read-only preview removes empty fold ranges.
     let saved = store
         .indexed_transcript_summaries_with_usage("session", &WidthProfile::default(), SHOWN)?

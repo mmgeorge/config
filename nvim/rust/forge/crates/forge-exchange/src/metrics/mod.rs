@@ -65,6 +65,9 @@ pub struct ExchangeMetrics {
     /// Shared with the root's resident clones while child and host writes arrive.
     #[serde(skip)]
     pub live_edits: Option<LiveEdits>,
+    /// Latest revision of plan operations published to the timeline replica.
+    #[serde(skip)]
+    pub projected_plan_edit_revision: Option<usize>,
     /// Context measured by this exchange's running turns, for the live heading. A settled
     /// exchange shows its saved summary instead.
     #[serde(skip)]
@@ -104,6 +107,7 @@ impl PartialEq for ExchangeMetrics {
             agent_totals: _,
             reported_edits: _,
             live_edits: _,
+            projected_plan_edit_revision: _,
             context: _,
             tool,
             blocker,
@@ -355,13 +359,28 @@ impl UserWait {
 
 /// Only the latest ordered reconstruction is needed for a full reprojection.
 #[derive(Clone, Debug, Default)]
-pub struct LiveEdits(
-    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::change::replay::ReportedEdits>>>>,
-);
+pub struct LiveEdits(std::sync::Arc<LiveEditResults>);
+
+#[derive(Debug, Default)]
+struct LiveEditResults {
+    workspace: std::sync::Mutex<Option<std::sync::Arc<crate::change::replay::ReportedEdits>>>,
+    plan_revision: std::sync::atomic::AtomicUsize,
+}
 
 impl LiveEdits {
     pub fn publish(&self, view: std::sync::Arc<crate::change::replay::ReportedEdits>) {
-        *self.0.lock().expect("resident edit snapshot") = Some(view);
+        *self.0.workspace.lock().expect("resident edit snapshot") = Some(view);
+    }
+
+    /// Record that the addressed plan edit has committed.
+    pub fn note_plan_edit(&self, revision: usize) {
+        self.0.plan_revision.store(revision, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Get the latest committed plan edit revision, if any.
+    pub fn plan_revision(&self) -> Option<usize> {
+        let revision = self.0.plan_revision.load(std::sync::atomic::Ordering::Relaxed);
+        (revision != 0).then_some(revision)
     }
 }
 
@@ -369,7 +388,7 @@ impl ExchangeMetrics {
     /// Use the committed comparison once the exchange has settled.
     pub fn edit_view(&self) -> Option<std::sync::Arc<crate::change::replay::ReportedEdits>> {
         self.reported_edits.clone().or_else(|| {
-            self.live_edits.as_ref()?.0.lock().expect("resident edit snapshot").clone()
+            self.live_edits.as_ref()?.0.workspace.lock().expect("resident edit snapshot").clone()
         })
     }
 
@@ -672,6 +691,7 @@ impl Default for ExchangeMetrics {
             agent_totals: None,
             reported_edits: None,
             live_edits: None,
+            projected_plan_edit_revision: None,
             context: Default::default(),
             tool: BTreeSet::new(),
             blocker: BTreeSet::new(),

@@ -53,6 +53,8 @@ pub struct OpeningRecord {
 pub struct ClosedExchange {
     pub opening: OpeningRecord,
     pub summary: Box<CompletedExchangeSummary>,
+    /// Whether the exchange has reported plan patches available on demand.
+    pub has_plan_edits: bool,
 }
 
 /// Read all settled exchanges visible through the requested session and its lineage.
@@ -126,9 +128,10 @@ fn closed_columns() -> String {
         "{OPENING_COLUMNS},
          CASE WHEN saved.agent_completed_count IS NOT NULL THEN 1
               ELSE {HAS_VISIBLE_CHILD} END AS has_agents,
-         saved.*, owner.state AS exchange_outcome,
+         ({plan_edits}) AS has_plan_edits, saved.*, owner.state AS exchange_outcome,
          owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-         owner.closing_checkpoint_id AS file_checkpoint_after_id"
+         owner.closing_checkpoint_id AS file_checkpoint_after_id",
+        plan_edits = super::plan_edits::exists(),
     )
 }
 
@@ -154,6 +157,7 @@ fn read_exchange(row: &Row<'_>) -> Result<ClosedExchange> {
             },
         },
         summary: Box::new(summary),
+        has_plan_edits: row.get("has_plan_edits")?,
     })
 }
 

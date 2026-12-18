@@ -20,6 +20,10 @@ pub struct IndexedFileChanges {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ChangeAddress {
+    Plan {
+        exchange_id: i64,
+        revision: Option<usize>,
+    },
     Reported {
         exchange_id: i64,
         object_id: String,
@@ -32,6 +36,14 @@ enum ChangeAddress {
 }
 
 impl IndexedFileChanges {
+    /// Address a root exchange's recorded plan patches and pin the live publication revision.
+    pub(crate) fn plan(session_id: &str, exchange_id: i64, revision: Option<usize>) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            address: ChangeAddress::Plan { exchange_id, revision },
+        }
+    }
+
     /// Bind an immutable net patch to the session currently displaying it.
     pub(in crate::storage::event_store) fn reported(
         session_id: &str,
@@ -76,6 +88,15 @@ impl IndexedFileChanges {
         let history = crate::storage::database::HistoryConnection::read_only(root)?;
         let snapshot = history.unchecked_transaction()?;
         let changes = match &self.address {
+            ChangeAddress::Plan { exchange_id, .. } => {
+                let objects = crate::storage::objects::open(root)?;
+                let patch = forge_harness_storage::projection::plan_edits::patch(
+                    &snapshot, &objects, &self.session_id, *exchange_id,
+                )?;
+                crate::error::ensure!(!patch.is_empty(), "reported plan edits are no longer visible");
+                snapshot.commit()?;
+                return Ok(patch);
+            }
             ChangeAddress::Reported { exchange_id, object_id } => {
                 use forge_exchange::change::replay::EditRecord;
                 use forge_harness_storage::{fork_lineage, projection::exchange};

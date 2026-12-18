@@ -7,6 +7,7 @@ use std::{collections::HashMap, sync::Arc};
 
 pub mod exchange;
 pub mod open;
+pub mod plan_edits;
 
 /// Pin a body to the byte extent visible to the requesting transcript.
 pub struct Body<'entry> {

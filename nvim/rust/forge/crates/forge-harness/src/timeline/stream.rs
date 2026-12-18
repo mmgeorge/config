@@ -1295,6 +1295,7 @@ impl TimelineStream {
         &mut self,
         exchange_id: &str,
         edits: std::sync::Arc<forge_exchange::change::replay::ReportedEdits>,
+        plan_revision: Option<usize>,
     ) -> Result<Option<TimelinePatch>> {
         let Some(owner) = self.exchange_owner.get(exchange_id) else {
             return Ok(None);
@@ -1304,12 +1305,14 @@ impl TimelineStream {
             return Ok(None);
         };
         if exchange.id != exchange_id || exchange.is_finished()
-            || exchange.metrics.reported_edits.as_ref() == Some(&edits)
+            || (exchange.metrics.reported_edits.as_ref() == Some(&edits)
+                && exchange.metrics.projected_plan_edit_revision == plan_revision)
         {
             return Ok(None);
         }
         ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
         exchange.metrics.reported_edits = Some(edits);
+        exchange.metrics.projected_plan_edit_revision = plan_revision;
         let base_revision = self.revision;
         let mut entry = self.entry_change(index);
         entry.changed_exchange = Some(exchange_id.to_owned());

@@ -21,6 +21,53 @@ fn plan_workspace(state: &forge_test::TestState, session: &str) -> std::path::Pa
         .join(session)
 }
 
+#[tokio::test]
+async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Result<()> {
+    use super::super::projection::{Transcript, text};
+
+    let mut test = Test::new().await?;
+    let plan = submit_plan(&mut test).await?;
+    let session = test.session.clone();
+    let state = test.state.clone();
+    let path = plan_workspace(&state, &session).join(&plan.id).join("docs/overview.md");
+    let live = Transcript::open(&test, Default::default()).await?;
+    let heading = "Edits · plan files";
+    let previous_fold_count = text(&live.snapshot().await?).matches(heading).count();
+    test.provider()
+        .turn([
+            step::write_file(path, "# Rename the callable\n\n## Objective\nRename the callable.\n\n## Design\nApply the rename at its owning boundary.\n"),
+            step::barrier("draft-written"),
+            step::submit_plan(&plan.id, None),
+        ])
+        .await?;
+    test.client
+        .rpc(
+            Some(&session),
+            SessionCommand::request_changes(
+                "edit-draft",
+                PlanReviewRequest::comment(&plan, "Record the revision."),
+            ),
+        )
+        .await?;
+    test.client.wait(&session, "draft-written").await?;
+    while text(&live.snapshot().await?).matches(heading).count() <= previous_fold_count {
+        tokio::task::yield_now().await;
+    }
+    test.client.release(&session, "draft-written").await?;
+    let revision = &settled(&test.store, &session, 2).await?[1].id;
+    let fold = format!("{revision}:results:plan-edits");
+    test.shutdown().await?;
+
+    let resumed = Test::new().state(state).resume(session).await?;
+    let transcript = Transcript::open(&resumed, Default::default()).await?;
+    let frame = transcript.snapshot().await?;
+    assert!(text(&frame).contains(heading), "{}", text(&frame));
+    transcript.expand(&frame, 1, |node| node.id.0 == fold).await?;
+    let expanded = text(&transcript.snapshot().await?);
+    assert!(expanded.contains("<session>/docs/overview.md"), "{expanded}");
+    resumed.shutdown().await
+}
+
 async fn accept(client: &mut Client, session: &str, plan: &PlanRecord) -> Result<()> {
     client
         .rpc(
