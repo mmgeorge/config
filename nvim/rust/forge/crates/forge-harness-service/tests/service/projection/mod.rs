@@ -483,6 +483,13 @@ async fn suggestion_shows_verified_scope_beyond_the_selection() -> Result<()> {
     let preview = frame.block.iter().find(|block| !block.metadata.gutter.is_empty())
         .context("missing suggestion")?;
     assert!(preview.text.rows().any(|line| line.contains("fn harvest()")), "{:?}", preview.text.wire_rows());
+    for token in ["harvest", "store"] {
+        assert!(preview.metadata.visible_decoration.iter().any(|span| {
+            let start = span.range.start;
+            span.capture.ends_with(".rust")
+                && preview.text.row(start.row).and_then(|line| line.get(start.column..span.range.end.column)) == Some(token)
+        }), "missing Rust highlight for {token}");
+    }
     let applied = transcript.suggest_source("orchard.rs", "    store();\n").await?;
     assert!(text(&applied).contains("Diff applied"));
     let stale = transcript.suggest_source("orchard.rs", "    discard();\n").await?;

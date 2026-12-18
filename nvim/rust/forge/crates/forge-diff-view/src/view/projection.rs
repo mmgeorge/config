@@ -157,6 +157,7 @@ pub struct ComparisonProjection {
     ),
     counts: forge_diff::LineCounts,
     cursor: DisplayCursor,
+    syntax: [Option<forge_syntax::syntax::HighlightedSource>; 2],
     presenter: DiffPresenter,
     offset: usize,
     identity: BlockId,
@@ -218,6 +219,7 @@ impl ComparisonProjection {
             source: identities,
             counts,
             cursor,
+            syntax: syntax.map(|source| source.cloned()),
             presenter: DiffPresenter::new(Default::default()),
             offset,
             identity,
@@ -283,8 +285,8 @@ impl PageCursor for ComparisonProjection {
                 BlockId(format!("{}:rows:{position}", self.identity.0)),
                 rows,
                 &group,
-                None,
-                None,
+                self.syntax[0].as_ref(),
+                self.syntax[1].as_ref(),
             )?);
             position += rows.len();
         }
