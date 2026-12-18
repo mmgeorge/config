@@ -1033,6 +1033,11 @@ fn normalize_file_change_set<'a>(
             } else {
                 kind
             };
+            // Codex can leave a single line ending in place of a pure move's empty patch.
+            let diff = match (kind, diff) {
+                (ProviderChangeKind::Move, "\n" | "\r\n") => "",
+                _ => diff,
+            };
             ProviderFileChange {
                 path,
                 move_path,

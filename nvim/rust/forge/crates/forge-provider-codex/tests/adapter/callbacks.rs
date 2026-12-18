@@ -123,13 +123,30 @@ async fn command_results(
     }
 }
 
-/// Give every notification and approval the same native tool identity.
+/// Associate the native tool item with its owning turn.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CommandEvent<'a> {
+struct ToolEvent<Item> {
     thread_id: &'static str,
     turn_id: &'static str,
-    item: Command<'a>,
+    item: Item,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "fileChange")]
+struct FileChange {
+    id: &'static str,
+    status: &'static str,
+    changes: Vec<Change>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Change {
+    path: &'static str,
+    kind: &'static str,
+    move_path: Option<&'static str>,
+    diff: &'static str,
 }
 
 #[derive(Serialize)]
@@ -155,10 +172,10 @@ fn command_item<'a>(
     method: &'static str,
     command: &'a str,
     status: &'a str,
-) -> peer::Notification<CommandEvent<'a>> {
+) -> peer::Notification<ToolEvent<Command<'a>>> {
     peer::Notification {
         method,
-        params: CommandEvent {
+        params: ToolEvent {
             thread_id: peer::THREAD,
             turn_id: "native-turn",
             item: Command {
@@ -169,6 +186,75 @@ fn command_item<'a>(
             },
         },
     }
+}
+
+/// Collect the final file snapshot emitted for a successful patch.
+async fn file_changes(
+    socket: &mut Socket,
+    events: &mut ProviderEventStream,
+    changes: Vec<Change>,
+) -> forge_provider_api::ProviderChangeSet {
+    send(
+        socket,
+        peer::Notification {
+            method: "item/completed",
+            params: ToolEvent {
+                thread_id: peer::THREAD,
+                turn_id: "native-turn",
+                item: FileChange { id: "plants", status: "completed", changes },
+            },
+        },
+    )
+    .await;
+    no_background_terminals(socket).await;
+    send(socket, completed("native-turn", "completed")).await;
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Item {
+                event: ItemEvent::Completed(ItemCompletion::FileChange(completion)),
+                ..
+            } => {
+                super::completion(events).await;
+                return completion.changes;
+            }
+            ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Completed(_), .. } => {
+                panic!("missing file change")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Distinguish a move separator from a patch and from literal file contents.
+#[tokio::test]
+async fn pure_moves_discard_only_the_line_separator() {
+    use forge_provider_api::ProviderChangeKind::Move;
+
+    let (provider, session, mut events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "native-turn").await;
+    let changes = vec![
+        Change { path: "fern", kind: "update", move_path: None, diff: "\n\nMoved to: moss" },
+        Change { path: "oak", kind: "move", move_path: Some("ash"), diff: "\r\n" },
+        Change {
+            path: "pine",
+            kind: "update",
+            move_path: None,
+            diff: "@@ -1 +1 @@\n-red\n+white\n\nMoved to: fir",
+        },
+        Change { path: "elm", kind: "add", move_path: None, diff: "\n" },
+    ];
+    let changes = file_changes(&mut socket, &mut events, changes).await;
+    provider.shutdown(context()).await.unwrap();
+    let [pure, explicit, edited, added] = changes.files() else {
+        panic!("{changes:?}")
+    };
+    assert_eq!(pure.kind, Move);
+    assert_eq!(pure.move_path.as_deref(), Some("moss"));
+    assert_eq!(pure.diff, "");
+    assert_eq!(explicit.diff, "");
+    assert_eq!(edited.move_path.as_deref(), Some("fir"));
+    assert_eq!(edited.diff, "@@ -1 +1 @@\n-red\n+white\n");
+    assert_eq!(added.diff, "\n");
 }
 
 /// Wait for the command to reach the public event stream before requesting approval.

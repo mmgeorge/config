@@ -624,7 +624,16 @@ mod tests {
         ].into());
         assert_eq!(ledger.view().comparison, EditComparison::Pending);
         assert_eq!(ledger.view().stats, PatchStats { file_count: 2, additions: 2, deletions: 0 });
-        let remove = change("new", Delete, "--- a/new\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n");
+        for (source, destination) in [("new", "draft"), ("draft", "catalog")] {
+            let mut rename = change(source, Move, "");
+            rename.move_path = Some(destination.into());
+            ledger.record(&objects, Some(&before), &vec![rename].into());
+            let view = ledger.view();
+            assert_eq!(view.comparison, EditComparison::Pending);
+            assert_eq!(view.stats, PatchStats { file_count: 2, additions: 2, deletions: 0 });
+            assert!(view.patch.contains(destination));
+        }
+        let remove = change("catalog", Delete, "--- a/catalog\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n");
         ledger.record(&objects, Some(&before), &vec![remove].into());
         assert_eq!(ledger.view().stats, PatchStats { file_count: 1, additions: 0, deletions: 0 });
         let empty = change("empty", Add, "diff --git a/empty b/empty\nnew file mode 100644\n");

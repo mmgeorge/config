@@ -32,6 +32,8 @@ That distinction matters when the user steers an active turn. A completion event
 
 Adapters identify the native tool invocation behind each request. Harness applies [permissions](permissions.md) and returns a decision to that invocation. Tool output and execution evidence stay attached to the originating item. Background commands can outlive the model's foreground response, so their lifecycle remains independently observable.
 
+Adapters separate move destinations from content patches so [checkpoint replay](checkpoints.md) can carry the original contents to the new path. Codex can report a lone line ending for a move without edits. Its adapter converts that separator to an empty patch and preserves any actual hunks.
+
 ## Execution and cancellation
 
 Stop targets the exact binding and invocation. The adapter fences further input, interrupts native work and accounts for outstanding sends. The editor can acknowledge cancellation before resource collection finishes. A late interrupt cannot target a successor turn.
