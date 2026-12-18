@@ -8,11 +8,12 @@ is a project directory relative to the session repository and `language` is
 searches parsed source without an LSP. The setting defaults to off. Disabling it revokes agent requests without
 stopping editor servers or disabling plan navigation.
 
-Select the Neovim configuration with `require("forge").setup({ lsp = {
-workspace_servers = { rust = "rust_analyzer", typescript = "tsgo", lua = "lua_ls" } } })`
-when more than one enabled configuration matches a language. These values name
-existing configurations; Forge preserves their settings and commands. A sole
-matching configuration needs no preference. An ambiguous selection starts none.
+Configure servers in Neovim. Forge uses enabled configurations and reuses a matching
+client when available. If several configurations match, a single running match
+at the requested project root takes precedence. Otherwise Forge reports the
+ambiguous names without starting a server. The former Forge option
+`lsp.workspace_servers` no longer selects a server. Installing a binary alone
+does not enable a Neovim configuration.
 
 All semantic tools, including file-target navigation, diagnostics, status, and
 renames, require `workspace`. Paths remain relative to the session repository.

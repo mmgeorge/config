@@ -31,19 +31,7 @@ local M = {}
 
 ---@type table<string, ForgeLspStartup>
 local workspaces = {}
-local package_filetypes = {
-  javascript = true, javascriptreact = true, typescript = true, typescriptreact = true,
-  vue = true, svelte = true, astro = true, htmlangular = true,
-}
-
----@param config vim.lsp.Config
----@return string?
-local function project_manifest(config)
-  for _, filetype in ipairs(config.filetypes or {}) do
-    if filetype == "rust" then return "Cargo.toml" end
-    if package_filetypes[filetype] then return "package.json" end
-  end
-end
+local project = require("forge.lsp.project")
 
 ---@param job ForgeLspStartupJob
 local function complete_resolution(job)
@@ -123,7 +111,7 @@ local function launch(state, config, path, filetype, accept_root, on_resolved)
       resolved.cmd_cwd = resolved.cmd_cwd or root
       if not root and resolved.workspace_required then settle(job, "unavailable: selected LSP did not resolve a workspace root") return end
       local options = { bufnr = buffer, reuse_client = resolved.reuse_client }
-      if project_manifest(config) == vim.fs.basename(path) then options.attach = false end
+      if project.manifest(config) == vim.fs.basename(path) then options.attach = false end
       for _, client in ipairs(vim.lsp.get_clients({ _uninitialized = true })) do
         local client_root = client.root_dir or client.config.root_dir
         local same_root = type(root) == "string" and type(client_root) == "string"

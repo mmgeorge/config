@@ -1,5 +1,5 @@
 use std::ops::ControlFlow;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use tree_sitter::{
     Node, Point, QueryCursor, QueryCursorOptions, QueryPredicateArg, Range, StreamingIterator, Tree,
@@ -9,7 +9,7 @@ use super::tree::{ParsedSource, parse_tree};
 use crate::source::SourceVersion;
 use crate::workers::WorkBudget;
 
-use super::query::{CompiledQuery, source};
+use super::language::{LanguageCapability, LanguageQueries};
 use super::service::stop_error;
 use super::{SyntaxError, SyntaxLanguage};
 
@@ -34,10 +34,10 @@ pub enum SyntaxFamily {
     Context,
 }
 
-pub(super) const PARSE_QUERY: [(SyntaxFamily, &str); 3] = [
-    (SyntaxFamily::Highlight, "highlights"),
-    (SyntaxFamily::Context, "context"),
-    (SyntaxFamily::Injection, "injections"),
+const PARSE_QUERY: [(SyntaxFamily, LanguageCapability); 3] = [
+    (SyntaxFamily::Highlight, LanguageCapability::Highlights),
+    (SyntaxFamily::Context, LanguageCapability::Context),
+    (SyntaxFamily::Injection, LanguageCapability::Injections),
 ];
 
 #[derive(Clone, Debug)]
@@ -105,11 +105,6 @@ struct CaptureRows<'a> {
     pending: Vec<(usize, usize)>,
     start: usize,
     end: usize,
-}
-
-struct LanguageQuery {
-    query: CompiledQuery,
-    names: Vec<Arc<str>>,
 }
 
 struct ParseSession<'a> {
@@ -270,7 +265,12 @@ impl ParseSession<'_> {
         let tree_index = if embedded.is_some() { self.parsed.tree.len() + 1 } else { 0 };
         let mut injection: Vec<(usize, String, Vec<SyntaxRange>)> = Vec::new();
         for (family, kind) in PARSE_QUERY {
-            let query = language_query(language, kind, budget)?;
+            let Some(query) = LanguageQueries::of(language)
+                .resolve(kind, Some((budget, "syntax.highlight_query")))?
+            else {
+                continue;
+            };
+            let names = query.names();
             let timer = budget.profile.measure(match family {
                 SyntaxFamily::Highlight => "syntax.captures",
                 SyntaxFamily::Injection => "syntax.injections",
@@ -292,10 +292,10 @@ impl ParseSession<'_> {
                                captures: &[tree_sitter::QueryCapture<'_>]|
              -> Result<(), SyntaxError> {
                 budget.check().map_err(stop_error)?;
-                if !query.query.accepts(matched, self.parsed.source.bytes()) {
+                if !query.accepts(matched, self.parsed.source.bytes()) {
                     return Ok(());
                 }
-                let properties = query.query.query.property_settings(matched.pattern_index);
+                let properties = query.query.property_settings(matched.pattern_index);
                 let mut injected_language = properties
                     .iter()
                     .find(|property| property.key.as_ref() == "injection.language")
@@ -303,11 +303,11 @@ impl ParseSession<'_> {
                     .map(str::to_owned);
                 let mut ranges = Vec::new();
                 for capture in captures {
-                    let name = &query.names[capture.index as usize];
-                    let directives = query.query.query.general_predicates(matched.pattern_index);
+                    let name = &names[capture.index as usize];
+                    let directives = query.query.general_predicates(matched.pattern_index);
                     let range = self.capture_range(capture.node, capture.index, directives)?;
                     let mut url = None;
-                    for directive in query.query.query.general_predicates(matched.pattern_index) {
+                    for directive in query.query.general_predicates(matched.pattern_index) {
                         if !matches!(directive.args.first(), Some(QueryPredicateArg::Capture(index)) if *index == capture.index)
                         {
                             continue;
@@ -432,7 +432,7 @@ impl ParseSession<'_> {
             if family == SyntaxFamily::Highlight {
                 // Matches can finish out of source order. Neovim paints the capture stream.
                 let mut captures = cursor.captures_with_options(
-                    &query.query.query,
+                    &query.query,
                     tree.root_node(),
                     source.bytes(),
                     options,
@@ -442,7 +442,7 @@ impl ParseSession<'_> {
                 }
             } else {
                 let mut matches = cursor.matches_with_options(
-                    &query.query.query,
+                    &query.query,
                     tree.root_node(),
                     source.bytes(),
                     options,
@@ -542,48 +542,6 @@ impl ParseSession<'_> {
             end,
         })
     }
-}
-
-fn language_query(
-    language: SyntaxLanguage,
-    kind: &str,
-    budget: &WorkBudget,
-) -> Result<Arc<LanguageQuery>, SyntaxError> {
-    use crate::profile::Outcome;
-    let timer = budget.profile.measure("syntax.highlight_query");
-    type Slot = OnceLock<Result<Arc<LanguageQuery>, SyntaxError>>;
-    static QUERY: OnceLock<Vec<[Slot; 3]>> = OnceLock::new();
-    let cache = QUERY.get_or_init(|| {
-        SyntaxLanguage::ALL
-            .iter()
-            .map(|_| std::array::from_fn(|_| OnceLock::new()))
-            .collect()
-    });
-    let index = SyntaxLanguage::ALL
-        .iter()
-        .position(|candidate| *candidate == language)
-        .unwrap();
-    let family = match kind {
-        "highlights" => 0,
-        "injections" => 1,
-        _ => 2,
-    };
-    let mut status = Outcome::Hit;
-    let result = cache[index][family]
-        .get_or_init(|| {
-            status = Outcome::Completed;
-            let query = CompiledQuery::new(&language.grammar(), &source(language.name(), kind))?;
-            let names = query
-                .query
-                .capture_names()
-                .iter()
-                .map(|name| Arc::from(*name))
-                .collect();
-            Ok(Arc::new(LanguageQuery { query, names }))
-        })
-        .clone();
-    timer.finish(if result.is_ok() { status } else { Outcome::Failed }, 1, 0);
-    result
 }
 
 fn node_range(node: Node<'_>) -> SyntaxRange {

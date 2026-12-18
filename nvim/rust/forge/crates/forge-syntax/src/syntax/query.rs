@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 use super::assets::{QUERY_ASSET, QueryAsset};
 use regex::Regex;
@@ -8,6 +9,7 @@ use super::SyntaxError;
 
 pub(super) struct CompiledQuery {
     pub query: Query,
+    names: OnceLock<Vec<Arc<str>>>,
     predicate: Vec<Vec<Predicate>>,
 }
 
@@ -31,6 +33,10 @@ enum Predicate {
 }
 
 impl CompiledQuery {
+    pub(super) fn names(&self) -> &[Arc<str>] {
+        self.names.get_or_init(|| self.query.capture_names().iter().copied().map(Arc::from).collect())
+    }
+
     pub fn new(language: &tree_sitter::Language, source: &str) -> Result<Self, SyntaxError> {
         let url_directive = Regex::new(r"\(#set!\s+(@[\w.]+)\s+url\s+(@[\w.]+)\s*\)").unwrap();
         let source = url_directive.replace_all(source, "(#forge-url! $1 $2)");
@@ -110,7 +116,7 @@ impl CompiledQuery {
             }
             predicate.push(compiled);
         }
-        Ok(Self { query, predicate })
+        Ok(Self { query, predicate, names: OnceLock::new() })
     }
 
     pub fn accepts(&self, matched: &QueryMatch<'_, '_>, source: &[u8]) -> bool {
@@ -300,7 +306,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::syntax::{LanguageCapability, SyntaxLanguage, highlight::PARSE_QUERY};
+    use crate::syntax::SyntaxLanguage;
 
     fn bundled_paths(root: &Path) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
@@ -352,14 +358,7 @@ mod tests {
 
     fn registered_roots() -> impl Iterator<Item = (SyntaxLanguage, &'static str)> {
         SyntaxLanguage::ALL.iter().copied().flat_map(|language| {
-            PARSE_QUERY
-                .map(|(_, kind)| (language, kind))
-                .into_iter()
-                .chain(
-                    LanguageCapability::ALL
-                        .into_iter()
-                        .map(move |capability| (language, capability.kind())),
-                )
+            language.capabilities().map(move |capability| (language, capability.kind()))
         })
     }
 

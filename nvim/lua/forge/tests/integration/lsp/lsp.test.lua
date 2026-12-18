@@ -87,7 +87,7 @@ T["recorded_diagnostic_refresh_queries_the_live_buffer_before_collecting_workspa
   })
 end
 
-T["recorded_lua_symbol_request_reaches_only_the_configured_server"] = function()
+T["recorded_lua_symbol_request_reuses_the_only_server_at_the_project_root"] = function()
   local request = mock_client.recording("lsp-lua-selection.json")
   local workspace = temp.directory("lua-selection")
   request.id, request.workspace, request.arguments.workspace.path = "symbols", workspace, workspace
@@ -97,7 +97,8 @@ T["recorded_lua_symbol_request_reaches_only_the_configured_server"] = function()
     id = 8922, name = "alternate-lua-fixture",
     config = { name = "alternate-lua-fixture", filetypes = { "lua" }, root_dir = workspace },
   })
-  stub(require("forge"), "config", { lsp = { workspace_servers = { lua = selected.name } } })
+  alternative.root_dir = temp.directory("other-lua-project")
+  alternative.config.root_dir = alternative.root_dir
   stub(vim.lsp, "get_configs", function() return { selected.config, alternative.config } end)
   stub(vim.lsp, "get_clients", function() return { selected, alternative } end)
   stub(vim.lsp, "start", function() error("selection restarted an editor client") end)
@@ -114,6 +115,20 @@ T["recorded_lua_symbol_request_reaches_only_the_configured_server"] = function()
   wait_until(function() return response end, "Lua symbol lookup did not answer")
   MiniTest.expect.equality(response.failure, nil)
   MiniTest.expect.equality(calls, { { selected.name, "workspace/symbol", request.arguments.query } })
+end
+
+T["workspace_reports_ambiguous_or_unavailable_servers_without_starting_one"] = function()
+  local workspace = require("forge.lsp.workspace")
+  local selection = { language = "lua", path = temp.directory("lua-config") }
+  local configs = {}
+  stub(vim.lsp, "get_configs", function() return configs end)
+  stub(vim.lsp, "get_clients", function() return {} end)
+  stub(vim.lsp, "start", function() error("unexpected server startup") end)
+  local _, missing = workspace.config(selection)
+  MiniTest.expect.equality(missing, "unavailable: no enabled LSP configuration for lua")
+  configs = { { name = "second", filetypes = { "lua" } }, { name = "first", filetypes = { "lua" } } }
+  local _, ambiguous = workspace.config(selection)
+  MiniTest.expect.equality(ambiguous, "ambiguous_server: first, second")
 end
 
 T["committed_file_rename_keeps_the_open_buffer_attached_at_its_new_path"] = function()

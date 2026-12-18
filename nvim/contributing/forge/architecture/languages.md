@@ -5,7 +5,7 @@ inspection and highlighting. The syntax service describes each source
 independently. The diff engine decides which units correspond, then
 the presentation layer projects those matches onto source rows.
 
-A language feature can work in one consumer and silently fail in another, because Forge's language support is several independent capabilities rather than one switch. Tree-sitter supplies syntax analysis, declaration projection, token coordinates, and highlighting. No language server parses or validates a virtual plan.
+One registry associates each linked grammar with its names, extensions, optional language spec and query packs. Each consumer checks the capability it needs. Tree-sitter supplies syntax analysis, declaration projection, token coordinates, and highlighting. No language server parses or validates a virtual plan.
 
 [Adding a language](../adding-language.md) and [Updating Tree-sitter](../updating-tree-sitter.md) are the procedures, and [Agent LSP tools](lsp.md) covers semantic queries.
 
@@ -51,7 +51,7 @@ Each Forge language directory under `forge-syntax/query/forge/` supplies its own
 
 Plan consumers read the same declaration evidence for visibility, signatures, and ownership. Imports carry statement and leaf positions, and Rust group prefixes compose from the enclosing captures. The reference index adds scope and namespace evidence for plan validation without adding its local bindings to Status or the agent declaration list. Harness resolves those references against its Cargo and source-module graphs.
 
-The registry compiles structural queries on first use and caches each capability independently. A failed query disables that capability and logs the error once. Highlights and injected hunk context keep their own query passes. The complete query tests check compilation and verify that every bundled query is reachable through a production consumer, including inherited and overridden assets.
+The ten query kinds share one lazy cache keyed by language and capability. `SyntaxLanguage::capabilities()` lists registered queries without compiling them. Presentation passes request highlights, context and injections separately and propagate compilation errors. Structural callers fall back when a query is unavailable. The cache reports each compilation failure once. The complete query tests check compilation and verify that every bundled query is reachable through a production consumer, including inherited and overridden assets.
 
 ## Declarations and coordinates
 

@@ -478,7 +478,8 @@ function M.request(workspace, arguments, authorize, analyze, receive)
     local candidates = {}
     for _, client in ipairs(vim.lsp.get_clients({ name = config.name, _uninitialized = true })) do
       local root = client.root_dir or client.config.root_dir
-      local matches_root = arguments.workspace.language ~= "lua" or type(root) == "string"
+      local project = require("forge.lsp.project").languages[arguments.workspace.language]
+      local matches_root = project.manifest ~= nil or type(root) == "string"
         and source.canonical(root) == source.canonical(arguments.workspace.path)
       if client.name == config.name and matches_root and source.covers(client, arguments.workspace.path)
         and not client:is_stopped() then candidates[#candidates + 1] = client end

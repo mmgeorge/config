@@ -10,11 +10,24 @@ All `crates/...` paths are relative to `nvim/rust/forge/`.
 
 Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua provide declaration plans. JavaScript provides declarations for source inspection. Complete configuration documents enter planning through `ConfigurationFormat::for_path` and retain their original values and layout.
 
+## Language setup
+
+Start with one entry in `forge-syntax/src/syntax/assets.rs`. Any grammar can register highlights, injections, context, units, filters, extractions, declarations, imports, references and plan queries. Each query must match that grammar. Use `SyntaxLanguage::capabilities()` to inspect the registered set and `supports()` to verify compilation.
+
+Keep grammar-specific patterns in the language's query directory. Use `language.toml` for declaration constants and the following optional choices.
+
+| Setting | When to use it | Default |
+| --- | --- | --- |
+| `declaration_profile` | Select `rust`, `typescript` or `lua` when source or plan syntax needs the corresponding repairs. | Normalize lines without grammar-specific repairs |
+| `module_resolution` | Select `cargo` for Cargo package resolution. | `source_module` |
+| `rename_profile` | Select `rust` or `typescript` when binding and receiver rules match. | No lexical rename evidence |
+
+TSX shares both TypeScript profiles. Keep new repair and binding rules in their respective syntax adapters. Update the manifest digest when changing a spec or query. Run the registry tests before exercising consumers.
+
 ## Prerequisites
 
 - Use the Rust toolchain pinned by `nvim/rust/forge/rust-toolchain.toml`, a C compiler, Neovim, and Nushell.
 - Choose a pinned grammar revision, and keep the upstream license and source provenance.
-- Install the language server separately if source navigation is in scope.
 - Use a small fixture project with relative local dependencies.
 
 ## Steps
@@ -24,7 +37,7 @@ Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua provide declaration plans
 3. **Register declaration queries.** Add `language.toml` and `declarations.scm` under `crates/forge-syntax/query/forge/<language>/`. Capture the declaration and its name, signature boundary, ownership, and visibility. Add `plan.scm` when the language can project plans. Keep signatures, fields, imports, documentation, and scopes while omitting executable bodies. Record the resolved declaration list and check the query against the pinned grammar.
 4. **Register callable, import, and reference captures.** Record parameters and return types in `declarations.scm` and add `imports.scm` and `references.scm` for indexing. Capture the referenced member token and keep its original expression and inferred name separate. Use one-based lines and zero-based UTF-8 byte columns. Record the resulting index and test repeated occurrences, ambiguous receivers, and non-ASCII text.
 5. **Integrate saved-plan behavior.** Review `crates/forge-plan/src/declaration/` for call and conformance rules, `forge-plan/src/references.rs` for proposal references, and `forge-plan-review/src/workspace_definition.rs` for navigation. Decide which internal references can be validated and which stay unverified. Do not use the current workspace as proof that a changed proposal is valid.
-6. **Verify LSP selection.** Check `DeclarationOverview::filetype` against the client's `filetypes` and workspace root. Extend the mapping in `nvim/lua/forge/views/plan_review/workspace_definition.lua` rather than adding another per-language adapter.
+6. **Verify optional navigation.** Check the inspection filetype against an enabled Neovim client's filetypes and workspace root. Keep server commands and settings in Neovim. Agent workspace selection uses the project keys in `forge.lsp.project` and the host tool schema. Adding a grammar requires no server or workspace key.
 7. **Add tests.** Cover a local declaration, a relative dependency, and a member-reference case in the Rust declaration tests, and add a case to `nvim/lua/forge/tests/integration/views/plan_review/plan_review.test.lua` when editor navigation changes.
 8. **Verify commit excerpts.** Exercise `ParsedSource::outline` against real source in `crates/forge-syntax`. Verify the resulting context in `src/runtime/commit_message/excerpt.rs`. See [Commit-message excerpts](#commit-message-excerpts).
 9. **Verify the complete path.** Run the targeted Rust and editor tests. With a running project language server, confirm manually that the editor selects the definition token and can return to the plan. Update the relevant architecture chapter.

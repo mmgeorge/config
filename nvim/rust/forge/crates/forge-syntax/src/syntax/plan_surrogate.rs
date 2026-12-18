@@ -4,6 +4,7 @@ use tree_sitter::Node;
 
 use super::extract::DeclarationFacts;
 use super::imports::ImportStatement;
+use super::language::{DeclarationProfile, LanguageSpec};
 use super::{SyntaxError, SyntaxLanguage};
 
 /// Parse source or plan declarations with byte ranges into the input text.
@@ -13,7 +14,7 @@ pub(super) fn declaration_tree(
 ) -> Result<Arc<ParsedSource>, SyntaxError> {
     let tree = source_declaration_tree(language, source)?;
     if tree.root_node().has_error()
-        && matches!(language, SyntaxLanguage::Typescript | SyntaxLanguage::Tsx)
+        && profile(language) == Some(DeclarationProfile::Typescript)
     {
         let repair = tree
             .repair
@@ -29,7 +30,7 @@ pub(super) fn source_declaration_tree(
     source: &str,
 ) -> Result<Arc<ParsedSource>, SyntaxError> {
     let tree = super::tree::acquire(language, source)?;
-    if language != SyntaxLanguage::Rust || !tree.root_node().has_error() {
+    if !tree.root_node().has_error() || profile(language) != Some(DeclarationProfile::Rust) {
         return Ok(tree);
     }
     let repair = tree
@@ -102,9 +103,11 @@ fn repair_extern(
 pub(super) trait PlanSurrogate: Sync {
     fn signature_source(
         &self,
-        language: SyntaxLanguage,
+        _language: SyntaxLanguage,
         overview: &str,
-    ) -> Result<String, SyntaxError>;
+    ) -> Result<String, SyntaxError> {
+        Ok(normalize_lines(overview))
+    }
 
     fn repair_index(&self, _source: &str, _root: Node<'_>) -> Option<String> {
         None
@@ -125,11 +128,16 @@ pub(super) trait PlanSurrogate: Sync {
     }
 }
 
+fn profile(language: SyntaxLanguage) -> Option<DeclarationProfile> {
+    LanguageSpec::of(language)?.declaration_profile
+}
+
 pub(super) fn for_language(language: SyntaxLanguage) -> &'static dyn PlanSurrogate {
-    match language {
-        SyntaxLanguage::Lua => &Lua,
-        SyntaxLanguage::Typescript | SyntaxLanguage::Tsx => &TypeScript,
-        _ => &Rust,
+    match profile(language) {
+        Some(DeclarationProfile::Lua) => &Lua,
+        Some(DeclarationProfile::Typescript) => &TypeScript,
+        Some(DeclarationProfile::Rust) => &Rust,
+        None => &Plain,
     }
 }
 
@@ -140,13 +148,13 @@ pub(super) fn declaration_surrogate(
     for_language(language).signature_source(language, overview)
 }
 
+struct Plain;
+
+impl PlanSurrogate for Plain {}
+
 struct Rust;
 
 impl PlanSurrogate for Rust {
-    fn signature_source(&self, _: SyntaxLanguage, overview: &str) -> Result<String, SyntaxError> {
-        Ok(normalize_lines(overview))
-    }
-
     fn repair_index(&self, source: &str, root: Node<'_>) -> Option<String> {
         if !root.has_error() || !source.contains("pub macro") {
             return None;

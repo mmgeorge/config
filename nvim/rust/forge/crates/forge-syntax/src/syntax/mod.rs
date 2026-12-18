@@ -45,7 +45,7 @@ pub use declaration_index::{
 };
 pub use declaration_summary::ReviewDeclarationInventory;
 pub use extract::SourceDeclarationRole;
-pub use language::{LanguageCapability, LanguageSpec};
+pub use language::{LanguageCapability, LanguageSpec, ModuleResolution};
 mod visibility;
 pub use configuration::ConfigurationFormat;
 pub use declaration::{

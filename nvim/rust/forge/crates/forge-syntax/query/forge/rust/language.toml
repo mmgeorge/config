@@ -1,4 +1,6 @@
 filetype = "rust"
+declaration_profile = "rust"
+module_resolution = "cargo"
 rename_profile = "rust"
 path_separator = "::"
 name_separator = ["::"]

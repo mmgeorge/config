@@ -2,7 +2,8 @@ local source = require("forge.lsp.source")
 local roots = require("forge.lsp.root")
 local M = {}
 local excluded = { [".git"] = true, node_modules = true, target = true, vendor = true, build = true, dist = true, [".cache"] = true }
-local languages = { rust = { "rust" }, typescript = { "typescript", "javascript" }, lua = { "lua" } }
+local project = require("forge.lsp.project")
+local languages = project.languages
 
 ---@class ForgeLspWorkspace
 ---@field path string Project directory, absolute after host authorization.
@@ -77,8 +78,8 @@ local function inventory(root, authorize, active, receive)
             local path = directory .. "/" .. name
             if kind == "directory" and not excluded[name] then queue[#queue + 1] = path
             elseif kind == "file" then
-              if name == "Cargo.toml" then add(directory, "rust", path)
-              elseif name == "package.json" then add(directory, "typescript", path)
+              local language = project.by_manifest[name]
+              if language then add(directory, language, path)
               elseif name:match("%.lua$") then directory_lua_paths[#directory_lua_paths + 1] = path end
             end
           end
@@ -130,20 +131,28 @@ function M.config(selection)
     return nil, "invalid_workspace: expected path and language (rust, typescript, or lua)"
   end
   local family = selection.language
-  local options = require("forge").config or {}
-  local preferred = options.lsp and options.lsp.workspace_servers and options.lsp.workspace_servers[family]
   local candidates = {}
   for _, config in ipairs(vim.lsp.get_configs({ enabled = true })) do
     local matches = false
-    for _, filetype in ipairs(languages[family]) do matches = matches or vim.tbl_contains(config.filetypes or {}, filetype) end
-    if matches and (not preferred or preferred == config.name) then candidates[#candidates + 1] = config end
+    for _, filetype in ipairs(languages[family].filetypes) do matches = matches or vim.tbl_contains(config.filetypes or {}, filetype) end
+    if matches then candidates[#candidates + 1] = config end
   end
-  if #candidates ~= 1 then
-    local names = vim.tbl_map(function(config) return config.name end, candidates)
-    table.sort(names)
-    return nil, (#candidates == 0 and "unavailable: no enabled LSP configuration for " or "ambiguous_server: configure lsp.workspace_servers for ") .. family .. " (" .. table.concat(names, ", ") .. ")"
+  if #candidates == 0 then return nil, "unavailable: no enabled LSP configuration for " .. family end
+  if #candidates == 1 then return candidates[1] end
+
+  local running = {}
+  local root = source.canonical(selection.path)
+  for _, client in ipairs(vim.lsp.get_clients({ _uninitialized = true })) do
+    local directory = client.root_dir or client.config.root_dir
+    if type(directory) == "string" and source.canonical(directory) == root and not client:is_stopped() then
+      running[client.name] = true
+    end
   end
-  return candidates[1]
+  local active = vim.tbl_filter(function(config) return running[config.name] end, candidates)
+  if #active == 1 then return active[1] end
+  local names = vim.tbl_map(function(config) return config.name end, #active > 0 and active or candidates)
+  table.sort(names)
+  return nil, "ambiguous_server: " .. table.concat(names, ", ")
 end
 
 ---Resolve and initialize one selected project's configuration.
@@ -154,6 +163,7 @@ function M.resolve(selection, authorize, receive)
   if not config then receive(nil, config_error) return function() end end
   local cancelled, completed = false, false
   local cancel_wait
+  local manifest = languages[selection.language].manifest
   local function finish(value, failure)
     if cancelled or completed then return end
     completed = true
@@ -162,15 +172,15 @@ function M.resolve(selection, authorize, receive)
   local function start(anchor)
     cancel_wait = require("forge.lsp.startup").selected(anchor, config, function(client, failure)
       finish(client and { client = client, selection = selection } or nil, failure)
-    end, selection.language == "lua" and selection.path or nil)
+    end, not manifest and selection.path or nil)
   end
   authorize({ selection.path }, function(allowed, failure)
     if cancelled then return end
     if failure or not allowed[selection.path] then finish(nil, failure or "access_denied: " .. selection.path) return end
     local stat = vim.uv.fs_stat(selection.path)
     if not stat or stat.type ~= "directory" then finish(nil, "invalid_workspace: workspace path must be a directory") return end
-    if selection.language ~= "lua" then
-      local anchor = selection.path .. (selection.language == "rust" and "/Cargo.toml" or "/package.json")
+    if manifest then
+      local anchor = selection.path .. "/" .. manifest
       authorize({ anchor }, function(allowed_anchor, anchor_failure)
         if cancelled then return end
         if anchor_failure or not allowed_anchor[anchor] then finish(nil, anchor_failure or "access_denied: " .. anchor) return end
@@ -192,7 +202,7 @@ function M.resolve(selection, authorize, receive)
       local cancel_inventory = inventory(selection.path, authorize, function() return not cancelled and not completed end, function(entries, inventory_failure)
         if inventory_failure then finish(nil, inventory_failure) return end
         for _, entry in ipairs(entries) do
-          if entry.language == "lua" and source.canonical(entry.path) == source.canonical(selection.path) then start(entry.anchor) return end
+          if entry.language == selection.language and source.canonical(entry.path) == source.canonical(selection.path) then start(entry.anchor) return end
         end
         finish(nil, "invalid_workspace: no Lua source resolves to the selected root")
       end)

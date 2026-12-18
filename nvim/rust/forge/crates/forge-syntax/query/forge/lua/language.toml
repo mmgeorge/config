@@ -1,4 +1,5 @@
 filetype = "lua"
+declaration_profile = "lua"
 path_separator = "."
 name_separator = [".",":"]
 default_visibility = "unknown"

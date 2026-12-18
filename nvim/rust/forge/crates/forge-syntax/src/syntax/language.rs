@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-use super::SyntaxLanguage;
+use super::{SyntaxError, SyntaxLanguage};
 use super::assets::LANGUAGE_SPEC_ASSET;
 use super::query::{CompiledQuery, has_assets, source};
 use super::rename::BindingProfile;
@@ -10,6 +10,12 @@ use super::rename::BindingProfile;
 /// Select a syntax capability provided by a language's bundled queries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LanguageCapability {
+    /// Highlight source tokens.
+    Highlights,
+    /// Identify embedded languages.
+    Injections,
+    /// Name enclosing scopes around edits.
+    Context,
     /// Normalize source rows for diff filters.
     Filters,
     /// Identify lexical owners, bindings, and calls eligible for extraction matching.
@@ -28,7 +34,10 @@ pub enum LanguageCapability {
 
 impl LanguageCapability {
     /// Enumerate the query kinds used by the registry.
-    pub(super) const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
+        Self::Highlights,
+        Self::Injections,
+        Self::Context,
         Self::Filters,
         Self::Extractions,
         Self::Units,
@@ -39,8 +48,11 @@ impl LanguageCapability {
     ];
 
     /// Get the bundled query kind for this capability.
-    pub(super) fn kind(self) -> &'static str {
+    pub fn kind(self) -> &'static str {
         match self {
+            Self::Highlights => "highlights",
+            Self::Injections => "injections",
+            Self::Context => "context",
             Self::Filters => "filters",
             Self::Extractions => "extractions",
             Self::Units => "units",
@@ -52,10 +64,67 @@ impl LanguageCapability {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registered_languages_have_consistent_capabilities() {
+        for (index, capability) in LanguageCapability::ALL.into_iter().enumerate() {
+            assert_eq!(capability as usize, index);
+        }
+        for &language in SyntaxLanguage::ALL {
+            assert_eq!(SyntaxLanguage::from_name(language.name()), Some(language));
+            assert_eq!(LanguageQueries::of(language).language, language);
+            let registered = LANGUAGE_SPEC_ASSET.iter().any(|(entry, _)| *entry == language);
+            let spec = LanguageSpec::of(language);
+            assert_eq!(spec.is_some(), registered, "{language:?}");
+            if language.has_query(LanguageCapability::Declarations) {
+                assert!(spec.is_some(), "{language:?} declarations require a language spec");
+            }
+            if language.has_query(LanguageCapability::Plan) {
+                assert!(language.has_query(LanguageCapability::Declarations), "{language:?}");
+            }
+        }
+    }
+}
+
+
+/// Grammar-specific repairs for declaration and plan parsing.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum DeclarationProfile {
+    Rust,
+    Typescript,
+    Lua,
+}
+
+/// Resolve imports using the source module or its package layout.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleResolution {
+    #[default]
+    SourceModule,
+    Cargo,
+}
+
+impl ModuleResolution {
+    /// Select the registered strategy for a repository path.
+    pub fn for_path(path: &str) -> Self {
+        SyntaxLanguage::for_path(path)
+            .and_then(LanguageSpec::of)
+            .map(|spec| spec.module_resolution)
+            .unwrap_or_default()
+    }
+}
+
 /// Language constants used when reading and presenting declaration records.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LanguageSpec {
+    pub(super) declaration_profile: Option<DeclarationProfile>,
+    #[serde(default)]
+    module_resolution: ModuleResolution,
     /// Select the lexical binding rules used for rename evidence, if supported.
     pub(super) rename_profile: Option<BindingProfile>,
     /// Neovim filetype for inspecting projected source.
@@ -108,11 +177,11 @@ impl LanguageSpec {
     }
 }
 
-/// Cache each structural query independently of other capabilities and highlighting.
+/// Cache each registered query independently for a linked grammar.
 pub(super) struct LanguageQueries {
     language: SyntaxLanguage,
     spec: OnceLock<Option<LanguageSpec>>,
-    query: [OnceLock<Option<CompiledQuery>>; LanguageCapability::ALL.len()],
+    query: [OnceLock<Result<Option<CompiledQuery>, SyntaxError>>; LanguageCapability::ALL.len()],
 }
 
 impl LanguageQueries {
@@ -130,10 +199,7 @@ impl LanguageQueries {
                 })
                 .collect()
         });
-        &registry[SyntaxLanguage::ALL
-            .iter()
-            .position(|candidate| *candidate == language)
-            .expect("linked grammar is registered")]
+        &registry[language as usize]
     }
 
     /// Distinguish a resident query from a first compilation.
@@ -142,54 +208,50 @@ impl LanguageQueries {
         capability: LanguageCapability,
         budget: &crate::workers::WorkBudget,
     ) -> Option<&CompiledQuery> {
-        use crate::profile::Outcome;
-        if !budget.profile.enabled() {
-            return self.get(capability);
-        }
-        let timer = budget.profile.measure("syntax.query");
-        let slot = LanguageCapability::ALL.iter().position(|item| *item == capability)?;
-        let hit = self.query[slot].get().is_some();
-        let query = self.get(capability);
-        let status = if hit {
-            Outcome::Hit
-        } else if query.is_some() {
-            Outcome::Completed
-        } else {
-            Outcome::Fallback
-        };
-        timer.finish(status, usize::from(query.is_some()), 0);
-        query
+        self.resolve(capability, Some((budget, "syntax.query"))).ok().flatten()
     }
 
-    /// Compile a registered capability once and report an invalid query once.
     pub(super) fn get(&self, capability: LanguageCapability) -> Option<&CompiledQuery> {
-        let slot = LanguageCapability::ALL
-            .iter()
-            .position(|candidate| *candidate == capability)
-            .expect("capability is registered");
-        self.query[slot]
-            .get_or_init(|| {
-                let text = source(self.language.name(), capability.kind());
-                if text.is_empty() {
-                    return None;
-                }
-                match CompiledQuery::new(&self.language.grammar(), &text) {
-                    Ok(query) => Some(query),
-                    Err(error) => {
-                        eprintln!(
-                            "Forge {} {} query: {error:?}",
-                            self.language.name(),
-                            capability.kind()
-                        );
-                        None
-                    }
-                }
-            })
-            .as_ref()
+        self.resolve(capability, None).ok().flatten()
+    }
+
+    /// Share the compiled grammar query across presentation and structural consumers.
+    pub(super) fn resolve(
+        &self,
+        capability: LanguageCapability,
+        profile: Option<(&crate::workers::WorkBudget, &'static str)>,
+    ) -> Result<Option<&CompiledQuery>, SyntaxError> {
+        use crate::profile::Outcome;
+        let timer = profile.filter(|(budget, _)| budget.profile.enabled())
+            .map(|(budget, label)| budget.profile.measure(label));
+        let mut status = Outcome::Hit;
+        let result = self.query[capability as usize].get_or_init(|| {
+            let text = source(self.language.name(), capability.kind());
+            if text.is_empty() {
+                status = Outcome::Fallback;
+                return Ok(None);
+            }
+            status = Outcome::Completed;
+            CompiledQuery::new(&self.language.grammar(), &text)
+                .map(Some)
+                .inspect_err(|error| {
+                    eprintln!("Forge {} {} query: {error:?}", self.language.name(), capability.kind());
+                })
+        });
+        if let Some(timer) = timer {
+            timer.finish(if result.is_err() { Outcome::Failed } else { status },
+                usize::from(matches!(result, Ok(Some(_)))), 0);
+        }
+        result.as_ref().map(Option::as_ref).map_err(Clone::clone)
     }
 }
 
 impl SyntaxLanguage {
+    /// Enumerate the bundled queries without compiling them or starting a server.
+    pub fn capabilities(self) -> impl Iterator<Item = LanguageCapability> {
+        LanguageCapability::ALL.into_iter().filter(move |&item| self.has_query(item))
+    }
+
     /// Check whether a capability has an asset without compiling it.
     pub fn has_query(self, capability: LanguageCapability) -> bool {
         has_assets(self.name(), capability.kind())
