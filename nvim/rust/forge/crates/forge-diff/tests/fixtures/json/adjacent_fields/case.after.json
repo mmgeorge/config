@@ -1,0 +1,10 @@
+{
+  "北": {
+    "warning": 19,
+    "critical": 27
+  },
+  "south": {
+    "warning": 18,
+    "critical": 24
+  }
+}

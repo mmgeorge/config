@@ -12,6 +12,12 @@ revision the command uses the existing repository comparison document.
 
 Check configuration approvals adapt host-authored field diffs and helper source diffs through `forge.render.diff_component`. The shared picker accepts styled child content beneath expandable section rows, preserving diff spans through wrapping and scrolling. Approval controls remain owned by the permission picker; expanding a section never submits a decision.
 
+## Source alignment
+
+The engine admits compatible syntax snapshots when the language registers either declarations or normalized units. Declaration boundaries take precedence. Without a declaration query, the syntax layer compares normalized siblings within paired owners and supplies complete line ranges for unique named units. Duplicate keys, anonymous array elements and partial lines cannot establish those boundaries. Parse errors disable this fallback for the affected pair. The raw comparison keeps exact line edits even when no anchors survive.
+
+The raw cache distinguishes syntax requests by grammar and keeps explicit line comparisons separate. The JSON fixture `adjacent_fields` exercises this distinction by selecting one of two neighboring field changes. Its second object repeats both keys.
+
 ## Shared presenter
 
 `forge_diff_view::presentation::DiffPresenter` owns file and hunk headings, row styling, gutter widths, and fold boundaries for Status, PlanReview, PR and commit reviews, walkthroughs, and Harness change trees. Consumers supply rows, block identities, and domain targets, and the presenter never mutates repositories. It sizes gutters from the whole display group so chunks of one hunk stay aligned.
@@ -207,7 +213,9 @@ bindings. The presenter preserves shared camelCase and snake_case suffixes
 and compares punctuation with its enclosing call or field.
 
 In Full / All, **Hide rename references** uses both complete syntax trees
-for TypeScript, TSX and Rust. `forge-syntax` pairs lexical scopes by owner
+for languages with a registered `rename_profile`. Rust and TypeScript each
+provide a binding adapter, and TSX shares TypeScript's. A missing profile
+leaves references visible. `forge-syntax` pairs lexical scopes by owner
 and matches unchanged names first. Among the remaining declarations it
 requires a unique match by kind and definition with the name removed.
 Recursive type names and the callback match above can survive an edit.

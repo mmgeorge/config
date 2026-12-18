@@ -24,6 +24,7 @@ uuid = { workspace = true, features = ["v4"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+forge-diff = { workspace = true, features = ["test-fixtures"] }
 forge-test-support = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }

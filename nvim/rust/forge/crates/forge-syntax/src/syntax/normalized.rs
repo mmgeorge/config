@@ -7,6 +7,8 @@ use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 use tree_sitter::{Node, QueryCursor, QueryCursorOptions, StreamingIterator};
 
+pub(super) mod anchors;
+
 /// Grammar-independent syntax categories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Kind {

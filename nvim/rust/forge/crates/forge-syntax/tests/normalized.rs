@@ -76,6 +76,21 @@ async fn normalized_roles_preserve_ranges() {
 }
 
 #[tokio::test]
+async fn normalized_anchors_require_unique_siblings_and_complete_rows() {
+    let service = SourceAnalysis::new(Arc::new(pool()));
+    let budget = WorkBudget::new(0, None);
+    let parse = |text| service.parse(request(SyntaxLanguage::Json, text));
+    let before = parse("{\r\n  \"北\": 1,\r\n  \"北\": 2,\r\n  \"east\": 1, \"west\": 2,\r\n  \"南\": 3\r\n}").await.unwrap();
+    let after = parse("{\r\n  \"北\": 4,\r\n  \"east\": 5, \"west\": 6,\r\n  \"南\": 7\r\n}").await.unwrap();
+    let pairs = before.statement_pairs(&after, &budget).unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].old, 4..5);
+    assert_eq!(pairs[0].new, 3..4);
+    let damaged = parse("{\n  \"南\": 9\n").await.unwrap();
+    assert!(before.statement_pairs(&damaged, &budget).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn edited_tree_matches_fresh_root() {
     let events = Arc::new(Events::default());
     let service = SourceAnalysis::new(Arc::new(pool().with_profiler(events.clone())));

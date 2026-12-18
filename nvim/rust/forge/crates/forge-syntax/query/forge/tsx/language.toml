@@ -1,4 +1,5 @@
 filetype = "typescriptreact"
+rename_profile = "typescript"
 path_separator = "."
 name_separator = ["."]
 default_visibility = "private"

@@ -20,7 +20,7 @@ Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua provide declaration plans
 ## Steps
 
 1. **Declare the capabilities.** List the extensions, Neovim filetypes, declaration forms, visibility rules, and which references stay unchecked.
-2. **Register the parser.** Pin the upstream grammar crate in the workspace manifest and inherit it in `crates/forge-syntax/Cargo.toml`. Vendor only when a required patch or incompatible binding prevents using it directly, and record that in `crates/forge-syntax/grammar/manifest.json`. Extend `SyntaxLanguage` in `crates/forge-syntax/src/syntax/assets.rs` with names, aliases, path selection, grammar function, and `QUERY_ASSET` entries. [Updating Tree-sitter](updating-tree-sitter.md) covers query provenance.
+2. **Register the parser.** Pin the upstream grammar crate in the workspace manifest and inherit it in `crates/forge-syntax/Cargo.toml`. Vendor only when a required patch or incompatible binding prevents using it directly, and record that in `crates/forge-syntax/grammar/manifest.json`. Add one entry to `registry!` in `crates/forge-syntax/src/syntax/assets.rs`. Put the canonical name, grammar, aliases, path-only extensions, optional spec and queries together. [Updating Tree-sitter](updating-tree-sitter.md) covers query provenance.
 3. **Register declaration queries.** Add `language.toml` and `declarations.scm` under `crates/forge-syntax/query/forge/<language>/`. Capture the declaration and its name, signature boundary, ownership, and visibility. Add `design.scm` when the language can project plans. Keep signatures, fields, imports, documentation, and scopes while omitting executable bodies. Record the resolved declaration list and check the query against the pinned grammar.
 4. **Register callable, import, and reference captures.** Record parameters and return types in `declarations.scm` and add `imports.scm` and `references.scm` for indexing. Capture the referenced member token and keep its original expression and inferred name separate. Use one-based lines and zero-based UTF-8 byte columns. Record the resulting index and test repeated occurrences, ambiguous receivers, and non-ASCII text.
 5. **Integrate saved-plan behavior.** Review `crates/forge-plan/src/declaration/` for call and conformance rules, `forge-plan/src/references.rs` for proposal references, and `forge-plan-review/src/workspace_definition.rs` for navigation. Decide which internal references can be validated and which stay unverified. Do not use the current workspace as proof that a changed proposal is valid.
@@ -29,7 +29,16 @@ Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua provide declaration plans
 8. **Verify commit excerpts.** Exercise `ParsedSource::outline` against real source in `crates/forge-syntax`. Verify the resulting context in `src/runtime/commit_message/excerpt.rs`. See [Commit-message excerpts](#commit-message-excerpts).
 9. **Verify the complete path.** Run the targeted Rust and editor tests. With a running project language server, confirm manually that the editor selects the definition token and can return to the plan. Update the relevant architecture chapter.
 
-For structural diffs, register `normalized.scm` in `QUERY_ASSET` and record its SHA-256 in the query manifest. Capture each owner and its roles together, for example `(call_expression function: (_) @unit.target arguments: (_) @unit.arguments) @unit.call`. Reuse compatible parent queries through inheritance. Add complete declarations to `forge-syntax/tests/normalized.rs` to verify subjects, nesting and byte ranges. Include a before and after fixture in the diff crate for a representative edit. Keep unsupported syntax available for lexical comparison.
+## Structural diff support
+
+A language can start with a parser and a normalized query. The JSON entry demonstrates this path without declarations, planning or a language server.
+
+1. Add `query/forge/<language>/normalized.scm` inside `forge-syntax`. Include `normalized` in the entry's `forge` queries and record the query's SHA-256 in `query/manifest.json`. Inherit compatible patterns where possible.
+2. Capture each owner and its roles together. JSON uses `(pair key: (string) @unit.key value: (_) @unit.value) @unit.field` so a nested key stays with its own field. Give containers their own captures. Verify subjects, nesting, UTF-8 byte ranges and ambiguous siblings in `forge-syntax/tests/normalized.rs`.
+3. Add a [source pair](verification-by-area.md#source-comparison-fixtures) and register the language in `forge-diff/tests/languages/main.rs`. Add a focused assertion for the intended behavior and a control that would catch an incorrect match.
+4. Opt into declarations, extraction, filters and context independently. For lexical rename tracking, set `rename_profile` in a registered `language.toml` only when the scope and receiver rules agree. TSX shares the TypeScript profile. A new binding model belongs in a module under `syntax/rename/grammar/` with its own rules and a profile entry in `grammar.rs`. Exercise shadowed names and ambiguous receivers before enabling it.
+
+## Planning and navigation
 
 The agent LSP tools use the declaration query to get identifier coordinates, ranges, nesting, and visibility. Leave unknown visibility explicit and run the Agent LSP tools checks listed in [Verification by area](verification-by-area.md#summary).
 

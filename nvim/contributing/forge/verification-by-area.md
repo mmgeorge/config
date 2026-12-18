@@ -13,7 +13,13 @@ expand the pair headings. To review saved tracked integration changes, pass the
 fixture's baseline revision. The `forge-source-view` integration suite covers
 recursive pair discovery and opening a second comparison independently.
 
-Use a behavior name under `forge-diff/tests/fixtures/<language>/`. Keep complete before and after declarations or files, independently authored `expected.diff` correspondence and `expected.rows` presentation. The shared `cases.json` maps the imported examples to their original path and Git ranges. Review both original files when updating expectations. Run the comparison suites in `forge-diff` and `forge-diff-view` and check staging separately in `forge-git-status`. The view suite checks one-row and normal pages.
+Place each pair in `forge-diff/tests/fixtures/<language>/<behavior>/`. Use a short behavior name such as `shadowed_rename`. A focused directory needs just `case.before.<ext>` and `case.after.<ext>`. Keep complete declarations, relevant neighbors and the original line endings.
+
+Use `forge_diff::test_support::fixture("text/changed_value")` to load a named pair at runtime or `fixtures("typescript")` to visit the whole language in stable order. Consumers outside the diff crate enable its `test-fixtures` feature as a development dependency. Resolve optional expectation files through `fixture_path` so the tests share one root. Avoid embedding fixture contents or hardcoding paths between crates.
+
+The `languages!` list in `forge-diff/tests/languages/main.rs` registers each folder once with its expected parser or `None` for plain text. An optional Rust file holds behavior-specific assertions. Each language test discovers all pairs and verifies exact forward and reverse edits. Filter `rust-test` by `typescript::source_pairs_round_trip` for one language or `source_pairs_round_trip` for all. Run the package to check registration as well. Round trips alone cannot establish that a move or rename was correct.
+
+For reviewed presentation cases, supply independently authored `expected.diff` correspondence and `expected.rows` presentation. The shared `cases.json` maps the imported examples to their original path and Git ranges. Review both original files when updating expectations. Run the comparison suites in `forge-diff` and `forge-diff-view` and check staging separately in `forge-git-status`. The view suite checks one-row and normal pages.
 
 ## Summary
 

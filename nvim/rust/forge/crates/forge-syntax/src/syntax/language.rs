@@ -5,6 +5,7 @@ use serde::Deserialize;
 use super::SyntaxLanguage;
 use super::assets::LANGUAGE_SPEC_ASSET;
 use super::query::{CompiledQuery, has_assets, source};
+use super::rename::BindingProfile;
 
 /// Select a syntax capability provided by a language's bundled queries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +56,8 @@ impl LanguageCapability {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LanguageSpec {
+    /// Select the lexical binding rules used for rename evidence, if supported.
+    pub(super) rename_profile: Option<BindingProfile>,
     /// Neovim filetype for inspecting projected source.
     pub filetype: String,
     /// Separator used to join qualified declaration names.

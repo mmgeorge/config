@@ -1,4 +1,5 @@
 filetype = "rust"
+rename_profile = "rust"
 path_separator = "::"
 name_separator = ["::"]
 default_visibility = "private"

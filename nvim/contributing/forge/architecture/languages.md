@@ -74,6 +74,8 @@ The Rust navigation boundary uses one-based lines and zero-based UTF-8 byte colu
 
 ## Normalized syntax
 
+The language registry in `syntax/assets.rs` generates the grammar selectors and embedded query tables from one entry per language. Shared entries supply inherited queries without adding parsers. A grammar can support normalized comparison independently of declarations. JSON supplies object, sequence and field captures through this path.
+
 `ParsedSource::units` runs the language's normalized query on first demand. JavaScript and TypeScript inherit shared ECMAScript patterns, and TSX inherits TypeScript patterns. Rust and Lua supply their own captures. A pattern binds its subject and child roles to the enclosing unit in the same match. A nested call therefore keeps its own target. The syntax crate fills in leaf and parameter roles using the grammar's fields.
 
 Units form a preorder array. A parent index points back to the owner and `subtree_end` points just past the last descendant. The engine can skip an unchanged subtree in one step. Each unit refers to the original source by a half-open byte range. Missing or damaged nodes leave unresolved ranges, and an unavailable query yields an empty array. The engine can still compare the original text in either case.

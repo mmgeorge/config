@@ -35,8 +35,8 @@ pub(crate) enum DiffRequest {
 pub(crate) enum DiffMatcher {
     /// Match lines across the complete comparison.
     Lines,
-    /// Match within declaration boundaries from the exact source pair.
-    Declarations {
+    /// Partition on declarations or normalized units from the exact source pair.
+    Syntax {
         /// Baseline syntax.
         old: Arc<ParsedSource>,
         /// Proposed syntax.
@@ -57,25 +57,19 @@ impl DiffMatcher {
                     && old.language() == new.language()
                     && old.source_identity().representation != Representation::DisplayOnly
                     && new.source_identity().representation != Representation::DisplayOnly
-                    && old.language().has_query(LanguageCapability::Declarations) =>
+                    && (old.language().has_query(LanguageCapability::Declarations)
+                        || old.language().has_query(LanguageCapability::Normalized)) =>
             {
-                Self::Declarations { old, new }
+                Self::Syntax { old, new }
             }
             _ => Self::Lines,
-        }
-    }
-
-    fn normalize(self, source: &DocumentPair<SourceVersion>) -> Self {
-        match self {
-            Self::Lines => Self::Lines,
-            Self::Declarations { old, new } => Self::for_source(source, Some(old), Some(new)),
         }
     }
 
     fn key(&self) -> MatcherKey {
         match self {
             Self::Lines => MatcherKey::Lines,
-            Self::Declarations { old, .. } => MatcherKey::Declarations(old.language()),
+            Self::Syntax { old, .. } => MatcherKey::Syntax(old.language()),
         }
     }
 }
@@ -670,7 +664,7 @@ fn analyze_local(
             };
         }
     }
-    let matcher = DiffMatcher::for_source(&source, roots[0].clone(), roots[1].clone()).normalize(&source);
+    let matcher = DiffMatcher::for_source(&source, roots[0].clone(), roots[1].clone());
     let key = AnalysisKey {
         source: source.as_ref().map(|side| side.identity()),
         matcher: matcher.key(),
@@ -781,7 +775,7 @@ mod tests {
         let (allow, allowed) = mpsc::channel();
         let allowed = Mutex::new(allowed);
         Arc::get_mut(&mut engine).unwrap().compute = Arc::new(move |source, matcher, budget| {
-            let DiffMatcher::Declarations { old, new } = matcher else {
+            let DiffMatcher::Syntax { old, new } = matcher else {
                 panic!("syntax should select a declaration comparison");
             };
             use crate::{declaration_change::DeclarationPartition, raw::{PartitionError, compute_partitioned_hunks}};

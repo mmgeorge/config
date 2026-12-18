@@ -239,6 +239,12 @@ impl ParsedSource {
         after: &Self,
         budget: &WorkBudget,
     ) -> Result<Vec<StatementPair>, super::SyntaxError> {
+        if self.language() != after.language() {
+            return Ok(Vec::new());
+        }
+        if !self.language().supports(super::LanguageCapability::Declarations) {
+            return super::normalized::anchors::pairs(self, after, budget);
+        }
         let mut pairs = Vec::new();
         self.visit_pairs(after, budget, |a, b, unchanged| {
             if !unchanged

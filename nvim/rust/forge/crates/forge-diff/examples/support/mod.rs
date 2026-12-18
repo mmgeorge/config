@@ -72,18 +72,9 @@ impl Settings {
             "fn f() { let next = 1; let other = 1; send(next); }".into()));
         cases.push(Fixture::new("move_between_files", rust,
             "fn moved() -> u8 { 42 }\n".into(), String::new()));
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../forge-diff/tests/fixtures");
-        for (dir, ext, language) in [
-            ("typescript", "ts", Some(SyntaxLanguage::Typescript)),
-            ("markdown", "md", Some(SyntaxLanguage::Markdown)),
-            ("rust", "rs", rust), ("text", "txt", None),
-        ] {
-            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
-                let path = entry.unwrap().path();
-                if !path.is_dir() { continue; }
-                let read = |side| std::fs::read_to_string(path.join(format!("{side}.{ext}"))).unwrap();
-                cases.push(Fixture::new(path.file_name().unwrap().to_str().unwrap(), language,
-                    read("before"), read("after")));
+        for language in forge_diff::test_support::fixture_languages() {
+            for (name, input) in forge_diff::test_support::fixtures(&language) {
+                cases.push(Fixture::new(&name, input.language, input.before, input.after));
             }
         }
         cases.retain(|case| case.name.contains(&self.fixture));

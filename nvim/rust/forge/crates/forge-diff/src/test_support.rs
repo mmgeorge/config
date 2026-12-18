@@ -1,11 +1,13 @@
 use crate::cache::{AnalysisBytes, AnalysisStore, AnalysisHandle, CacheLimits};
 use crate::raw::RawDiff;
+use crate::edit::{EditDirection, EditSelection};
 use crate::comparison::{Diff, DiffOptions, Location, MatchingMode, Relationship, Span, pipeline, state::ComparisonContext};
 use crate::source::{Document, DocumentId, PairId};
 use forge_syntax::source::SourceSide;
 use forge_syntax::syntax::SyntaxLanguage;
 use forge_syntax::workers::WorkBudget;
-use std::path::{Path, Component};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 /// Construct isolated, shared services for integration cases.
 pub fn standalone(
@@ -40,40 +42,102 @@ pub fn retain(diff: RawDiff) -> AnalysisHandle {
     diff.handle(PairId(0)).unwrap()
 }
 
+/// A source pair independent of any reviewed presentation expectations.
 #[derive(Debug)]
 pub struct ComparisonFixture {
     pub before: String,
     pub after: String,
-    pub expected: String,
-    pub rows: String,
     pub language: Option<SyntaxLanguage>,
 }
 
-/// Read paired sources from a case directory, including their original terminators.
-pub fn fixture(relative: &str) -> ComparisonFixture {
+/// Resolve a path under the shared fixture tree, regardless of the calling crate.
+pub fn fixture_path(relative: &str) -> PathBuf {
     assert!(Path::new(relative).components().all(|part| matches!(part, Component::Normal(_))));
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(relative);
-    let mut inputs = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path())
-        .filter(|path| path.file_stem().is_some_and(|stem| stem == "before"));
-    let path = inputs.next().unwrap();
-    assert!(inputs.next().is_none(), "ambiguous before file for {relative}");
-    let after = root.join("after").with_extension(path.extension().unwrap());
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(relative)
+}
+
+/// Discover language folders for the test runner and profiling examples.
+pub fn fixture_languages() -> Vec<String> {
+    // Standalone test resources such as c_headers contain files directly.
+    directories("").into_iter().filter(|name| !directories(name).is_empty()).collect()
+}
+
+fn directories(language: &str) -> Vec<String> {
+    let mut cases = Vec::new();
+    for entry in fs::read_dir(fixture_path(language)).unwrap() {
+        let entry = entry.unwrap();
+        // Git leaves empty directories behind after a fixture rename. A nonempty
+        // directory still has to supply both snapshots, even if one file is missing.
+        if entry.file_type().unwrap().is_dir() && fs::read_dir(entry.path()).unwrap().next().is_some() {
+            cases.push(entry.file_name().into_string().unwrap());
+        }
+    }
+    cases.sort_unstable();
+    cases
+}
+
+/// Discover cases in a stable order, reading each pair only when visited.
+pub fn fixtures(language: &str) -> impl Iterator<Item = (String, ComparisonFixture)> + '_ {
+    let cases = directories(language);
+    assert!(!cases.is_empty(), "no fixture directories for {language}");
+    cases.into_iter().map(move |name| {
+        let input = fixture(&format!("{language}/{name}"));
+        (name, input)
+    })
+}
+
+/// Read exactly one case.before and case.after with matching extensions and original terminators.
+pub fn fixture(relative: &str) -> ComparisonFixture {
+    let root = fixture_path(relative);
+    let mut before = None;
+    let mut after = None;
+    for entry in fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        let slot = match path.file_stem().and_then(|stem| stem.to_str()) {
+            Some("case.before") => &mut before,
+            Some("case.after") => &mut after,
+            _ => continue,
+        };
+        assert!(slot.is_none(), "duplicate fixture side in {relative}: {path:?}");
+        *slot = Some(path);
+    }
+    let before = before.unwrap_or_else(|| panic!("missing case.before in {relative}"));
+    let after = after.unwrap_or_else(|| panic!("missing case.after in {relative}"));
+    assert_eq!(before.extension(), after.extension(), "mismatched extensions in {relative}");
     ComparisonFixture {
-        before: std::fs::read_to_string(&path).unwrap(),
-        after: std::fs::read_to_string(after).unwrap(),
-        language: SyntaxLanguage::for_path(path.to_str().unwrap()),
-        expected: std::fs::read_to_string(root.join("expected.diff")).unwrap(),
-        rows: std::fs::read_to_string(root.join("expected.rows")).unwrap(),
+        language: SyntaxLanguage::for_path(before.to_str().unwrap()),
+        before: fs::read_to_string(&before).unwrap_or_else(|error| panic!("{before:?}: {error}")),
+        after: fs::read_to_string(&after).unwrap_or_else(|error| panic!("{after:?}: {error}")),
     }
 }
 
-pub async fn compare_fixture(input: &ComparisonFixture) -> Diff {
-    let (engine, _) = standalone(CacheLimits::default(), 2);
-    let document = |text: &str| Document::from_text(text, input.language).unwrap();
-    engine.compare_documents(document(&input.before), document(&input.after), DiffOptions::default()).await.unwrap()
+impl ComparisonFixture {
+    /// Compare both sources through the same service as the other cases in this suite.
+    pub async fn compare(&self, engine: &std::sync::Arc<crate::engine::DiffEngine>) -> Diff {
+        let document = |text: &str| Document::from_text(text, self.language).unwrap();
+        engine.compare_documents(document(&self.before), document(&self.after), DiffOptions::default()).await.unwrap()
+    }
 }
 
-pub fn assert_comparison(input: &ComparisonFixture, actual: &Diff) {
+/// Apply raw edits in both directions without translating byte offsets to lines.
+pub fn assert_inverse(diff: &Diff, before: &str, after: &str) {
+    let file = diff.document(PairId(0)).unwrap();
+    assert_eq!(file.source().old().bytes(), before.as_bytes());
+    assert_eq!(file.source().new_side().bytes(), after.as_bytes());
+    if before == after {
+        assert!(file.hunks().is_empty());
+        return;
+    }
+    let all: Vec<_> = file.hunks().iter().map(|hunk| hunk.id).collect();
+    assert!(!all.is_empty());
+    for (direction, expected) in [(EditDirection::Forward, after), (EditDirection::Reverse, before)] {
+        let selection = EditSelection::capture(file, &all, direction).unwrap();
+        assert_eq!(selection.apply().unwrap().after().bytes(), expected.as_bytes());
+    }
+}
+
+/// Verify the reviewed comparison records independently of rendered rows.
+pub fn assert_comparison(input: &ComparisonFixture, actual: &Diff, expected: &str) {
     let raw = actual.document(PairId(0)).unwrap();
     assert_eq!(raw.source().old().text(), input.before);
     assert_eq!(raw.source().new_side().text(), input.after);
@@ -110,7 +174,7 @@ pub fn assert_comparison(input: &ComparisonFixture, actual: &Diff) {
         assert!(source.get(bytes.clone()).is_some(), "invalid fixture coordinate {field}");
         Some(Location { side, document: DocumentId(0), bytes })
     };
-    for line in input.expected.lines() {
+    for line in expected.lines() {
         let mut record = line.split_whitespace();
         let action = record.next().unwrap();
         let a = range(record.next().unwrap(), SourceSide::Old);

@@ -8,13 +8,13 @@ use crate::raw::RawDiff;
 use forge_syntax::source::SourceIdentity;
 use forge_syntax::syntax::SyntaxLanguage;
 
-/// Distinguish the requested line matcher from each grammar's declaration matcher.
+/// Keep raw line comparisons separate from each grammar's structural partitions.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum MatcherKey {
     /// Ordinary line matching.
     Lines,
-    /// Declaration matching, including line fallback within the same request.
-    Declarations(SyntaxLanguage),
+    /// Syntax matching, including line fallback within the same request.
+    Syntax(SyntaxLanguage),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

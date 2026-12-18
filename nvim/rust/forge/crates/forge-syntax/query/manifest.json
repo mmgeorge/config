@@ -6,6 +6,7 @@
   },
   "file": [
     { "path": "query/forge/ecma/normalized.scm", "origin": "Forge", "sha256": "d7e66432c138fc2b8ae02baacd11627ff70a1cd65093513c64f35ba8dea58a27" },
+    { "path": "query/forge/json/normalized.scm", "origin": "Forge", "sha256": "413fad3ddb81c2a932fcc8fe885b5ceab56d1db39b1fc7a5bd9ac8fc8e481278" },
     { "path": "query/forge/typescript/normalized.scm", "origin": "Forge", "sha256": "079ad9f4db2ab6b2e8066ec981c980bb3d9dbeb1155f5f17a6549baf6696cf3a" },
     { "path": "query/forge/javascript/normalized.scm", "origin": "Forge", "sha256": "26f6b37dcbf96f3b8adb47665cc457275beb36cb79c138fb9e5c8f9e694eb37c" },
     { "path": "query/forge/tsx/normalized.scm", "origin": "Forge", "sha256": "4005262cb792c982cc97218b384dbd4d41a1b8fdd08374a7c1e45ecf3cd49460" },
@@ -384,17 +385,17 @@
     {
       "path": "query/forge/rust/language.toml",
       "origin": "Forge",
-      "sha256": "7c27ec14ed89ce014afb25f8521d3ff6e555da7ddc01cf0c43ba540e1d8f1618"
+      "sha256": "29e11a1b56e308935c8ebfb602890b466469c91070cd44a3b17564e75f5cfe26"
     },
     {
       "path": "query/forge/typescript/language.toml",
       "origin": "Forge",
-      "sha256": "659c21a27883d6d6a47ad98b9cc92ec5b35c4cfebb9b93d4de14439217540443"
+      "sha256": "d9008d0b8b408a8190b0e10cb128bf17a8e428ae2c73385a6af63fbfdaf9256f"
     },
     {
       "path": "query/forge/tsx/language.toml",
       "origin": "Forge",
-      "sha256": "64abe84c9a5d0669ba4902f225377fc2b4955bfdd5efb094eaf576451bc1d4e5"
+      "sha256": "7e8d972d93c0777093fc609c37539301b83a58d38250710a42afeda1301bf70e"
     },
     {
       "path": "query/forge/javascript/language.toml",

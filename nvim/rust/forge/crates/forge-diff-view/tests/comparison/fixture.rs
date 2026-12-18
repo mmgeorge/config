@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use forge_diff::test_support::fixture_path;
 
 type Coordinate = Option<usize>;
 
@@ -18,6 +19,7 @@ struct Case {
 
 pub(super) struct Fixture {
     pub input: forge_diff::test_support::ComparisonFixture,
+    pub expected: String,
     pub rows: Vec<Row>,
     pub old_lines: BTreeSet<usize>,
     pub new_lines: BTreeSet<usize>,
@@ -48,19 +50,15 @@ struct Fragment<'a> {
 
 impl Case {
     fn dir(&self) -> PathBuf {
-        let language = match self.path.rsplit_once('.').unwrap().1 {
-            "md" => "markdown",
-            "ts" => "typescript",
-            "rs" => "rust",
-            other => panic!("unknown language {other}"),
-        };
-        root().join(language).join(&self.case)
+        let language = forge_syntax::syntax::SyntaxLanguage::for_path(&self.path)
+            .map_or("text", |language| language.name());
+        fixture_path(language).join(&self.case)
     }
 
     /// Validate the source pairs and align the two independent expectation files.
     fn load(&self) -> Fixture {
         let dir = self.dir();
-        let path = dir.strip_prefix(root()).unwrap().to_str().unwrap();
+        let path = dir.strip_prefix(fixture_path("")).unwrap().to_str().unwrap();
         let input = forge_diff::test_support::fixture(path);
         let old: Vec<_> = input.before.lines().collect();
         let new: Vec<_> = input.after.lines().collect();
@@ -86,7 +84,8 @@ impl Case {
         let mut remaining = (old_lines.clone(), new_lines.clone());
         let mut records = self.rows.iter();
         let mut rows: Vec<Row> = Vec::new();
-        for record in input.expected.lines() {
+        let expected = fs::read_to_string(dir.join("expected.diff")).unwrap();
+        for record in expected.lines() {
             let mut fields = record.split_whitespace();
             let action = fields.next().unwrap();
             let a = fragment(fields.next().unwrap(), &old);
@@ -142,12 +141,12 @@ impl Case {
         }
         assert!(records.next().is_none());
         assert!(remaining.0.is_empty() && remaining.1.is_empty(), "{} {remaining:?}", self.path);
-        let expected = &input.rows;
-        assert_eq!(expected.lines().count(), rows.len());
-        for (markup, row) in expected.lines().zip(&rows) {
+        let markup = fs::read_to_string(dir.join("expected.rows")).unwrap();
+        assert_eq!(markup.lines().count(), rows.len());
+        for (markup, row) in markup.lines().zip(&rows) {
             assert_eq!(markup, row.markup(), "{} {row:?}", self.path);
         }
-        Fixture { input, rows, old_lines, new_lines }
+        Fixture { input, expected, rows, old_lines, new_lines }
     }
 }
 
@@ -195,13 +194,13 @@ fn focused() -> [Case; 2] {
     [
         Case {
             path: "quote.ts".into(),
-            case: "change_tax_rate_inside_function".into(),
+            case: "tax_rate".into(),
             ranges: vec![[2, 1, 2, 1]],
             rows: vec![(Some(2), Some(2), '~')],
         },
         Case {
             path: "counter.rs".into(),
-            case: "rename_function_and_keep_caller".into(),
+            case: "function_rename".into(),
             ranges: vec![[1, 1, 1, 1], [6, 1, 6, 1]],
             rows: vec![(Some(1), Some(1), '~'), (Some(6), Some(6), '=')],
         },
@@ -219,9 +218,9 @@ pub(super) fn verify_index() {
     for case in index.files {
         assert!(paths.insert(case.dir()));
         assert!(sources.insert(case.path.clone()));
-        let ext = if case.path == "README.md" { "md" } else { "ts" };
+        let ext = case.path.rsplit_once('.').unwrap().1;
         assert_eq!(names(&case.dir()), BTreeSet::from([
-            format!("before.{ext}"), format!("after.{ext}"),
+            format!("case.before.{ext}"), format!("case.after.{ext}"),
             "expected.diff".into(), "expected.rows".into(),
         ]));
         let fixture = case.load();
@@ -234,10 +233,10 @@ pub(super) fn verify_index() {
         assert!(paths.insert(case.dir()));
         case.load();
     }
-    for language in ["markdown", "typescript", "rust"] {
-        for dir in fs::read_dir(root().join(language)).unwrap() {
+    for language in forge_diff::test_support::fixture_languages() {
+        for dir in fs::read_dir(fixture_path(&language)).unwrap() {
             let path = dir.unwrap().path();
-            if path.join("expected.rows").exists() {
+            if path.join("expected.rows").exists() || path.join("expected.diff").exists() {
                 assert!(paths.contains(&path), "orphan fixture {path:?}");
             }
         }
@@ -251,14 +250,8 @@ fn names(path: &Path) -> BTreeSet<String> {
     }).collect()
 }
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../forge-diff/tests/fixtures")
-}
-
 fn index() -> Index {
-    let index: Index = serde_json::from_str(include_str!(
-        "../../../forge-diff/tests/fixtures/cases.json"
-    )).unwrap();
+    let index: Index = serde_json::from_slice(&fs::read(fixture_path("cases.json")).unwrap()).unwrap();
     assert_eq!(index.files.len(), 14);
     index
 }

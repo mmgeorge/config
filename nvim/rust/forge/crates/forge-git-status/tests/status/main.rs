@@ -1690,8 +1690,9 @@ async fn plain_text_value_edit_has_one_combined_target() {
 
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();
-    let original = include_bytes!("../../../forge-diff/tests/fixtures/text/changed_value/before.txt");
-    let revised = include_bytes!("../../../forge-diff/tests/fixtures/text/changed_value/after.txt");
+    let sources = forge_diff::test_support::fixture("text/changed_value");
+    let original = sources.before.as_bytes();
+    let revised = sources.after.as_bytes();
     fs::write(root.join("sample.txt"), original).unwrap();
     stage_and_commit(root, &["sample.txt"], "before");
     fs::write(root.join("sample.txt"), revised).unwrap();
@@ -1746,7 +1747,7 @@ async fn plain_text_value_edit_has_one_combined_target() {
     let row = restored.block.iter().find(|row| row.id == combined.id).unwrap();
     assert_eq!(row.target_at(position), Some(original_target));
     assert_eq!(row.metadata.source_anchor.as_ref(), Some(anchor));
-    assert_eq!(git(root, &["show", ":sample.txt"]), original.as_slice());
+    assert_eq!(git(root, &["show", ":sample.txt"]), original);
     let target = vec![body_location(record, &restored, row, 0)];
     let command = captured(&snapshot, target[0].clone(), 4, "stage");
     let forge_git_status::StatusAction::Accepted(_, ticket) = service
@@ -1757,7 +1758,7 @@ async fn plain_text_value_edit_has_one_combined_target() {
         panic!("expected accepted selection")
     };
     ticket.finish().await.unwrap();
-    assert_eq!(git(root, &["show", ":sample.txt"]), revised.as_slice());
+    assert_eq!(git(root, &["show", ":sample.txt"]), revised);
 }
 
 #[tokio::test]

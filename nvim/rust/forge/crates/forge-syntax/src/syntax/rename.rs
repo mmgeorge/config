@@ -1,5 +1,10 @@
 //! Lexical evidence for renamed references in two complete versions of a file.
-use super::{ParsedSource, SyntaxLanguage};
+mod grammar;
+
+pub(super) use grammar::BindingProfile;
+use grammar::{Action, Boundary, Rules, Target};
+
+use super::{LanguageSpec, ParsedSource};
 use crate::source::SourceSide;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -37,19 +42,18 @@ impl RenameReferences {
     ) -> Result<Self, super::SyntaxError> {
         budget.check().map_err(stop_error)?;
         let timer = budget.profile.measure("syntax.rename");
-        if before.language() != after.language()
-            || !matches!(
-                before.language(),
-                SyntaxLanguage::Rust | SyntaxLanguage::Typescript | SyntaxLanguage::Tsx
-            )
-            || before.root_node().has_error()
-            || after.root_node().has_error()
-        {
+        let profile = LanguageSpec::of(before.language()).and_then(|spec| spec.rename_profile);
+        let Some(profile) = profile.filter(|_| {
+            before.language() == after.language()
+                && !before.root_node().has_error()
+                && !after.root_node().has_error()
+        }) else {
             timer.finish(Outcome::Fallback, 0, 0);
             return Ok(Self::default());
-        }
-        let left = Index::scopes(before, budget)?;
-        let right = Index::scopes(after, budget)?;
+        };
+        let profile = profile.rules();
+        let left = Index::scopes(before, profile, budget)?;
+        let right = Index::scopes(after, profile, budget)?;
         let ordered = owners.windows(2).all(|w| w[0].end <= w[1].start);
         let affected = |bytes: &Range<usize>| {
             if owners.is_empty() {
@@ -76,11 +80,11 @@ impl RenameReferences {
                     pending.push((*i, *j));
                 }
             }
-            let removed = l.unmatched(&r, before, budget)?;
+            let removed = l.unmatched(&r, before, profile, budget)?;
             let added = if removed.is_empty() {
                 HashMap::new()
             } else {
-                r.unmatched(&l, after, budget)?
+                r.unmatched(&l, after, profile, budget)?
             };
             for (key, entry) in &l.declarations {
                 let Some(first) = entry else { continue };
@@ -152,7 +156,7 @@ struct Shape<'a> {
 }
 
 impl<'a> Declaration<'a> {
-    fn shape(&self, text: &'a str) -> Shape<'a> {
+    fn shape(&self, text: &'a str, profile: &Rules) -> Shape<'a> {
         let callback = super::diff::callback(self.node, text);
         let mut suffix = Vec::new();
         if callback.is_none() {
@@ -164,7 +168,7 @@ impl<'a> Declaration<'a> {
                 let mut pending = vec![self.node];
                 while let Some(node) = pending.pop() {
                     if node.start_byte() >= start
-                        && node.kind() == "type_identifier"
+                        && node.kind() == profile.type_name
                         && &text[node.byte_range()] == name
                     {
                         suffix.push(&text[start..node.start_byte()]);
@@ -210,6 +214,7 @@ impl BorrowedScope<'_> {
         &self,
         other: &Self,
         source: &'a ParsedSource,
+        profile: &Rules,
         budget: &WorkBudget,
     ) -> Result<HashMap<Shape<'a>, Option<Declaration<'a>>>, super::SyntaxError> {
         let mut shapes = HashMap::new();
@@ -219,7 +224,7 @@ impl BorrowedScope<'_> {
                 && let Some(binding) = entry
             {
                 let decl = binding.resolve(source, key.0)?;
-                unique(&mut shapes, decl.shape(source.source().text()), decl);
+                unique(&mut shapes, decl.shape(source.source().text(), profile), decl);
             }
         }
         Ok(shapes)
@@ -299,7 +304,7 @@ impl ScopeRecord {
 
 struct Index<'a> {
     text: &'a str,
-    rust: bool,
+    profile: &'static Rules,
     scopes: Vec<Scope<'a>>,
     names: HashSet<usize>,
     uses: Vec<(Node<'a>, usize)>,
@@ -309,13 +314,14 @@ struct Index<'a> {
 impl<'a> Index<'a> {
     fn scopes(
         source: &'a ParsedSource,
+        profile: &'static Rules,
         budget: &WorkBudget,
     ) -> Result<&'a [ScopeRecord], super::SyntaxError> {
         let timer = budget.profile.measure("syntax.cache.symbols");
         let mut outcome = Outcome::Hit;
         let scopes = source.scopes.get_or_try_init(|| {
             outcome = Outcome::Completed;
-            let index = Self::scan(source, budget)?;
+            let index = Self::scan(source, profile, budget)?;
             index.index_references(source, budget)?;
             let mut records = Vec::with_capacity(index.scopes.len());
             for scope in index.scopes {
@@ -328,13 +334,17 @@ impl<'a> Index<'a> {
         Ok(scopes)
     }
 
-    fn scan(source: &'a ParsedSource, budget: &WorkBudget) -> Result<Self, super::SyntaxError> {
+    fn scan(
+        source: &'a ParsedSource,
+        profile: &'static Rules,
+        budget: &WorkBudget,
+    ) -> Result<Self, super::SyntaxError> {
         let timer = budget.profile.measure("syntax.symbols");
         let need_uses = source.references.get().is_none();
         let text = source.source().text();
         let mut index = Self {
             text,
-            rust: source.language() == SyntaxLanguage::Rust,
+            profile,
             scopes: vec![Scope::default()],
             names: HashSet::new(),
             uses: Vec::new(),
@@ -344,35 +354,32 @@ impl<'a> Index<'a> {
         let mut work = vec![(source.root_node(), 0)];
         while let Some((node, scope)) = work.pop() {
             budget.check().map_err(stop_error)?;
-            let kind = node.kind();
-            if matches!(
-                kind,
-                "macro_invocation"
-                    | "macro_definition"
-                    | "attribute_item"
-                    | "string"
-                    | "comment"
-                    | "line_comment"
-                    | "block_comment"
-                    | "export_clause"
-                    | "import_statement"
-            ) {
-                continue;
-            }
-            // A local use can shadow a file-level type or value. Its alias and
-            // import path are not uses of an enclosing lexical declaration.
-            if kind == "use_declaration" {
-                index.block_pattern(node, scope);
-                continue;
-            }
-            let inner = index.enter(node, scope);
-            if matches!(
-                kind,
-                "identifier" | "type_identifier" | "field_identifier" | "property_identifier"
-            ) && need_uses && !index.names.contains(&node.id())
-            {
-                index.uses.push((node, scope));
-            }
+            let inner = match (profile.classify)(node) {
+                Action::Skip => continue,
+                Action::Import => {
+                    // An import can shadow both a type and a value in an outer scope.
+                    index.block_pattern(node, scope, [Space::Value, Space::Type]);
+                    continue;
+                }
+                Action::Identifier => {
+                    if need_uses && !index.names.contains(&node.id()) {
+                        index.uses.push((node, scope));
+                    }
+                    scope
+                }
+                Action::Visit(Boundary::Same) => scope,
+                Action::Visit(boundary) => index.enter(node, scope, boundary, None),
+                Action::Declare(name, space, boundary) => {
+                    index.enter(node, scope, boundary, name.map(|key| (key, space)))
+                }
+                Action::Pattern(pattern, boundary) => {
+                    let inner = index.enter(node, scope, boundary, None);
+                    if let Some(pattern) = pattern {
+                        index.block_pattern(pattern, inner, [Space::Value]);
+                    }
+                    inner
+                }
+            };
             let mut cursor = node.walk();
             work.extend(node.named_children(&mut cursor).map(|child| (child, inner)));
         }
@@ -380,201 +387,81 @@ impl<'a> Index<'a> {
         Ok(index)
     }
 
-    fn enter(&mut self, node: Node<'a>, scope: usize) -> usize {
-        use Space::*;
-        let kind = node.kind();
-        let parent = node.parent().map(|n| n.kind());
-        let member = matches!(
-            parent,
-            Some(
-                "class_body"
-                    | "interface_body"
-                    | "declaration_list"
-                    | "field_declaration_list"
-                    | "enum_body"
-                    | "enum_variant_list"
-            )
-        );
-        let declaration = match kind {
-            "variable_declarator" | "const_item" | "static_item" => Some(("name", Value)),
-            "let_declaration" | "parameter" | "required_parameter" | "optional_parameter" => {
-                Some(("pattern", Value))
+    /// Connect an optional declaration to the scope opened by its owner.
+    fn enter(
+        &mut self,
+        node: Node<'a>,
+        scope: usize,
+        boundary: Boundary<'a>,
+        name: Option<(Node<'a>, Space)>,
+    ) -> usize {
+        let inner = self.scopes.len();
+        let receiver = match boundary {
+            Boundary::Same => {
+                if let Some((key, space)) = name {
+                    self.declare(node, scope, key, space, None);
+                }
+                return scope;
             }
-            "function_declaration"
-            | "generator_function_declaration"
-            | "function_item"
-            | "function_signature_item" => Some(("name", if member { Member } else { Value })),
-            "type_parameter"
-            | "type_alias_declaration"
-            | "interface_declaration"
-            | "class_declaration"
-            | "abstract_class_declaration"
-            | "enum_declaration"
-            | "struct_item"
-            | "enum_item"
-            | "type_item"
-            | "trait_item"
-            | "union_item" => Some(("name", Type)),
-            "method_definition"
-            | "method_signature"
-            | "public_field_definition"
-            | "field_declaration"
-            | "enum_variant"
-            | "enum_assignment"
-            | "property_signature"
-                if member =>
-            {
-                Some(("name", Member))
-            }
-            "property_identifier" if parent == Some("enum_body") => Some(("", Member)),
-            "identifier"
-                if parent == Some("closure_parameters")
-                    || parent == Some("arrow_function")
-                        && node
-                            .parent()
-                            .and_then(|p| p.child_by_field_name("parameter"))
-                            == Some(node) =>
-            {
-                Some(("", Value))
-            }
-            _ => None,
+            Boundary::Detached => None,
+            Boundary::Nested => self.scopes[scope].receiver,
+            Boundary::Receiver | Boundary::Implementation { .. } => Some(inner),
         };
-        let name = declaration.and_then(|(field, space)| {
-            let name = if field.is_empty() {
-                node
-            } else {
-                node.child_by_field_name(field)?
-            };
-            Some((name, space))
+        self.scopes.push(Scope {
+            bytes: node.byte_range(),
+            parent: Some(scope),
+            receiver,
+            ..Default::default()
         });
-        let receiver = matches!(
-            kind,
-            "class_declaration" | "abstract_class_declaration" | "impl_item"
-        );
-        let boundary = receiver
-            || matches!(
-                kind,
-                "block"
-                    | "statement_block"
-                    | "arrow_function"
-                    | "closure_expression"
-                    | "function_expression"
-                    | "method_definition"
-                    | "method_signature"
-                    | "function_declaration"
-                    | "generator_function_declaration"
-                    | "function_item"
-                    | "function_signature_item"
-                    | "interface_declaration"
-                    | "type_alias_declaration"
-                    | "enum_declaration"
-                    | "struct_item"
-                    | "enum_item"
-                    | "type_item"
-                    | "trait_item"
-                    | "union_item"
-                    | "catch_clause"
-                    | "for_statement"
-                    | "for_in_statement"
-                    | "for_expression"
-                    | "match_arm"
-                    | "mod_item"
-            );
-        let inner = if boundary {
-            let id = self.scopes.len();
-            let receiver = if receiver {
-                Some(id)
-            } else if matches!(kind, "function_expression" | "function_declaration") {
-                None
-            } else {
-                self.scopes[scope].receiver
-            };
-            self.scopes.push(Scope {
-                bytes: node.byte_range(),
-                parent: Some(scope),
-                receiver,
-                ..Default::default()
-            });
-            if name.is_none() {
-                let key = if kind == "impl_item" {
-                    let ty = node
-                        .child_by_field_name("type")
-                        .map_or("", |n| &self.text[n.byte_range()]);
-                    self.scopes[id].implemented_type = Some(ty);
-                    if node.child_by_field_name("trait").is_none() {
-                        unique(&mut self.implementations, (scope, ty), id);
-                    }
-                    &self.text[node.start_byte()
-                        ..node
-                            .child_by_field_name("body")
-                            .map_or(node.end_byte(), |n| n.start_byte())]
-                } else {
-                    ""
-                };
-                unique(&mut self.scopes[scope].anonymous, (node.kind_id(), key), id)
-            }
-            id
-        } else {
-            scope
-        };
         if let Some((key, space)) = name {
-            if matches!(
-                key.kind(),
-                "identifier" | "type_identifier" | "property_identifier" | "field_identifier"
-            ) {
-                self.names.insert(key.id());
-                let decl = Declaration {
-                    node,
-                    name: key,
-                    space,
-                    inner: boundary.then_some(inner),
-                };
-                let name = &self.text[key.byte_range()];
-                unique(&mut self.scopes[scope].declarations, (space, name), decl);
+            self.declare(node, scope, key, space, Some(inner));
+        } else {
+            let key = if let Boundary::Implementation { ty, body_start, inherent } = boundary {
+                let ty = ty.map_or("", |n| &self.text[n.byte_range()]);
+                self.scopes[inner].implemented_type = Some(ty);
+                if inherent {
+                    unique(&mut self.implementations, (scope, ty), inner);
+                }
+                &self.text[node.start_byte()..body_start]
             } else {
-                self.block_pattern(key, scope)
-            }
-        }
-        match kind {
-            "catch_clause" => {
-                if let Some(n) = node.child_by_field_name("parameter") {
-                    self.block_pattern(n, inner)
-                }
-            }
-            "for_in_statement" => {
-                if let Some(n) = node.child_by_field_name("left") {
-                    self.block_pattern(n, inner)
-                }
-            }
-            "for_expression" | "match_arm" | "let_condition" => {
-                if let Some(n) = node.child_by_field_name("pattern") {
-                    self.block_pattern(n, inner)
-                }
-            }
-            _ => {}
+                ""
+            };
+            unique(&mut self.scopes[scope].anonymous, (node.kind_id(), key), inner);
         }
         inner
     }
 
-    fn block_pattern(&mut self, pattern: Node<'a>, scope: usize) {
+    /// Record a unique identifier or block all bindings in a compound pattern.
+    fn declare(
+        &mut self,
+        node: Node<'a>,
+        scope: usize,
+        key: Node<'a>,
+        space: Space,
+        inner: Option<usize>,
+    ) {
+        if !self.profile.identifiers.contains(&key.kind()) {
+            self.block_pattern(key, scope, [Space::Value]);
+            return;
+        }
+        self.names.insert(key.id());
+        let decl = Declaration { node, name: key, space, inner };
+        let name = &self.text[key.byte_range()];
+        unique(&mut self.scopes[scope].declarations, (space, name), decl);
+    }
+
+    /// Prevent unresolved patterns from falling through to an unrelated outer declaration.
+    fn block_pattern<const N: usize>(&mut self, pattern: Node<'a>, scope: usize, spaces: [Space; N]) {
         let mut stack = vec![pattern];
-        while let Some(n) = stack.pop() {
-            if matches!(
-                n.kind(),
-                "identifier" | "shorthand_property_identifier_pattern"
-            ) {
-                self.names.insert(n.id());
-                self.scopes[scope]
-                    .declarations
-                    .insert((Space::Value, &self.text[n.byte_range()]), None);
-                if pattern.kind() == "use_declaration" {
-                    self.scopes[scope]
-                        .declarations
-                        .insert((Space::Type, &self.text[n.byte_range()]), None);
+        while let Some(node) = stack.pop() {
+            if self.profile.pattern_names.contains(&node.kind()) {
+                self.names.insert(node.id());
+                for space in spaces {
+                    self.scopes[scope].declarations.insert((space, &self.text[node.byte_range()]), None);
                 }
             }
-            let mut cursor = n.walk();
-            stack.extend(n.named_children(&mut cursor))
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor))
         }
     }
 
@@ -644,13 +531,7 @@ impl<'a> Index<'a> {
             }
             if space == Space::Value
                 && let Some(Some(decl)) = current.declarations.get(&(Space::Type, name))
-                && matches!(
-                    decl.node.kind(),
-                    "class_declaration"
-                        | "abstract_class_declaration"
-                        | "enum_declaration"
-                        | "struct_item"
-                )
+                && self.profile.constructor(decl.node)
             {
                 return Some((scope, *decl));
             }
@@ -660,37 +541,12 @@ impl<'a> Index<'a> {
 
     fn resolve(&self, node: Node<'a>, scope: usize) -> Option<Declaration<'a>> {
         let name = &self.text[node.byte_range()];
-        let parent = node.parent()?;
-        let kind = parent.kind();
-        if matches!(
-            kind,
-            "shorthand_field_initializer"
-                | "field_pattern"
-                | "object_pattern"
-                | "pair_pattern"
-                | "break_statement"
-                | "continue_statement"
-                | "labeled_statement"
-                | "jsx_attribute"
-                | "nested_type_identifier"
-                | "meta_property"
-        ) {
-            return None;
-        }
-        let field = |key| parent.child_by_field_name(key);
-        let qualified = matches!(kind, "scoped_identifier" | "scoped_type_identifier");
-        if matches!(node.kind(), "field_identifier" | "property_identifier")
-            || qualified && field("name") == Some(node)
-        {
-            let receiver = match kind {
-                "member_expression" => field("object")?,
-                "field_expression" => field("value")?,
-                "scoped_identifier" | "scoped_type_identifier" => field("path")?,
-                "field_initializer" => parent.parent()?.parent()?.child_by_field_name("name")?,
-                _ => return None,
-            };
-            let owner = &self.text[receiver.byte_range()];
-            if self.rust && matches!(owner, "self" | "Self") || !self.rust && owner == "this" {
+        let (owner, space) = match (self.profile.target)(node, self.text)? {
+            Target::Lexical(space) => {
+                let (_, decl) = self.lookup(scope, name, space)?;
+                return (!self.profile.initializing(decl.node, node)).then_some(decl);
+            }
+            Target::Receiver => {
                 let id = self.scopes[scope].receiver?;
                 if let Some(entry) = self.scopes[id].declarations.get(&(Space::Member, name)) {
                     return *entry;
@@ -702,48 +558,23 @@ impl<'a> Index<'a> {
                     .declarations
                     .get(&(Space::Member, name))?;
             }
-            let space = if self.rust && (qualified || kind == "field_initializer") {
-                Space::Type
-            } else {
-                Space::Value
-            };
-            let (mut container, mut decl) = self.lookup(scope, owner, space)?;
-            if decl.space == Space::Value {
-                let ty = decl.node.child_by_field_name("type")?;
-                let ty = if matches!(ty.kind(), "type_annotation" | "reference_type") {
-                    ty.named_child(0)?
-                } else {
-                    ty
-                };
-                (container, decl) =
-                    self.lookup(container, &self.text[ty.byte_range()], Space::Type)?;
-            }
-            let members = &self.scopes[decl.inner?].declarations;
-            if let Some(entry) = members.get(&(Space::Member, name)) {
-                return *entry;
-            }
-            let implementation = (*self
-                .implementations
-                .get(&(container, &self.text[decl.name.byte_range()]))?)?;
-            return *self.scopes[implementation]
-                .declarations
-                .get(&(Space::Member, name))?;
-        }
-        let space = if node.kind() == "type_identifier"
-            || self.rust && qualified && field("path") == Some(node)
-        {
-            Space::Type
-        } else {
-            Space::Value
+            Target::Member(owner, space) => (owner, space),
         };
-        let (_, decl) = self.lookup(scope, name, space)?;
-        // An initializer can read an earlier binding, including an outer name in Rust.
-        if matches!(decl.node.kind(), "let_declaration" | "variable_declarator")
-            && node.start_byte() < decl.node.end_byte()
-        {
-            return None;
+        let (mut container, mut decl) = self.lookup(scope, owner, space)?;
+        if decl.space == Space::Value {
+            let ty = self.profile.receiver_type(decl.node)?;
+            (container, decl) = self.lookup(container, &self.text[ty.byte_range()], Space::Type)?;
         }
-        Some(decl)
+        let members = &self.scopes[decl.inner?].declarations;
+        if let Some(entry) = members.get(&(Space::Member, name)) {
+            return *entry;
+        }
+        let implementation = (*self
+            .implementations
+            .get(&(container, &self.text[decl.name.byte_range()]))?)?;
+        *self.scopes[implementation]
+            .declarations
+            .get(&(Space::Member, name))?
     }
 }
 

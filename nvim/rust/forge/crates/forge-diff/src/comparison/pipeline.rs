@@ -15,7 +15,7 @@ pub(crate) fn exact(source: DocumentPair<&SourceVersion>, matcher: DiffMatcher, 
     let source = source.map(Clone::clone);
     let partition = match matcher {
         DiffMatcher::Lines => None,
-        DiffMatcher::Declarations { old, new } =>
+        DiffMatcher::Syntax { old, new } =>
             DeclarationPartition::for_sources(&old, &new, budget).map_err(|error| match error {
                 SyntaxError::Cancelled => EngineError::Cancelled,
                 SyntaxError::Deadline => EngineError::Deadline,
