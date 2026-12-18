@@ -1,45 +1,22 @@
 # Forge architecture
 
-Forge provides Git review, GitHub review, generated documents, and an AI Harness inside Neovim. Lua owns editor integration. A shared Rust executable owns native services and durable Harness state. Existing project language servers supply source-backed definition navigation when a plan reviewer requests it.
-
-## Ownership boundaries
-
-| Component | Owns | Does not own |
-| --- | --- | --- |
-| Neovim Lua | Windows, buffers, cursor and viewport state, unsent editing, user input, native effects | Durable task transitions or repository mutation authority |
-| Shared Rust host | Typed service requests, canonical documents, repository work, admission, persistence, execution lifetimes | Direct Neovim API calls |
-| Harness | Sessions, exchanges, plans, tasks, goals, permissions, provider coordination | An independent editor-side lifecycle model |
-| Tree-sitter integration | Parsing, syntax captures, declaration projection, structural indexes, token mapping | Full program typechecking |
-| Existing project LSP | Definition lookup against real workspace source and available dependencies | Generated plan stubs, plan submission validation, or dependency installation |
-
-## Rust workspace
-
-Use the [workspace manifest](../../../rust/forge/Cargo.toml) for package dependencies. The root `forge` package builds the executable. Its 50 first-party libraries live under [crates](../../../rust/forge/crates/). The remaining workspace member is the vendored `process-wrap`.
-
-| Area | Packages and responsibilities |
-| --- | --- |
-| Transport | `forge-protocol` owns messages, serialization and generated editor contracts. `forge-rpc-policy` supplies method policy to both the generator and runtime. Only the host embeds the [wire version](../../../forge/protocol-version.txt). |
-| Session lifetime | `forge-harness-service` normalizes and routes host requests. `forge-harness` owns the broker, session controllers, queues, admission and publication. `forge-harness-storage` owns database access, schema validation, leases and stored projections. |
-| Domain changes | `forge-exchange` validates record mutations. `forge-plan` owns plan data and validation. `forge-plan-review` prepares review documents. `forge-checkpoint` captures and restores workspace state. |
-| Session display | `forge-transcript` renders saved and live entries. `forge-session-view` applies revisions and patches to open documents. `forge-trace` records diagnostics. |
-| Checks and tools | `forge-checks` validates definitions and selection. `forge-check-adapters` executes checks. `forge-stream` accounts for streamed output. `forge-tools` defines tool schemas and parses invocations. Harness authorizes and executes tools. |
-| Providers | `forge-provider-api` defines common contracts. `forge-provider-runtime` shares adapter mechanisms. `forge-providers` supplies the executable with a catalog of registered adapters. `forge-thread-identity` maps native thread addresses to session and agent ownership. `forge-provider-bridge` tracks binding, delivery and execution for the adapter Harness selects. |
-| Native adapters | `forge-provider-antigravity`, `forge-provider-claude`, `forge-provider-codex`, `forge-provider-copilot` and `forge-provider-mock` each own their definition and implementation. Each native adapter owns a nested `definition/` package for its metadata and launch policy. The mock remains unavailable for interactive selection. |
-| Commands | `forge-permissions` evaluates rules. `forge-shell` analyzes and resolves commands. `forge-process` owns process launch, containment and collection. |
-| Analysis and documents | `forge-syntax` analyzes source. `forge-diff` computes differences. `forge-buffer` defines document operations. `forge-diff-view` renders differences. `forge-source-view` owns standalone source and saved diff documents. `forge-markdown` renders Markdown and `forge-spelling` supplies spelling services. |
-| Repository and review | `forge-git` performs repository operations. `forge-git-status` owns status documents and staging. `forge-github` handles remote requests and notifications. `forge-github-review` and `forge-github-issues` own their respective workflows. `forge-walkthrough` handles local walkthroughs. |
-| Test support | `forge-test-support` compares recorded payloads, captures diagnostics and copies the seeded Git worktree. `forge-test` drives Harness with `forge-provider-mock`. Only the scripted runtime ships in the executable. |
+Forge separates the lifetime of a view from the work it displays. Neovim owns windows, buffers, drafts and input. A shared Rust host owns repository operations, source analysis and sessions. Closing a window can retire a view while a request is still running.
 
 ## Request and publication lifecycle
 
-1. Lua captures an explicit action with its document, view, revision, and target identity.
-2. The owning Rust service validates admission and performs the operation under its resource lifetime.
-3. Rust publishes a canonical result or a structured failure.
-4. Lua verifies that the receiving view is current before applying text, metadata, navigation, or another editor effect.
+A Status action illustrates the boundary. Neovim sends the selected change and the revision the user saw. The host checks that the selection still identifies the intended edit before writing to Git. The resulting document reflects the repository state after the operation.
 
-Long-running work must not publish into retired views or release resource ownership before its worker settles. Source identities prevent stale analysis from being applied to new text. These invariants also apply when a provider restarts or a user switches Harness sessions.
+When a reply arrives, the editor checks whether it still belongs to the current view. A user who switched files during the operation can keep working without a late reply replacing the new buffer. The host remains responsible for finishing or cancelling the operation.
+
+## Ownership boundaries
+
+The [editor](../../../lua/forge/init.lua) connects to the [host](../../../rust/forge/src/main.rs) through a typed protocol. Feature services in the [Rust workspace](../../../rust/forge/Cargo.toml) own their state and publish documents. The editor turns those documents into buffer text, highlights, folds and navigation targets.
+
+Harness coordinates conversations, permissions and tools. Provider adapters translate native events into the shared session model. Tree-sitter supplies syntax for captured source, while Neovim's language servers answer semantic questions about a live project.
 
 ## Subsystem documents
+
+Each chapter follows one part of this flow.
 
 | Document | Scope |
 | --- | --- |
@@ -64,10 +41,4 @@ Long-running work must not publish into retired views or release resource owners
 | [GitHub services](github-and-review.md) | The GitHub HTTP client, storage, issues, and the remote queue |
 | [Pull request review](pull-request-review.md) | PR creation, review documents, comments, and batched review |
 
-## Source entry points
-
-The plugin entry is `nvim/lua/forge/init.lua`, and command registration lives in `nvim/lua/plugins/forge.lua`. The shared host starts in `nvim/rust/forge/src/main.rs` and delegates to the library entry in `src/lib.rs`. Feature crates live under `nvim/rust/forge/crates/`. The editor transport and document adapters live under `nvim/lua/forge/`.
-
-Start a code investigation at the owning feature rather than traversing every module. Legacy compatibility modules do not define current public command behavior. Follow the native service boundary and its active Lua adapter.
-
-For change procedures and verification, return to [Contributing](../README.md).
+[Contributor references](../README.md) cover builds, tests and debugging.

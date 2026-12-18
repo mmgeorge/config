@@ -1,10 +1,10 @@
-# Diff unit checklist
+# Diff unit cases
 
-The core set covers 45 single-document comparisons across 34 language suites. The first 34 give each language a case. The remaining 11 exercise Rust APIs, Unicode, scope changes, extraction and exact file endings. The larger operation matrix is a source of ideas, not a quota.
+The 45 cases below cover single-document changes across 34 language suites. Each row describes the intended outcome. The corresponding test may cover only part of it.
 
 ## What a case proves
 
-Each pair isolates one change with enough context to distinguish the affected object from a similar neighbor. The [fixture procedure](verification-by-area.md#source-comparison-fixtures) covers file layout, discovery and manual verification.
+Each pair isolates one change with enough context to distinguish the affected object from a similar neighbor. The [fixture reference](verification-by-area.md#source-comparison-fixtures) covers file layout, discovery and manual verification.
 
 Round trips establish byte preservation. Hunk assertions check source edits. Relationship assertions check identity. Projected rows and terminal cells show whether the reader can see the change. These examples illustrate why matching deletions and additions alone can miss important behavior.
 
@@ -14,7 +14,7 @@ Round trips establish byte preservation. Hunk assertions check source edits. Rel
 
 ## Core cases
 
-The final column describes the intended comparison. Check the named Rust test for the exact assertions. In particular, raw movement and unchanged neighbors alone do not prove ownership across scopes or binding changes. Rust trait and iterator moves, JavaScript captures, Vue script-to-template links, JSX and TSX movement, TypeScript split extraction and shell binding changes need separate semantic evidence.
+The final column describes the comparison a reader should see. Several cases still lack positive assertions about semantic identity, including Rust trait moves and JavaScript captures.
 
 | Suite | ID | Directory | Review question or expected result |
 | --- | --- | --- | --- |
@@ -63,7 +63,3 @@ The final column describes the intended comparison. Check the named Rust test fo
 | javascript | M34 | `captured_scope` | Move an unchanged callback into a scope that shadows its capture. Flag the changed binding. |
 | typescript | M35 | `split_handoff` | Split handoff processing into two helpers. Match each original statement at most once. |
 | json | E12 | `final_newline` | Remove just the final newline. Verify the exact forward and inverse bytes with no value changes. |
-
-## Deferred work
-
-The 50-case shortlist also includes four project comparisons (Rust N03, TSX M15, TypeScript A11 and Lua F08) and TSX M36, which needs competing destinations in different files. Defer these and project-wide Git selection checks to the integration phase. Review each unit pair in the standalone viewer now.

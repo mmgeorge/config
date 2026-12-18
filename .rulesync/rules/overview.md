@@ -17,7 +17,7 @@ Always turn examples supplied by a user or provider into synthetic fixtures befo
 - **Compatibility version bumps:** Get explicit user approval before bumping a persisted-state compatibility version. Explain the incompatible change and identify the existing work the new version would hide.
 - **Preferences and display state:** Ignore an obsolete preference or display marker without resetting surrounding data, bumping the store version, or adding a legacy reader. Preserve unrelated settings and user-authored configuration. When a supported setting changes format, try to migrate it and report failures instead of silently resetting it.
 
-The **Persisted history** section in `.rulesync/rules/forge.md` defines when Forge migrates in place and when it uses a fresh state directory.
+The **Persisted history** section in `.rulesync/rules/forge-history.md` defines when Forge migrates in place and when it uses a fresh state directory.
 
 # Cross-Platform Scripting
 

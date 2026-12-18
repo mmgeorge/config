@@ -23,8 +23,8 @@ is shared and keep native fixes local to affected adapters.
 Before proposing a design or editing code, trace the feature from the Harness
 caller through the provider boundary. Paths below start at the repository root.
 
-1. Read the relevant procedure in `nvim/contributing/forge/README.md` and the
-   provider and Harness chapters it names. Inspect the closest existing operation
+1. Read `providers.md` and `harness.md` in `nvim/contributing/forge/architecture/`.
+   Inspect the closest existing operation
    in `nvim/rust/forge/crates/forge-provider-api/src/provider.rs` and its callers.
 2. Enumerate the selectable entries in
    `nvim/rust/forge/crates/forge-providers/src/registry.rs`. Follow each entry to

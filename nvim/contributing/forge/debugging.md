@@ -1,264 +1,56 @@
 # Debugging Forge
 
-Forge records evidence ahead of time, because a failed session or a vanished editor leaves nothing to inspect afterward. This guide covers diagnostic and performance logs, their contents, and their retention boundaries.
+Choose the log closest to the symptom. A host response, a buffer update and a terminal redraw happen at different times.
 
-| Question | Log |
+| Symptom | Starting point |
 | --- | --- |
-| How do I inspect retained logs? | [Protocol trace](#protocol-trace) |
-| Why was startup slow? | [Startup log](#startup-log) |
-| Which operation blocked the UI or host? | [Performance logs](#performance-logs) |
-| Why did the editor close? | [Session log](#session-log) |
+| A request failed or returned unexpected data | [Protocol trace](#protocol-trace) |
+| A view opened slowly or a Status action stalled | [Startup log](#startup-log) |
+| Scrolling or applying a patch blocked Neovim | [Performance logs](#performance-logs) |
+| A response appeared in bursts | [Streaming cadence](#streaming-cadence) |
+| Neovim closed unexpectedly | [Session log](#session-log) |
 
 ## Protocol trace
 
-Forge records connection and provider lifecycle changes at Info. Select Trace to follow requests, responses, and notifications between Lua, Harness, the adapters, and native providers. [Trace locations](trace-locations.md) maps the events to their call sites. The subscriber also accepts dependency diagnostics.
+With a Harness session open, use `/log open` or `:ForgeHarnessLog` to inspect the current session's read-only log. Info records lifecycle events and errors. For a detailed reproduction, note the current level, run `/log trace`, repeat the action and restore the prior level. The setting persists. `/log clear` removes the current session's log and rotated segments. Inspect diagnostic text before sharing it.
 
-The first writer for each data root reads the logging preference and retains a state lease through its final drain. Use `/log` or `/config` Logging to change levels. Info is the default. Trace also enables detailed Lua performance logging. Dependency Info and Debug events require Trace. Inspect local diagnostic text before sharing it.
+The host writes `harness-trace.jsonl` for aggregate activity and `logs/<session-id>.jsonl` for individual sessions. Match the event, session ID and request or exchange identity. Timestamps can arrive out of order. Logging is best effort. A loss warning means records are missing, and `trace.loss` includes omissions from writer contention.
 
-Info, Warn, and Error serialize enqueue operations through a short in-memory critical section; file I/O remains on the writer thread. Trace producers may yield under contention, and all levels remain best-effort when the existing bounded queue saturates. The log viewer's header reports `N records lost` for records the writer failed to keep, a full queue or a failed encoding, rather than treating missing diagnostics as execution failure. `TraceWriter::record` does not count a Trace record that yielded to another producer or a record from a logging period that a clear or level change ended: both are designed omissions, and counting them made an ordinary Trace session report dozens of losses. The aggregate log's `trace.loss` record still totals every cause, including `contention_count`.
-
-The aggregate `harness-trace.jsonl` and per-session `logs/<session-id>.jsonl` files keep one logical JSON record per line, with `timestamp_ms`, `session_id`, `event`, and `payload`. Severity and diagnostic context live in the payload. Session files rotate at 100 MiB and retain ten older segments; large logical records use the existing chunk envelopes across segments. The
-`harness_session_log` tool exposes only allowlisted diagnostic metadata. It scans
-the captured segments in reverse write order and applies `from_ms`, `to_ms`,
-`events`, and `exchange_id` before counting entries toward the page limit.
-Timestamp bounds are inclusive Unix milliseconds. Records can arrive out of
-timestamp order, so a narrow interval can still require scanning older segments.
-An exchange filter uses the exchange's recorded time window and skips records
-explicitly tagged to another exchange. Untagged records in the window can include
-concurrent session work.
-
-Start with `harness_session_exchange_list` to read the conversation in order, or
-`harness_session_search` to find an exchange by prompt text. Open the matching
-exchange with `harness_session_exchange` to inspect its messages and activity.
-Use the same session and exchange IDs with `harness_session_log` to inspect retained records.
-
-Each page contains up to 1,000 complete matching entries by default. A positive
-`limit` overrides that count. Log pages keep complete entries regardless of the
-response byte budget. Pass the same filters and limit with `next_cursor`. The cursor
-keeps the captured file extents and excludes later appends. Rotation renames the
-retained files so an open cursor can finish reading its original segments. The
-aggregate file starts over at its 100 MiB threshold.
-
-`/log open` and `:ForgeHarnessLog` show the current session file in a read-only tab, which opens in Normal mode even though `/log open` is typed in an Insert-mode composer. `/log clear` empties only that file and its segments. `/log none|error|warn|info|trace` sets the level directly. The saved setting takes precedence over the Lua `log_level` default. Legacy `enabled: true` and `false` settings migrate to Trace and None respectively; malformed or unsupported settings fail explicitly without replacing the file.
-
-For the warning “reviewed working file changed or is unavailable,” search the aggregate `harness-trace.jsonl` for `status.review.worktree_rejected`. Forge emits one Error event per rejected review request, naming the first failing path and the Viewed or Unviewed action. `missing_object_id` means the comparison lacked a Git object ID for a present file and Forge did not recheck its metadata. `worktree_stamp_mismatch` includes the captured and observed filesystem metadata so you can tell what changed.
+For “reviewed working file changed or is unavailable,” search the aggregate log for `status.review.worktree_rejected`. The record names the first failing path. `missing_object_id` means the comparison lacked an object ID. `worktree_stamp_mismatch` includes the captured and observed file metadata.
 
 ## Startup log
 
-`:ForgeStartupLog` opens `stdpath("cache")/rust-sidecar/forge/startup-<pid>.jsonl`, and `:ForgeStartupLog harness` opens `harness-startup-<pid>.jsonl`. They record executable selection, host spawn, request dispatch, snapshot application, and the first redraw. Entries use monotonic microsecond timestamps and exclude prompts and source content. Queue waits overlap across frames, so do not add them together. The per-request events `host.request.send`, `host.response.received`, and `host.result.decoded` are written only at the Trace logging level, because a streaming session issues several requests per rendered frame; lifecycle events are written at every level.
+`:ForgeStartupLog` opens the current process's `startup-<pid>.jsonl` under `stdpath("cache")/rust-sidecar/forge/`. `:ForgeStartupLog harness` opens `harness-startup-<pid>.jsonl` for layout, session creation, snapshot application and first redraw. The writers rotate at 2 MiB and keep the previous segment as `.1`. Trace adds per-request events for dispatch, receipt and decoding.
 
-Both writers rotate at a 2 MiB threshold and retain the previous segment as `.1`.
-`ForgeHarnessNew` also records layout, creation dispatch and response, snapshot
-application, and the first redraw in the Harness startup stream. Its response
-duration includes shared-service initialization when the host is cold.
+For Status, compare the relevant boundaries for one operation.
 
-The general startup stream also includes host stderr excerpts. Rotation happens
-between write batches and preserves complete records, so a large batch can exceed
-the threshold.
+| Operation | Events to compare |
+| --- | --- |
+| Open Status | `status.native.timing` and `status.first_redraw`. Deferred count pages appear as `status.line_counts` in the diff performance log. |
+| Expand a file | The `demand` request, `status.file.applied` and `status.body.first_redraw` |
+| Stage, unstage or discard | `status.action.response`, `status.inventory.applied` and `status.action.redraw`. A response may only acknowledge admission. |
+| Deliver an update | With `diff_logging` enabled, match `status.delivery.host`, `status.delivery.received` and `status.delivery.apply` by document, operation, phase and revision. |
 
-For a slow `:ForgeStatus`, compare `status.first_redraw` with `status.native.timing`
-and `status.semantic.applied` in `:ForgeStartupLog`. The main inventory reports
-zero `line_stats_source_reads` on open. The separate `status.line_counts` events
-in `diff-perf.log` measure each requested page from dispatch to editor callback
-and report its file count. Setting `vim.g.forge_skip_line_stats = true` before
-the host starts skips count computation for comparison runs.
-
-After first paint, `status.sidebar.applied` measures local context and stash
-publication in the startup log. The `large_inventory_cursor_and_sidebar_updates`
-editor fixture records `status.fixture.large_inventory` with timings for the
-15,941-file render, 50 heading lookups, and a disjoint PR and stash update.
-The fixture excludes repository I/O and terminal input latency.
-
-For slow stage, unstage, or discard, compare `status.action.response` with
-`status.inventory.applied` and the physical `ui.buffer.patch` timing. A small
-number of text edits can hide thousands of metadata edits. The
-`discard_section_and_stage_do_not_touch_unrelated_staged_rows` fixture in
-`tests/integration/views/status/status.test.lua` exercises a 15,941-file list
-and checks the actual edited block IDs. Its `status.fixture.discard_section`
-timings measure editor publication, not Git write or redraw latency.
-
-For bulk stage and unstage, match `operation_id` in `diff-perf.log` with the
-operation in `:ForgeStartupLog`. With diff logging enabled, Status drains the
-native writer trace on acceptance and settlement. `git.write.native.*` names
-the phase being entered: `phase_ms` measures the time since the preceding
-boundary. In particular, `status_queued` to `execution_wait` measures time in
-the Status journal, and `settling_paths` to completion includes the post-write
-repository read. `git.write.timing.group_validation` and `group_execution`
-sum per-group precondition checks and write execution separately. Within
-execution, `bulk_git_command` times the Git processes for whole-file actions.
-`git.write.native.root_pathspec` identifies a write using `-- .`. `settlement_read`
-includes `initial_status`, `initial_metadata`, `verification_status`, and
-`verification_metadata`. Those four metrics describe the successful attempt.
-For successful root stage and unstage, the second status and metadata passes
-are skipped. For subscribed inputs the response is an acknowledgement, so use
-the action redraw, not the response time, for keypress-to-display latency.
-`settlement_first_failed_attempt` is present when the first read was retried.
-`projection` includes
-`reconcile_paths`, so do not add them together. `router_serialization_us`
-in the startup log's `status.action.response`
-measures conversion to the router's JSON value, not encoding, transport or
-Lua decoding.
-
-For keypress-to-first-predicted-redraw latency, open `:ForgeStartupLog` with
-`diff_logging` enabled before host startup. Match `document`, `operation`,
-`phase` (`accepted` versus `settled`), and `revision` across these records:
-
-- `status.delivery.host`: `message_bytes` is the encoded logical update including its newline.
-  `wire_bytes` and `frames` include any multipart wrappers and completion frame.
-  `subscription_wait_us` precedes `enqueue_total_us`. Within the latter, `value_us` builds the
-  JSON value. A single-frame update is encoded once under `frame_encode_us` and has
-  `size_probe_us: 0`. Only an oversized update records a failed bounded encoding in
-  `size_probe_us`. `transfer_encode_us` prepares its transfer, `frame_encode_us` serializes the admitted frames,
-  and `capacity_wait_us` waits for queue space. Enqueue completion does not mean stdout has flushed.
-- `status.delivery.received`: `receive_span_us` runs from the first observed stdout chunk
-  to the last complete frame in Neovim. `max_queue_us` is the longest wait for a scheduled decode.
-  `json_us` and `normalize_us` separate parsing from the walk that removes JSON nulls.
-  Both are included in `frame_decode_us` and, for multipart updates, `inner_decode_us`.
-  `assembly_us` measures joining the parts. Receive and decode can overlap across frames.
-- `status.delivery.apply`: `callback_wait_us` measures the handoff from the document subscriber,
-  `generations_us` captures prior file generations, and `buffer_apply_us` measures editor
-  publication. A queued diff-view batch reports one duration for the batch, keyed to its last
-  revision. Use `status.action.redraw` for the end-to-end measurement.
-
-Host and editor durations use separate monotonic clocks. Do not subtract their timestamps
-or sum overlapping phases. The advisory host record can arrive after the update has painted.
-
-For a slow file expansion, compare the `demand` request and response with
-`status.file.applied` and `status.body.first_redraw` in the same startup log.
-`status.file.applied` reports the number of blocks in the selected file region,
-not the number of files in the inventory. A cached toggle does not request the
-diff again.
+For a bulk write, follow the operation ID into `diff-perf.log`. The `git.write.native.*` records name the phase being entered. `phase_ms` measures time since the preceding boundary. Separate queue delay, validation, Git execution and the subsequent repository read. Host and editor durations use different monotonic clocks. Compare their durations independently and avoid adding overlapping phases.
 
 ## Performance logs
 
-The repository's plugin configuration selects `log_level = "info"` and enables
-`diff_logging`. Detailed Harness performance logging runs at Trace; Info retains
-sparse slow-UI and queue-edit diagnostics. Diff performance logging remains
-independent. The former `harness_logging` Lua boolean migrates to
-Trace or None when `log_level` is absent. Lua writes
-`stdpath("cache")/forge/harness-perf.log` and `diff-perf.log`; each rotates at
-100 MiB and retains ten older segments.
+Neovim writes `harness-perf.log` and `diff-perf.log` under `stdpath("cache")/forge/`. Each rotates at 100 MiB and keeps ten previous segments. The `diff_logging` option controls diff tracing independently of the Harness log level.
 
-These streams include render and patch timings, request/queue metadata, and
-event-loop delay observations. Trace spans record begin/end boundaries; timed
-spans record durations, with the default sample rate retaining fast spans too.
+At Info, the editor samples slow renders and buffer patches from 100 ms, event-loop delays from 250 ms, and queue failures. Repeated events can be suppressed and busy queues can drop records. Trace adds detailed timings and increases logging overhead.
 
-The existing metadata collectors bound field counts and strings. The Lua collector
-also drops records beyond its record or pending-queue budgets. Those limits mean
-these performance logs are diagnostic samples, not a lossless execution history.
-Info records renders and buffer patches taking at least 100 ms, event-loop delay
-of at least 250 ms, and queue reservation failures, pending-removal rejections,
-and missing-entry draft recovery. These editor-local records use the same
-`harness-perf.log`, independently of host responsiveness; `/log open` continues
-to show the host log. The loop watcher runs only while a Harness transcript is
-displayed. Changing `/log` updates both detailed and sparse recording.
+- For slow session previews, compare `session.preview.response` with `session.preview.shown` to separate the round trip from rendering and window placement.
+- For a slow plan review, `plan.review.open_ready` separates request time, draft recovery, rendering and command setup. Compare reopens with similar row counts and the same `retained_buffer` value.
+- For queue edits, correlate `ui.queue.rejected` or `ui.queue.recovered` with `ui.loop_lag` and `ui.buffer.patch`. A slow patch alone cannot identify the blocking callback or a database lock owner.
 
-For a slow `/sessions` preview, enable `/log trace` and highlight a saved session.
-`session.preview.response` in `harness-perf.log` measures from the picker highlight
-handler through the response callback, including editor queuing and transport.
-`session.preview.shown` measures through float placement and records time before
-buffer application, time applying the buffer, time placing the float, and the
-row count.
-
-For a slow plan open, look for `plan.review.open_ready` in `harness-perf.log`.
-Info records opens taking at least 100 ms. Trace records every completed attachment.
-`elapsed_ms` runs from opening the review through installing its commands.
-`retained_buffer` identifies reopens that reuse a loaded review. Compare records
-for the same session and row count. `open_setup_ms` covers setup before the request,
-`response_ms` measures the host round trip, and `response_setup_ms` includes draft
-recovery before rendering. `render_ms` covers applying the first projection in
-Neovim. Its phase timings measure delivery, snapshot validation, fold projection,
-comment layout, the text diff (`text_diff_ms`), buffer writes and their synchronous
-callbacks (`text_ms`), comment marks (`comment_buffer_ms`), painting, and view
-restoration. `commands_ms` measures the final setup after rendering.
-
-At Info, each fixed event category emits immediately, then at most once per
-ten seconds per editor. The next emitted record includes the suppressed count
-and maximum duration from the preceding interval; a final quiet interval has no
-forced summary. Suppressed counts can span sessions; the emitted record's IDs
-identify that individual occurrence. Metadata is allowlisted and strings are
-bounded to 256 bytes; drafts, attachments, and raw error text are excluded.
-Pending writes are bounded by 4,096 records and 1 MiB per scope, with drop counts
-available as `rejected_record_count`. Detailed Trace timing replaces the sparse
-render, patch, and lag records rather than duplicating them.
-
-Queue saturation is checked before metadata collection and JSON encoding, so
-discarded records do not pay that serialization cost. Trace still records every
-begin/end boundary and can produce substantial traffic; use Info for routine work
-and enable Trace for a bounded reproduction. Timing records identify the slow
-boundary but do not identify native buffer callbacks, CPU stacks, or lock owners.
+The [exchange profiler](../../rust/forge/crates/forge-harness/examples/exchange_profile.rs) accepts a current history database path and an exchange ID. It measures history loading, serialization and timeline updates independently of the editor.
 
 ## Streaming cadence
 
-Choppy streamed text has three possible sources: the provider delivering in bursts, the host's 16 ms delta window, or slow editor work per update. Telling them apart needs one Trace capture. Run `/log trace`, stream a long response, then restore the previous level.
-
-For historical logs that contain `provider.event.consumed`, compare the time between batches and their byte counts with this Nushell query. Set `$log` to the session log path.
-
-```nu
-open --raw $log
-| lines
-| each { from json }
-| where {|record| $record.event? == "provider.event.consumed" and $record.payload?.bytes? != null }
-| each {|record| { time: $record.timestamp_ms, sequence: $record.payload.sequence, bytes: $record.payload.bytes } }
-| window 2
-| each {|pair| { gap_ms: ($pair.1.time - $pair.0.time), positions: ($pair.1.sequence - $pair.0.sequence), bytes: $pair.1.bytes } }
-```
-
-Batches that absorb many positions and arrive well over 16 ms apart point upstream. A median gap near 31 ms between dense batches means the host window rounds up to the Windows tick. Editor cost appears in `harness-perf.log` as `ui.request` gaps for the `sync` operation, `ui.buffer.patch` phase timings, and `ui.render`. A `ui.buffer.patch` time that rises over the course of one long response means that per-update cost grows with message length.
-
-## Streaming investigation, 2026-11-12
-
-One Trace capture of a Codex response measured the path after the editor stopped delaying displayed transcripts. The response streamed 18,467 bytes in 363 host batches over 27.4 seconds and filled 262 transcript rows. No Claude response was captured.
-
-Codex delivers in bursts. The median gap between host batches was 77 ms (p10 21 ms, p90 126 ms), and 196 of 362 gaps were 60 ms or longer. A median batch absorbed 9 native positions and 47 bytes. A host window that merges nine positions and then waits 77 ms for the next delta is idle, not limiting, so the gaps originate before Forge: in the Codex CLI or its service.
-
-The host window does not consistently round to the Windows tick. No gap fell below 15 ms, 28 fell between 15 and 19 ms, and 46 between 30 and 35 ms, so the 16 ms timeout often fires on time.
-
-The editor adds little. Each `sync` round trip took a median 0.80 ms (p90 1.14 ms), a patch 0.48 ms, and `ui.render` 0.34 ms. Patch time did not grow over the response: its median was 0.54 ms in the first quarter and 0.46 ms in the last. Neither a transcript-only render path nor narrower message patches would change what a reader sees at this size.
-
-Smoother display therefore needs an editor-side reveal that spreads each burst over the following gap, which trades some latency for continuity. These figures come from one response from one provider and do not establish how other providers or longer messages behave.
-
-## Queue-edit investigation, 2026-11-10
-
-The retained foreground session `8dcba1ee-f6df-49cd-b6e4-48990555e14b`
-in state version 17 records a successful removal at input revision 481, followed
-by a reservation for the same removed entry at revision 482 (`input_missing`).
-The editor allowed reopening the entry while its removal was in flight; the
-deferred reservation then ran after deletion. The queue editor now blocks that
-reopening and converts a missing edit target to a normal draft, preserving text
-and attachments and requiring a separate submit to send it.
-
-The removal RPC took 5.64 seconds and the stale reservation took 10.60 seconds.
-For the reservation, 7.53 seconds elapsed before owner intake, 2.21 seconds before
-command execution, and 0.86 seconds during execution. Publication continued in
-the interval. These timings establish latency, but do not identify a SQLite lock
-owner or prove database contention.
-
-Editor performance logging was already enabled. It recorded buffer patches of
-1.53, 1.80, and 2.37 seconds, almost entirely inside the native buffer API, with
-zero editable-callback time for those patches. Markdown parse time in the
-surrounding 50-second window totaled approximately 75 ms. A later read-only
-inspection found 1,001 undo entries in the transcript buffer; this is a lead,
-not evidence that undo caused the earlier stalls. Native stack profiling remains
-necessary to attribute that time. The available Samply installation could not
-record because Windows Performance Toolkit/xperf was unavailable.
-
-The `exchange_profile` example accepts the current version's history database
-path and an exchange ID. It opens the database read-only and measures history
-loading, serialization, and timeline updates in memory.
+Capture one long response at Trace. Compare gaps in incoming updates with the durations of `ui.buffer.patch` and `ui.render`. If updates arrive regularly but redraws stall, inspect editor work and event-loop lag. If updates already arrive in bursts, compare host and provider activity before attributing the delay. A gap between redraws alone cannot distinguish provider buffering from host batching.
 
 ## Session log
 
-An editor that vanishes leaves no error to read. The Neovim configuration therefore installs `session_log` after startup, and each process writes a timestamped JSONL file under `stdpath("log")/sessions`. Logs survive restarts, and concurrent editors write separate files. Print the current path with `:lua print(require("session_log").path())`.
+Each Neovim process writes a separate file under `stdpath("log")/sessions`. Print its path with `:lua print(require("session_log").path())`. Preserve the file and its previous `.1` segment after a failure.
 
-The log records Normal-mode input and its effective mapping, command names without arguments, error notifications, changes to `v:errmsg`, one-second heartbeats, UI attachment events, and `QuitPre`, `ExitPre`, `VimLeavePre`, and `VimLeave`. Heartbeats include the current Harness session and its busy state when available. It does not record prompt text or Insert-mode input.
-
-The writer rotates before a record crosses 2 MiB and retains one previous segment
-as `.1`; a single oversized diagnostic remains intact. Writes stay synchronous so
-exit observers do not depend on a later event-loop callback to save their evidence.
-Rotation bounds each stream, not the whole directory: separate session IDs and
-editor process IDs retain separate files, with no age-based directory cleanup.
-
-Reproduce the failure in a fresh editor, and keep that process's file before starting another investigation.
-
-An exit-event sequence shows an orderly shutdown. A file that ends without exit events shows an abrupt stop, but it cannot tell a native crash from a forced termination or a power loss. Compare it with the operating system's crash reports and the shell's exit status. The logger does not cancel exits or recover from native faults.
+The log records Normal-mode input, mappings, command names, errors, heartbeats and exit events. Check the final records for `QuitPre`, `ExitPre`, `VimLeavePre` and `VimLeave`. An incomplete sequence can indicate an abrupt stop. Compare the shell exit status and operating system crash reports to distinguish a native fault from forced termination.

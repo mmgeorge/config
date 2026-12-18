@@ -26,7 +26,9 @@ Use `mini-test` and `neovim-lua-dev`. Each case already gets a fresh Neovim. Exe
 
 Run editor regressions with `lua-test`. Mock the host, even when the feature crosses the process boundary. Use real Git only to verify Git behavior.
 
-### Reserve the live host for provider smoke tests
+### Reserve new live-host cases for provider smoke tests
+
+The existing Status worktree cases marked `-- requires-forge-host` also run in the host partition. Keep those exceptions limited to the marked cases.
 
 Keep exactly one `smoke_<provider>` case per selectable provider in `nvim/lua/forge/tests/integration/views/harness/provider_smoke.test.lua`. Run a single composer submission through the real Forge executable and native adapter to an offline scripted peer. Check that its reply appears in the transcript. Keep feature assertions, recovery scenarios and provider permutations out of this smoke.
 
