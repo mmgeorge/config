@@ -9,3 +9,4 @@
 (binary_expression) @unit.expression
 (if_expression condition: (_) @unit.condition) @unit.control
 [(line_comment) (block_comment)] @unit.comment
+((line_comment) @text.rustdoc (#match? @text.rustdoc "^//(!|/([^/]|$))"))

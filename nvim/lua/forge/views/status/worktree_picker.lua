@@ -88,7 +88,7 @@ local function option(entry, repository)
   }
 end
 
-local function remove(repository, entry, alive, finish, confirmation, deleting_branch, alternative, switch)
+local function remove(repository, entry, alive, begin, finish, confirmation, deleting_branch, alternative, switch)
   if entry.checkout.path == repository.source and not alternative then
     terminal.alternative(repository, entry.checkout, function(other, activate, failure)
       if not alive() then return end
@@ -97,7 +97,7 @@ local function remove(repository, entry, alive, finish, confirmation, deleting_b
         notifications.warn(failure, "ForgeStatus")
         return
       end
-      remove(repository, entry, alive, finish, nil, deleting_branch, other, activate)
+      remove(repository, entry, alive, begin, finish, nil, deleting_branch, other, activate)
     end)
     return
   end
@@ -110,6 +110,7 @@ local function remove(repository, entry, alive, finish, confirmation, deleting_b
       end
     end
   end
+  if confirmation then begin() end
   rpc.repository_status_context({
     operation = "worktree_remove", root = repository.root, source = alternative and alternative.path or repository.source,
     checkout = entry.checkout, confirmation = confirmation,
@@ -153,7 +154,9 @@ local function remove(repository, entry, alive, finish, confirmation, deleting_b
     lines[#lines + 1] = "Local changes and ignored files will be discarded."
     for _, change in ipairs(result.changes) do lines[#lines + 1] = vim.fn.strtrans(change) end
     require("forge.infra.confirm").open(lines, function()
-      if alive() then remove(repository, entry, alive, finish, result.confirmation, deleting_branch, alternative, switch) end
+      if alive() then
+        remove(repository, entry, alive, begin, finish, result.confirmation, deleting_branch, alternative, switch)
+      end
     end, finish, { title = "Delete worktree?" })
   end)
 end
@@ -161,11 +164,12 @@ end
 ---@param repository ForgeWorktreeList
 ---@param checkout ForgeCheckout
 ---@param alive fun():boolean
+---@param begin fun()
 ---@param finish fun(removed:boolean)
-function M.remove_for_branch(repository, checkout, alive, finish)
+function M.remove_for_branch(repository, checkout, alive, begin, finish)
   for _, entry in ipairs(entries(repository)) do
     if entry.checkout == checkout then
-      remove(repository, entry, alive, function() finish(entry.removed == true) end, nil, true)
+      remove(repository, entry, alive, begin, function() finish(entry.removed == true) end, nil, true)
       return
     end
   end
@@ -190,9 +194,10 @@ function M.open(repository, window, parent_alive, select_checkout)
     refresh()
   end)
   if not filters then return end
+  local hidden
   local function visible(entry)
     local name = entry.checkout.branch or entry.checkout.path:sub(#repository.root + 2)
-    return not entry.removed and entry.archived == archived and filters.matches(name, entry.pinned)
+    return entry ~= hidden and not entry.removed and entry.archived == archived and filters.matches(name, entry.pinned)
   end
   local removing = false
   local rows = {}
@@ -209,6 +214,11 @@ function M.open(repository, window, parent_alive, select_checkout)
     if not entry or removing then return end
     removing, entry.removing = true, true
     remove(repository, entry, alive, function()
+      hidden = entry
+      preview.close()
+      refresh()
+    end, function()
+      hidden = nil
       removing, entry.removing = false, false
       refresh()
     end)

@@ -370,6 +370,10 @@ in WezTerm. If none is open, Forge leaves the checkout intact.
 If no locally known remote branch contains the tip, press `y` to delete
 or `n` to cancel. Forge does not fetch before checking.
 
+Once you confirm, the picker hides the row while Git removes the worktree
+or branch. If deletion fails, the row reappears. If Git removed the checkout
+but kept the branch, the branch reappears without its checkout highlight.
+
 Press `Ctrl-F` in `wb`, `wn` or `wo` to edit the repository's shared filters.
 For detached worktrees, `wo` matches the repository-relative checkout path.
 Enter one literal prefix per line. The list updates as you type even when

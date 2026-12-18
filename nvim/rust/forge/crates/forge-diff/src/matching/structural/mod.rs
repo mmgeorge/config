@@ -9,6 +9,7 @@ use std::ops::Range;
 
 
 mod collection;
+mod embedded;
 pub(crate) mod passes;
 pub(crate) mod rules;
 
@@ -17,6 +18,7 @@ pub(crate) fn run(context: &ComparisonContext<'_>, state: &mut ComparisonState) 
         passes::declarations(context, state)?;
         passes::statements(context, state)?;
         passes::expressions(context, state)?;
+        embedded::resolve(context, state)?;
     }
     passes::unresolved(context, state)
 }

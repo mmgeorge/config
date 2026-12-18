@@ -32,6 +32,8 @@ pub fn retain(diff: RawDiff) -> AnalysisHandle {
     let raw = AnalysisHandle::owned(diff, Some(reservation));
     let budget = WorkBudget::new(raw.retained_source_bytes(), None);
     let context = ComparisonContext {
+        engine: None,
+        container: None,
         syntax: [None, None],
         budget: &budget,
         options: DiffOptions { mode: MatchingMode::Lines, ..Default::default() },

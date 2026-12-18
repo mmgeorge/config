@@ -183,7 +183,7 @@ local function branch_picker(repository, window, alive, selected, title, confirm
   local function marker(id)
     return markers.path("branches", repository_key(repository.root) .. "\n" .. id)
   end
-  local closed, pending = false, nil
+  local closed, pending, hidden = false, nil, nil
   local spec
   local function refresh()
     if not closed and alive() then picker.update(spec()) end
@@ -194,14 +194,26 @@ local function branch_picker(repository, window, alive, selected, title, confirm
     local option = context.option
     if option and markers.set(marker(option.id), "pinned", not option.pinned) then refresh() end
   end
+  local checked_out = {}
+  local current
   local function remove(base, confirmation)
     pending = base.reference
+    local function hide()
+      if hidden == base.reference then return end
+      hidden = base.reference
+      refresh()
+    end
+    if confirmation then hide() end
     rpc.repository_status_context({
       operation = "branch_delete", root = repository.root, source = repository.source,
       base = base, confirmation = confirmation,
     }, function(result, failure)
-      pending = nil
-      if not result then notifications.error(failure or "Missing branch deletion result", "ForgeStatus") return end
+      pending, hidden = nil, nil
+      if not result then
+        if confirmation then refresh() end
+        notifications.error(failure or "Missing branch deletion result", "ForgeStatus")
+        return
+      end
       if result.state == "removed" then
         markers.set(marker(base.reference), "pinned", false)
         repository.bases = vim.tbl_filter(function(item) return item.reference ~= base.reference end, repository.bases)
@@ -217,9 +229,15 @@ local function branch_picker(repository, window, alive, selected, title, confirm
           end
           pending = base.reference
           require("forge.views.status.worktree_picker").remove_for_branch(repository, checkout,
-            function() return not closed and alive() end, function(removed)
+            function() return not closed and alive() end, hide, function(removed)
               pending = nil
-              if not removed then return end
+              if not removed then
+                hidden = nil
+                refresh()
+                return
+              end
+              checked_out[base.reference] = nil
+              if current == checkout.branch then current = nil end
               repository.checkouts = vim.tbl_filter(function(item) return item ~= checkout end, repository.checkouts)
               remove(base, result.confirmation)
             end)
@@ -234,8 +252,6 @@ local function branch_picker(repository, window, alive, selected, title, confirm
     end)
   end
   local tips = repository.tips or {}
-  local checked_out = {}
-  local current
   for _, checkout in ipairs(repository.checkouts) do
     if checkout.branch then checked_out["refs/heads/" .. checkout.branch] = true end
     if checkout.path == repository.source then current = checkout.branch end
@@ -250,7 +266,7 @@ local function branch_picker(repository, window, alive, selected, title, confirm
   local function page(id, label, prefix)
     local options = {}
     for _, base in ipairs(repository.bases) do
-      if vim.startswith(base.reference, prefix) then
+      if base.reference ~= hidden and vim.startswith(base.reference, prefix) then
         local label = base.reference:sub(#prefix + 1)
         local name = id == "remote" and label:gsub("^[^/]+/", "") or label
         local pinned = vim.fn.filereadable(marker(base.reference) .. ".pinned") == 1

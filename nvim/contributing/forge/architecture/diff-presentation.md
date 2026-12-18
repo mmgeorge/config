@@ -8,6 +8,10 @@ Forge uses one comparison engine for source files, Git changes, reviews and save
 
 The engine narrows matching to the changed regions and relevant surrounding scopes. Structural matching identifies owners, line matching aligns gaps and token matching locates changes within rows. Relationship analysis can connect displaced blocks, renames and extracted code across separate raw edits.
 
+Markdown queries distinguish prose, headings, table headers, rows and fenced code. Forge compares corresponding fenced examples and Rust documentation lines as local document pairs on the current worker. Each child records the original line and byte column after stripping indentation or documentation markers. Only matching hunk boundaries contribute inline changes back to the parent. The parent file still owns every raw edit and Git action.
+
+Fenced code shares the ordinary comparison cache. Rust documentation uses Markdown syntax but interprets unlabeled examples as Rust, so its comparison cannot share the result for standalone Markdown with the same bytes. Unknown fence languages and incompatible boundaries leave the parent comparison in place.
+
 ## Source alignment
 
 `forge-syntax` supplies syntax facts for both sides. The engine uses them when the parsed roots belong to the exact source versions, agree on a grammar and provide declaration or normalized unit queries. Display-only inputs use line matching.

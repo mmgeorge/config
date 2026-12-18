@@ -274,7 +274,7 @@ impl DiffEngine {
             }
             Input::Anchored(pair, anchors) => {
                 let raw = compute_anchored_hunks(pair.map(Clone::clone), anchors).map_err(EngineError::Partition)?;
-                let context = ComparisonContext { syntax: [None, None], budget, options, pair: pair.map(|_| DocumentId(0)) };
+                let context = ComparisonContext { engine: None, container: None, syntax: [None, None], budget, options, pair: pair.map(|_| DocumentId(0)) };
                 pipeline::analyze(&context, AnalysisHandle::owned(raw, None))?
             }
             Input::Documents(pair, options) => {
@@ -285,7 +285,7 @@ impl DiffEngine {
                     DocumentPair::Created(b) => DocumentPair::Created(b.loaded()?.clone()),
                     DocumentPair::Deleted(a) => DocumentPair::Deleted(a.loaded()?.clone()),
                 };
-                analyze_local(None, source, &languages, options, budget)?
+                analyze_local(None, source, &languages, options, budget, None)?
             }
             Input::Fragment(before, after) => {
                 let version = |lines: &[&str]| {
@@ -293,7 +293,7 @@ impl DiffEngine {
                     if !lines.is_empty() { text.push('\n'); }
                     SourceVersion::new(text.into_bytes(), Representation::Raw).map_err(EngineError::Partition)
                 };
-                analyze_local(None, DocumentPair::Both(version(before)?, version(after)?), &[None, None], options, budget)?
+                analyze_local(None, DocumentPair::Both(version(before)?, version(after)?), &[None, None], options, budget, None)?
             }
         };
         result.attach(None, false)?;
@@ -544,7 +544,7 @@ impl AnalysisWork {
             Err(reason) => Err(engine_stop(reason)),
             Ok(()) => match self.request {
                 DiffRequest::Local(source) => analyze_local(
-                    Some(&job.engine), source, &job.key.languages, job.key.options, budget,
+                    Some(&job.engine), source, &job.key.languages, job.key.options, budget, None,
                 ),
                 DiffRequest::Overlay(locals) => store::assemble(&job.key, &locals, budget),
             },
@@ -636,10 +636,40 @@ fn compute_comparison(
     pipeline::exact(source.as_ref(), matcher, budget)
 }
 
+/// Analyze an embedded pair on the current worker, never waiting on its own pool.
+pub(crate) fn embedded(
+    parent: &ComparisonContext<'_>,
+    source: DocumentPair<SourceVersion>,
+    language: forge_syntax::syntax::SyntaxLanguage,
+    container: forge_syntax::syntax::normalized::Text,
+) -> Result<Arc<Diff>, EngineError> {
+    let languages = [Some(language); 2];
+    let options = DiffOptions::default();
+    let key = ComparisonKey {
+        options,
+        members: vec![(PairId(0), source.as_ref().map(|_| DocumentId(0)),
+            Some(source.old().identity()), Some(source.new_side().identity()))],
+        languages: languages.to_vec(),
+    };
+    // Documentation gives unlabeled fences a default language, unlike standalone Markdown.
+    let reusable = parent.engine.filter(|_| container == forge_syntax::syntax::normalized::Text::Code);
+    if let Some(engine) = reusable && let Some(found) = engine.cached(&key)? {
+        return Ok(found);
+    }
+    let mut diff = analyze_local(parent.engine, source, &languages, options, parent.budget, Some(container))?;
+    diff.attach(parent.engine.map(|engine| &*engine.comparisons.budget), false)?;
+    let diff = Arc::new(diff);
+    if let Some(engine) = reusable {
+        engine.comparisons.budget.publish(Arc::new(key), diff.clone(), true);
+    }
+    Ok(diff)
+}
+
 fn analyze_local(
     engine: Option<&DiffEngine>, source: DocumentPair<SourceVersion>,
     languages: &[Option<forge_syntax::syntax::SyntaxLanguage>], options: DiffOptions,
     budget: &WorkBudget,
+    container: Option<forge_syntax::syntax::normalized::Text>,
 ) -> Result<Diff, EngineError> {
     use forge_syntax::source::SourceSide;
     let pair = source.as_ref().map(|_| DocumentId(0));
@@ -683,7 +713,7 @@ fn analyze_local(
         AnalysisHandle::owned(raw, charge)
     };
     handle.remember_roots(roots.each_ref().map(|root| root.as_ref().map(Arc::downgrade).unwrap_or_default()));
-    let context = ComparisonContext { syntax: [roots[0].as_deref(), roots[1].as_deref()], budget, options, pair };
+    let context = ComparisonContext { engine, container, syntax: [roots[0].as_deref(), roots[1].as_deref()], budget, options, pair };
     Ok(pipeline::analyze(&context, handle)?)
 }
 
