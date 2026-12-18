@@ -4,10 +4,10 @@ local wezterm                               = require 'wezterm'
 package.path = wezterm.config_dir .. '/?.lua;' .. wezterm.config_dir .. '/?/init.lua;' .. package.path
 local action                                = wezterm.action
 local worktree                              = require 'worktree'
-require 'forge_worktree'
 
 -- This will hold the configuration.
 local config                                = wezterm.config_builder()
+require('forge_worktree').setup(config)
 
 config.front_end = "WebGpu"
 config.webgpu_power_preference = "HighPerformance"

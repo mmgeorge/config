@@ -38,6 +38,8 @@ pub struct RepositoryStore {
     state: Mutex<StoreState>,
     /// Commit summaries from the most recent branch picker.
     pub(crate) branch_tips: Arc<Mutex<HashMap<String, crate::worktree::CheckoutRevision>>>,
+    /// Commit summaries without tracking refs from the last checkout listing.
+    pub(crate) checkout_tips: Arc<Mutex<HashMap<gix::ObjectId, crate::worktree::CheckoutRevision>>>,
     max_repositories: usize,
 }
 
@@ -78,6 +80,7 @@ impl RepositoryStore {
             writes: crate::coordinator::MutationCoordinator::new(64)?,
             state: Mutex::new(StoreState::default()),
             branch_tips: Arc::default(),
+            checkout_tips: Arc::default(),
             reads: BlockingReadPool::new(read_jobs)?,
             max_repositories,
         })

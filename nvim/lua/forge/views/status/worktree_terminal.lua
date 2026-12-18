@@ -3,6 +3,62 @@ local opening = {}
 local launched = {}
 local windows = vim.fn.has("win32") == 1
 
+local function native()
+  return vim.env.FORGE_WEZTERM_MUX == "1" and vim.api.nvim_ui_send ~= nil
+end
+
+local function timing(event, started)
+  require("forge.startup_log").write("worktree." .. event, {
+    elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000), native = native(),
+  })
+end
+
+---@alias ForgeMuxRequest {operation:"list"}|{operation:"activate",pane_id:integer}|{operation:"spawn",cwd:string,args:string[],workspace:string,window_id?:integer}
+---@alias ForgeMuxReply {panes?:ForgeWorktreePane[],pane_id?:integer}
+
+---Send only a nonce over the terminal. The originating pane owns the one-use request.
+---@param request ForgeMuxRequest
+---@param done fun(reply?:ForgeMuxReply, failure?:string)
+local function mux(request, done)
+  local path
+  local sent, reason = pcall(function()
+    local directory = vim.fs.joinpath(assert(vim.uv.os_homedir()), ".cache", "wezterm", "forge")
+    vim.fn.mkdir(directory, "p", 448)
+    local nonce = vim.text.hexencode(assert(vim.uv.random(16)))
+    local base = vim.fs.joinpath(directory, vim.env.WEZTERM_PANE .. "-" .. nonce)
+    local data = vim.json.encode(request)
+    local file = assert(vim.uv.fs_open(base .. ".json", "wx", 384))
+    path = base
+    local written, failure = vim.uv.fs_write(file, data, 0)
+    vim.uv.fs_close(file)
+    assert(written == #data, failure or "Incomplete WezTerm request")
+    vim.api.nvim_ui_send("\027]1337;SetUserVar=FORGE_MUX=" .. vim.base64.encode(nonce) .. "\007")
+  end)
+  if not sent then
+    if path then vim.uv.fs_unlink(path .. ".json") end
+    done(nil, tostring(reason))
+    return
+  end
+  local deadline = vim.uv.now() + 5000
+  local function poll()
+    local file = io.open(path .. ".reply", "rb")
+    if not file then
+      if vim.uv.now() < deadline then vim.defer_fn(poll, 5) return end
+      vim.uv.fs_unlink(path .. ".json")
+      done(nil, "WezTerm did not answer " .. request.operation .. ". Reload the WezTerm configuration.")
+      return
+    end
+    local data = file:read("*a")
+    file:close()
+    vim.uv.fs_unlink(path .. ".reply")
+    local valid, reply = pcall(vim.json.decode, data)
+    if not valid or type(reply) ~= "table" then done(nil, "Invalid WezTerm reply: " .. tostring(reply))
+    elseif reply.failure then done(nil, tostring(reply.failure))
+    else done(reply) end
+  end
+  poll()
+end
+
 local function identity(path)
   path = vim.fs.normalize(path, { expand_env = false })
   return windows and vim.fn.tolower(path) or path
@@ -10,7 +66,7 @@ end
 
 local function command(arguments, callback)
   local argv = vim.list_extend({ "wezterm", "cli", "--no-auto-start" }, arguments)
-  local ok, failure = pcall(vim.system, argv, { text = true, timeout = 5000 }, vim.schedule_wrap(function(result)
+  local ok, failure = pcall(vim.system, argv, { text = true, stdout = true, stderr = true, timeout = 5000 }, vim.schedule_wrap(function(result)
     local output = vim.trim(result.stdout or "")
     if result.code ~= 0 or result.signal ~= 0 then
       local diagnostic = vim.trim((result.stderr or "") .. "\n" .. output)
@@ -40,14 +96,27 @@ local function pane_directory(pane)
 end
 
 ---@param callback fun(panes?: ForgeWorktreePane[], failure?: string)
-local function list(callback)
+local function read_panes(callback)
+  if native() then
+    mux({ operation = "list" }, function(reply, failure)
+      callback(reply and reply.panes, failure)
+    end)
+    return
+  end
   command({ "list", "--format", "json" }, function(output, failure)
     if not output then callback(nil, failure) return end
     local valid, panes = pcall(vim.json.decode, output)
-    if not valid or type(panes) ~= "table" or not vim.islist(panes) then
-      callback(nil, "Invalid WezTerm pane list: " .. output)
-      return
-    end
+    if not valid then callback(nil, "Invalid WezTerm pane list: " .. output) return end
+    callback(panes)
+  end)
+end
+
+---@param callback fun(panes?: ForgeWorktreePane[], failure?: string)
+local function list(callback)
+  local started = vim.uv.hrtime()
+  read_panes(function(panes, failure)
+    timing("panes", started)
+    if type(panes) ~= "table" or not vim.islist(panes) then callback(nil, failure or "Invalid WezTerm pane list") return end
     local live = {}
     for _, pane in ipairs(panes) do
       if type(pane) ~= "table" or type(pane.workspace) ~= "string" or type(pane.pane_id) ~= "number"
@@ -74,7 +143,7 @@ function M.check()
   if not (vim.env.WEZTERM_PANE or ""):match("^%d+$") or vim.env.SSH_TTY or vim.env.SSH_CONNECTION or vim.env.TMUX then
     return "Run this command in a local WezTerm pane."
   end
-  if vim.fn.executable("wezterm") ~= 1 then return "Cannot find the WezTerm CLI on PATH." end
+  if not native() and vim.fn.executable("wezterm") ~= 1 then return "Cannot find the WezTerm CLI on PATH." end
 end
 
 ---Check the live mux before changing Git, even when a stale pane ID was inherited.
@@ -132,19 +201,19 @@ end
 
 ---@alias ForgeWorktreeActive fun(root:string, checkout:ForgeCheckout):boolean
 
----Use the same workspace and path checks as opening, with one CLI snapshot for the whole picker.
----@param callback fun(active?:ForgeWorktreeActive, failure?:string)
+---Use the same workspace and path checks as opening, with one pane snapshot for the whole picker.
+---@param callback fun(active?:ForgeWorktreeActive, failure?:string, panes?:ForgeWorktreePane[])
 function M.workspaces(callback)
   list(function(panes, failure)
     if not panes then callback(nil, failure) return end
     callback(function(root, checkout)
       local editor, window = existing(panes, root, checkout)
       return editor ~= nil or window ~= nil
-    end)
+    end, nil, panes)
   end)
 end
 
--- The CLI spawns with the GUI environment. Restore editor paths before loading init.lua.
+-- WezTerm spawns with the GUI environment. Restore editor paths before loading init.lua.
 local function editor_arguments(receipt)
   local paths = {}
   for _, key in ipairs({ "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "NVIM_APPNAME" }) do
@@ -155,7 +224,7 @@ local function editor_arguments(receipt)
   local confirm = ("lua local f=io.open(%q,'r+') if f then f:write(vim.env.WEZTERM_PANE,' ',vim.fn.getpid(),'\\n') f:close() end"):format(receipt)
   local arguments = { "--cmd", restore, "-c", confirm }
   local shell = vim.fn.exepath("nu")
-  if shell == "" then return vim.list_extend({ "--", vim.v.progpath }, arguments) end
+  if shell == "" then return vim.list_extend({ vim.v.progpath }, arguments) end
 
   -- Keep the pane's interactive shell alive after Neovim exits. Pass the
   -- editor arguments as data so paths and startup commands stay literal.
@@ -166,7 +235,7 @@ do {
   run-external $editor.program ...$editor.arguments
 }
 ]]):format(payload)
-  return { "--", shell, "--execute", launch }
+  return { shell, "--execute", launch }
 end
 
 local function wait_for_editor(receipt, pane, target, callback)
@@ -207,6 +276,13 @@ local function switch_workspace(pane)
 end
 
 local function activate(pane, callback)
+  if native() then
+    mux({ operation = "activate", pane_id = pane }, function(reply, failure)
+      if not reply or reply.pane_id ~= pane then callback(failure or "Unexpected WezTerm pane") return end
+      callback()
+    end)
+    return
+  end
   command({ "activate-pane", "--pane-id", tostring(pane) }, function(_, failure)
     if failure then callback(failure) return end
     local sent, reason = pcall(switch_workspace, pane)
@@ -274,13 +350,15 @@ end
 ---@param checkout ForgeCheckout
 ---@param callback fun(failure?: string)
 ---@param tabs? ForgeWorktreeTab[]
-function M.open(root, checkout, callback, tabs)
+---@param snapshot? ForgeWorktreePane[]
+function M.open(root, checkout, callback, tabs, snapshot)
   local failure = M.check()
   if failure then callback(failure) return end
   local path = checkout.path
   local target = identity(path)
   if opening[target] then callback("Already opening " .. path) return end
   opening[target] = true
+  local started = vim.uv.hrtime()
   local receipt
   local function finish(message)
     opening[target] = nil
@@ -288,29 +366,52 @@ function M.open(root, checkout, callback, tabs)
     callback(message)
   end
   local workspace = workspace_name(root, checkout)
-  list(function(panes, diagnostic)
+  local function launch(panes, diagnostic)
     if not panes then finish(diagnostic) return end
     local editor, window, conflict = existing(panes, root, checkout)
     if conflict then finish(conflict) return end
-    if editor then activate(editor, finish) return end
-    local spawn = { "spawn", "--cwd", path }
-    if window then vim.list_extend(spawn, { "--window-id", tostring(window) })
-    else vim.list_extend(spawn, { "--new-window", "--workspace", workspace }) end
+    if editor then
+      activate(editor, function(message)
+        if not message then timing("activate", started) end
+        finish(message)
+      end)
+      return
+    end
     receipt = vim.fn.tempname()
     local descriptor, reason = vim.uv.fs_open(receipt, "wx", 384)
     if not descriptor then receipt = nil finish(reason) return end
     vim.uv.fs_close(descriptor)
-    command(vim.list_extend(spawn, editor_arguments(receipt)), function(output, error_message)
+    local function focused(pane, message)
+      if message then finish(message) return end
+      timing("spawn_focus", started)
+      wait_for_editor(receipt, pane, target, function(startup_error)
+        if startup_error then finish(startup_error) return end
+        timing("editor_ready", started)
+        if window or not tabs or #tabs == 0 then finish() return end
+        layout(tabs, path, pane, finish)
+      end)
+    end
+    local arguments = editor_arguments(receipt)
+    if native() then
+      mux({ operation = "spawn", cwd = path, workspace = workspace, window_id = window, args = arguments },
+        function(reply, message)
+          if not reply or type(reply.pane_id) ~= "number" then finish(message or "Invalid WezTerm pane ID") return end
+          focused(reply.pane_id)
+        end)
+      return
+    end
+    local spawn = { "spawn", "--cwd", path }
+    if window then vim.list_extend(spawn, { "--window-id", tostring(window) })
+    else vim.list_extend(spawn, { "--new-window", "--workspace", workspace }) end
+    spawn[#spawn + 1] = "--"
+    command(vim.list_extend(spawn, arguments), function(output, error_message)
       if not output then finish(error_message) return end
       local pane = tonumber(output)
       if not pane then finish("Invalid WezTerm pane ID: " .. output) return end
-      wait_for_editor(receipt, pane, target, function(startup_error)
-        if startup_error then finish(startup_error) return end
-        if window or not tabs or #tabs == 0 then activate(pane, finish) return end
-        layout(tabs, path, pane, finish)
-      end)
+      activate(pane, function(message) focused(pane, message) end)
     end)
-  end)
+  end
+  if snapshot then launch(snapshot) else list(launch) end
 end
 
 return M

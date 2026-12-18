@@ -4,6 +4,8 @@
 ---@class ForgeCommandSpecsModule
 local M = {}
 
+M.confirm = { yes = "y", no = "n", both = "b", dismiss = { "q", "<Esc>" } }
+
 -- Descriptions shared by plan-check controls and the picker's effective-binding help.
 M.plan_check_actions = {
   invocation = "Add or remove the displayed invocation from this plan",

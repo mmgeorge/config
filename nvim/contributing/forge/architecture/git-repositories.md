@@ -28,7 +28,11 @@ Line counts and display hunks use the shared [diff engine](diff-presentation.md)
 
 The shared root and linked checkouts expose the same branch and worktree list. Creation pins a base commit and adds a new branch without switching the source checkout. Copying selected paths checks the destination registration and HEAD and publishes each completed path by rename.
 
-Removal protects the invoking checkout and any nested checkout. For a dirty target, confirmation covers the observed HEAD, index and changed files. The writer repeats the checks under reservation before forcing removal. Removing a worktree leaves its branch intact.
+The checkout picker reads registered HEADs without enumerating branch choices. Only the branch pickers need all local and remote branches. The host retains commit subjects and dates by object ID for the last checkout list. It rereads each registration, HEAD and upstream because a checkout or tracking reference can change without changing the commit.
+
+Removal protects the invoking checkout and any nested checkout. The writer rechecks the observed HEAD, index and changed files under reservation. If they match the confirmed preview, the writer forces removal even when Forge lists no changes, because Git can still detect local files.
+
+The worktree and branch pickers share a deletion dialog. When the user chooses both, the editor waits for worktree removal to succeed before requesting branch deletion. The writer checks the branch tip again. If it moved, Git keeps the branch but the worktree is already gone.
 
 ## Revision completion
 

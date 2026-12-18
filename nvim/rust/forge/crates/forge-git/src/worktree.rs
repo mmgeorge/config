@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -35,7 +35,7 @@ pub struct WorktreeList {
     pub root: PathBuf,
     /// Canonical linked checkout or the shared root for a picker opened there.
     pub source: PathBuf,
-    /// Local and remote branches, excluding symbolic aliases.
+    /// Local and remote branches for branch selection, empty for checkout selection.
     pub bases: Vec<Base>,
     /// Branch picker metadata keyed by full ref, separate from write inputs.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -94,17 +94,26 @@ pub struct CheckoutRevision {
 }
 
 impl CheckoutRevision {
-    fn read(
-        repository: &gix::Repository,
-        target: gix::ObjectId,
-        branch: Option<&gix::refs::FullNameRef>,
-    ) -> Result<Self> {
+    /// Read only the immutable summary shared by all checkouts of this commit.
+    fn read(repository: &gix::Repository, target: gix::ObjectId) -> Result<Self> {
         let commit = repository.find_commit(target)?;
         let subject = String::from_utf8_lossy(commit.message_raw()?.as_ref())
             .lines()
             .next()
             .unwrap_or_default()
             .to_owned();
+        Ok(Self {
+            committed_at: commit.time()?.seconds,
+            subject,
+            upstream: None,
+        })
+    }
+
+    /// Resolve tracking information even when the local commit has not changed.
+    fn upstream(
+        repository: &gix::Repository,
+        branch: Option<&gix::refs::FullNameRef>,
+    ) -> Result<Option<Base>> {
         let upstream = branch
             .and_then(|name| {
                 repository.branch_remote_tracking_ref_name(name, gix::remote::Direction::Fetch)
@@ -122,11 +131,7 @@ impl CheckoutRevision {
                 }),
             None => None,
         };
-        Ok(Self {
-            committed_at: commit.time()?.seconds,
-            subject,
-            upstream,
-        })
+        Ok(upstream)
     }
 }
 
@@ -517,6 +522,7 @@ async fn list_choices(
     include_tips: bool,
 ) -> Result<WorktreeList> {
     let cache = store.branch_tips.clone();
+    let checkout_cache = store.checkout_tips.clone();
     store
         .reads
         .submit(workspace.capacity(), move |cancellation| {
@@ -524,21 +530,39 @@ async fn list_choices(
             let layout = Layout::open(&workspace)?;
             let mut check = || cancellation.check();
             let mut revisions = BTreeMap::new();
+            let mut summaries = HashMap::new();
             let checkouts = layout.collect_checkouts(
                 None,
                 &mut check,
                 |path, repository, target, branch| {
-                    revisions.insert(
-                        path.to_owned(),
-                        CheckoutRevision::read(repository, target, branch)?,
-                    );
+                    let summary = match summaries.entry(target) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let cached = checkout_cache
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .get(&target)
+                                .cloned();
+                            entry.insert(match cached {
+                                Some(summary) => summary,
+                                None => CheckoutRevision::read(repository, target)?,
+                            })
+                        }
+                    };
+                    let mut revision = summary.clone();
+                    revision.upstream = CheckoutRevision::upstream(repository, branch)?;
+                    revisions.insert(path.to_owned(), revision);
                     Ok(())
                 },
             )?;
-            let bases = layout.bases(&mut check)?;
+            *checkout_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = summaries;
+            let mut bases = Vec::new();
             let mut tips = BTreeMap::new();
             if include_tips {
-                let mut current = std::collections::HashMap::new();
+                bases = layout.bases(&mut check)?;
+                let mut current = HashMap::new();
                 {
                     let previous = cache.lock().unwrap_or_else(|error| error.into_inner());
                     for base in &bases {
@@ -553,7 +577,7 @@ async fn list_choices(
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             let target = gix::ObjectId::from_hex(base.commit.as_bytes())?;
-                            entry.insert(CheckoutRevision::read(&layout.repository, target, None)?)
+                            entry.insert(CheckoutRevision::read(&layout.repository, target)?)
                         }
                     };
                     tips.insert(base.reference.clone(), revision.clone());

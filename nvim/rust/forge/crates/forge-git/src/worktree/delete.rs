@@ -119,7 +119,7 @@ impl Layout {
             let id = entry?.id;
             count += 1;
             if count <= 4 {
-                let revision = super::CheckoutRevision::read(&self.repository, id, None)?;
+                let revision = super::CheckoutRevision::read(&self.repository, id)?;
                 lines.push(format!("  {} {}", &id.to_string()[..7], revision.subject));
             }
         }

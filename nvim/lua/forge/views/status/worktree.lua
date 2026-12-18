@@ -62,12 +62,12 @@ local function open_failure(path, failure)
   notifications.error(("Could not open %s\n%s\n%s"):format(path, failure, action), "ForgeStatus")
 end
 
-local function open(root, checkout)
+local function open(root, checkout, panes)
   local settings = settings_for(root)
   if not settings then return end
   terminal.open(root, checkout, function(failure)
     if failure then open_failure(checkout.path, failure) end
-  end, settings.layout)
+  end, settings.layout, panes)
 end
 
 ---@param repository ForgeWorktreeList
@@ -214,8 +214,9 @@ end
 
 local function branch_picker(repository, window, alive, selected, title, confirm)
   local markers = require("forge.views.picker.markers")
+  local worktrees = require("forge.views.status.worktree_picker")
   local function marker(id)
-    return markers.path("branches", repository_key(repository.root) .. "\n" .. id)
+    return worktrees.branch_marker(repository.root, id)
   end
   local closed, pending, hidden = false, nil, nil
   local spec
@@ -230,64 +231,18 @@ local function branch_picker(repository, window, alive, selected, title, confirm
   end
   local checked_out = {}
   local current
-  local function remove(base, confirmation)
+  local function remove(base)
     pending = base.reference
-    local function hide()
-      if hidden == base.reference then return end
+    worktrees.remove_branch(repository, base, function() return not closed and alive() end, function()
       hidden = base.reference
       refresh()
-    end
-    if confirmation then hide() end
-    rpc.repository_status_context({
-      operation = "branch_delete", root = repository.root, source = repository.source,
-      base = base, confirmation = confirmation,
-    }, function(result, failure)
+    end, function(removed)
       pending, hidden = nil, nil
-      if not result then
-        if confirmation then refresh() end
-        notifications.error(failure or "Missing branch deletion result", "ForgeStatus")
-        return
+      if removed then
+        checked_out[base.reference] = nil
+        if current == removed.branch then current = nil end
       end
-      if result.state == "removed" then
-        markers.set(marker(base.reference), "pinned", false)
-        repository.bases = vim.tbl_filter(function(item) return item.reference ~= base.reference end, repository.bases)
-        refresh()
-      elseif not closed and alive() then
-        local checkout = vim.iter(repository.checkouts):find(function(item)
-          return item.branch and "refs/heads/" .. item.branch == base.reference
-        end)
-        if checkout then
-          if checkout.commit ~= base.commit then
-            notifications.error("Branch changed. Reopen the picker.", "ForgeStatus")
-            return
-          end
-          pending = base.reference
-          require("forge.views.status.worktree_picker").remove_for_branch(repository, checkout,
-            function() return not closed and alive() end, hide, function(removed, delete_branch)
-              pending = nil
-              if not removed then
-                hidden = nil
-                refresh()
-                return
-              end
-              checked_out[base.reference] = nil
-              if current == checkout.branch then current = nil end
-              repository.checkouts = vim.tbl_filter(function(item) return item ~= checkout end, repository.checkouts)
-              if delete_branch then
-                remove(base, result.confirmation)
-              else
-                hidden = nil
-                refresh()
-              end
-            end)
-          return
-        end
-        local lines = { "Delete local branch?", vim.fn.strtrans(base.reference) }
-        vim.list_extend(lines, result.changes)
-        require("forge.infra.confirm").open(lines, function()
-          if not closed and alive() then remove(base, result.confirmation) end
-        end, nil, { title = "Delete branch" })
-      end
+      refresh()
     end)
   end
   local tips = repository.tips or {}
@@ -295,7 +250,7 @@ local function branch_picker(repository, window, alive, selected, title, confirm
     if checkout.branch then checked_out["refs/heads/" .. checkout.branch] = true end
     if checkout.path == repository.source then current = checkout.branch end
   end
-  local columns_for = require("forge.views.status.worktree_picker").columns
+  local columns_for = worktrees.columns
   local pulls = require("forge.views.status.worktree_pr")
   local sync = require("forge.views.status.worktree_sync")
   local rows, unsubscribe, cancel_sync
@@ -446,10 +401,32 @@ local function choose_branch(repository, window, alive)
   end)
 end
 
-local function choose_checkout(repository, window, alive)
-  require("forge.views.status.worktree_picker").open(repository, window, alive, function(checkout)
-    if alive() then verify(repository, checkout, open) end
+---Start the pane read before Git and deliver it once, whichever reply arrives first.
+---@return fun(consume:fun(active?:ForgeWorktreeActive, failure?:string, panes?:ForgeWorktreePane[]))
+local function discover()
+  local active, failure, panes, waiting
+  terminal.workspaces(function(matches, reason, snapshot)
+    active, failure, panes = matches, reason, snapshot
+    if waiting then waiting(active, failure, panes) end
   end)
+  return function(consume)
+    if active or failure then consume(active, failure, panes) else waiting = consume end
+  end
+end
+
+local function choose_checkout(repository, window, alive, workspaces, started)
+  require("forge.views.status.worktree_picker").open(repository, window, alive, function(checkout)
+    if not alive() then return end
+    local selected = vim.uv.hrtime()
+    local fresh = discover()
+    verify(repository, checkout, function(root, current)
+      require("forge.startup_log").write("worktree.verified", { elapsed_us = math.floor((vim.uv.hrtime() - selected) / 1000) })
+      fresh(function(_, failure, panes)
+        if failure then open_failure(current.path, failure) return end
+        open(root, current, panes)
+      end)
+    end)
+  end, workspaces, started)
 end
 
 ---@param action "new"|"open"|"branch"
@@ -457,6 +434,7 @@ end
 ---@param window integer
 ---@param alive? fun():boolean
 function M.pick(action, info, window, alive)
+  local started = vim.uv.hrtime()
   if not available() then return end
   local buffer = vim.api.nvim_win_get_buf(window)
   alive = alive or function()
@@ -464,13 +442,17 @@ function M.pick(action, info, window, alive)
   end
   local prefix = info.branch_prefix
   local operation = action == "open" and "worktree_list" or "worktree_branches"
+  local workspaces = action == "open" and discover() or nil
   rpc.repository_status_context({ operation = operation, workspace = info.workspace }, function(repository, failure)
     if not alive() or vim.api.nvim_get_current_win() ~= window or vim.api.nvim_win_get_buf(window) ~= buffer then return end
     if not repository then notifications.error(failure or "Missing worktree list", "ForgeStatus") return end
     ---@cast repository ForgeWorktreeList
     if action == "new" then choose_base(repository, prefix, window, alive)
     elseif action == "branch" then choose_branch(repository, window, alive)
-    else choose_checkout(repository, window, alive) end
+    else
+      require("forge.startup_log").write("worktree.list", { elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })
+      choose_checkout(repository, window, alive, workspaces, started)
+    end
   end)
 end
 

@@ -243,6 +243,8 @@ async fn root_picker_lists_and_verifies_linked_checkouts_without_a_source_checko
     let fixture = Fixture::new()?;
     let mut list = worktree::list(&fixture.store, fixture.root.clone()).await?;
     assert_eq!(list.source, fixture.root);
+    assert!(list.bases.is_empty());
+    assert!(list.tips.is_empty());
     assert_eq!(list.checkouts.len(), 1);
     let checkout = list.checkouts.pop().unwrap();
     assert_eq!(checkout.path, fixture.source);
@@ -307,6 +309,17 @@ async fn linked_picker_omits_bare_storage_tags_symbolic_aliases_and_prunable_ent
     );
     let detached = list.revisions.remove(&nested).unwrap();
     assert!(detached.upstream.is_none());
+
+    set_reference(&fixture.bare, "refs/remotes/origin/main", fixture.main);
+    let refreshed = worktree::list(&fixture.store, nested.clone()).await?;
+    assert_eq!(
+        refreshed.revisions[&fixture.source]
+            .upstream
+            .as_ref()
+            .unwrap()
+            .commit,
+        fixture.main.to_string()
+    );
 
     list.root = "/ferrous".into();
     list.source = "/ferrous/team/previous".into();
@@ -546,7 +559,7 @@ async fn removal_keeps_the_branch_and_refuses_the_invoking_checkout() -> Result<
     assert!(matches!(removed, Removal::Removed));
     forge_test_support::protocol::assert_matches_recording("worktree-removed.json", &removed);
     assert!(!fixture.source.exists());
-    let list = worktree::list(&fixture.store, fixture.root.clone()).await?;
+    let list = worktree::branches(&fixture.store, fixture.root.clone()).await?;
     assert!(list.checkouts.is_empty());
     assert!(
         list.bases

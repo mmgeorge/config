@@ -58,7 +58,7 @@ impl Remove {
                 })?
                 .finish()
                 .await?;
-            return Ok(preview.0);
+            return Ok(preview);
         }
         write(
             store,
@@ -88,23 +88,17 @@ impl Remove {
         command: &mut Command,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        let (current, dirty) = self.inspect(repository, check)?;
+        let current = self.inspect(repository, check)?;
+        ensure!(
+            matches!(current, Removal::Confirm { confirmation, .. }
+                if self.confirmation.as_ref() == Some(&confirmation)),
+            "worktree changes differ from the preview, review them again"
+        );
         command
             .arg("-C")
             .arg(&self.root)
-            .args(["worktree", "remove"]);
-        let expected = match &current {
-            Removal::Confirm { confirmation, .. } => Some(confirmation),
-            Removal::Removed => None,
-        };
-        ensure!(
-            self.confirmation.as_ref() == expected,
-            "worktree changes differ from the preview, review them again"
-        );
-        if dirty {
-            command.arg("--force");
-        }
-        command.arg("--").arg(&self.checkout.path);
+            .args(["worktree", "remove", "--force", "--"])
+            .arg(&self.checkout.path);
         Ok(())
     }
 
@@ -112,7 +106,7 @@ impl Remove {
         &self,
         repository: &RepositoryState,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(Removal, bool)> {
+    ) -> Result<Removal> {
         check()?;
         let source = Layout::open(&self.source)?;
         source.validate_source(&self.root, &self.source)?;
@@ -187,15 +181,14 @@ impl Remove {
                 digest.update(b"missing");
             }
         }
-        let dirty = !changes.is_empty();
         changes.splice(0..0, summary);
         for change in &changes {
             digest.update(&change.len().to_le_bytes());
             digest.update(change.as_bytes());
         }
-        Ok((Removal::Confirm {
+        Ok(Removal::Confirm {
             changes,
             confirmation: digest.try_finalize()?.to_string(),
-        }, dirty))
+        })
     }
 }

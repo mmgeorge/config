@@ -88,16 +88,91 @@ local function option(entry, repository)
   }
 end
 
-local function remove(repository, entry, alive, begin, finish, confirmation, deleting_branch, alternative, switch)
-  if entry.checkout.path == repository.source and not alternative then
-    terminal.alternative(repository, entry.checkout, function(other, activate, failure)
+---@param root string
+---@param reference string
+---@return string
+function M.branch_marker(root, reference)
+  local path = vim.fs.normalize(vim.uv.fs_realpath(root) or root, { expand_env = false })
+  if vim.fn.has("win32") == 1 then path = vim.fn.tolower(path) end
+  return markers.path("branches", path .. "\n" .. reference)
+end
+
+local function preview_branch(repository, base, finish, ready)
+  rpc.repository_status_context({
+    operation = "branch_delete", root = repository.root, source = repository.source, base = base,
+  }, function(result, failure)
+    if not result or result.state ~= "confirm" or result.confirmation ~= base.commit then
+      finish()
+      notifications.error(failure or "Branch changed. Reopen the picker.", "ForgeStatus")
+      return
+    end
+    ready({ base = base, confirmation = result.confirmation }, result.changes)
+  end)
+end
+
+local function delete_branch(repository, branch, finish)
+  local reference = branch.base.reference
+  rpc.repository_status_context({
+    operation = "branch_delete", root = repository.root, source = repository.source,
+    base = branch.base, confirmation = branch.confirmation,
+  }, function(result, failure)
+    if result and result.state == "removed" then
+      markers.set(M.branch_marker(repository.root, reference), "pinned", false)
+      repository.bases = vim.tbl_filter(function(item) return item.reference ~= reference end, repository.bases)
+    else
+      notifications.error(failure or "Branch changed. Review it again before deleting.", "ForgeStatus")
+    end
+    finish()
+  end)
+end
+
+local function confirm_delete(name, checkout, alternative, changes, deleting_branch, accept, cancel)
+  local lines, highlights = {}, {}
+  if name then lines[#lines + 1] = "  Branch     " .. vim.fn.strtrans(name) end
+  local label, extra = "delete branch", nil
+  if checkout then
+    lines[#lines + 1] = "  Worktree   " .. vim.fn.strtrans(checkout.path)
+    if alternative then lines[#lines + 1] = "  Switch to  " .. vim.fn.strtrans(alternative.path) end
+    lines[#lines + 1] = ""
+    if deleting_branch then
+      label = "worktree and branch"
+      lines[#lines + 1] = alternative and "  This will also delete your current worktree."
+        or "  This will also delete the checked-out worktree."
+      highlights[#lines] = "DiagnosticError"
+    else
+      label = name and "worktree only" or "delete worktree"
+      if name then
+        extra = { key = require("forge.shared.command_specs").confirm.both, label = "and branch",
+          callback = function() accept(true) end }
+      end
+      if alternative then
+        lines[#lines + 1] = "  This will delete your current worktree."
+        highlights[#lines] = "DiagnosticError"
+      end
+    end
+    lines[#lines + 1] = "  Local changes and ignored files will be discarded."
+  end
+  if #changes > 0 then
+    lines[#lines + 1] = ""
+    for _, change in ipairs(changes) do lines[#lines + 1] = "  " .. vim.fn.strtrans(change) end
+  end
+  require("forge.infra.confirm").open(lines, function() accept(deleting_branch) end, cancel, {
+    title = deleting_branch and "Delete branch?" or "Delete worktree?",
+    yes_label = label, extra = extra, highlights = highlights,
+  })
+end
+
+local function remove(repository, entry, alive, begin, finish, confirmation, branch, alternative, switch)
+  local checkout = entry.checkout
+  if checkout.path == repository.source and not alternative then
+    terminal.alternative(repository, checkout, function(other, activate, failure)
       if not alive() then return end
       if not other then
         finish()
         notifications.warn(failure, "ForgeStatus")
         return
       end
-      remove(repository, entry, alive, begin, finish, nil, deleting_branch, other, activate)
+      remove(repository, entry, alive, begin, finish, nil, branch, other, activate)
     end)
     return
   end
@@ -113,7 +188,7 @@ local function remove(repository, entry, alive, begin, finish, confirmation, del
   if confirmation then begin() end
   rpc.repository_status_context({
     operation = "worktree_remove", root = repository.root, source = alternative and alternative.path or repository.source,
-    checkout = entry.checkout, confirmation = confirmation,
+    checkout = checkout, confirmation = confirmation,
   }, function(result, failure)
     if not result then
       finish()
@@ -123,6 +198,7 @@ local function remove(repository, entry, alive, begin, finish, confirmation, del
     ---@cast result ForgeWorktreeRemoval
     if result.state == "removed" then
       entry.removed = true
+      repository.checkouts = vim.tbl_filter(function(item) return item.path ~= checkout.path end, repository.checkouts)
       markers.set(entry.marker, "pinned", false)
       markers.set(entry.marker, "archived", false)
       if alternative then
@@ -134,55 +210,66 @@ local function remove(repository, entry, alive, begin, finish, confirmation, del
         end
         switch()
       end
-      finish()
+      if branch then delete_branch(repository, branch, finish) else finish() end
       return
     end
     if not alive() then return end
-    if confirmation then
+    if confirmation or entry.checkout ~= checkout then
       finish()
       notifications.error("Checkout changed. Review it again before deleting.", "ForgeStatus")
       return
     end
-    local target = alternative and "your current worktree" or "this worktree"
-    local lines = { "Warning: This will delete " .. target .. ".",
-      "Checked out: " .. vim.fn.strtrans(entry.checkout.path) }
-    if entry.checkout.branch then
-      lines[#lines + 1] = (deleting_branch and "Local branch: " or "Keep local branch: ")
-        .. vim.fn.strtrans(entry.checkout.branch)
-    end
-    if alternative then lines[#lines + 1] = "Switch to " .. vim.fn.strtrans(alternative.path) end
-    lines[#lines + 1] = "Local changes and ignored files will be discarded."
-    for _, change in ipairs(result.changes) do lines[#lines + 1] = vim.fn.strtrans(change) end
-    local function accept(delete_branch)
+    local function proceed(selected)
       if alive() then
-        remove(repository, entry, alive, begin, function() finish(delete_branch) end,
-          result.confirmation, delete_branch, alternative, switch)
+        if entry.checkout ~= checkout then
+          finish()
+          notifications.error("Checkout changed. Review it again before deleting.", "ForgeStatus")
+          return
+        end
+        remove(repository, entry, alive, begin, finish, result.confirmation, selected, alternative, switch)
       end
     end
-    require("forge.infra.confirm").open(lines, function() accept(false) end, finish, {
-      title = "Delete worktree?",
-      yes_label = deleting_branch and "worktree only" or "yes",
-      extra = deleting_branch and { key = "b", label = "worktree + branch", callback = function() accept(true) end } or nil,
-    })
+    confirm_delete(checkout.branch, checkout, alternative, result.changes, branch ~= nil, function(both)
+      if not alive() then return end
+      if both and not branch then
+        local base = { reference = "refs/heads/" .. checkout.branch, commit = checkout.commit }
+        preview_branch(repository, base, finish, proceed)
+      else
+        proceed(branch)
+      end
+    end, finish)
   end)
 end
 
 ---@param repository ForgeWorktreeList
----@param checkout ForgeCheckout
+---@param base ForgeWorktreeBase
 ---@param alive fun():boolean
 ---@param begin fun()
----@param finish fun(removed:boolean, delete_branch:boolean)
-function M.remove_for_branch(repository, checkout, alive, begin, finish)
-  for _, entry in ipairs(entries(repository)) do
-    if entry.checkout == checkout then
-      remove(repository, entry, alive, begin, function(delete_branch)
-        finish(entry.removed == true, delete_branch == true)
-      end, nil, true)
-      return
+---@param finish fun(removed?:ForgeCheckout)
+function M.remove_branch(repository, base, alive, begin, finish)
+  preview_branch(repository, base, finish, function(branch, changes)
+    if not alive() then return end
+    local name = base.reference:sub(#"refs/heads/" + 1)
+    for _, entry in ipairs(entries(repository)) do
+      local checkout = entry.checkout
+      if checkout.branch == name then
+        if checkout.commit ~= base.commit then
+          finish()
+          notifications.error("Branch changed. Reopen the picker.", "ForgeStatus")
+          return
+        end
+        remove(repository, entry, alive, begin, function()
+          finish(entry.removed and checkout or nil)
+        end, nil, branch)
+        return
+      end
     end
-  end
-  notifications.error("Checkout no longer listed", "ForgeStatus")
-  finish(false, false)
+    confirm_delete(name, nil, nil, changes, true, function()
+      if not alive() then return end
+      begin()
+      delete_branch(repository, branch, finish)
+    end, finish)
+  end)
 end
 
 ---Give a quick WezTerm reply a chance to group rows before the first frame.
@@ -190,7 +277,9 @@ end
 ---@param window integer
 ---@param parent_alive fun():boolean
 ---@param select_checkout fun(checkout:ForgeCheckout)
-function M.open(repository, window, parent_alive, select_checkout)
+---@param workspaces fun(consume:fun(active?:ForgeWorktreeActive, failure?:string))
+---@param started integer
+function M.open(repository, window, parent_alive, select_checkout, workspaces, started)
   local list = entries(repository)
   local by_path = {}
   for _, entry in ipairs(list) do by_path[entry.checkout.path] = entry end
@@ -292,12 +381,14 @@ function M.open(repository, window, parent_alive, select_checkout)
               archived = not archived
               refresh()
             end },
-          { command = "delete_entry", desc = "Delete checkout and keep branch",
+          { command = "delete_entry", desc = "Delete checkout with or without its local branch",
             show_hint = "after_help", callback = delete },
         },
       } },
       on_change = function(context)
-        preview.select(context.option and by_path[context.option.id], windows, context.preview_height)
+        local entry = context.option and by_path[context.option.id]
+        if entry and entry.checkout.path == repository.source then entry = nil end
+        preview.select(entry, windows, context.preview_height)
       end,
       on_dispose = function()
         closed = true
@@ -348,10 +439,11 @@ function M.open(repository, window, parent_alive, select_checkout)
     end)
     update_pulls()
     picker.open(spec())
+    require("forge.startup_log").write("worktree.picker", { elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })
   end
 
   local deadline = vim.defer_fn(show, 100)
-  terminal.workspaces(function(active, failure)
+  workspaces(function(active, failure)
     if not deadline:is_closing() then deadline:stop() deadline:close() end
     if not alive() then return end
     if not active then notifications.error(failure, "ForgeStatus") end

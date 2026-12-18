@@ -55,25 +55,17 @@ function M.confirmation(document, publish)
           return done("The GitHub conversation changed. Reopen the document before posting.")
         end
         if not accepted or new_comment(accepted, head) then
-          -- The choice popup restores Insert mode before invoking on_choice.
-          -- Let it return to the draft, then lock only the text the user approved.
+          -- Restore Insert mode before locking the text the user approved.
           local tick = vim.api.nvim_buf_get_changedtick(composer)
           vim.bo[composer].modifiable = true
-          return require("forge.infra.choice_popup").open({
-            relative = "editor", title = "Post comment?",
-            details = { accepted and "A new comment arrived while you were writing."
-              or "Could not check for new comments when you opened the draft." },
-            options = { { key = "y", label = "Post anyway", value = true },
-              { key = "n", label = "Keep editing", value = false } },
-            cancel_label = "Keep editing",
-            on_choice = function(yes)
-              if not yes or not current() or vim.api.nvim_buf_get_changedtick(composer) ~= tick then
-                return done(nil, true)
-              end
-              vim.bo[composer].modifiable = false
-              check(head, prepared)
-            end,
-          })
+          local warning = accepted and "A new comment arrived while you were writing."
+            or "Could not check for new comments when you opened the draft."
+          local function cancel() done(nil, true) end
+          return require("forge.infra.confirm").open({ warning }, function()
+            if not current() or vim.api.nvim_buf_get_changedtick(composer) ~= tick then return cancel() end
+            vim.bo[composer].modifiable = false
+            check(head, prepared)
+          end, cancel, { title = "Post comment?", yes_label = "Post anyway", no_label = "Keep editing" })
         end
         if prepared then return publish(prepared, head.parent_node_id, done) end
         require("github.images").prepare(document, { draft.text }, function(texts, upload_failure)

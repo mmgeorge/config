@@ -1485,27 +1485,18 @@ function M.submit_batched(state, verdict)
   for _, card in ipairs(draft.comment or {}) do
     if card.reply_to then replies = replies + 1 else comments = comments + 1 end
   end
-  require("forge.infra.choice_popup").open({
-    title = "Submit GitHub review",
-    relative = "editor",
-    details = {
-      ("%s#%s: %s"):format(name, tostring(state.number), verdict_label[verdict]),
-      ("%d inline comments, %d replies"):format(comments, replies),
-      vim.trim(draft.summary) ~= "" and "Final comment: saved" or "Final comment: none",
-    },
-    options = { { key = "y", value = true, label = "Send to GitHub" } },
-    cancel_keys = { "n", "<Esc>", "q" },
-    cancel_label = "Keep draft",
-    on_choice = function(confirmed)
-      if not confirmed then return end
-      if not state.active or state.mode ~= "batched" or state.document ~= document or not state.draft
-        or state.draft.submission or state.draft.revision ~= draft.revision or state.draft_running
-        or state.submission_running or state.host_lost or state.rebinding or not vim.deep_equal(state.comparison, comparison) then
-        return failed(state, "The review changed while confirming. Check the draft before submitting.")
-      end
-      dispatch_submission(state, document, draft, comparison, verdict)
-    end,
-  })
+  require("forge.infra.confirm").open({
+    ("%s#%s: %s"):format(name, tostring(state.number), verdict_label[verdict]),
+    ("%d inline comments, %d replies"):format(comments, replies),
+    vim.trim(draft.summary) ~= "" and "Final comment: saved" or "Final comment: none",
+  }, function()
+    if not state.active or state.mode ~= "batched" or state.document ~= document or not state.draft
+      or state.draft.submission or state.draft.revision ~= draft.revision or state.draft_running
+      or state.submission_running or state.host_lost or state.rebinding or not vim.deep_equal(state.comparison, comparison) then
+      return failed(state, "The review changed while confirming. Check the draft before submitting.")
+    end
+    dispatch_submission(state, document, draft, comparison, verdict)
+  end, nil, { title = "Submit GitHub review", yes_label = "Send to GitHub", no_label = "Keep draft" })
   return true
 end
 

@@ -393,6 +393,8 @@ T["command_reconciliation"] = function()
   assert(#pending == 1 and view._state_for_test().state.page_index == 2, "answer waited for its acknowledgement before advancing")
   keymap.invoke("<CR>")
   assert(#pending == 2)
+  local footer = vim.api.nvim_win_get_config(view._state_for_test().win).footer[1][1]
+  assert(footer:find("y Submit answers  n Revise answers", 1, true))
   keymap.invoke("y")
   assert(not view.is_open() and continued == 0, "continuation ran before answers committed")
   local first = vim.deepcopy(initial)

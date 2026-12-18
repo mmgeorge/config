@@ -1474,10 +1474,11 @@ T["popup_parity"] = function()
     status.action(state, "discard", false)
     assert(vim.bo.filetype == "ForgeConfirm")
     assert(vim.deep_equal(buffer.lines(0), {
-      "Discard ALL changes to file?", "  source.txt", "", "  [y] yes    [n] no",
+      "Discard ALL changes to file?", "  source.txt",
     }))
     local geometry = vim.api.nvim_win_get_config(0)
-    assert(geometry.relative == "editor" and geometry.height == 4)
+    assert(geometry.relative == "editor" and geometry.height == 2)
+    eq(vim.trim(geometry.footer[1][1]), "y yes  n cancel")
     keymap.feed(cancel)
     assert(vim.api.nvim_get_current_win() == origin and input_count == 0, "cancel changed Git state or lost the Status window")
   end
@@ -2571,7 +2572,7 @@ T["declining a new issue comment leaves the same editable composer and rechecks 
   reads[1]:reply({ parent_node_id = "issue-7" })
   local function latest(id)
     reads[#reads]:reply({ parent_node_id = "issue-7", latest_id = id, latest_created_at = "2026-01-01T00:00:00Z" })
-    wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing new comment warning")
+    wait_until(function() return vim.bo.filetype == "ForgeConfirm" end, "missing new comment warning")
     assert(buffer.find_row(0, "A new comment"))
     eq(#requests, 0)
   end
@@ -2600,7 +2601,7 @@ T["declining the warning in Insert mode resumes typing at the end of the same re
   open_issue_composer("A")
   local composer = vim.api.nvim_get_current_buf()
   keymap.feed("iFirst draft<C-s>")
-  eq(vim.bo.filetype, "ForgeChoicePopup")
+  eq(vim.bo.filetype, "ForgeConfirm")
   keymap.feed("n!<Esc>")
   eq(vim.api.nvim_get_current_buf(), composer)
   eq(vim.bo.modifiable, true)
@@ -2814,7 +2815,7 @@ T["issue assignee confirmation precedes replacement and immediate publication"] 
     keymap.feed("Aremove<Esc><CR>")
     keymap.feed("ccnew<Esc><CR>")
     keymap.invoke("<C-s>")
-    wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing assignment confirmation")
+    wait_until(function() return vim.bo.filetype == "ForgeConfirm" end, "missing assignment confirmation")
     assert(buffer.find_row(0, "Assign @new"))
     assert(buffer.find_row(0, "Unassign @remove"))
     eq(buffer.line(issue, row), "Assignees:   @keep, @remove")

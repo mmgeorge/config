@@ -3543,11 +3543,14 @@ T["checked out branch deletion waits for worktree removal"] = function()
   flow.request():reply(preview)
   local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
   eq(text:find("Untracked  local", 1, true) ~= nil, true)
-  eq(text:find("Local branch: main", 1, true) ~= nil, true)
-  eq(text:find("[b] worktree + branch", 1, true) ~= nil, true)
+  eq(text:find("Branch     main", 1, true) ~= nil, true)
+  eq(vim.trim(vim.api.nvim_win_get_config(0).footer[1][1]), "y worktree and branch  n cancel")
+  local warning = assert(buffer.find_row(0, "This will also delete the checked-out worktree."))
+  local marks = vim.api.nvim_buf_get_extmarks(0, -1, { warning - 1, 0 }, { warning - 1, -1 }, { details = true })
+  eq(marks[1][4].hl_group, "DiagnosticError")
   eq(text:find("Pushed tip", 1, true) ~= nil, true)
   eq(text:find(flow.repository.checkouts[1].path, 1, true) ~= nil, true)
-  keymap.invoke("b")
+  keymap.invoke("y")
   local removal = flow.request()
   eq(removal.spec.params.operation, "worktree_remove")
   eq(removal.spec.params.confirmation, preview.confirmation)
@@ -3561,23 +3564,72 @@ T["checked out branch deletion waits for worktree removal"] = function()
   eq(buffer.find_row(list, "main") ~= nil, true)
 end
 
-T["branch picker keeps the local branch when y removes its checkout"] = function()
+T["branch without a checkout confirms only the local branch"] = function()
   local flow = worktree_picker()
-  require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+  table.remove(flow.repository.checkouts, 1)
+  require("forge.views.status.worktree").pick("new", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
   flow.request():reply(flow.repository)
-  local list = assert(require("forge.views.picker")._state_for_test()).buf
   keymap.invoke("J")
-  flow.request():reply({ state = "confirm", changes = {}, confirmation = flow.repository.bases[1].commit })
-  flow.request():reply(mock_client.recording("worktree-confirm.json"))
-  eq(buffer.find_row(0, "[y] worktree only") ~= nil, true)
+  local base = flow.repository.bases[1]
+  flow.request():reply({ state = "confirm", changes = { "Unpushed commits: 2" }, confirmation = base.commit })
+  eq(vim.trim(vim.api.nvim_win_get_config(0).footer[1][1]), "y delete branch  n cancel")
+  assert(buffer.find_row(0, "Unpushed commits: 2"))
+  eq(buffer.find_row(0, "worktree"), nil)
   keymap.invoke("y")
+  local deletion = flow.request()
+  eq(deletion.spec.params.operation, "branch_delete")
+  eq(deletion.spec.params.confirmation, base.commit)
+  deletion:reply(mock_client.recording("worktree-removed.json"))
+end
+
+T["worktree picker b deletes the selected branch only after checkout removal"] = function()
+  local flow = worktree_picker()
+  local list = flow.open()
+  keymap.invoke("J")
+  flow.request():reply(mock_client.recording("worktree-confirm.json"))
+  eq(vim.trim(vim.api.nvim_win_get_config(0).footer[1][1]), "y worktree only  b and branch  n cancel")
+  keymap.invoke("b")
+  local base = flow.repository.bases[1]
+  local preview = flow.request()
+  eq(preview.spec.params.operation, "branch_delete")
+  eq(preview.spec.params.base, base)
+  preview:reply({ state = "confirm", changes = { "Pushed tip" }, confirmation = base.commit })
   local removal = flow.request()
   eq(removal.spec.params.operation, "worktree_remove")
   eq(buffer.find_row(list, "main"), nil)
-  local count = #flow.host.requests
   removal:reply(mock_client.recording("worktree-removed.json"))
+  local deletion = flow.request()
+  eq(deletion.spec.params.operation, "branch_delete")
+  eq(deletion.spec.params.confirmation, base.commit)
+  eq(deletion.spec.params.base, base)
+  deletion:reply(mock_client.recording("worktree-removed.json"))
+  eq(buffer.find_row(list, "main"), nil)
+end
+
+T["failed checkout removal does not delete the branch"] = function()
+  local flow = worktree_picker()
+  local list = flow.open()
+  keymap.invoke("J")
+  flow.request():reply(mock_client.recording("worktree-confirm.json"))
+  keymap.invoke("b")
+  flow.request():reply({ state = "confirm", changes = {}, confirmation = flow.repository.bases[1].commit })
+  local removal = flow.request()
+  eq(removal.spec.params.operation, "worktree_remove")
+  local count = #flow.host.requests
+  removal:fail("Checkout changed")
   eq(#flow.host.requests, count)
-  eq(buffer.find_row(list, "main") ~= nil, true)
+  assert(buffer.find_row(list, "main"))
+end
+
+T["detached checkout deletion offers no branch action"] = function()
+  local flow = worktree_picker()
+  flow.repository.checkouts[1].branch = nil
+  flow.open()
+  keymap.invoke("J")
+  flow.request():reply(mock_client.recording("worktree-confirm.json"))
+  eq(vim.trim(vim.api.nvim_win_get_config(0).footer[1][1]), "y delete worktree  n cancel")
+  eq(vim.fn.maparg("b", "n"), "")
+  keymap.invoke("n")
 end
 
 T["branch rows show newest HEAD first before pinning"] = function()
@@ -3677,7 +3729,7 @@ T["current checkout switches to another open worktree only after removal"] = fun
   flow.open()
   keymap.invoke("J")
   flow.request():reply(mock_client.recording("worktree-confirm.json"))
-  eq(buffer.find_row(0, "Warning: This will delete your current worktree") ~= nil, true)
+  assert(buffer.find_row(0, "This will delete your current worktree."))
   eq(buffer.find_row(0, "Untracked  local") ~= nil, true)
   keymap.invoke("n")
   eq(switched, false)
@@ -3701,6 +3753,7 @@ end
 T["worktree preview follows selection and releases late Status documents"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local flow = worktree_picker()
+  flow.repository.source = flow.repository.root
   vim.bo.filetype = "ForgeHarness"
   flow.open()
   local window = assert(worktree_preview_window())
@@ -3756,9 +3809,63 @@ T["an empty worktree search clears the preview and leaves the search focused"] =
   eq(vim.api.nvim_get_current_win(), flow.active.search_win)
 end
 
+T["returning to the current worktree uncovers the editor even with a pending preview"] = function()
+  local flow = worktree_picker()
+  local origin = vim.api.nvim_get_current_win()
+  buffer.set(0, "unsaved changes")
+  flow.open()
+  local request = flow.preview()
+  keymap.invoke("<Down>")
+  eq(worktree_preview_window(), nil)
+  request:reply(dofile("nvim/lua/forge/tests/support/status_fixture.lua").snapshot(request.spec.params.document))
+  isolation.drain_scheduled_work()
+  eq(flow.closed[request.spec.params.document], true)
+  eq(worktree_preview_window(), nil)
+  eq(buffer.text(vim.api.nvim_win_get_buf(origin)), "unsaved changes")
+  eq(vim.api.nvim_get_current_win(), flow.active.win)
+  keymap.invoke("<Up>")
+  eq(flow.preview().spec.params.workspace, flow.repository.checkouts[1].path)
+end
+
+T["workspace discovery before Git shows the current checkout first without a preview read"] = function()
+  local flow = worktree_picker()
+  require("forge.views.status.worktree").open_current()
+  local request = flow.request()
+  flow.workspaces(function(_, checkout) return checkout.branch == nil end)
+  eq(require("forge.views.picker").is_open("worktrees"), false)
+  request:reply(flow.repository)
+  local list = require("forge.views.picker")._state_for_test().buf
+  eq(buffer.find_row(list, "team/previous"), buffer.find_row(list, "Activity") + 1)
+  isolation.drain_scheduled_work()
+  eq(worktree_preview_window(), nil)
+  flow.host:expect_no_request(require("forge.rpc").repository_status_document)
+end
+
+T["opening awaits checkout verification even when a fresh pane lookup finishes first"] = function()
+  local flow = worktree_picker()
+  local terminal = require("forge.views.status.worktree_terminal")
+  local opened
+  stub(terminal, "open", function(_, checkout, done, _, panes)
+    opened = { checkout.path, panes }
+    done()
+  end)
+  flow.open()
+  local initial = flow.workspaces
+  keymap.invoke("<CR>")
+  local request = flow.request()
+  eq(request.spec.params.operation, "worktree_verify")
+  assert(flow.workspaces ~= initial)
+  local panes = { { pane_id = 42 } }
+  flow.workspaces(function() return true end, nil, panes)
+  eq(opened, nil)
+  request:reply(request.spec.params.checkout)
+  eq(opened, { request.spec.params.checkout.path, panes })
+end
+
 T["a quick workspace reply groups the first frame before starting the preview"] = function()
   local picker = require("forge.views.picker")
   local flow = worktree_picker()
+  flow.repository.source = flow.repository.checkouts[1].path
   flow.start()
   eq(picker.is_open("worktrees"), false)
   eq(worktree_preview_window(), nil)
@@ -3924,6 +4031,97 @@ T["worktree deletion shows all changes and sends consent only on yes"] = functio
   eq(buffer.find_row(list, "team/previous") ~= nil, true)
 end
 
+local function native_workspace()
+  local home = temp.directory("mux")
+  local state = { actions = {}, checkout = { path = home .. "/garden", branch = "garden" }, root = home }
+  local workspace = vim.fs.basename(home) .. ":garden"
+  local function record(action) return function() table.insert(state.actions, action) end end
+  local window = {
+    active_workspace = function() return "main" end,
+    perform_action = function(_, action) table.insert(state.actions, action) end,
+    toast_notification = function(_, _, message) error(message) end,
+  }
+  local destination = {
+    window_id = function() return 3 end, get_workspace = function() return workspace end,
+    gui_window = function() return { focus = record("focus") } end,
+  }
+  local tab = { activate = record("tab") }
+  local source = {
+    pane_id = function() return 12 end, get_title = function() return "shell" end,
+    get_current_working_dir = function() return vim.uri_from_fname(home) end,
+  }
+  local editor = {
+    pane_id = function() return 42 end, get_title = function() return "nvim" end,
+    get_current_working_dir = function() return vim.uri_from_fname(state.checkout.path) end,
+    window = function() return destination end, tab = function() return tab end, activate = record("pane"),
+  }
+  tab.panes = function() return state.cold and { source } or { source, editor } end
+  destination.tabs = function() return { tab } end
+  local origin = vim.tbl_extend("force", destination, {
+    get_workspace = function() return "main" end,
+    tabs = function() return { { panes = function() return { source } end } } end,
+  })
+  local handler
+  stub(package.loaded, "wezterm", {
+    home_dir = home, json_parse = vim.json.decode, json_encode = vim.json.encode,
+    on = function(_, callback) handler = callback end,
+    action = { SwitchToWorkspace = function(options) return options.name end },
+    mux = {
+      all_windows = function() return state.cold and { origin } or { destination } end,
+      get_pane = function(id) if id == 42 then return editor end end,
+      spawn_window = function(options)
+        state.spawn = options
+        return tab, editor, destination
+      end,
+    },
+  })
+  local config = { set_environment_variables = { EDITOR = "nvim" } }
+  dofile("wezterm/forge_worktree.lua").setup(config)
+  eq(config.set_environment_variables.EDITOR, "nvim")
+  stub(vim, "env", vim.tbl_extend("force", config.set_environment_variables, { WEZTERM_PANE = "12" }))
+  stub(vim.uv, "os_homedir", function() return home end)
+  stub(vim.fn, "executable", function() return 1 end)
+  stub(vim.fn, "exepath", function() return "" end)
+  stub(vim, "system", function() error("Unexpected CLI call") end)
+  stub(vim.api, "nvim_ui_send", function(bytes)
+    local nonce = vim.base64.decode(assert(bytes:match("SetUserVar=FORGE_MUX=(.+)\007$")))
+    for _, sender in ipairs({ editor, source, source }) do handler(window, sender, "FORGE_MUX", nonce) end
+  end)
+  function state.open()
+    require("forge.views.status.worktree_terminal").open(home, state.checkout, function(message)
+      state.result = message or true
+    end)
+  end
+  state.expected = { workspace, "tab", "pane", "focus" }
+  return state
+end
+
+T["native mux focuses the existing editor once without launching the CLI"] = function()
+  local state = native_workspace()
+  state.open()
+  eq(state.result, true)
+  eq(state.actions, state.expected)
+  eq(state.spawn, nil)
+end
+
+T["native mux focuses the new pane before startup but holds the launch until acknowledgement"] = function()
+  local state = native_workspace()
+  state.cold = true
+  local timers = dofile("nvim/lua/forge/tests/support/deferred.lua").install({ 25 })
+  state.open()
+  eq(state.actions, state.expected)
+  eq(state.result, nil)
+  eq(state.spawn.cwd, state.checkout.path)
+  eq(state.spawn.args[1], vim.v.progpath)
+  state.open()
+  eq(state.result, "Already opening " .. state.checkout.path)
+  vim.env.WEZTERM_PANE = "42"
+  assert(loadstring(state.spawn.args[#state.spawn.args]:sub(5)))()
+  timers.fire(25)
+  eq(state.result, true)
+  eq(state.actions, state.expected)
+end
+
 T["the WezTerm handler switches to the selected editor once from the originating pane"] = function()
   local home = temp.directory("wezterm")
   local checkout = { path = home .. "/topic", branch = "topic" }
@@ -3978,6 +4176,8 @@ T["worktree commands copy selected paths and preserve the editor without Nushell
   MiniTest.finally(function() vim.env.PATH = previous_path end)
   vim.env.PATH = vim.fs.dirname(vim.fn.exepath("git"))
   eq(vim.fn.executable("nu"), 0)
+  stub(require("forge.integrations.gh"), "open_pulls_async", function(_, done) done({}) end)
+  stub(require("forge.views.status.worktree_sync"), "refresh", function(_, done) done({}) end)
   require("forge").setup({ harness = { config_dir = started.config, provider = "mock" }, about_auto_generate = false,
     worktree = { repositories = { [root] = { copy_paths = { "Cargo.lock" } } } },
     pr_lookup_mode = "mock-delay" })
@@ -4000,6 +4200,10 @@ T["worktree commands copy selected paths and preserve the editor without Nushell
   local state = status.open({ workspace = root .. "/main" })
   MiniTest.finally(function() pcall(status.close, state) end)
   wait_until(function() return state.ready end, "Status did not open", guard)
+  for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(state.replica.buffer, "n")) do
+    assert(not vim.startswith(mapping.lhs, "og"), "Status shadows og with " .. mapping.lhs)
+  end
+  eq(vim.fn.maparg("opr", "n", false, true).desc, "Open pull request")
   local picker = require("forge.views.picker")
   keymap.invoke("wn")
   wait_until(picker.is_open, "no base picker", guard)
@@ -4016,13 +4220,11 @@ T["worktree commands copy selected paths and preserve the editor without Nushell
   vim.fn.delete(root .. "/team/topic/Cargo.lock")
   keymap.invoke("wo")
   wait_until(picker.is_open, "no checkout picker", guard)
+  eq(worktree_preview_window(), nil)
+  eq(buffer.find_row(state.replica.buffer, "Cargo.lock") ~= nil, true)
+  keymap.invoke("<Down>")
   wait_until(worktree_preview_window, "no worktree preview", guard)
   local preview_window = worktree_preview_window()
-  wait_until(function()
-    return buffer.find_row(vim.api.nvim_win_get_buf(preview_window), "Cargo.lock")
-  end, "main worktree status did not appear", guard)
-  keymap.invoke("<Down>")
-  eq(worktree_preview_window(), preview_window, { fail_reason = "navigation exposed the underlying window" })
   wait_until(function()
     return buffer.find_row(vim.api.nvim_win_get_buf(preview_window), "team/topic")
   end, "no preview for team/topic", guard)
@@ -4511,7 +4713,8 @@ T["branch restore confirms before sending captured Visual rows to the index writ
     go("third")
     keymap.invoke("J", { mode = "x" })
     eq(vim.bo.filetype, "ForgeConfirm")
-    eq(buffer.lines(0), { "Discard 2 lines from the working file only?", "  A.txt", "", "  [y] yes    [n] no" })
+    eq(buffer.lines(0), { "Discard 2 lines from the working file only?", "  A.txt" })
+    eq(vim.trim(vim.api.nvim_win_get_config(0).footer[1][1]), "y yes  n cancel")
   end
   select_lines()
   keymap.invoke("n")
