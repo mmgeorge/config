@@ -50,6 +50,8 @@ The picker selects a revision and destination. The [Git backend](git-repositorie
 
 Neovim reads WezTerm panes alongside the Git listing to group active checkouts. Confirmation starts a fresh pane read alongside checkout verification. Both must succeed before Neovim reuses an editor or launches one. The picker snapshot never authorizes a switch.
 
+The pickers share an open PR lookup for local and remote rows. They also batch closed and merged PR queries by local branch name. When no open PR matches, local rows show the newest historical PR with the exact original head commit. This recognizes squash merges without relying on ancestry. Pickers share pending requests and reuse results for 60 seconds. Changing the tip invalidates the historical match immediately.
+
 The picker compares the highlighted checkout path with the source checkout, independent of which WezTerm workspaces are active. Selecting the source closes any preview and leaves the editor visible without opening another Status document. A late reply for a previous selection releases its document without covering the editor.
 
 The standalone [WezTerm module](../../../../wezterm/forge_worktree.lua) enables native mux access for new panes and owns pane discovery, launch and focus. Older panes use the CLI.

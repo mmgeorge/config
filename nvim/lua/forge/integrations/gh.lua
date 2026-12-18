@@ -1607,6 +1607,70 @@ function M.browse_pr_changes(pr, fragment)
   return M.browse_url(url)
 end
 
+---@alias ForgePastPull {state:"closed"|"merged", text:string}
+
+---Find the newest closed or merged PR with the exact original branch tip.
+---@param cwd string
+---@param tips table<string,string>
+---@param done fun(matches:table<string,ForgePastPull>?, failure?:string)
+function M.past_pulls_async(cwd, tips, done)
+  local pending, matches = {}, {}
+  for name in pairs(tips) do pending[#pending + 1] = { name = name } end
+  local function fetch()
+    if #pending == 0 then done(matches) return end
+    local command = { "gh", "api", "graphql", "-F", "owner={owner}", "-F", "name={repo}" }
+    local variables = { "$owner:String!", "$name:String!" }
+    local fields, batch = {}, {}
+    for index = 1, math.min(25, #pending) do
+      local item = table.remove(pending)
+      batch[index] = item
+      local key = "branch" .. index
+      variables[#variables + 1] = "$" .. key .. ":String!"
+      vim.list_extend(command, { "-f", key .. "=" .. item.name })
+      local after = ""
+      if item.cursor then
+        local cursor = "cursor" .. index
+        variables[#variables + 1] = "$" .. cursor .. ":String!"
+        vim.list_extend(command, { "-f", cursor .. "=" .. item.cursor })
+        after = ",after:$" .. cursor
+      end
+      fields[index] = key .. ":pullRequests(states:[CLOSED,MERGED],headRefName:$" .. key
+        .. ",orderBy:{field:CREATED_AT,direction:DESC},first:100" .. after
+        .. "){nodes{headRefOid state title} pageInfo{hasNextPage endCursor}}"
+    end
+    local query = "query(" .. table.concat(variables, ",") .. "){repository(owner:$owner,name:$name){"
+      .. table.concat(fields, " ") .. "}}"
+    vim.list_extend(command, { "-f", "query=" .. query })
+    system_text_async(command, nil, cwd, function(result)
+      if result.code ~= 0 then done(nil, result.output ~= "" and result.output or ("gh exited " .. result.code)) return end
+      local ok, failure = pcall(function()
+        local reply = assert(json.decode_table(result.stdout), "Invalid PR history response")
+        assert(not reply.errors, vim.inspect(reply.errors))
+        for index, item in ipairs(batch) do
+          local page = reply.data.repository["branch" .. index]
+          assert(vim.islist(page.nodes), "Missing PR history")
+          for _, pull in ipairs(page.nodes) do
+            assert(type(pull.headRefOid) == "string" and type(pull.title) == "string"
+              and (pull.state == "MERGED" or pull.state == "CLOSED"), "Invalid PR history entry")
+            if pull.headRefOid == tips[item.name] then
+              matches[item.name] = { state = pull.state == "MERGED" and "merged" or "closed", text = pull.title }
+              break
+            end
+          end
+          if not matches[item.name] and page.pageInfo.hasNextPage then
+            local cursor = page.pageInfo.endCursor
+            assert(type(cursor) == "string" and cursor ~= item.cursor, "Invalid PR history cursor")
+            pending[#pending + 1] = { name = item.name, cursor = cursor }
+          end
+        end
+      end)
+      if not ok then done(nil, tostring(failure)) return end
+      fetch()
+    end, math.max(timeout_ms, 30000))
+  end
+  fetch()
+end
+
 ---@class ForgeOpenPull
 ---@field number integer
 ---@field title string

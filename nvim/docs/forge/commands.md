@@ -416,7 +416,14 @@ update without switching your current branch. Lowercase `p` still pins.
 why. Press `y` to dismiss it.
 
 The PR column reserves 30% of the picker width even when empty, so other
-columns stay in place as titles load. A gray `D` marks drafts.
+columns stay in place as titles load. A green `` marks open PRs and a gray
+`` marks drafts. **Remote** shows only these two states.
+
+For local branches without an open PR, Forge shows the newest merged
+(``, purple) or closed (``, red) PR whose branch name and original tip
+match the local HEAD. This includes squash merges. The upstream arrow
+can appear alongside any PR state.
+
 `wo`, `wb` and `wn` share one background lookup for all open PRs in the
 repository. They display cached results immediately and refresh on open
 after 60 seconds. Failed requests keep the last results. Status still checks

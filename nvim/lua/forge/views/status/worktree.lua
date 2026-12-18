@@ -254,8 +254,8 @@ local function branch_picker(repository, window, alive, selected, title, confirm
   local pulls = require("forge.views.status.worktree_pr")
   local sync = require("forge.views.status.worktree_sync")
   local rows, unsubscribe, cancel_sync
-  local function fill(columns, segments, name, commit)
-    columns[5], segments[5] = pulls.column(pulls.lookup(repository.root, name, commit))
+  local function fill(columns, segments, name, commit, remote)
+    columns[5], segments[5] = pulls.column(pulls.lookup(repository.root, name, commit, remote))
   end
   local function page(id, label, prefix)
     local options = {}
@@ -268,7 +268,7 @@ local function branch_picker(repository, window, alive, selected, title, confirm
           local revision = tips[base.reference]
           local display = id == "local" and label == current and "*" .. label or label
           local columns, segments = columns_for(display, base.commit, revision, checked_out[base.reference])
-          fill(columns, segments, name, base.commit)
+          fill(columns, segments, name, base.commit, id == "remote")
           local branch = id == "local" and name or nil
           columns[3], segments[3] = sync.column(repository.root, branch, base.commit)
           rows[#rows + 1] = { columns = columns, segments = segments, name = name, branch = branch, commit = base.commit }
@@ -337,7 +337,7 @@ local function branch_picker(repository, window, alive, selected, title, confirm
   if initial.page_list[2].selected_index then initial.initial_page = 2 end
   unsubscribe = pulls.subscribe(repository, function()
     if closed or not alive() then return end
-    for _, row in ipairs(rows) do fill(row.columns, row.segments, row.name, row.commit) end
+    for _, row in ipairs(rows) do fill(row.columns, row.segments, row.name, row.commit, row.branch == nil) end
     picker.redraw("worktree-branches")
   end)
   cancel_sync = sync.subscribe(repository, function()

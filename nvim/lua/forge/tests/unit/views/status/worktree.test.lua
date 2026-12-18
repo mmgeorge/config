@@ -38,6 +38,7 @@ local function fixture(settings, key)
   flow.host:defer(method)
   stub(require("forge.views.status.worktree_sync"), "refresh", function() end)
   stub(require("forge.integrations.gh"), "open_pulls_async", function() end)
+  stub(require("forge.integrations.gh"), "past_pulls_async", function() end)
   stub(package.loaded, "forge.views.status.status_context", { lookup_pr = function() end })
   stub(package.loaded, "forge.views.status.worktree_terminal", {
     check = function() return flow.unavailable end,

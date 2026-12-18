@@ -3385,6 +3385,10 @@ local function worktree_picker(use_terminal)
     end)
   end
   local github = require("forge.integrations.gh")
+  stub(github, "past_pulls_async", function(_, tips, done)
+    flow.history_count = (flow.history_count or 0) + 1
+    flow.tips, flow.history = tips, done
+  end)
   stub(github, "open_pulls_async", function(_, done)
     flow.lookups = (flow.lookups or 0) + 1
     flow.lookup = done
@@ -3671,7 +3675,7 @@ T["branch pickers share an outstanding checkout lookup and reuse its result"] = 
   end
   local list = show("branch")
   flow.lookup({ { number = 12, title = "Plant bulbs", isDraft = true, headRefName = "main", headRefOid = "abc" } })
-  eq(buffer.find_row(list, "D Plant bulbs") ~= nil, true)
+  eq(buffer.find_row(list, " Plant bulbs") ~= nil, true)
   eq(buffer.find_row(list, "#12"), nil)
   flow.close()
   eq(buffer.find_row(show("new"), "Plant bulbs") ~= nil, true)
@@ -3694,6 +3698,92 @@ T["checkout activity uses completed years and marks the current branch"] = funct
   flow.close()
   repo.revisions[repo.source].committed_at = date(2021, 14)
   eq(buffer.find_row(flow.open(), "2 Years") ~= nil, true)
+end
+
+T["merged checkout lookup follows GitHub pages until the original PR head matches"] = function()
+  local github = require("forge.integrations.gh")
+  local lookup = github.past_pulls_async
+  local flow = worktree_picker()
+  local list = flow.open()
+  isolation.drain_scheduled_work()
+  local requests = {}
+  stub(github, "_provider", { system_async = function(command, _, reply)
+    requests[#requests + 1] = command
+    local first = #requests == 1
+    local page = { nodes = { { headRefOid = first and string.rep("b", 40) or flow.tips.main,
+      state = first and "CLOSED" or "MERGED", title = first and "New beds" or "Grow herbs" } },
+      pageInfo = { hasNextPage = true, endCursor = first and "next" or "unused" } }
+    reply({ code = 0, stdout = vim.json.encode({ data = { repository = { branch1 = page } } }) })
+  end })
+  lookup(flow.repository.source, flow.tips, flow.history)
+  eq(#requests, 2)
+  assert(vim.tbl_contains(requests[1], "branch1=main"))
+  assert(vim.tbl_contains(requests[2], "cursor1=next"))
+  assert(buffer.find_row(list, " Grow herbs"))
+  eq(buffer.find_row(list, "New beds"), nil)
+end
+
+T["merged PR titles follow the exact head across pickers independently of upstream status"] = function()
+  local flow = worktree_picker()
+  local list = flow.open()
+  isolation.drain_scheduled_work()
+  local commit = flow.repository.checkouts[1].commit
+  eq(flow.tips, { main = commit })
+  flow.history({ main = { state = "merged", text = "Grow herbs" } })
+  eq(buffer.find_row(list, " Grow herbs"), buffer.find_row(list, "aaaaaaa"))
+  flow.close()
+  require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+  flow.request():reply(flow.repository)
+  isolation.drain_scheduled_work()
+  list = require("forge.views.picker")._state_for_test().buf
+  eq(flow.history_count, 1)
+  assert(buffer.find_row(list, ""))
+  flow.sync({ main = commit })
+  eq(buffer.find_row(list, "↓"), assert(buffer.find_row(list, " Grow herbs")))
+end
+
+T["an open PR takes precedence over closed history on the same branch"] = function()
+  local flow = worktree_picker()
+  local list = flow.open()
+  isolation.drain_scheduled_work()
+  flow.history({ main = { state = "closed", text = "Water beds" } })
+  assert(buffer.find_row(list, " Water beds"))
+  flow.lookup({ { number = 15, title = "Plant seeds", headRefName = "main", headRefOid = flow.tips.main } })
+  assert(buffer.find_row(list, " Plant seeds"))
+  eq(buffer.find_row(list, "Water beds"), nil)
+end
+
+T["remote rows stay blank even at a merged local tip"] = function()
+  local flow = worktree_picker()
+  local commit = flow.repository.checkouts[1].commit
+  flow.repository.bases[2].commit = commit
+  require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
+  flow.request():reply(flow.repository)
+  isolation.drain_scheduled_work()
+  flow.history({ main = { state = "merged", text = "Grow herbs" } })
+  local list = require("forge.views.picker")._state_for_test().buf
+  assert(buffer.find_row(list, ""))
+  vim.api.nvim_feedkeys(vim.keycode("<Tab>"), "mx", false)
+  assert(buffer.find_row(list, "origin/main"))
+  eq(buffer.find_row(list, ""), nil)
+  flow.lookup({ { number = 15, title = "Plant seeds", headRefName = "main", headRefOid = commit } })
+  assert(buffer.find_row(list, " Plant seeds"))
+  flow.sync({ main = commit })
+  eq(buffer.find_row(list, "↓"), nil)
+end
+
+T["a reused branch name never inherits a merged checkout icon"] = function()
+  local flow = worktree_picker()
+  flow.open()
+  isolation.drain_scheduled_work()
+  flow.history({ main = { state = "merged", text = "Grow herbs" } })
+  flow.close()
+  local head = string.rep("f", 40)
+  flow.repository.checkouts[1].commit, flow.repository.bases[1].commit = head, head
+  local list = flow.open()
+  isolation.drain_scheduled_work()
+  eq(flow.tips.main, head)
+  eq(buffer.find_row(list, ""), nil)
 end
 
 T["upstream refresh marks a behind branch without moving HEAD"] = function()
@@ -4254,6 +4344,7 @@ T["worktree commands copy selected paths and preserve the editor without Nushell
   vim.env.PATH = vim.fs.dirname(vim.fn.exepath("git"))
   eq(vim.fn.executable("nu"), 0)
   stub(require("forge.integrations.gh"), "open_pulls_async", function(_, done) done({}) end)
+  stub(require("forge.integrations.gh"), "past_pulls_async", function(_, _, done) done({}) end)
   stub(require("forge.views.status.worktree_sync"), "refresh", function(_, done) done({}) end)
   require("forge").setup({ harness = { config_dir = started.config, provider = "mock" }, about_auto_generate = false,
     worktree = { repositories = { [root] = { copy_paths = { "Cargo.lock" } } } },
