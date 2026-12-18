@@ -34,7 +34,23 @@ return {
         "markdown",
         "markdown_inline",
         "latex",
-        "cue"
+        "cue",
+        "bash",
+        "c",
+        "commonlisp",
+        "cpp",
+        "dart",
+        "go",
+        "hlsl",
+        "java",
+        "kotlin",
+        "powershell",
+        "python",
+        "r",
+        "sql",
+        "swift",
+        "vue",
+        "zsh",
       }
 
       local installed = require("nvim-treesitter.config").get_installed()

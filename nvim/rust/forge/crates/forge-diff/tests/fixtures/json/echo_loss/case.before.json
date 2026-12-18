@@ -1,0 +1,9 @@
+{
+  "recording": "foyer",
+  "events": [
+    {"tick": 2, "sound": "bell"},
+    {"tick": 3, "sound": "echo"},
+    {"tick": 3, "sound": "echo"},
+    {"tick": 4, "sound": "bell"}
+  ]
+}

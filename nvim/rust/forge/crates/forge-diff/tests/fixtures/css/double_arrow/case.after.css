@@ -1,0 +1,7 @@
+.breadcrumb a::after {
+  content: " › ";
+  color: gray;
+}
+[dir="rtl"] .breadcrumb a::after {
+  content: " ‹ ";
+}

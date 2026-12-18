@@ -3306,6 +3306,61 @@ async fn object_property_changes_keep_the_binding_as_context() {
 }
 
 #[tokio::test]
+async fn semantic_alias_fields_preserve_existing_members() {
+    use forge_diff_view::{source_projection::SourceDiffProjection, view::{DiffPresentation, DiffViewOptions}};
+    for language in [SyntaxLanguage::Typescript, SyntaxLanguage::Tsx] {
+        for (path, edits) in [
+            ("tsx/generic_item", vec![(1, "T", "Row"), (2, "T", "Row"), (3, "T", "Row")]),
+            ("typescript/optional_notes", vec![(8, "", "?")]),
+        ] {
+            let input = forge_diff::test_support::fixture(path);
+            // The component below the alias contains JSX. Exercise the same
+            // standalone declaration in the plain TypeScript grammar.
+            let source = |text: &str| match language {
+                SyntaxLanguage::Typescript => text.split("\nexport function").next().unwrap().to_owned(),
+                _ => text.to_owned(),
+            };
+            let before = source(&input.before);
+            let after = source(&input.after);
+            for (old, new, reverse) in [(&before, &after, false), (&after, &before, true)] {
+                let (diff, left, right) = analysis(language, old, new).await;
+                let mut view = SourceDiffProjection::new(diff, Some(left), Some(right), Default::default())
+                    .with_inline_replacements()
+                    .reconfigure(DiffViewOptions {
+                        presentation: DiffPresentation::Semantic,
+                        tree_sitter_diff: true,
+                        ..Default::default()
+                    }).unwrap();
+                while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
+                let blocks = source_frame(&view);
+                for &(line, from, to) in &edits {
+                    let (from, to) = if reverse { (to, from) } else { (from, to) };
+                    let text = new.lines().nth(line - 1).unwrap();
+                    let (block, row) = blocks.iter().find_map(|block| {
+                        block.text.wire_rows().iter().position(|s| *s == text).map(|row| (block, row))
+                    }).unwrap();
+                    let mut gutters = block.metadata.gutter.iter().filter(|g| g.position.row == row);
+                    let gutter = &gutters.find(|g| g.chunk.len() == 6).unwrap().chunk;
+                    let number = line.to_string();
+                    assert_eq!([gutter[0].text.trim(), gutter[2].text.trim(), &gutter[4].text],
+                        [number.as_str(), number.as_str(), "~"], "{language:?} {text}");
+                    let column = if to.is_empty() { old.lines().nth(line - 1).unwrap().find(from).unwrap() }
+                        else { text.find(to).unwrap() };
+                    let removed = gutters.filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
+                        .map(|g| (g.position.column, g.chunk[0].text.as_str())).collect::<Vec<_>>();
+                    let added = block.metadata.visible_decoration.iter()
+                        .filter(|d| d.range.start.row == row && d.capture == "ForgeInlineAddBg")
+                        .map(|d| (d.range.start.column, &text[d.range.start.column..d.range.end.column]))
+                        .collect::<Vec<_>>();
+                    assert_eq!(removed, (!from.is_empty()).then_some((column, from)).as_slice(), "{text}");
+                    assert_eq!(added, (!to.is_empty()).then_some((column, to)).as_slice(), "{text}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn field_changes_keep_their_typescript_alias_context() {
     for language in [SyntaxLanguage::Typescript, SyntaxLanguage::Tsx] {
         let original = "export type Candidate = {\n  id: string\n  route: Route\n  slot: Slot\n}\n\nexport type QuotedLine = OrderLine & {\n  product: Product\n  price: number\n  total: number\n}\n";

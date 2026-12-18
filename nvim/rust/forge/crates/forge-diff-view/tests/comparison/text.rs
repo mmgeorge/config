@@ -1,3 +1,4 @@
+use super::cases::{Edit::*, Line::*, review};
 use super::{Row, assert_inverse, compare, engine, frame, one_row, rows, PAIR};
 use forge_buffer::identity::BlockId;
 use forge_diff::{
@@ -99,4 +100,65 @@ async fn equivalent_inputs_share_projection() {
     saved.install(&key, analysis.projection, analysis.diagnostic).unwrap();
     saved.demand(&key, Default::default()).unwrap();
     assert_eq!(rows(&saved.render("saved").unwrap().block, 0), ordinary);
+}
+
+/// Is only the night operator's assignment edited?
+#[tokio::test]
+async fn overnight_handover() {
+    review("text/overnight_handover", &[
+        Keep(3, 3),
+        Change(4, 4, &[Strike(24, "North"), Highlight(24, "South")]),
+    ]).await;
+}
+
+/// Is one repeat removed without assigning an identity to either copy?
+#[tokio::test]
+async fn echo_line() {
+    review("text/echo_line", &[Keep(3, 3), LoseDuplicate(4)]).await;
+}
+
+/// Does the new entry preserve the similar existing trail marking?
+#[tokio::test]
+async fn map_legend() {
+    review("text/map_legend", &[Keep(3, 3), Insert(4)]).await;
+}
+
+/// Is only the later pause shortened?
+#[tokio::test]
+async fn pause_length() {
+    review("text/pause_length", &[Keep(2, 2), Change(4, 4, &[Strike(26, "12"), Highlight(26, "8")])]).await;
+}
+
+/// Is the changed accent a complete grapheme despite an identical appearance?
+#[tokio::test]
+async fn decompose_title() {
+    review("text/decompose_title", &[Keep(2, 2), Change(3, 3, &[Strike(6, "é"), Highlight(6, "é")])]).await;
+}
+
+/// Does removing the approval clause preserve the punctuation after dispatch?
+#[tokio::test]
+async fn signoff() {
+    review("text/signoff", &[Change(3, 3, &[Strike(23, " and approval")]), Keep(4, 4)]).await;
+}
+
+/// Can both room references change without changing the extension?
+#[tokio::test]
+async fn room_number() {
+    review("text/room_number", &[
+        Change(2, 2, &[Strike(25, "204"), Highlight(25, "307")]),
+        Change(3, 3, &[Strike(28, "204"), Highlight(28, "307")]),
+        Keep(4, 4),
+    ]).await;
+}
+
+/// Do the new conditions leave the exception intact?
+#[tokio::test]
+async fn amended_clause() {
+    review("text/amended_clause", &[Change(2, 2, &[Highlight(23, "in sealed packages ")]), Keep(3, 3)]).await;
+}
+
+/// Does deleting the cancelled session leave the next day's similar session alone?
+#[tokio::test]
+async fn calendar_gap() {
+    review("text/calendar_gap", &[Delete(4), Keep(8, 7)]).await;
 }

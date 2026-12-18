@@ -164,20 +164,22 @@ impl<'a> Line<'a> {
     }
 }
 
+/// Split on transitions between words and the punctuation or space around them.
+pub(crate) fn runs(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let first = text.chars().next()?;
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let in_word = word(first);
+        let end = text.find(|c| word(c) != in_word).unwrap_or(text.len());
+        let (part, rest) = text.split_at(end);
+        text = rest;
+        Some(part)
+    })
+}
+
 /// Match identifier and punctuation runs exactly. Only standalone numeric
 /// operands may differ, never the suffix of a name such as `record2`.
-fn same_delimited_operands(left: &str, right: &str) -> bool {
-    fn runs(mut text: &str) -> impl Iterator<Item = &str> {
-        std::iter::from_fn(move || {
-            let first = text.chars().next()?;
-            let word = |c: char| c.is_alphanumeric() || c == '_';
-            let in_word = word(first);
-            let end = text.find(|c| word(c) != in_word).unwrap_or(text.len());
-            let (part, rest) = text.split_at(end);
-            text = rest;
-            Some(part)
-        })
-    }
+pub(crate) fn same_delimited_operands(left: &str, right: &str) -> bool {
     let mut after = runs(right);
     let mut nested = false;
     for before in runs(left) {

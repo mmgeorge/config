@@ -1,0 +1,10 @@
+.sheet {
+  display: grid;
+  gap: 1rem;
+}
+@media print {
+  .sheet {
+    gap: 2rem;
+    break-inside: avoid;
+  }
+}

@@ -1,0 +1,8 @@
+@layer theme;
+@layer utilities;
+@layer theme {
+  a { color: navy; }
+}
+@layer utilities {
+  .muted { color: gray; }
+}

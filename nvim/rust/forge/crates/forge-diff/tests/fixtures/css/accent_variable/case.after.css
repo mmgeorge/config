@@ -1,0 +1,8 @@
+:root {
+  --accent: teal;
+}
+.callout {
+  --stripe: indigo;
+  border-inline-start: 4px solid var(--stripe);
+}
+.message { color: var(--accent); }

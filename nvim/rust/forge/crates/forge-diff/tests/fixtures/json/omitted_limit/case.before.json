@@ -1,0 +1,9 @@
+{
+  "account": "starter",
+  "limits": {
+    "minutes": 120,
+    "downloads": null,
+    "uploads": 12
+  },
+  "defaults": {"downloads": null}
+}

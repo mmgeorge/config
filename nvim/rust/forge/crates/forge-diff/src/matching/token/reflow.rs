@@ -4,6 +4,80 @@ use crate::{LineComparison, structural::Change};
 use forge_syntax::syntax::normalized::{Kind, Unit};
 use std::ops::Range;
 
+/// Refine one-to-one syntax edits using the original separators. The syntax
+/// tokens omit spaces. Only extend a span when deleting it reproduces the
+/// other row exactly, without consuming any indentation.
+pub(super) fn boundaries(
+    before: &forge_syntax::syntax::ParsedSource,
+    number: usize,
+    old: &str,
+    new: &str,
+    removed: &mut [crate::InlineRemoval],
+    added: &mut [Range<usize>],
+) -> Option<()> {
+    match (removed, added) {
+        ([], [span]) => *span = with_separator(new, old, span.clone())?,
+        ([part], []) => {
+            let start = part.old_column;
+            let range = with_separator(old, new, start..start + part.text.len())?;
+            part.text = before.source().view(old.get(range.clone())?)?;
+            part.old_column = range.start;
+            part.column = range.start;
+        }
+        ([part], [prefix, replacement]) if prefix.end <= replacement.start => {
+            // A new wrapper can precede a substitution that needs a space.
+            let at = part.old_column;
+            let anchor = at.checked_add(prefix.len())?;
+            if prefix.start > at || replacement.start <= anchor
+                || old.get(..prefix.start)? != new.get(..prefix.start)?
+                || old.get(prefix.start..at)? != new.get(prefix.end..anchor)?
+                || old.get(at + part.text.len()..)? != new.get(replacement.end..)?
+                || !new.get(anchor..replacement.start)?.trim().is_empty()
+            {
+                return None;
+            }
+            part.column = anchor;
+            replacement.start = anchor;
+        }
+        ([open, close], []) => {
+            // In nested wrappers the first equal closer belongs to the
+            // surviving inner call. Strike the opener's actual partner.
+            let start = open.old_column;
+            let (line, end) = before.delimiter_partner(number, start)?;
+            if line != number || end <= close.old_column
+                || old.get(end..end + close.text.len())? != close.text.as_str()
+                || old.get(..start)? != new.get(..start)?
+                || old.get(start + open.text.len()..end)? != new.get(start..end.checked_sub(open.text.len())?)?
+                || old.get(end + close.text.len()..)? != new.get(end - open.text.len()..)?
+            {
+                return None;
+            }
+            close.text = before.source().view(old.get(end..end + close.text.len())?)?;
+            close.column = end - open.text.len();
+            close.old_column = end;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn with_separator(long: &str, short: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let extra = long.len().checked_sub(short.len() + range.len())?;
+    if extra == 0 { return None; }
+    let indent = long.len() - long.trim_start().len();
+    for start in [Some(range.start), range.start.checked_sub(extra)].into_iter().flatten() {
+        let end = start + range.len() + extra;
+        if start >= indent && long.get(..start) == short.get(..start)
+            && long.get(end..).is_some_and(|tail| Some(tail) == short.get(start..))
+            && long.get(start..range.start)?.trim().is_empty()
+            && long.get(range.end..end)?.trim().is_empty()
+        {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
 /// Spaces alone cannot anchor words inside a replacement phrase. Preserve
 /// any unchanged words, punctuation, and the surrounding quote boundaries.
 pub(in crate::matching) fn quoted_phrase(

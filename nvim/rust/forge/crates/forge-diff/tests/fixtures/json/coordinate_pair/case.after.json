@@ -1,0 +1,7 @@
+{
+  "transforms": [
+    ["translate", 12, 4],
+    ["scale", 3, 5],
+    ["translate", 2, 2]
+  ]
+}

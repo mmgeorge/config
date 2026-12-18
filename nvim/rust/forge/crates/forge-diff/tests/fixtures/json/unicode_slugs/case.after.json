@@ -1,0 +1,10 @@
+{
+  "locale": "pt-BR",
+  "pages": [
+    {
+      "id": "cafe",
+      "label": "Café da manhã",
+      "href": "/menus/cafe"
+    }
+  ]
+}

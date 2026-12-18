@@ -1,0 +1,9 @@
+---
+kind: Queue
+name: rapid
+retention: 4
+---
+kind: Queue
+name: overnight
+retention: 4
+durable: true

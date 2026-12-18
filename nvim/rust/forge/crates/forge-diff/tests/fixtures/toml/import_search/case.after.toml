@@ -1,0 +1,7 @@
+[loader]
+search = [
+    "./cache",
+    "./plugins",
+    "/usr/lib/gallery",
+    "./fallback",
+]

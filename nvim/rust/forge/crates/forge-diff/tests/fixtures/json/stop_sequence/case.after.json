@@ -1,0 +1,9 @@
+{
+  "route": "tram",
+  "stops": [
+    {"name": "Dock", "express": false},
+    {"name": "Library", "express": true},
+    {"name": "Museum", "express": false},
+    {"name": "Park", "express": false}
+  ]
+}

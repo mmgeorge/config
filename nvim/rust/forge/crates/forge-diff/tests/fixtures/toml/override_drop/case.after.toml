@@ -1,0 +1,7 @@
+[export]
+format = "png"
+scale = 2
+
+[workspace.export]
+format = "svg"
+transparent = true

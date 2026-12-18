@@ -1017,25 +1017,31 @@ impl SourceDiffProjection {
                 };
                 &collapsed
             };
+            let comparison = self.comparison.as_ref().expect("prepared semantic comparison");
+            let change = &comparison.change[section.node.change];
+            let original = change.before.map(|index| {
+                let declaration = &comparison.before.declaration[index];
+                declaration.start_line - 1..declaration.end_line
+            });
             let mut heading = presenter.declaration_signature(
                 BlockId(id.0.clone()),
                 signature,
-                &self.diff,
-                self.old_syntax.as_ref(),
-                self.new_syntax.as_ref(),
+                crate::presentation::SignatureContext {
+                    diff: &self.diff,
+                    syntax: match signature.origin.side {
+                        SourceSide::Old => self.old_syntax.as_ref(),
+                        SourceSide::New => self.new_syntax.as_ref(),
+                    },
+                    original: original.as_ref(),
+                    selection: self.selection.as_deref(),
+                    options: self.options,
+                    inline: self.inline_replacements,
+                },
             )?;
             heading.metadata.content_node = Some(id.clone());
-            let comparison = self
-                .comparison
-                .as_ref()
-                .expect("prepared semantic comparison");
-            let change = &comparison.change[section.node.change];
             heading.metadata.source_anchor = Some(SourceAnchor {
                 owner: navigation_scope.clone(),
-                before: change.before.map(|index| {
-                    let declaration = &comparison.before.declaration[index];
-                    declaration.start_line - 1..declaration.end_line
-                }),
+                before: original,
                 after: change.after.map(|index| {
                     let declaration = &comparison.after.declaration[index];
                     declaration.start_line - 1..declaration.end_line

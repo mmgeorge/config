@@ -1,0 +1,6 @@
+Wayfinding key
+Solid green      Walking route
+Dashed green     Seasonal walking route
+Dashed orange    Seasonal cycling route
+Solid orange     Cycling route
+Distances are shown in kilometres.

@@ -156,7 +156,7 @@ impl Case {
 
 impl Row {
     /// Reconstruct human-readable markup from the byte intervals in expected.diff.
-    fn markup(&self) -> String {
+    pub(super) fn markup(&self) -> String {
         let label = |line: Coordinate| line.map_or_else(|| "-".into(), |n| n.to_string());
         let mut result = format!("{} {} {}", label(self.old), label(self.new), self.kind);
         if self.text.is_empty() {

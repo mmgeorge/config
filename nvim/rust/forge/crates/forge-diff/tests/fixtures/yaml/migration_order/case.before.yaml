@@ -1,0 +1,9 @@
+steps:
+  - name: load
+    target: staging
+  - name: publish
+    target: public
+  - name: index
+    target: staging
+  - name: notify
+    target: subscribers

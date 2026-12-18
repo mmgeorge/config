@@ -1,0 +1,5 @@
+Pump station handover
+Tuesday
+Day shift     Harper    North intake
+Night shift   Rowan     South intake
+Report unstable readings to the duty engineer.

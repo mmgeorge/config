@@ -1,0 +1,10 @@
+pools:
+  baseline: &standard
+    slots: 4
+    queue: "shared"
+  import:
+    <<: *standard
+    queue: "shared"
+  export:
+    <<: *standard
+    slots: 8

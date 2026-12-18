@@ -9,14 +9,16 @@ use std::ops::Range;
 
 
 mod collection;
+mod statement;
 pub(crate) mod passes;
 pub(crate) mod rules;
 
 pub(crate) fn run(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result<(), ComparisonError> {
-    if context.roots().is_some() {
+    if let Some(roots) = context.roots() {
         passes::declarations(context, state)?;
         passes::statements(context, state)?;
         passes::expressions(context, state)?;
+        statement::resolve(context, state, roots)?;
     }
     passes::unresolved(context, state)
 }
@@ -633,10 +635,11 @@ fn project<'source>(
 ) -> Option<bool> {
     let reflow = (a.lines.len() == 1) != (b.lines.len() == 1);
     let mut input = InternedInput::default();
-    // A binary or conditional expression can still contain the original
-    // initializer. Isolate arguments only when two actual callees disagree.
+    // Distinct calls normally isolate their operands. When a simple target
+    // alone changes, the complete argument list can remain neutral.
     let same_call = a.initializer_call.is_none() || b.initializer_call.is_none()
-        || a.initializer_call == b.initializer_call;
+        || a.initializer_call == b.initializer_call
+        || statement::unchanged_arguments(a, b);
     let key = |token: &DiffToken<'source>, different_call: bool| {
         (
             token.kind,
@@ -723,7 +726,35 @@ fn project<'source>(
         {
             continue;
         }
-        if let ([old], [new]) = (deleted, &b.tokens[start..end])
+        let inserted = &b.tokens[start..end];
+        fn extent<'a>(source: &'a ParsedSource, tokens: &[DiffToken<'_>]) -> Option<&'a str> {
+            let first = tokens.first()?;
+            let last = tokens.last()?;
+            if first.row != last.row { return None; }
+            source.source_row(first.row)?.get(first.columns.start..last.columns.end)
+        }
+        if let (Some(old), Some(new)) = (deleted.first(), inserted.first())
+            && let (Some(original), Some(revised)) = (extent(before, deleted), extent(after, inserted))
+            && let Some(parts) = super::token::literal::quotation(original, revised)
+        {
+            let row = &mut rows[new.row - b.lines.start];
+            *remaining = remaining.checked_sub(parts.len())?;
+            for (left, right) in parts {
+                let column = new.columns.start + right.start;
+                if !left.is_empty() {
+                    row.inline.get_or_insert_default().push(InlineRemoval {
+                        column,
+                        old_line: Some(old.row),
+                        old_column: old.columns.start + left.start,
+                        text: before.source().view(original.get(left)?)?,
+                    });
+                } else {
+                    row.spans.push(column..new.columns.start + right.end);
+                }
+            }
+            continue;
+        }
+        if let ([old], [new]) = (deleted, inserted)
             && let Some((left, right)) = super::token::literal::single_edit(old.text, new.text)
         {
             *remaining = remaining.checked_sub(usize::from(!left.is_empty()) + usize::from(!right.is_empty()))?;

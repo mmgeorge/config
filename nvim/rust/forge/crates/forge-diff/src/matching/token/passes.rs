@@ -23,11 +23,20 @@ pub(crate) fn tokenize(context: &ComparisonContext<'_>, state: &mut ComparisonSt
         *replacement = emphasized_pairs(policy, Some(state.raw.source().old()), &old, &new, std::mem::take(&mut replacement.pairs));
         if let IntralineResult::Emphasis { old: before, new: after } = &mut replacement.emphasis {
             for pair in &replacement.pairs {
+                let parts = &mut replacement.removal[pair.new];
                 if let Some(range) = quoted_phrase(state.raw.source().old(), old[pair.old], new[pair.new],
-                    &mut replacement.removal[pair.new], &mut after[pair.new])
+                    parts, &mut after[pair.new])
                 {
                     before[pair.old].clear();
                     before[pair.old].push(range);
+                } else if parts.len() == 2 && after[pair.new].is_empty()
+                    && let Some([source, _]) = context.roots()
+                    && super::reflow::boundaries(source, hunk.old_lines.start + pair.old,
+                        old[pair.old], new[pair.new], parts, &mut after[pair.new]).is_some()
+                {
+                    before[pair.old] = parts.iter().map(|part| {
+                        part.old_column..part.old_column + part.text.len()
+                    }).collect();
                 }
             }
         }
@@ -58,9 +67,9 @@ pub(crate) fn align(context: &ComparisonContext<'_>, state: &mut ComparisonState
             let (removed, added) = rows.split_at_mut(old.len());
             for row in &*added {
                 if let Some(unit) = &row.structural {
-                    let a = unit.old.start - hunk.old_lines.start;
-                    let b = unit.new.start - hunk.new_lines.start;
                     if !unit.old.is_empty() && !unit.new.is_empty()
+                        && let Some(a) = unit.old.start.checked_sub(hunk.old_lines.start)
+                        && let Some(b) = unit.new.start.checked_sub(hunk.new_lines.start)
                         && a + unit.old.len() <= old.len() && b + unit.new.len() <= new.len() {
                         claims.push((old[a].start..old[a + unit.old.len() - 1].end,
                             new[b].start..new[b + unit.new.len() - 1].end, MatchKind::Structure));
@@ -102,8 +111,15 @@ pub(crate) fn align(context: &ComparisonContext<'_>, state: &mut ComparisonState
                     .and_then(|n| old.get(n))
                     && let Some(removed) = &mut row.inline
                 {
-                    quoted_phrase(state.raw.source().old(), &state.raw.source().old().text()[original.clone()], line,
-                        removed, &mut row.spans);
+                    let source = state.raw.source().old();
+                    let previous = &source.text()[original.clone()];
+                    quoted_phrase(source, previous, line, removed, &mut row.spans);
+                    if let Some([before, _]) = context.roots()
+                        && let Some(number) = row.counterpart
+                        && row.structural.as_ref().is_some_and(|unit| unit.old.len() == 1 && unit.new.len() == 1)
+                    {
+                        super::reflow::boundaries(before, number, previous, line, removed, &mut row.spans);
+                    }
                 }
                 refine_row(row, line, |old, new_name| {
                     introduced_receiver(&state.affected.units[1], &state.affected.indexes[1], revised,

@@ -152,7 +152,7 @@ pub(crate) fn source_pairs(
         ] {
             for (field, row) in fields.clone().enumerate() {
                 let Some((column, kind, end)) = named.field_value_start(row) else { continue };
-                let suffix = &names[field][column..];
+                let Some(suffix) = names.get(field).and_then(|name| name.get(column..)) else { continue };
                 for (value, other) in values.clone().enumerate() {
                     if originals[value].trim_start() != suffix { continue; }
                     let Some(other_end) = bare.bare_value_end(other, kind) else { continue };
@@ -382,7 +382,7 @@ pub(crate) fn compare_tokens(
     mut removal: Option<(&forge_syntax::source::SourceVersion, &mut Vec<InlineRemoval>)>,
 ) -> Result<(), FallbackReason> {
     token_edits(old, new, |mut range, mut revised| {
-        if let Some((a, b)) = crate::matching::token::literal::single_edit(&old[range.clone()], &new[revised.clone()]) {
+        if let Some((a, b)) = crate::matching::token::literal::grapheme_edit(&old[range.clone()], &new[revised.clone()]) {
             range = range.start + a.start..range.start + a.end;
             revised = revised.start + b.start..revised.start + b.end;
         }
@@ -458,17 +458,7 @@ pub(crate) fn token_edits<E>(
 // Keep identifiers and numbers whole. Operators, delimiters and spaces retain
 // character precision, including edits between otherwise identical words.
 fn token_offsets(text: &str) -> Vec<usize> {
-    let mut offsets = Vec::new();
-    let mut in_word = false;
-    for (index, character) in text.char_indices() {
-        let word = character.is_alphanumeric() || character == '_';
-        if !word || !in_word {
-            offsets.push(index);
-        }
-        in_word = word;
-    }
-    offsets.push(text.len());
-    offsets
+    crate::matching::token::literal::offsets(text)
 }
 
 #[cfg(test)]

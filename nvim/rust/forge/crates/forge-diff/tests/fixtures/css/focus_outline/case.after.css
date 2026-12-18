@@ -1,0 +1,10 @@
+.toolbar button:hover {
+  background: var(--wash);
+}
+.toolbar button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+.toolbar button:disabled {
+  opacity: .4;
+}

@@ -1,0 +1,9 @@
+.tray {
+  display: flex;
+}
+.tray .busy {
+  cursor: progress;
+}
+.tray .badge {
+  margin-inline-start: auto;
+}

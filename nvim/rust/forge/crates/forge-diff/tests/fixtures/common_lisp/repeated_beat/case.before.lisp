@@ -1,0 +1,6 @@
+(defun opening-beats (drum)
+  (funcall drum :accent)
+  (funcall drum :tap)
+  (funcall drum :tap)
+  (funcall drum :rest)
+  (funcall drum :accent))

@@ -1,0 +1,7 @@
+[[release]]
+name = "stable"
+mirror = "https://files.example.org/packages"
+
+[[release]]
+name = "preview"
+mirror = "https://files.example.org/packages"

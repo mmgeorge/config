@@ -196,6 +196,15 @@ pub struct DiffPresenter {
     hide_delimiter_changes: bool,
 }
 
+pub(crate) struct SignatureContext<'a> {
+    pub diff: &'a forge_diff::cache::AnalysisHandle,
+    pub syntax: Option<&'a HighlightedSource>,
+    pub original: Option<&'a std::ops::Range<usize>>,
+    pub selection: Option<&'a crate::source_filter::EditSelection>,
+    pub options: crate::view::DiffViewOptions,
+    pub inline: bool,
+}
+
 impl DiffPresenter {
     /// Attach a declaration fold without changing source text or consumer action targets.
     ///
@@ -325,18 +334,13 @@ impl DiffPresenter {
     ///
     /// Body-only revisions add no token emphasis. Missing syntax retains usable text.
     /// Foreign syntax returns a contract error before producing a block.
-    pub fn declaration_signature(
+    pub(crate) fn declaration_signature(
         &self,
         id: BlockId,
         signature: &crate::source_view::DeclarationSignature,
-        diff: &forge_diff::RawDiff,
-        old: Option<&HighlightedSource>,
-        new: Option<&HighlightedSource>,
+        context: SignatureContext<'_>,
     ) -> Result<BufferBlock, ContractError> {
-        let syntax = match signature.origin.side {
-            forge_syntax::source::SourceSide::Old => old,
-            forge_syntax::source::SourceSide::New => new,
-        };
+        let SignatureContext { diff, syntax, original, selection, options, inline } = context;
         if syntax.is_some_and(|syntax| syntax.source_identity() != signature.source_identity) {
             return Err(ContractError(
                 "declaration signature syntax belongs to another source",
@@ -363,15 +367,26 @@ impl DiffPresenter {
                     h.new_lines.clone()
                 }
             };
-            let changed = diff
-                .hunks()
-                .get(
-                    diff.hunks()
-                        .partition_point(|h| range(h).end <= source_line),
-                )
-                .is_some_and(|h| range(h).contains(&source_line));
+            let index = diff.hunks().partition_point(|h| range(h).end <= source_line);
+            let changed = diff.hunks().get(index).is_some_and(|h| range(h).contains(&source_line));
+            let visible = selection.is_none_or(|edits| edits.admits(signature.origin.side, source_line));
+            // A collapsed signature can synthesize a suffix or omit part of a
+            // line. Only original, complete rows can reuse source byte offsets.
+            let pair = if changed && !old_side
+                && let Some(extent) = original
+                && syntax.and_then(|s| s.source_row(source_line)) == Some(text)
+            {
+                signature_pair(diff, index, source_line, options).filter(|pair| {
+                    extent.contains(&pair.old)
+                        && (!marker || signature.old_line == Some(pair.old + 1))
+                })
+            } else { None };
             let change = if marker {
                 signature.change
+            } else if !visible {
+                RowChange::Context
+            } else if pair.is_some() {
+                RowChange::Modified
             } else if changed && old_side {
                 RowChange::Removed
             } else if changed {
@@ -381,6 +396,8 @@ impl DiffPresenter {
             };
             let lines = if marker {
                 [signature.old_line, signature.new_line]
+            } else if let Some(pair) = &pair {
+                [Some(pair.old + 1), Some(source_line + 1)]
             } else if old_side {
                 [
                     Some(source_line + 1),
@@ -399,6 +416,10 @@ impl DiffPresenter {
                 summary_columns(change, lines, 3),
                 self.options.indent,
             )?;
+            if inline && visible && let Some(pair) = pair {
+                crate::projection::append_inline(&mut block.metadata, row, text,
+                    pair.removed, pair.added, RowChange::Added.style().3, false)?;
+            }
             if let Some(syntax) = syntax {
                 crate::projection::append_syntax_fragment(
                     &mut block.metadata,
@@ -589,6 +610,45 @@ pub fn counts<'row>(rows: impl IntoIterator<Item = &'row DisplayRow>) -> (u64, u
             RowKind::Removed => (added, removed + 1),
             RowKind::Context => (added, removed),
         })
+}
+
+struct SignaturePair<'a> {
+    old: usize,
+    removed: &'a [forge_diff::InlineRemoval],
+    added: &'a [std::ops::Range<usize>],
+}
+
+/// Read the engine's accepted row pair. Never infer a partner from a
+/// replacement hunk's position or reuse a cross-line expression as a field.
+fn signature_pair(
+    diff: &forge_diff::cache::AnalysisHandle,
+    index: usize,
+    line: usize,
+    options: crate::view::DiffViewOptions,
+) -> Option<SignaturePair<'_>> {
+    let hunk = diff.hunks().get(index)?;
+    let offset = line.checked_sub(hunk.new_lines.start)?;
+    let hide_renames = options.hide_rename_references && options.visibility == forge_diff::DiffVisibility::All;
+    if options.tree_sitter_diff
+        && let Some(rows) = diff.structural_rows(index, hide_renames)
+    {
+        let row = rows.get(hunk.old_lines.len() + offset)?;
+        let old = row.counterpart?;
+        let removed = row.inline.as_deref()?;
+        if removed.iter().any(|part| part.old_line.is_some_and(|source| source != old)) {
+            return None;
+        }
+        return Some(SignaturePair { old, removed, added: &row.spans });
+    }
+    let replacement = diff.replacement(index)?;
+    let pair = replacement.pairs.iter().find(|pair| pair.new == offset)?;
+    let old = hunk.old_lines.start + pair.old;
+    match &replacement.emphasis {
+        forge_diff::IntralineResult::Emphasis { new, .. } => Some(SignaturePair {
+            old, removed: replacement.removal.get(offset)?, added: new.get(offset)?,
+        }),
+        forge_diff::IntralineResult::LineStyle(_) => Some(SignaturePair { old, removed: &[], added: &[] }),
+    }
 }
 
 pub(crate) fn summary_columns(

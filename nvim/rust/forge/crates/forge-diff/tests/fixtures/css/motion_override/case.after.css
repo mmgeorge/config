@@ -1,0 +1,9 @@
+.meter {
+  transition: transform .4s;
+  transform: translateX(var(--fill));
+}
+@media (prefers-reduced-motion: reduce) {
+  .meter {
+    transition: none;
+  }
+}

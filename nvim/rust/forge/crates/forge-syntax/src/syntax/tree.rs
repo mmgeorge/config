@@ -34,6 +34,11 @@ pub struct ParsedSource {
 }
 
 impl ParsedSource {
+    /// Includes both unexpected text and missing tokens inserted by parser recovery.
+    pub fn has_errors(&self) -> bool {
+        self.root_node().has_error()
+    }
+
     /// Query semantic units once per successful full-document analysis.
     pub fn units(
         &self,

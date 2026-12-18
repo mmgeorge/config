@@ -1,0 +1,4 @@
+[directories]
+source = 'C:\archive\incoming'
+target = 'C:\archive\outbox'
+backup = "C:\\archive\\outbox"

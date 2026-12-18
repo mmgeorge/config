@@ -1,0 +1,5 @@
+[maintenance]
+zone = "local"
+start = 2026-05-04T21:15:00+02:00
+end = 2026-05-04T22:15:00+02:00
+repeat = false

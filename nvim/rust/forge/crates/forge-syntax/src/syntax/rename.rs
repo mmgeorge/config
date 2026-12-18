@@ -48,8 +48,8 @@ impl RenameReferences {
         let profile = LanguageSpec::of(before.language()).and_then(|spec| spec.rename_profile);
         let Some(profile) = profile.filter(|_| {
             before.language() == after.language()
-                && !before.root_node().has_error()
-                && !after.root_node().has_error()
+                && !before.has_errors()
+                && !after.has_errors()
         }) else {
             timer.finish(Outcome::Fallback, 0, 0);
             return Ok(Self::default());

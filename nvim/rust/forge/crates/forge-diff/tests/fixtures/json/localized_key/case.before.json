@@ -1,0 +1,7 @@
+{
+  "templates": {
+    "header": "Hello, {name}",
+    "footer": "From {footer}"
+  },
+  "parameters": ["name", "footer"]
+}

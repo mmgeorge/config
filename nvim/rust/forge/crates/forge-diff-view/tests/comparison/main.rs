@@ -1,15 +1,48 @@
 //! Exercise complete documents through the same engine and source projection as Status.
 
+mod bash;
+mod c;
+mod cases;
+mod common_lisp;
 mod continuity;
+mod cpp;
+mod csharp;
+mod css;
+mod cue;
+mod dart;
 mod fixture;
+mod glsl;
+mod go;
+mod hlsl;
+mod html;
 mod inline;
+mod java;
+mod javascript;
+mod json;
+mod jsx;
+mod kotlin;
+mod lua;
 mod markdown;
 mod movement;
+mod nushell;
 mod ownership;
+mod powershell;
+mod python;
+mod r;
+mod recovery;
 mod rust;
+mod slang;
+mod sql;
+mod swift;
 mod text;
+mod toml;
 mod transfers;
+mod tsx;
 mod typescript;
+mod vue;
+mod wgsl;
+mod yaml;
+mod zsh;
 
 use std::sync::{Arc, Mutex};
 

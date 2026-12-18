@@ -1,0 +1,6 @@
+(defun cap-readings (samples limit)
+  (let ((normalize (lambda (limit)
+                     (max 0 limit))))
+    (mapcar (lambda (sample)
+              (min limit (funcall normalize sample)))
+            samples)))

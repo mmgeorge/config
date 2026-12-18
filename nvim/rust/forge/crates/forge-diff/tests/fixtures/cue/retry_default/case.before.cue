@@ -1,0 +1,8 @@
+package workers
+
+#Policy: {
+    attempts: int & >=1 & <=9
+    attempts: *3 | int
+}
+delivery: #Policy
+preview: #Policy & {attempts: 3}

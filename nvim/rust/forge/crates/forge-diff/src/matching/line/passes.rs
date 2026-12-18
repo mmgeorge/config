@@ -10,23 +10,45 @@ pub(crate) fn resolve(old: &[&str], new: &[&str], profile: &Profile) -> Vec<Line
     // one-to-one gap between established neighbors, never a competing row.
     let mut previous = (0, 0);
     let mut extra = Vec::new();
+    let mut prior = None;
     for (a, b) in pairs.iter().map(|pair| (pair.old, pair.new))
         .chain(std::iter::once((old.len(), new.len())))
     {
         let (i, j) = previous;
         if a == i + 1 && b == j + 1
             && line_matching::unique(&before, i) && line_matching::unique(&after, j)
-            && super::rules::isolated_substitution(&before[i], &after[j])
+            && scores[i * after.len()..(i + 1) * after.len()].iter().all(|&score| score == 0)
+            && scores.iter().skip(j).step_by(after.len()).all(|&score| score == 0)
+            && (before[i].subject == after[j].subject
+                || unique_field(&before, i) && unique_field(&after, j))
+            && super::rules::isolated_substitution(&before[i], &after[j], [
+                prior, before.get(a).zip(after.get(b)),
+            ])
         {
             extra.push(LinePair { old: i, new: j });
         }
         previous = (a + 1, b + 1);
+        prior = before.get(a).zip(after.get(b));
     }
     if !extra.is_empty() {
         pairs.extend(extra);
         pairs.sort_unstable_by_key(|pair| pair.old);
     }
     pairs
+}
+
+/// Reject an inferred key change when another field shares its key or payload.
+fn unique_field(lines: &[Line<'_>], index: usize) -> bool {
+    let field = &lines[index];
+    if !matches!(field.subject, Some(line_matching::Subject::Key(_))) { return true; }
+    fn payload(text: &str) -> Option<&str> {
+        text.split_once(':').map(|(_, value)| value.trim().trim_end_matches(','))
+    }
+    let value = payload(field.content);
+    !lines.iter().enumerate().any(|(other, line)| {
+        index != other && matches!(line.subject, Some(line_matching::Subject::Key(_)))
+            && (field.subject == line.subject || payload(line.content) == value)
+    })
 }
 
 fn features<'a>(old: &[&'a str], new: &[&'a str], profile: &Profile) -> (Vec<Line<'a>>, Vec<Line<'a>>, usize) {

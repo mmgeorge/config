@@ -1,0 +1,10 @@
+{
+  "group": {
+    "name": "field",
+    "public": false,
+    "assets": {
+      "public": true,
+      "writable": false
+    }
+  }
+}

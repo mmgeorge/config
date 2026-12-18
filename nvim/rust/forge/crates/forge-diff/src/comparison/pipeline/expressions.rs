@@ -252,16 +252,18 @@ fn sum_terms<'a>(
     let first = units.partition_point(|unit| unit.bytes.start < start);
     let index = (first..units.len()).take_while(|&i| units[i].bytes.start < end)
         .find(|&i| units[i].kind == Kind::Return && units[i].bytes.end == end)?;
-    let mut operands = units[index + 1..units[index].subtree_end].iter()
+    let mut operands = units.get(index + 1..units[index].subtree_end)?.iter()
         .filter(|unit| unit.kind == Kind::Identifier);
-    let mut previous = operands.next()?.bytes.end - start;
-    let head = &line[..previous];
+    let mut previous = operands.next()?.bytes.end.checked_sub(start)?;
+    let head = line.get(..previous)?;
     let mut terms = Vec::new();
     for operand in operands {
-        let operator = &line[previous..operand.bytes.start - start];
+        // A qualified name and its components may all be identifiers.
+        // Overlapping ranges are not independent operands of a flat sum.
+        let operator = line.get(previous..operand.bytes.start.checked_sub(start)?)?;
         if !matches!(operator.trim(), "+" | "-") { return None }
-        let next = operand.bytes.end - start;
-        terms.push(&line[previous..next]);
+        let next = operand.bytes.end.checked_sub(start)?;
+        terms.push(line.get(previous..next)?);
         previous = next;
     }
     (previous == line.len()).then_some((head, terms))

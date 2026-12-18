@@ -1,0 +1,6 @@
+.reader {
+  font-family: var(--body-face, system-ui);
+  font-size: var(--body-size);
+  line-height: 1.5;
+}
+.reader code { font-family: monospace; }

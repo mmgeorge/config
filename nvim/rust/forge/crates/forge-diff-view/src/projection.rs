@@ -663,23 +663,6 @@ pub fn append_display_row(
     if quiet {
         return Ok(());
     }
-    for removed in display.comparison.inline.iter().flatten() {
-        if muted.is_some() && removed.text.trim().is_empty() {
-            continue;
-        }
-        metadata.gutter.push(Gutter {
-            placement: Default::default(),
-            position: TextPosition {
-                row,
-                column: removed.column,
-            },
-            chunk: vec![TextChunk {
-                text: removed.text.as_str().to_owned(),
-                capture: "ForgeInlineRemovedText".into(),
-            }],
-            priority: 101,
-        });
-    }
     let standalone = muted.is_some() && category != RowChange::Modified;
     let emphasis = if standalone {
         match category {
@@ -695,11 +678,41 @@ pub fn append_display_row(
     } else {
         display.comparison.spans.as_slice()
     };
+    append_inline(metadata, row, &display.text, display.comparison.inline.as_deref().unwrap_or_default(),
+        spans, emphasis, muted.is_some())
+}
+
+pub(crate) fn append_inline(
+    metadata: &mut BlockMetadata,
+    row: usize,
+    text: &str,
+    removals: &[forge_diff::InlineRemoval],
+    spans: &[std::ops::Range<usize>],
+    emphasis: &str,
+    muted: bool,
+) -> Result<(), ContractError> {
+    for removed in removals {
+        if muted && removed.text.trim().is_empty() {
+            continue;
+        }
+        metadata.gutter.push(Gutter {
+            placement: Default::default(),
+            position: TextPosition {
+                row,
+                column: removed.column,
+            },
+            chunk: vec![TextChunk {
+                text: removed.text.as_str().to_owned(),
+                capture: "ForgeInlineRemovedText".into(),
+            }],
+            priority: 101,
+        });
+    }
     for range in spans {
         if range.start >= range.end
-            || range.end > display.text.len()
-            || !display.text.is_char_boundary(range.start)
-            || !display.text.is_char_boundary(range.end)
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
         {
             return Err(ContractError(
                 "diff emphasis is outside source byte boundaries",
@@ -715,9 +728,9 @@ pub fn append_display_row(
                 priority: 200,
             })
         };
-        if muted.is_some() {
+        if muted {
             // Bound extra marks on pathological lines using the existing span budget.
-            let text = &display.text[range.clone()];
+            let text = &text[range.clone()];
             let limit = forge_diff::LineComparison::SPAN_LIMIT;
             if text.split_whitespace().nth(limit).is_some() {
                 highlight(

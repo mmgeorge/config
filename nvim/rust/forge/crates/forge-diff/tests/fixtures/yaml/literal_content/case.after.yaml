@@ -1,0 +1,6 @@
+example: |
+  source: inland
+  destination: south
+actual:
+  source: inland
+  destination: north

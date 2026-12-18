@@ -1,0 +1,8 @@
+backend: &primary
+  host: storage.example.org
+  port: 443
+targets:
+  - name: uploads
+    endpoint: *primary
+  - name: reports
+    endpoint: *primary

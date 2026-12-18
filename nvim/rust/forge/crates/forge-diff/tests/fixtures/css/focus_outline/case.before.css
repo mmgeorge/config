@@ -1,0 +1,6 @@
+.toolbar button:hover {
+  background: var(--wash);
+}
+.toolbar button:disabled {
+  opacity: .4;
+}

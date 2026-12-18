@@ -1,0 +1,10 @@
+defaults: &service
+  replicas: 2
+  drain: true
+green:
+  <<: *service
+  image: lime
+blue:
+  <<: *service
+  replicas: 3
+  image: sky

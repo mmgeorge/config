@@ -1,0 +1,7 @@
+[output."print.dark"]
+paper = "matte"
+dpi = 600
+
+[output.print.dark]
+paper = "matte"
+dpi = 300

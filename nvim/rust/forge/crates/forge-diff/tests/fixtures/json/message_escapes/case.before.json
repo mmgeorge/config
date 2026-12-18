@@ -1,0 +1,7 @@
+{
+  "labels": {
+    "brief": "Set \"A\"\nReady",
+    "verbose": "Set \"A\"\nReady for pickup"
+  },
+  "separator": "\\n"
+}

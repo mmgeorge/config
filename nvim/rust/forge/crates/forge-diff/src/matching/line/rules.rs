@@ -1,5 +1,6 @@
-use crate::line_matching::{Line, Subject};
+use crate::line_matching::{Line, Subject, runs, same_delimited_operands};
 use crate::matching::{Decision, MatchingRule, score};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) enum Rule {
     RecordIdentity,
@@ -57,12 +58,52 @@ pub(crate) fn evaluate(before: &Line<'_>, after: &Line<'_>) -> usize {
 }
 
 /// Preserve an unchanged field key or a single identifier's surrounding syntax.
-pub(super) fn isolated_substitution(a: &Line<'_>, b: &Line<'_>) -> bool {
+pub(super) fn isolated_substitution(
+    a: &Line<'_>,
+    b: &Line<'_>,
+    neighbors: [Option<(&Line<'_>, &Line<'_>)>; 2],
+) -> bool {
+    let left = a.content;
+    let right = b.content;
+    if left.is_empty() || right.is_empty() || left == right { return false; }
+    let repeated_edit = || {
+        let Some(change) = word_change(left, right) else { return false };
+        neighbors.into_iter().flatten().any(|(old, new)| {
+            word_change(old.content, new.content) == Some(change)
+        })
+    };
     match (a.subject, b.subject) {
         (Some(Subject::Record(..)), _) | (_, Some(Subject::Record(..))) => return false,
-        (Some(Subject::Key(left)), Some(Subject::Key(right))) => return left == right,
+        (Some(Subject::Key(x)), Some(Subject::Key(y))) => {
+            if x == y { return true; }
+            // A shared scalar default alone cannot identify a field. Require a
+            // retained qualified name or a complete multiword payload.
+            let Some((_, value)) = left.split_once(':') else { return false };
+            if !right.split_once(':').is_some_and(|(_, other)| value == other)
+                || word_change(left, right).is_none() {
+                return false;
+            }
+            let qualified = x.rsplit_once('.').zip(y.rsplit_once('.'))
+                .is_some_and(|((root, _), (name, _))| !root.is_empty() && name == root);
+            let value = value.trim().trim_end_matches(',');
+            let quoted = value.strip_prefix('"').and_then(|body| body.strip_suffix('"'))
+                .is_some_and(|text| !text.trim().is_empty());
+            return qualified && quoted || runs(value).filter(|word| word.starts_with(char::is_alphabetic))
+                .nth(1).is_some();
+        }
+        (Some(Subject::Key(name)), None) => return retained_field(left, right, name),
+        (None, Some(Subject::Key(name))) => return retained_field(right, left, name),
         (Some(Subject::Key(_)), _) | (_, Some(Subject::Key(_))) => return false,
+        (Some(Subject::Call(_)), _) | (_, Some(Subject::Call(_))) => return false,
+        (Some(Subject::Binding(_) | Subject::Declaration(_)),
+            Some(Subject::Binding(_) | Subject::Declaration(_))) if a.subject != b.subject => {
+            if repeated_edit() { return true; }
+        }
         _ => {}
+    }
+    if a.subject.is_none() && b.subject.is_none()
+        && (repeated_edit() || local_edit(left, right)) {
+        return true;
     }
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut start = a.content.bytes().zip(b.content.bytes()).take_while(|(x, y)| x == y).count();
@@ -80,8 +121,71 @@ pub(super) fn isolated_substitution(a: &Line<'_>, b: &Line<'_>) -> bool {
     let assignment = !prefix.is_empty() && suffix.starts_with('=') && !suffix.starts_with("==")
         || suffix.strip_prefix('+').is_some_and(|rest| rest.starts_with('=') && rest.contains(word));
     marked_text || assignment
+        || prefix.contains(word) && suffix.contains(word) && prefix.ends_with('{') && suffix.starts_with('}')
         || prefix.ends_with('.') && suffix.starts_with('(') && suffix.contains(word)
         || suffix == ";" && prefix.chars().all(word) && !prefix.is_empty()
+}
+
+/// Require one consistent identifier substitution with all separators retained.
+fn word_change<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
+    let mut remaining = runs(new);
+    let mut change = None;
+    let mut anchor = false;
+    for left in runs(old) {
+        let right = remaining.next()?;
+        if left == right {
+            anchor |= left.chars().any(char::is_alphabetic);
+        } else if left.starts_with(char::is_alphabetic) && right.starts_with(char::is_alphabetic)
+            && change.is_none_or(|pair| pair == (left, right)) {
+            change = Some((left, right));
+        } else {
+            return None;
+        }
+    }
+    if anchor && remaining.next().is_none() { change } else { None }
+}
+
+/// Keep a field whose modifier, annotation or shorthand changes around the same key.
+fn retained_field(field: &str, other: &str, name: &str) -> bool {
+    let Some(tail) = field.strip_prefix(name) else { return false };
+    if let Some(prefix) = other.strip_suffix(field) {
+        return prefix.starts_with(|c: char| c.is_ascii_punctuation())
+            && prefix.ends_with(char::is_whitespace) && prefix.contains('(')
+            && prefix.trim_end().ends_with(')');
+    }
+    let Some(rest) = other.strip_prefix(name) else { return false };
+    if rest == "," && tail.ends_with(',') {
+        let value = tail.trim_start_matches(':').trim_end_matches(',').trim();
+        return !value.is_empty() && value.chars().all(|c| c.is_alphanumeric() || c == '_');
+    }
+    rest.strip_suffix(tail).is_some_and(|modifier| modifier.len() == 1
+        && modifier.starts_with(|c: char| c.is_ascii_punctuation() && !matches!(c, '_' | ':')))
+}
+
+/// Use an unchanged label and delimiters for short numeric or typographic edits.
+fn local_edit(old: &str, new: &str) -> bool {
+    let prefix: usize = old.graphemes(true).zip(new.graphemes(true))
+        .take_while(|(a, b)| a == b).map(|(a, _)| a.len()).sum();
+    let suffix: usize = old[prefix..].graphemes(true).rev().zip(new[prefix..].graphemes(true).rev())
+        .take_while(|(a, b)| a == b).map(|(a, _)| a.len()).sum();
+    let a = &old[prefix..old.len() - suffix];
+    let b = &new[prefix..new.len() - suffix];
+    let head = &old[..prefix];
+    let tail = &old[old.len() - suffix..];
+    let anchor = head.chars().chain(tail.chars()).any(char::is_alphabetic);
+    if anchor && same_delimited_operands(old, new) { return true; }
+    if matches!(head, "<" | "</") && tail == ">" && (a.is_empty() || b.is_empty()) {
+        return a.chars().chain(b.chars()).all(char::is_alphanumeric);
+    }
+    if matches!((a, b), ("'", "\"") | ("\"", "'")) {
+        return !head.trim().is_empty() || !tail.trim().is_empty();
+    }
+    if !anchor || head.is_empty() || tail.is_empty() { return false; }
+    if a.is_empty() || b.is_empty() {
+        return a.len() + b.len() == 1
+            && a.chars().chain(b.chars()).all(|c| c.is_ascii_punctuation() && c != '_');
+    }
+    (!a.is_ascii() || !b.is_ascii()) && a.graphemes(true).count() == 1 && b.graphemes(true).count() == 1
 }
 
 /// A property retaining a quoted phrase can replace the rest of the message.
