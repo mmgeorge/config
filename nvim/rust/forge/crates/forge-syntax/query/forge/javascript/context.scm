@@ -1,3 +1,7 @@
+[(comment) (decorator)] @context.leading
+
+(formal_parameters) @context.parameters
+
 (function_declaration
   name: (identifier) @scope.name) @scope
 

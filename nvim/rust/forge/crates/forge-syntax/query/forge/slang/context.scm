@@ -1,3 +1,5 @@
+(comment) @context.leading
+
 ; Slang/HLSL function names are in declarator chain:
 ; function_definition -> declarator (function_declarator) -> declarator (identifier)
 (function_definition

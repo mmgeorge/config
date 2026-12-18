@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use super::{HighlightedSource, SyntaxFamily, SyntaxRange};
 use tree_sitter::{Node, Point};
@@ -14,6 +15,76 @@ pub struct HunkContext {
 }
 
 impl HighlightedSource {
+    /// Find the rows following a standalone annotation through its owner's header.
+    /// A leading sibling can precede every named scope in the file.
+    pub fn forward_context(&self, row: usize) -> Option<Range<usize>> {
+        let anchor = self.captures_intersecting_rows(row, row + 1).find(|capture| {
+            capture.family == SyntaxFamily::Context
+                && capture.name.as_ref() == "context.leading"
+                && final_row(capture.range) >= row
+        })?;
+        let root = if anchor.tree == 0 {
+            self.root_node()
+        } else {
+            self.highlights.tree.get(anchor.tree - 1)?.root_node()
+        };
+        let mut node = root.named_descendant_for_byte_range(
+            anchor.range.start_byte, anchor.range.end_byte,
+        )?;
+        let start = node.start_position();
+        let indent = self.source_row(start.row)?.get(..start.column)?;
+        if !indent.trim().is_empty() {
+            return None;
+        }
+
+        // Walk direct siblings only. A closing delimiter cannot own a comment.
+        loop {
+            let next = node.next_sibling().or_else(|| {
+                let parent = node.parent()?;
+                self.captures_intersecting_rows(start.row, start.row + 1)
+                    .any(|capture| {
+                        capture.family == SyntaxFamily::Context
+                            && capture.tree == anchor.tree
+                            && capture.name.as_ref() == "context.wrapper"
+                            && capture.range.start_byte == parent.start_byte()
+                            && capture.range.end_byte == parent.end_byte()
+                    })
+                    .then(|| parent.next_sibling())?
+            })?;
+            let end = node.end_position();
+            let position = next.start_position();
+            if node.has_error() || next.has_error() || next.is_missing()
+                || position.row != end.row + usize::from(end.column != 0)
+                || self.source_row(position.row)?.get(..position.column)? != indent
+            {
+                return None;
+            }
+            let captures = || self.captures_intersecting_rows(position.row, position.row + 1)
+                .filter(|capture| capture.family == SyntaxFamily::Context && capture.tree == anchor.tree);
+            if captures().any(|capture| {
+                capture.name.as_ref() == "context.leading"
+                    && capture.range.start_byte == next.start_byte()
+                    && capture.range.end_byte == next.end_byte()
+            }) {
+                node = next;
+                continue;
+            }
+            // Some grammars place decorators inside the declaration before its keyword.
+            if !next.is_named() && !captures().any(|capture| {
+                matches!(capture.name.as_ref(), "scope" | "context.wrapper")
+                    && Some(capture.range.start_byte) == next.parent().map(|parent| parent.start_byte())
+                    && capture.range.start.row <= start.row
+            }) {
+                return None;
+            }
+            let last = captures()
+                .find(|capture| capture.name.as_ref() == "context.parameters"
+                    && capture.range.start.row == position.row)
+                .map_or(position.row, |capture| final_row(capture.range));
+            return Some(row + 1..last + 1);
+        }
+    }
+
     /// Finds parent boundaries and nearby siblings in the same parsed source used for highlights.
     /// Display grouping can use scope relationships without changing raw edit identities.
     pub fn hunk_context(&self, row: usize) -> Option<HunkContext> {

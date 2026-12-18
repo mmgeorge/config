@@ -22,6 +22,10 @@ Source views highlight renamed references by default. When a reader enables **Hi
 
 Saved comparisons use captured sources when they agree with the recorded patch. If that evidence is incomplete or inconsistent, the view preserves the patch's original rows and coordinates. This keeps historical comparisons independent of later worktree changes.
 
+In structural context mode, an edit to a standalone comment, attribute or decorator can also show the following declaration or statement. Language queries mark these nodes with `@context.leading`. Forge follows adjacent siblings at the same indentation, stops at a blank line and includes the target's opening row. `@context.parameters` extends that row through multiline parameters. `@context.wrapper` identifies a modifier list that groups annotations inside a declaration.
+
+Only visible edits request context. Forward rows share the same unchanged source coordinates as enclosing context, so a declaration requested by both an attribute edit and a body edit appears once. Forward rows do not establish a new enclosing scope or trigger another search.
+
 ## Compact rows
 
 The display groups nearby changes and keeps enough surrounding structure to show their owners. In a combined replacement the revised text forms the row. Removed fragments appear at their corresponding positions with strikethrough. Added spans carry separate emphasis. The row retains both source coordinates even when the two sides belong to different raw edits.
