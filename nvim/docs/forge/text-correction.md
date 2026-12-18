@@ -31,7 +31,9 @@ Forge bundles Harper's expanded vocabulary with the host, so this protection wor
 
 Forge keeps the initial lowercase letter in names like `testWriter`, even at the start of a sentence. In prose, typing `Check tesstWriter` followed by a space produces `Check testWriter` and the space. Forge checks the whole name and each part against your dictionaries. It leaves the name alone if more than one part is unknown or the correction is ambiguous. Backspace restores the whole name as typed.
 
-For unknown spellings, the scorer compares similar dictionary words using adjacent-word frequencies. It does not analyze sentence structure and cannot use words you have not typed yet. Grammar diagnostics and corrections remain available through Harper's explicit code actions when Harper identifies an issue; they do not trigger automatic replacements.
+For unknown spellings, the scorer compares similar words using adjacent-word frequencies and edit distance. Candidates in the programming dictionary, personal dictionary, `terminology`, or `project_terms` receive the same bonus. A one-edit match gets twice the bonus of a two-edit match. Listing a word in multiple dictionaries does not increase the bonus.
+
+The scorer does not analyze sentence structure and cannot use words you have not typed yet. Harper offers grammar corrections through explicit code actions, not automatic replacements.
 
 ## Typing and rejection
 

@@ -1,5 +1,6 @@
 {
-  "revision": "en-US-bigram-7",
+  "revision": "en-US-bigram-8",
+  "dictionary_bonus": "Add 2.5 divided by edit distance to the log score of replacement candidates in the merged terminology.",
   "upstream_revision": "62131c2ca5bfd7fe8432e28b17b24dd98d959ee0",
   "assets": [
     {
