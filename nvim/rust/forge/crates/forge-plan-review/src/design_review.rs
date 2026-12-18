@@ -1099,14 +1099,13 @@ fn rows(
                     }
                 }
                 let Some(coordinate) = row.new_coordinate().or_else(|| row.old_coordinate()) else {
-                    let metadata = presenter
-                        .rows(id, std::slice::from_ref(row), &hunk.group, None, None)?
-                        .metadata;
-                    block.push(BufferBlock {
-                        id: BlockId(format!("{hunk_id}:row:{row_index}")),
-                        text: BufferText::from_rows([row.text.as_str()])?,
-                        metadata,
-                    });
+                    block.push(presenter.rows(
+                        id,
+                        std::slice::from_ref(row),
+                        &hunk.group,
+                        None,
+                        None,
+                    )?);
                     continue;
                 };
                 let (side, source_path) = match coordinate.side {
@@ -1159,7 +1158,7 @@ fn rows(
                         .replace_range(behavior.column..behavior.column + prefix_width, "");
                 }
                 let baseline = signature_replacements.get(&(coordinate.side, line));
-                let mut metadata = if let Some(old) = baseline.filter(|_| side == "proposed") {
+                let change = if let Some(old) = baseline.filter(|_| side == "proposed") {
                     let old_path = file
                         .old_path
                         .as_ref()
@@ -1179,9 +1178,9 @@ fn rows(
                         paired_signature_row(&old, display)
                             .context("signature pair lacks coordinates")?,
                     );
-                    presenter.row(id, &display, &hunk.group, change)?
+                    Some(change)
                 } else if let Some(change_line) = change_line {
-                    let change = match (row.kind(), change_line.kind) {
+                    Some(match (row.kind(), change_line.kind) {
                         (RowKind::Removed, _) | (_, AlgorithmDiffLineKind::Removed) => {
                             RowChange::Removed
                         }
@@ -1195,12 +1194,24 @@ fn rows(
                             | AlgorithmDiffLineKind::Blank
                             | AlgorithmDiffLineKind::Invalid,
                         ) => RowChange::Context,
-                    };
+                    })
+                } else {
+                    None
+                };
+                if let Some(replacement) = visibility
+                    .get(&(source_path.clone(), side.into()))
+                    .filter(|_| !walkthrough_reveal)
+                    .and_then(|visibility| visibility.replacement.get(&line))
+                    .filter(|replacement| **replacement != display.text)
+                {
+                    apply_visibility_replacement(display.to_mut(), replacement);
+                }
+                let mut projected = if let Some(change) = change {
                     presenter.row(id, &display, &hunk.group, change)?
                 } else {
                     presenter.rows(id, std::slice::from_ref(&display), &hunk.group, None, None)?
-                }
-                .metadata;
+                };
+                let metadata = &mut projected.metadata;
                 // Preserve saved comment positions on rows omitted from the inspection view.
                 let scaffold = inspection
                     && syntax_row.is_none()
@@ -1225,12 +1236,7 @@ fn rows(
                         priority: 100,
                     });
                 }
-                let row_text = visibility
-                    .get(&(source_path.clone(), side.into()))
-                    .filter(|_| !walkthrough_reveal)
-                    .and_then(|visibility| visibility.replacement.get(&line))
-                    .map(String::as_str)
-                    .unwrap_or(&display.text);
+                let row_text = display.text.as_str();
                 metadata.change_scope = scope(diff.changes.row(row));
                 metadata.source_anchor = Some(forge_buffer::block::SourceAnchor {
                     owner: if matches!(status, FileChange::Renamed) {
@@ -1249,7 +1255,7 @@ fn rows(
                     && let Some(handle) = syntax.get(&(source_path.clone(), side.into()))
                 {
                     forge_diff_view::projection::append_syntax_row(
-                        &mut metadata,
+                        metadata,
                         &handle.declaration,
                         source_row,
                         0,
@@ -1263,7 +1269,7 @@ fn rows(
                 {
                     let algorithm_start = metadata.visible_decoration.len();
                     forge_diff_view::projection::append_syntax_fragment(
-                        &mut metadata,
+                        metadata,
                         handle,
                         forge_syntax::syntax::SyntaxPoint {
                             row: line,
@@ -1330,11 +1336,7 @@ fn rows(
                     );
                 }
                 display_row.insert((source_path.clone(), side.into(), line), block.len());
-                block.push(BufferBlock {
-                    id: BlockId(format!("{hunk_id}:row:{row_index}")),
-                    text: BufferText::from_rows([row_text])?,
-                    metadata,
-                });
+                block.push(projected);
                 if row.kind() == RowKind::Context
                     && row
                         .old_coordinate()
@@ -1671,6 +1673,28 @@ fn inspection_row<'row>(
         raw_id: row.raw_id,
         comparison: Default::default(),
     })
+}
+
+fn apply_visibility_replacement(display: &mut DisplayRow, replacement: &str) {
+    // Collapsed declarations keep the opening text and move the closing brace.
+    // Only an identical source prefix keeps its original byte coordinates.
+    let prefix = display.text.trim_end();
+    let retained = if replacement.starts_with(prefix) {
+        prefix.len()
+    } else {
+        0
+    };
+    display.comparison.spans.retain_mut(|span| {
+        span.end = span.end.min(retained);
+        span.start < span.end
+    });
+    if retained == 0 {
+        display.comparison.inline = None;
+    } else if let Some(inline) = &mut display.comparison.inline {
+        inline.retain(|removed| removed.column <= retained);
+    }
+    display.text.clear();
+    display.text.push_str(replacement);
 }
 
 /// Paint the proposed signature with both gutters and its own changed byte ranges.
@@ -2924,6 +2948,32 @@ fn pointer(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_opens_with_collapsed_trait_implementation() -> crate::error::Result<()> {
+        use crate::review_document::ReadOnlyPlanReview;
+        use forge_buffer::identity::{DocumentId, ViewId};
+        use forge_plan::DeclarationDesign;
+
+        let proposed = "struct Trace;\n\nimpl Sink for Trace {\n    fn record(&self);\n}\n";
+        let mut plan = forge_plan::references::fixtures::scoring_plan();
+        plan.design = Some(DeclarationDesign::scratch(
+            [("trace.rs".into(), proposed.into())].into(),
+        )?);
+        let review = ReadOnlyPlanReview::new(
+            DocumentId("plan".into()),
+            ViewId("review".into()),
+            crate::fixture::source(plan)?,
+            Default::default(),
+            None,
+        )?;
+        assert!(review
+            .snapshot()
+            .block
+            .iter()
+            .any(|block| block.text.row(0) == Some("impl Sink for Trace {}")));
+        Ok(())
+    }
+
     #[test]
     fn spacing_cleanup_keeps_blank_walkthrough_anchors() -> crate::error::Result<()> {
         let row = |id: &str, text: &str| -> crate::error::Result<_> {
