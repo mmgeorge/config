@@ -11,11 +11,11 @@ use super::rename::BindingProfile;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LanguageCapability {
     /// Normalize source rows for diff filters.
-    DiffFilters,
+    Filters,
     /// Identify lexical owners, bindings, and calls eligible for extraction matching.
-    DiffExtractions,
+    Extractions,
     /// Capture semantic units and parent roles.
-    Normalized,
+    Units,
     /// Identify declarations, signatures, and extents.
     Declarations,
     /// Extract module and import evidence.
@@ -23,31 +23,31 @@ pub enum LanguageCapability {
     /// Extract scopes, bindings, and references for plan validation.
     References,
     /// Identify bodies and values omitted from declaration plans.
-    PlanProjection,
+    Plan,
 }
 
 impl LanguageCapability {
     /// Enumerate the query kinds used by the registry.
     pub(super) const ALL: [Self; 7] = [
-        Self::DiffFilters,
-        Self::DiffExtractions,
-        Self::Normalized,
+        Self::Filters,
+        Self::Extractions,
+        Self::Units,
         Self::Declarations,
         Self::Imports,
         Self::References,
-        Self::PlanProjection,
+        Self::Plan,
     ];
 
     /// Get the bundled query kind for this capability.
     pub(super) fn kind(self) -> &'static str {
         match self {
-            Self::DiffFilters => "diff_filters",
-            Self::DiffExtractions => "diff_extractions",
-            Self::Normalized => "normalized",
+            Self::Filters => "filters",
+            Self::Extractions => "extractions",
+            Self::Units => "units",
             Self::Declarations => "declarations",
             Self::Imports => "imports",
             Self::References => "references",
-            Self::PlanProjection => "design",
+            Self::Plan => "plan",
         }
     }
 }

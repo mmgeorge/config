@@ -123,7 +123,7 @@ pub(super) fn collect(
 ) -> Result<Arc<[Unit]>, SyntaxError> {
     let timer = budget.profile.measure("syntax.normalize");
     let registry = LanguageQueries::of(source.language());
-    let Some(query) = registry.measured(LanguageCapability::Normalized, budget) else {
+    let Some(query) = registry.measured(LanguageCapability::Units, budget) else {
         timer.finish(Outcome::Fallback, 0, source.source().bytes().len());
         return Ok(Arc::from([]));
     };

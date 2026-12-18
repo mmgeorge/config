@@ -58,7 +58,7 @@ impl DiffMatcher {
                     && old.source_identity().representation != Representation::DisplayOnly
                     && new.source_identity().representation != Representation::DisplayOnly
                     && (old.language().has_query(LanguageCapability::Declarations)
-                        || old.language().has_query(LanguageCapability::Normalized)) =>
+                        || old.language().has_query(LanguageCapability::Units)) =>
             {
                 Self::Syntax { old, new }
             }

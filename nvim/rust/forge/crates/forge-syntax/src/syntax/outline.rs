@@ -112,7 +112,7 @@ impl ParsedSource {
 
     fn collect_filter_ranges(&self, outline: &mut SourceOutline, lines: &[&str]) {
         use super::language::{LanguageCapability, LanguageQueries};
-        let Some(query) = LanguageQueries::of(self.language()).get(LanguageCapability::DiffFilters) else {
+        let Some(query) = LanguageQueries::of(self.language()).get(LanguageCapability::Filters) else {
             return;
         };
         let source = self.source().text();

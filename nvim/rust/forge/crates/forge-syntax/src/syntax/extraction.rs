@@ -35,7 +35,7 @@ struct Index<'a> {
 
 impl<'a> Index<'a> {
     fn scan(source: &'a ParsedSource) -> Option<Self> {
-        let query = LanguageQueries::of(source.language()).get(LanguageCapability::DiffExtractions)?;
+        let query = LanguageQueries::of(source.language()).get(LanguageCapability::Extractions)?;
         let text = source.source().text();
         let mut index = Self::default();
         let mut containers = HashMap::new();

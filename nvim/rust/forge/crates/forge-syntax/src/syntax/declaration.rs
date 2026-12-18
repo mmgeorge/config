@@ -167,7 +167,7 @@ impl DeclarationOverview {
             };
         }
         SyntaxLanguage::for_path(path)
-            .filter(|language| language.supports(LanguageCapability::PlanProjection))
+            .filter(|language| language.supports(LanguageCapability::Plan))
     }
 
     /// Project source declarations while excluding executable bodies and initializers.
@@ -223,7 +223,7 @@ impl DeclarationOverview {
         tree: &super::ParsedSource,
     ) -> Result<String, SyntaxError> {
         let compiled = super::language::LanguageQueries::of(language)
-            .get(LanguageCapability::PlanProjection)
+            .get(LanguageCapability::Plan)
             .ok_or_else(|| SyntaxError::Language(language.name().into()))?;
         let query = &compiled.query;
         let budget = super::tree::budget();

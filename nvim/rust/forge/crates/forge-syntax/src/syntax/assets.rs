@@ -136,8 +136,8 @@ registry! {
             spec: "language.toml",
             queries: {
                 forge: [
-                    normalized, diff_extractions, diff_filters, references,
-                    imports, declarations, design, diff_context
+                    units, extractions, filters, references,
+                    imports, declarations, plan, context
                 ],
                 repository: [highlights],
                 upstream: [highlights, injections],
@@ -149,8 +149,8 @@ registry! {
             spec: "language.toml",
             queries: {
                 forge: [
-                    normalized, diff_extractions, diff_filters, references,
-                    imports, declarations, design, diff_context
+                    units, extractions, filters, references,
+                    imports, declarations, plan, context
                 ],
                 repository: [highlights],
                 upstream: [highlights, injections],
@@ -161,8 +161,8 @@ registry! {
             spec: "language.toml",
             queries: {
                 forge: [
-                    normalized, diff_extractions, diff_filters, references,
-                    imports, declarations, design, diff_context
+                    units, extractions, filters, references,
+                    imports, declarations, plan, context
                 ],
                 upstream: [highlights, injections],
             }
@@ -170,21 +170,21 @@ registry! {
         Lua("lua", tree_sitter_lua::LANGUAGE.into()) {
             spec: "language.toml",
             queries: {
-                forge: [normalized, diff_filters, references, imports, declarations, design],
+                forge: [units, filters, references, imports, declarations, plan],
                 upstream: [highlights, injections],
             }
         }
         Python("python", tree_sitter_python::LANGUAGE.into()) {
             aliases: ["py", "pyi", "pyw"],
             queries: {
-                forge: [diff_filters, diff_context],
+                forge: [filters, context],
                 upstream: [highlights, injections],
             }
         }
         C("c", tree_sitter_c::LANGUAGE.into()) {
             extensions: ["h"],
             queries: {
-                forge: [diff_filters],
+                forge: [filters],
                 upstream: [highlights, injections],
             }
         }
@@ -192,7 +192,7 @@ registry! {
             aliases: ["c++"],
             extensions: ["C", "cc", "cxx", "hpp", "hh", "hxx", "h++", "ipp", "tpp"],
             queries: {
-                forge: [diff_filters],
+                forge: [filters],
                 upstream: [highlights, injections],
             }
         }
@@ -210,7 +210,7 @@ registry! {
         Json("json", tree_sitter_json::LANGUAGE.into()) {
             queries: {
                 upstream: [highlights],
-                forge: [normalized],
+                forge: [units],
             }
         }
         Query("query", tree_sitter_query::LANGUAGE.into()) {
@@ -225,15 +225,15 @@ registry! {
             spec: "language.toml",
             queries: {
                 forge: [
-                    normalized, diff_extractions, diff_filters, imports,
-                    declarations, diff_context
+                    units, extractions, filters, imports,
+                    declarations, context
                 ],
                 upstream: [highlights, injections],
             }
         }
         Css("css", tree_sitter_css::LANGUAGE.into()) {
             queries: {
-                forge: [diff_filters],
+                forge: [filters],
                 upstream: [highlights, injections],
             }
         }
@@ -245,21 +245,21 @@ registry! {
         Wgsl("wgsl", local_grammar!(tree_sitter_wgsl)) {
             aliases: ["wgslx"],
             queries: {
-                forge: [diff_filters],
+                forge: [filters],
                 upstream: [highlights, injections],
             }
         }
         Glsl("glsl", tree_sitter_glsl::LANGUAGE_GLSL.into()) {
             aliases: ["frag", "vert"],
             queries: {
-                forge: [diff_filters],
+                forge: [filters],
                 upstream: [highlights, injections],
             }
         }
         CSharp("c_sharp", tree_sitter_c_sharp::LANGUAGE.into()) {
             aliases: ["cs", "csharp"],
             queries: {
-                forge: [diff_filters],
+                forge: [filters],
                 upstream: [highlights, injections],
             }
         }
@@ -271,7 +271,7 @@ registry! {
         Slang("slang", tree_sitter_slang::LANGUAGE_SLANG.into()) {
             aliases: ["shaderslang"],
             queries: {
-                forge: [diff_filters, diff_context],
+                forge: [filters, context],
                 upstream: [highlights, injections],
             }
         }
@@ -305,7 +305,7 @@ registry! {
         }
         Cue("cue", local_grammar!(tree_sitter_cue)) {
             queries: {
-                forge: [diff_filters],
+                forge: [filters],
                 upstream: [highlights, injections],
             }
         }
@@ -318,7 +318,7 @@ registry! {
     }
     shared {
         "ecma" {
-            forge: [normalized, diff_extractions, diff_filters, imports, declarations],
+            forge: [units, extractions, filters, imports, declarations],
             upstream: [highlights, injections],
         }
         "html_tags" {

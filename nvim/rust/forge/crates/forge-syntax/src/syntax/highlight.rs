@@ -36,7 +36,7 @@ pub enum SyntaxFamily {
 
 pub(super) const PARSE_QUERY: [(SyntaxFamily, &str); 3] = [
     (SyntaxFamily::Highlight, "highlights"),
-    (SyntaxFamily::Context, "diff_context"),
+    (SyntaxFamily::Context, "context"),
     (SyntaxFamily::Injection, "injections"),
 ];
 

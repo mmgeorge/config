@@ -14,13 +14,13 @@ A language feature can work in one consumer and silently fail in another, becaus
 | Capability | Source of truth | Result |
 | --- | --- | --- |
 | Native syntax rendering | `forge-syntax/src/syntax/assets.rs` and grammar dependencies | Highlight and injection captures |
-| Enclosing diff context | `query/forge/<language>/diff_context.scm` | Named scopes around changed lines, including TypeScript and TSX type aliases |
-| Normalized diff units | `query/forge/<language>/normalized.scm` | Syntax categories, parent roles, subjects and original UTF-8 byte ranges |
-| Diff filter classification | `query/forge/<language>/diff_filters.scm` | `@filter.import` for import statements and `@filter.type` for type declarations |
-| Diff presentation evidence | `diff_filters.scm` | `@diff.policy` declares indentation and signature-suffix behavior. `@diff.movable_method` identifies methods eligible for unchanged-move matching. |
-| Extracted helpers | `query/forge/<language>/diff_extractions.scm` | Lexical containers, callable boundaries, bindings, and call targets. A language without this query shows ordinary edits. |
+| Enclosing diff context | `query/forge/<language>/context.scm` | Named scopes around changed lines, including TypeScript and TSX type aliases |
+| Normalized diff units | `query/forge/<language>/units.scm` | Syntax categories, parent roles, subjects and original UTF-8 byte ranges |
+| Diff filter classification | `query/forge/<language>/filters.scm` | `@filter.import` for import statements and `@filter.type` for type declarations |
+| Diff presentation evidence | `filters.scm` | `@diff.policy` declares indentation and signature-suffix behavior. `@diff.movable_method` identifies methods eligible for unchanged-move matching. |
+| Extracted helpers | `query/forge/<language>/extractions.scm` | Lexical containers, callable boundaries, bindings, and call targets. A language without this query shows ordinary edits. |
 | Source declarations | `query/forge/<language>/declarations.scm` | Named declarations, signature and body ranges, nesting, and visibility |
-| Declaration planning | `query/forge/<language>/design.scm` | Body-free interfaces, imports, fields, and documentation |
+| Declaration planning | `query/forge/<language>/plan.scm` | Body-free interfaces, imports, fields, and documentation |
 | Complete configuration planning | `ConfigurationFormat::for_path` | Validated configuration with its original text |
 | Structural references | `query/forge/<language>/references.scm` and `imports.scm` | Scopes, bindings, namespaces, imports, and source coordinates |
 | Commit-message excerpts | `ParsedSource::outline` and `src/runtime/commit_message/excerpt.rs` | Signatures and changed-body excerpts, with plain diff fallback |
