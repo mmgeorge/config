@@ -17,6 +17,74 @@ fn compare(before: &str, after: &str) -> Diff {
 }
 
 #[tokio::test]
+async fn public_alias() {
+    let input = fixture("typescript/public_alias");
+    let diff = compare(&input.before, &input.after);
+    let removed: Vec<_> = diff.spans().iter().filter_map(|span| match span {
+        Span::Removed(old, _) => Some(old.bytes.clone()),
+        _ => None,
+    }).collect();
+    let parameter = input.before.find("code: string").unwrap();
+    assert_eq!(removed, [parameter..parameter + "code".len()]);
+    let added: Vec<_> = diff.spans().iter().filter_map(|span| match span {
+        Span::Added(new) => Some(&input.after[new.bytes.clone()]),
+        _ => None,
+    }).collect();
+    assert_eq!(added, ["tracking", ": tracking"]);
+    let public_key = input.after.find("code: tracking").unwrap();
+    for link in diff.relationships() {
+        if let Relationship::Rename(_, target, uses) = link {
+            assert!(!target.bytes.contains(&public_key));
+            assert!(uses.iter().all(|(_, renamed)| !renamed.bytes.contains(&public_key)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_handoff() {
+    let input = fixture("typescript/split_handoff");
+    let diff = compare(&input.before, &input.after);
+    let edits = diff.document(PairId(0)).unwrap().hunks();
+    let label = input.after.find("function printLabel").unwrap();
+    let fee = input.after.find("function calculateFee").unwrap();
+    // Each binding retains its own edit, including the two removed intermediates.
+    let calls = &edits[..4];
+    let ranges: Vec<_> = calls.iter()
+        .map(|edit| (edit.old_lines.clone(), edit.new_lines.clone()))
+        .collect();
+    assert_eq!(ranges, [(3..4, 3..3), (4..5, 3..4), (5..6, 4..4), (6..7, 4..5)]);
+    assert_eq!(&input.after[calls[0].new_bytes.start..calls[3].new_bytes.end],
+        "  const label = printLabel(parcel, depot)\n  const fee = calculateFee(parcel, rate)\n");
+    for (statement, owner, invocation) in [
+        ("const route =", label..fee, "printLabel(parcel, depot)"),
+        ("const label = route", label..fee, "printLabel(parcel, depot)"),
+        ("const grams =", fee..input.after.len(), "calculateFee(parcel, rate)"),
+        ("const fee = grams", fee..input.after.len(), "calculateFee(parcel, rate)"),
+    ] {
+        let source = input.before.find(statement).unwrap();
+        let destination = input.after.find(statement).unwrap();
+        assert!(owner.contains(&destination));
+        assert!(edits.iter().any(|edit| edit.old_bytes.is_empty() && edit.new_bytes.contains(&destination)));
+        let mut claims = 0;
+        for link in diff.relationships() {
+            match link {
+                Relationship::Extraction(old, helper, call) if old.bytes.contains(&source) => {
+                    assert!(helper.bytes.contains(&destination));
+                    assert!(input.after[call.bytes.clone()].contains(invocation));
+                    claims += 1;
+                }
+                Relationship::Move(old, new) if old.bytes.contains(&source) => {
+                    assert!(new.bytes.contains(&destination));
+                    claims += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(claims <= 1, "duplicate destination for {statement}");
+    }
+}
+
+#[tokio::test]
 async fn partial_parse() {
     let input = fixture("typescript/partial_parse");
     let (before, after) = (input.before.as_str(), input.after.as_str());

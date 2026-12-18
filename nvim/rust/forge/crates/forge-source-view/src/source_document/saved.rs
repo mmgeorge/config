@@ -7,7 +7,7 @@ use forge_buffer::{
     input::DocumentInput,
     patch::BufferPatch,
 };
-use forge_diff::{engine::DiffEngine, saved_source::SavedDiffSource, DiffVisibility};
+use forge_diff::{engine::DiffEngine, saved_source::SavedDiffSource};
 use forge_diff_view::{
     saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
     view::{DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewState},
@@ -38,6 +38,8 @@ enum SavedChange {
     Demand(Option<String>),
     Section(SavedDiffTarget, bool),
     Gap(String, forge_buffer::block::GapExpansion),
+    Replacement(String, usize),
+    Extraction(String, usize),
 }
 
 enum SavedOpening {
@@ -197,6 +199,7 @@ impl SourceDocumentService {
         };
         admission.check()?;
         let more = prepared.model.more();
+        let options = prepared.model.options();
         let document = SourceDocument {
             saved: Some(SavedDocument {
                 model: prepared.model,
@@ -204,10 +207,7 @@ impl SourceDocumentService {
                 operation: Arc::new(tokio::sync::Mutex::new(())),
             }),
             saved_diagnostic: None,
-            diff_view: Some(DiffViewState::new(
-                DiffCapabilities::Source,
-                DiffVisibility::All,
-            )),
+            diff_view: Some(DiffViewState::with_options(DiffCapabilities::Source, options)),
             buffer,
             source: Some(original),
             syntax: None,
@@ -322,6 +322,20 @@ impl SourceDocumentService {
                         .file
                         .clone();
                     (None, SavedChange::Gap(file, gap))
+                }
+                "toggle_replacement" | "toggle_extraction" => {
+                    let file = target.context("saved row owner is missing")?.file;
+                    let line = block.metadata.source_anchor.as_ref()
+                        .and_then(|anchor| anchor.after.as_ref())
+                        .context("missing revised source line")?.start;
+                    let change = if input.action == "toggle_replacement" {
+                        ensure!(block.metadata.replacement_target.as_ref() == Some(&block.id), "expected replacement");
+                        SavedChange::Replacement(file, line)
+                    } else {
+                        ensure!(block.metadata.extraction_target.is_some(), "expected extraction");
+                        SavedChange::Extraction(file, line)
+                    };
+                    (None, change)
                 }
                 "source_expand" | "source_collapse" => (
                     None,
@@ -467,14 +481,16 @@ async fn prepare_saved(
 ) -> Result<PreparedSaved> {
     let key = match &change {
         SavedChange::Open => model.next_file().map(str::to_owned),
-        SavedChange::Options(_) | SavedChange::Section(_, false) | SavedChange::Gap(..) => None,
+        SavedChange::Options(_) | SavedChange::Section(_, false) | SavedChange::Gap(..)
+        | SavedChange::Replacement(..) | SavedChange::Extraction(..) => None,
         SavedChange::Demand(key) => key.clone().or_else(|| model.next_file().map(str::to_owned)),
         SavedChange::Section(target, true) => Some(target.file.clone()),
     };
     let file = match &change {
         SavedChange::Open | SavedChange::Options(_) => None,
         SavedChange::Section(target, _) => Some(target.file.clone()),
-        SavedChange::Gap(file, _) => Some(file.clone()),
+        SavedChange::Gap(file, _) | SavedChange::Replacement(file, _)
+        | SavedChange::Extraction(file, _) => Some(file.clone()),
         SavedChange::Demand(_) => key.clone(),
     };
     let prepared_source = match &key {
@@ -500,6 +516,8 @@ async fn prepare_saved(
             }
             SavedChange::Section(target, expanded) => model.section(&target, expanded, limits)?,
             SavedChange::Gap(file, gap) => model.expand_gap(&file, &gap)?,
+            SavedChange::Replacement(file, line) => model.toggle_replacement(&file, line)?,
+            SavedChange::Extraction(file, line) => model.toggle_extraction(&file, line)?,
         }
         let frame = match &file {
             Some(key) => model.render_file("saved", key)?,

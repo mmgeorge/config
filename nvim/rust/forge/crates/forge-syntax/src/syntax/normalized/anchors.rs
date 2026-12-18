@@ -35,6 +35,7 @@ pub(in crate::syntax) fn pairs(
             let (left, right) = (&old[i], &new[j]);
             if key.2.is_some()
                 && let (Some(old), Some(new)) = (lines(before, left), lines(after, right))
+                && !crosses_indent_change(before, &old, after, &new)
             {
                 pairs.push(StatementPair { old, new });
             }
@@ -44,6 +45,23 @@ pub(in crate::syntax) fn pairs(
         }
     }
     Ok(pairs)
+}
+
+// An indented sibling can become the last child of the preceding field.
+// Keep comparing its siblings, but don't split the same line across two edits.
+fn crosses_indent_change(
+    before: &ParsedSource,
+    old: &Range<usize>,
+    after: &ParsedSource,
+    new: &Range<usize>,
+) -> bool {
+    let (outside, inside) = match old.len().cmp(&new.len()) {
+        std::cmp::Ordering::Less => (before.source_row(old.end), after.source_row(new.end - 1)),
+        std::cmp::Ordering::Greater => (after.source_row(new.end), before.source_row(old.end - 1)),
+        std::cmp::Ordering::Equal => return false,
+    };
+    matches!((outside, inside), (Some(a), Some(b))
+        if a.len() < b.len() && !a.trim_start().is_empty() && a.trim_start() == b.trim_start())
 }
 
 fn siblings<'a>(

@@ -8,8 +8,20 @@ On Windows, run `resolution::tests::` in `forge-shell` to check the names submit
 
 ## Source comparison fixtures
 
+Use the [unit checklist and authoring instructions](diff-units.md) to assign
+single-document cases and distinguish exact edit coverage from semantic evidence.
+
 For manual review, run `:ForgeDiffBeforeAfter` from the fixture directory and
-expand the pair headings. To review saved tracked integration changes, pass the
+expand the pair headings. Inspect both the rendered terminal cells and the
+underlying revised text. Only removed fragments of combined rows should carry
+strikethrough. Check the boundaries around Unicode combining sequences and
+unchanged punctuation. Split a replacement with Tab and recombine it from
+either side. Check that a final newline change leaves the last token intact.
+For automated coverage, follow `forge-diff-view/tests/comparison/inline.rs`
+for exact gutter positions and highlights and `forge-source-view/tests/saved.rs`
+for the command's initial display and controls.
+
+To review saved tracked integration changes, pass the
 fixture's baseline revision. The `forge-source-view` integration suite covers
 recursive pair discovery and opening a second comparison independently.
 

@@ -226,7 +226,11 @@ impl SavedDiffProjection {
                 }),
             })
         }).collect();
-        Self { text: Arc::new(String::new()), file, options: DiffViewOptions::default() }
+        Self {
+            text: Arc::new(String::new()),
+            file,
+            options: DiffViewOptions { tree_sitter_diff: true, compact_context: true, ..Default::default() },
+        }
     }
 
     /// Parse the saved patch and validate any accompanying source pairs.
@@ -514,9 +518,15 @@ impl SavedDiffProjection {
         }
         let analysis = source.prepare(&diff, [before.as_ref(), after.as_ref()]).analyze_one(priority)
             .await?;
+        let projection = SourceDiffProjection::new(analysis, before, after, Default::default());
+        let projection = if self.options.tree_sitter_diff {
+            projection.with_inline_replacements()
+        } else {
+            projection
+        };
         Ok(Some(SavedFileAnalysis {
             key: key.into(),
-            projection: SourceDiffProjection::new(analysis, before, after, Default::default()),
+            projection,
             diagnostic,
         }))
     }
@@ -620,6 +630,24 @@ impl SavedDiffProjection {
         file: &str,
         request: &forge_buffer::block::GapExpansion,
     ) -> Result<(), ContractError> {
+        self.edit_projection(file, |projection| projection.expand_gap(request))
+    }
+
+    /// Split or recombine a row addressed by its revised source line.
+    pub fn toggle_replacement(&mut self, file: &str, line: usize) -> Result<(), ContractError> {
+        self.edit_projection(file, |projection| projection.toggle_replacement(line))
+    }
+
+    /// Reveal or hide the original statements at a helper call.
+    pub fn toggle_extraction(&mut self, file: &str, line: usize) -> Result<(), ContractError> {
+        self.edit_projection(file, |projection| projection.toggle_extraction(line))
+    }
+
+    fn edit_projection(
+        &mut self,
+        file: &str,
+        edit: impl FnOnce(&mut SourceDiffProjection) -> Result<(), ContractError>,
+    ) -> Result<(), ContractError> {
         let file = self
             .file
             .iter_mut()
@@ -635,8 +663,8 @@ impl SavedDiffProjection {
                 "saved diff has no captured source for expansion",
             ));
         };
-        projection.expand_gap(request)?;
-        // Revealing context changes earlier rows without advancing the page cursor.
+        edit(projection)?;
+        // Earlier rows changed without advancing the page cursor.
         file.formatted = Default::default();
         Ok(())
     }
@@ -873,8 +901,18 @@ impl SavedDiffProjection {
                     SavedFileContent::Source {
                         projection: Some(projection),
                         diagnostic,
-                        ..
+                        source,
                     } => {
+                        let before = source.old().newline().has_final_newline;
+                        let after = source.new_side().newline().has_final_newline;
+                        if before != after && !source.old().bytes().is_empty() && !source.new_side().bytes().is_empty() {
+                            let note = if after { "Final newline added" } else { "Final newline removed" };
+                            frame.block.push(BufferBlock {
+                                id: BlockId(format!("{prefix}:newline")),
+                                text: BufferText::from_rows([note])?,
+                                metadata: BlockMetadata::default(),
+                            });
+                        }
                         if self.options != DiffViewOptions::default()
                             && let Some(diagnostic) = diagnostic
                         {

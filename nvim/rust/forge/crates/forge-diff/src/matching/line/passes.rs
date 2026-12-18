@@ -5,7 +5,28 @@ use std::collections::HashMap;
 pub(crate) fn resolve(old: &[&str], new: &[&str], profile: &Profile) -> Vec<LinePair> {
     let (before, after, vocabulary) = features(old, new, profile);
     let scores = candidates(&before, &after, vocabulary, profile);
-    alignment(&before, &after, &scores, profile)
+    let mut pairs = alignment(&before, &after, &scores, profile);
+    // A short substitution can lack enough words to score. Only admit a
+    // one-to-one gap between established neighbors, never a competing row.
+    let mut previous = (0, 0);
+    let mut extra = Vec::new();
+    for (a, b) in pairs.iter().map(|pair| (pair.old, pair.new))
+        .chain(std::iter::once((old.len(), new.len())))
+    {
+        let (i, j) = previous;
+        if a == i + 1 && b == j + 1
+            && line_matching::unique(&before, i) && line_matching::unique(&after, j)
+            && super::rules::isolated_substitution(&before[i], &after[j])
+        {
+            extra.push(LinePair { old: i, new: j });
+        }
+        previous = (a + 1, b + 1);
+    }
+    if !extra.is_empty() {
+        pairs.extend(extra);
+        pairs.sort_unstable_by_key(|pair| pair.old);
+    }
+    pairs
 }
 
 fn features<'a>(old: &[&'a str], new: &[&'a str], profile: &Profile) -> (Vec<Line<'a>>, Vec<Line<'a>>, usize) {

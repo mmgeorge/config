@@ -1,0 +1,4 @@
+.alert {
+  color: firebrick;
+  color: oklch(52% 0.2 30);
+}

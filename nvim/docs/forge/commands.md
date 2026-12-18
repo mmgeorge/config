@@ -598,6 +598,10 @@ stem and extension. Names ending in `.before` and `.after` work too.
 Unpaired files, symbolic links and Git metadata are skipped. Use the file
 headings to open each comparison and the usual diff controls to inspect it.
 Forge reads the saved files as UTF-8 and lists identical pairs as unchanged.
+Paired files open with compact context and inline replacements. Removed fragments
+appear struck through. Press Tab on a replacement to split it into original and
+revised rows, then press Tab again to recombine them. A note identifies changes
+to the final newline between nonempty versions.
 
 For integration examples, pass the baseline recorded in the case notes,
 such as `:ForgeDiffBeforeAfter fc98d1a6`. This opens the repository comparison

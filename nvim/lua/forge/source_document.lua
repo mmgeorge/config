@@ -210,6 +210,29 @@ dispatch_source = function(state)
   return false
 end
 
+local function toggle_diff_row(state)
+  local window = vim.api.nvim_get_current_win()
+  local cursor = vim.api.nvim_win_get_cursor(window)
+  local location = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
+  local node = location and state.replica.sequence.node[location.block]
+  if not node then return false end
+  local metadata = node.entry.metadata
+  local block, action = metadata.replacement_target, "toggle_replacement"
+  if type(block) ~= "string" then
+    if type(metadata.extraction_target) ~= "table" then return false end
+    local anchor = metadata.source_anchor
+    block = type(anchor) == "table" and type(anchor.after) == "table" and location.block
+      or metadata.extraction_target.block
+    action = "toggle_extraction"
+  end
+  if state.active and not state.pending then
+    local captured, failure = input.capture(state.replica, view_for(state, window), action,
+      { block = block, position = { row = 0, column = 0 } })
+    if captured then dispatch_input(state, captured) else state.notice(failure) end
+  end
+  return true
+end
+
 local function source_changed(state, identity, closed)
   local window = vim.api.nvim_get_current_win()
   if vim.api.nvim_win_get_buf(window) ~= state.replica.buffer then return end
@@ -362,6 +385,7 @@ function M.open(options)
     if state.diff_view then
       state.commands = require("forge.document_commands").attach(state.replica, {
         view = "diff", title = state.title,
+        toggle_diff_row = options.before_after and function() return toggle_diff_row(state) end or nil,
         filter_source = function(action)
           if not state.diff_view then return false end
           M.toggle_diff(state, action)

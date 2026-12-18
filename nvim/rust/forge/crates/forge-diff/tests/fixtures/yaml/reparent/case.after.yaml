@@ -1,0 +1,4 @@
+relay:
+  port: 4900
+  retry: 3
+log: brief

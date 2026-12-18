@@ -150,6 +150,11 @@ impl DiffViewState {
     /// Initialize source documents in Full and declaration-only documents in Semantic.
     pub fn new(capabilities: DiffCapabilities, visibility: DiffVisibility) -> Self {
         let options = DiffViewOptions::new(capabilities, visibility);
+        Self::with_options(capabilities, options)
+    }
+
+    /// Keep a prepared document's initial projection and controls in sync.
+    pub fn with_options(capabilities: DiffCapabilities, options: DiffViewOptions) -> Self {
         Self {
             capabilities,
             committed: options,

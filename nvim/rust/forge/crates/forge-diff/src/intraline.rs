@@ -132,6 +132,16 @@ pub(crate) fn source_pairs(
 ) -> Result<Vec<LinePair>, FallbackReason> {
     let hunk = &diff.hunks()[index];
     policy.validate(old, new)?;
+    // An isolated final terminator edit is an exact line correspondence,
+    // even when the last line contains only a closing delimiter.
+    let source = diff.source();
+    if old.len() == 1 && old == new
+        && hunk.old_bytes.end == source.old().bytes().len()
+        && hunk.new_bytes.end == source.new_side().bytes().len()
+        && source.old().newline().has_final_newline != source.new_side().newline().has_final_newline
+    {
+        return Ok(vec![LinePair { old: 0, new: 0 }]);
+    }
     let mut pairs = crate::matching::line::passes::resolve(old, new, profile);
     pairs.retain(|pair| old[pair.old] != new[pair.new]);
     if let Some([before, after]) = syntax {
@@ -371,7 +381,11 @@ pub(crate) fn compare_tokens(
     added: &mut Vec<Range<usize>>,
     mut removal: Option<(&forge_syntax::source::SourceVersion, &mut Vec<InlineRemoval>)>,
 ) -> Result<(), FallbackReason> {
-    token_edits(old, new, |range, revised| {
+    token_edits(old, new, |mut range, mut revised| {
+        if let Some((a, b)) = crate::matching::token::literal::single_edit(&old[range.clone()], &new[revised.clone()]) {
+            range = range.start + a.start..range.start + a.end;
+            revised = revised.start + b.start..revised.start + b.end;
+        }
         use crate::matching::token::rules;
         // A replacement can also introduce a distinct field or operand.
         // Preserve exact edit coordinates in token_edits and partition only

@@ -156,7 +156,7 @@ async fn unsupported_syntax_retains_text() {
     let service = SourceAnalysis::new(Arc::new(pool()));
     let budget = WorkBudget::new(0, None);
     let text = "# π\r\nunstructured text\r\n";
-    let plain = service.parse(request(SyntaxLanguage::Markdown, text)).await.unwrap();
+    let plain = service.parse(request(SyntaxLanguage::Vim, text)).await.unwrap();
     assert!(plain.units(&budget).unwrap().is_empty());
     assert_eq!(plain.source().text(), text);
     let damaged = "function ok() {}\nconst missing = ;\n";

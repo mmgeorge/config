@@ -391,6 +391,8 @@ impl SourceDocumentService {
                     | "toggle_context"
                     | "source_expand"
                     | "source_collapse"
+                    | "toggle_replacement"
+                    | "toggle_extraction"
             ) || input.action.starts_with("source_gap:") || forge_diff_view::view::DiffViewAction::from_command(&input.action).is_some(),
             "unsupported source document input"
         );
@@ -399,7 +401,7 @@ impl SourceDocumentService {
             return self.saved_input(owner, input).await;
         }
         ensure!(
-            !matches!(input.action.as_str(), "source_expand" | "source_collapse")
+            !matches!(input.action.as_str(), "source_expand" | "source_collapse" | "toggle_replacement" | "toggle_extraction")
                 && !input.action.starts_with("source_gap:"),
             "plain source has no semantic sections"
         );

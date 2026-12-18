@@ -14,6 +14,7 @@ Read the [architecture overview](architecture/README.md) first, then select the 
 | Update a parser or query | [Updating Tree-sitter](updating-tree-sitter.md) | [Languages](architecture/languages.md) |
 | Build a change or choose Rust checks | [Building and testing](building-and-testing.md) | [Host and protocol](architecture/host-and-protocol.md) |
 | Write or run an editor fixture | [Editor tests](editor-tests.md) | [Buffers and rendering](architecture/buffers-and-rendering.md) |
+| Write or review a diff unit case | [Unit checklist](diff-units.md) | [Diff presentation and analysis](architecture/diff-presentation.md) |
 | Find what to run for an area | [Verification by area](verification-by-area.md) | The area's chapter |
 | Diagnose an editor that closes unexpectedly | [Debugging](debugging.md) | [Host and protocol](architecture/host-and-protocol.md) |
 | Preserve failure causes through recovery, cleanup, or display | [Debugging](debugging.md) | [Error handling](architecture/host-and-protocol.md#error-handling) |
@@ -44,5 +45,3 @@ Harness agents run automated validation through the checks interface so executio
 Update the affected architecture chapter in the same change when ownership, data flow, persistence, protocol, resource bounds, or failure handling changes. Update the relevant procedure when integration steps, build commands, fixtures, or verification requirements change. Update user documentation when commands or observable behavior change. Keep this task index and all moved links current.
 
 The implementation and tests remain authoritative. Check source paths and contracts before reusing a detailed example. Do not append another implementation history to the architecture overview or duplicate API documentation from source.
-
-Local LLM guidance is maintained in `.rulesync/rules/forge.md` and `.rulesync/rules/nvim.md`. Edit those sources and regenerate through Rulesync, rather than editing generated provider instructions.

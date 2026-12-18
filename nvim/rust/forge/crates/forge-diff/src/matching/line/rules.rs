@@ -56,6 +56,34 @@ pub(crate) fn evaluate(before: &Line<'_>, after: &Line<'_>) -> usize {
         .unwrap_or_default()
 }
 
+/// Preserve an unchanged field key or a single identifier's surrounding syntax.
+pub(super) fn isolated_substitution(a: &Line<'_>, b: &Line<'_>) -> bool {
+    match (a.subject, b.subject) {
+        (Some(Subject::Record(..)), _) | (_, Some(Subject::Record(..))) => return false,
+        (Some(Subject::Key(left)), Some(Subject::Key(right))) => return left == right,
+        (Some(Subject::Key(_)), _) | (_, Some(Subject::Key(_))) => return false,
+        _ => {}
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = a.content.bytes().zip(b.content.bytes()).take_while(|(x, y)| x == y).count();
+    start = a.content.floor_char_boundary(start);
+    let prefix = a.content[..start].trim_end_matches(word);
+    let left = &a.content[prefix.len()..];
+    let right = &b.content[prefix.len()..];
+    let suffix = left.trim_start_matches(word);
+    if left.len() == suffix.len() || right.len() <= suffix.len() || right.trim_start_matches(word) != suffix {
+        return false;
+    }
+    let prefix = prefix.trim();
+    let suffix = suffix.trim_start();
+    let marked_text = prefix.starts_with('#') || prefix.ends_with("{{") && suffix.starts_with("}}");
+    let assignment = !prefix.is_empty() && suffix.starts_with('=') && !suffix.starts_with("==")
+        || suffix.strip_prefix('+').is_some_and(|rest| rest.starts_with('=') && rest.contains(word));
+    marked_text || assignment
+        || prefix.ends_with('.') && suffix.starts_with('(') && suffix.contains(word)
+        || suffix == ";" && prefix.chars().all(word) && !prefix.is_empty()
+}
+
 /// A property retaining a quoted phrase can replace the rest of the message.
 fn shared_string_prefix(a: &str, b: &str) -> bool {
     fn value(line: &str) -> Option<&str> {

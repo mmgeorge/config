@@ -34,6 +34,52 @@ fn control(frame: &BufferSnapshot, sequence: u64, action: &str) -> DocumentInput
 }
 
 #[tokio::test]
+async fn before_after_explains_invisible_final_newline_edits() -> Result<()> {
+    for (before, after, note) in [
+        ("{}\n", "{}", "Final newline removed"),
+        ("{}", "{}\r\n", "Final newline added"),
+    ] {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("case.before.json"), before)?;
+        std::fs::write(directory.path().join("case.after.json"), after)?;
+        let (service, _, _) = saved_documents();
+        let opened = service.open_before_after(DocumentId("eof".into()), directory.path().to_owned()).await?;
+        assert!(opened.snapshot.block.iter().flat_map(|block| block.text.wire_rows()).any(|row| row == note));
+        assert_eq!(opened.snapshot.block.iter().flat_map(|block| block.text.wire_rows())
+            .filter(|row| *row == "{}").count(), 1);
+        assert!(!opened.snapshot.block.iter().flat_map(|block| &block.metadata.visible_decoration)
+            .any(|mark| mark.capture == "ForgeInlineRemovedText"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn before_after_strikes_only_the_replaced_value_and_recombines() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("case.before.txt"), "color = blue\n")?;
+    std::fs::write(directory.path().join("case.after.txt"), "color = green\n")?;
+    let (service, _, _) = saved_documents();
+    let id = DocumentId("inline-pair".into());
+    let opened = service.open_before_after(id.clone(), directory.path().to_owned()).await?;
+    let frame = opened.snapshot;
+    let row = frame.block.iter().find(|block| block.text.wire_rows().contains(&"color = green".into())).unwrap();
+    let removed: Vec<_> = row.metadata.gutter.iter()
+        .filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
+        .map(|g| (g.position.column, g.chunk[0].text.as_str())).collect();
+    assert_eq!(removed, [(8, "blue")]);
+    let mut split = control(&frame, 1, "toggle_replacement");
+    split.block = row.id.clone();
+    service.demand(split).await?;
+    let separate = service.snapshot(&id).await?;
+    let original = separate.block.iter().find(|block| block.text.wire_rows().contains(&"color = blue".into())).unwrap();
+    let mut combine = control(&separate, 2, "toggle_replacement");
+    combine.block = original.metadata.replacement_target.clone().unwrap();
+    service.demand(combine).await?;
+    assert_eq!(service.snapshot(&id).await?.block, frame.block);
+    Ok(())
+}
+
+#[tokio::test]
 async fn before_after_discovers_and_opens_nested_pairs_independently() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();

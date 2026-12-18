@@ -1,0 +1,8 @@
+[[stations]]
+code = "BAY"
+[[stations.checks]]
+date = 2026-05-10
+offset = +0.02
+
+[[stations]]
+code = "HBR"

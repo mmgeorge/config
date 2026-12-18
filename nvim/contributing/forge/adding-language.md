@@ -44,6 +44,12 @@ TSX shares both TypeScript profiles. Keep new repair and binding rules in their 
 
 ## Structural diff support
 
+The [unit checklist](diff-units.md) maps the first 34 language suites to focused cases.
+JSX uses the JavaScript parser. The Rust runner names `common_lisp`, `csharp`,
+`markdown` and `nushell` correspond to the grammar names `common_lisp`, `c_sharp`,
+`markdown` and `nu`. A units query establishes structural input. Highlighting,
+binding analysis, plan projection and LSP workspace support require separate evidence.
+
 A language can start with a parser and a normalized query. The JSON entry demonstrates this path without declarations, planning or a language server.
 
 1. Add `query/forge/<language>/units.scm` inside `forge-syntax`. Include `units` in the entry's `forge` queries and record the query's SHA-256 in `query/manifest.json`. Inherit compatible patterns where possible.

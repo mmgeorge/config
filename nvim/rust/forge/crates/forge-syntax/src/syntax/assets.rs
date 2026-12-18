@@ -177,14 +177,14 @@ registry! {
         Python("python", tree_sitter_python::LANGUAGE.into()) {
             aliases: ["py", "pyi", "pyw"],
             queries: {
-                forge: [filters, context],
+                forge: [units, filters, context],
                 upstream: [highlights, injections],
             }
         }
         C("c", tree_sitter_c::LANGUAGE.into()) {
             extensions: ["h"],
             queries: {
-                forge: [filters],
+                forge: [units, filters],
                 upstream: [highlights, injections],
             }
         }
@@ -192,7 +192,7 @@ registry! {
             aliases: ["c++"],
             extensions: ["C", "cc", "cxx", "hpp", "hh", "hxx", "h++", "ipp", "tpp"],
             queries: {
-                forge: [filters],
+                forge: [units, filters],
                 upstream: [highlights, injections],
             }
         }
@@ -233,62 +233,67 @@ registry! {
         }
         Css("css", tree_sitter_css::LANGUAGE.into()) {
             queries: {
-                forge: [filters],
+                forge: [units, filters],
                 upstream: [highlights, injections],
             }
         }
         Html("html", tree_sitter_html::LANGUAGE.into()) {
             queries: {
+                forge: [units],
                 upstream: [highlights, injections],
             }
         }
         Wgsl("wgsl", local_grammar!(tree_sitter_wgsl)) {
             aliases: ["wgslx"],
             queries: {
-                forge: [filters],
+                forge: [units, filters],
                 upstream: [highlights, injections],
             }
         }
         Glsl("glsl", tree_sitter_glsl::LANGUAGE_GLSL.into()) {
             aliases: ["frag", "vert"],
             queries: {
-                forge: [filters],
+                forge: [units, filters],
                 upstream: [highlights, injections],
             }
         }
         CSharp("c_sharp", tree_sitter_c_sharp::LANGUAGE.into()) {
             aliases: ["cs", "csharp"],
             queries: {
-                forge: [filters],
+                forge: [units, filters],
                 upstream: [highlights, injections],
             }
         }
         Toml("toml", tree_sitter_toml_ng::LANGUAGE.into()) {
             queries: {
+                forge: [units],
                 upstream: [highlights, injections],
             }
         }
         Slang("slang", tree_sitter_slang::LANGUAGE_SLANG.into()) {
             aliases: ["shaderslang"],
             queries: {
-                forge: [filters, context],
+                forge: [units, filters, context],
                 upstream: [highlights, injections],
             }
         }
         Yaml("yaml", tree_sitter_yaml::LANGUAGE.into()) {
             extensions: ["yml"],
             queries: {
+                forge: [units],
                 upstream: [highlights, injections],
             }
         }
         Nu("nu", tree_sitter_nu::LANGUAGE.into()) {
             queries: {
+                forge: [units],
                 upstream: [highlights, injections],
             }
         }
         Markdown("markdown", tree_sitter_md::LANGUAGE.into()) {
             extensions: ["md"],
             queries: {
+                forge: [units],
                 upstream: [highlights, injections],
             }
         }
@@ -305,8 +310,79 @@ registry! {
         }
         Cue("cue", local_grammar!(tree_sitter_cue)) {
             queries: {
-                forge: [filters],
+                forge: [units, filters],
                 upstream: [highlights, injections],
+            }
+        }
+        Bash("bash", tree_sitter_bash::LANGUAGE.into()) {
+            extensions: ["sh"],
+            queries: {
+                forge: [units],
+            }
+        }
+        CommonLisp("common_lisp", tree_sitter_commonlisp::LANGUAGE_COMMONLISP.into()) {
+            extensions: ["lisp", "cl", "lsp", "asd"],
+            queries: {
+                forge: [units],
+            }
+        }
+        Dart("dart", tree_sitter_dart::LANGUAGE.into()) {
+            queries: {
+                forge: [units],
+            }
+        }
+        Go("go", tree_sitter_go::LANGUAGE.into()) {
+            queries: {
+                forge: [units],
+            }
+        }
+        Hlsl("hlsl", tree_sitter_hlsl::LANGUAGE_HLSL.into()) {
+            extensions: ["hlsli"],
+            queries: {
+                forge: [units],
+            }
+        }
+        Java("java", tree_sitter_java::LANGUAGE.into()) {
+            queries: {
+                forge: [units],
+            }
+        }
+        Kotlin("kotlin", tree_sitter_kotlin_sg::LANGUAGE.into()) {
+            extensions: ["kt", "kts"],
+            queries: {
+                forge: [units],
+            }
+        }
+        PowerShell("powershell", tree_sitter_powershell::LANGUAGE.into()) {
+            extensions: ["ps1", "psm1", "psd1"],
+            queries: {
+                forge: [units],
+            }
+        }
+        R("r", tree_sitter_r::LANGUAGE.into()) {
+            extensions: ["R"],
+            queries: {
+                forge: [units],
+            }
+        }
+        Sql("sql", tree_sitter_sequel::LANGUAGE.into()) {
+            queries: {
+                forge: [units],
+            }
+        }
+        Swift("swift", tree_sitter_swift::LANGUAGE.into()) {
+            queries: {
+                forge: [units],
+            }
+        }
+        Vue("vue", tree_sitter_vue_next::LANGUAGE.into()) {
+            queries: {
+                forge: [units],
+            }
+        }
+        Zsh("zsh", tree_sitter_zsh::LANGUAGE.into()) {
+            queries: {
+                forge: [units],
             }
         }
         Algorithm("algorithm", local_grammar!(tree_sitter_algorithm)) {

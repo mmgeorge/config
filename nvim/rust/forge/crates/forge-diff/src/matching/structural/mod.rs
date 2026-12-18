@@ -662,6 +662,25 @@ fn project<'source>(
             continue;
         }
         if let ([old], [new]) = (deleted, &b.tokens[start..end])
+            && let Some((left, right)) = super::token::literal::single_edit(old.text, new.text)
+        {
+            *remaining = remaining.checked_sub(usize::from(!left.is_empty()) + usize::from(!right.is_empty()))?;
+            let row = &mut rows[new.row - b.lines.start];
+            let column = new.columns.start + right.start;
+            if !left.is_empty() {
+                row.inline.get_or_insert_default().push(InlineRemoval {
+                    column,
+                    old_line: Some(old.row),
+                    old_column: old.columns.start + left.start,
+                    text: before.source().view(&old.text[left])?,
+                });
+            }
+            if !right.is_empty() {
+                row.spans.push(column..new.columns.start + right.end);
+            }
+            continue;
+        }
+        if let ([old], [new]) = (deleted, &b.tokens[start..end])
             && a.subject != b.subject
             && a.kind != forge_syntax::syntax::normalized::Kind::Field
             && old.text == a.subject

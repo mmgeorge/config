@@ -5,6 +5,141 @@
     "revision": "42fc28ba918343ebfd5565147a42a26580579482"
   },
   "file": [
+    {
+      "path": "query/forge/bash/units.scm",
+      "origin": "Forge",
+      "sha256": "889597598cc97a978ad72a4f4a35d45d374fe9f72ece013c633d3dd0796ad232"
+    },
+    {
+      "path": "query/forge/c/units.scm",
+      "origin": "Forge",
+      "sha256": "8490b611527a24acc32c1bb57fb2c676de0ec6f12ab992079bc33da62a410def"
+    },
+    {
+      "path": "query/forge/common_lisp/units.scm",
+      "origin": "Forge",
+      "sha256": "b1a65e94cfafe31f62a77739ed72f2c52b124388db80cb7cc9e8f1b44639c536"
+    },
+    {
+      "path": "query/forge/cpp/units.scm",
+      "origin": "Forge",
+      "sha256": "8490b611527a24acc32c1bb57fb2c676de0ec6f12ab992079bc33da62a410def"
+    },
+    {
+      "path": "query/forge/css/units.scm",
+      "origin": "Forge",
+      "sha256": "58bd3d6c6cfd421cd5522199b417032a3bb457ada54186a4457c808a3a2f2a52"
+    },
+    {
+      "path": "query/forge/cue/units.scm",
+      "origin": "Forge",
+      "sha256": "ca8f5319fbd41edc46fae94265998c3ff22aa19bb7858517bc303c01161a570c"
+    },
+    {
+      "path": "query/forge/c_sharp/units.scm",
+      "origin": "Forge",
+      "sha256": "1cb9af1c3178284dae16d3e50ba66355eac5faf2deea6c0f333e8422bde20680"
+    },
+    {
+      "path": "query/forge/dart/units.scm",
+      "origin": "Forge",
+      "sha256": "4f87b2dc6e5ff22a6aee7d01152499602d412f0f37812773723af8028dc7f18b"
+    },
+    {
+      "path": "query/forge/glsl/units.scm",
+      "origin": "Forge",
+      "sha256": "8490b611527a24acc32c1bb57fb2c676de0ec6f12ab992079bc33da62a410def"
+    },
+    {
+      "path": "query/forge/go/units.scm",
+      "origin": "Forge",
+      "sha256": "2c8b35e76d1fea5216866b8258da1cfad8cfb5eeb20f69348be60c61bf9476d7"
+    },
+    {
+      "path": "query/forge/hlsl/units.scm",
+      "origin": "Forge",
+      "sha256": "8490b611527a24acc32c1bb57fb2c676de0ec6f12ab992079bc33da62a410def"
+    },
+    {
+      "path": "query/forge/html/units.scm",
+      "origin": "Forge",
+      "sha256": "0b1339fc332c06ac52d730ab626f9acc18cb0edbb12c48790189b29f79fd893a"
+    },
+    {
+      "path": "query/forge/java/units.scm",
+      "origin": "Forge",
+      "sha256": "5fde4afb7317c69664a809c0e11b6edcbdab4a4d7ffd3d7c9238e50698049cb2"
+    },
+    {
+      "path": "query/forge/kotlin/units.scm",
+      "origin": "Forge",
+      "sha256": "870edf54dc0affd064e42a496dfb6d60554fdb9362ea2904f8bfe09300ffb117"
+    },
+    {
+      "path": "query/forge/markdown/units.scm",
+      "origin": "Forge",
+      "sha256": "8deda53d88cff6e6b597155e83ca4cefdd1a2a35be9ee9ce55710645b8481b3d"
+    },
+    {
+      "path": "query/forge/nu/units.scm",
+      "origin": "Forge",
+      "sha256": "46d1e44020e594d3a782ec47d0fe600009d6a2775ff0a1aa9c7f94152733e0ae"
+    },
+    {
+      "path": "query/forge/powershell/units.scm",
+      "origin": "Forge",
+      "sha256": "11cafafe4b427461f41ed2f9e96d62cc29a56d6ceed1725a3884077c18eb74f7"
+    },
+    {
+      "path": "query/forge/python/units.scm",
+      "origin": "Forge",
+      "sha256": "ec9102b34e77a0b54bf0fb61884e44526d47f0ba7167533c4e045fb10828a26e"
+    },
+    {
+      "path": "query/forge/r/units.scm",
+      "origin": "Forge",
+      "sha256": "13693281ac7b0e94975ee388bbd7d1f0ab5f1aa7aacf98f87a023532f58aa107"
+    },
+    {
+      "path": "query/forge/slang/units.scm",
+      "origin": "Forge",
+      "sha256": "8490b611527a24acc32c1bb57fb2c676de0ec6f12ab992079bc33da62a410def"
+    },
+    {
+      "path": "query/forge/sql/units.scm",
+      "origin": "Forge",
+      "sha256": "4024912c315d710fe5ca1ccea575db39251ea9c962c052719400ce2a356fa830"
+    },
+    {
+      "path": "query/forge/swift/units.scm",
+      "origin": "Forge",
+      "sha256": "108458b83afe17b5899cbf4cd023713b6705dd981f91b1ab7af20d39b4562893"
+    },
+    {
+      "path": "query/forge/toml/units.scm",
+      "origin": "Forge",
+      "sha256": "eefe1ece1e33c66a4196c2dc5d7fb502516381eb8cadb5be5fdb177f7dd6edce"
+    },
+    {
+      "path": "query/forge/vue/units.scm",
+      "origin": "Forge",
+      "sha256": "7bacf1f9b8702fce84edb5bcc44c07f7dbd987aeb3363d312ae8d50e412ba201"
+    },
+    {
+      "path": "query/forge/wgsl/units.scm",
+      "origin": "Forge",
+      "sha256": "da171fd85e96418919fe5bc846297fcae48652024c3559d4bccf683225eedea4"
+    },
+    {
+      "path": "query/forge/yaml/units.scm",
+      "origin": "Forge",
+      "sha256": "2870424ae09b6a321f9bd20150b7a212cf9d3d0b81684de0572b2cdbf19789bf"
+    },
+    {
+      "path": "query/forge/zsh/units.scm",
+      "origin": "Forge",
+      "sha256": "889597598cc97a978ad72a4f4a35d45d374fe9f72ece013c633d3dd0796ad232"
+    },
     { "path": "query/forge/ecma/units.scm", "origin": "Forge", "sha256": "d7e66432c138fc2b8ae02baacd11627ff70a1cd65093513c64f35ba8dea58a27" },
     { "path": "query/forge/json/units.scm", "origin": "Forge", "sha256": "413fad3ddb81c2a932fcc8fe885b5ceab56d1db39b1fc7a5bd9ac8fc8e481278" },
     { "path": "query/forge/typescript/units.scm", "origin": "Forge", "sha256": "079ad9f4db2ab6b2e8066ec981c980bb3d9dbeb1155f5f17a6549baf6696cf3a" },

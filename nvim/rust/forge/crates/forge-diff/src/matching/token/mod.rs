@@ -1,5 +1,6 @@
 use crate::comparison::{ComparisonError, state::{ComparisonContext, ComparisonState}};
 
+pub(crate) mod literal;
 mod reflow;
 pub(super) use reflow::quoted_phrase;
 pub(crate) mod passes;

@@ -1,6 +1,7 @@
 //! Exercise complete documents through the same engine and source projection as Status.
 
 mod fixture;
+mod inline;
 mod markdown;
 mod rust;
 mod text;
