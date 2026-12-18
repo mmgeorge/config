@@ -1307,7 +1307,7 @@ T["a saved change suggestion restores its source and asks before applying from t
   require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
   wait_until(function() return preview end, "missing suggestion preview")
   local params = preview.spec.params
-  eq(params.suggestion, { request = change.prompt, opening = opening })
+  eq(params.suggestion, { request = change.prompt, opening = opening, workspace = workspace })
   local heading = "arena.rs +2 -1"
   local hunk = "@@ -1,1 +1,2 @@"
   preview:reply({ generation = params.generation, block = { id = params.id,

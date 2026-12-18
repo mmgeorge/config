@@ -268,6 +268,55 @@ function M.open(options, callback)
     return semantic or (owner.transcript.revision == captured.revision
       and vim.deep_equal(location.position, captured.position))
   end
+  local watched = {}
+  local suggestion_event
+
+  function owner.refresh_suggestion(path, applied)
+    if not alive() or not options.workspace then return end
+    local buffer = require("forge.infra.util").loaded_file_buffer(vim.fs.joinpath(options.workspace, path))
+    local source
+    if buffer then
+      watched[path] = vim.api.nvim_buf_get_changedtick(buffer)
+      local newline = vim.bo[buffer].fileformat == "dos" and "\r\n" or "\n"
+      source = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), newline)
+        .. (vim.bo[buffer].endofline and newline or "")
+    end
+    request({ operation = "suggestion_refresh", document = identity, path = path,
+      source = source, applied = applied }, function(_, failure)
+      if not alive() then return end
+      if failure then notice(failure) else owner.highlight() end
+    end)
+  end
+
+  local function watch_suggestions(paths)
+    if not options.workspace then return end
+    local next_paths = {}
+    for _, path in ipairs(paths or {}) do
+      next_paths[path] = watched[path] or true
+      if not watched[path] then
+        local buffer = require("forge.infra.util").loaded_file_buffer(vim.fs.joinpath(options.workspace, path))
+        if buffer then
+          owner.refresh_suggestion(path)
+          next_paths[path] = watched[path]
+        end
+      end
+    end
+    watched = next_paths
+    if suggestion_event or not next(watched) then return end
+    suggestion_event = vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave", "BufWritePost", "BufReadPost" }, {
+      callback = function(event)
+        if not alive() then return true end
+        local name = vim.api.nvim_buf_get_name(event.buf)
+        for path, tick in pairs(watched) do
+          if vim.fs.normalize(vim.fs.joinpath(options.workspace, path)) == name
+            and tick ~= vim.api.nvim_buf_get_changedtick(event.buf) then
+            owner.refresh_suggestion(path)
+          end
+        end
+      end,
+    })
+  end
+
   local function request_open(done)
     local params = { operation = "open", document = identity, view = owner.view.id,
       width = require("forge.width").capture(options.transcript_window) }
@@ -394,6 +443,7 @@ function M.open(options, callback)
     callback(owner)
     if vim.api.nvim_get_current_buf() ~= options.transcript_buffer then owner.follow_tail() end
     settle_rendered(true)
+    watch_suggestions(opened.suggestion_paths)
     if opened.syntax_pending then vim.schedule(function() owner.highlight() end) end
     if startup then startup.mark("document.ready") startup.watch(options.transcript_buffer) end
     dispatch_next()
@@ -685,6 +735,7 @@ function M.open(options, callback)
           owner.status_view:handoff())
         owner.sticky_prompt.refresh()
         for _, waiter in ipairs(waiters) do waiter() end
+        watch_suggestions(result.suggestion_paths)
         if result.syntax_pending then owner.highlight() end
         if owner.pending then owner.sync() end
         dispatch_next()
@@ -1323,6 +1374,7 @@ function M.open(options, callback)
   ---@param close_options? { preserve_buffer?: boolean, session_stopped?: boolean }
   function owner.close(close_options)
     if owner.closed then return true end
+    if suggestion_event then pcall(vim.api.nvim_del_autocmd, suggestion_event) end
     if startup then startup.finish("closed_before_redraw") end
     session_stopped = close_options and close_options.session_stopped == true or false
     local collected = session_stopped or not host_owner_current()

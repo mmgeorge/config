@@ -1,4 +1,5 @@
-//! Compare captured text without consulting a live file or granting Git actions.
+//! Compare a verified selection against its proposed replacement without granting Git actions.
+use forge_diff::engine::DiffEngine;
 use forge_diff::source::DocumentPair;
 use std::sync::Arc;
 
@@ -8,17 +9,146 @@ use forge_buffer::identity::{BlockId, FoldId, TargetId};
 use forge_markdown::markdown::RenderedMarkdown;
 use forge_markdown::suggestion::{SuggestionEdit, SuggestionTarget};
 
-use super::{
-    model::*,
-    projection::{CapturedComparison, ComparisonProjection, DiffProjection, PageRequest},
-    source::{CapturedSource, DiffContent, DiffSource},
-};
-use forge_buffer::{
-    identity::DocumentId,
-    region::{Boundary, RegionLayout},
-    width::WidthProfile,
-};
+use super::projection::{ComparisonProjection, PageCursor};
 use forge_syntax::source::{Representation, SourceVersion};
+use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
+use forge_syntax::workers::WorkPriority;
+
+/// Current disposition of a single verified suggestion.
+#[derive(Clone)]
+pub enum Preview {
+    Ready(Box<SuggestionPages>),
+    Applied,
+    Outdated,
+}
+
+impl Preview {
+    /// Compare the entire current document while keeping the captured edit for application.
+    pub async fn resolve(
+        edit: &SuggestionEdit,
+        id: &TargetId,
+        text: &str,
+        language: Option<SyntaxLanguage>,
+        syntax: &Arc<SourceAnalysis>,
+        diff: &Arc<DiffEngine>,
+    ) -> Result<Self, ContractError> {
+        let lines: Vec<_> = text.lines().collect();
+        if edit.first_line == 0 || edit.start_line < edit.first_line || edit.end_line < edit.start_line
+            || edit.end_line - edit.first_line >= edit.original.len() as u64
+        {
+            return Err(ContractError("invalid suggestion range"));
+        }
+        let expected = usize::try_from(edit.first_line - 1)
+            .map_err(|_| ContractError("source offset overflow"))?;
+        let start = usize::try_from(edit.start_line - edit.first_line)
+            .map_err(|_| ContractError("source start overflow"))?;
+        let end = usize::try_from(edit.end_line - edit.first_line)
+            .map_err(|_| ContractError("source end overflow"))? + 1;
+        let mut proposed = edit.original.clone();
+        proposed.splice(start..end, edit.replacement.iter().cloned());
+        let Some(offset) = locate(&lines, &edit.original, expected) else {
+            return Ok(if locate(&lines, &proposed, expected).is_some() {
+                Self::Applied
+            } else {
+                Self::Outdated
+            });
+        };
+        if proposed == edit.original {
+            return Ok(Self::Applied);
+        }
+
+        // Splice at original byte boundaries so unchanged CRLF and final lines stay exact.
+        let mut boundaries = text.split_inclusive('\n').scan(0, |offset, line| {
+            *offset += line.len();
+            Some(*offset)
+        });
+        let first = offset + start;
+        let from = if first == 0 {
+            0
+        } else {
+            boundaries.nth(first - 1).ok_or(ContractError("missing start"))?
+        };
+        let to = boundaries.nth(end - start - 1).ok_or(ContractError("missing end"))?;
+        let newline = if text[from..to].contains("\r\n") { "\r\n" } else { "\n" };
+        let mut replacement = edit.replacement.join(newline);
+        if !edit.replacement.is_empty() && (text[..to].ends_with('\n') || replacement.is_empty()) {
+            replacement.push_str(newline);
+        }
+        let mut after = text.to_owned();
+        after.replace_range(from..to, &replacement);
+        let version = |bytes| SourceVersion::new(bytes, Representation::Raw)
+            .map_err(|_| ContractError("invalid suggestion document"));
+        let pair = DocumentPair::Both(
+            version(text.as_bytes().to_vec())?,
+            version(after.into_bytes())?,
+        );
+        let priority = WorkPriority::Visible;
+        let mut roots = [None, None];
+        if let Some(language) = language {
+            for (slot, source) in roots.iter_mut().zip([pair.old(), pair.new_side()]) {
+                let request = ParseRequest {
+                    source: source.clone(),
+                    language,
+                    priority,
+                    deadline: None,
+                };
+                match syntax.analyze(request).await {
+                    Ok(root) => *slot = Some(root),
+                    Err(_) => {
+                        roots = [None, None];
+                        break;
+                    }
+                }
+            }
+        }
+        let parsed = roots.each_ref().map(Option::as_ref);
+        let analysis = pair
+            .prepare(diff, parsed)
+            .analyze_one(priority)
+            .await
+            .map_err(|_| ContractError("suggestion comparison failed"))?;
+        let projection = ComparisonProjection::from_analysis(BlockId(id.0.clone()), analysis, 0, parsed);
+        let stream = SuggestionPages::from_projection(edit, id, projection)?;
+        Ok(Self::Ready(Box::new(stream)))
+    }
+
+    /// Replace a resolved fence with a non-interactive status or its current page.
+    pub fn render(
+        &self,
+        rendered: &mut RenderedMarkdown,
+        target: &SuggestionTarget,
+        pages: usize,
+    ) -> Result<Option<SuggestionPages>, ContractError> {
+        let status = match self {
+            Self::Ready(stream) => return project(rendered, target, Some(stream), pages),
+            Self::Applied => "Diff applied",
+            Self::Outdated => "Suggestion outdated",
+        };
+        let fence = rendered.suggestion_fence.first().ok_or(ContractError("missing suggestion"))?;
+        let range = fence.rows.start.saturating_sub(1)..fence.rows.end;
+        rendered.code.retain(|code| !code.row.iter().any(|row| range.contains(&row.position.row)));
+        forge_markdown::suggestion::replace_rows(rendered, range, vec![status.to_owned()])?;
+        Ok(None)
+    }
+}
+
+fn locate(lines: &[&str], selection: &[String], expected: usize) -> Option<usize> {
+    if selection.is_empty() {
+        return None;
+    }
+    if lines
+        .get(expected..expected.checked_add(selection.len())?)
+        .is_some_and(|span| span == selection)
+    {
+        return Some(expected);
+    }
+    let mut matches = lines
+        .windows(selection.len())
+        .enumerate()
+        .filter(|(_, span)| *span == selection);
+    let (offset, _) = matches.next()?;
+    matches.next().is_none().then_some(offset)
+}
 
 /// Embed a completed reply's validated replacement at its Markdown fence.
 pub fn project(
@@ -139,8 +269,6 @@ pub struct SuggestionPages {
     id: TargetId,
     edit: Arc<SuggestionEdit>,
     projection: ComparisonProjection,
-    content: Arc<DiffContent>,
-    request: PageRequest,
     blocks: Vec<Arc<[BufferBlock]>>,
 }
 
@@ -155,64 +283,15 @@ impl SuggestionPages {
             comparison.source.clone(),
             comparison.line_offset,
         )?;
-        let identity = format!(
-            "{:?}/{:?}/{}",
-            comparison.source.old().identity(),
-            comparison.source.new_side().identity(),
-            comparison.line_offset
-        );
-        let version = FileVersion {
-            file: FileId(edit.path.clone()),
-            comparison: ComparisonId(identity),
-        };
-        let view = ViewStamp {
-            instance: DiffViewInstance {
-                document: DocumentId(id.0.clone()),
-                id: DiffViewInstanceId(id.0.clone()),
-                scope: ScopeId(id.0.clone()),
-            },
-            epoch: Epoch(0),
-            options: None,
-        };
-        let source = CapturedSource {
-            instance: view.instance.clone(),
-            epoch: view.epoch.clone(),
-            version: version.clone(),
-            evidence: Arc::new(DiffContent::Comparison(comparison)),
-        };
-        let content = source
-            .content(ContentRequest {
-                view: view.clone(),
-                version: version.clone(),
-            })
-            .map_err(|_| ContractError("suggestion evidence changed"))?;
-        let request = PageRequest {
-            view,
-            placement: FilePlacement {
-                section: SectionId(id.0.clone()),
-                file: version.file.clone(),
-            },
-            version,
-            membership: Membership::Whole,
-            node: NodeRef {
-                id: FoldId(id.0.clone()),
-                generation: 0,
-            },
-            loaded_rows: 0,
-            layout: RegionLayout {
-                width: WidthProfile::default(),
-                indent_cells: 0,
-                parent: None,
-            },
-            limits: super::page_limits(),
-        };
+        Self::from_projection(edit, id, projection)
+    }
+
+    fn from_projection(edit: &SuggestionEdit, id: &TargetId, projection: ComparisonProjection) -> Result<Self, ContractError> {
         Ok(Self {
             id: id.clone(),
             edit: Arc::new(edit.clone()),
             blocks: vec![Arc::from([projection.heading(&edit.path)?])],
             projection,
-            request,
-            content,
         })
     }
 
@@ -223,17 +302,9 @@ impl SuggestionPages {
 
     /// Advance only the private successor, preserving the last published extent on failure.
     pub fn extend(&mut self, pages: usize) -> Result<(), ContractError> {
-        let adapter = CapturedComparison {
-            end: Boundary::DocumentEnd,
-        };
         while self.pages() < pages && self.projection.more() {
-            let page = adapter
-                .prepare(&self.content, Some(&self.projection), &self.request)
-                .map_err(|_| ContractError("suggestion page preparation failed"))?;
-            self.projection = page.successor;
-            self.request.loaded_rows = self.projection.loaded_rows();
-            for edit in page.edits {
-                self.blocks.push(edit.insert.into());
+            if let Some(blocks) = self.projection.prepare(super::page_limits())? {
+                self.blocks.push(blocks.into());
             }
         }
         Ok(())

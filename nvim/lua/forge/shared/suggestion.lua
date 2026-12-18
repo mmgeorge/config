@@ -99,7 +99,7 @@ end
 ---Replace the proposed span in a live buffer after verifying the captured lines.
 ---@param workspace string
 ---@param edit ForgeSuggestionEdit
----@param options? {save: boolean}
+---@param options? {save?: boolean}
 ---@return boolean applied
 ---@return string? reason Why the edit was not applied.
 function M.apply(workspace, edit, options)
@@ -142,7 +142,7 @@ end
 ---Ask before replacing, then apply the edit to the live buffer as one undoable change.
 ---@param workspace string Absolute workspace root that the edit's path is relative to.
 ---@param edit ForgeSuggestionEdit
----@param options? {save: boolean}
+---@param options? {save?: boolean, refresh?: fun(applied: boolean)}
 function M.confirm_apply(workspace, edit, options)
   local save = options and options.save
   if save then
@@ -155,6 +155,7 @@ function M.confirm_apply(workspace, edit, options)
   local label = edit.path .. ":" .. edit.start_line .. "-" .. edit.end_line
   require("forge.infra.confirm").open({ save and "Replace code and save?" or "Replace code?", label }, function()
     local applied, reason = M.apply(workspace, edit, options)
+    if options and options.refresh then options.refresh(applied) end
     if not applied then
       require("forge.infra.notifications").warn(reason, "Suggested change")
     end

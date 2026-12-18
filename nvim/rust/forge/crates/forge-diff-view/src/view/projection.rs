@@ -189,22 +189,41 @@ impl ComparisonProjection {
         offset
             .checked_add(lines)
             .ok_or(ContractError("source range overflow"))?;
-        let identities = (source.old().identity(), source.new_side().identity());
         let analysis = forge_diff::engine::DiffEngine::analyze_inline(
             forge_diff::comparison::Input::Anchored(source.as_ref(), &[]),
             &forge_syntax::workers::WorkBudget::new(source.old().bytes().len() + source.new_side().bytes().len(), None),
         ).map_err(|_| ContractError("invalid captured analysis"))?
             .handle(forge_diff::source::PairId(0)).ok_or(ContractError("missing captured analysis"))?;
-        Ok(Self {
+        Ok(Self::from_analysis(identity, analysis, offset, [None, None]))
+    }
+
+    /// Use the same parsed versions for context and matching.
+    pub(super) fn from_analysis(
+        identity: BlockId,
+        analysis: forge_diff::cache::AnalysisHandle,
+        offset: usize,
+        syntax: [Option<&forge_syntax::syntax::HighlightedSource>; 2],
+    ) -> Self {
+        let source = analysis.source();
+        let identities = (source.old().identity(), source.new_side().identity());
+        let counts = analysis.line_counts();
+        let mut cursor = DisplayCursor::new(analysis, 3);
+        if let [Some(old), Some(new)] = syntax {
+            cursor = cursor.with_syntax_context(Some(old), Some(new));
+            cursor.enable_inline_replacements();
+        } else {
+            cursor = cursor.with_line_context();
+        }
+        Self {
             source: identities,
-            counts: analysis.line_counts(),
-            cursor: DisplayCursor::new(analysis, 3).with_line_context(),
+            counts,
+            cursor,
             presenter: DiffPresenter::new(Default::default()),
             offset,
             identity,
             next_row: 0,
             complete: false,
-        })
+        }
     }
 
     /// Render counts over all changes independently of the loaded extent.

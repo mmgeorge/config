@@ -197,12 +197,18 @@ their previous format.
 Agents may reply with a `suggestion START-END` fence when the request carries
 such a selection and a concrete replacement helps. The numbers are inclusive
 lines inside the linked fence. The fence body holds only the replacement lines,
-and an empty body deletes the span. When the reply completes, Forge compares the
-captured lines with the proposed result. The file heading shows the numbers
+and an empty body deletes the span. Forge checks the selection against the
+current source and previews the replacement in the context of the whole file.
+The prompt still contains only the selected lines. The file heading shows the numbers
 of added and deleted lines. Hunk headings and gutters use the original file's
 line numbers. Press Tab on the file or hunk heading to fold just that part
 of the reply. Scroll towards the end of a long preview to load more rows.
 Enter still applies the complete proposed replacement after confirmation.
+**Diff applied** replaces the preview after acceptance or when Forge finds
+the proposed result instead of the selection. **Suggestion outdated** means
+Forge cannot identify either version. Deleting an entire selection can show
+as outdated on reopen because no proposed lines remain to match. Restoring
+the original lines makes the suggestion available again.
 A reply with more than one suggestion
 fence, or a malformed, reversed, or out-of-range one, shows the fence as code
 with a one-line reason.

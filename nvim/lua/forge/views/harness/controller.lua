@@ -641,6 +641,7 @@ local function render()
       and (opening_epoch == nil or state.runtime_epoch == opening_epoch)
   end
   state.presentation = require("forge.views.harness.presentation").open({
+    workspace = state.session.workspace,
     show_exchange_timestamps = state.show_exchange_timestamps,
     show_sticky_prompt = state.show_sticky_prompt,
     startup_trace = state.startup_trace,
@@ -1758,7 +1759,12 @@ function M.open_timeline_entry()
     elseif action.kind == "url" then
       require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url, action.column)
     elseif action.kind == "suggestion" then
-      require("forge.shared.suggestion").confirm_apply(state.session.workspace, action.edit)
+      local presentation = state.presentation
+      require("forge.shared.suggestion").confirm_apply(state.session.workspace, action.edit, {
+        refresh = function(applied)
+          presentation.refresh_suggestion(action.edit.path, applied and captured.target or nil)
+        end,
+      })
     elseif action.kind == "declaration" then
       rpc.session.plan_declaration_get(state.session.id, action, function(snapshot, failure)
         if failure then notifications.error(failure, "Plan declaration") return end

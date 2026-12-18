@@ -11,6 +11,7 @@ use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::text::BufferText;
 use forge_buffer::width::LayoutWidth;
 use forge_diff_view::code::{CodeCaptures, MarkdownCodeSource};
+use forge_diff_view::view::suggestion::Preview;
 use forge_markdown::markdown::{LinkedCodeFence, MarkdownLink, MarkdownLinkKind, RenderedMarkdown};
 use forge_markdown::markdown::{LinkedDiffFence, MarkdownCode, MarkdownCodeRow, MarkdownFormula};
 use forge_markdown::suggestion::{RenderedSuggestion, SuggestionTarget};
@@ -38,6 +39,7 @@ pub struct ExcerptCache {
     suggestion_stream:
         std::sync::Mutex<HashMap<BlockId, forge_diff_view::view::suggestion::SuggestionPages>>,
     suggestion: HashMap<BlockId, Arc<forge_markdown::suggestion::SuggestionTarget>>,
+    preview: HashMap<BlockId, (Arc<RenderedSuggestion>, Preview)>,
 }
 
 impl ExcerptCache {
@@ -381,6 +383,11 @@ pub async fn declaration_context(
 /// Retain literal fenced source and its exact rendered positions for stale-result checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkdownSyntax {
+    /// Recheck a suggestion only when the corresponding source snapshot changes.
+    pub suggestion: Option<Arc<RenderedSuggestion>>,
+    pub buffer: Option<Arc<str>>,
+    pub applied: bool,
+    pub refresh: u64,
     /// Authored byte position of this fragment in the owning message.
     pub origin: usize,
     pub target: TargetId,
@@ -409,6 +416,12 @@ pub struct MessageProjection {
 }
 
 impl ExcerptCache {
+    /// Install a validated comparison without retaining stale pages.
+    pub fn preview_set(&mut self, block: BlockId, suggestion: Arc<RenderedSuggestion>, preview: Preview) {
+        self.suggestion_stream.lock().unwrap().remove(&block);
+        self.preview.insert(block, (suggestion, preview));
+    }
+
     pub fn retain_suggestions(
         &mut self,
         targets: impl IntoIterator<Item = (BlockId, Arc<SuggestionTarget>)>,
@@ -461,17 +474,19 @@ impl ExcerptCache {
             rendered.linked_diff.clear();
         }
         let suggestion_target = target.or_else(|| self.suggestion.get(&rendered.block.id).cloned());
+        let mut suggestion = None;
         if let Some(target) = &suggestion_target {
             let key = rendered.block.id.clone();
             let extent = self.suggestion_extent.get(&key).copied().unwrap_or(1);
             let retained = self.suggestion_stream.lock().unwrap().get(&key).cloned();
-            if let Some(stream) = forge_diff_view::view::suggestion::project(
-                &mut rendered,
-                target,
-                retained.as_ref(),
-                extent,
-            )? && (extent > 1 || !rendered.block.metadata.section.is_empty())
-            {
+            let preview = self.preview.get(&key);
+            let stream = match (preview, retained.as_ref()) {
+                (Some((_, preview)), None) => preview.render(&mut rendered, target, extent)?,
+                _ => forge_diff_view::view::suggestion::project(&mut rendered, target, retained.as_ref(), extent)?,
+            };
+            suggestion = preview.map(|(edit, _)| edit.clone())
+                .or_else(|| rendered.suggestion.clone().map(Arc::new));
+            if let Some(stream) = stream && (extent > 1 || !rendered.block.metadata.section.is_empty()) {
                 self.suggestion_stream.lock().unwrap().insert(key, stream);
             }
         }
@@ -512,7 +527,7 @@ impl ExcerptCache {
             .into_iter()
             .filter(|formula| math.is_none_or(|output| !output.contains_key(&formula.expression)))
             .collect();
-        let paged = rendered.suggestion.is_some() && !rendered.block.metadata.section.is_empty();
+        let paged = suggestion.is_some() || (rendered.suggestion.is_some() && !rendered.block.metadata.section.is_empty());
         let syntax = if paged
             || !rendered.linked_diff.is_empty()
             || !rendered.code.is_empty()
@@ -521,6 +536,10 @@ impl ExcerptCache {
         {
             let target = TargetId(format!("{id}:markdown-syntax"));
             Some(MarkdownSyntax {
+                suggestion,
+                buffer: None,
+                applied: false,
+                refresh: 0,
                 origin: 0,
                 target,
                 block: rendered.block.id.clone(),

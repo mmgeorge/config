@@ -396,6 +396,7 @@ pub(crate) async fn update(
                 )
             }
             PresentationRequest::Sync { document, .. }
+            | PresentationRequest::SuggestionRefresh { document, .. }
             | PresentationRequest::Snapshot { document }
             | PresentationRequest::Highlight { document }
             | PresentationRequest::Open { document, .. }

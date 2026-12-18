@@ -66,6 +66,10 @@ pub struct PreviewRequest {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SuggestionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<std::path::PathBuf>,
+    #[serde(default)]
+    applied: bool,
     /// Prompt the reply answers.
     request: String,
     /// Opening request of the same discussion, consulted when `request` has no linked fence.
@@ -178,7 +182,30 @@ pub(crate) async fn render(
             .get(&(rendered.block.id.clone(), base))
             .cloned()
     });
-    let stream = apply_suggestion(&mut rendered, suggestion.as_ref(), retained.as_ref())?;
+    let stream = if let Some(context) = &suggestion
+        && context.base.is_none()
+        && let Some(workspace) = &context.workspace
+        && let Some(target) = SuggestionTarget::resolve(&context.request, context.opening.as_deref())
+        && let forge_markdown::suggestion::SuggestionOutcome::Proposed(edit) =
+            forge_markdown::suggestion::interpret(&rendered.suggestion_fence, &target)
+    {
+        use forge_diff_view::view::suggestion::Preview;
+        let preview = if context.applied {
+            Preview::Applied
+        } else if let Some(text) = forge_harness::buffer::suggestion_source(workspace, &edit.path).await? {
+            let id = forge_buffer::identity::TargetId(format!("{}:suggestion", rendered.block.id.0));
+            Preview::resolve(
+                &edit, &id, &text, forge_syntax::syntax::SyntaxLanguage::for_path(&edit.path),
+                &host.syntax, &host.diff,
+            ).await?
+        } else {
+            Preview::Outdated
+        };
+        preview.render(&mut rendered, &target, 1)?
+            .filter(|_| !rendered.block.metadata.section.is_empty())
+    } else {
+        apply_suggestion(&mut rendered, suggestion.as_ref(), retained.as_ref())?
+    };
     let syntax_deadline = Instant::now() + Duration::from_secs(10);
     if let Err(error) = markdown_code_decorate(
         &mut rendered.block,
@@ -229,6 +256,8 @@ mod tests {
     #[test]
     fn suggestion_continuation_requires_original_edit_and_generation() {
         let mut context = SuggestionContext {
+            workspace: None,
+            applied: false,
             request: "```lua a.lua#L5-L5\ncall()\n```".into(),
             opening: None,
             pages: 1,
@@ -258,6 +287,8 @@ mod tests {
     async fn suggestion_highlights_the_replacement_in_the_selected_language() {
 
         let context = SuggestionContext {
+            workspace: None,
+            applied: false,
             pages: 1,
             base: None,
             request: "Simplify".into(),
@@ -302,6 +333,8 @@ mod tests {
     fn preview_with_suggestion_context_returns_edit() {
         let reply = "Rename it.\n\n```suggestion 2-2\nTWO\n```\n";
         let context = SuggestionContext {
+            workspace: None,
+            applied: false,
             pages: 1,
             base: None,
             request: "Can this be clearer?".into(),

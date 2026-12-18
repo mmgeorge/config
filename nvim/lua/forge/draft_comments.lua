@@ -87,7 +87,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field standalone boolean
 ---@field full_width boolean
 ---@field markdown boolean
----@field preview table<string, {source: string, profile: table, result?: ForgeMarkdownPreview, controller?: ForgeDiffController, loading?: boolean, failed?: boolean}>
+---@field preview table<string, {source: string, profile: table, suggestion?: ForgeSuggestionContext, result?: ForgeMarkdownPreview, controller?: ForgeDiffController, loading?: boolean, failed?: boolean}>
 ---@field preview_redraw boolean?
 ---@field preview_row? table<integer, ForgeCommentPreviewRow> Rebuilt each render from zero-based buffer rows.
 ---@field sync_editability? fun() Preserve the embedding document's edit and modified state.
@@ -1694,6 +1694,7 @@ end
 ---Get the verified edit behind a suggestion preview row under the cursor.
 ---@param window integer
 ---@return ForgeSuggestionEdit?
+---@return fun(applied: boolean)?
 function M.suggestion_at_cursor(window)
   local state = state_by_buf[vim.api.nvim_win_get_buf(window)]
   if not state then return end
@@ -1708,13 +1709,19 @@ function M.suggestion_at_cursor(window)
   local entry = state.preview[("comment:%d:%s:%s"):format(state.buf, annotation.id, "reply:" .. index)]
   local result = entry and entry.result
   local preview = result and result.suggestion
-  if not preview then return end
+  if not entry or not result or not preview then return end
   -- The projection records each buffer row's preview source row, so duplicate line text cannot match a wrong row.
   local mapped = state.preview_row and state.preview_row[row]
   -- The host replaces only the fence body. Its info row sits immediately above the diff.
   if mapped and mapped.id == result.block.id
     and mapped.source_row >= preview.rows.start - 1 and mapped.source_row < preview.rows["end"] then
-    return preview.edit
+    return preview.edit, function(applied)
+      if state_by_buf[state.buf] ~= state or state.preview[mapped.id] ~= entry then return end
+      if entry.controller then entry.controller:close() end
+      state.preview[mapped.id] = nil
+      if entry.suggestion then entry.suggestion.applied = applied end
+      M.update(state.buf, {})
+    end
   end
 end
 

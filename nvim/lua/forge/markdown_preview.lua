@@ -20,6 +20,8 @@ local M = {}
 ---@field edit ForgeSuggestionEdit
 
 ---@class ForgeSuggestionContext
+---@field workspace? string Workspace containing the selected source.
+---@field applied? boolean Whether this preview follows a successful save.
 ---@field base? integer Published generation containing the preceding page.
 ---@field pages? integer Requested comparison extent, including the first page.
 ---@field request string Prompt the reply answers.

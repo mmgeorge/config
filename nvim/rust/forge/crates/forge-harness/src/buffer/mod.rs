@@ -10,6 +10,7 @@ pub mod projection;
 mod question;
 pub mod session;
 mod source_excerpt;
+pub use source_excerpt::suggestion_source;
 mod status;
 mod syntax;
 pub use forge_transcript::tool;
