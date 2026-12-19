@@ -285,7 +285,7 @@ struct MockSession {
     receipts: AcceptedInputOwners,
     sink: ProviderEventSink,
     _resource_lease: Option<Arc<dyn session::ResourceLease>>,
-    selection: Mutex<session::ResourceSelection>,
+    selection: Mutex<session::ResourceOverrides>,
     model: Mutex<session::ModelSelection>,
     invocation_model: Mutex<Option<String>>,
     access: Mutex<access::AccessPolicy>,

@@ -1,6 +1,6 @@
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::settings::{
-    ApplyImport, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled,
+    ApplyImport, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled, SetSkillEnabled,
 };
 use forge_harness::settings::{SettingScope, SettingsStore};
 use forge_provider_api::session::{McpToolSelection, McpTransport};
@@ -106,6 +106,67 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
             .unwrap(),
         provider_patch(Some("haiku"), None)
     );
+}
+
+/// Keep explicit choices across native regeneration without claiming newly added servers.
+#[tokio::test]
+async fn native_overrides_follow_names_after_regeneration() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join(".mock");
+    let skill = directory.join("skills/summary");
+    std::fs::create_dir_all(&skill)?;
+    std::fs::write(skill.join("SKILL.md"), "---\nname: summary\n---\nSummarize.")?;
+    let source = directory.join("mcp.json");
+    let mut native = NativeSettings::default();
+    native
+        .servers
+        .insert("archive", NativeServer::new(Path::new("indexer")));
+    std::fs::write(&source, serde_json::to_vec(&native)?)?;
+
+    let providers = MockProvider::default();
+    let (provider, _turns) = held_provider(descriptor());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    provider.with_session_open(move |request| {
+        let _ = sent.send(request.configuration.resources);
+        async { Ok(()) }
+    });
+    providers.session(with_models(provider)?);
+    let host = service_with(&providers);
+    let mut client = Client::new(&host);
+    forge_harness::ensure!(
+        host.initialize_services(1, initialize(&root)?)
+            .await?
+            .is_success(),
+        "services failed to start"
+    );
+    let disable = |name: &str| ResourceSelection::new(SettingScope::Workspace, name, None, false);
+    client.rpc(None, SetSkillEnabled(disable("summary"))).await?;
+    client.rpc(None, SetMcpEnabled(disable("archive"))).await?;
+    assert_eq!(std::fs::read(&source)?, serde_json::to_vec(&native)?);
+
+    native
+        .servers
+        .insert("archive", NativeServer::new(Path::new("replacement")));
+    native
+        .servers
+        .insert("search", NativeServer::new(Path::new("searcher")));
+    let regenerated = serde_json::to_vec(&native)?;
+    std::fs::write(&source, &regenerated)?;
+    let (session, _) = client.open_session(&root).await?;
+    let resources = received.recv().await.context("missing provider open")?;
+    assert_eq!(resources.mcp_overrides, [("archive".into(), false)].into());
+    assert_eq!(resources.skill_overrides, [("summary".into(), false)].into());
+    assert!(resources.mcp.is_empty());
+    let catalog = client
+        .rpc(
+            Some(&session),
+            forge_harness::protocol::settings::ListMcp::default(),
+        )
+        .await?;
+    assert!(catalog.iter().any(|row| row.name == "search" && row.enabled));
+    assert!(catalog.iter().any(|row| row.name == "archive" && !row.enabled));
+    assert_eq!(std::fs::read(source)?, regenerated);
+    host.sessions.shutdown(Duration::from_secs(2)).await
 }
 
 /// Import before opening a session so the native file can change between review and launch.

@@ -56,6 +56,8 @@ pub struct ConversationOptions {
     pub session_id: Option<String>,
     pub control_endpoint: Option<forge_provider_api::session::HostToolEndpoint>,
     pub mcp_servers: Vec<acp::McpServer>,
+    /// Native servers used for permission routing without supplying duplicate ACP launches.
+    pub native_servers: Vec<String>,
     /// Preserve host base instructions independently from per-invocation guidance.
     pub system_instructions: String,
 }
@@ -125,7 +127,7 @@ impl AcpConversation {
                 ));
             }
             servers.extend(options.mcp_servers);
-            let server_names = servers
+            let mut server_names = servers
                 .iter()
                 .map(|server| match server {
                     acp::McpServer::Http(server) => Ok(server.name.clone()),
@@ -133,6 +135,7 @@ impl AcpConversation {
                     _ => Err(OpenError::UnsupportedMcpTransport),
                 })
                 .collect::<std::result::Result<Vec<_>, OpenError>>()?;
+            server_names.extend(options.native_servers);
             state.set_mcp_server_names(server_names)?;
             let append = initialized
                 .agent_capabilities
@@ -1036,6 +1039,7 @@ mod tests {
                 session_id: None,
                 control_endpoint: None,
                 mcp_servers: Vec::new(),
+                native_servers: Vec::new(),
                 system_instructions: String::new(),
             },
             &Default::default(),

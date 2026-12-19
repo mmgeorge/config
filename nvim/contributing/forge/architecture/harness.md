@@ -74,4 +74,4 @@ Rollback selects the last exchange to retain. Harness coordinates the saved hist
 
 ## Embedded resources
 
-The embedded Harness resolves profiles, checks, skills and permission rules from caller-supplied data. It shares parsing and policy evaluation with the live host. The live host additionally owns filesystem discovery, session leases, history and provider processes.
+The embedded Harness resolves agent definitions, checks, skills and permission rules from caller-supplied data. It shares parsing and policy evaluation with the live host. The live host additionally owns filesystem discovery, session leases, history and provider processes.

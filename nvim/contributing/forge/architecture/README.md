@@ -27,7 +27,7 @@ Each chapter follows one part of this flow.
 | [Host and protocol](host-and-protocol.md) | Executable ownership, transport, admission, cancellation, and worker shutdown |
 | [Harness](harness.md) | Sessions, exchanges, input delivery, tasks, recovery, and compaction |
 | [Permissions](permissions.md) | Access scopes, approval modes, saved rules, and shell command analysis |
-| [Child agents](child-agents.md) | Delegated conversations, profiles, and session inspection tools |
+| [Child agents](child-agents.md) | Delegated conversations, native agent definitions, and session inspection tools |
 | [Timeline](timeline.md) | Transcript publication, paging, check results, status, and metrics |
 | [Providers](providers.md) | Provider adapters, capabilities, normalized activity, and cancellation |
 | [Provider configuration](provider-configuration.md) | Settings, MCP servers, skills, and models |

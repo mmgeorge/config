@@ -136,6 +136,10 @@ async fn fork_copies_only_the_verified_checkpoint_and_releases_the_target()
     let (provider, session, _events, mut socket) = open_durable().await;
     let history = session.binding.provider_session_id.clone().unwrap();
     let checkpoint = forge_provider_api::CheckpointId::new("inherited-turn")?;
+    let mut configuration = session.configuration.clone();
+    configuration.resources.mcp_overrides =
+        [("weather".into(), false), ("charts".into(), true)].into();
+    configuration.resources.skill_overrides = [("forecast".into(), false)].into();
     let request = forge_provider_api::SessionForkRequest {
         source: forge_provider_api::ForkSource::BindingCheckpoint {
             binding: session.binding.id.clone(),
@@ -145,7 +149,7 @@ async fn fork_copies_only_the_verified_checkpoint_and_releases_the_target()
         target: forge_provider_api::ForkTarget {
             thread_id: forge_provider_api::testing::root_thread("inherited-fork-target"),
             workspace: session.workspace.clone(),
-            configuration: session.configuration.clone(),
+            configuration,
             system_instructions: String::new(),
         },
     };
@@ -157,9 +161,31 @@ async fn fork_copies_only_the_verified_checkpoint_and_releases_the_target()
         )
         .await;
 
+        answer_native_request(&mut socket, "config/read", peer::native_settings()).await;
         let copied =
             answer_native_request(&mut socket, "thread/fork", opened("inherited-fork-target"))
                 .await;
+        let config = copied.parameters::<peer::ThreadSettings>().config;
+        let servers = config.mcp_servers.unwrap();
+        assert!(!servers["weather"].enabled);
+        assert!(servers["charts"].enabled);
+        assert!(!servers.contains_key("tides"));
+        assert!(config.plugins.is_none());
+        let skills = config.skills.unwrap();
+        assert!(skills.bundled.is_none());
+        assert_eq!(
+            skills.config,
+            [
+                peer::SkillChoice {
+                    name: "maps".into(),
+                    enabled: false,
+                },
+                peer::SkillChoice {
+                    name: "forecast".into(),
+                    enabled: false,
+                },
+            ]
+        );
         let copied: ForkThread = copied.parameters();
         assert_eq!(copied.thread_id, history.as_str());
         assert_eq!(copied.last_turn_id, checkpoint.as_str());

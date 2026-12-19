@@ -1926,7 +1926,7 @@ impl AcpSessionState {
         }
     }
 
-    /// Retain the server names sent at native open separately from display catalog updates.
+    /// Retain native and host server names for permission routing throughout this binding.
     pub(super) fn set_mcp_server_names(&self, names: Vec<String>) -> Result<()> {
         self.mcp_server_names.set(names).map_err(|_| {
             ProviderError::failure(

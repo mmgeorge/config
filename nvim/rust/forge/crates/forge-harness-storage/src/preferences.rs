@@ -213,7 +213,7 @@ pub fn host_get<Value: serde::de::DeserializeOwned>(
     host_get_on(&open(root)?, name)
 }
 
-/// Read the global Rulesync catalog root on the caller's connection.
+/// Read the Forge configuration directory on the caller's connection.
 pub fn catalog_root(connection: &Connection) -> Result<Option<std::path::PathBuf>> {
     Ok(connection
         .query_row("SELECT root FROM setting_catalog WHERE id=1", [], |row| {

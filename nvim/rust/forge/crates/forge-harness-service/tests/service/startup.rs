@@ -268,16 +268,13 @@ async fn missing_native_history_reports_the_cause_and_preserves_the_checkpoint()
 }
 
 #[tokio::test]
-async fn duplicate_mcp_sources_are_reported_before_provider_open() -> Result<()> {
+async fn workspace_mcp_shadows_global_without_blocking_provider_open() -> Result<()> {
     let providers = crate::MockProvider::default();
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
     let workspace = root.join("workspace");
-    let global = root
-        .join("rulesync-global")
-        .join(".rulesync")
-        .join("mcp.json");
-    let local = workspace.join(".rulesync").join("mcp.json");
+    let global = root.join("mock/mcp.json");
+    let local = workspace.join(".mock/mcp.json");
     for (path, command) in [(&global, "global-command"), (&local, "local-command")] {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(
@@ -287,26 +284,32 @@ async fn duplicate_mcp_sources_are_reported_before_provider_open() -> Result<()>
     }
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
-    let native = Arc::new(StartupProvider::default());
-    providers.session(native.clone());
+    let (native, _turns) = forge_test::provider::held_provider(crate::descriptor());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    native.with_session_open(move |request| {
+        let _ = sent.send(request.configuration.resources);
+        async { Ok(()) }
+    });
+    providers.session(crate::with_models(native)?);
     let mut options = initialize(&fixture)?;
     options.workspace = workspace.to_str().context("invalid workspace path")?.into();
     options.config_dir = Some(root.to_str().context("invalid config path")?.into());
     options.client_id = "duplicate-mcp-fixture".into();
-    options.provider = forge_provider_api::ProviderLaunch {
-        kind: forge_test::provider::catalog().select("copilot")?,
-        command: Vec::new(),
-    };
-    client.open_with(options).await?;
-    let text = startup_notice(&mut client).await?;
-    assert_eq!(native.calls.load(Ordering::Acquire), 0);
-    for expected in [
-        "play-mcp",
-        global.to_str().unwrap(),
-        local.to_str().unwrap(),
-        "Disable one",
-    ] {
-        assert!(text.contains(expected), "{text}");
-    }
+    let (session, _) = client.open_with(options).await?;
+    let resources = received.recv().await.context("provider did not open")?;
+    assert!(resources.mcp.is_empty());
+    assert!(resources.mcp_overrides.is_empty());
+    let catalog = client
+        .rpc(
+            Some(&session),
+            forge_harness::protocol::settings::ListMcp::default(),
+        )
+        .await?;
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].name, "play-mcp");
+    assert_eq!(
+        catalog[0].scope,
+        Some(forge_provider_api::catalog::ResourceScope::Workspace)
+    );
     host.sessions.shutdown(Duration::from_secs(5)).await
 }

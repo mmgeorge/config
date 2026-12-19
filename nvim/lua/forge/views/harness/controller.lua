@@ -2327,7 +2327,7 @@ function M.spawn_agent(profile, text, access, completed)
   if state.presentation then state.presentation.follow_tail() end
   rpc.active.agent_start(state.session.id, params, function(result, request_error)
     if request_error then notifications.error(request_error, "Harness agent") end
-    if result and result.warning then notifications.warn(result.warning, "Subagent profiles") end
+    if result and result.warning then notifications.warn(result.warning, "Subagents") end
     synchronize_state(nil, state)
     if completed then completed(request_error) end
   end)
@@ -2426,12 +2426,14 @@ end
 function M.open_spawn_picker(profile, access)
   local state = harness_state()
   local session_id = state.session and state.session.id
+  local provider = state.session and state.session.provider
   rpc.agent_profile_get(session_id, {}, function(snapshot, failure)
-    if not state.session or state.session.id ~= session_id then return end
-    if failure then notifications.error(failure, "Subagent profiles") return end
-    if type(snapshot.error) == "string" then notifications.warn(snapshot.error, "Subagent profiles") end
+    if not state.session or state.session.id ~= session_id or state.session.provider ~= provider then return end
+    if failure then notifications.error(failure, "Subagents") return end
+    if type(snapshot.error) == "string" then notifications.warn(snapshot.error, "Subagents") end
     require("forge.views.harness.spawn_picker").open({
-      host = picker_host(state), profile = profile, access = access, document = snapshot.document, session = state,
+      host = picker_host(state), profile = profile, access = access, session = state,
+      document = snapshot.document, sources = snapshot.sources,
       on_spawn = function(request, completed)
         M.with_state(state, function() M.spawn_agent(request, nil, nil, completed) end)
         return true

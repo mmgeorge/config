@@ -4,6 +4,7 @@ pub mod access;
 pub mod agent;
 pub mod approval;
 pub mod catalog;
+pub mod discovery;
 pub mod change;
 pub mod compaction;
 pub mod context;

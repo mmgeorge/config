@@ -69,9 +69,53 @@ pub(super) enum McpServer {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Settings {
+struct Settings<'a> {
     auto_memory_enabled: bool,
     permissions: Permissions,
+    #[serde(flatten)]
+    resources: &'a ResourceSettings,
+}
+
+/// Use process settings because Claude's live MCP toggle persists project preferences.
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResourceSettings {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skill_overrides: BTreeMap<String, &'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    denied_mcp_servers: Vec<ServerName>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    enabled_mcpjson_servers: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerName {
+    server_name: String,
+}
+
+impl ResourceSettings {
+    pub(crate) fn new(resources: &forge_provider_api::session::ResourceOverrides) -> Self {
+        let mut settings = Self::default();
+        for (name, enabled) in &resources.skill_overrides {
+            settings
+                .skill_overrides
+                .insert(name.clone(), if *enabled { "on" } else { "off" });
+        }
+        for (name, enabled) in &resources.mcp_overrides {
+            if name == crate::tools::targets::HOST_TOOL_SERVER {
+                continue;
+            }
+            if *enabled {
+                settings.enabled_mcpjson_servers.push(name.clone());
+            } else {
+                settings.denied_mcp_servers.push(ServerName {
+                    server_name: name.clone(),
+                });
+            }
+        }
+        settings
+    }
 }
 
 #[derive(Serialize)]
@@ -87,7 +131,7 @@ pub(crate) struct LaunchSpec {
     pub effort: Option<String>,
     pub planning: bool,
     pub mcp_config: McpConfig,
-    pub plugin_dir: Option<PathBuf>,
+    pub resources: ResourceSettings,
 }
 
 /// Where the CLI reads its MCP server configuration.
@@ -143,17 +187,15 @@ impl LaunchSpec {
             "--include-partial-messages".to_owned(),
             "--permission-prompt-tool=stdio".to_owned(),
             "--thinking-display=summarized".to_owned(),
-            // User-level hooks and permission rules must not run inside Harness sessions.
-            "--setting-sources=project,local".to_owned(),
             format!(
                 "--settings={}",
                 serde_json::to_string(&Settings {
                     auto_memory_enabled: false,
                     permissions: Permissions { ask: ["*"] },
+                    resources: &self.resources,
                 })
-                .expect("fixed Claude launch settings serialize")
+                .expect("Claude launch settings serialize")
             ),
-            "--strict-mcp-config".to_owned(),
             "--mcp-config".to_owned(),
             match &self.mcp_config {
                 McpConfig::Inline(config) => config.clone(),
@@ -170,9 +212,6 @@ impl LaunchSpec {
         }
         if let Some(effort) = &self.effort {
             arguments.push(format!("--effort={effort}"));
-        }
-        if let Some(plugin_dir) = &self.plugin_dir {
-            arguments.push(format!("--plugin-dir={}", plugin_dir.display()));
         }
         match &self.start {
             SessionStart::Fresh { session_id } => {
@@ -204,6 +243,8 @@ impl LaunchSpec {
                 }
             }
             SessionStart::Ephemeral => {
+                arguments.push("--setting-sources=project,local".to_owned());
+                arguments.push("--strict-mcp-config".to_owned());
                 arguments.push("--no-session-persistence".to_owned());
                 arguments.push("--tools=".to_owned());
                 arguments.push("--safe-mode".to_owned());

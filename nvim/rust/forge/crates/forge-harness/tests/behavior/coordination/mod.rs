@@ -1,125 +1,77 @@
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    agent::{
-        AgentProfileStore, ModelSettings, ProfileHistory, ProfileMode, ProfileOverride,
-        ProfileScope, ProfileSource, SaveProfile,
-    },
+    agent::{AgentProfileStore, ModelSettings, ProfileScope, SaveProfile},
     settings::SettingsStore,
 };
 use std::fs;
 
 /// Verify the picker and spawn eligibility against the same persisted settings.
 #[test]
-fn profile_overrides_follow_the_root_provider_and_reject_stale_edits() -> Result<()> {
+fn provider_native_agent_defaults_are_independently_overridable() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let directory = root.path().join(".rulesync/subagents");
+    let directory = root.path().join(".codex/agents");
     fs::create_dir_all(&directory)?;
-    let definition =
-        "---\nname: audit\nforge:\n  history: fresh\ntargets: [codexcli]\n---\nReview.\n";
-    let path = directory.join("audit.md");
+    let path = directory.join("audit.toml");
+    let definition = r#"
+name = "survey-orchard"
+description = "Inspect fruit."
+model = "pear"
+model_reasoning_effort = "low"
+service_tier = "fast"
+developer_instructions = "Inspect apples."
+"#;
     fs::write(&path, definition)?;
-    let open = |provider: &str| -> Result<_> {
-        let catalog = forge_test::provider::catalog();
-        Ok(AgentProfileStore::new(
+    let catalog = forge_test::provider::catalog();
+    let provider = catalog.select("codex")?;
+    let open = || {
+        AgentProfileStore::new(
             catalog,
             root.path().join("data"),
             root.path().into(),
-            catalog.select(provider)?,
-        ))
+            provider.clone(),
+        )
     };
-    let row = |store: &AgentProfileStore| -> Result<ProfileSource> {
-        store
-            .snapshot()?
-            .sources
-            .into_iter()
-            .find(|source| source.name == "audit")
-            .context("missing audit profile")
-    };
-    let first = open("copilot")?;
-    let other = open("claude")?;
-    let original = row(&first)?;
-    let id = original.id;
-    assert_eq!(original.effective_provider.as_str(), "codex");
-    let change_model = SaveProfile::Override(ProfileOverride {
+    let first = open();
+    let source = first.snapshot()?.sources.into_iter()
+        .find(|source| source.name == "survey-orchard")
+        .context("agent missing")?;
+    let id = source.id;
+    assert_eq!(source.effective, source.defaults);
+    assert!(source.model_override.is_none());
+    first.save(SaveProfile::Model {
         id: id.clone(),
-        model_provider: Some("claude".into()),
-        model_override: Some(ModelSettings {
-            model: Some("selected".into()),
+        model_override: ModelSettings {
             effort: Some("high".into()),
             ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let provider = |name: &str| {
-        SaveProfile::Override(ProfileOverride {
-            id: id.clone(),
-            provider: Some(name.into()),
-            ..Default::default()
-        })
-    };
-    let fork = |mode| SaveProfile::History {
-        id: id.clone(),
-        mode,
-        history: ProfileHistory::Fork,
-    };
-    assert!(first.save(change_model.clone()).is_err());
-    first.save(provider("claude"))?;
-    first.save(change_model.clone())?;
-    first.save(fork(ProfileMode::Global))?;
-    let shared = row(&other)?;
-    assert_eq!(
-        shared
-            .model_override
-            .as_ref()
-            .and_then(|settings| settings.model.as_deref()),
-        Some("selected")
-    );
-    assert_eq!(shared.history, ProfileHistory::Fork);
-    first.save(SaveProfile::Mode {
-        set_mode: ProfileMode::Provider,
+        },
     })?;
-    assert!(first.save(change_model.clone()).is_err());
-    assert_eq!(row(&first)?.history, ProfileHistory::Fresh);
-    first.save(fork(ProfileMode::Provider))?;
-    other.save(SaveProfile::Override(ProfileOverride {
+    let updated = open().snapshot()?.sources.into_iter()
+        .find(|source| source.id == id)
+        .context("agent missing")?;
+    assert_eq!(updated.effective.model.as_deref(), Some("pear"));
+    assert_eq!(updated.defaults.effort.as_deref(), Some("low"));
+    assert_eq!(updated.effective.effort.as_deref(), Some("high"));
+    assert_eq!(updated.effective.service_tier.as_deref(), Some("fast"));
+    let reset = first.save(SaveProfile::ResetModel {
         id: id.clone(),
-        mode: ProfileMode::Provider,
-        enabled: Some(false),
-        ..Default::default()
-    }))?;
-    assert!(other.require_enabled("audit").is_err());
-    first.require_enabled("audit")?;
-    assert_eq!(row(&other)?.history, ProfileHistory::Fresh);
-    assert_eq!(row(&open("copilot")?)?.history, ProfileHistory::Fork);
-    first.save(SaveProfile::ResetHistory {
-        id: id.clone(),
-        mode: ProfileMode::Provider,
-        reset_history: true,
+        reset_model: true,
     })?;
-    assert_eq!(row(&first)?.history, ProfileHistory::Fresh);
-    other.save(SaveProfile::Mode {
-        set_mode: ProfileMode::Global,
-    })?;
-    assert_eq!(row(&first)?, shared);
-    first.save(provider("inherit"))?;
-    assert!(first.save(change_model).is_err());
-    let inherited = row(&first)?;
-    assert_eq!(inherited.effective_provider.as_str(), "copilot");
-    assert!(inherited.model_override.is_none());
-    first.save(provider("default"))?;
-    assert_eq!(row(&first)?.effective_provider.as_str(), "codex");
-    assert_eq!(fs::read_to_string(path)?, definition);
+    let original = reset.sources.iter().find(|source| source.id == id).unwrap();
+    assert_eq!(original.effective, original.defaults);
+    assert!(original.model_override.is_none());
+    assert_eq!(fs::read_to_string(&path)?, definition);
+    fs::remove_file(path)?;
+    assert!(first.save(SaveProfile::Enable { id, enabled: false }).is_err());
     Ok(())
 }
 
-/// Disabled workspace definitions fall back to user profiles, and built-ins cannot be shadowed.
 #[test]
-fn profile_discovery_keeps_sources_independent_and_reserves_builtin_names() -> Result<()> {
+fn native_definitions_own_all_agent_names() -> Result<()> {
     let root = tempfile::tempdir()?;
     let data = root.path().join("data");
     let config = root.path().join("config");
-    let user = config.join("rulesync-global/.rulesync/subagents");
-    let workspace = root.path().join(".rulesync/subagents");
+    let user = config.join("mock/agents");
+    let workspace = root.path().join(".mock/agents");
     fs::create_dir_all(&user)?;
     fs::create_dir_all(&workspace)?;
     SettingsStore::open(&data)?.configure_catalog(&config)?;
@@ -139,23 +91,15 @@ fn profile_discovery_keeps_sources_independent_and_reserves_builtin_names() -> R
         catalog,
         data,
         root.path().into(),
-        catalog.select("copilot")?,
+        catalog.nonselectable_id().context("mock missing")?,
     );
     let initial = profiles.snapshot()?;
-    let errors = initial
-        .error
-        .as_deref()
-        .context("missing reserved-name errors")?;
-    let disable = |id| {
-        SaveProfile::Override(ProfileOverride {
-            id,
-            enabled: Some(false),
-            ..Default::default()
-        })
-    };
+    assert!(initial.error.is_none());
+    let disable = |id| SaveProfile::Enable { id, enabled: false };
     for name in ["worker", "plan-implementor"] {
-        assert!(errors.contains(&format!("reserved for a Forge built-in: {name}")));
-        profiles.save(disable(format!("builtin:{name}")))?;
+        let row = initial.sources.iter().find(|source| source.name == name).unwrap();
+        assert_eq!(row.description, "shadow");
+        profiles.save(disable(row.id.clone()))?;
         assert!(profiles.require_enabled(name).is_err());
     }
     assert_eq!(

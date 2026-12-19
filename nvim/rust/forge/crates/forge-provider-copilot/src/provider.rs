@@ -20,7 +20,6 @@ mod turn;
 mod usage;
 
 use self::callbacks::{CallbackRouter, NativeCallbackRouter};
-use self::profile::{ProfileSlot, RetainedResources};
 use crate::handle::CopilotSession;
 use crate::runtime::CopilotRuntime;
 use crate::sessions::CopilotSessions;
@@ -268,8 +267,6 @@ struct BindingState {
         >,
     >,
     cancellations: Mutex<HashMap<forge_provider_api::InvocationScope, CancelledInvocation>>,
-    retained_resources: Mutex<Option<Arc<RetainedResources>>>,
-    retired_resources: Mutex<Vec<Arc<RetainedResources>>>,
     settled: tokio::sync::Notify,
     retractions: Mutex<HashMap<forge_provider_api::OperationId, RetainedRetraction>>,
     retracted_inputs:
@@ -379,34 +376,6 @@ impl BindingState {
         Ok(())
     }
 
-    /// Retry only this binding's replaced layouts, retaining each failed profile under its owner.
-    async fn collect_retired_profiles(
-        &self,
-        operation: ProviderOperation,
-    ) -> Result<(), ProviderError> {
-        let mut retired = self.retired_resources.lock().await;
-        let mut failures = Vec::new();
-        retired.retain(|resources| match resources.close(operation) {
-            Ok(()) => false,
-            Err(error) => {
-                failures.push(error);
-                true
-            }
-        });
-        if failures.is_empty() {
-            return Ok(());
-        }
-        let primary = failures.remove(0);
-        Err(if failures.is_empty() {
-            primary
-        } else {
-            ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: failures,
-            }
-        })
-    }
-
     /// Join native execution while retaining ownership if the waiter is cancelled or times out.
     async fn collect_execution(&self) -> Result<Option<Result<(), ProviderError>>, ProviderError> {
         let mut active = self.active.lock().await;
@@ -432,9 +401,7 @@ pub struct CopilotProvider {
     runtime: Arc<CopilotRuntime>,
     generation_only: bool,
     binding_runtimes: Arc<Mutex<HashMap<forge_provider_api::ThreadId, Arc<CopilotRuntime>>>>,
-    sessions: Arc<CopilotSessions<RetainedResources>>,
-    runtime_root: PathBuf,
-    profiles: Arc<std::sync::Mutex<Vec<ProfileSlot>>>,
+    sessions: Arc<CopilotSessions>,
     bindings: Arc<Mutex<HashMap<BindingId, Arc<BindingState>>>>,
     owners: Arc<Mutex<HashMap<forge_provider_api::ThreadId, BindingId>>>,
     initialization_lock: Arc<Mutex<()>>,
@@ -447,15 +414,13 @@ pub struct CopilotProvider {
 }
 
 impl CopilotProvider {
-    /// Create the native owner with its private runtime resource root.
-    pub fn new(command: Vec<String>, runtime_root: PathBuf) -> Result<Self, ProviderError> {
+    /// Create the native owner. Copilot discovers resources under its own configuration root.
+    pub fn new(command: Vec<String>, _runtime_root: PathBuf) -> Result<Self, ProviderError> {
         Ok(Self {
             runtime: Arc::new(CopilotRuntime::new(command)),
             generation_only: false,
             binding_runtimes: Default::default(),
             sessions: Arc::new(CopilotSessions::new()),
-            runtime_root,
-            profiles: Arc::new(std::sync::Mutex::new(Vec::new())),
             bindings: Arc::new(Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
             initialization_lock: Arc::new(Mutex::new(())),
@@ -612,12 +577,6 @@ impl CopilotProvider {
             if let Some(shell) = state.callbacks.shell() {
                 shell.start_close().await.await?;
             }
-            if let Some(resources) = state.retained_resources.lock().await.as_ref() {
-                resources.close(ProviderOperation::ThreadClose)?;
-            }
-            state
-                .collect_retired_profiles(ProviderOperation::ThreadClose)
-                .await?;
         }
         runtime.finish_recovery(sessions).await?;
         for state in bindings {

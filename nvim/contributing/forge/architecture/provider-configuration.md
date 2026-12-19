@@ -1,6 +1,6 @@
 # Provider configuration
 
-Harness resolves settings and resource selections before a [provider](providers.md) opens a conversation. The adapter translates that selection into native configuration. A live binding records what the provider actually accepted.
+Each [provider](providers.md) owns its configuration and discovers its native resources. Harness resolves saved overrides before opening a conversation. The adapter applies those choices to the native session and reports what it can observe.
 
 ## Settings
 
@@ -18,7 +18,11 @@ Providers differ in how they discover instructions. Copilot resolves additional 
 
 ## Resources
 
-Forge combines global and workspace Rulesync resources with reviewed provider imports. The catalog retains references to credential sources. Adapters resolve launch values into isolated profiles and receive only the selected skills and servers. [Permissions](permissions.md) govern access to skill bundles and tool execution.
+Before a conversation opens, Harness reads metadata from the provider's user and workspace files. That gives the editor a catalog before a native session exists and lets Harness identify skill bundles for [permission checks](permissions.md). The same discovery layer locates [agent definitions](child-agents.md#agent-definitions). Providers resolve their own MCP launch settings and credentials.
+
+For interactive sessions, Harness sends explicit skill and MCP choices keyed by provider and resource name. An empty set of overrides leaves native defaults in effect, so a newly installed resource can appear without a Forge configuration change. Tool-free background work retains its separate isolation policy.
+
+Codex applies thread configuration. Copilot supplies exclusions at startup and verifies explicit settings through session calls. Claude uses process settings because its live MCP toggle can write project preferences. Antigravity applies choices in a private CLI profile when the conversation opens. Enablement and readiness are separate observations. A configured MCP server can still be connecting or require authentication, and Antigravity does not report live readiness.
 
 Native open and resource edits share an admission boundary. A pending open retains its selection until the outcome is known. If a provider cannot change resources on a live binding, the picker can update defaults for a later open while showing the current binding's effective selection.
 

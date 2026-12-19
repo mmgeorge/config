@@ -2,6 +2,9 @@
 
 mod features;
 
+use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
+use forge_provider_api::discovery::{AgentFormat, NativeSources};
+use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
@@ -25,9 +28,51 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
             reasoning_effort: "low",
         }),
         capability,
+        native_sources,
         create,
         mcp_launch_incompatibility: |_| None,
     }
+}
+
+/// Locate native definitions without constructing the provider.
+fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
+    let mut sources = NativeSources {
+        agent_format: Some(AgentFormat::Markdown),
+        ..NativeSources::default()
+    };
+    let home = std::env::home_dir();
+    let personal = home.as_ref().map(|root| root.join(".copilot"));
+    let configured = NativeSources::configured_directory("COPILOT_HOME");
+    if (configured.is_none() || configured == personal) && let Some(home) = home {
+        sources.skills.push((home.join(".agents/skills"), Global));
+    }
+    if let Some(directory) = configured.or(personal) {
+        sources.include(&directory, Global, "mcp-config.json");
+    }
+
+    // Copilot searches each directory kind across the whole repository before the next.
+    let layers = NativeSources::workspace_layers(workspace);
+    for directory in [".claude/skills", ".agents/skills", ".github/skills"] {
+        for layer in &layers {
+            sources.skills.push((layer.join(directory), Workspace));
+        }
+    }
+    for directory in [".claude/agents", ".github/agents"] {
+        for layer in &layers {
+            sources.agents.push((layer.join(directory), Workspace));
+        }
+    }
+    for layer in layers {
+        let primary = layer.join(".mcp.json");
+        let fallback = layer.join(".github/mcp.json");
+        let source = if !primary.is_file() && fallback.is_file() {
+            fallback
+        } else {
+            primary
+        };
+        sources.mcp.push((source, Workspace));
+    }
+    sources
 }
 
 /// Declare support before any runtime restrictions apply.
@@ -46,7 +91,7 @@ fn capability() -> ProviderCapability {
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
             tracked_submission: true,
-            resource_target: Some("copilotcli".into()),
+            native_resources: true,
             ..Default::default()
         },
         native_fork: true,

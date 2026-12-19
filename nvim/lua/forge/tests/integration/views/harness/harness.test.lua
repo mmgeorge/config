@@ -867,9 +867,9 @@ T["editor_and_agent_prompts_share_prompt_setup"] = function()
   require("forge.views.harness.spawn_picker").open({
     host = { control_win = vim.api.nvim_get_current_win() },
     session = second, profile = "worker", access = "read",
-    document = { default_profile = "worker", profiles = { worker = {
-      enabled = true, description = "Worker", provider = "mock", model = model.id, reasoning_effort = "low",
-    } } },
+    document = { default_profile = "worker", profiles = { worker = { enabled = true, description = "Worker" } } },
+    sources = { { id = "local", scope = "workspace", name = "worker", enabled = true, description = "Worker",
+      provider = "mock", defaults = {}, effective = { model = model.id, effort = "low" } } },
     on_spawn = function(request) spawned = request end,
   })
   local child = assert(prompts.get(vim.api.nvim_get_current_buf()))
@@ -5173,6 +5173,59 @@ T["session_preview_preserves_transcript_view"] = function()
   eq({ restored_view.topline, restored_view.lnum, restored_view.col }, { india_view.topline, india_view.lnum, india_view.col })
   tabs.failures:assert_none()
 end
+T["native agent edits preserve other overrides and reset enablement independently"] = function()
+  require("forge.infra.config").setup({})
+  vim.o.columns, vim.o.lines = 140, 45
+  local picker = require("forge.views.picker")
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local source = {
+    id = "user/report", scope = "user", name = "report", provider = "mock", description = "Prepare a report",
+    enabled = false, enabled_override = false, defaults = { model = "compact", effort = "low" },
+    effective = { model = "large", effort = "low" }, model_override = { model = "large", effort = vim.NIL },
+  }
+  local snapshot = { sources = { source }, capabilities = {
+    discovery = true, enablement = true, model = true, effort = true, service_tier = false,
+  } }
+  host:respond(rpc.agent_profile_get, snapshot)
+  host:respond(rpc.active.agent_model_list, { models = { { id = "large", reasoning = { "high" } } } })
+  host:defer(rpc.agent_profile_save)
+  local state = require("forge.session").new_harness_state()
+  state.session = { id = "test", provider = "mock" }
+  local window = vim.api.nvim_get_current_win()
+  require("forge.views.harness.subagent_profiles").open(state, { control_win = window, window_list = { window } })
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  local function press(key) keymap.invoke(key, { buffer = picker._state_for_test().buf }) end
+  local function row()
+    local buf = picker._state_for_test().buf
+    return buffer.line(buf, assert(buffer.find_row(buf, "report")))
+  end
+  assert(row():match("compact%s+large%s+large"), row())
+  press("<Tab>")
+  press("<CR>")
+  press("<Down>")
+  press("<CR>")
+  local save = host:take(rpc.agent_profile_save)
+  eq(save.spec.params, { id = source.id, model_override = { model = "large", effort = "high" } })
+  source.model_override.effort, source.effective.effort = "high", "high"
+  save:reply(snapshot)
+  assert(row():match("low%s+high%s+high"), row())
+  press("<BS>")
+  save = host:take(rpc.agent_profile_save)
+  eq(save.spec.params, { id = source.id, model_override = { model = "large" } })
+  source.model_override.effort, source.effective.effort = nil, "low"
+  save:reply(snapshot)
+  press("<Tab>")
+  press("<BS>")
+  save = host:take(rpc.agent_profile_save)
+  eq(save.spec.params, { id = source.id, reset_enabled = true })
+  source.enabled_override, source.enabled = nil, true
+  save:reply(snapshot)
+  assert(row():find("● report", 1, true), row())
+  press("<Space>")
+  eq(host:take(rpc.agent_profile_save).spec.params, { id = source.id, enabled = false })
+end
+
 T["subagent_spawn_access"] = function()
   local picker = require("forge.views.picker")
   local spawn_picker = require("forge.views.harness.spawn_picker")

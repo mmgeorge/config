@@ -16,7 +16,7 @@ use super::wire::control::{
     OutboundControl,
 };
 use super::wire::stdin::UserInput;
-use super::wire::stdout::{RateLimit, ResultFrame, StdoutFrame, Window};
+use super::wire::stdout::{RateLimit, ResultFrame, StdoutFrame, SystemFrame, Window};
 use super::{ClaudeTransport, FrameHandler, TransportFailure};
 use crate::process::{
     ClaudeCommand, ClaudeLauncher, LaunchSpec, McpConfig, McpServer, SessionStart,
@@ -111,6 +111,7 @@ impl UnstartedSessions {
 /// returns that failure to its caller, which may launch another process for the same
 /// conversation, so the exit must not invalidate the session state both processes share.
 struct ProcessFrames {
+    skills: Arc<Mutex<Vec<String>>>,
     usage: Arc<Mutex<ClaudeUsage>>,
     session_id: Option<String>,
     state: Arc<ClaudeSessionState>,
@@ -135,6 +136,9 @@ impl ProcessFrames {
 impl FrameHandler for ProcessFrames {
     async fn frame(&self, frame: StdoutFrame) {
         match &frame {
+            StdoutFrame::System(SystemFrame::Init(init)) => {
+                self.skills.lock_unpoisoned().clone_from(&init.skills);
+            }
             StdoutFrame::RateLimit(event) => {
                 self.usage
                     .lock_unpoisoned()
@@ -180,7 +184,8 @@ pub(crate) struct ConversationOptions {
     pub workspace: String,
     pub system_instructions: String,
     pub mcp_servers: BTreeMap<String, McpServer>,
-    pub plugin_dir: Option<std::path::PathBuf>,
+    pub mcp_directory: Option<std::path::PathBuf>,
+    pub resources: crate::process::ResourceSettings,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub planning: bool,
@@ -188,6 +193,7 @@ pub(crate) struct ConversationOptions {
 
 /// The process currently serving a conversation.
 struct LiveProcess {
+    skills: Arc<Mutex<Vec<String>>>,
     usage: Arc<Mutex<ClaudeUsage>>,
     transport: Arc<ClaudeTransport>,
     initialized: InitializeResponse,
@@ -516,6 +522,11 @@ impl ClaudeConversation {
             .clone()
     }
 
+    /// Only the current process can attest to the skills it loaded at turn start.
+    pub(crate) async fn skills(&self) -> Vec<String> {
+        self.live.read().await.skills.lock_unpoisoned().clone()
+    }
+
     async fn transport(&self) -> Arc<ClaudeTransport> {
         self.live.read().await.transport.clone()
     }
@@ -709,13 +720,15 @@ impl ClaudeConversation {
     pub(crate) async fn reconfigure(
         &self,
         mcp_servers: BTreeMap<String, McpServer>,
-        plugin_dir: Option<std::path::PathBuf>,
+        mcp_directory: Option<std::path::PathBuf>,
+        resources: crate::process::ResourceSettings,
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<(), ProviderError> {
         {
             let mut options = self.options.write().await;
             options.mcp_servers = mcp_servers;
-            options.plugin_dir = plugin_dir;
+            options.mcp_directory = mcp_directory;
+            options.resources = resources;
         }
         self.restart(
             SessionStart::Resume {
@@ -870,6 +883,7 @@ async fn launch(
     };
     let usage = Arc::new(Mutex::new(ClaudeUsage::default()));
     let frames = Arc::new(ProcessFrames {
+        skills: Arc::default(),
         usage: usage.clone(),
         session_id,
         state: state.clone(),
@@ -943,6 +957,7 @@ async fn launch(
         });
     }
     Ok(LiveProcess {
+        skills: frames.skills.clone(),
         usage,
         transport,
         initialized,
@@ -1391,7 +1406,7 @@ fn launch_spec(
         failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol).with_source(error)
     })?;
     // Selected servers can carry credentials; only the built-in host server may stay inline.
-    let mcp_config = match &options.plugin_dir {
+    let mcp_config = match &options.mcp_directory {
         Some(profile) => {
             let path = profile.join("forge-mcp-config.json");
             std::fs::write(&path, config).map_err(|error| {
@@ -1414,7 +1429,7 @@ fn launch_spec(
         effort: options.effort.clone(),
         planning: options.planning,
         mcp_config,
-        plugin_dir: options.plugin_dir.clone(),
+        resources: options.resources.clone(),
     })
 }
 
@@ -1485,7 +1500,8 @@ pub(crate) async fn workspace_models(
         workspace: workspace.to_owned(),
         system_instructions: String::new(),
         mcp_servers: BTreeMap::new(),
-        plugin_dir: None,
+        mcp_directory: None,
+        resources: Default::default(),
         model: None,
         effort: None,
         planning: false,

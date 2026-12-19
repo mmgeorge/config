@@ -1,5 +1,8 @@
 //! Native identity, declared support and construction.
 
+use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
+use forge_provider_api::discovery::{AgentFormat, NativeSources};
+use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderError, ProviderIntegration, ProviderLaunch,
     approval::ApprovalMode,
@@ -19,6 +22,7 @@ pub const REGISTRATION: ProviderDefinition = ProviderDefinition {
     command: &["mock"],
     background_generation: None,
     capability,
+    native_sources,
     create,
     mcp_launch_incompatibility: |_| None,
 };
@@ -36,6 +40,19 @@ fn create(
     })
 }
 
+/// Locate fixture definitions without constructing the provider.
+fn native_sources(workspace: &Path, config: Option<&Path>) -> NativeSources {
+    let mut sources = NativeSources {
+        agent_format: Some(AgentFormat::Markdown),
+        ..NativeSources::default()
+    };
+    if let Some(directory) = config {
+        sources.include(&directory.join("mock"), Global, "mcp.json");
+    }
+    sources.include(&workspace.join(".mock"), Workspace, "mcp.json");
+    sources
+}
+
 /// Declare support before any runtime restrictions apply.
 fn capability() -> ProviderCapability {
     let approvals = vec![ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow];
@@ -48,7 +65,7 @@ fn capability() -> ProviderCapability {
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
             local_acceptance: true,
-            resource_target: Some("mock".into()),
+            native_resources: true,
             ..Default::default()
         },
         native_fork: true,

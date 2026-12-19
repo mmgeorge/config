@@ -15,18 +15,24 @@ use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestProm
 use forge_test::provider::step::barrier;
 pub(super) use transcript::{Transcript, text};
 
+/// Keep the test host's locked state files outside Git checkpoint capture.
+fn transcript_repository() -> Result<tempfile::TempDir> {
+    let root = forge_test_support::git_repository();
+    std::fs::create_dir_all(root.path().join(".git/info"))?;
+    std::fs::write(
+        root.path().join(".git/info/exclude"),
+        "/data/\n/.forge.json\n/.mock/\n",
+    )?;
+    Ok(root)
+}
+
 #[tokio::test]
 async fn linked_diff_pins_commit_and_branch_comparisons() -> Result<()> {
     use forge_git::test_support::{
         set_reference, stage_and_commit, write_commit, write_index_tree,
     };
     use forge_test::prelude::*;
-    let root = forge_test_support::git_repository();
-    std::fs::create_dir_all(root.path().join(".git/info"))?;
-    std::fs::write(
-        root.path().join(".git/info/exclude"),
-        "/data/\n/.forge.json\n",
-    )?;
+    let root = transcript_repository()?;
     let workspace = root.path().to_owned();
     let file = workspace.join("sample.ts");
     std::fs::write(&file, "const parent = 1\n")?;
@@ -472,7 +478,7 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
 #[tokio::test]
 async fn suggestion_shows_verified_scope_beyond_the_selection() -> Result<()> {
     use forge_test::prelude::*;
-    let root = forge_test_support::git_repository();
+    let root = transcript_repository()?;
     let file = root.path().join("orchard.rs");
     std::fs::write(&file, "fn harvest() {\n    pick();\n    sort();\n    wash();\n    pack();\n    ship();\n}\n")?;
     let mut test = Test::new().state(TestState::from(root)).await?;
@@ -481,7 +487,7 @@ async fn suggestion_shows_verified_scope_beyond_the_selection() -> Result<()> {
     test.chat("```rust orchard.rs#L6-L6\n    ship();\n```").await?;
     let frame = transcript.highlight().await?;
     let preview = frame.block.iter().find(|block| !block.metadata.gutter.is_empty())
-        .context("missing suggestion")?;
+        .with_context(|| format!("missing suggestion in {:?}", text(&frame)))?;
     assert!(preview.text.rows().any(|line| line.contains("fn harvest()")), "{:?}", preview.text.wire_rows());
     for token in ["harvest", "store"] {
         assert!(preview.metadata.visible_decoration.iter().any(|span| {

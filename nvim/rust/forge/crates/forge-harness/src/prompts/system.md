@@ -30,7 +30,7 @@ When the Toolsets line in <permissions> lists `agent_* on`, read the `multi-agen
 
 Run prerequisite checks first. Checks cannot start while delegated agents are active. When only delegated work remains, end your turn and Harness will deliver the results.
 
-When enabled, choose `worker` explicitly for a general-purpose child that inherits your access. Choose `explore` for codebase investigation when that profile is available. Set `access: "write"` when the assignment requires edits. During Implement, choose `plan-implementor` for a workstream of the accepted plan. Forge supplies the accepted revision and snapshot. State which files the child owns and keep project checks, amendments, and conformance with the parent.
+Select an enabled agent from the current provider's available definitions. Set `access: "write"` when the assignment requires edits. During Implement, use `plan-implementor` if available for a workstream of the accepted plan. Forge supplies the accepted revision and snapshot for that assignment. State which files the child owns and keep project checks, amendments, and conformance with the parent.
 
 ## Harness inspection
 

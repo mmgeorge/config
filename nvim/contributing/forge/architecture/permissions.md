@@ -6,7 +6,7 @@ The provider reports an operation, Harness evaluates it against the invoking ses
 
 Filesystem access bounds what a session can read and write. Approval mode controls how Harness handles undecided requests. Ask prompts the user, Deny rejects the request and Allow grants it once. Changing approval mode leaves filesystem scope intact.
 
-Planning restricts writes to the active authoring directory. Implementation adds the workspace and designated amendment and report locations within the user's write authority. [Managed children](child-agents.md#profiles) receive their own bounded access at launch. Changes to the root's settings cannot silently widen a child's existing authority.
+Planning restricts writes to the active authoring directory. Implementation adds the workspace and designated amendment and report locations within the user's write authority. [Managed children](child-agents.md#agent-definitions) receive their own bounded access at launch. Changes to the root's settings cannot silently widen a child's existing authority.
 
 ## Evaluation order
 

@@ -874,7 +874,7 @@ impl SettingsStore {
         Ok(())
     }
 
-    /// Resolve the global Rulesync definition source independently of the active workspace.
+    /// Resolve the Forge configuration directory independently of the active workspace.
     pub fn catalog_root(&self) -> Result<Option<PathBuf>> {
         crate::storage::preferences::catalog_root(&self.connection)
             .map_err(crate::HarnessError::from)
@@ -883,6 +883,7 @@ impl SettingsStore {
     /// Read catalog additions and disabled-by-default selections from one SQLite snapshot.
     pub(crate) fn catalog(
         &self,
+        providers: forge_provider_api::registry::ProviderCatalog,
         workspace: &str,
         session: &str,
         provider: &str,
@@ -892,8 +893,8 @@ impl SettingsStore {
             rusqlite::TransactionBehavior::Deferred,
         )?;
         let settings = self.get(workspace, session, provider)?;
-        let skill = self.skills(workspace)?;
-        let server = self.servers(workspace)?;
+        let skill = self.skills(providers, workspace, provider)?;
+        let server = self.servers(providers, workspace, provider)?;
         transaction.commit()?;
         Ok(CatalogSnapshot {
             settings,
@@ -903,9 +904,13 @@ impl SettingsStore {
     }
 
     /// Resolve shared and explicitly imported skills for one workspace.
-    pub(crate) fn skills(&self, workspace: &str) -> Result<Vec<super::SkillResource>> {
-        let mut skill =
-            super::ResourceCatalog::skills(self.catalog_root()?.as_deref(), Path::new(workspace))?;
+    pub(crate) fn skills(&self, providers: forge_provider_api::registry::ProviderCatalog, workspace: &str, provider: &str) -> Result<Vec<super::SkillResource>> {
+        let sources = providers.native_sources(
+            provider,
+            Path::new(workspace),
+            self.catalog_root()?.as_deref(),
+        );
+        let mut skill = super::ResourceCatalog::skills(&sources, provider)?;
         for (scope, resource) in self.imported(workspace)? {
             if let super::ImportedResource::Skill { mut resource } = resource {
                 resource.scope = Some(scope);
@@ -916,9 +921,13 @@ impl SettingsStore {
     }
 
     /// Resolve shared and explicitly imported MCP definitions without credential values.
-    pub(crate) fn servers(&self, workspace: &str) -> Result<Vec<super::catalog::ServerResource>> {
-        let mut server =
-            super::ResourceCatalog::servers(self.catalog_root()?.as_deref(), Path::new(workspace))?;
+    pub(crate) fn servers(&self, providers: forge_provider_api::registry::ProviderCatalog, workspace: &str, provider: &str) -> Result<Vec<super::catalog::ServerResource>> {
+        let sources = providers.native_sources(
+            provider,
+            Path::new(workspace),
+            self.catalog_root()?.as_deref(),
+        );
+        let mut server = super::ResourceCatalog::servers(&sources, provider, Path::new(workspace))?;
         for (scope, resource) in self.imported(workspace)? {
             if let Some(mut resource) = resource.server()? {
                 resource.scope = Some(scope);
@@ -955,6 +964,7 @@ impl SettingsStore {
     /// Preview native definitions and report collisions against the current effective selection.
     pub(crate) fn preview_import(
         &self,
+        providers: forge_provider_api::registry::ProviderCatalog,
         kind: super::ImportKind,
         source: &Path,
         scope: SettingScope,
@@ -971,7 +981,7 @@ impl SettingsStore {
         };
         let mut preview =
             super::NativeImport::read(kind, source, &namespace, Path::new(workspace))?;
-        let catalog = self.catalog(workspace, session, provider)?;
+        let catalog = self.catalog(providers, workspace, session, provider)?;
         preview.revision = catalog.settings.revision;
         let desired = catalog.settings.desired;
         for candidate in &mut preview.candidate {

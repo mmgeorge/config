@@ -2,7 +2,7 @@ use super::client_generation::{
     ClientGeneration, CollectedClient, CollectedSessions, FailedGeneration,
 };
 use super::compaction::{CompactionMonitor, CompactionSubscription};
-use super::handle::{CopilotClient, CopilotSession, SkillSelection};
+use super::handle::{CopilotClient, CopilotSession};
 use super::history_repair::{self, HistoryRepair};
 use super::session::SessionOptions;
 use super::terminal::CopilotTerminalMonitor;
@@ -10,7 +10,7 @@ use super::turn::CopilotTurnEvent;
 use crate::failure::{Context, Result};
 use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
 use forge_provider_api::permissions::ProviderPermissions;
-use forge_provider_api::session::McpLaunch;
+use forge_provider_api::session::{McpLaunch, ResourceLease};
 use forge_provider_api::terminal::TerminalInventory;
 use forge_provider_api::{Compaction, ProviderError, ProviderEventSink, ThreadId};
 use std::collections::HashMap;
@@ -52,26 +52,22 @@ pub struct SessionSelection {
 }
 
 /// Retain the host's resource lease for exactly the lifetime of its native binding.
-pub struct PreparedSession<P> {
+pub struct PreparedSession {
     /// Configure the replacement session.
     pub options: SessionOptions,
-    /// Reconcile selected skills only when the host manages resources.
-    pub skills: Option<Vec<SkillSelection>>,
-    /// Launch the selected MCP servers only for managed resources.
-    pub mcp: Option<Vec<McpLaunch>>,
-    /// Keep host resource files alive until the binding is retired.
-    pub profile: Option<P>,
+    /// Keep host resources alive until the binding is retired.
+    pub lease: Option<Arc<dyn ResourceLease>>,
 }
 
-type SessionSlot<P> = Arc<Mutex<Option<SessionBinding<P>>>>;
+type SessionSlot = Arc<Mutex<Option<SessionBinding>>>;
 type StartupTask =
     Arc<Mutex<Option<tokio::task::JoinHandle<Result<Arc<CopilotSession>, ProviderError>>>>>;
 
 /// Own native session replacement, history boundaries, and background readers.
-pub struct CopilotSessions<P> {
-    slots: Mutex<HashMap<ThreadId, SessionSlot<P>>>,
+pub struct CopilotSessions {
+    slots: Mutex<HashMap<ThreadId, SessionSlot>>,
     provisional: Arc<std::sync::Mutex<HashMap<ThreadId, Arc<CopilotSession>>>>,
-    leases: Arc<std::sync::Mutex<HashMap<ThreadId, Arc<P>>>>,
+    leases: Arc<std::sync::Mutex<HashMap<ThreadId, Arc<dyn ResourceLease>>>>,
     startups: std::sync::Mutex<HashMap<ThreadId, StartupTask>>,
     failed_startups: std::sync::Mutex<HashMap<ThreadId, Arc<ProviderError>>>,
     terminals: Mutex<HashMap<ThreadId, CopilotTerminalMonitor>>,
@@ -102,14 +98,14 @@ enum SessionHistory {
     Submitted,
 }
 
-struct SessionBinding<P> {
+struct SessionBinding {
     session: Arc<CopilotSession>,
     history: SessionHistory,
     repair: Option<HistoryRepair>,
     tool_schema: Vec<ControlToolDefinition>,
     compaction: Option<CompactionMonitor>,
     _mcp_startup: McpStartup,
-    _profile: Option<Arc<P>>,
+    _lease: Option<Arc<dyn ResourceLease>>,
 }
 
 /// Own selected MCP server startup after the binding opens.
@@ -144,7 +140,7 @@ impl Drop for McpStartup {
     }
 }
 
-impl<P: Send + Sync + 'static> CopilotSessions<P> {
+impl CopilotSessions {
     /// Create an empty registry.
     pub fn new() -> Self {
         Self {
@@ -173,7 +169,7 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
     ) -> Result<Arc<CopilotSession>>
     where
         F: FnOnce() -> Fut + Send,
-        Fut: Future<Output = Result<PreparedSession<P>>> + Send,
+        Fut: Future<Output = Result<PreparedSession>> + Send,
         V: FnOnce(&CopilotSession) -> Result<()> + Send,
     {
         let slot = self.slot(&selection.execution_owner).await;
@@ -272,19 +268,20 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         let correlation_id = selection.correlation_id.clone();
         let isolated_text = prepared.options.isolated_text;
         let options = prepared.options;
-        let profile = prepared.profile.map(Arc::new);
-        if let Some(profile) = &profile {
+        let resources = options.resources.clone();
+        let lease = prepared.lease;
+        if let Some(lease) = &lease {
             self.leases
                 .lock()
                 .map_err(|_| {
                     crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
                 })?
-                .insert(selection.execution_owner.clone(), profile.clone());
+                .insert(selection.execution_owner.clone(), lease.clone());
         }
-        let worker_profile = profile.clone();
+        let worker_lease = lease.clone();
         let native_operation = super::operation::current();
         let task = tokio::spawn(super::operation::scope(native_operation, async move {
-            let _profile = worker_profile;
+            let _lease = worker_lease;
             let session = Arc::new(
                 super::session::open(&client, options, permissions, tools, &correlation_id).await?,
             );
@@ -320,15 +317,12 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
             } else {
                 previous_repair
             };
-            if let Some(skills) = prepared.skills {
-                session.reconcile_skills(&skills).await?;
+            if !isolated_text && !resources.skill_overrides.is_empty() {
+                session.reconcile_skills(&resources.skill_overrides).await?;
             }
-            if let Some(mcp) = &prepared.mcp {
-                super::mcp::exclude_unselected(
-                    &session,
-                    mcp.iter().map(|launch| launch.name.as_str()),
-                )
-                .await?;
+            if isolated_text || !resources.mcp_overrides.is_empty() {
+                super::mcp::apply_overrides(&session, &resources.mcp_overrides, isolated_text)
+                    .await?;
             }
             self.disconnect(&selection.execution_owner, &mut active)
                 .await?;
@@ -382,8 +376,8 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
             repair,
             tool_schema,
             compaction,
-            _mcp_startup: McpStartup::spawn(session.clone(), prepared.mcp.unwrap_or_default()),
-            _profile: profile,
+            _mcp_startup: McpStartup::spawn(session.clone(), resources.mcp),
+            _lease: lease,
         });
         self.provisional
             .lock()
@@ -939,13 +933,6 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         })
     }
 
-    /// Retain the native profile independently until binding cleanup has joined every foreground worker.
-    pub async fn resources(&self, key: &ThreadId) -> Option<Arc<P>> {
-        let slot = self.slots.lock().await.get(key).cloned()?;
-        let active = slot.lock().await;
-        active.as_ref().and_then(|binding| binding._profile.clone())
-    }
-
     /// Disconnect one collected owner before allowing its history to be resumed.
     pub async fn retire(&self, key: &ThreadId) -> Result<()> {
         self.ensure_startup_collected(key)?;
@@ -1201,7 +1188,7 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
     }
 
     /// Get the preparation lock for one native session owner.
-    async fn slot(&self, key: &ThreadId) -> SessionSlot<P> {
+    async fn slot(&self, key: &ThreadId) -> SessionSlot {
         self.slots
             .lock()
             .await
@@ -1337,7 +1324,7 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
     async fn disconnect(
         &self,
         key: &ThreadId,
-        active: &mut Option<SessionBinding<P>>,
+        active: &mut Option<SessionBinding>,
     ) -> Result<()> {
         let Some(binding) = active.as_mut() else {
             return Ok(());

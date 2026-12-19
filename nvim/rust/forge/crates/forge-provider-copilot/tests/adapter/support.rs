@@ -183,7 +183,7 @@ pub(crate) fn configuration() -> SessionConfiguration {
             ..Default::default()
         },
         approval: forge_provider_api::approval::ApprovalMode::Deny,
-        resources: forge_provider_api::ResourceSelection::default(),
+        resources: forge_provider_api::ResourceOverrides::default(),
     }
 }
 

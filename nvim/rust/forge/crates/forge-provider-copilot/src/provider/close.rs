@@ -2,7 +2,6 @@
 
 use super::CopilotProvider;
 use super::callbacks::NativeCallbackRouter;
-use super::profile::collect_profiles;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation, SessionHistory};
 use forge_provider_runtime::error::failure;
@@ -52,7 +51,7 @@ impl CopilotProvider {
         }
 
         // Attempt independent cleanup even when foreground collection failed. The binding
-        // retains its profile, callbacks, native handle, and each unfinished phase for retry.
+        // retains its resource lease, callbacks, native handle, and each unfinished phase for retry.
         let session = state.session.read().await.clone();
         if !state.terminals_collected.load(Ordering::Acquire) {
             let terminals = if session.client_collected() {
@@ -130,22 +129,11 @@ impl CopilotProvider {
             && state.active.lock().await.is_none()
             && !state.turn.is_active()
             && state.callbacks.running_callbacks.load(Ordering::Acquire) == 0;
-        if state.native_retired.load(Ordering::Acquire)
-            && state.terminals_collected.load(Ordering::Acquire)
-            && foreground_collected
+        if failures.is_empty()
+            && (!state.native_retired.load(Ordering::Acquire)
+                || !state.terminals_collected.load(Ordering::Acquire)
+                || !foreground_collected)
         {
-            if let Some(resources) = state.retained_resources.lock().await.as_ref()
-                && let Err(error) = resources.close(ProviderOperation::ThreadClose)
-            {
-                failures.push(error);
-            }
-            if let Err(error) = state
-                .collect_retired_profiles(ProviderOperation::ThreadClose)
-                .await
-            {
-                failures.push(error);
-            }
-        } else if failures.is_empty() {
             failures.push(failure(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::ResourceConflict,
@@ -167,7 +155,6 @@ impl CopilotProvider {
         if !self.generation_only {
             state.runtime.shutdown().await?;
         }
-        state.retained_resources.lock().await.take();
         self.closed_bindings
             .lock()
             .expect("closed binding registry is not poisoned")
@@ -286,9 +273,6 @@ impl CopilotProvider {
             failures.push(error);
         }
         if let Err(error) = self.sessions.clear(collection).await {
-            failures.push(error);
-        }
-        if let Err(error) = collect_profiles(&self.profiles, ProviderOperation::Shutdown) {
             failures.push(error);
         }
         match failures.len() {

@@ -2,7 +2,6 @@
 
 use super::CopilotProvider;
 use super::callbacks::NativeCallbackRouter;
-use super::profile::make_profile;
 use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
 use forge_provider_api::control::ProviderTools;
 use forge_provider_api::generation::ReasoningSelection;
@@ -13,10 +12,8 @@ use forge_provider_api::{
     SessionConfiguration, SessionHistory,
 };
 use forge_provider_runtime::error::failure;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::sync::Mutex;
 
 impl CopilotProvider {
     pub(super) async fn configure_binding(
@@ -195,19 +192,7 @@ impl CopilotProvider {
                 )
             })?;
 
-        let profile = Arc::new(Mutex::new(Some(make_profile(
-            &self.profiles,
-            &self.runtime_root,
-            &next_request,
-        )?)));
-        let profile_path = profile
-            .lock()
-            .await
-            .as_ref()
-            .expect("profile initialized")
-            .path()
-            .to_owned();
-        let worker_profile = profile.clone();
+        let lease = next_request.resource_lease.clone();
         let client_runtime = state.runtime.clone();
         let workspace = next_request.workspace.clone();
         let model_selection = next_request.configuration.model.clone();
@@ -218,40 +203,7 @@ impl CopilotProvider {
             let (_, reasoning) = resolve_model_selection(&model_selection, &models, &capability)?;
             Ok((client, reasoning))
         };
-        let skills = next_request.configuration.resources.skills.clone();
-        let mcp = next_request.configuration.resources.mcp.clone();
-        let selected_mcp = next_request
-            .configuration
-            .resources
-            .mcp
-            .iter()
-            .map(|resource| resource.name.clone())
-            .collect::<Vec<_>>();
-        let tools = next_request.tools.clone();
-        let options = crate::session::SessionOptions {
-            isolated_text: matches!(next_request.history, SessionHistory::Temporary),
-            session_id: next_request
-                .history
-                .resume_id()
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
-            model: next_request.configuration.model.model.clone(),
-            reasoning_effort: None,
-            context_tier: next_request.configuration.model.context_window.clone(),
-            workspace: PathBuf::from(&next_request.workspace),
-            system_message: next_request.system_instructions.clone(),
-            resources: crate::session::SessionResources {
-                skill_directories: vec![profile_path.join("skills")],
-                selected_mcp,
-                excluded_instructions: next_request
-                    .configuration
-                    .resources
-                    .copilot_instruction_exclusions
-                    .clone(),
-            },
-            tools: tools.clone(),
-            native_callbacks: Some(state.callbacks.clone()),
-        };
+        let options = super::profile::options(&next_request, state.callbacks.clone());
         let permissions: Arc<dyn ProviderPermissions> = state.callbacks.clone();
         let provider_tools: Arc<dyn ProviderTools> = state.callbacks.clone();
         let selection = SessionSelection {
@@ -264,7 +216,7 @@ impl CopilotProvider {
                 .map(|id| id.as_str().to_owned()),
             model: next_request.configuration.model.model.clone(),
             context_tier: next_request.configuration.model.context_window.clone(),
-            tools: Some(tools),
+            tools: Some(options.tools.clone()),
             reuse: SessionReuse::Refresh,
         };
         let acquired = self
@@ -274,27 +226,7 @@ impl CopilotProvider {
                 selection,
                 permissions,
                 provider_tools,
-                move || async move {
-                    let retained = worker_profile
-                        .lock()
-                        .await
-                        .take()
-                        .expect("resource profile prepared once");
-                    Ok(PreparedSession {
-                        options,
-                        skills: Some(
-                            skills
-                                .iter()
-                                .map(|skill| crate::handle::SkillSelection {
-                                    name: skill.name.clone(),
-                                    enabled: skill.enabled,
-                                })
-                                .collect(),
-                        ),
-                        mcp: Some(mcp),
-                        profile: Some(retained),
-                    })
-                },
+                move || async move { Ok(PreparedSession { options, lease }) },
                 |_| Ok(()),
             )
             .await;
@@ -335,11 +267,7 @@ impl CopilotProvider {
             }
         };
         state.callbacks.retire_all(&state.binding.id).await?;
-        state
-            .callbacks
-            .register_mcp_tools(&session, &next_request.configuration.resources)
-            .await;
-        let resources = self.sessions.resources(&state.owner).await;
+        state.callbacks.register_mcp_tools(&session).await;
         let native_id = forge_provider_api::ProviderSessionId::try_from(session.id().to_owned())
             .map_err(|_| {
                 failure(
@@ -369,37 +297,7 @@ impl CopilotProvider {
                     ProviderFailureKind::Runtime,
                 )
             })?;
-        let replaced = std::mem::replace(&mut *state.retained_resources.lock().await, resources);
-        if let Some(replaced) = replaced {
-            state.retired_resources.lock().await.push(replaced);
-        }
         *state.request.lock().await = next_request;
-        if let Err(cause) = state
-            .collect_retired_profiles(ProviderOperation::ThreadConfigure)
-            .await
-        {
-            state.closing.store(true, Ordering::Release);
-            state.callbacks.close_admission();
-            let mut close_failure = state.close_failure.lock().await;
-            *close_failure = Some(match close_failure.take() {
-                Some(previous) => crate::error::combine(previous, cause.clone()),
-                None => cause.clone(),
-            });
-            drop(close_failure);
-            return Err(crate::error::configuration_failure(
-                ProviderError::from(
-                    ProviderFailure::new(
-                        ProviderOperation::ThreadConfigure,
-                        crate::error::trace_failure_kind(&cause),
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Collection,
-                        forge_provider_api::FailureDisposition::Invalidated,
-                    ),
-                ),
-                cause,
-            ));
-        }
         state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
         if identity_changed
             && let Err(error) = state

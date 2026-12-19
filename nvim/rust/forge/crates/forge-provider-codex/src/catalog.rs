@@ -39,7 +39,11 @@ pub(super) fn parse_skill_catalog(result: SkillCatalog) -> Vec<SkillDefinition> 
         .flat_map(|workspace| workspace.skills)
         .filter_map(|skill| {
             Some(SkillDefinition {
-                scope: None,
+                scope: match skill.scope.as_deref() {
+                    Some("user") => Some(forge_provider_api::catalog::ResourceScope::Global),
+                    Some("repo") => Some(forge_provider_api::catalog::ResourceScope::Workspace),
+                    _ => None,
+                },
                 resource_id: None,
                 name: skill.name?,
                 description: skill.description.unwrap_or_default(),
@@ -79,6 +83,14 @@ pub(super) struct ServerStatus {
 }
 
 impl ServerStatus {
+    /// Include a server first seen in an MCP startup notification.
+    pub(super) fn named(name: String) -> Self {
+        Self {
+            name: Some(name),
+            ..Default::default()
+        }
+    }
+
     /// A string runtimeStatus is the native acknowledgement for this server's live status.
     pub(super) fn acknowledges(&self, name: &str) -> bool {
         self.name.as_deref() == Some(name)
@@ -203,11 +215,57 @@ pub(super) struct ServerConfig {
     config: Config,
 }
 
+impl ServerConfig {
+    /// A thread override replaces the native array. Preserve earlier name and path rules.
+    pub(super) fn skill_rules(&self) -> Vec<crate::resources::SkillRule> {
+        self.config.skills.as_ref().and_then(|skills| skills.config.clone()).unwrap_or_default()
+    }
+
+    /// Apply binding overrides to native definitions before interpreting their runtime status.
+    pub(super) fn apply(&mut self, overrides: &BTreeMap<String, bool>) {
+        if let Some(servers) = self
+            .config
+            .mcp_servers
+            .as_mut()
+            .or(self.config.legacy_servers.as_mut())
+        {
+            for (name, enabled) in overrides {
+                if let Some(server) = servers.get_mut(name) {
+                    server.enabled = Some(*enabled);
+                }
+            }
+        }
+    }
+
+    /// Get configured server names without exposing transport settings.
+    pub(super) fn server_names(&self) -> impl Iterator<Item = &String> {
+        self.config
+            .mcp_servers
+            .as_ref()
+            .or(self.config.legacy_servers.as_ref())
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+    }
+
+    /// Enumerate plugin names for temporary threads without retaining plugin settings.
+    pub(super) fn plugin_names(&self) -> impl Iterator<Item = &String> {
+        self.config.plugins.iter().flat_map(BTreeMap::keys)
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct Config {
+    skills: Option<SkillSettings>,
+    // Temporary threads only need plugin names to disable inherited plugins.
+    plugins: Option<BTreeMap<String, IgnoredAny>>,
     mcp_servers: Option<BTreeMap<String, Server>>,
     #[serde(rename = "mcpServers")]
     legacy_servers: Option<BTreeMap<String, Server>>,
+}
+
+#[derive(Deserialize)]
+struct SkillSettings {
+    config: Option<Vec<crate::resources::SkillRule>>,
 }
 
 #[derive(Deserialize)]
@@ -233,16 +291,18 @@ impl Server {
 /// Merge native runtime status with configured MCP servers without losing disabled entries.
 pub(super) fn parse_mcp_catalog(
     mut rows: Vec<ServerStatus>,
-    native: ServerConfig,
+    native: &ServerConfig,
 ) -> Vec<McpDefinition> {
+    let empty = BTreeMap::new();
     let config_map = native
         .config
         .mcp_servers
-        .or(native.config.legacy_servers)
-        .unwrap_or_default();
+        .as_ref()
+        .or(native.config.legacy_servers.as_ref())
+        .unwrap_or(&empty);
     let listed: HashSet<_> = rows
         .iter()
-        .filter_map(|server| server.name.clone())
+        .filter_map(|server| server.name.as_ref().or(server.server.as_ref()).cloned())
         .collect();
     rows.extend(
         config_map
@@ -435,7 +495,7 @@ mod tests {
             tools_error: Some(McpError::Text("tools/list timed out".into())),
             ..Default::default()
         };
-        let rows = parse_mcp_catalog(vec![server], ServerConfig::default());
+        let rows = parse_mcp_catalog(vec![server], &ServerConfig::default());
         assert_eq!(
             rows[0].status_detail.as_ref().unwrap().as_str(),
             "handshake closed"

@@ -2,6 +2,9 @@
 
 mod features;
 
+use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
+use forge_provider_api::discovery::{AgentFormat, NativeSources};
+use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
@@ -26,9 +29,34 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
             reasoning_effort: "low",
         }),
         capability,
+        native_sources,
         create,
         mcp_launch_incompatibility: |_| None,
     }
+}
+
+/// Locate native definitions without constructing the provider.
+fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
+    let mut sources = NativeSources {
+        agent_format: Some(AgentFormat::Toml),
+        runtime_mcp_read_only: true,
+        ..NativeSources::default()
+    };
+    let home = std::env::home_dir();
+    if let Some(directory) = &home {
+        sources.skills.push((directory.join(".agents/skills"), Global));
+    }
+    if let Some(directory) = NativeSources::configured_directory("CODEX_HOME")
+        .or_else(|| home.map(|root| root.join(".codex")))
+    {
+        sources.include(&directory, Global, "config.toml");
+    }
+    for directory in NativeSources::workspace_layers(workspace) {
+        sources.skills.push((directory.join(".agents/skills"), Workspace));
+        sources.agents.push((directory.join(".codex/agents"), Workspace));
+        sources.mcp.push((directory.join(".codex/config.toml"), Workspace));
+    }
+    sources
 }
 
 /// Declare support before any runtime restrictions apply.
@@ -47,7 +75,7 @@ fn capability() -> ProviderCapability {
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
             tracked_submission: true,
-            resource_target: Some("codexcli".into()),
+            native_resources: true,
             context_channel: forge_provider_api::forge::ContextChannel::DeveloperMessage,
             isolation_modes: if cfg!(windows) {
                 vec![

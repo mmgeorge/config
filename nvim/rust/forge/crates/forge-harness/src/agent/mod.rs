@@ -30,7 +30,7 @@ pub use forge_exchange::agent::{
 };
 pub use profile::{
     AgentProfile, AgentProfileAccess, AgentProfileSnapshot, AgentProfileStore, AgentProfiles,
-    ModelSettings, ProfileDocument, ProfileHistory, ProfileMode, ProfileOverride, ProfileSummary,
+    ModelSettings, ProfileDocument, ProfileHistory, ProfileSummary,
     SaveProfile, Scope as ProfileScope, Source as ProfileSource,
 };
 pub(crate) use selection::repository_access;

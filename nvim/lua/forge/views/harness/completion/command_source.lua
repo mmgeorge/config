@@ -239,7 +239,7 @@ function CommandSource:get_completions(context, callback)
           end
         end
         table.sort(items, function(left, right) return left.label < right.label end)
-      elseif failure then notifications.error(failure, "Subagent profiles") end
+      elseif failure then notifications.error(failure, "Subagents") end
       callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = false })
     end)
     return

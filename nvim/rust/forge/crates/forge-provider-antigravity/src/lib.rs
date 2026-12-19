@@ -56,10 +56,12 @@
 //! reasoning effort choices. `attachments.rs` rejects images before dispatch
 //! when the peer lacks image support.
 //!
-//! - Skill discovery can include inherited skills. The MCP list describes
-//!   launch settings and cannot establish server readiness. Neither catalog
-//!   supports live mutation. MCP accepts stdio and Streamable HTTP, with no
-//!   per-server timeout, working directory override, or tool allowlist.
+//! - Interactive and child sessions inherit native customizations. Private
+//!   manifests point at the original bundles and apply skill exclusions.
+//!   ACP accepts explicit MCP launches alongside inherited servers. The
+//!   catalog describes configuration because ACP does not report readiness.
+//!   Changes apply on the next open. Workspace MCP overrides that would
+//!   require editing a native workspace file fail before agent startup.
 //! - Enterprise terminal policy can limit permission callbacks. File diffs
 //!   can arrive as unstructured text. Forge disables the native scheduler.
 //! - The adapter cannot fork or rewind native history, request compaction,

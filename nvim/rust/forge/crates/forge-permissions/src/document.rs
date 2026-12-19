@@ -42,7 +42,7 @@ pub enum PermissionDecision {
     Deny,
 }
 
-/// Stores the single Rulesync-shaped permission document owned by Harness.
+/// Stores the permission rules owned by Harness.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionDocument {
@@ -110,10 +110,7 @@ pub fn set_permission_rule(
 /// Build the conservative default used before a personal policy exists.
 pub fn default_permission_document() -> PermissionDocument {
     PermissionDocument {
-        schema: Some(
-            "https://github.com/dyoshikawa/rulesync/releases/latest/download/permissions-schema.json"
-                .into(),
-        ),
+        schema: None,
         permission: BTreeMap::from([
             (
                 CATEGORY_READ.into(),

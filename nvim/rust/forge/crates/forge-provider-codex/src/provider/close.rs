@@ -244,14 +244,6 @@ impl CodexProvider {
         {
             errors.push(error);
         }
-        {
-            let mut profile = session.profile.lock().await;
-            if let Some(profile) = profile.as_mut()
-                && let Err(error) = profile.close()
-            {
-                errors.push(error.into_provider_error(ProviderOperation::ThreadClose));
-            }
-        }
         if let Err(error) = combine_errors(errors) {
             let mut cause = session.close_failure.lock().await;
             return match cause.as_ref() {
@@ -299,12 +291,6 @@ impl CodexProvider {
                 ProviderFailureKind::Runtime,
             )
         })?;
-        if let Some(profile) = session.profile.lock().await.as_mut() {
-            // Keep the binding's cleanup owner available while its profile still needs collection.
-            profile
-                .close()
-                .map_err(|error| error.into_provider_error(ProviderOperation::ThreadClose))?;
-        }
         session.sink.fail(events::EventDeliveryError::Closed);
         self.closed_bindings.lock().await.insert(binding.clone());
         self.bindings.lock_unpoisoned().remove(binding);

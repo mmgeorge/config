@@ -244,7 +244,7 @@ async fn root_failure_collects_a_running_child_without_a_synthesis_turn() -> Res
 #[tokio::test]
 async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()> {
     let state = TestState::new()?;
-    let profiles = state.path().join(".rulesync/subagents");
+    let profiles = state.path().join(".mock/agents");
     std::fs::create_dir_all(&profiles)?;
     let profile = profiles.join("writer.md");
     let mut test = open(Test::new().state(state), 1).await?;
@@ -262,8 +262,8 @@ async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()>
         )
         .await?;
 
-    const WRITER: &str = "---\nname: writer\nforge:\n  write_access: write\n---\nFix it.\n";
-    const READER: &str = "---\nname: writer\nforge:\n  write_access: read\n---\nInspect only.\n";
+    const WRITER: &str = "---\nname: writer\nmodel: fixture-model\n---\nFix it.\n";
+    const READER: &str = "---\nname: writer\nsandbox_mode: read-only\n---\nInspect only.\n";
     let request = |operation: &str| {
         StartAgent::new(
             operation,
@@ -329,11 +329,11 @@ async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()>
 #[tokio::test]
 async fn child_writes_obey_the_admitted_profile_even_after_parent_changes() -> Result<()> {
     let state = TestState::new()?;
-    let profiles = state.path().join(".rulesync/subagents");
+    let profiles = state.path().join(".mock/agents");
     std::fs::create_dir_all(&profiles)?;
     std::fs::write(
         profiles.join("reader.md"),
-        "---\nname: reader\nforge:\n  write_access: read\n---\nInspect only.\n",
+        "---\nname: reader\nsandbox_mode: read-only\n---\nInspect only.\n",
     )?;
     let mut test = open(Test::new().state(state), 1).await?;
     let session = Some(test.session.as_str());
@@ -376,19 +376,8 @@ async fn child_writes_obey_the_admitted_profile_even_after_parent_changes() -> R
 }
 
 #[tokio::test]
-async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment() -> Result<()> {
+async fn native_agent_keeps_parent_provider_across_followups() -> Result<()> {
     let mut test = open(Test::new(), 1).await?;
-    use forge_harness::agent::{ProfileOverride, SaveProfile};
-    test.client
-        .rpc(
-            Some(&test.session),
-            SaveProfile::Override(ProfileOverride {
-                id: "builtin:worker".into(),
-                provider: Some("copilot".into()),
-                ..Default::default()
-            }),
-        )
-        .await?;
     test.chat("Finished discovery").await?;
     let mut arrivals = test.providers.hold_children();
     test.provider()
@@ -406,7 +395,7 @@ async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment
     let child = arrivals
         .recv()
         .await
-        .context("missing cross-provider assignment")?;
+        .context("missing native assignment")?;
     drop(arrivals);
     child.release().await?;
     settled(&test.store, &test.session, 2).await?;
@@ -417,7 +406,7 @@ async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment
             .load_session(agent)?
             .context("missing child")?
             .provider,
-        "copilot"
+        test.store.load_session(&test.session)?.unwrap().provider
     );
     test.client
         .rpc(
@@ -428,15 +417,8 @@ async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment
     wait_for_children(&test.store, &test.session, 2).await?;
     let inputs = child.control.submitted_inputs(&child.thread);
     assert_eq!(inputs.len(), 2);
-    let handoff = &inputs[0].message_block;
-    assert!(handoff.contains("Finished discovery"), "{handoff}");
-    assert!(!handoff.contains("Active assignment"), "{handoff}");
-    assert!(
-        handoff.find("</handoff>").context("missing handoff")?
-            < handoff
-                .find("Inspect the workspace.")
-                .context("missing assignment")?
-    );
+    assert!(inputs[0].message_block.contains("Inspect the workspace."));
+    assert!(!inputs[0].message_block.contains("<handoff "));
     assert!(!inputs[1].message_block.contains("<handoff "));
     assert!(inputs[1].message_block.contains("Continue"));
     test.shutdown().await

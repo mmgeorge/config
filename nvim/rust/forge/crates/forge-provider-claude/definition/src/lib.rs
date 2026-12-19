@@ -2,6 +2,9 @@
 
 mod features;
 
+use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
+use forge_provider_api::discovery::{AgentFormat, NativeSources};
+use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
@@ -26,9 +29,31 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
             reasoning_effort: "low",
         }),
         capability,
+        native_sources,
         create,
         mcp_launch_incompatibility: |_| None,
     }
+}
+
+/// Locate native definitions without constructing the provider.
+fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
+    let mut sources = NativeSources {
+        agent_format: Some(AgentFormat::Markdown),
+        ..NativeSources::default()
+    };
+    if let Some(directory) = NativeSources::configured_directory("CLAUDE_CONFIG_DIR") {
+        sources.include(&directory, Global, ".claude.json");
+    } else if let Some(home) = std::env::home_dir() {
+        sources.skills.push((home.join(".claude/skills"), Global));
+        sources.agents.push((home.join(".claude/agents"), Global));
+        sources.mcp.push((home.join(".claude.json"), Global));
+    }
+    for directory in NativeSources::workspace_layers(workspace) {
+        sources.skills.push((directory.join(".claude/skills"), Workspace));
+        sources.agents.push((directory.join(".claude/agents"), Workspace));
+        sources.mcp.push((directory.join(".mcp.json"), Workspace));
+    }
+    sources
 }
 
 /// Declare support before any runtime restrictions apply.
@@ -46,7 +71,7 @@ fn capability() -> ProviderCapability {
             native_agent_suppression: true,
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
-            resource_target: Some("claudecode".into()),
+            native_resources: true,
             // Claude replaces its CLI process, resuming the same session, when skills or MCP
             // servers change.
             limitations: vec![

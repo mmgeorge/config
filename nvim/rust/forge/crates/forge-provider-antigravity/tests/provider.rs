@@ -855,6 +855,30 @@ fn resume_request(fixture: &WireFixture, owner: &str) -> forge_provider_api::Ses
     }
 }
 
+/// Reject workspace changes the CLI could only apply by writing the project file.
+#[tokio::test]
+async fn unsupported_workspace_mcp_change_keeps_the_project_file() {
+    use forge_provider_api::provider::Provider;
+
+    let fixture = WireFixture::new("ok");
+    let provider = fixture.provider();
+    let source = disabled_workspace_server(&fixture);
+    let original = std::fs::read(&source).unwrap();
+    let mut request = resume_request(&fixture, "palette-owner");
+    request
+        .configuration
+        .resources
+        .mcp_overrides
+        .insert("palette".into(), true);
+    let Err(error) = provider.thread_open(operation_context(), request).await else {
+        panic!("unsupported workspace override was accepted");
+    };
+    assert!(error.message().unwrap().contains("palette"));
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert!(fixture.peer.requests().is_empty());
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// Preserve the login remedy for both session admission and disposable model discovery.
 #[tokio::test]
 async fn login_required_open_and_discovery_report_authentication() {
@@ -1202,4 +1226,55 @@ async fn concurrent_resumes_admit_only_one_history_owner() {
         .thread_close(operation_context(), &winner.binding.id)
         .await
         .unwrap();
+}
+/// Add a native server without passing a launch request to the adapter.
+fn disabled_workspace_server(fixture: &WireFixture) -> std::path::PathBuf {
+    #[derive(serde::Serialize)]
+    struct Catalog {
+        #[serde(rename = "mcpServers")]
+        servers: std::collections::BTreeMap<&'static str, Server>,
+    }
+    #[derive(serde::Serialize)]
+    struct Server {
+        command: &'static str,
+        disabled: bool,
+    }
+    let directory = fixture.directory.path().join(".agents");
+    std::fs::create_dir(&directory).unwrap();
+    let server = Server {
+        command: "mix-colors",
+        disabled: true,
+    };
+    let catalog = Catalog {
+        servers: [("palette", server)].into(),
+    };
+    let source = directory.join("mcp_config.json");
+    std::fs::write(&source, serde_json::to_vec(&catalog).unwrap()).unwrap();
+    source
+}
+
+/// Discover a disabled workspace server without launching it or inferring live readiness.
+#[tokio::test]
+async fn workspace_mcp_details_preserve_the_native_disabled_state() {
+    use forge_provider_api::catalog::{McpStatus, McpTransportKind};
+    use forge_provider_api::provider::Provider;
+    use forge_provider_api::{McpQuery, QueryContext, WorkspaceContext};
+
+    let fixture = WireFixture::new("ok");
+    let provider = fixture.provider();
+    disabled_workspace_server(&fixture);
+    let context = QueryContext::Workspace(WorkspaceContext {
+        workspace: fixture.directory.path().to_string_lossy().into_owned(),
+    });
+    let query = McpQuery::Details {
+        context,
+        name: "palette".into(),
+    };
+    let rows = provider.mcp_list(operation_context(), query).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, McpStatus::Disabled);
+    assert_eq!(rows[0].transport, McpTransportKind::Stdio);
+    assert!(!rows[0].enabled);
+    assert!(fixture.peer.requests().is_empty());
+    provider.shutdown(operation_context()).await.unwrap();
 }

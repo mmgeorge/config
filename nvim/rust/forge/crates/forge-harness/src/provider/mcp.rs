@@ -21,7 +21,7 @@ pub(crate) async fn snapshot(
     if let Some(name) = &details {
         configured.retain(|row| row.name == *name);
     }
-    if !configured.iter().any(can_observe) {
+    if !configured.is_empty() && !configured.iter().any(can_observe) && details.is_some() {
         return Ok(configured);
     }
     let integration = &provider.descriptor().capability.integration;
@@ -40,7 +40,15 @@ pub(crate) async fn snapshot(
         None => McpQuery::Observed(context),
     };
     match provider.mcp_list(query).await {
-        Ok(observed) => Ok(merge_configured(configured, observed)),
+        Ok(observed) => {
+            let mut rows = merge_configured(configured, observed);
+            for row in &mut rows {
+                row.resource_id.get_or_insert_with(|| {
+                    format!("native:{}:{}", provider.descriptor().kind, row.name)
+                });
+            }
+            Ok(rows)
+        }
         Err(ProviderError::Unsupported(_)) => Ok(without_observation(configured)),
         Err(error) => Err(error.into()),
     }
@@ -88,7 +96,7 @@ fn merge_configured(
         .into_iter()
         .map(|row| (row.name.clone(), row))
         .collect();
-    configured
+    let mut rows: Vec<_> = configured
         .into_iter()
         .map(|mut row| {
             if !can_observe(&row) {
@@ -96,6 +104,7 @@ fn merge_configured(
             }
             match observed.remove(&row.name) {
                 Some(live) => {
+                    row.enabled = live.enabled;
                     row.status = live.status;
                     row.status_detail = live.status_detail;
                     row.token_count = live.token_count;
@@ -113,5 +122,8 @@ fn merge_configured(
             }
             row
         })
-        .collect()
+        .collect();
+    rows.extend(observed.into_values());
+    rows.sort_by(|left, right| left.name.cmp(&right.name));
+    rows
 }

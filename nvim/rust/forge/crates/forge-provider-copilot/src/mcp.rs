@@ -2,7 +2,7 @@ use crate::failure::{Context, Result};
 use forge_provider_api::session::McpLaunch;
 use forge_provider_api::{SanitizedMessage, catalog::McpStatus};
 use futures_util::{FutureExt, StreamExt, stream};
-use github_copilot_sdk::rpc::{McpDisableRequest, McpStartServerRequest};
+use github_copilot_sdk::rpc::{McpDisableRequest, McpEnableRequest, McpStartServerRequest};
 use github_copilot_sdk::session_events::McpServerStatus;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -69,14 +69,19 @@ impl StatusMap {
         self.rows.insert(name.to_owned(), (status, error));
     }
 
-    /// Seed only missing rows so a list reply cannot undo an intervening status event.
-    fn seed(&mut self, name: String, status: McpServerStatus, error: Option<String>) {
-        self.rows.entry(name).or_insert_with(|| {
+    /// Prefer pushed events over racing list replies. Never cache a pending list response.
+    pub(super) fn observed(
+        &self,
+        name: &str,
+        status: &McpServerStatus,
+        error: Option<&str>,
+    ) -> (McpStatus, Option<SanitizedMessage>) {
+        self.rows.get(name).cloned().unwrap_or_else(|| {
             (
-                readiness(&status),
-                error.as_deref().and_then(SanitizedMessage::mcp_detail),
+                readiness(status),
+                error.and_then(SanitizedMessage::mcp_detail),
             )
-        });
+        })
     }
 
     /// Get the last observed status, distinguishing absent evidence from a pending handshake.
@@ -114,54 +119,94 @@ fn readiness(status: &McpServerStatus) -> McpStatus {
     }
 }
 
-/// Disable every enabled server outside the selected set before the binding is exposed.
-///
-/// These are bounded native configuration calls, so they run under the open deadline; failure to
-/// enforce the selected server set rejects the session.
-pub async fn exclude_unselected<'a>(
-    session: &Arc<super::handle::CopilotSession>,
-    selected: impl Iterator<Item = &'a str> + Clone,
+pub(super) fn scope(
+    source: &github_copilot_sdk::session_events::McpServerSource,
+) -> Option<forge_provider_api::catalog::ResourceScope> {
+    use forge_provider_api::catalog::ResourceScope;
+    use github_copilot_sdk::session_events::McpServerSource;
+    match source {
+        McpServerSource::Workspace => Some(ResourceScope::Workspace),
+        McpServerSource::User => Some(ResourceScope::Global),
+        _ => None,
+    }
+}
+
+/// Apply only session-local choices and reject a binding that failed to enforce them.
+pub async fn apply_overrides(
+    binding: &super::handle::CopilotSession,
+    overrides: &std::collections::BTreeMap<String, bool>,
+    isolated: bool,
 ) -> Result<()> {
-    let statuses = &session.events.mcp;
-    let session = &session.inner;
     super::operation::wait(async {
+        let rpc = binding.inner.rpc();
+        let mcp = rpc.mcp();
         let loaded = crate::transport::request::typed(
             "session.mcp.listConfigured",
-            session.rpc().mcp().list_configured(),
+            mcp.list_configured(),
         )
         .await
-        .context("inspect Copilot MCP selection")?;
-        for server in loaded.servers.iter().filter(|server| {
-            server.enabled && !selected.clone().any(|name| name == server.name.as_str())
-        }) {
-            crate::transport::request::typed(
-                "session.mcp.disable",
-                session.rpc().mcp().disable(McpDisableRequest {
-                    server_name: server.name.clone(),
-                }),
-            )
-            .await
-            .with_context(|| format!("exclude unselected Copilot MCP server {}", server.name))?;
+        .context("inspect Copilot MCP configuration")?;
+        for server in &loaded.servers {
+            let enabled = if isolated {
+                false
+            } else if let Some(&enabled) = overrides.get(&server.name) {
+                enabled
+            } else {
+                continue;
+            };
+            if server.enabled == enabled {
+                continue;
+            }
+            if enabled {
+                crate::transport::request::typed(
+                    "session.mcp.enable",
+                    mcp.enable(McpEnableRequest {
+                        server_name: server.name.clone(),
+                    }),
+                )
+                .await
+                .context("enable Copilot MCP server")?;
+            } else {
+                crate::transport::request::typed(
+                    "session.mcp.disable",
+                    mcp.disable(McpDisableRequest {
+                        server_name: server.name.clone(),
+                    }),
+                )
+                .await
+                .context("disable Copilot MCP server")?;
+            }
         }
         let verified = crate::transport::request::typed(
             "session.mcp.listConfigured",
-            session.rpc().mcp().list_configured(),
+            mcp.list_configured(),
         )
         .await
-        .context("verify excluded Copilot MCP servers")?;
-        crate::failure::ensure!(
-            verified.servers.iter().all(|server| !server.enabled
-                || selected.clone().any(|name| name == server.name.as_str())),
-            "Copilot retained an unselected enabled MCP server"
-        );
-        let mut statuses = statuses.lock().expect("MCP status lock poisoned");
-        for server in verified.servers {
-            statuses.seed(server.name, server.live.status, server.live.error);
+        .context("verify Copilot MCP overrides")?;
+        if isolated {
+            crate::failure::ensure!(
+                verified.servers.iter().all(|server| !server.enabled),
+                "Copilot retained an enabled MCP server in an isolated session"
+            );
+        } else {
+            for (name, enabled) in overrides {
+                if !loaded.servers.iter().any(|server| server.name == *name) {
+                    continue;
+                }
+                let observed = verified
+                    .servers
+                    .iter()
+                    .any(|server| server.name == *name && server.enabled);
+                crate::failure::ensure!(
+                    observed == *enabled,
+                    "Copilot did not apply MCP override for {name}"
+                );
+            }
         }
         Ok::<_, crate::CopilotError>(())
     })
     .await
-    .context("Copilot MCP selection verification timed out")
+    .context("Copilot MCP override verification timed out")
     .and_then(|result| result)
 }
 
@@ -244,8 +289,6 @@ async fn verify_selected(
     failure: &mut HashMap<String, String>,
 ) -> Result<()> {
     let session = &binding.inner;
-    // Startup can re-enable servers natively; enforce the selected set again before reading status.
-    exclude_unselected(binding, selected.iter().map(String::as_str)).await?;
     let verified = super::operation::wait(crate::transport::request::typed(
         "session.mcp.listConfigured",
         session.rpc().mcp().list_configured(),
@@ -405,8 +448,10 @@ mod tests {
                 status: Some("connected"),
             },
         ));
-        statuses.seed("a".into(), McpServerStatus::Pending, None);
-        assert_eq!(statuses.get("a"), (McpStatus::Connected, None));
+        assert_eq!(
+            statuses.observed("a", &McpServerStatus::Pending, None),
+            (McpStatus::Connected, None)
+        );
         assert_eq!(statuses.get("b"), (McpStatus::Loading, None));
         statuses.start_failed("b", "handshake closed");
         assert_eq!(statuses.get("b").0, McpStatus::Failed);

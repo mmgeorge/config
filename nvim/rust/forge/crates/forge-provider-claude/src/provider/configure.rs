@@ -94,6 +94,14 @@ impl ClaudeProvider {
             .require_idle(ProviderOperation::ThreadConfigure)
             .await?;
         validate_configuration(&configuration.model, &configuration.access)?;
+        if session.binding.provider_session_id.is_none()
+            && configuration.resources != Default::default()
+        {
+            return Err(failure(
+                ProviderOperation::ThreadConfigure,
+                ProviderFailureKind::Policy,
+            ));
+        }
         let servers = mcp_servers(
             ProviderOperation::ThreadConfigure,
             &configuration.resources.mcp,
@@ -122,14 +130,20 @@ impl ClaudeProvider {
             return Err(error);
         }
         if resources_changed {
-            let profile = session.cleanup.retain_profile(crate::profile::create(
+            let profile = crate::profile::create(
                 &self.runtime_root,
-                &configuration.resources.skills,
-            )?);
-            session.profiles.lock().await.push(profile.clone());
+                &session.cleanup,
+                &configuration.resources,
+                ProviderOperation::ThreadConfigure,
+            )?;
             if let Err(error) = session
                 .conversation
-                .reconfigure(servers, Some(profile.path().to_owned()), &session.cleanup)
+                .reconfigure(
+                    servers,
+                    profile.as_ref().map(|profile| profile.path().to_owned()),
+                    crate::process::ResourceSettings::new(&configuration.resources),
+                    &session.cleanup,
+                )
                 .await
             {
                 let error = operation_failure(
@@ -141,23 +155,21 @@ impl ClaudeProvider {
                 session.invalidate(error.clone()).await;
                 return Err(error);
             }
-            let profiles = session.profiles.lock().await.clone();
-            for previous in profiles {
-                if !Arc::ptr_eq(&previous, &profile)
-                    && let Err(error) = previous.close(ProviderOperation::ThreadConfigure).await
-                {
-                    let cause = operation_failure(
-                        ProviderOperation::ThreadConfigure,
-                        &error,
-                        ProviderPhase::Collection,
-                        FailureDisposition::Invalidated,
-                    );
-                    session.invalidate(cause.clone()).await;
-                    return Err(cause);
-                }
+            let previous = std::mem::replace(&mut *session.profile.lock().await, profile);
+            if let Some(previous) = previous
+                && let Err(error) = previous.close(ProviderOperation::ThreadConfigure).await
+            {
+                let cause = operation_failure(
+                    ProviderOperation::ThreadConfigure,
+                    &error,
+                    ProviderPhase::Collection,
+                    FailureDisposition::Invalidated,
+                );
+                session.invalidate(cause.clone()).await;
+                return Err(cause);
             }
-            *session.selection.lock().await = configuration.resources.clone();
         }
+        *session.selection.lock().await = configuration.resources.clone();
         *session.native_model.lock().await = configuration.model.clone();
         if let Err(cause) =
             session.ensure_current_result(&context, ProviderOperation::ThreadConfigure)
@@ -311,8 +323,10 @@ pub(super) fn mcp_servers(
 }
 
 fn same_resources(
-    current: &forge_provider_api::session::ResourceSelection,
-    desired: &forge_provider_api::session::ResourceSelection,
+    current: &forge_provider_api::session::ResourceOverrides,
+    desired: &forge_provider_api::session::ResourceOverrides,
 ) -> bool {
-    current.skills == desired.skills && current.mcp == desired.mcp
+    current.skill_overrides == desired.skill_overrides
+        && current.mcp_overrides == desired.mcp_overrides
+        && current.mcp == desired.mcp
 }

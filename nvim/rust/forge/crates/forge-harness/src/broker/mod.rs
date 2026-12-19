@@ -166,7 +166,7 @@ pub struct InitializeRequest {
     #[serde(default)]
     pub background: bool,
     #[serde(default)]
-    /// Resolves the dotfiles-owned global Rulesync catalog independently of workspace.
+    /// Locates the Forge configuration directory independently of the workspace.
     pub config_dir: Option<String>,
     pub data_root: String,
     #[serde(default)]

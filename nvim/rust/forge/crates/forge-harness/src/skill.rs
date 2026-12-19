@@ -433,24 +433,20 @@ pub(crate) fn expand_text_prompt(
     provider: &str,
     body: &str,
 ) -> crate::error::Result<String> {
-    use crate::error::Context;
     let (name, arguments) = match crate::provider::parse_user_input(body) {
         forge_provider_api::PromptInput::Text(text) => return Ok(text),
         forge_provider_api::PromptInput::Skill { name, arguments } => (name, arguments),
     };
     let descriptor = providers.descriptor(&forge_provider_api::ProviderId::new(provider)?)?;
-    let target = descriptor
-        .capability
-        .integration
-        .resource_target
-        .as_deref()
-        .context("this destination has no shared skill catalog")?;
+    crate::error::ensure!(
+        descriptor.capability.integration.native_resources,
+        "this destination has no native skill catalog"
+    );
     let catalog = crate::settings::SettingsStore::read_only(data_root)?
-        .catalog(workspace, session_id, provider)?;
+        .catalog(providers, workspace, session_id, provider)?;
     expand_skill(
         &catalog.skill,
         &catalog.settings.desired,
-        target,
         &name,
         &arguments,
         &SkillFiles::Disk,
@@ -460,7 +456,6 @@ pub(crate) fn expand_text_prompt(
 pub(crate) fn expand_skill(
     skills: &[SkillResource],
     settings: &crate::settings::PortableSettings,
-    target: &str,
     name: &str,
     arguments: &str,
     files: &SkillFiles,
@@ -470,7 +465,6 @@ pub(crate) fn expand_skill(
         .find(|skill| {
             skill.name == name
                 && skill.user_invocable
-                && crate::settings::ResourceCatalog::supports_target(&skill.targets, target)
                 && settings.skill.get(&skill.id) != Some(&false)
         })
         .with_context(|| format!("Skill ${name} is unavailable for this destination"))?;

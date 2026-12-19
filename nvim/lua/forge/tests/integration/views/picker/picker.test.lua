@@ -1834,8 +1834,58 @@ T["toggling_an_mcp_server_uses_the_selected_scope"] = function()
   mock:take(rpc.active.provider_mcp_list):reply({
     global, vim.tbl_extend("force", workspace, { enabled = true, status = "connected" }),
   })
-  eq(buffer.find_row(picker_buffer, "Global.*disabled", { pattern = true }) ~= nil, true)
-  eq(buffer.find_row(picker_buffer, "Workspace.*connected", { pattern = true }) ~= nil, true)
+  eq(buffer.find_row(picker_buffer, "○ fixture.*Global", { pattern = true }) ~= nil, true)
+  eq(buffer.find_row(picker_buffer, "● fixture.*Workspace", { pattern = true }) ~= nil, true)
+  eq(buffer.find_row(picker_buffer, "Status"), nil)
+  eq(#picker._state_for_test().spec.action_list, 1)
+end
+
+T["mcp_rows_show_only_enablement_and_errors"] = function()
+  vim.o.columns, vim.o.lines = 120, 38
+  local picker = setup_picker()
+  local rpc = require("forge.rpc")
+  local window = vim.api.nvim_get_current_win()
+  local mock = mock_client.new()
+  mock:respond(rpc.active.provider_mcp_list, {
+    { name = "cider", enabled = true, status = "loading" },
+    { name = "pears", enabled = true, status = "unavailable", status_detail = "No observations" },
+    { name = "apples", enabled = true, status = "failed", status_detail = "Connection refused" },
+    { name = "figs", enabled = true, status = "needs_authentication" },
+  })
+  require("forge.views.harness.provider_picker").open_mcp({ host = { window_list = { window }, control_win = window } })
+  local view = picker._state_for_test()
+  for _, name in ipairs({ "cider", "pears", "apples", "figs" }) do
+    eq(buffer.find_row(view.buf, "● " .. name) ~= nil, true)
+  end
+  for _, label in ipairs({ "starting", "unavailable", "No observations" }) do
+    eq(buffer.find_row(view.buf, label), nil)
+  end
+  for _, label in ipairs({ "Status", "Connection refused", "authentication required" }) do
+    eq(buffer.find_row(view.buf, label) ~= nil, true)
+  end
+end
+
+T["mcp_toggle_reverses_the_saved_choice_for_the_next_open"] = function()
+  local picker = setup_picker()
+  local rpc = require("forge.rpc")
+  local window = vim.api.nvim_get_current_win()
+  local mock = mock_client.new()
+  mock:respond(rpc.settings_get, {
+    catalog = { mcp = { { id = "orchard", name = "fruit", scope = "global", enabled = true } } },
+    desired = { mcp = { orchard = false } },
+  })
+  mock:defer(rpc.settings_mcp_set_enabled)
+  require("forge.views.harness.provider_picker").open_mcp({
+    host = { window_list = { window }, control_win = window },
+    state = { session = { provider = "mock" } }, workspace = vim.fn.getcwd(), future_defaults = true,
+  })
+  local view = picker._state_for_test()
+  eq(buffer.find_row(view.buf, "○ fruit") ~= nil, true)
+  eq(#view.spec.action_list, 1)
+  keymap.invoke("<Space>", { buffer = view.buf })
+  eq(mock:take(rpc.settings_mcp_set_enabled).spec.params, {
+    provider = "mock", workspace = vim.fn.getcwd(), resource_id = "orchard", name = "fruit", scope = "global", enabled = true,
+  })
 end
 
 local function github_picker()

@@ -74,19 +74,27 @@ row in `/sessions` only previews its saved transcript. Pressing Enter resumes
 the selected chat. `/new` starts a fresh provider session, and `/fork` starts
 the child's session once its history is ready. This sends no prompt and starts
 no model turn.
-`/mcp` refreshes each server's last reported status while the picker is open,
-without requiring a first message. Copilot reports connection changes, Codex
-reports startup progress, and Claude answers a native status query on each
-refresh. Antigravity does not report readiness. Enabled rows spin when starting
-or when status is unavailable. The Status column distinguishes those states.
-Expand a connected row with
-Tab to load its tools and any available token count. Other rows keep updating
-while that request runs. The first prompt reuses the initialized provider thread.
-Copilot can queue a prompt while selected MCP servers finish starting. A slow
-server can delay the turn until Copilot's startup timeout. Startup failures appear as session
-errors and remain available through `/mcp`. When a provider supplies an error
-message for a server or its tool list, `/mcp` shows that message. Providers that
-only report a session notice show the reason in the session instead.
+
+Use `/skills` and `/mcp` to inspect the current provider's resources. Install
+or update resources in the provider's own configuration. If you generate those
+files, run your generator before opening a new conversation. Forge reads the
+provider files and leaves them in place when you change a preference.
+
+In `/skills`, press Space to toggle a skill and Tab to see its source. For
+providers that only accept changes on open, use `e` or `d` to enable or disable
+a future default where the skill has an editable scope.
+
+In `/mcp`, ● means enabled and ○ means disabled. Press Space to toggle the
+selected server. If the provider applies changes on the next open, the picker
+shows the saved selection for that conversation. Codex can also report servers
+supplied only by a plugin. Pressing Space on one explains why Forge cannot
+toggle it and leaves your preferences unchanged.
+
+The Status column appears when a server reports a failure or requires
+authentication. Forge refreshes these errors while the picker is open.
+Copilot can queue a prompt while selected servers finish starting. A slow
+server can delay the turn until Copilot's startup timeout. Check the session
+for errors that the provider reports only as session notices.
 
 Harness agents can inspect configuration with `harness_config` and recall previous
 work through `harness_session_list`, `harness_session_search`,
@@ -137,7 +145,7 @@ After steering an Antigravity response, separate replies may first stream togeth
 
 If Antigravity ends a prompt immediately after a denied tool call, Forge sends the decision and its reason once in the same conversation so the agent can finish permitted work. Forge leaves the original request and the denied command in history without resending them.
 
-Antigravity's `/skills` and `/mcp` show the current resource selection. Press `e` or `d` to enable or disable the selected resource for future conversations in its global or workspace scope. Forge applies those defaults the next time it opens a native binding.
+Antigravity applies skill and MCP changes the next time Forge opens a native conversation. Use Space in `/mcp` or `e` and `d` in `/skills` to change the defaults.
 
 The first startup of a recognized retired layout asks you to run `:ForgeHistoryClear`. The command clears retired history after its owners release it. It keeps a compatible `settings.db` and permission rules in place. It moves incompatible settings databases and older provider selection, logging, and JSON subagent files to `retired-settings/` inside the Harness data directory for manual recovery. If the current settings database needs to be created, Forge starts with defaults for the archived choices. The next Harness start reports the cutover once, in one editor. Later clears preserve `retired-settings/` along with active settings. An unknown layout or corrupt canonical database reports an error.
 
@@ -1405,11 +1413,10 @@ Type `$` anywhere in the composer to complete an enabled, user-invocable skill.
 Forge sends a `$skill` at the start of the prompt as a structured skill invocation.
 An inline `$skill` travels as prompt text.
 
-When an enabled workspace skill and an enabled global skill share a name,
-Forge uses the workspace skill and warns once per session with both paths.
-Disable the workspace skill in `/skills` to use the global one. Forge leaves
-both files and the global preference unchanged. Two enabled definitions in
-the same scope still block startup for providers that match both definitions.
+When enabled workspace and global skills share a name, Forge prefers the
+workspace source for completion and warns once per session with both paths.
+Native enablement overrides apply by skill name. To choose which file supplies
+a duplicate name, update the provider's configuration.
 
 Run `/debug` in the affected chat to open a fresh tab and immediately ask
 an agent to reproduce, fix and test a Forge issue. The original chat can keep
@@ -1596,7 +1603,7 @@ start additional delegated work during this wait. A later approval choice takes 
 Existing children keep the access and approval mode they received at spawn, even
 on follow-ups. Disabling writes on the parent leaves a writable child able to write.
 Children spawned after the change takes effect inherit the new settings, subject
-to their profile and requested access.
+to their agent definition and requested access.
 
 During a response, Forge lets admitted tool work settle, then resumes the same request
 on that connection under the new scope while independent checks keep running.
@@ -1816,11 +1823,11 @@ The first assignment reads `◇ Spawned worker #1 · gpt-6.3-astra` for a worker
 using that model. Follow-ups use `Resumed`. The child's address remains
 `/root/worker-1`.
 
-Forge shows a single running agent on one status line. Multiple agents share headings by profile, model, and speed, with up to two previews per row. The status area grows to 16 rows. On narrow windows, Forge shortens the previews first.
+Forge shows a single running agent on one status line. Multiple agents share headings by agent name, model, and speed, with up to two previews per row. The status area grows to 16 rows. On narrow windows, Forge shortens the previews first.
 
 When a child finishes, the **Agents** fold starts closed. Its heading summarizes the latest assignment per agent, including the elapsed span, tool totals, optional token usage, and distinct changed files when available. Older exchanges may show a plain **Agents** heading. Expand the fold to see individual outcomes. Enter opens the selected child's transcript. Automatic child reports no longer appear as user messages.
 
-A child's transcript names the child in its winbar: the child's own provider, model, and thinking level, then its name, since its profile can choose them independently of the session. A child's edits belong to the exchange that started it, which shows them under its own **Edits**, so a child's transcript shows no Edits row.
+The child's winbar shows its provider, model, thinking level and name. A child runs on the parent's provider and can use its own model settings. The exchange that started the child includes its changes under **Edits**, so the child's transcript has no separate Edits row.
 
 When a child fails, its report to the parent includes the failure and any
 errors from shutting down the child. If shutdown fails twice, the report
@@ -1837,25 +1844,48 @@ Press `.` or `Enter` on a linked subagent row to open its timeline. Press `,` in
 
 `/agents on` and `/agents off` take effect at once: the picker's title shows the new setting, and a model that tries to start a child after `/agents off` is refused. Changing the setting while children run stops nothing; the children finish and report to the parent, and the model's own tool list changes when its next turn starts.
 
-`/agents spawn` lets you choose a profile, access mode, and assignment. Use `/agents spawn --read <profile> <text>` for an inspection or `--write` to require write access from the session and profile. The model can make the same choice with the `access` field in `agent_spawn`. Omit the choice to use the profile's access. Markdown profiles are read-only by default.
+`/agents spawn` lets you choose an agent, access mode and assignment. Use
+`/agents spawn --read <name> <text>` for an inspection or `--write` to require
+write access from both the session and the agent definition. The model can
+request the same access with `agent_spawn`. Omitting access uses the definition's
+limits within the parent's permissions.
 
-When agent tools are on, Forge tells the model which profiles are available, what each one does, and which one is the default. Forge updates that list when the selection changes and checks the profile again at spawn.
+Forge lists native agent definitions from the current provider's **User** and
+**Workspace** directories. To add an agent to a workspace, put its definition
+in the directory for the active provider.
 
-**History defaults to Fork for both manual and model starts.** On the same provider, Forge copies the conversation through its last finished exchange if it has a usable native checkpoint. Otherwise the child starts fresh. With a different provider, **Fork (emulated) sends finished conversation history to the selected provider** as a text handoff. Some context may be omitted. Choose **Fresh** to share the permitted workspace without copying the conversation.
+- Codex uses `.codex/agents/`.
+- Claude uses `.claude/agents/`.
+- Copilot reads `.github/agents/` and `.claude/agents/`.
+- Antigravity uses `.agents/agents/`.
 
-The assignment should include decisions from the current exchange. A failed copy reports an error. The child uses its own profile and permissions. Follow-ups keep the child's conversation even if you change History. Git workspace checkpoints remain the parent session's responsibility.
+Forge supplies no fallback agents when the list is empty. If two
+enabled definitions have the same name, Forge uses the workspace definition.
+When the model omits `profile`, Forge prefers an enabled `explore` agent and
+otherwise picks the first enabled name in alphabetical order.
 
-Select `worker` explicitly for general-purpose assignments. It inherits the parent's access. Use `/agents edit worker` to change its provider, model or history, or turn it off.
+Run `/agents edit` to compare the **Native**, **Saved** and **Effective**
+values for each definition. Press Space to toggle enablement. Tab cycles
+through the supported fields, which can include **Enabled**, **Model**,
+**Effort** and **Speed**. Press Enter to change the selected field or
+Backspace to clear just that override. Press `.` to open the definition file.
+`/agents edit <name>` opens the named definition directly.
 
-Use `explore` for read-only investigation of workspace code, upstream source, or technical docs. Forge selects it when `agent_spawn` omits `profile` and `explore` is enabled.
+Forge stores overrides in `settings.db` for that provider and definition.
+New children use the current settings. Follow-ups keep the child's conversation
+and original model selection. If the agent is missing or disabled, its history
+remains available but Forge refuses further assignments.
 
-During Implement, choose `plan-implementor` explicitly to delegate one workstream of the accepted plan. Forge gives the child the accepted revision and exact submitted snapshot. Name the files the child owns and any decisions from the current turn in the assignment. The parent owns project checks, amendments, and conformance.
+Children use the parent's provider. When it supports forking and has a usable
+checkpoint, Forge copies history through the last completed exchange. Otherwise
+the child starts fresh. A failed copy reports an error. Include decisions
+from the current exchange in the assignment. The parent retains responsibility
+for Git workspace checkpoints.
 
-`/agents edit` starts with a **Profile scope** row. Select it and press Enter or Space to switch between **Global** and **Provider**. Forge remembers this choice across provider switches and restarts. Global uses the same overrides for all main providers. Provider uses the overrides saved for the current main provider. A provider without overrides starts from the built-in and Rulesync defaults. The two scopes keep their settings when you switch between them.
-
-The panel groups Forge-owned profiles under **Built-in**, and Markdown definitions under **User** (`<config_dir>/rulesync-global/.rulesync/subagents/`) and **Workspace** (`<workspace>/.rulesync/subagents/`). Press Space on an agent row to enable or disable it. Tab cycles through **Provider**, **Model** and **History**, skipping Model when the provider supplies it. Backspace on History restores the definition default. Set `forge.history` to `fresh` or `fork` in Markdown frontmatter to choose that default. Enter opens the picker for the highlighted field. In either scope, you can choose any selectable child provider, **Inherit** to use the parent session's provider and model, or, for Markdown profiles, **Default** to use the definition's Rulesync provider and model settings. The **Provider** column shows which provider **Default** selects. Markdown profiles start on **Default**, and built-ins start on **Inherit**. Press `.` on a file-backed profile to open its Markdown definition. `/agents edit plan-implementor` selects the built-in's settings row. Forge supplies its prompt.
-
-The **Model** column applies only to a specific provider. It shows `—` for **Inherit** and **Default**, which supply the model themselves. Tab then moves directly from **Provider** to **History**. For a specific provider it shows the saved model, reasoning, context, and speed together, or **Default** when there is no override, which uses the definition's settings for that provider and then the provider's defaults. Enter opens the same picker as `/model`. Confirming a model replaces those settings together for that provider. Press Backspace on **Model** in the Subagents picker to restore the profile defaults. Picker changes go to `settings.db`. Existing child runs retain their original selection. A child whose profile name no longer exists remains in history but cannot accept follow-ups.
+During Implement, an enabled native definition named `plan-implementor` can
+take a workstream of the accepted plan. Forge supplies the accepted revision
+and submitted snapshot. Name the files the child owns in the assignment.
+The parent owns project checks, amendments and conformance.
 
 Thoughts with activity start collapsed and preserve the assistant's text in their heading.
 Tool rows and tool summaries show milliseconds below one second. From one second, thought and tool durations show completed whole seconds. From one minute, they show tenths of a minute, such as `2.5m` for 150 seconds. Longer durations use hours or days.
@@ -2243,8 +2273,8 @@ Tokens from history inherited by a fork are not charged to the new session.
 
 Use the picker’s page keys to open **By session**, **By model**, **By profile**,
 or **By token type**. Each detail tab loads on first visit.
-**By profile** combines managed agents that used
-the same saved profile and shows the root session separately as `main`.
+**By profile** groups children by agent name and shows the root session
+separately as `main`.
 **By token type** starts with the share of input tokens served from cache.
 If some calls omit cache measurements, the rate covers only calls that
 reported both input and cache reads. Copilot credit shares use provider billing

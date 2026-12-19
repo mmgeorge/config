@@ -15,12 +15,32 @@ local notifications = require("forge.infra.notifications")
 ---@field host table
 ---@field profile? string
 ---@field access? ForgeSpawnAccess
----@field document { profiles: table<string, { enabled: boolean, description: string, provider: string?, model: string?, reasoning_effort: string?, service_tier: string?, context_window: string? }>, default_profile: string }
+---@field document { profiles: table<string, { enabled: boolean, description: string }>, default_profile?: string }
+---@field sources? ForgeAgentSource[]
 ---@field session? ForgeHarnessPresentationState
 ---@field on_spawn fun(request: ForgeSpawnRequest, complete?: fun(error?: string)): boolean? Return true while awaiting host acknowledgement.
 ---@field on_close? fun()
 
---- Select a profile and access mode before composing a new child's assignment.
+--- Match the host's last enabled definition for names shared by workspace and user sources.
+---@param sources? ForgeAgentSource[]
+---@param name string
+---@return ForgeAgentModelSettings
+local function effective_settings(sources, name)
+  if not sources then return {} end
+  for index = #sources, 1, -1 do
+    local source = sources[index]
+    if source.enabled and source.name == name then
+      local settings = {}
+      for key, value in pairs(source.effective) do
+        if type(value) == "string" then settings[key] = value end
+      end
+      return settings
+    end
+  end
+  return {}
+end
+
+--- Select a native agent and access mode before composing a new child's assignment.
 ---@param options ForgeSpawnPickerOptions
 ---@return boolean
 function SpawnPicker.open(options)
@@ -32,26 +52,20 @@ function SpawnPicker.open(options)
   ---@param access? ForgeSpawnAccess
   local function task(access)
     local selected_profile = assert(profile)
-    local entry = options.document.profiles[selected_profile]
+    local settings = effective_settings(options.sources, selected_profile)
     local session = options.session and options.session.session
-    local provider = entry.provider
-    if session and (not provider or provider == "inherit") then provider = session.provider end
-    local parent = session and provider == session.provider and session or nil
-    local model = entry.model
-    if not model or model == "inherit" then model = parent and (parent.resolved_model or parent.model) or "default" end
-    local inherits_model = parent and (model == parent.model or model == parent.resolved_model)
-    local effort = entry.reasoning_effort
-    if not effort or effort == "inherit" then effort = inherits_model and parent.effort or "default" end
-    local speed = entry.service_tier
-    if not speed or speed == "inherit" then speed = inherits_model and parent.service_tier or "default" end
+    local parent = not settings.model and session or nil
     local target = session and {
       kind = "profile",
       profile = selected_profile,
-      provider = provider,
+      provider = session.provider,
       workspace = session and session.workspace or vim.fn.getcwd(),
       session = options.session,
       selection = {
-        model = model, effort = effort, service_tier = speed, context_window = entry.context_window,
+        model = settings.model or parent and (parent.resolved_model or parent.model) or "default",
+        effort = settings.effort or parent and parent.effort or "default",
+        service_tier = settings.service_tier or parent and parent.service_tier or "default",
+        context_window = settings.context_window or parent and parent.context_window,
       },
     }
     local sending = false
@@ -61,7 +75,7 @@ function SpawnPicker.open(options)
         id = "spawn-task", title = "Assignment for " .. selected_profile,
         column_headers = { "Assignment", "Details" }, allow_input = true, input_height = 5, prompt_target = target,
         option_list = { { id = "task", label = "Assignment", input_kind = "other",
-          detail = "Fresh conversation using this profile's configured provider and model." } },
+          detail = "Use this agent’s effective settings for the assignment." } },
       } },
       on_confirm = function(result)
         if sending or result.text == nil then return false end
@@ -90,9 +104,9 @@ function SpawnPicker.open(options)
       page_list = { {
         id = "spawn-access", title = "Subagent access", column_headers = { "Access", "Details" },
         option_list = {
-          { id = "inherit", label = "Profile default", detail = "Use the selected profile's access setting." },
+          { id = "inherit", label = "Agent default", detail = "Use the selected agent's access setting." },
           { id = "read", label = "Read", detail = "Run this subagent with write access off.", value = "read" },
-          { id = "write", label = "Write", detail = "Require write access from the session and profile.", value = "write" },
+          { id = "write", label = "Write", detail = "Require write access from the session and agent.", value = "write" },
         },
       } },
       on_confirm = function(result) task(result.option.value) return false end,
@@ -101,7 +115,7 @@ function SpawnPicker.open(options)
   if profile then
     local selected = options.document.profiles[profile]
     if not selected or not selected.enabled then
-      notifications.warn("Unknown or disabled subagent profile: " .. profile, "Harness agent")
+      notifications.warn("Unknown or disabled subagent " .. profile, "Harness agent")
       return false
     end
     select_access()
@@ -117,9 +131,10 @@ function SpawnPicker.open(options)
     if entry.value == options.document.default_profile then selected_index = index end
   end
   show({
-    page_list = { { id = "spawn-profile", title = "Spawn Agent", column_headers = { "Profile", "Purpose" },
-      option_list = entries, selected_index = selected_index } },
+    page_list = { { id = "spawn-profile", title = "Spawn Agent", column_headers = { "Agent", "Purpose" },
+      option_list = entries, selected_index = selected_index, empty_text = "No enabled native agents." } },
     on_confirm = function(result)
+      if not result.option then return false end
       profile = result.option.value
       select_access()
       return false

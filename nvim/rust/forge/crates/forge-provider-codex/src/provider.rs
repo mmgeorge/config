@@ -24,7 +24,7 @@ mod usage;
 use self::catalog::CatalogConnection;
 use self::cleanup::CleanupTarget;
 use self::fork::PendingFork;
-use self::open::{PendingOpen, PreparedProfile};
+use self::open::PendingOpen;
 use self::session::CodexBinding;
 use crate::error::failure;
 use crate::runtime::CodexRuntime;
@@ -54,7 +54,6 @@ type BindingOperation = (
 #[derive(Clone)]
 pub struct CodexProvider {
     command: Vec<String>,
-    runtime_root: PathBuf,
     runtime: Arc<CodexRuntime>,
     generation_only: bool,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<CodexBinding>>>>,
@@ -68,7 +67,6 @@ pub struct CodexProvider {
     opening: Arc<Mutex<()>>,
     operations: Arc<Mutex<Vec<BindingOperation>>>,
     pending: Arc<Mutex<HashMap<BindingId, Arc<PendingOpen>>>>,
-    preparing: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PreparedProfile>>>>,
     fork_targets: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PendingFork>>>>,
     pending_inputs: Arc<forge_provider_runtime::pending_input::PendingInputs>,
     records: Arc<crate::operation::Records>,
@@ -80,18 +78,14 @@ pub struct CodexProvider {
 /// the server process and must keep it available until adapter shutdown.
 pub fn local_app_server(
     port: std::num::NonZeroU16,
-    runtime_root: PathBuf,
+    _runtime_root: PathBuf,
 ) -> impl Provider + Clone {
-    CodexProvider::from_runtime(
-        vec!["app-server".into()],
-        runtime_root,
-        CodexRuntime::local(port),
-    )
+    CodexProvider::from_runtime(vec!["app-server".into()], CodexRuntime::local(port))
 }
 
 impl CodexProvider {
-    /// Create the native owner with its configured command and private resource root.
-    pub fn new(command: Vec<String>, runtime_root: PathBuf) -> Result<Self, ProviderError> {
+    /// Create the native owner with its configured command.
+    pub fn new(command: Vec<String>) -> Result<Self, ProviderError> {
         if command.is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -99,16 +93,15 @@ impl CodexProvider {
             ));
         }
         let runtime = CodexRuntime::new(command.clone());
-        Ok(Self::from_runtime(command, runtime_root, runtime))
+        Ok(Self::from_runtime(command, runtime))
     }
 
     /// Retain the runtime used for discovery and subsequent conversations.
-    fn from_runtime(command: Vec<String>, runtime_root: PathBuf, runtime: CodexRuntime) -> Self {
+    fn from_runtime(command: Vec<String>, runtime: CodexRuntime) -> Self {
         Self {
             runtime: Arc::new(runtime),
             generation_only: false,
             command,
-            runtime_root,
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
             catalog: Arc::new(Mutex::new(None)),
@@ -120,7 +113,6 @@ impl CodexProvider {
             opening: Arc::new(Mutex::new(())),
             operations: Arc::new(Mutex::new(Vec::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            preparing: Arc::new(Mutex::new(HashMap::new())),
             fork_targets: Arc::new(Mutex::new(HashMap::new())),
             pending_inputs: Arc::new(forge_provider_runtime::pending_input::PendingInputs::new()),
             records: Arc::new(crate::operation::Records::new()),

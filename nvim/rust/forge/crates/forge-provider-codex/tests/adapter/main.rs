@@ -87,6 +87,7 @@ async fn open_version(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
     let provider = forge_provider_codex::local_app_server(port, directory.path().join("runtime"));
+    let isolated = matches!(history, forge_provider_api::SessionHistory::Temporary);
     let request = SessionRequest {
         thread_id: forge_provider_api::testing::root_thread("continuation-test"),
         mode: forge_provider_api::SessionMode::Interactive,
@@ -112,11 +113,41 @@ async fn open_version(
         .await;
         if accepted {
             assert_eq!(receive(&mut socket).await.method, "initialized");
-            for method in ["config/read", "skills/extraRoots/set", "skills/list"] {
-                answer_native_request(&mut socket, method, ACK).await;
+            answer_native_request(&mut socket, "config/read", peer::native_settings()).await;
+            if isolated {
+                let skills = peer::WorkspaceSkills {
+                    skills: vec![peer::SkillChoice {
+                        name: "forecast".into(),
+                        enabled: true,
+                    }],
+                };
+                answer_native_request(
+                    &mut socket,
+                    "skills/list",
+                    Reply::Result(peer::Page { data: vec![skills] }),
+                )
+                .await;
             }
             answer_native_request(&mut socket, "model/list", peer::models()).await;
-            answer_native_request(&mut socket, "thread/start", opened(peer::THREAD)).await;
+            let start =
+                answer_native_request(&mut socket, "thread/start", opened(peer::THREAD)).await;
+            let config = start.parameters::<peer::ThreadSettings>().config;
+            if isolated {
+                let servers = config.mcp_servers.unwrap();
+                assert_eq!(servers.len(), 3);
+                assert!(servers.values().all(|server| !server.enabled));
+                assert!(!config.plugins.unwrap()["calendar"].enabled);
+                let skills = config.skills.unwrap();
+                assert!(!skills.bundled.unwrap().enabled);
+                assert_eq!(skills.config[0].name, "maps");
+                assert!(!skills.config[0].enabled);
+                assert_eq!(skills.config[1].name, "forecast");
+                assert!(!skills.config[1].enabled);
+            } else {
+                assert!(config.mcp_servers.is_none());
+                assert!(config.plugins.is_none());
+                assert!(config.skills.is_none());
+            }
             no_background_terminals(&mut socket).await;
         }
         socket
@@ -144,9 +175,7 @@ async fn terminating_a_binding_preserves_the_sibling_app_server_connection() {
         )
         .await;
         assert_eq!(receive(&mut socket).await.method, "initialized");
-        for method in ["config/read", "skills/extraRoots/set", "skills/list"] {
-            answer_native_request(&mut socket, method, ACK).await;
-        }
+        answer_native_request(&mut socket, "config/read", peer::native_settings()).await;
         // The first connection already populated the provider's model cache.
         answer_native_request(&mut socket, "thread/start", opened("sibling-thread")).await;
         no_background_terminals(&mut socket).await;

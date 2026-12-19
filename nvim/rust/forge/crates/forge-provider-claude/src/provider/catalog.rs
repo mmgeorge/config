@@ -2,6 +2,7 @@
 
 use super::ClaudeProvider;
 use crate::transport::wire::control::OutboundControl;
+use forge_provider_api::catalog::{McpDefinition, McpStatus, McpTransportKind, SkillDefinition};
 use forge_provider_api::retained_operation::{Interruption, without_cleanup};
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
@@ -9,7 +10,7 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::failure;
 use forge_provider_runtime::resource_cleanup::ResourceCleanup;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 impl ClaudeProvider {
     pub(super) async fn query_models(
@@ -144,7 +145,35 @@ impl ClaudeProvider {
         session
             .state
             .ensure_admission(ProviderOperation::SkillList)?;
-        Ok(session.selection.lock().await.skills.clone())
+        let loaded = session.conversation.skills().await;
+        let selection = session.selection.lock().await;
+        let mut skills = selection.skills.clone();
+        let disabled = selection
+            .skill_overrides
+            .iter()
+            .filter(|(_, enabled)| !**enabled)
+            .map(|(name, _)| name.clone());
+        for name in loaded.into_iter().chain(disabled) {
+            if !skills.iter().any(|skill| skill.name == name) {
+                skills.push(SkillDefinition {
+                    resource_id: None,
+                    scope: None,
+                    path: None,
+                    name,
+                    description: String::new(),
+                    user_invocable: true,
+                    source: None,
+                    argument_hint: None,
+                    enabled: true,
+                });
+            }
+        }
+        for skill in &mut skills {
+            if let Some(enabled) = selection.skill_overrides.get(&skill.name) {
+                skill.enabled = *enabled;
+            }
+        }
+        Ok(skills)
     }
 
     async fn list_mcp(
@@ -152,7 +181,7 @@ impl ClaudeProvider {
         query: forge_provider_api::catalog::McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
         use crate::transport::wire::control::{McpConnectionStatus, McpStatusResponse};
-        use forge_provider_api::catalog::{McpQuery, McpStatus};
+        use forge_provider_api::catalog::McpQuery;
         let binding = match query.context() {
             forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
             forge_provider_api::catalog::QueryContext::Workspace(_) => {
@@ -164,15 +193,10 @@ impl ClaudeProvider {
         };
         let session = self.binding(binding, ProviderOperation::McpList)?;
         session.state.ensure_admission(ProviderOperation::McpList)?;
-        let mut definitions = mcp_definitions(&*session.selection.lock().await);
         let details = match query {
-            McpQuery::Configured(_) => return Ok(definitions),
-            McpQuery::Observed(_) => None,
+            McpQuery::Configured(_) | McpQuery::Observed(_) => None,
             McpQuery::Details { name, .. } => Some(name),
         };
-        if let Some(name) = &details {
-            definitions.retain(|row| row.name == *name);
-        }
         let reply = session
             .conversation
             .request(ProviderOperation::McpList, OutboundControl::McpStatus {})
@@ -180,16 +204,43 @@ impl ClaudeProvider {
         let reply: McpStatusResponse = reply.map_err(|error| {
             failure(ProviderOperation::McpList, ProviderFailureKind::Protocol).with_source(error)
         })?;
-        let mut observed: HashMap<_, _> = reply
-            .mcp_servers
-            .into_iter()
-            .map(|row| (row.name.clone(), row))
-            .collect();
-        for definition in &mut definitions {
-            let Some(row) = observed.remove(&definition.name) else {
-                definition.status = McpStatus::Unavailable;
-                continue;
+        let selection = session.selection.lock().await;
+        let mut definitions = BTreeMap::new();
+        for launch in &selection.mcp {
+            use forge_provider_api::session::McpTransport;
+            let mut definition = mcp_definition(&launch.name);
+            definition.transport = match &launch.transport {
+                McpTransport::Stdio { .. } => McpTransportKind::Stdio,
+                McpTransport::Http { .. } => McpTransportKind::Http,
+                McpTransport::Sse { .. } => McpTransportKind::Sse,
             };
+            definitions.insert(launch.name.clone(), definition);
+        }
+        // Claude omits denied servers from its status reply. Retain their picker rows.
+        for (name, enabled) in &selection.mcp_overrides {
+            if !enabled && name != crate::tools::targets::HOST_TOOL_SERVER {
+                let definition = definitions
+                    .entry(name.clone())
+                    .or_insert_with(|| mcp_definition(name));
+                definition.enabled = false;
+                definition.status = McpStatus::Disabled;
+            }
+        }
+        for row in reply.mcp_servers {
+            if row.name == crate::tools::targets::HOST_TOOL_SERVER {
+                continue;
+            }
+            let definition = definitions
+                .entry(row.name.clone())
+                .or_insert_with(|| mcp_definition(&row.name));
+            if let Some(config) = row.config {
+                definition.transport = match config.kind.as_deref() {
+                    Some("stdio") => McpTransportKind::Stdio,
+                    Some("http") => McpTransportKind::Http,
+                    Some("sse") => McpTransportKind::Sse,
+                    _ => definition.transport,
+                };
+            }
             definition.status = match row.status {
                 McpConnectionStatus::Connected => McpStatus::Connected,
                 McpConnectionStatus::Failed => McpStatus::Failed,
@@ -198,11 +249,12 @@ impl ClaudeProvider {
                 McpConnectionStatus::Disabled => McpStatus::Disabled,
                 McpConnectionStatus::Unknown => McpStatus::Unavailable,
             };
+            definition.enabled = definition.status != McpStatus::Disabled;
             definition.status_detail = row
                 .error
                 .as_ref()
                 .and_then(forge_provider_runtime::error::McpError::detail);
-            if details.is_some() {
+            if details.as_ref() == Some(&row.name) {
                 match row.tools {
                     Some(tools) => definition.tools = tools,
                     None => {
@@ -213,39 +265,26 @@ impl ClaudeProvider {
                 }
             }
         }
-        Ok(definitions)
+        if let Some(name) = details {
+            return Ok(definitions.remove(&name).into_iter().collect());
+        }
+        Ok(definitions.into_values().collect())
     }
 }
 
-fn mcp_definitions(
-    selection: &forge_provider_api::session::ResourceSelection,
-) -> Vec<forge_provider_api::catalog::McpDefinition> {
-    selection
-        .mcp
-        .iter()
-        .map(|launch| forge_provider_api::catalog::McpDefinition {
-            resource_id: None,
-            scope: None,
-            source_path: None,
-            name: launch.name.clone(),
-            transport: match &launch.transport {
-                forge_provider_api::session::McpTransport::Stdio { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Stdio
-                }
-                forge_provider_api::session::McpTransport::Http { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Http
-                }
-                forge_provider_api::session::McpTransport::Sse { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Sse
-                }
-            },
-            enabled: true,
-            status: forge_provider_api::catalog::McpStatus::Loading,
-            status_detail: None,
-            token_count: None,
-            token_estimated: false,
-            tools: Vec::new(),
-            tool_error: None,
-        })
-        .collect()
+fn mcp_definition(name: &str) -> McpDefinition {
+    McpDefinition {
+        resource_id: None,
+        scope: None,
+        source_path: None,
+        name: name.to_owned(),
+        transport: McpTransportKind::Unknown,
+        enabled: true,
+        status: McpStatus::Unavailable,
+        status_detail: None,
+        token_count: None,
+        token_estimated: false,
+        tools: Vec::new(),
+        tool_error: None,
+    }
 }

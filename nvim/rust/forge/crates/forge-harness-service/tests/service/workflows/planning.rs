@@ -322,7 +322,7 @@ async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
 #[tokio::test]
 async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner() -> Result<()> {
     let root = forge_test::TestState::new()?;
-    let skill = root.path().join(".rulesync/skills/review-draft");
+    let skill = root.path().join(".mock/skills/review-draft");
     std::fs::create_dir_all(&skill)?;
     std::fs::write(
         skill.join("SKILL.md"),
@@ -694,9 +694,14 @@ async fn amendment(decision: Decision) -> Result<()> {
         return test.shutdown().await;
     }
     let hold = client.hold(session).await?;
+    // The amendment is held, so any buffered idle event belongs to the initial plan.
+    client.discard_buffered_notifications();
     client.release(session, "after").await?;
     if !automatic {
-        let review = settled(store, session, 2).await?.pop().unwrap();
+        client.wait_for_idle_event().await?;
+        let mut history = store.list_exchange(session)?;
+        assert_eq!(history.len(), 2);
+        let review = history.pop().unwrap();
         assert_eq!(review.state(), ExchangeState::Complete);
         if matches!(decision, Decision::Paused) {
             client.rpc(owner, SessionCommand::pause("pause")).await?;

@@ -10,7 +10,8 @@
 //!
 //! `provider/open.rs` reserves the native session ID so another Forge thread cannot
 //! resume the same history while its owner still holds it. A binding can outlive
-//! its process. Changing skills or MCP servers replaces the CLI and resumes the
+//! its process. Claude discovers native resources at launch. Changing skill or
+//! MCP overrides replaces the CLI with process-local settings and resumes the
 //! session, while model, effort and permission mode use live controls. Closing a
 //! binding collects its process and readers before releasing the history.
 //!

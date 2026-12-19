@@ -7,7 +7,7 @@ use forge_harness::{
 };
 use forge_harness::{
     protocol::settings::ListMcp,
-    provider::{McpDefinition, McpStatus},
+    provider::McpDefinition,
 };
 use forge_harness::{
     protocol::settings::{
@@ -74,109 +74,139 @@ async fn workspace_skill_overrides_global_at_provider_open() -> Result<()> {
     struct Details {
         severity: String,
     }
-    let catalog = forge_test::provider::catalog();
-    for registration in catalog
-        .descriptors()
-        .into_iter()
-        .filter(|entry| entry.selectable)
-    {
-        let root = tempfile::tempdir()?;
-        let global = root
-            .path()
-            .join("rulesync-global")
-            .join(".rulesync")
-            .join("skills")
-            .join("global");
-        std::fs::create_dir_all(&global)?;
-        std::fs::write(global.join("SKILL.md"), "---\nname: shared\n---\nGlobal")?;
-        let (mut client, _, mut opening) = resource_session(&root, &registration.id).await?;
-        let notice = client
-            .wait_for_event::<Notice>(|name, notice| {
-                name == "provider_event" && notice.text.contains("shared")
-            })
-            .await?;
-        let warning = notice.text;
-        assert_eq!(
-            notice.data.context("missing warning details")?.severity,
-            "warning"
-        );
-        assert!(warning.contains("overrides"), "{warning}");
-        let local = root.path().join(".rulesync").join("skills").join("shared");
-        for path in [global, local] {
-            let path = path.join("SKILL.md");
-            assert!(warning.contains(path.to_str().unwrap()), "{warning}");
-        }
-        let launch = opening.try_recv().context("missing resource selection")?;
-        let mut enabled = launch.skills.iter().filter(|skill| skill.enabled);
-        assert_eq!(enabled.next().unwrap().description, "Shared fixture");
-        assert!(enabled.next().is_none());
-        client
-            .service
-            .sessions
-            .shutdown(Duration::from_secs(2))
-            .await?;
-    }
-    Ok(())
-}
-
-/// The service sends credentials to the adapter while showing only sanitized resource status.
-#[tokio::test]
-async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_private() -> Result<()> {
-    use forge_provider_api::session::McpTransport;
-    let catalog = forge_test::provider::catalog();
-    for registration in catalog
-        .descriptors()
-        .into_iter()
-        .filter(|entry| entry.selectable)
-    {
-        let root = tempfile::tempdir()?;
-        let (mut client, session, mut opening) = resource_session(&root, &registration.id).await?;
-        let launch = opening.recv().await.context("missing resource selection")?;
-        assert!(
-            launch
-                .skills
-                .iter()
-                .any(|item| item.name == "shared" && item.enabled)
-        );
-        let selected = launch
-            .mcp
-            .iter()
-            .find(|server| server.name == "selected")
-            .context("selected server missing")?;
-        assert!(
-            matches!(&selected.transport, McpTransport::Stdio { environment, .. }
-            if environment.get("TOKEN").map(String::as_str) == Some("private-fixture"))
-        );
-        assert!(!launch.mcp.iter().any(|server| server.name == "missing"));
-
-        let response = client
-            .rpc_response(Some(&session), ListMcp::default())
-            .await?;
-        assert!(!serde_json::to_string(&response)?.contains("private-fixture"));
-        let servers: Vec<McpDefinition> =
-            response.decode_result()?.context("missing MCP catalog")?;
-        let missing = servers
-            .iter()
-            .find(|row| row.name == "missing")
-            .context("missing credential failure")?;
-        assert_eq!(missing.status, McpStatus::Unavailable);
-        client
-            .service
-            .sessions
-            .shutdown(Duration::from_secs(2))
-            .await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let id = forge_test::provider::catalog().select("antigravity")?;
-    let (mut client, session, mut opening) = resource_session(&root, &id).await?;
+    let global = root.path().join("mock").join("skills").join("global");
+    std::fs::create_dir_all(&global)?;
+    std::fs::write(global.join("SKILL.md"), "---\nname: shared\n---\nGlobal")?;
+    let (mut client, _, mut opening) = resource_session(&root, crate::descriptor()).await?;
+    let notice = client
+        .wait_for_event::<Notice>(|name, notice| {
+            name == "provider_event" && notice.text.contains("shared")
+        })
+        .await?;
+    let warning = notice.text;
+    assert_eq!(
+        notice.data.context("missing warning details")?.severity,
+        "warning"
+    );
+    assert!(warning.contains("overrides"), "{warning}");
+    let local = root.path().join(".mock").join("skills").join("shared");
+    for path in [global, local] {
+        let path = path.join("SKILL.md");
+        assert!(warning.contains(path.to_str().unwrap()), "{warning}");
+    }
+    let launch = opening.try_recv().context("missing resource selection")?;
+    let mut enabled = launch.skills.iter().filter(|skill| skill.enabled);
+    assert_eq!(enabled.next().unwrap().description, "Shared fixture");
+    assert!(enabled.next().is_none());
+    assert!(launch.skill_overrides.is_empty());
+    client
+        .service
+        .sessions
+        .shutdown(Duration::from_secs(2))
+        .await
+}
+
+/// Discover native metadata without passing the provider's credentials through Harness.
+#[tokio::test]
+async fn native_servers_remain_inherited_and_credentials_stay_private() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut client, session, mut opening) = resource_session(&root, crate::descriptor()).await?;
     let launch = opening.recv().await.context("missing resource selection")?;
-    assert!(launch.mcp.iter().any(|server| server.name == "supported"));
-    assert!(!launch.mcp.iter().any(|server| server.name == "legacy"));
+    assert!(launch.mcp.is_empty());
+    assert!(launch.mcp_overrides.is_empty());
+    let response = client
+        .rpc_response(Some(&session), ListMcp::default())
+        .await?;
+    assert!(!serde_json::to_string(&response)?.contains("private-fixture"));
+    let servers: Vec<McpDefinition> =
+        response.decode_result()?.context("missing MCP catalog")?;
+    let selected = servers
+        .iter()
+        .find(|row| row.name == "selected")
+        .context("missing inherited server")?;
+    assert!(selected.enabled);
+    assert_eq!(
+        selected.scope,
+        Some(forge_provider_api::catalog::ResourceScope::Workspace)
+    );
+    client.service.sessions.shutdown(Duration::from_secs(2)).await
+}
+
+#[tokio::test]
+async fn codex_plugin_only_mcp_toggle_preserves_preferences() -> Result<()> {
+    use forge_provider_api::catalog::{McpQuery, McpStatus, McpTransportKind};
+    use forge_test::provider::EventFixtureProvider;
+
+    let root = tempfile::tempdir()?;
+    forge_test::checks::empty_config(&root)?;
+    let catalog = forge_test::provider::catalog();
+    let mut options = initialize(&root)?;
+    options.provider.kind = catalog.select("codex")?;
+    let providers = crate::MockProvider::default();
+    let native = EventFixtureProvider::new(catalog.descriptor(&options.provider.kind)?, |_, _, _, _| async {
+        Err(forge_provider_api::ProviderError::Cancelled)
+    }).with_mcp_answer(|query| async move {
+        let server = |name: &str| McpDefinition {
+            name: name.into(),
+            enabled: true,
+            status: McpStatus::Connected,
+            transport: McpTransportKind::Unknown,
+            resource_id: None,
+            scope: None,
+            source_path: None,
+            status_detail: None,
+            token_count: None,
+            token_estimated: false,
+            tools: Vec::new(),
+            tool_error: None,
+        };
+        let mut rows = vec![server("orchard-weather")];
+        if !matches!(query, McpQuery::Configured(_)) {
+            rows.push(server("orchard-plugin"));
+        }
+        Ok(rows)
+    });
+    providers.session(crate::with_models(native)?);
+    let host = crate::service_with(&providers);
+    let mut client = Client::new(&host);
+    let _ = host.initialize_services(1, options).await?;
+    let session = client.rpc(None, forge_harness::protocol::session::NewSessionRequest {
+        provider: Some("codex".into()),
+        wait_for_provider: true,
+        ..Default::default()
+    }).await?.session;
+    let owner = Some(session.id.as_str());
+    let rows = client.rpc(owner, ListMcp::default()).await?;
+    let toggle = |name: &str| {
+        let row = rows.iter().find(|row| row.name == name)
+            .unwrap_or_else(|| panic!("missing {name} in {rows:?}"));
+        SetMcpEnabled(ResourceSelection::new(
+            SettingScope::Workspace, name, row.resource_id.clone(), false,
+        ))
+    };
+    let before = client.rpc(owner, GetSettings::default()).await?.settings()?;
+    let error = client.rpc_response(owner, toggle("orchard-plugin")).await.unwrap_err();
+    assert!(format!("{error:#}").contains("cannot be toggled"), "{error:#}");
+    let after = client.rpc(owner, GetSettings::default()).await?.settings()?;
+    assert_eq!(before.revision, after.revision);
+    assert_eq!(before.desired.mcp, after.desired.mcp);
+    client.rpc(owner, toggle("orchard-weather")).await?;
+    host.sessions.shutdown(Duration::from_secs(2)).await
+}
+
+#[tokio::test]
+async fn negotiated_antigravity_resource_limits_reject_live_changes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let catalog = forge_test::provider::catalog();
+    let mut descriptor = crate::descriptor();
+    let antigravity = catalog
+        .descriptor(&catalog.select("antigravity")?)?
+        .capability;
+    descriptor.capability.catalog = antigravity.catalog;
+    descriptor.capability.integration.limitations = antigravity.integration.limitations;
+    let (mut client, session, mut opening) = resource_session(&root, descriptor).await?;
+    opening.recv().await.context("missing resource selection")?;
     // This adapter freezes its resources at open. Rejected edits must not
     // advance the persisted revision or change what the live catalog shows.
     let current = client
@@ -185,7 +215,7 @@ async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Resul
         .settings()?;
     let server = SetMcpEnabled(ResourceSelection::new(
         SettingScope::Session,
-        "supported",
+        "selected",
         None,
         false,
     ));
@@ -193,7 +223,7 @@ async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Resul
         SettingScope::Session,
         current.revision,
         PortableSettings {
-            skill: [("shared".into(), false)].into(),
+            skill: [("native:mock:shared".into(), false)].into(),
             ..PortableSettings::default()
         },
     );
@@ -221,20 +251,7 @@ async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Resul
     assert!(
         catalog
             .iter()
-            .any(|row| row.name == "supported" && row.enabled)
-    );
-    let legacy = catalog
-        .iter()
-        .find(|row| row.name == "legacy")
-        .context("missing SSE warning")?;
-    assert_eq!(legacy.status, McpStatus::Unavailable);
-    assert!(
-        legacy
-            .status_detail
-            .as_ref()
-            .context("missing status detail")?
-            .as_str()
-            .contains("legacy SSE")
+            .any(|row| row.name == "selected" && row.enabled)
     );
     client
         .service
@@ -252,27 +269,16 @@ struct NativeConfig {
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
-enum NativeServer {
-    Local {
-        command: std::path::PathBuf,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        env: BTreeMap<&'static str, &'static str>,
-        #[serde(rename = "envVars", skip_serializing_if = "Vec::is_empty")]
-        env_vars: Vec<&'static str>,
-    },
-    Remote {
-        #[serde(rename = "type")]
-        transport: &'static str,
-        url: &'static str,
-    },
+struct NativeServer {
+    command: std::path::PathBuf,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<&'static str, &'static str>,
 }
 
 pub(super) fn local_mcp_config(name: &'static str, command: &'static str) -> Result<Vec<u8>> {
-    let server = NativeServer::Local {
+    let server = NativeServer {
         command: command.into(),
         env: BTreeMap::new(),
-        env_vars: Vec::new(),
     };
     Ok(serde_json::to_vec(&NativeConfig {
         mcp_servers: [(name, server)].into(),
@@ -282,70 +288,41 @@ pub(super) fn local_mcp_config(name: &'static str, command: &'static str) -> Res
 
 impl NativeServer {
     fn with_token(command: impl Into<std::path::PathBuf>, token: &'static str) -> Self {
-        Self::Local {
+        Self {
             command: command.into(),
             env: [("TOKEN", token)].into(),
-            env_vars: vec![],
         }
     }
 }
 
 async fn resource_session(
     root: &tempfile::TempDir,
-    id: &forge_provider_api::ProviderId,
+    descriptor: forge_provider_api::ProviderDescriptor,
 ) -> Result<(
     Client,
     String,
-    tokio::sync::mpsc::UnboundedReceiver<forge_provider_api::session::ResourceSelection>,
+    tokio::sync::mpsc::UnboundedReceiver<forge_provider_api::session::ResourceOverrides>,
 )> {
     use forge_test::provider::EventFixtureProvider;
     let providers = crate::MockProvider::default();
-    let catalog = forge_test::provider::catalog();
-    let rules = root.path().join(".rulesync");
-    let skill = rules.join("skills/shared");
+    let native_root = root.path().join(".mock");
+    let skill = native_root.join("skills/shared");
     std::fs::create_dir_all(&skill)?;
     std::fs::write(
         skill.join("SKILL.md"),
         "---\nname: shared\ndescription: Shared fixture\n---\nFixture",
     )?;
     let mut config = NativeConfig::default();
-    let servers = &mut config.mcp_servers;
-    servers.insert(
+    config.mcp_servers.insert(
         "selected",
         NativeServer::with_token(std::env::current_exe()?, "private-fixture"),
     );
-    servers.insert(
-        "missing",
-        NativeServer::Local {
-            command: "fixture".into(),
-            env: BTreeMap::new(),
-            env_vars: vec!["FORGE_RESOURCE_TEST_MISSING_81D3"],
-        },
-    );
-    let antigravity = id.as_str() == "antigravity";
-    if antigravity {
-        servers.insert(
-            "legacy",
-            NativeServer::Remote {
-                transport: "sse",
-                url: "http://localhost/events",
-            },
-        );
-        servers.insert(
-            "supported",
-            NativeServer::Remote {
-                transport: "http",
-                url: "http://localhost/mcp",
-            },
-        );
-    }
-    std::fs::write(rules.join("mcp.json"), serde_json::to_vec(&config)?)?;
+    std::fs::write(native_root.join("mcp.json"), serde_json::to_vec(&config)?)?;
     forge_test::checks::empty_config(root)?;
     let mut options = initialize(root)?;
     options.config_dir = Some(root.path().to_str().context("invalid config path")?.into());
-    options.provider.kind = id.clone();
     let (sent, received) = tokio::sync::mpsc::unbounded_channel();
-    let native = EventFixtureProvider::new(catalog.descriptor(id)?, |_, _, _, _| async {
+    let native = EventFixtureProvider::new(descriptor, |_, _, _, _| async {
         Err(forge_provider_api::ProviderError::Cancelled)
     })
     .with_session_open(move |request| {

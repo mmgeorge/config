@@ -1,6 +1,6 @@
 use crate::failure::{Context, Result};
 use forge_provider_api::catalog::{
-    McpDefinition, McpStatus, McpToolDefinition, McpTransportKind, SkillDefinition,
+    McpDefinition, McpStatus, McpToolDefinition, McpTransportKind, ResourceScope, SkillDefinition,
 };
 use forge_provider_api::context::{
     ContextBreakdown, ContextCategory, ContextCategoryKind, ContextEntry, ContextPresence,
@@ -31,11 +31,6 @@ pub struct CopilotSession {
     pub(crate) instructions:
         Arc<std::sync::Mutex<forge_provider_runtime::instructions::InstructionTracker>>,
     pub(super) disabled_instruction_sources: BTreeSet<String>,
-}
-
-pub struct SkillSelection {
-    pub name: String,
-    pub enabled: bool,
 }
 
 /// Distinguish a removed input from an ordinary stop that kept the original history.
@@ -119,7 +114,7 @@ impl CopilotClient {
                 .servers
                 .into_iter()
                 .map(|server| McpDefinition {
-                    scope: None,
+                    scope: super::mcp::scope(&server.source),
                     source_path: None,
                     resource_id: None,
                     name: server.name,
@@ -517,9 +512,14 @@ impl CopilotSession {
             Ok(skill_list
                 .skills
                 .into_iter()
-                .filter(|skill| skill.user_invocable)
                 .map(|skill| SkillDefinition {
-                    scope: None,
+                    scope: match skill.source {
+                        SkillSource::Project => Some(ResourceScope::Workspace),
+                        SkillSource::PersonalCopilot | SkillSource::PersonalAgents => {
+                            Some(ResourceScope::Global)
+                        }
+                        _ => None,
+                    },
                     resource_id: None,
                     name: skill.name,
                     description: skill.description,
@@ -992,58 +992,60 @@ impl CopilotSession {
         }
     }
 
-    pub async fn reconcile_skills(&self, selected: &[SkillSelection]) -> Result<(), ProviderError> {
-        let result: Result<()> = async {
-            let mut stage = "inspect Copilot skill selection";
-            super::operation::wait(async {
-                let loaded = crate::transport::request::typed(
-                    "session.skills.list",
-                    self.inner.rpc().skills().list(),
-                )
+    pub async fn reconcile_skills(
+        &self,
+        overrides: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<(), ProviderError> {
+        let result: Result<()> = super::operation::wait(async {
+            let rpc = self.inner.rpc();
+            let skills = rpc.skills();
+            let loaded = crate::transport::request::typed("session.skills.list", skills.list())
                 .await
-                .context("inspect Copilot skill selection")?;
-                for skill in loaded.skills.iter().filter(|skill| {
-                    skill.enabled
-                        && !selected
-                            .iter()
-                            .any(|wanted| wanted.name == skill.name && wanted.enabled)
-                }) {
+                .context("inspect Copilot skill overrides")?;
+            for skill in &loaded.skills {
+                let Some(&enabled) = overrides.get(&skill.name) else {
+                    continue;
+                };
+                if enabled == skill.enabled {
+                    continue;
+                }
+                if enabled {
                     crate::transport::request::typed(
-                        "session.skills.disable",
-                        self.inner.rpc().skills().disable(SkillsDisableRequest {
-                            name: skill.name.clone(),
-                        }),
+                        "session.skills.enable",
+                        skills.enable(SkillsEnableRequest { name: skill.name.clone() }),
                     )
                     .await
-                    .with_context(|| format!("exclude unselected Copilot skill {}", skill.name))?;
+                    .context("enable Copilot skill")?;
+                } else {
+                    crate::transport::request::typed(
+                        "session.skills.disable",
+                        skills.disable(SkillsDisableRequest { name: skill.name.clone() }),
+                    )
+                    .await
+                    .context("disable Copilot skill")?;
                 }
-                stage = "verify Copilot skill selection";
-                let loaded = crate::transport::request::typed(
-                    "session.skills.list",
-                    self.inner.rpc().skills().list(),
-                )
+            }
+            let verified = crate::transport::request::typed("session.skills.list", skills.list())
                 .await
-                .context("verify Copilot skill selection")?;
-                for skill in selected {
-                    let enabled = loaded
-                        .skills
-                        .iter()
-                        .any(|candidate| candidate.name == skill.name && candidate.enabled);
-                    crate::failure::ensure!(
-                        enabled == skill.enabled,
-                        "Copilot did not apply skill selection for {}",
-                        skill.name
-                    );
+                .context("verify Copilot skill overrides")?;
+            for (name, enabled) in overrides {
+                if !loaded.skills.iter().any(|skill| skill.name == *name) {
+                    continue;
                 }
-                Ok::<_, crate::CopilotError>(())
-            })
-            .await
-            .with_context(|| {
-                format!("Copilot resource verification timed out while attempting to {stage}")
-            })
-            .and_then(|result| result)
-        }
-        .await;
+                let observed = verified
+                    .skills
+                    .iter()
+                    .any(|skill| skill.name == *name && skill.enabled);
+                crate::failure::ensure!(
+                    observed == *enabled,
+                    "Copilot did not apply skill override for {name}"
+                );
+            }
+            Ok(())
+        })
+        .await
+        .context("Copilot skill verification timed out")
+        .and_then(|result| result);
         result.map_err(|error| {
             contextual_transport_failure(
                 forge_provider_api::error::ProviderOperation::TurnStart,

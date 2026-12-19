@@ -1,11 +1,13 @@
-use forge_provider_api::catalog::SkillDefinition;
+use forge_provider_api::catalog::McpDefinition;
+use forge_provider_api::session::{ResourceOverrides, SessionMode, SessionRequest};
 use forge_provider_api::{
     ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SessionHistory,
 };
 use std::path::{Path, PathBuf};
 
-use super::AcpKind;
-use forge_provider_runtime::profile::{ProfileError, ResourceProfile, selected_skill_paths};
+use forge_provider_runtime::profile::{ProfileError, ResourceProfile};
+
+mod mcp;
 
 const CLI_DATA_DIRECTORY: &str = "forge-cli-settings";
 const NATIVE_SETTINGS_PATH: &str = "antigravity-cli/settings.json";
@@ -44,24 +46,51 @@ struct RestrictivePermissions {
     deny: Option<Vec<String>>,
 }
 
-/// Prepare an ACP profile with selected skills and storage for the requested history lifetime.
+/// Load personal customizations through the native discovery manifests.
+#[derive(serde::Serialize)]
+struct Manifest<'a> {
+    entries: Vec<ManifestEntry>,
+    inherits: Vec<ManifestEntry>,
+    exclude: Vec<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct ManifestEntry {
+    path: PathBuf,
+}
+
+/// Prepare native discovery independently of history and host tool registration.
 pub(crate) fn create(
-    kind: AcpKind,
     root: &Path,
-    skills: &[SkillDefinition],
-    history: &SessionHistory,
-) -> Result<ResourceProfile, ProviderError> {
-    let profile = match kind {
-        AcpKind::Antigravity => antigravity(root, skills, history),
-    };
-    let profile =
-        profile.map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
+    request: &SessionRequest,
+) -> Result<(ResourceProfile, Vec<McpDefinition>), ProviderError> {
+    let interactive = request.mode != SessionMode::Background
+        && matches!(request.history, SessionHistory::Durable { .. });
+    let profile = antigravity(root, interactive, &request.history)
+        .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
+    let native = native_directory();
     write_native_settings(
         profile.path(),
-        native_settings_source().as_deref(),
+        native
+            .as_ref()
+            .map(|root| root.join(NATIVE_SETTINGS_PATH))
+            .as_deref(),
         ProviderOperation::ThreadOpen,
     )?;
-    Ok(profile)
+    let servers = if interactive {
+        let overrides = &request.configuration.resources;
+        customizations(profile.path(), native.as_deref(), overrides)
+            .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
+        mcp::discover(&request.workspace, Some((profile.path(), overrides)))?
+    } else {
+        Vec::new()
+    };
+    Ok((profile, servers))
+}
+
+/// Read configured servers without preparing a profile or connecting to the CLI.
+pub(super) fn mcp_catalog(workspace: &str) -> Result<Vec<McpDefinition>, ProviderError> {
+    mcp::discover(workspace, None)
 }
 
 /// Get the CLI data path relative to Antigravity's application-data directory.
@@ -80,24 +109,26 @@ pub(super) fn agent_name(profile: &Path) -> String {
 
 /// Open a disposable catalog profile with its own native storage.
 pub(super) fn discovery(root: &Path) -> Result<ResourceProfile, ProviderError> {
-    let profile = antigravity(root, &[], &SessionHistory::Temporary)
+    let profile = antigravity(root, false, &SessionHistory::Temporary)
         .map_err(|error| error.into_provider_error(ProviderOperation::ModelList))?;
     write_native_settings(
         profile.path(),
-        native_settings_source().as_deref(),
+        native_directory()
+            .map(|root| root.join(NATIVE_SETTINGS_PATH))
+            .as_deref(),
         ProviderOperation::ModelList,
     )?;
     Ok(profile)
 }
 
-/// Locate the settings file the native CLI uses before Forge overrides its Gemini directory.
-fn native_settings_source() -> Option<PathBuf> {
+/// Locate the native CLI directory before selecting a binding profile.
+fn native_directory() -> Option<PathBuf> {
     let native = std::env::var_os("ANTIGRAVITY_GEMINI_DIR").filter(|value| !value.is_empty());
     let root = match native.as_deref().map(Path::new) {
         Some(path) if path.is_absolute() => path.to_owned(),
         relative => std::env::home_dir()?.join(relative.unwrap_or_else(|| Path::new(".gemini"))),
     };
-    Some(root.join(NATIVE_SETTINGS_PATH))
+    Some(root)
 }
 
 /// Write the permitted settings projection to the private CLI data directory.
@@ -160,7 +191,7 @@ fn write_native_settings(
 /// Keep temporary history in its private profile and link durable history to the state version.
 fn antigravity(
     root: &Path,
-    skills: &[SkillDefinition],
+    inherit: bool,
     history: &SessionHistory,
 ) -> Result<ResourceProfile, ProfileError> {
     let mut profile = ResourceProfile::create(root, "antigravity")?;
@@ -172,76 +203,89 @@ fn antigravity(
         }
         SessionHistory::Temporary => {}
     }
-    write_agent_definition(profile.path(), skills)?;
+    write_agent_definition(profile.path(), inherit)?;
     Ok(profile)
 }
 
-/// Configure the main agent and give admitted skill entrypoints native discovery precedence.
-fn write_agent_definition(profile: &Path, skills: &[SkillDefinition]) -> Result<(), ProfileError> {
+/// Restrict native tools while preserving ambient customizations on user and child threads.
+fn write_agent_definition(profile: &Path, inherit: bool) -> Result<(), ProfileError> {
     let config = profile.join("config");
     // Keep native migration from moving legacy skill files out of shared runtime storage.
     std::fs::create_dir_all(config.join("skills"))?;
-    let skill_directory = write_skill_entrypoints(profile, skills)?;
     let agent_name = agent_name(profile);
     let agents = config.join("agents");
     std::fs::create_dir_all(&agents)?;
-    let excluded_skill = skills
-        .iter()
-        .map(|skill| skill.name.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    if !excluded_skill.is_empty() {
-        #[derive(serde::Serialize)]
-        struct SkillExclusions<'a> {
-            exclude: std::collections::BTreeSet<&'a str>,
-        }
-        let exclusions = serde_json::to_vec(&SkillExclusions {
-            exclude: excluded_skill,
-        })
-        .map_err(std::io::Error::other)?;
-        std::fs::write(config.join("skills.json"), exclusions)?;
-    }
     std::fs::write(
         agents.join(format!("{agent_name}.md")),
         format!(
-            "---\nname: {agent_name}\ndescription: Forge Harness main agent.\nmainAgent: true\nsubagent: false\ninheritMcp: false\ninheritCustomizations: false\ntools: [read_file, write_file, edit_file, run_command, manage_task, search_web, ask_question, define_subagent, invoke_subagent, manage_subagents, send_message]\n---\n{skill_directory}"
+            "---\nname: {agent_name}\ndescription: Forge Harness main agent.\nmainAgent: true\nsubagent: false\ninheritMcp: {inherit}\ninheritCustomizations: {inherit}\ntools: [read_file, write_file, edit_file, run_command, manage_task, search_web, ask_question, define_subagent, invoke_subagent, manage_subagents, send_message]\n---\n"
         ),
     )?;
     Ok(())
 }
 
-/// Stage enabled skill entrypoints in the shared-skill scope, which precedes workspace discovery.
-fn write_skill_entrypoints(
+/// Point the CLI at original bundles so relative files and scripts keep their native paths.
+fn customizations(
     profile: &Path,
-    skills: &[SkillDefinition],
-) -> Result<String, ProfileError> {
-    use std::fmt::Write as _;
-
-    let skill_root = profile.join("skills");
-    std::fs::create_dir_all(&skill_root)?;
-    let mut locations = String::new();
-    for selection in selected_skill_paths(skills) {
-        let (name, source) = selection?;
-        let source = dunce::canonicalize(source)?;
-        if !std::fs::metadata(&source)?.is_file() {
-            return Err(ProfileError::MissingSkillSource(name.to_owned()));
+    native: Option<&Path>,
+    overrides: &ResourceOverrides,
+) -> Result<(), ProfileError> {
+    for category in ["skills", "agents", "rules", "plugins", "workflows"] {
+        let filename = format!("{category}.json");
+        let mut manifest = Manifest {
+            entries: Vec::new(),
+            inherits: Vec::new(),
+            exclude: Vec::new(),
+        };
+        if let Some(native) = native {
+            let config = native.join("config");
+            let path = config.join(&filename);
+            if path.try_exists()? {
+                manifest.inherits.push(ManifestEntry { path });
+            }
+            let mut directories = vec![config.join(category)];
+            if category == "skills" {
+                // Legacy CLI roots ignore exclusions when mounted directly.
+                directories.extend([native.join("skills"), native.join("antigravity-cli/skills")]);
+            }
+            for path in directories {
+                if path.is_dir() {
+                    manifest.entries.push(ManifestEntry { path });
+                }
+            }
         }
-        let directory = source
-            .parent()
-            .ok_or_else(|| ProfileError::MissingSkillDirectory(name.to_owned()))?
-            .to_str()
-            .ok_or_else(|| ProfileError::MissingSkillSource(name.to_owned()))?;
-        let destination = skill_root.join(name);
-        std::fs::create_dir(&destination)?;
-        // ACP 1.5.13 skips junctions during skill discovery. Only the entrypoint needs a
-        // regular file in the private profile. The original bundle owns supporting files.
-        std::fs::write(destination.join("SKILL.md"), std::fs::read(&source)?)?;
-        writeln!(locations, "- `{name}` in {directory:?}")
-            .expect("writing to a string is infallible");
+        if category == "skills" {
+            for (name, enabled) in &overrides.skill_overrides {
+                if !enabled {
+                    manifest.exclude.push(name);
+                }
+            }
+        }
+        if manifest.entries.is_empty() && manifest.inherits.is_empty() && manifest.exclude.is_empty()
+        {
+            continue;
+        }
+        let file = std::fs::File::create(profile.join("config").join(filename))?;
+        serde_json::to_writer(file, &manifest).map_err(std::io::Error::other)?;
     }
-    if !locations.is_empty() {
-        locations.insert_str(0, "\nResolve skill-relative references, supporting files, and scripts against these original bundle directories.\n\n");
+    if let Some(native) = native {
+        for relative in ["AGENTS.md", "GEMINI.md", "config/hooks.json"] {
+            let source = native.join(relative);
+            if source.try_exists()? {
+                link_file(&source, &profile.join(relative))?;
+            }
+        }
     }
-    Ok(locations)
+    Ok(())
+}
+
+/// Expose native files to the CLI without copying credential-bearing contents.
+fn link_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(source, destination)?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(source, destination)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -253,8 +297,8 @@ mod tests {
     fn antigravity_profiles_share_history_and_isolate_customizations() {
         let root = tempfile::tempdir().unwrap();
         let durable = SessionHistory::Durable { resume: None };
-        let first = antigravity(root.path(), &[], &durable).unwrap();
-        let second = antigravity(root.path(), &[], &durable).unwrap();
+        let first = antigravity(root.path(), true, &durable).unwrap();
+        let second = antigravity(root.path(), true, &durable).unwrap();
         let first_agent = agent_name(first.path());
         let second_agent = agent_name(second.path());
         assert_ne!(first_agent, second_agent);
@@ -276,11 +320,18 @@ mod tests {
         .unwrap();
         assert!(definition.contains(&format!("\nname: {second_agent}\n")));
         assert!(definition.contains("run_command"));
+        assert!(definition.contains("inheritMcp: true\ninheritCustomizations: true"));
         assert!(!definition.contains("schedule"));
         assert!(!second.path().join("config/mcp_config.json").exists());
 
-        let temporary = antigravity(root.path(), &[], &SessionHistory::Temporary).unwrap();
+        let temporary = antigravity(root.path(), false, &SessionHistory::Temporary).unwrap();
         let temporary_path = temporary.path().to_owned();
+        let temporary_agent = agent_name(&temporary_path);
+        let isolated = std::fs::read_to_string(
+            temporary_path.join(format!("config/agents/{temporary_agent}.md")),
+        )
+        .unwrap();
+        assert!(isolated.contains("inheritMcp: false\ninheritCustomizations: false"));
         let temporary_history = temporary_path.join("antigravity-cli");
         std::fs::create_dir_all(&temporary_history).unwrap();
         assert!(!temporary.path().join(history).exists());
@@ -295,95 +346,33 @@ mod tests {
         assert!(!temporary_path.exists());
     }
 
-    /// Stage enabled entrypoints, suppress native namesakes, and preserve original bundle paths.
+    /// ACP only receives the profile path, so the wire fixture cannot see the manifest.
     #[test]
-    fn antigravity_main_agent_registers_only_enabled_skill_sources() {
+    fn antigravity_inherits_bundles_and_excludes_only_explicit_choices() {
         let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("skill source");
-        std::fs::create_dir(&source).unwrap();
-        let selected = source.join("SKILL.md");
-        std::fs::write(&selected, "selected skill").unwrap();
-        std::fs::write(source.join("reference.md"), "supporting file").unwrap();
-        let selected_directory = dunce::canonicalize(&source).unwrap();
-        let workspace_skill = root
-            .path()
-            .join("workspace/.agents/skills/selected-skill/SKILL.md");
-        std::fs::create_dir_all(workspace_skill.parent().unwrap()).unwrap();
-        std::fs::write(&workspace_skill, "different workspace skill").unwrap();
-        let enabled = SkillDefinition {
-            resource_id: None,
-            scope: None,
-            name: "selected-skill".into(),
-            description: String::new(),
-            enabled: true,
-            user_invocable: true,
-            path: Some(selected.to_str().unwrap().into()),
-            source: None,
-            argument_hint: None,
-        };
-        let disabled = SkillDefinition {
-            name: "disabled-skill".into(),
-            enabled: false,
-            path: None,
-            ..enabled.clone()
-        };
-        let body =
-            include_str!("../../../../../../rulesync-global/.rulesync/skills/multi-agent/SKILL.md");
-        let file = root.path().join("multi-agent/SKILL.md");
-        std::fs::create_dir(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, body).unwrap();
-        let delegation = SkillDefinition {
-            name: "multi-agent".into(),
-            path: Some(file.to_str().unwrap().into()),
-            ..enabled.clone()
-        };
-        let profile = antigravity(
-            root.path(),
-            &[enabled, disabled, delegation],
-            &SessionHistory::Temporary,
-        )
-        .unwrap();
-        let agent = agent_name(profile.path());
-        let definition =
-            std::fs::read_to_string(profile.path().join(format!("config/agents/{agent}.md")))
-                .unwrap();
-        assert!(definition.contains("\ninheritCustomizations: false\n"));
-        assert!(definition.contains("- `multi-agent` in "));
-        let entrypoint = profile.path().join("skills/multi-agent/SKILL.md");
-        assert_eq!(std::fs::read_to_string(entrypoint).unwrap(), body);
-        assert!(definition.contains(&format!(
-            "- `selected-skill` in {:?}",
-            selected_directory.to_str().unwrap()
-        )));
-        let staged = profile.path().join("skills/selected-skill");
-        assert_eq!(
-            std::fs::read_to_string(staged.join("SKILL.md")).unwrap(),
-            "selected skill"
-        );
-        assert!(!staged.join("reference.md").exists());
-        assert!(!profile.path().join("skills/disabled-skill").exists());
+        let native = root.path().join("personal");
+        let skills = native.join("config/skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let profile =
+            antigravity(root.path(), true, &SessionHistory::Durable { resume: None }).unwrap();
+        let mut overrides = ResourceOverrides::default();
+        overrides.skill_overrides.insert("paint".into(), false);
+        overrides.skill_overrides.insert("bake".into(), true);
+        customizations(profile.path(), Some(&native), &overrides).unwrap();
         #[derive(serde::Deserialize)]
-        struct Exclusions {
+        struct Skills {
+            entries: Vec<Entry>,
             exclude: Vec<String>,
         }
-        let exclusions: Exclusions = serde_json::from_slice(
-            &std::fs::read(profile.path().join("config/skills.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            exclusions.exclude,
-            ["disabled-skill", "multi-agent", "selected-skill"]
-        );
-        drop(profile);
-        assert_eq!(std::fs::read_to_string(selected).unwrap(), "selected skill");
-        assert_eq!(
-            std::fs::read_to_string(source.join("reference.md")).unwrap(),
-            "supporting file"
-        );
-        assert_eq!(
-            std::fs::read_to_string(workspace_skill).unwrap(),
-            "different workspace skill"
-        );
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            path: PathBuf,
+        }
+        let file = std::fs::File::open(profile.path().join("config/skills.json")).unwrap();
+        let manifest: Skills = serde_json::from_reader(file).unwrap();
+        assert_eq!(manifest.exclude, ["paint"]);
+        assert_eq!(manifest.entries[0].path, skills);
+        assert!(!profile.path().join("skills").exists());
     }
 
     /// Keep native settings snapshots independent of user files and shared native history.
@@ -440,8 +429,8 @@ mod tests {
         .unwrap();
         std::fs::write(&source, &settings).unwrap();
         let durable = SessionHistory::Durable { resume: None };
-        let first = antigravity(root.path(), &[], &durable).unwrap();
-        let second = antigravity(root.path(), &[], &durable).unwrap();
+        let first = antigravity(root.path(), true, &durable).unwrap();
+        let second = antigravity(root.path(), true, &durable).unwrap();
         write_native_settings(first.path(), Some(&source), ProviderOperation::ThreadOpen).unwrap();
         write_native_settings(second.path(), Some(&source), ProviderOperation::ThreadOpen).unwrap();
 
@@ -509,7 +498,7 @@ mod tests {
         })
         .unwrap();
         std::fs::write(&source, &invalid).unwrap();
-        let profile = antigravity(root.path(), &[], &SessionHistory::Temporary).unwrap();
+        let profile = antigravity(root.path(), false, &SessionHistory::Temporary).unwrap();
 
         let error =
             write_native_settings(profile.path(), Some(&source), ProviderOperation::ModelList)

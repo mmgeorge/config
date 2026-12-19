@@ -74,11 +74,21 @@ function M.mcp(force, callback, owner)
   request_catalog(mcp_cache, rpc.active.provider_mcp_list, force, callback, owner)
 end
 
----@param name string
----@param callback fun(rows: table[]?, error: string?)
-function M.mcp_details(name, callback, owner)
-  local active = (owner or session.harness).session
-  rpc.active.provider_mcp_list(active and active.id, { details = name }, callback)
+---Read the next conversation's choices independently of the open binding.
+function M.mcp_defaults(provider, workspace, callback)
+  rpc.settings_get(nil, { provider = provider, workspace = workspace }, function(snapshot, failure)
+    if failure then callback(nil, failure) return end
+    local rows = {}
+    for _, server in ipairs(snapshot.catalog.mcp) do
+      local enabled = snapshot.desired.mcp[server.id]
+      if enabled == nil then enabled = server.enabled end
+      rows[#rows + 1] = {
+        resource_id = server.id, scope = server.scope, name = server.name,
+        transport = server.transport, enabled = enabled,
+      }
+    end
+    callback(rows)
+  end)
 end
 
 ---@param force boolean?
@@ -183,15 +193,16 @@ end
 
 ---Edit the next binding's settings without addressing the current provider session.
 ---@param kind "skill"|"mcp"
+---@param provider string
 ---@param workspace string
 ---@param resource table
 ---@param enabled boolean
 ---@param callback fun(result: table?, error: string?)
-function M.set_resource_default(kind, workspace, resource, enabled, callback)
+function M.set_resource_default(kind, provider, workspace, resource, enabled, callback)
   local set_enabled = kind == "skill" and rpc.settings_skill_set_enabled or rpc.settings_mcp_set_enabled
   set_enabled(nil, {
     workspace = workspace, name = resource.name, enabled = enabled, resource_id = resource.resource_id,
-    scope = resource.scope,
+    scope = resource.scope, provider = provider,
   }, callback)
 end
 

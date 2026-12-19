@@ -1,20 +1,22 @@
-use super::{ResourceCatalog, SettingsStore, SkillResource};
+use super::{SettingsStore, SkillResource};
 use crate::error::Result;
 use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
 use forge_provider_api::registry::ProviderCatalog;
-use forge_provider_api::session::{McpLaunch, McpTransport, ResourceSelection};
+use forge_provider_api::session::{McpLaunch, McpTransport, ResourceOverrides};
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Resolves one provider's shared catalog while retaining credentials only in launch payloads.
 #[derive(Default)]
 pub(crate) struct SessionResources {
+    pub(crate) native_skills: BTreeMap<String, bool>,
+    pub(crate) native_servers: BTreeMap<String, bool>,
     /// Contains every applicable skill with its effective enabled state.
     pub(crate) skill: Vec<SkillDefinition>,
     /// Explain which workspace sources displaced enabled global skills.
     pub(crate) skill_overrides: Vec<String>,
-    /// Contains only the canonical sources to bind into a provider profile.
+    /// Scope temporary bundle access to these resolved sources.
     pub(crate) selected_skill: Vec<SkillResource>,
     /// Contains every applicable server with credential failures isolated to its row.
     pub(crate) mcp: Vec<McpDefinition>,
@@ -28,8 +30,10 @@ pub(crate) struct SessionResources {
 
 impl SessionResources {
     /// Supply admitted selections without choosing any provider wire representation.
-    pub(crate) fn selection(&self) -> ResourceSelection {
-        ResourceSelection {
+    pub(crate) fn selection(&self) -> ResourceOverrides {
+        ResourceOverrides {
+            skill_overrides: self.native_skills.clone(),
+            mcp_overrides: self.native_servers.clone(),
             skills: self.skill.clone(),
             mcp: self.launch.clone(),
             copilot_instruction_exclusions: self.copilot_instruction_exclusions.clone(),
@@ -42,9 +46,8 @@ impl SessionResources {
         root: &Path,
         scope: ResourceCatalogScope<'_>,
         provider: &str,
-        target: &str,
     ) -> Result<Self> {
-        Self::load_with_selection(providers, root, scope, provider, target, None)
+        Self::load_with_selection(providers, root, scope, provider, None)
     }
 
     /// Resolve a proposed selection before committing it to the host settings store.
@@ -53,7 +56,6 @@ impl SessionResources {
         root: &Path,
         scope: ResourceCatalogScope<'_>,
         provider: &str,
-        target: &str,
         selection: Option<&super::PortableSettings>,
     ) -> Result<Self> {
         let store = SettingsStore::open(root)?;
@@ -63,19 +65,29 @@ impl SessionResources {
         } else {
             Default::default()
         };
-        let catalog = store.catalog(scope.workspace, scope.session_id, provider)?;
+        let catalog = store.catalog(providers, scope.workspace, scope.session_id, provider)?;
         let settings = selection.unwrap_or(&catalog.settings.desired);
-        let skills = select_skills(catalog.skill, settings, target)?;
+        let skills = select_skills(catalog.skill, settings)?;
+        let prefix = format!("native:{provider}:");
+        let choices = |settings: &BTreeMap<String, bool>| {
+            settings
+                .iter()
+                .filter_map(|(key, enabled)| {
+                    key.strip_prefix(&prefix).map(|name| (name.to_owned(), *enabled))
+                })
+                .collect()
+        };
         let mut mcp = Vec::new();
         let mut launch = Vec::new();
         let mut launch_notice = std::collections::HashMap::new();
         let mut selected_name = HashMap::new();
         for definition in catalog.server {
-            if !ResourceCatalog::supports_target(&definition.targets, target) {
-                continue;
-            }
-            let enabled = settings.mcp.get(&definition.id) != Some(&false);
-            let (status, status_detail) = if enabled {
+            let enabled = settings.mcp.get(&definition.id)
+                .copied()
+                .unwrap_or(definition.enabled);
+            let (status, status_detail) = if enabled && definition.is_native() {
+                (McpStatus::Loading, None)
+            } else if enabled {
                 match definition.launch() {
                     Ok(payload) => {
                         if let Some(first) =
@@ -152,6 +164,8 @@ impl SessionResources {
             launch,
             launch_notice,
             copilot_instruction_exclusions,
+            native_skills: choices(&settings.skill),
+            native_servers: choices(&settings.mcp),
             ..skills
         })
     }
@@ -159,12 +173,10 @@ impl SessionResources {
 
 /// Resolve each scope independently so an override cannot hide a same-scope conflict.
 pub(crate) fn select_skills(
-    mut definitions: Vec<SkillResource>,
+    definitions: Vec<SkillResource>,
     settings: &super::PortableSettings,
-    target: &str,
 ) -> Result<SessionResources> {
     use crate::provider::ResourceScope;
-    definitions.retain(|entry| ResourceCatalog::supports_target(&entry.targets, target));
     let requested = |entry: &SkillResource| settings.skill.get(&entry.id) != Some(&false);
     let mut workspace = HashMap::new();
     let mut global = HashMap::new();
@@ -184,6 +196,7 @@ pub(crate) fn select_skills(
     }
 
     let mut resources = SessionResources::default();
+    let mut listed = std::collections::HashSet::new();
     for definition in definitions {
         let mut enabled = requested(&definition);
         if enabled
@@ -205,6 +218,11 @@ pub(crate) fn select_skills(
             ));
             enabled = false;
         }
+        // The provider toggles a native skill by name. Keep the higher-precedence
+        // workspace source even when the preference disables both copies.
+        if !listed.insert(definition.id.clone()) {
+            continue;
+        }
         if enabled {
             resources.selected_skill.push(definition.clone());
         }
@@ -213,7 +231,7 @@ pub(crate) fn select_skills(
         } else if definition.id.starts_with("import:") {
             "imported"
         } else {
-            "rulesync"
+            "native"
         };
         resources.skill.push(SkillDefinition {
             scope: definition.scope,

@@ -27,6 +27,47 @@ pub(super) struct PeerRecord {
     pub frames: Vec<Frame>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LaunchSettings {
+    #[serde(default)]
+    pub skill_overrides: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub denied_mcp_servers: Vec<DeniedServer>,
+    pub permissions: Permissions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeniedServer {
+    pub server_name: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Permissions {
+    pub ask: Vec<String>,
+}
+
+impl PeerRecord {
+    pub(super) fn native_settings(&self) -> Vec<LaunchSettings> {
+        self.launches
+            .iter()
+            .map(|arguments| {
+                assert!(!arguments.iter().any(|argument| {
+                    argument.starts_with("--setting-sources")
+                        || argument.starts_with("--plugin-dir")
+                        || argument == "--strict-mcp-config"
+                }));
+                let settings = arguments
+                    .iter()
+                    .find_map(|argument| argument.strip_prefix("--settings="))
+                    .unwrap();
+                serde_json::from_str(settings).unwrap()
+            })
+            .collect()
+    }
+}
+
 /// Build the handler of one launch from its CLI arguments, or the reason the CLI would print
 /// before it exits.
 type LaunchHandlerFactory = Box<dyn Fn(&[String]) -> Result<PeerHandler, String> + Send + Sync>;
@@ -316,6 +357,10 @@ impl Reply {
 #[derive(Clone, Serialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub(super) enum System {
+    Init {
+        session_id: &'static str,
+        skills: [&'static str; 1],
+    },
     ApiRetry {
         attempt: u64,
         max_retries: u64,
@@ -446,6 +491,11 @@ impl ControlResult {
                 },
                 Server {
                     name: "inherited",
+                    status: "connected",
+                    tools: None,
+                },
+                Server {
+                    name: "forge-harness-control",
                     status: "connected",
                     tools: None,
                 },

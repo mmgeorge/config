@@ -237,7 +237,9 @@ pub struct ProviderIntegration {
     pub mcp_tool_catalog: bool,
     pub tracked_submission: bool,
     pub local_acceptance: bool,
-    pub resource_target: Option<String>,
+    /// The adapter provides installed sources before opening a session.
+    #[serde(default)]
+    pub native_resources: bool,
     pub isolation_modes: Vec<IsolationMode>,
     pub limitations: Vec<crate::capability::FeatureLimitation>,
     /// Message role that carries each turn's `<forge>` instruction elements, which the open-time

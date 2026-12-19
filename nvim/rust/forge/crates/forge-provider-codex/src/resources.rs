@@ -4,68 +4,51 @@ use forge_provider_api::{
     ProviderError,
     catalog::{McpDefinition, McpStatus, McpTransportKind, ResourceScope},
     error::{ProviderFailureKind, ProviderOperation},
-    session::{McpLaunch, McpTransport, ResourceSelection},
+    session::{McpLaunch, McpTransport, ResourceOverrides},
 };
 use forge_provider_runtime::error::failure;
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-#[derive(Deserialize)]
-struct InheritedResources {
-    #[serde(default)]
-    config: InheritedConfig,
-}
-
-/// Codex sends servers and plugins as objects keyed by user-defined names.
-/// Forge only needs the keys to disable inherited entries. IgnoredAny skips
-/// each configuration without allocating it or collecting a second set of names.
-/// Hooks must retain their values because thread overrides forward them unchanged.
-#[derive(Default, Deserialize)]
-struct InheritedConfig {
-    mcp_servers: Option<BTreeMap<String, IgnoredAny>>,
-    plugins: Option<BTreeMap<String, IgnoredAny>>,
-    hooks: Option<BTreeMap<String, serde_json::Value>>,
-}
-
-/// Configure only the selected resources and suppress inherited native defaults.
+/// Apply explicit changes without replacing the native configuration of other resources.
 #[derive(Serialize)]
 pub(super) struct ResourceConfig<'a> {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     mcp_servers: BTreeMap<String, Server<'a>>,
-    plugins: BTreeMap<String, Disabled>,
-    hooks: BTreeMap<String, serde_json::Value>,
-    skills: Skills,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    plugins: BTreeMap<String, Enablement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills: Option<Skills>,
 }
 
 #[derive(Serialize)]
 struct Skills {
-    bundled: Disabled,
-    config: Vec<Skill>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundled: Option<Enablement>,
+    config: Vec<SkillRule>,
 }
 
-#[derive(Serialize)]
-struct Skill {
-    path: PathBuf,
+#[derive(Clone, serde::Deserialize, Serialize)]
+pub(super) struct SkillRule {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     enabled: bool,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SkillRoots {
-    extra_roots: Vec<String>,
-}
-
 #[derive(Serialize, Default)]
-struct Disabled {
+struct Enablement {
     enabled: bool,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Server<'a> {
-    Disabled(Disabled),
+    Override(Enablement),
     Selected {
         enabled: bool,
         #[serde(flatten)]
@@ -95,14 +78,14 @@ enum Transport<'a> {
 
 /// Own native MCP aliases and Codex resource configuration for one binding.
 pub(super) struct CodexResources {
-    selection: ResourceSelection,
+    selection: ResourceOverrides,
     native_name: HashMap<String, String>,
-    profile_root: std::path::PathBuf,
+    native: crate::catalog::ServerConfig,
 }
 
 impl CodexResources {
     /// Build native MCP aliases from already admitted normalized resources.
-    pub(super) fn new(selection: ResourceSelection, profile_root: std::path::PathBuf) -> Self {
+    pub(super) fn new(selection: ResourceOverrides) -> Self {
         let native_name = selection
             .mcp
             .iter()
@@ -129,7 +112,7 @@ impl CodexResources {
         Self {
             selection,
             native_name,
-            profile_root,
+            native: crate::catalog::ServerConfig::default(),
         }
     }
 
@@ -141,14 +124,15 @@ impl CodexResources {
             .collect()
     }
 
-    /// Create native config that disables inherited providers and enables only admitted resources.
+    /// Resolve session flags against the native catalog without changing user settings.
     pub(super) async fn configure(
-        &self,
+        &mut self,
         rpc: &NativeRpc,
         workspace: &str,
         retired_aliases: &[String],
+        isolated: bool,
     ) -> Result<ResourceConfig<'_>, ProviderError> {
-        let native: InheritedResources = rpc
+        self.native = rpc
             .request_typed(
                 "config/read",
                 ReadConfig {
@@ -158,120 +142,94 @@ impl CodexResources {
                 ProviderOperation::ThreadConfigure,
             )
             .await?;
-        let servers =
-            self.server_configuration(native.config.mcp_servers.as_ref(), retired_aliases)?;
-        let mut roots = Vec::new();
-        for skill in self.selection.skills.iter().filter(|skill| skill.enabled) {
-            if skill.path.is_none() {
+        self.native.apply(&self.selection.mcp_overrides);
+        let mut servers = BTreeMap::new();
+        for name in self.native.server_names() {
+            if self.native_name.values().any(|alias| alias == name)
+                || self.native_name.contains_key(name)
+            {
                 return Err(failure(
                     ProviderOperation::ThreadConfigure,
                     ProviderFailureKind::Rejected,
                 ));
             }
-            let root = self
-                .profile_root
-                .join("skills")
-                .to_string_lossy()
-                .into_owned();
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
-        }
-        rpc.acknowledge(
-            "skills/extraRoots/set",
-            SkillRoots { extra_roots: roots },
-            ProviderOperation::ThreadConfigure,
-        )
-        .await?;
-        let discovered = rpc
-            .request_typed(
-                "skills/list",
-                ListSkills {
-                    cwd: workspace,
-                    force_reload: true,
-                },
-                ProviderOperation::ThreadConfigure,
-            )
-            .await?;
-        let mut skills = crate::catalog::parse_skill_catalog(discovered)
-            .into_iter()
-            .filter_map(|skill| {
-                skill.path.map(|path| Skill {
-                    path: path.into(),
-                    enabled: false,
-                })
-            })
-            .collect::<Vec<_>>();
-        skills.extend(
-            self.selection
-                .skills
-                .iter()
-                .filter(|skill| skill.enabled)
-                .filter_map(|skill| {
-                    let file_name = std::path::Path::new(skill.path.as_deref()?).file_name()?;
-                    let path = self
-                        .profile_root
-                        .join("skills")
-                        .join(&skill.name)
-                        .join(file_name);
-                    Some(Skill {
-                        path,
-                        enabled: true,
-                    })
-                }),
-        );
-        let plugins = native
-            .config
-            .plugins
-            .unwrap_or_default()
-            .into_keys()
-            .map(|name| (name, Disabled::default()))
-            .collect();
-        Ok(ResourceConfig {
-            mcp_servers: servers,
-            plugins,
-            hooks: native.config.hooks.unwrap_or_default(),
-            skills: Skills {
-                bundled: Disabled::default(),
-                config: skills,
-            },
-        })
-    }
-
-    /// Exclude inherited and retired launches even when no selected server remains.
-    fn server_configuration(
-        &self,
-        inherited: Option<&BTreeMap<String, IgnoredAny>>,
-        retired_aliases: &[String],
-    ) -> Result<BTreeMap<String, Server<'_>>, ProviderError> {
-        let mut servers = BTreeMap::new();
-        if let Some(inherited) = inherited {
-            for name in inherited.keys() {
-                servers.insert(name.clone(), Server::Disabled(Disabled::default()));
+            if isolated {
+                servers.insert(name.clone(), Server::Override(Enablement::default()));
+            } else if let Some(&enabled) = self.selection.mcp_overrides.get(name) {
+                servers.insert(name.clone(), Server::Override(Enablement { enabled }));
             }
         }
         for resource in &self.selection.mcp {
-            let native_name = self.native_name.get(&resource.name).ok_or_else(|| {
-                failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Unknown,
-                )
-            })?;
-            if servers.contains_key(native_name) {
+            let alias = &self.native_name[&resource.name];
+            if servers
+                .insert(alias.clone(), native_server(resource)?)
+                .is_some()
+            {
                 return Err(failure(
                     ProviderOperation::ThreadConfigure,
                     ProviderFailureKind::Rejected,
                 ));
             }
-            servers.insert(native_name.clone(), native_server(resource)?);
         }
-        // Thread resume merges its prior overrides; omission would preserve an old launch.
+        // Thread resume merges its prior overrides. Retire only Forge's own removed launches.
         for name in retired_aliases {
+            if self.native.server_names().any(|server| server == name) {
+                continue;
+            }
             servers
                 .entry(name.clone())
-                .or_insert_with(|| Server::Disabled(Disabled::default()));
+                .or_insert_with(|| Server::Override(Enablement::default()));
         }
-        Ok(servers)
+        let mut plugins = BTreeMap::new();
+        let mut overrides = self.selection.skill_overrides.clone();
+        if isolated {
+            plugins.extend(
+                self.native
+                    .plugin_names()
+                    .map(|name| (name.clone(), Enablement::default())),
+            );
+            let catalog = rpc
+                .request_typed(
+                    "skills/list",
+                    ListSkills {
+                        cwds: [workspace],
+                        force_reload: true,
+                    },
+                    ProviderOperation::ThreadConfigure,
+                )
+                .await?;
+            overrides.extend(
+                crate::catalog::parse_skill_catalog(catalog)
+                    .into_iter()
+                    .map(|skill| (skill.name, false)),
+            );
+        }
+        let skills = (isolated || !overrides.is_empty()).then(|| {
+            let mut config = self.native.skill_rules();
+            config.extend(overrides.into_iter().map(|(name, enabled)| SkillRule {
+                name: Some(name),
+                path: None,
+                enabled,
+            }));
+            Skills {
+                bundled: isolated.then(Enablement::default),
+                config,
+            }
+        });
+        Ok(ResourceConfig {
+            mcp_servers: servers,
+            plugins,
+            skills,
+        })
+    }
+
+    /// Reflect per-thread skill choices over the workspace-level app-server response.
+    pub(super) fn apply_skills(&self, skills: &mut [forge_provider_api::catalog::SkillDefinition]) {
+        for skill in skills {
+            if let Some(enabled) = self.selection.skill_overrides.get(&skill.name) {
+                skill.enabled = *enabled;
+            }
+        }
     }
 
     /// Resolve an enabled, user-invocable skill through native discovery before encoding its item.
@@ -281,86 +239,66 @@ impl CodexResources {
         workspace: &str,
         name: &str,
     ) -> Result<String, ProviderError> {
-        let selected = self
-            .selection
-            .skills
-            .iter()
-            .find(|skill| skill.name == name && skill.enabled && skill.user_invocable)
-            .and_then(|skill| {
-                let file_name = std::path::Path::new(skill.path.as_deref()?).file_name()?;
-                Some(
-                    self.profile_root
-                        .join("skills")
-                        .join(&skill.name)
-                        .join(file_name)
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            });
-        if let Some(path) = selected {
-            return Ok(path);
-        }
         let catalog = rpc
             .request_typed(
                 "skills/list",
                 ListSkills {
-                    cwd: workspace,
+                    cwds: [workspace],
                     force_reload: true,
                 },
                 ProviderOperation::ThreadConfigure,
             )
             .await?;
-        crate::catalog::parse_skill_catalog(catalog)
+        let mut skills = crate::catalog::parse_skill_catalog(catalog);
+        self.apply_skills(&mut skills);
+        skills
             .into_iter()
             .find(|skill| skill.name == name && skill.enabled && skill.user_invocable)
             .and_then(|skill| skill.path)
             .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))
     }
 
-    /// Restore canonical names and hide inherited rows from normalized MCP discovery.
-    pub(super) fn normalize_mcp(&self, native: Vec<McpDefinition>) -> Vec<McpDefinition> {
-        let mut native = native
-            .into_iter()
-            .map(|entry| (entry.name.clone(), entry))
-            .collect::<HashMap<_, _>>();
-        self.selection
-            .mcp
-            .iter()
-            .map(|selection| {
-                let mut entry = native
-                    .remove(&self.native_name[&selection.name])
-                    .unwrap_or_else(|| disabled(selection));
-                entry.name = selection.name.clone();
-                entry.resource_id = None;
-                entry.scope = None;
-                entry
-            })
-            .collect()
+    /// Retain inherited entries and restore the names of any Forge-supplied launches.
+    pub(super) fn normalize_mcp(
+        &self,
+        statuses: Vec<crate::catalog::ServerStatus>,
+    ) -> Vec<McpDefinition> {
+        let mut rows = crate::catalog::parse_mcp_catalog(statuses, &self.native);
+        for selection in &self.selection.mcp {
+            let alias = &self.native_name[&selection.name];
+            if let Some(row) = rows.iter_mut().find(|row| &row.name == alias) {
+                row.name.clone_from(&selection.name);
+            } else {
+                rows.push(configured(selection));
+            }
+        }
+        rows
     }
 
-    /// Get the configured native alias for a single tool catalog request.
-    pub(super) fn mcp_name(&self, name: &str) -> Option<String> {
-        self.native_name.get(name).cloned()
+    /// Get the private launch alias or preserve a native server's own name.
+    pub(super) fn mcp_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.native_name.get(name).map_or(name, String::as_str)
     }
 
-    /// Project each selected server's most recent startup event using its canonical name.
+    /// Combine the open-time catalog with startup events, including plugin-provided servers.
     pub(super) fn status_rows(
         &self,
         statuses: &crate::transport::rpc::McpStatuses,
     ) -> Vec<McpDefinition> {
-        self.selection
-            .mcp
-            .iter()
-            .map(|selection| {
-                let mut row = disabled(selection);
-                row.enabled = true;
-                (row.status, row.status_detail) = statuses
-                    .get(&self.native_name[&selection.name])
-                    .cloned()
-                    .unwrap_or((McpStatus::Unavailable, None));
-                row
-            })
-            .collect()
+        let names = statuses
+            .keys()
+            .cloned()
+            .map(crate::catalog::ServerStatus::named)
+            .collect();
+        let mut rows = self.normalize_mcp(names);
+        for row in &mut rows {
+            if row.enabled
+                && let Some(status) = statuses.get(self.mcp_name(&row.name))
+            {
+                (row.status, row.status_detail) = status.clone();
+            }
+        }
+        rows
     }
 }
 
@@ -404,7 +342,7 @@ fn native_server(resource: &McpLaunch) -> Result<Server<'_>, ProviderError> {
     })
 }
 
-fn disabled(resource: &McpLaunch) -> McpDefinition {
+fn configured(resource: &McpLaunch) -> McpDefinition {
     let transport = match &resource.transport {
         McpTransport::Stdio { .. } => McpTransportKind::Stdio,
         McpTransport::Http { .. } => McpTransportKind::Http,
@@ -419,8 +357,8 @@ fn disabled(resource: &McpLaunch) -> McpDefinition {
             .map(|path| path.to_string_lossy().into_owned()),
         name: resource.name.clone(),
         transport,
-        enabled: false,
-        status: McpStatus::Disabled,
+        enabled: true,
+        status: McpStatus::Unavailable,
         status_detail: None,
         token_count: None,
         token_estimated: false,

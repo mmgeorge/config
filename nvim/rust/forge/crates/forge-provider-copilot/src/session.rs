@@ -22,13 +22,14 @@ const EXCLUDED_NATIVE_TOOLS: &[&str] = &[
     "builtin:context_board",
 ];
 
-/// Retain the complete host-selected resources without implicit native discovery.
-#[derive(Default)]
-pub struct SessionResources {
-    pub skill_directories: Vec<PathBuf>,
-    pub selected_mcp: Vec<String>,
-    /// Saved instruction paths to resolve for this native binding.
-    pub excluded_instructions: std::collections::BTreeSet<String>,
+/// Collect only explicit exclusions. Native policy still controls inherited defaults.
+fn excluded(overrides: &std::collections::BTreeMap<String, bool>) -> Option<Vec<String>> {
+    let names = overrides
+        .iter()
+        .filter(|(_, enabled)| !**enabled)
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    (!names.is_empty()).then_some(names)
 }
 
 /// Prepared session settings without an SDK configuration or host workflow state.
@@ -41,7 +42,7 @@ pub struct SessionOptions {
     pub context_tier: Option<String>,
     pub workspace: PathBuf,
     pub system_message: String,
-    pub resources: SessionResources,
+    pub resources: forge_provider_api::ResourceOverrides,
     pub tools: Vec<ControlToolDefinition>,
     pub native_callbacks: Option<Arc<dyn crate::provider::callbacks::NativeCallbackRouter>>,
 }
@@ -57,21 +58,19 @@ pub async fn open(
     super::operation::check()?;
     client.ensure_healthy()?;
     let generation = client.generation.clone();
-    // Discover inherited sources before creating a session that could start or authenticate them.
-    let selection = if options.isolated_text {
-        &[][..]
+    let disabled_mcp = if options.isolated_text {
+        // Isolated generations must exclude inherited servers before any handshake.
+        let mut names = super::operation::wait(client.discover_mcp(&options.workspace.to_string_lossy()))
+            .await??
+            .into_iter()
+            .map(|server| server.name)
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        Some(names)
     } else {
-        &options.resources.selected_mcp
+        excluded(&options.resources.mcp_overrides)
     };
-    let discovered =
-        super::operation::wait(client.discover_mcp(&options.workspace.to_string_lossy())).await??;
-    let mut disabled_mcp = discovered
-        .into_iter()
-        .filter(|server| !selection.iter().any(|selected| selected == &server.name))
-        .map(|server| server.name)
-        .collect::<Vec<_>>();
-    disabled_mcp.sort();
-    disabled_mcp.dedup();
     let shell_client = client.clone();
     let client = &client.inner;
     let native_id = options
@@ -87,7 +86,6 @@ pub async fn open(
                 .await?
                 .map_err(workspace_config_failure)?
         };
-        let skill_directories = options.resources.skill_directories.clone();
         let reasoning_effort = options.reasoning_effort.clone();
         let callbacks: Arc<dyn crate::provider::callbacks::NativeCallbackRouter> = options
             .native_callbacks
@@ -142,21 +140,17 @@ pub async fn open(
             config.tool_search = Some(ToolSearchConfig::new().with_enabled(false));
             config.working_directory = Some(options.workspace.clone());
             config.include_sub_agent_streaming_events = Some(true);
-            config.enable_config_discovery = Some(false);
+            config.enable_config_discovery = Some(!options.isolated_text);
             config.memory = Some(github_copilot_sdk::types::MemoryConfiguration::disabled());
             config.enable_on_demand_instruction_discovery = Some(!options.isolated_text);
             config.instruction_directories = workspace_config
                 .instruction_directories()
                 .map(<[_]>::to_vec);
-            config.enable_skills = Some(true);
-            config.mcp_servers = Some(Default::default());
-            config.skill_directories = Some(skill_directories.clone());
-            config.disabled_skills = Some(Vec::new());
-            config.disabled_mcp_servers = Some(disabled_mcp.clone());
+            config.disabled_skills = excluded(&options.resources.skill_overrides);
+            config.disabled_mcp_servers = disabled_mcp;
             if options.isolated_text {
                 config.available_tools = Some(Vec::new());
                 config.tools = Some(Vec::new());
-                config.enable_config_discovery = Some(false);
                 config.enable_skills = Some(false);
                 config.enable_file_hooks = Some(false);
                 config.hooks = Some(false);
@@ -211,21 +205,17 @@ pub async fn open(
             config.tool_search = Some(ToolSearchConfig::new().with_enabled(false));
             config.working_directory = Some(options.workspace.clone());
             config.include_sub_agent_streaming_events = Some(true);
-            config.enable_config_discovery = Some(false);
+            config.enable_config_discovery = Some(!options.isolated_text);
             config.memory = Some(github_copilot_sdk::types::MemoryConfiguration::disabled());
             config.enable_on_demand_instruction_discovery = Some(!options.isolated_text);
             config.instruction_directories = workspace_config
                 .instruction_directories()
                 .map(<[_]>::to_vec);
-            config.enable_skills = Some(true);
-            config.mcp_servers = Some(Default::default());
-            config.skill_directories = Some(skill_directories);
-            config.disabled_skills = Some(Vec::new());
-            config.disabled_mcp_servers = Some(disabled_mcp.clone());
+            config.disabled_skills = excluded(&options.resources.skill_overrides);
+            config.disabled_mcp_servers = disabled_mcp;
             if options.isolated_text {
                 config.available_tools = Some(Vec::new());
                 config.tools = Some(Vec::new());
-                config.enable_config_discovery = Some(false);
                 config.enable_skills = Some(false);
                 config.enable_file_hooks = Some(false);
                 config.hooks = Some(false);
@@ -309,7 +299,7 @@ pub async fn open(
             super::workspace_config::apply_exclusions(
                 &options.workspace,
                 &session.inner,
-                &options.resources.excluded_instructions,
+                &options.resources.copilot_instruction_exclusions,
                 options.session_id.is_some(),
             )
             .await
@@ -444,7 +434,7 @@ mod tests {
             context_tier: None,
             workspace,
             system_message: String::new(),
-            resources: SessionResources::default(),
+            resources: Default::default(),
             tools: Vec::new(),
             native_callbacks: None,
         }
@@ -475,7 +465,7 @@ mod tests {
         (session, client, peer)
     }
 
-    /// Disable inherited servers before opening and apply only workspace-selected instructions.
+    /// Apply explicit exclusions at startup while retaining native discovery for chat.
     #[tokio::test]
     async fn create_and_resume_apply_resource_selection_before_use() {
         let fixture = tempfile::tempdir().unwrap();
@@ -500,10 +490,15 @@ include = ["../../shared/.github/instructions"]
                 options.isolated_text = isolated;
                 options.session_id = resumed.then(|| "saved-session".to_owned());
                 if selected {
-                    options.resources.selected_mcp.push("selected".into());
+                    options.resources.mcp_overrides = [
+                        ("selected".into(), false),
+                        ("workspace-extra".into(), true),
+                    ]
+                    .into();
+                    options.resources.skill_overrides = [("tidy".into(), false)].into();
                 }
                 if !isolated {
-                    options.resources.excluded_instructions = [
+                    options.resources.copilot_instruction_exclusions = [
                         ".github/copilot-instructions.md",
                         ".github/instructions/general.instructions.md",
                     ]
@@ -601,8 +596,12 @@ include = ["../../shared/.github/instructions"]
                 session.disconnect().await.unwrap();
                 client.stop().await.unwrap();
                 let requests = peer.collected().await;
-                assert_eq!(requests[0].method, "mcp.discover");
-                let open = &requests[1];
+                let open = if isolated {
+                    assert_eq!(requests[0].method, "mcp.discover");
+                    &requests[1]
+                } else {
+                    &requests[0]
+                };
                 assert_eq!(
                     open.method,
                     if resumed {
@@ -614,7 +613,10 @@ include = ["../../shared/.github/instructions"]
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Open {
-                    disabled_mcp_servers: Vec<String>,
+                    disabled_mcp_servers: Option<Vec<String>>,
+                    disabled_skills: Option<Vec<String>>,
+                    skill_directories: Option<Vec<String>>,
+                    mcp_servers: Option<std::collections::HashMap<String, serde::de::IgnoredAny>>,
                     enable_config_discovery: bool,
                     instruction_directories: Option<Vec<std::path::PathBuf>>,
                     enable_on_demand_instruction_discovery: Option<bool>,
@@ -625,16 +627,19 @@ include = ["../../shared/.github/instructions"]
                     disabled_instruction_sources: Vec<String>,
                 }
                 let params = open.params::<Open>();
-                let expected = if isolated || !selected {
-                    vec!["github", "selected", "workspace-extra"]
+                let expected: Option<Vec<String>> = if isolated {
+                    Some(["github", "selected", "workspace-extra"].map(String::from).to_vec())
                 } else {
-                    vec!["github", "workspace-extra"]
+                    selected.then(|| vec!["selected".to_owned()])
                 };
                 assert_eq!(params.disabled_mcp_servers, expected);
-                assert!(!params.enable_config_discovery);
+                assert_eq!(params.enable_config_discovery, !isolated);
+                assert!(params.skill_directories.is_none());
                 if isolated {
                     assert!(params.instruction_directories.is_none());
                 } else {
+                    assert!(params.mcp_servers.is_none());
+                    assert_eq!(params.disabled_skills, selected.then(|| vec!["tidy".to_owned()]));
                     assert_eq!(params.instruction_directories, Some(vec![shared.clone()]));
                     assert_eq!(params.enable_on_demand_instruction_discovery, Some(true));
                     let update = requests

@@ -13,8 +13,9 @@
 //! caller supply the SDK transport for a thread or for discovery.
 //!
 //! `provider/open.rs` binds the Forge thread to a new or resumed Copilot
-//! session. `session.rs` applies the selected tools, instructions and MCP
-//! configuration on both paths. The binding outlives individual prompts.
+//! session. Copilot discovers its native skills and MCP servers. `session.rs`
+//! supplies explicit exclusions before startup. `sessions.rs` verifies overrides
+//! before admitting prompts and retains resource leases across turns.
 //! `events/intake.rs` keeps draining the SDK subscription between turns, while
 //! `provider/callbacks.rs` routes tool and permission requests to the invocation
 //! that owns them. Harness makes the permission decision.

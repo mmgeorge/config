@@ -560,7 +560,8 @@ async fn settings(
         .as_deref()
         .or_else(|| session_provider.as_ref().map(|provider| provider.as_str()))
         .unwrap_or(registry.initialize.provider.kind.as_str());
-    registry.runtime.providers.select(provider)?;
+    let provider_id = registry.runtime.providers.select(provider)?;
+    let provider = provider_id.as_str();
     let mut settings = crate::settings::SettingsStore::open(
         PathBuf::from(&registry.initialize.data_root).as_path(),
     )?;
@@ -579,7 +580,7 @@ async fn settings(
                 .await?;
             return Ok(());
         }
-        let snapshot = settings.catalog(&workspace, session_key, provider)?;
+        let snapshot = settings.catalog(registry.runtime.providers, &workspace, session_key, provider)?;
         let mut value = CatalogResponse {
             settings: snapshot.settings,
             selected_provider: provider,
@@ -677,7 +678,7 @@ async fn settings(
         RuntimeMethod::SettingsImportPreview => {
             let selection = PreviewImport::deserialize(&request.params)?;
             let (_, preview) =
-                preview_native_import(settings, selection, &workspace, session_key, provider)
+                preview_native_import(registry.runtime.providers, settings, selection, &workspace, session_key, provider)
                     .await?;
             message_sink
                 .send_response(Response::success(request.id, preview)?)
@@ -721,7 +722,7 @@ async fn settings(
         );
         if let Edit::Import(apply) = edit {
             let (restored, preview) =
-                preview_native_import(settings, apply.preview, &workspace, session_key, provider)
+                preview_native_import(registry.runtime.providers, settings, apply.preview, &workspace, session_key, provider)
                     .await?;
             settings = restored;
             let resource = preview.select(&apply.fingerprint, &apply.selected)?;
@@ -760,29 +761,72 @@ async fn settings(
                     let enabled = selection.enabled;
                     let source = if method == RuntimeMethod::SettingsSkillSetEnabled {
                         settings
-                            .skills(&workspace)?
+                            .skills(registry.runtime.providers, &workspace, provider)?
                             .into_iter()
                             .map(|entry| (entry.id, entry.name))
                             .collect::<Vec<_>>()
                     } else {
-                        settings
-                            .servers(&workspace)?
+                        let servers = settings.servers(registry.runtime.providers, &workspace, provider)?;
+                        let sources = registry.runtime.providers.native_sources(
+                            provider,
+                            Path::new(&workspace),
+                            settings.catalog_root()?.as_deref(),
+                        );
+                        if sources.runtime_mcp_read_only
+                            && requested_id == Some(&format!("native:{provider}:{name}"))
+                            && !servers.iter().any(|entry| entry.name == name)
+                        {
+                            // Only the adapter knows the full configuration used at open.
+                            // Plugin startup events can contribute additional status rows.
+                            let configured = if let Some(controller) = &controller {
+                                let adapter = controller.provider_handle();
+                                let request = controller.catalog_request.read().await.clone();
+                                let context = adapter.query_context(&request).await?;
+                                adapter
+                                    .mcp_list(forge_provider_api::catalog::McpQuery::Configured(context))
+                                    .await?
+                                    .iter()
+                                    .any(|entry| entry.name == name)
+                            } else {
+                                false
+                            };
+                            ensure!(
+                                configured,
+                                "MCP server {name:?} cannot be toggled in Forge. It isn't in the provider's configured server list. Plugin-only servers are read-only."
+                            );
+                        }
+                        if sources.workspace_mcp_read_only && servers.iter().any(|server| {
+                            server.name == name
+                                && server.scope == Some(crate::provider::ResourceScope::Workspace)
+                                && server.id.starts_with("native:")
+                                && server.enabled != enabled
+                        }) {
+                            crate::error::bail!(
+                                "{provider} requires changing the workspace MCP configuration to toggle {name}"
+                            );
+                        }
+                        servers
                             .into_iter()
                             .map(|entry| (entry.id, entry.name))
                             .collect::<Vec<_>>()
                     };
-                    let matching: Vec<_> = source
+                    let matching: std::collections::BTreeSet<_> = source
                         .into_iter()
                         .filter(|(id, candidate)| {
-                            requested_id.map_or(candidate == name, |requested| requested == id)
+                            candidate == name && requested_id.is_none_or(|requested| requested == id)
                         })
+                        .map(|(id, _)| id)
                         .collect();
-                    let [(id, _)] = matching.as_slice() else {
-                        crate::error::bail!(
-                            "Resource selection requires one canonical source. Import native configuration explicitly or select a resource ID"
-                        );
+                    let id = match matching.len() {
+                        1 => matching.into_iter().next().expect("one matching resource"),
+                        0 if requested_id == Some(&format!("native:{provider}:{name}"))
+                            && !name.trim().is_empty() => {
+                            // Runtime-only entries (for example plugins) have no source file.
+                            // The provider resolves this name against its own catalog.
+                            format!("native:{provider}:{name}")
+                        }
+                        _ => crate::error::bail!("Select one resource from the current provider catalog"),
                     };
-                    let id = id.clone();
                     let mut desired = previous.clone();
                     if method == RuntimeMethod::SettingsSkillSetEnabled {
                         desired.skill.insert(id, enabled);
@@ -999,6 +1043,7 @@ async fn trace(
 }
 
 async fn preview_native_import(
+    providers: forge_provider_api::registry::ProviderCatalog,
     settings: crate::settings::SettingsStore,
     selection: crate::protocol::settings::PreviewImport,
     workspace: &str,
@@ -1019,7 +1064,7 @@ async fn preview_native_import(
     let provider = provider.to_owned();
     tokio::task::spawn_blocking(move || {
         let preview =
-            settings.preview_import(kind, &source, scope, &workspace, &session_id, &provider)?;
+            settings.preview_import(providers, kind, &source, scope, &workspace, &session_id, &provider)?;
         Ok((settings, preview))
     })
     .await

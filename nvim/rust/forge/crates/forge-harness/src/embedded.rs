@@ -1,5 +1,5 @@
 //! Embed the resource and policy layer without a host, database or native provider.
-use crate::error::{Context, Result, ensure};
+use crate::error::{Result, ensure};
 use crate::{
     agent::AgentProfiles,
     checks::{self, ConfigSnapshot, Definition},
@@ -72,7 +72,7 @@ impl HarnessBuilder {
         self
     }
 
-    /// Register a complete SKILL.md, including provider targets and invocation settings.
+    /// Register a complete SKILL.md, including invocation settings.
     pub fn skill_document(mut self, bundle: &str, markdown: impl Into<String>) -> Self {
         self.documents
             .push((bundle.into(), SkillSource::Markdown(markdown.into())));
@@ -101,7 +101,7 @@ impl HarnessBuilder {
         } else {
             Path::new("/workspace")
         };
-        let root = workspace.join(".rulesync").join("skills");
+        let root = workspace.join("skills");
         let bundle_path = |name: &str| -> Result<PathBuf> {
             ensure!(
                 Path::new(name).file_name() == Some(name.as_ref()),
@@ -198,13 +198,11 @@ impl Harness {
 
     /// Resolve the provider's selected resources without launching a native session.
     pub fn session(&self, provider: &ProviderDescriptor) -> Result<ResourceSession<'_>> {
-        let target = provider
-            .capability
-            .integration
-            .resource_target
-            .as_deref()
-            .context("this destination has no shared skill catalog")?;
-        let resources = select_skills(self.skills.clone(), &self.settings, target)?;
+        ensure!(
+            provider.capability.integration.native_resources,
+            "this destination has no native skill catalog"
+        );
+        let resources = select_skills(self.skills.clone(), &self.settings)?;
         let access = SkillAccess::from_files(
             self.permissions.workspace(),
             &resources.selected_skill,
@@ -214,7 +212,6 @@ impl Harness {
             harness: self,
             skills: resources.skill,
             access,
-            target: target.to_owned(),
         })
     }
 }
@@ -223,7 +220,6 @@ pub struct ResourceSession<'a> {
     harness: &'a Harness,
     skills: Vec<SkillDefinition>,
     access: SkillAccess,
-    target: String,
 }
 
 impl ResourceSession<'_> {
@@ -237,7 +233,6 @@ impl ResourceSession<'_> {
             PromptInput::Skill { name, arguments } => expand_skill(
                 &self.harness.skills,
                 &self.harness.settings,
-                &self.target,
                 &name,
                 &arguments,
                 &self.harness.files,

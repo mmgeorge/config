@@ -2,7 +2,6 @@
 
 use super::callbacks::{CallbackRouter, NativeCallbackRouter};
 use super::configure::resolve_model_selection;
-use super::profile::make_profile;
 use super::{BindingState, CopilotProvider, InterruptedResource};
 use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
 use forge_provider_api::control::ProviderTools;
@@ -15,7 +14,6 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::failure;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::{Mutex, RwLock};
@@ -132,7 +130,9 @@ impl CopilotProvider {
             && (!request.tools.is_empty()
                 || request.tool_endpoint.is_some()
                 || !request.configuration.resources.skills.is_empty()
-                || !request.configuration.resources.mcp.is_empty())
+                || !request.configuration.resources.mcp.is_empty()
+                || !request.configuration.resources.skill_overrides.is_empty()
+                || !request.configuration.resources.mcp_overrides.is_empty())
         {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -217,53 +217,8 @@ impl CopilotProvider {
             let (_, reasoning) = resolve_model_selection(&model_selection, &models, &capability)?;
             Ok((client, reasoning))
         };
-        let profile = Arc::new(Mutex::new(Some(make_profile(
-            &self.profiles,
-            &self.runtime_root,
-            &request,
-        )?)));
-        let worker_profile = profile.clone();
-        let skills = request.configuration.resources.skills.clone();
-        let mcp = request.configuration.resources.mcp.clone();
-        let profile_path = profile
-            .lock()
-            .await
-            .as_ref()
-            .expect("profile initialized")
-            .path()
-            .to_owned();
-        let selected_mcp = request
-            .configuration
-            .resources
-            .mcp
-            .iter()
-            .map(|resource| resource.name.clone())
-            .collect::<Vec<_>>();
-        let tools = request.tools.clone();
-        let options = crate::session::SessionOptions {
-            isolated_text: matches!(request.history, SessionHistory::Temporary),
-            session_id: request
-                .history
-                .resume_id()
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
-            model: request.configuration.model.model.clone(),
-            reasoning_effort: None,
-            context_tier: request.configuration.model.context_window.clone(),
-            workspace: PathBuf::from(&request.workspace),
-            system_message: request.system_instructions.clone(),
-            resources: crate::session::SessionResources {
-                skill_directories: vec![profile_path.join("skills")],
-                selected_mcp,
-                excluded_instructions: request
-                    .configuration
-                    .resources
-                    .copilot_instruction_exclusions
-                    .clone(),
-            },
-            tools: tools.clone(),
-            native_callbacks: Some(callbacks.clone()),
-        };
+        let lease = request.resource_lease.clone();
+        let options = super::profile::options(&request, callbacks.clone());
         let permissions: Arc<dyn ProviderPermissions> = callbacks.clone();
         let provider_tools: Arc<dyn ProviderTools> = callbacks.clone();
         let selection = SessionSelection {
@@ -276,7 +231,7 @@ impl CopilotProvider {
                 .map(|id| id.as_str().to_owned()),
             model: request.configuration.model.model.clone(),
             context_tier: request.configuration.model.context_window.clone(),
-            tools: Some(tools),
+            tools: Some(options.tools.clone()),
             reuse: SessionReuse::Compatible,
         };
         let session = self
@@ -286,27 +241,7 @@ impl CopilotProvider {
                 selection,
                 permissions,
                 provider_tools,
-                move || async move {
-                    let retained = worker_profile
-                        .lock()
-                        .await
-                        .take()
-                        .expect("resource profile prepared once");
-                    Ok(PreparedSession {
-                        options,
-                        skills: Some(
-                            skills
-                                .iter()
-                                .map(|skill| crate::handle::SkillSelection {
-                                    name: skill.name.clone(),
-                                    enabled: skill.enabled,
-                                })
-                                .collect(),
-                        ),
-                        mcp: Some(mcp),
-                        profile: Some(retained),
-                    })
-                },
+                move || async move { Ok(PreparedSession { options, lease }) },
                 |_| Ok(()),
             )
             .await
@@ -319,9 +254,7 @@ impl CopilotProvider {
                     )
                 })
             })?;
-        callbacks
-            .register_mcp_tools(&session, &request.configuration.resources)
-            .await;
+        callbacks.register_mcp_tools(&session).await;
         let turn = self.sessions.turn(&runtime_key).await;
         let provider_session_id = session
             .id()
@@ -352,8 +285,6 @@ impl CopilotProvider {
             unsafe_history: std::sync::atomic::AtomicBool::new(false),
             settlements: Mutex::new(HashMap::new()),
             cancellations: Mutex::new(HashMap::new()),
-            retained_resources: Mutex::new(self.sessions.resources(&runtime_key).await),
-            retired_resources: Mutex::new(Vec::new()),
             settled: tokio::sync::Notify::new(),
             retractions: Mutex::new(HashMap::new()),
             retracted_inputs: Mutex::new(HashMap::new()),

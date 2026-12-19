@@ -119,7 +119,7 @@ impl<'a> OpenThread<'a> {
         instructions: &'a str,
         model: &'a Model,
         security: &CodexSecurity<'_>,
-        resources: Option<&'a ResourceConfig<'a>>,
+        resources: &'a ResourceConfig<'a>,
         isolated: bool,
     ) -> Self {
         Self {
@@ -149,7 +149,7 @@ struct ThreadConfig<'a> {
     #[serde(flatten)]
     tools: ToolPolicy,
     #[serde(flatten)]
-    resources: Option<&'a ResourceConfig<'a>>,
+    resources: &'a ResourceConfig<'a>,
     model_reasoning_effort: Option<&'a str>,
     #[serde(flatten)]
     sandbox: SandboxConfig,
@@ -309,7 +309,7 @@ pub(crate) struct ReadConfig<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListSkills<'a> {
-    pub cwd: &'a str,
+    pub cwds: [&'a str; 1],
     pub force_reload: bool,
 }
 

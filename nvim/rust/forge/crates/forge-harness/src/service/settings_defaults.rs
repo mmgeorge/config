@@ -149,7 +149,7 @@ pub(super) async fn skills(
 ) -> Result<Vec<crate::provider::SkillDefinition>> {
     let id = registry.runtime.providers.select(provider)?;
     let descriptor = registry.runtime.providers.descriptor(&id)?;
-    if let Some(target) = descriptor.capability.integration.resource_target.as_deref() {
+    if descriptor.capability.integration.native_resources {
         let configured = crate::settings::SessionResources::load(
             registry.runtime.providers,
             Path::new(&registry.initialize.data_root),
@@ -158,7 +158,6 @@ pub(super) async fn skills(
                 session_id: "",
             },
             provider,
-            target,
         )?;
         return Ok(configured.skill);
     }

@@ -4044,12 +4044,34 @@ async fn route_control_request(
         RuntimeMethod::SessionProviderSkillList => {
             let provider = controller.provider_handle();
             let (context, configured) = provider.configured_resources(&catalog_request).await?;
-            let skills = match configured {
-                Some(resources) => resources.skill.clone(),
-                None => tokio::time::timeout(Duration::from_secs(30), provider.skill_list(context))
+            let mut skills = configured.as_ref().map(|resources| resources.skill.clone()).unwrap_or_default();
+            if configured.is_none() || (matches!(context, forge_provider_api::QueryContext::Binding(_))
+                && provider.descriptor().capability.catalog.skill)
+            {
+                let discovered = tokio::time::timeout(Duration::from_secs(30), provider.skill_list(context))
                     .await
-                    .context("skill discovery exceeded 30 seconds")??,
-            };
+                    .context("skill discovery exceeded 30 seconds")?;
+                match discovered {
+                    Ok(native) => {
+                        for mut skill in native {
+                            if let Some(existing) = skills.iter_mut().find(|entry| entry.name == skill.name) {
+                                skill.resource_id = existing.resource_id.clone();
+                                skill.scope = skill.scope.or(existing.scope);
+                                skill.path = skill.path.or_else(|| existing.path.clone());
+                                if skill.description.is_empty() {
+                                    skill.description.clone_from(&existing.description);
+                                }
+                                *existing = skill;
+                            } else {
+                                skill.resource_id = Some(format!("native:{}:{}",provider.descriptor().kind, skill.name));
+                                skills.push(skill);
+                            }
+                        }
+                    }
+                    Err(forge_provider_api::ProviderError::Unsupported(_)) if configured.is_some() => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             Some(Response::success(request.id, skills)?)
         }
         RuntimeMethod::SessionProviderInstructionsList

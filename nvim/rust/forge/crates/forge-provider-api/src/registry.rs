@@ -1,9 +1,14 @@
 //! Resolve immutable adapter definitions supplied by the host.
 use crate::{
     ProviderDescriptor, ProviderId,
+    discovery::NativeSources,
     registration::{ProviderDefinition, ProviderFeature, ProviderRegistration},
 };
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use thiserror::Error;
 
 /// Retain immutable registration metadata together with its adapter and fixture controls.
@@ -204,6 +209,18 @@ impl ProviderCatalog {
     /// Look up an already resolved identity. Only selection accepts aliases.
     fn lookup(self, id: &str) -> Option<&'static ProviderDefinition> {
         self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    /// Get native sources for a canonical provider ID without constructing a session.
+    pub fn native_sources(
+        self,
+        provider: &str,
+        workspace: &Path,
+        config: Option<&Path>,
+    ) -> NativeSources {
+        self.lookup(provider)
+            .map(|entry| (entry.native_sources)(workspace, config))
+            .unwrap_or_default()
     }
 
     /// Get the features supported by the registered adapter.

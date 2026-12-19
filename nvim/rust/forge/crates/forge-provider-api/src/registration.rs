@@ -2,10 +2,13 @@
 
 use crate::{
     ProviderCapability, ProviderDescriptor, ProviderError, ProviderId, ProviderLaunch,
-    provider::Provider, session::McpLaunch, testing::ProviderTestControl,
+    discovery::NativeSources, provider::Provider, session::McpLaunch, testing::ProviderTestControl,
 };
 use serde::Serialize;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Describes a provider identity available to generic consumers.
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
@@ -86,6 +89,8 @@ pub struct ProviderDefinition {
     pub background_generation: Option<BackgroundGenerationDefaults>,
     /// Declare support before binding-specific negotiation.
     pub capability: fn() -> ProviderCapability,
+    /// Locate native files for a workspace without opening the adapter.
+    pub native_sources: fn(&Path, Option<&Path>) -> NativeSources,
     /// Explain any unsupported MCP launch settings.
     pub mcp_launch_incompatibility: fn(&McpLaunch) -> Option<&'static str>,
     /// Construct the adapter for an ordinary or generation-only owner.

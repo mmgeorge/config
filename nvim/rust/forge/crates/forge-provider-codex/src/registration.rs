@@ -12,14 +12,13 @@ pub const REGISTRATION: ProviderDefinition = forge_provider_codex_definition::de
 /// Construct the owner without starting a conversation.
 fn create(
     launch: ProviderLaunch,
-    runtime_root: PathBuf,
+    _runtime_root: PathBuf,
     generation_only: bool,
 ) -> Result<ProviderInstance, ProviderError> {
     Ok(ProviderInstance {
         test_control: None,
         adapter: Arc::new(
-            super::provider::CodexProvider::new(launch.command, runtime_root)?
-                .generation_only(generation_only),
+            super::provider::CodexProvider::new(launch.command)?.generation_only(generation_only),
         ),
     })
 }

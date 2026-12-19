@@ -1,8 +1,7 @@
 use crate::error::{Context, Result, bail};
 
-use super::{AgentContext, BuiltinAgent, BuiltinDefinition};
+use super::{AgentContext, BuiltinAgent};
 use crate::{
-    agent::AgentProfileAccess,
     session::DirectoryScope,
     task::{TaskLifecycle, WorkflowState},
 };
@@ -10,17 +9,7 @@ use crate::{
 /// Implements one assigned workstream of the parent's accepted plan.
 pub(super) struct PlanImplementor;
 
-static DEFINITION: BuiltinDefinition = BuiltinDefinition {
-    name: "plan-implementor",
-    description: "Implement an assigned part of an accepted Forge plan.",
-    default_access: AgentProfileAccess::Write,
-};
-
 impl BuiltinAgent for PlanImplementor {
-    fn definition(&self) -> &'static BuiltinDefinition {
-        &DEFINITION
-    }
-
     fn prompt(&self, context: &AgentContext<'_>) -> Result<String> {
         let Some(TaskLifecycle::Active(WorkflowState::Implement(implementation))) =
             context.parent_task

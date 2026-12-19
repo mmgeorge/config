@@ -2,7 +2,9 @@
 
 use super::CopilotProvider;
 use crate::error::native_failure;
-use forge_provider_api::catalog::{InstructionSource, McpQuery, QueryContext};
+use forge_provider_api::catalog::{
+    InstructionSource, McpDefinition, McpQuery, McpStatus, McpTransportKind, QueryContext,
+};
 use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
 use std::path::PathBuf;
 
@@ -102,52 +104,85 @@ impl CopilotProvider {
                 .discover_mcp(&workspace)
                 .await;
         };
-        let mut definitions = Vec::new();
-        let resources = state.request.lock().await.configuration.resources.clone();
-        for launch in resources.mcp {
-            let transport = match launch.transport {
-                forge_provider_api::McpTransport::Stdio { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Stdio
-                }
-                forge_provider_api::McpTransport::Http { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Http
-                }
-                forge_provider_api::McpTransport::Sse { .. } => {
-                    forge_provider_api::catalog::McpTransportKind::Sse
-                }
-            };
-            if matches!(&query, McpQuery::Details { name, .. } if name != &launch.name) {
-                continue;
-            }
-            definitions.push(forge_provider_api::catalog::McpDefinition {
-                resource_id: None,
-                scope: None,
-                source_path: None,
-                name: launch.name,
-                transport,
-                enabled: true,
-                status: forge_provider_api::catalog::McpStatus::Loading,
-                status_detail: None,
-                token_count: None,
-                token_estimated: false,
-                tools: Vec::new(),
-                tool_error: None,
-            });
-        }
-        if matches!(query, McpQuery::Configured(_)) {
-            return Ok(definitions);
-        }
         let session = state.session.read().await.clone();
         session.generation.ensure_healthy()?;
+        let mut configured = crate::transport::request::typed(
+            "session.mcp.listConfigured",
+            session.inner.rpc().mcp().list_configured(),
+        )
+        .await
+        .map_err(|error| {
+            crate::error::sdk_failure(
+                ProviderOperation::McpList,
+                ProviderFailureKind::Transport,
+                error,
+            )
+        })?;
+        // Explicit launches can still be starting or can fail before SDK registration.
+        // Keep their status visible alongside the native session catalog.
+        let mut transport = std::collections::HashMap::new();
         {
-            let statuses = session.events.mcp.lock().expect("MCP status lock poisoned");
-            for row in &mut definitions {
-                (row.status, row.status_detail) = statuses.get(&row.name);
+            let request = state.request.lock().await;
+            let resources = &request.configuration.resources;
+            for launch in &resources.mcp {
+                use forge_provider_api::McpTransport;
+                let kind = match launch.transport {
+                    McpTransport::Stdio { .. } => McpTransportKind::Stdio,
+                    McpTransport::Http { .. } => McpTransportKind::Http,
+                    McpTransport::Sse { .. } => McpTransportKind::Sse,
+                };
+                transport.insert(launch.name.clone(), kind);
+                if !configured.servers.iter().any(|server| server.name == launch.name) {
+                    configured.servers.push(github_copilot_sdk::rpc::McpConfiguredServer {
+                        name: launch.name.clone(),
+                        enabled: resources.mcp_overrides.get(&launch.name) != Some(&false),
+                        live: github_copilot_sdk::rpc::McpConfiguredServerState {
+                            status: github_copilot_sdk::session_events::McpServerStatus::Pending,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
             }
         }
+        let mut definitions = Vec::new();
+        {
+            let statuses = session.events.mcp.lock().expect("MCP status lock poisoned");
+            for server in configured.servers {
+                if matches!(&query, McpQuery::Details { name, .. } if name != &server.name) {
+                    continue;
+                }
+                let (status, status_detail) = if !server.enabled {
+                    (McpStatus::Disabled, None)
+                } else if matches!(query, McpQuery::Configured(_)) {
+                    (McpStatus::Unavailable, None)
+                } else {
+                    statuses.observed(
+                        &server.name,
+                        &server.live.status,
+                        server.live.error.as_deref(),
+                    )
+                };
+                definitions.push(McpDefinition {
+                    resource_id: None,
+                    scope: server.source.as_ref().and_then(crate::mcp::scope),
+                    source_path: None,
+                    transport: transport.remove(&server.name).unwrap_or(McpTransportKind::Unknown),
+                    name: server.name,
+                    enabled: server.enabled,
+                    status,
+                    status_detail,
+                    token_count: None,
+                    token_estimated: false,
+                    tools: Vec::new(),
+                    tool_error: None,
+                });
+            }
+        }
+        definitions.sort_by(|left, right| left.name.cmp(&right.name));
         if matches!(query, McpQuery::Details { .. })
             && let Some(row) = definitions.first_mut()
-            && row.status == forge_provider_api::catalog::McpStatus::Connected
+            && row.status == McpStatus::Connected
         {
             session.mcp_details(row).await;
         }

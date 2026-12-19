@@ -228,7 +228,7 @@ impl OutboundControl {
     }
 }
 
-/// Decode only displayable fields from the native status response, never server configuration.
+/// Decode only displayable fields, ignoring credentials and launch parameters.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpStatusResponse {
@@ -238,9 +238,17 @@ pub(crate) struct McpStatusResponse {
 #[derive(Deserialize)]
 pub(crate) struct McpServerObservation {
     pub name: String,
+    #[serde(default, deserialize_with = "super::optional_field")]
+    pub config: Option<ObservedTransport>,
     pub status: McpConnectionStatus,
     pub error: Option<forge_provider_runtime::error::McpError>,
     pub tools: Option<Vec<forge_provider_api::catalog::McpToolDefinition>>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ObservedTransport {
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -857,7 +857,7 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
                         ..Default::default()
                     },
                     approval: forge_provider_api::approval::ApprovalMode::Deny,
-                    resources: forge_provider_api::ResourceSelection::default(),
+                    resources: forge_provider_api::ResourceOverrides::default(),
                 },
                 resource_lease: None,
                 tools: Vec::new(),

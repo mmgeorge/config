@@ -2,7 +2,6 @@ local rpc = require("forge.rpc")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 local provider_catalog = require("forge.views.harness.provider_catalog")
-local spinner = require("forge.render.spinner")
 
 local M = {}
 local owner = "harness-provider-catalog"
@@ -53,63 +52,21 @@ local function token_label(value, estimated)
 end
 
 ---@param definition table
----@return boolean
-local function mcp_status_spins(definition)
-  return definition.status == "loading" or (definition.enabled == true and definition.status == "unavailable")
-end
-
----@param definition table
----@param loading_name string?
----@param animation_elapsed_ms integer
----@return string
-local function mcp_icon(definition, loading_name, animation_elapsed_ms)
-  if definition.name == loading_name or mcp_status_spins(definition) then
-    return spinner.circle_frame_at(animation_elapsed_ms)
+---@return string?
+local function mcp_error(definition)
+  if not definition.enabled then return end
+  local label
+  if definition.status == "needs_authentication" then
+    label = "authentication required"
+  elseif definition.status == "failed" then
+    label = "failed"
+  else
+    return
   end
-  if not definition.enabled or definition.status == "disabled" then return "○" end
-  if definition.status == "connected" then return "✓" end
-  if definition.status == "needs_authentication" then return "!" end
-  if definition.status == "failed" then return "×" end
-  return "○"
-end
-
----@param definition table
----@return string
-local function mcp_status_label(definition)
-  local label_by_status = {
-    disabled = "disabled",
-    loading = "starting",
-    connected = "connected",
-    needs_authentication = "authentication required",
-    failed = "failed",
-    unavailable = "status unavailable",
-  }
-  local label = label_by_status[definition.status] or definition.status or "status unavailable"
   if definition.status_detail and definition.status_detail ~= "" then
-    label = label .. ": " .. definition.status_detail
+    return label .. ": " .. definition.status_detail
   end
   return label
-end
-
----@param definition table
----@param pending boolean
----@return string[]
-local function mcp_detail_lines(definition, pending)
-  local result = source_details(definition.source_path)
-  if type(definition.status_detail) == "string" and definition.status_detail ~= "" then
-    result[#result + 1] = "└ Status: " .. mcp_status_label(definition)
-  end
-  local tool_name_list = vim.tbl_map(function(tool) return tool.name end, definition.tools or {})
-  if pending then
-    result[#result + 1] = "└ Loading tools..."
-  elseif #tool_name_list > 0 then
-    result[#result + 1] = "└ Tools: " .. table.concat(tool_name_list, ", ")
-  elseif definition.tool_error then
-    result[#result + 1] = "└ Tools unavailable: " .. definition.tool_error
-  else
-    result[#result + 1] = "└ Tools: none advertised"
-  end
-  return result
 end
 
 ---Offer explicit future defaults without changing the observed live selection.
@@ -129,7 +86,8 @@ local function resource_actions(options, kind, toggle, details, on_saved)
           notifications.error("This resource has no editable global or workspace default", "Harness resources")
           return
         end
-        provider_catalog.set_resource_default(kind, options.workspace, resource, enabled, function(_, failure)
+        local provider = options.state.session.provider
+        provider_catalog.set_resource_default(kind, provider, options.workspace, resource, enabled, function(_, failure)
           if failure then notifications.error(failure, "Harness resources") return end
           on_saved(verb .. "d " .. resource.name .. " for future sessions")
         end)
@@ -396,226 +354,126 @@ function M.open_mcp(options)
   mcp_generation = mcp_generation + 1
   local generation = mcp_generation
   local owner = owner .. "-mcp-" .. generation
-  local pending_spec = {
-    owner = owner,
-    host = options.host,
-    page_list = { {
-      id = "provider-mcp",
-      title = "Manage MCP Servers",
-      column_headers = { "Server", "Source", "Transport", "Tokens", "Status" },
-      option_list = {},
-      empty_text = "Loading MCP servers...",
-    } },
-    on_confirm = function() return false end,
-  }
-  picker.open(pending_spec)
-  provider_catalog.mcp(true, function(mcp_list, request_error)
-    if generation ~= mcp_generation or not picker.is_open(owner) then return end
-    if options.is_current and not options.is_current() then return end
-    if request_error then
-      pending_spec.page_list[1].empty_text = "MCP status unavailable: " .. request_error
-      picker.update(pending_spec)
-      notifications.error(request_error, "Harness MCP")
+  local function current()
+    return generation == mcp_generation and picker.is_open(owner)
+      and (not options.is_current or options.is_current())
+  end
+
+  local servers = {}
+  local pending_by_id = {}
+  local loading = true
+  local failure
+  local poll
+  local refresh
+  local render
+
+  local function toggle(context)
+    local server = context.option and context.option.value
+    if not server or not current() then return end
+    local id = server.resource_id or server.name
+    if options.future_defaults and (not server.resource_id or (server.scope ~= "global" and server.scope ~= "workspace")) then
+      notifications.error("This server has no editable global or workspace default", "Harness MCP")
       return
     end
-    local current_mcp_list = mcp_list or {}
-    local expanded_by_id = {}
-    local details_by_id = {}
-    local loading_name = nil
-    local animation_elapsed_ms = 0
-    local release_animation
-    local pending_by_id = {}
-    local closed = false
-    local refreshing = false
-    -- Keep catalog polling independent of whether any visible row is spinning.
-    local poll = assert(vim.uv.new_timer())
-    local poll_interval = 2176
-    local default_notice
-    local build_spec
-    local start_animation
-
-    local function load_details(definition)
-      local id = definition.resource_id or definition.name
-      if definition.status ~= "connected" or not expanded_by_id[id] or details_by_id[id] then return end
-      local detail = { pending = true }
-      details_by_id[id] = detail
-      provider_catalog.mcp_details(definition.name, function(rows, failure)
-        if details_by_id[id] ~= detail or closed or not picker.is_open(owner)
-          or (options.is_current and not options.is_current()) then return end
-        detail.pending = false
-        for _, row in ipairs(rows or {}) do
-          if (row.resource_id or row.name) == id then
-            detail.tools, detail.tool_error = row.tools, row.tool_error
-            detail.token_count, detail.token_estimated = row.token_count, row.token_estimated
-            break
-          end
-        end
-        detail.tool_error = failure or detail.tool_error
-        picker.update(build_spec())
-      end, options.state)
-    end
-
-    local function stop_animation()
-      if release_animation then release_animation() release_animation = nil end
-      loading_name = nil
-      animation_elapsed_ms = 0
-    end
-
-    local function refresh()
-      if closed or refreshing or next(pending_by_id) or not picker.is_open(owner) then return end
-      refreshing = true
-      provider_catalog.mcp(true, function(refreshed, refresh_error)
-        refreshing = false
-        if closed or not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
-        if next(pending_by_id) then return end
-        if refresh_error then
-          notifications.error(refresh_error, "Harness MCP")
-          if picker.is_open(owner) then picker.update(build_spec()) end
-          return
-        end
-        stop_animation()
-        current_mcp_list = refreshed or {}
-        local connected = {}
-        for _, row in ipairs(current_mcp_list) do
-          if row.status == "connected" then connected[row.resource_id or row.name] = true end
-        end
-        for id in pairs(details_by_id) do
-          if not connected[id] then details_by_id[id] = nil end
-        end
-        for _, row in ipairs(current_mcp_list) do load_details(row) end
-        start_animation(nil)
-        if picker.is_open(owner) then picker.update(build_spec()) end
-      end, options.state)
-    end
-
-    start_animation = function(name)
-      if name then loading_name = name end
-      if release_animation or not (loading_name or vim.iter(current_mcp_list):any(mcp_status_spins)) then return end
-      animation_elapsed_ms = 0
-      local started = vim.uv.now()
-      release_animation = require("forge.infra.render_loop").every(spinner.circle_frame_interval_ms, function(now)
-        if closed or not picker.is_open(owner) or (options.is_current and not options.is_current()) then
-          stop_animation()
-          return
-        end
-        local elapsed = now - started
-        if spinner.circle_frame_at(elapsed) == spinner.circle_frame_at(animation_elapsed_ms) then return end
-        animation_elapsed_ms = elapsed
-        picker.update(build_spec())
-      end, started)
-    end
-
-    build_spec = function()
-      local option_list = {}
-      for _, definition in ipairs(current_mcp_list) do
-        local id = definition.resource_id or definition.name
-        local details = details_by_id[id]
-        local tokens = token_label(
-          details and details.token_count or definition.token_count,
-          details and details.token_estimated or definition.token_estimated
-        )
-        option_list[#option_list + 1] = {
-          id = definition.resource_id or definition.name,
-          value = definition,
-          label = mcp_icon(definition, loading_name, animation_elapsed_ms) .. " " .. definition.name,
-          detail = table.concat({
-            definition.transport or "unknown",
-            tokens,
-            pending_by_id[definition.resource_id or definition.name] and "pending" or mcp_status_label(definition),
-          }, "  "),
-          columns = {
-            mcp_icon(definition, loading_name, animation_elapsed_ms) .. " " .. definition.name,
-            source_label(definition.scope),
-            definition.transport or "unknown",
-            tokens,
-            pending_by_id[definition.resource_id or definition.name] and "pending" or mcp_status_label(definition),
-          },
-          child_line_list = expanded_by_id[id] and mcp_detail_lines(
-            vim.tbl_extend("force", definition, details or {}), details and details.pending or false
-          ) or nil,
-        }
+    local enabled = not server.enabled
+    local change = {}
+    pending_by_id[id] = change
+    if options.on_mutation_start then options.on_mutation_start(server, enabled) end
+    server.enabled = enabled
+    render()
+    local function complete(result, toggle_error)
+      if pending_by_id[id] ~= change then return end
+      pending_by_id[id] = nil
+      if toggle_error then
+        server.enabled = not enabled
+        if options.on_mutation_error then options.on_mutation_error(toggle_error) end
+        notifications.error(toggle_error, "Harness MCP")
+      elseif options.on_mutation then
+        options.on_mutation(result or {})
       end
-      return {
-        owner = owner,
-        host = options.host,
-        page_list = {
-          {
-            id = "provider-mcp",
-            title = "Manage MCP Servers",
-            subtitle = next(pending_by_id) and "Changes pending" or default_notice,
-            column_headers = { "Server", "Source", "Transport", "Tokens", "Status" },
-            option_list = option_list,
-            empty_text = "The provider advertised no MCP servers.",
-          },
-        },
-        action_list = resource_actions(options, "mcp", {
-            id = "toggle-mcp",
-            key = "<Space>",
-            desc = "Enable or disable MCP server",
-            callback = function(context)
-              local definition = context.option and context.option.value
-              if not definition or closed then return end
-              if options.is_current and not options.is_current() then return end
-              local id = definition.resource_id or definition.name
-              details_by_id[id] = nil
-              local change = {}
-              pending_by_id[id] = change
-              local enabled = not definition.enabled
-              if options.on_mutation_start then options.on_mutation_start(definition, enabled) end
-              definition.enabled, definition.status = enabled, "loading"
-              start_animation(definition.name)
-              picker.update(build_spec())
-              provider_catalog.set_mcp_enabled(definition.name, enabled, function(result, toggle_error)
-                if pending_by_id[id] ~= change then return end
-                pending_by_id[id] = nil
-                if toggle_error then
-                  if options.on_mutation_error then options.on_mutation_error(toggle_error) end
-                  notifications.error(toggle_error, "Harness MCP")
-                elseif options.on_mutation then
-                  options.on_mutation(result or {})
-                end
-                if closed or not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
-                if next(pending_by_id) then picker.update(build_spec()) return end
-                refresh()
-              end, definition.resource_id, definition.scope, options.state)
-            end,
-          }, {
-            id = "toggle-tools",
-            key = "<Tab>",
-            desc = "Fold MCP source and tools",
-            callback = function(context)
-              local definition = context.option and context.option.value
-              if not definition then return end
-              local id = definition.resource_id or definition.name
-              expanded_by_id[id] = not expanded_by_id[id]
-              if expanded_by_id[id] then load_details(definition) else details_by_id[id] = nil end
-              picker.update(build_spec())
-            end,
-          }, function(message)
-            if not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
-            default_notice = message
-            picker.update(build_spec())
-          end),
-        on_confirm = function() return false end,
-        on_close = function()
-          closed = true
-          stop_animation()
-          if not poll:is_closing() then poll:stop() poll:close() end
-        end,
+      if not current() then return end
+      if next(pending_by_id) then render() else refresh() end
+    end
+    if options.future_defaults then
+      provider_catalog.set_resource_default("mcp", options.state.session.provider, options.workspace, server, enabled, complete)
+    else
+      provider_catalog.set_mcp_enabled(server.name, enabled, complete, server.resource_id, server.scope, options.state)
+    end
+  end
+
+  local function stop_poll()
+    if poll and not poll:is_closing() then poll:stop() poll:close() end
+  end
+
+  render = function()
+    local headers = { "Server", "Source", "Transport", "Tokens" }
+    local rows = {}
+    for _, server in ipairs(servers) do
+      local label = (server.enabled and "● " or "○ ") .. server.name
+      local problem = mcp_error(server)
+      if problem then headers[5] = "Status" end
+      local transport = server.transport or "unknown"
+      local tokens = token_label(server.token_count, server.token_estimated)
+      rows[#rows + 1] = {
+        id = server.resource_id or server.name,
+        value = server,
+        label = label,
+        detail = table.concat({ transport, tokens, problem }, "  "),
+        columns = { label, source_label(server.scope), transport, tokens, problem },
       }
     end
-    picker.update(build_spec())
-    start_animation(nil)
-    poll:start(poll_interval, poll_interval, vim.schedule_wrap(function()
-      if closed or poll:is_closing() then return end
-      if not picker.is_open(owner) or (options.is_current and not options.is_current()) then
-        poll:stop()
-        poll:close()
-        return
+    local spec = {
+      owner = owner,
+      host = options.host,
+      page_list = { {
+        id = "provider-mcp",
+        title = "Manage MCP Servers",
+        subtitle = next(pending_by_id) and "Changes pending" or (options.future_defaults and "Applies on next open" or nil),
+        column_headers = headers,
+        option_list = rows,
+        empty_text = loading and "Loading MCP servers..." or failure or "The provider advertised no MCP servers.",
+      } },
+      action_list = { { id = "toggle-mcp", key = "<Space>", desc = "Enable or disable MCP server", callback = toggle } },
+      on_confirm = function() return false end,
+      on_close = stop_poll,
+    }
+    if loading then picker.open(spec) else picker.update(spec) end
+  end
+
+  local request_revision = 0
+  local refreshing = false
+  refresh = function()
+    request_revision = request_revision + 1
+    local revision = request_revision
+    refreshing = true
+    local function receive(rows, request_error)
+      if revision ~= request_revision or not current() then return end
+      refreshing = false
+      if next(pending_by_id) then return end
+      loading = false
+      failure = request_error
+      if failure then
+        notifications.error(failure, "Harness MCP")
+      else
+        servers = rows or {}
       end
-      refresh()
-    end))
-  end, options.state)
+      render()
+      if failure or options.future_defaults or poll then return end
+      poll = assert(vim.uv.new_timer())
+      local interval = 2176
+      poll:start(interval, interval, vim.schedule_wrap(function()
+        if not current() then stop_poll() return end
+        if not refreshing and not next(pending_by_id) then refresh() end
+      end))
+    end
+    if options.future_defaults then
+      provider_catalog.mcp_defaults(options.state.session.provider, options.workspace, receive)
+    else
+      provider_catalog.mcp(true, receive, options.state)
+    end
+  end
+  render()
+  refresh()
 end
 
 return M

@@ -38,8 +38,7 @@ impl AcpProvider {
             ));
         }
         validate_configuration(&configuration.model, &configuration.access)?;
-        let resources_changed =
-            !same_resources(&*session.selection.lock().await, &configuration.resources);
+        let resources_changed = !same_resources(&session.selection, &configuration.resources);
         if resources_changed {
             return Err(forge_provider_api::capability::UnsupportedCapability(
                 forge_provider_api::capability::ProviderFeature::ResourceSelection,
@@ -274,64 +273,14 @@ pub(super) async fn configure_model(
     }
 }
 
+/// Only native overrides and explicit launches affect ACP after discovery.
 fn same_resources(
-    current: &forge_provider_api::session::ResourceSelection,
-    desired: &forge_provider_api::session::ResourceSelection,
+    current: &forge_provider_api::session::ResourceOverrides,
+    desired: &forge_provider_api::session::ResourceOverrides,
 ) -> bool {
-    current.skills == desired.skills
-        && current.mcp.len() == desired.mcp.len()
-        && current
-            .mcp
-            .iter()
-            .zip(&desired.mcp)
-            .all(|(current, desired)| {
-                if current.name != desired.name
-                    || current.timeout != desired.timeout
-                    || current.working_directory != desired.working_directory
-                    || current.tools != desired.tools
-                {
-                    return false;
-                }
-                match (&current.transport, &desired.transport) {
-                    (
-                        forge_provider_api::session::McpTransport::Stdio {
-                            command: left_command,
-                            arguments: left_arguments,
-                            environment: left_environment,
-                        },
-                        forge_provider_api::session::McpTransport::Stdio {
-                            command: right_command,
-                            arguments: right_arguments,
-                            environment: right_environment,
-                        },
-                    ) => {
-                        left_command == right_command
-                            && left_arguments == right_arguments
-                            && left_environment == right_environment
-                    }
-                    (
-                        forge_provider_api::session::McpTransport::Http {
-                            url: left_url,
-                            headers: left_headers,
-                        },
-                        forge_provider_api::session::McpTransport::Http {
-                            url: right_url,
-                            headers: right_headers,
-                        },
-                    ) => left_url == right_url && left_headers == right_headers,
-                    (
-                        forge_provider_api::session::McpTransport::Sse {
-                            url: left_url,
-                            headers: left_headers,
-                        },
-                        forge_provider_api::session::McpTransport::Sse {
-                            url: right_url,
-                            headers: right_headers,
-                        },
-                    ) => left_url == right_url && left_headers == right_headers,
-                    _ => false,
-                }
-            })
+    current.skill_overrides == desired.skill_overrides
+        && current.mcp_overrides == desired.mcp_overrides
+        && current.mcp == desired.mcp
 }
 
 pub(super) async fn thread_configure(

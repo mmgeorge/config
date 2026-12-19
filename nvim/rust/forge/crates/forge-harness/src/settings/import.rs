@@ -343,8 +343,6 @@ pub(crate) struct ImportedServer {
     pub(super) bearer_token_env_var: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) env_http_headers: Option<BTreeMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) targets: Option<Vec<String>>,
 }
 
 /// Treat a malformed option as a blocked candidate without exposing its value or
@@ -381,7 +379,7 @@ type NativeServers = BTreeMap<String, NativeField<NativeServer>>;
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct NativeDocument {
-    #[serde(rename = "mcpServers")]
+    #[serde(rename = "mcpServers", alias = "servers")]
     servers: NativeField<NativeServers>,
     mcp_servers: NativeField<NativeServers>,
     projects: NativeField<BTreeMap<String, NativeField<NativeProject>>>,
@@ -462,6 +460,10 @@ impl NativeDocument {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct NativeServer {
+    enabled: NativeField<bool>,
+    disabled: NativeField<bool>,
+    #[serde(rename = "serverUrl")]
+    server_url: NativeField<String>,
     #[serde(rename = "type")]
     transport: NativeField<String>,
     command: NativeField<String>,
@@ -476,7 +478,6 @@ struct NativeServer {
     bearer_token_env_var: NativeField<String>,
     env_http_headers: NativeField<BTreeMap<String, String>>,
     tools: NativeField<Vec<String>>,
-    targets: NativeField<Vec<String>>,
     #[serde(flatten)]
     unsupported: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -500,6 +501,13 @@ fn sanitize_server(
         "MCP name is reserved by Forge"
     );
     let source = source.value().context("MCP definition must be an object")?;
+    for (name, present) in [
+        ("enabled", !matches!(source.enabled, NativeField::Missing)),
+        ("disabled", !matches!(source.disabled, NativeField::Missing)),
+        ("serverUrl", !matches!(source.server_url, NativeField::Missing)),
+    ] {
+        ensure!(!present, "MCP option cannot transfer without changing behavior: {name}");
+    }
     ensure!(
         source.unsupported.is_empty(),
         "MCP options cannot transfer without changing behavior: {}",
@@ -516,7 +524,6 @@ fn sanitize_server(
         tools.iter().flatten().all(|tool| !tool.trim().is_empty()),
         "MCP tools must be a list of nonempty names"
     );
-    let targets = source.targets.optional("MCP targets must be text names")?;
     let mut values = NativeValues {
         url: source.url.value(),
         ..Default::default()
@@ -631,7 +638,6 @@ fn sanitize_server(
         tools,
         bearer_token_env_var,
         env_http_headers,
-        targets,
     };
     Ok((definition, values))
 }
@@ -652,6 +658,33 @@ fn document(source: &Path, content: &[u8]) -> Result<NativeDocument> {
     } else {
         Ok(serde_json::from_slice(content).map_err(crate::error::NativeMcpError::Json)?)
     }
+}
+
+/// Read server names and transport metadata without resolving native credentials.
+pub(super) fn native_servers(
+    source: &Path,
+    workspace: &Path,
+) -> Result<Vec<(String, super::catalog::ServerTransport, bool)>> {
+    use super::catalog::ServerTransport;
+    let file = std::fs::read(source)?;
+    let content = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&file);
+    Ok(document(source, content)?
+        .definitions(workspace)?
+        .into_iter()
+        .filter_map(|(name, (server, _))| {
+            let server = server.value()?;
+            let transport = match server.transport.value().as_deref() {
+                Some("sse") => ServerTransport::Sse,
+                _ if server.url.value().is_some() || server.server_url.value().is_some() => {
+                    ServerTransport::Http
+                }
+                _ => ServerTransport::Stdio,
+            };
+            let enabled = server.enabled.value().unwrap_or(true)
+                && !server.disabled.value().unwrap_or(false);
+            Some((name, transport, enabled))
+        })
+        .collect())
 }
 
 fn variable_name(name: &str) -> bool {

@@ -5,17 +5,19 @@ use forge_provider_antigravity_definition::mcp_launch_incompatibility;
 use forge_provider_api::{
     ProviderError,
     capability::UnsupportedCapability,
-    session::{McpLaunch, McpTransport},
+    session::{McpTransport, ResourceOverrides},
 };
 
 /// Encode admitted MCP launches only after checking native transport limitations.
 pub(super) fn mcp_launches(
     operation: forge_provider_api::ProviderOperation,
-    launches: &[McpLaunch],
+    selection: &ResourceOverrides,
 ) -> Result<Vec<McpServer>, ProviderError> {
-    let mut names = std::collections::HashSet::with_capacity(launches.len());
-    launches
+    let mut names = std::collections::HashSet::with_capacity(selection.mcp.len());
+    selection
+        .mcp
         .iter()
+        .filter(|launch| selection.mcp_overrides.get(&launch.name) != Some(&false))
         .map(|launch| {
             if launch.name == crate::tools::permission::HOST_TOOL_SERVER
                 || !names.insert(&launch.name)

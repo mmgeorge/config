@@ -257,7 +257,7 @@ fn collection_result(
     result
 }
 
-/// Collect replaced transports and profiles without dropping resources whose cleanup failed.
+/// Collect replaced transports without dropping resources whose cleanup failed.
 pub(super) async fn collect_retired(session: &CodexBinding) -> Result<(), ProviderError> {
     let mut errors = Vec::new();
     let mut rpcs = session.retired_rpcs.lock().await;
@@ -269,16 +269,6 @@ pub(super) async fn collect_retired(session: &CodexBinding) -> Result<(), Provid
         }
     }
     *rpcs = retained_rpcs;
-    drop(rpcs);
-    let mut profiles = session.retired_profiles.lock().await;
-    let mut retained_profiles = Vec::new();
-    for mut profile in profiles.drain(..) {
-        if let Err(error) = profile.close() {
-            errors.push(error.into_provider_error(ProviderOperation::ThreadConfigure));
-            retained_profiles.push(profile);
-        }
-    }
-    *profiles = retained_profiles;
     combine_errors(errors)
 }
 

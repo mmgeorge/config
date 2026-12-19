@@ -1,11 +1,11 @@
-//! Define Forge-owned profiles and prepare their assignment prompts.
+//! Prepare assignment context for plan implementation.
 
 use std::path::Path;
 
-use crate::error::{Context, Result};
+use crate::error::Result;
 pub(crate) use forge_exchange::agent::BuiltinAgentId;
 
-use super::AgentProfileAccess;
+
 use crate::{
     plan::PlanFileStore,
     session::DirectoryScope,
@@ -13,21 +13,10 @@ use crate::{
 };
 
 mod plan_implementor;
-mod worker;
 
-/// Find the assignment prompt that a named profile needs the broker to prepare.
+/// Attach the plan context only to an explicitly selected implementation agent.
 pub(crate) fn builtin_id(name: &str) -> Option<BuiltinAgentId> {
-    CATALOG.iter().find_map(|profile| match profile {
-        BuiltinProfile::Assignment(id, agent) if agent.definition().name == name => Some(*id),
-        BuiltinProfile::Standing(..) | BuiltinProfile::Assignment(..) => None,
-    })
-}
-
-/// Describe a built-in in the shared profile catalog.
-pub(super) struct BuiltinDefinition {
-    pub(super) name: &'static str,
-    pub(super) description: &'static str,
-    pub(super) default_access: AgentProfileAccess,
+    (name == "plan-implementor").then_some(BuiltinAgentId::PlanImplementor)
 }
 
 /// Give a built-in the parent's workspace, current task, and plan reader.
@@ -40,34 +29,8 @@ pub(crate) struct AgentContext<'a> {
 
 /// Prepare a built-in profile's prompt from the current assignment context.
 pub(super) trait BuiltinAgent: Sync {
-    fn definition(&self) -> &'static BuiltinDefinition;
     fn prompt(&self, context: &AgentContext<'_>) -> Result<String>;
 }
-
-/// Register a profile with standing instructions or per-assignment prompt preparation.
-pub(super) enum BuiltinProfile {
-    Standing(&'static BuiltinDefinition, &'static str),
-    Assignment(BuiltinAgentId, &'static dyn BuiltinAgent),
-}
-
-impl BuiltinProfile {
-    /// Get catalog metadata shared by both prompt sources.
-    pub(super) fn definition(&self) -> &'static BuiltinDefinition {
-        match self {
-            Self::Standing(definition, _) => definition,
-            Self::Assignment(_, agent) => agent.definition(),
-        }
-    }
-}
-
-/// List the profiles supplied by Forge.
-pub(super) const CATALOG: &[BuiltinProfile] = &[
-    BuiltinProfile::Assignment(
-        BuiltinAgentId::PlanImplementor,
-        &plan_implementor::PlanImplementor,
-    ),
-    BuiltinProfile::Standing(&worker::DEFINITION, worker::PROMPT),
-];
 
 /// Keep the prompt and the parent task revision for one admitted child assignment.
 #[derive(Debug)]
@@ -83,13 +46,9 @@ impl BuiltinAssignment {
         context: &AgentContext<'_>,
         task: Option<&Task>,
     ) -> Result<Self> {
-        let agent = CATALOG
-            .iter()
-            .find_map(|profile| match profile {
-                BuiltinProfile::Assignment(candidate, agent) if *candidate == id => Some(*agent),
-                BuiltinProfile::Standing(..) | BuiltinProfile::Assignment(..) => None,
-            })
-            .context("built-in profile is missing from the catalog")?;
+        let agent = match id {
+            BuiltinAgentId::PlanImplementor => plan_implementor::PlanImplementor,
+        };
         Ok(Self {
             prompt: agent.prompt(context)?,
             parent_task: task.map(|task| task.permit()),

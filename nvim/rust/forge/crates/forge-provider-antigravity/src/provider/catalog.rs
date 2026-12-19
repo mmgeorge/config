@@ -45,7 +45,12 @@ impl AcpProvider {
         session
             .state
             .ensure_admission(ProviderOperation::SkillList)?;
-        let skills = session.selection.lock().await.skills.clone();
+        let mut skills = session.selection.skills.clone();
+        for skill in &mut skills {
+            if let Some(enabled) = session.selection.skill_overrides.get(&skill.name) {
+                skill.enabled = *enabled;
+            }
+        }
         Ok(skills)
     }
 
@@ -54,19 +59,22 @@ impl AcpProvider {
         &self,
         query: forge_provider_api::catalog::McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        let request = query.context().clone();
-        let binding = match request {
-            forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
-            forge_provider_api::catalog::QueryContext::Workspace(_) => {
-                return Err(forge_provider_api::capability::UnsupportedCapability(
-                    forge_provider_api::capability::ProviderFeature::McpCatalog,
-                )
-                .into());
+        use forge_provider_api::catalog::{McpQuery, QueryContext};
+        let mut definitions = match query.context() {
+            QueryContext::Binding(binding) => {
+                let session = self.binding(binding, ProviderOperation::McpList)?;
+                session.state.ensure_admission(ProviderOperation::McpList)?;
+                let mut definitions = session.native_servers.clone();
+                definitions.extend(mcp_definitions(&session.selection));
+                definitions
+            }
+            QueryContext::Workspace(workspace) => {
+                crate::profile::mcp_catalog(&workspace.workspace)?
             }
         };
-        let session = self.binding(&binding, ProviderOperation::McpList)?;
-        session.state.ensure_admission(ProviderOperation::McpList)?;
-        let definitions = mcp_definitions(&*session.selection.lock().await);
+        if let McpQuery::Details { name, .. } = query {
+            definitions.retain(|server| server.name == name);
+        }
         Ok(definitions)
     }
 
@@ -140,7 +148,7 @@ impl AcpProvider {
 
 /// Describe the resources sent on open without implying that the native agent connected.
 fn mcp_definitions(
-    selection: &forge_provider_api::session::ResourceSelection,
+    selection: &forge_provider_api::session::ResourceOverrides,
 ) -> Vec<forge_provider_api::catalog::McpDefinition> {
     selection
         .mcp
@@ -161,8 +169,12 @@ fn mcp_definitions(
                     forge_provider_api::catalog::McpTransportKind::Sse
                 }
             },
-            enabled: true,
-            status: forge_provider_api::catalog::McpStatus::Unavailable,
+            enabled: selection.mcp_overrides.get(&launch.name) != Some(&false),
+            status: if selection.mcp_overrides.get(&launch.name) == Some(&false) {
+                forge_provider_api::catalog::McpStatus::Disabled
+            } else {
+                forge_provider_api::catalog::McpStatus::Unavailable
+            },
             status_detail: None,
             token_count: None,
             token_estimated: false,

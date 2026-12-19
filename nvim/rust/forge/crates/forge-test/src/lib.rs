@@ -43,6 +43,14 @@ fn build_service(providers: &MockProvider) -> HarnessService {
 }
 
 pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {
+    let agents = fixture.path().join(".mock/agents");
+    std::fs::create_dir_all(&agents)?;
+    for name in ["worker","plan-implementor"] {
+        let path = agents.join(format!("{name}.md"));
+        if !path.exists() {
+            std::fs::write(path,format!("---\nname: {name}\ndescription: Process a sample assignment.\n---\nFollow the assignment."))?;
+        }
+    }
     Ok(InitializeRequest {
         workspace: fixture
             .path()

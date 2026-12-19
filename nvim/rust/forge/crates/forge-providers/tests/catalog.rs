@@ -1,5 +1,6 @@
 //! Exercise catalog selection and construction without starting native CLIs.
 
+use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
 use forge_provider_api::registration::ProviderDefinition;
 use forge_provider_api::registry::{CatalogError, ProviderCatalog};
 use forge_provider_api::{
@@ -31,6 +32,74 @@ fn catalog_defaults_and_aliases_resolve_to_selectable_adapters() {
     for entry in declarations {
         assert_eq!(entry.selectable, entry.id.as_str() != "mock");
     }
+}
+
+/// A linked worktree's .git file bounds discovery even when a parent also holds config.
+#[test]
+fn native_sources_stop_at_the_worktree_and_keep_nearest_project_settings_last() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("garden");
+    let workspace = root.join("plots");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(root.join(".git"), "gitdir: ../metadata").unwrap();
+    for (provider, relative) in [
+        ("codex", ".codex/config.toml"),
+        ("claude", ".mcp.json"),
+        ("copilot", ".mcp.json"),
+        ("antigravity", ".agents/mcp_config.json"),
+    ] {
+        let sources = catalog().native_sources(provider, &workspace, None);
+        let files = sources
+            .mcp
+            .into_iter()
+            .filter_map(|(path, scope)| (scope == Workspace).then_some(path))
+            .collect::<Vec<_>>();
+        assert_eq!(files, [root.join(relative), workspace.join(relative)]);
+    }
+}
+
+/// Copilot uses a single workspace server file per folder, even when both exist.
+#[test]
+fn copilot_workspace_servers_follow_native_precedence() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir(root.join(".github")).unwrap();
+    let fallback = root.join(".github/mcp.json");
+    let primary = root.join(".mcp.json");
+    let sources = || catalog().native_sources("copilot", root, None);
+    std::fs::write(&fallback, []).unwrap();
+    assert!(sources().mcp.contains(&(fallback.clone(), Workspace)));
+    std::fs::write(&primary, []).unwrap();
+    let configured = sources();
+    assert!(configured.mcp.contains(&(primary, Workspace)));
+    assert!(!configured.mcp.contains(&(fallback, Workspace)));
+}
+
+/// Discovery belongs to the registered adapter, even under a host-defined identity.
+#[test]
+fn renamed_fixture_discovers_only_its_own_agent_files() {
+    const FIXTURE: &[ProviderDefinition] = &[ProviderDefinition {
+        id: "orchard",
+        ..forge_provider_mock::REGISTRATION
+    }];
+    let fixture = ProviderCatalog::new(FIXTURE).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("personal");
+    let workspace = directory.path().join("field");
+    let personal = config.join("mock/agents");
+    let project = workspace.join(".mock/agents");
+    std::fs::create_dir_all(&personal).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(personal.join("harvest.md"), []).unwrap();
+    std::fs::write(project.join("prune.md"), []).unwrap();
+    std::fs::write(project.join("notes.txt"), []).unwrap();
+    let sources = fixture.native_sources("orchard", &workspace, Some(&config));
+    assert_eq!(
+        sources.agent_definition_list().unwrap(),
+        [(personal.join("harvest.md"), Global), (project.join("prune.md"), Workspace)]
+    );
+    let missing = fixture.native_sources("mock", &workspace, Some(&config));
+    assert!(missing.agents.is_empty() && missing.skills.is_empty() && missing.mcp.is_empty());
 }
 
 #[test]

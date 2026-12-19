@@ -183,11 +183,7 @@ impl CallbackRouter {
     /// otherwise hold `list_tools` until the open deadline and fail the whole binding. A server
     /// can only request permission for a tool once it is running, so the catalog reads that
     /// server's tools when its first permission request arrives.
-    pub(super) async fn register_mcp_tools(
-        &self,
-        session: &CopilotSession,
-        _resources: &forge_provider_api::ResourceSelection,
-    ) {
+    pub(super) async fn register_mcp_tools(&self, session: &CopilotSession) {
         *self.mcp_session.write().await = Some(session.inner.clone());
         self.mcp_tools.write().await.clear();
     }

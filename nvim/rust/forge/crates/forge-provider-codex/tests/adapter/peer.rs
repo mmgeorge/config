@@ -100,6 +100,90 @@ pub struct Initialize<'a> {
 }
 
 #[derive(Serialize)]
+pub struct NativeSettings {
+    pub config: NativeResources,
+}
+
+#[derive(Serialize)]
+pub struct NativeResources {
+    pub skills: NativeSkills,
+    pub mcp_servers: std::collections::BTreeMap<&'static str, Server>,
+    pub plugins: std::collections::BTreeMap<&'static str, Empty>,
+}
+
+#[derive(Serialize)]
+pub struct NativeSkills {
+    pub config: Vec<SkillChoice>,
+}
+
+#[derive(Serialize)]
+pub struct Server {
+    pub command: &'static str,
+    pub enabled: bool,
+}
+
+pub fn native_settings() -> Reply<'static, NativeSettings> {
+    Reply::Result(NativeSettings {
+        config: NativeResources {
+            skills: NativeSkills {
+                config: vec![SkillChoice {
+                    name: "maps".into(),
+                    enabled: false,
+                }],
+            },
+            mcp_servers: ["weather", "tides", "charts"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name,
+                        Server {
+                            command: name,
+                            enabled: name != "charts",
+                        },
+                    )
+                })
+                .collect(),
+            plugins: [("calendar", Empty {})].into(),
+        },
+    })
+}
+
+#[derive(Deserialize)]
+pub struct ThreadSettings {
+    pub config: ResourceSettings,
+}
+
+#[derive(Deserialize)]
+pub struct ResourceSettings {
+    pub mcp_servers: Option<std::collections::BTreeMap<String, Enablement>>,
+    pub plugins: Option<std::collections::BTreeMap<String, Enablement>>,
+    pub skills: Option<SkillSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Enablement {
+    pub enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct SkillSettings {
+    pub bundled: Option<Enablement>,
+    pub config: Vec<SkillChoice>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+pub struct SkillChoice {
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceSkills {
+    pub skills: Vec<SkillChoice>,
+}
+
+#[derive(Serialize)]
 pub struct Page<T> {
     pub data: Vec<T>,
 }

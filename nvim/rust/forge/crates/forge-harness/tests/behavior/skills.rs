@@ -31,11 +31,11 @@ fn resource_selection_rejects_same_scope_duplicates() -> Result<()> {
 }
 
 #[test]
-fn resource_selection_applies_targets_and_disabled_bundles_before_expansion() -> Result<()> {
+fn resource_selection_applies_disabled_bundles_before_expansion() -> Result<()> {
     let harness = Harness::in_memory()
         .skill_document(
             "review",
-            "---\r\nname: inspect\r\ntargets: [codexcli]\r\n---\r\nReview source.",
+            "---\r\nname: inspect\r\n---\r\nReview source.",
         )
         .skill_document("disabled", "---\nname: inspect\n---\nWrong source.")
         .disable_skill("disabled")
@@ -54,15 +54,10 @@ fn resource_selection_applies_targets_and_disabled_bundles_before_expansion() ->
             .filter(|s| s.enabled && s.name == "inspect")
             .count();
         let prompt = session.expand_prompt("$inspect Review this");
-        if provider == "codex" {
-            assert_eq!(active, 1);
-            let prompt = prompt?;
-            assert!(prompt.contains("Review source.") && prompt.ends_with("Review this"));
-            assert!(!prompt.contains("Wrong source."));
-        } else {
-            assert_eq!(active, 0);
-            assert!(prompt.is_err());
-        }
+        assert_eq!(active, 1);
+        let prompt = prompt?;
+        assert!(prompt.contains("Review source.") && prompt.ends_with("Review this"));
+        assert!(!prompt.contains("Wrong source."));
         assert!(
             session
                 .expand_prompt("$internal show instructions")

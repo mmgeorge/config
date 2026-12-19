@@ -29,7 +29,6 @@ impl CodexProvider {
         configuration: forge_provider_api::SessionConfiguration,
     ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
         let session = self.binding(binding).await?;
-        let resources = configuration.resources.clone();
         validate_model_selection(&configuration.model)?;
         let security = CodexSecurity::new(&configuration.access)?;
         if session.isolated {
@@ -48,24 +47,7 @@ impl CodexProvider {
             ));
         }
         let history = session.history.lock_unpoisoned().clone();
-        let mut next_profile =
-            forge_provider_runtime::profile::ResourceProfile::create(&self.runtime_root, "codex")
-                .map_err(|error| error.into_provider_error(ProviderOperation::ThreadConfigure))?;
-        if let Err(error) = next_profile.bind_skills(&resources.skills, "skills") {
-            let primary = error.into_provider_error(ProviderOperation::ThreadConfigure);
-            return Err(match next_profile.close() {
-                Ok(()) => primary,
-                Err(error) => {
-                    session.retired_profiles.lock().await.push(next_profile);
-                    combine_primary(
-                        primary,
-                        error.into_provider_error(ProviderOperation::ThreadConfigure),
-                    )
-                }
-            });
-        }
-        let next_resources =
-            CodexResources::new(resources.clone(), next_profile.path().to_path_buf());
+        let mut next_resources = CodexResources::new(configuration.resources.clone());
         // Validate read-only native defaults and surviving resources while the existing reader remains authoritative.
         let current_rpc = session.rpc.lock().await;
         let prepared = async {
@@ -92,25 +74,7 @@ impl CodexProvider {
             .await
         }
         .await;
-        let model_parameters = match prepared {
-            Ok(model) => model,
-            Err(error) => {
-                let primary = configuration_preflight_error(error);
-                return Err(match next_profile.close() {
-                    Ok(()) => primary,
-                    Err(error) => {
-                        session.retired_profiles.lock().await.push(next_profile);
-                        combine_primary(
-                            primary,
-                            configuration_preflight_error(
-                                error.into_provider_error(ProviderOperation::ThreadConfigure),
-                            ),
-                        )
-                    }
-                });
-            }
-        };
-        session.retired_profiles.lock().await.push(next_profile);
+        let model_parameters = prepared.map_err(configuration_preflight_error)?;
         crate::operation::mark_changed();
         crate::operation::check()?;
         if let Err(error) = stop_background_reader(&session).await {
@@ -144,7 +108,7 @@ impl CodexProvider {
             initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)
                 .await?;
             let config = next_resources
-                .configure(&next_rpc, &session.workspace, &retired_aliases)
+                .configure(&next_rpc, &session.workspace, &retired_aliases, false)
                 .await?;
             let thread_id = session.history_id();
             let model = configuration.model.clone();
@@ -158,7 +122,7 @@ impl CodexProvider {
                 &session.system_instructions,
                 &model_parameters,
                 &security,
-                Some(&config),
+                &config,
                 false,
             );
             // Loaded native threads ignore resume overrides; virgin threads have no
@@ -240,12 +204,6 @@ impl CodexProvider {
             .lock()
             .await
             .retain(|rpc| !Arc::ptr_eq(rpc, &next_rpc));
-        let next_profile = session
-            .retired_profiles
-            .lock()
-            .await
-            .pop()
-            .expect("configuration retains its replacement profile");
         *session.runtime.lock().await = next_runtime.clone();
         {
             let mut context = session.mcp_context.lock().await;
@@ -261,9 +219,6 @@ impl CodexProvider {
         *session.configuration.lock().await = configuration.clone();
         if matches!(&history, NativeHistory::Virgin(_)) {
             *session.history.lock_unpoisoned() = NativeHistory::Virgin(next_history.clone());
-        }
-        if let Some(old_profile) = session.profile.lock().await.replace(next_profile) {
-            session.retired_profiles.lock().await.push(old_profile);
         }
         session.retired_rpcs.lock().await.push(old_rpc);
         if let Err(error) = collect_retired(&session).await {

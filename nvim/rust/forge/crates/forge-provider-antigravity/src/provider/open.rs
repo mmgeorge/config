@@ -34,10 +34,8 @@ impl AcpProvider {
             ));
         }
         validate_configuration(&request.configuration.model, &request.configuration.access)?;
-        let mcp_servers = crate::resources::mcp_launches(
-            ProviderOperation::ThreadOpen,
-            &request.configuration.resources.mcp,
-        )?;
+        let selection = &request.configuration.resources;
+        let mcp_servers = crate::resources::mcp_launches(ProviderOperation::ThreadOpen, selection)?;
         let runtime = self
             .runtime
             .resolve()
@@ -129,12 +127,8 @@ impl AcpProvider {
             thread_id: request.thread_id.clone(),
         };
         let (sink, stream) = events::channel(binding_id.clone(), scope);
-        let profile = cleanup.retain_profile(crate::profile::create(
-            self.kind,
-            &self.runtime_root,
-            &request.configuration.resources.skills,
-            &request.history,
-        )?);
+        let (profile, native_servers) = crate::profile::create(&self.runtime_root, &request)?;
+        let profile = cleanup.retain_profile(profile);
         let process_owner = request
             .resource_lease
             .as_ref()
@@ -162,6 +156,11 @@ impl AcpProvider {
                 session_id: request.history.resume_id().map(ToString::to_string),
                 control_endpoint: request.tool_endpoint.clone(),
                 mcp_servers,
+                native_servers: native_servers
+                    .iter()
+                    .filter(|server| server.enabled)
+                    .map(|server| server.name.clone())
+                    .collect(),
                 system_instructions: request.system_instructions.clone(),
             },
             &cleanup,
@@ -231,7 +230,8 @@ impl AcpProvider {
             state,
             sink,
             cleanup: cleanup.clone(),
-            selection: Mutex::new(selection),
+            selection,
+            native_servers,
             native_model: Mutex::new(forge_provider_api::ModelSelection::default()),
             operation: Mutex::new(()),
             steering: RwLock::new(()),

@@ -60,7 +60,9 @@ impl CodexProvider {
             && (!request.tools.is_empty()
                 || request.tool_endpoint.is_some()
                 || !request.configuration.resources.skills.is_empty()
-                || !request.configuration.resources.mcp.is_empty())
+                || !request.configuration.resources.mcp.is_empty()
+                || !request.configuration.resources.skill_overrides.is_empty()
+                || !request.configuration.resources.mcp_overrides.is_empty())
         {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -82,25 +84,7 @@ impl CodexProvider {
             .context
             .id()
             .clone();
-        let profile =
-            forge_provider_runtime::profile::ResourceProfile::create(&self.runtime_root, "codex")
-                .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
-        let prepared = Arc::new(PreparedProfile {
-            profile: Mutex::new(Some(profile)),
-        });
-        self.preparing
-            .lock()
-            .await
-            .insert(operation_id.clone(), prepared.clone());
-        let mut prepared_profile = prepared.profile.lock().await;
-        let profile = prepared_profile
-            .as_mut()
-            .expect("open retains its prepared profile until pending ownership transfers");
-        profile
-            .bind_skills(&request.configuration.resources.skills, "skills")
-            .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
-        let profile_root = profile.path().to_path_buf();
-        let resources = CodexResources::new(request.configuration.resources.clone(), profile_root);
+        let mut resources = CodexResources::new(request.configuration.resources.clone());
         let runtime = if self.generation_only {
             self.runtime.clone()
         } else {
@@ -114,18 +98,15 @@ impl CodexProvider {
             )
         };
         let pending = Arc::new(PendingOpen {
-            operation_id: operation_id.clone(),
+            operation_id,
             runtime: runtime.clone(),
             rpc: Mutex::new(None),
-            profile: Mutex::new(prepared_profile.take()),
             history: Mutex::new(request.history.resume_id().cloned()),
         });
         self.pending
             .lock()
             .await
             .insert(binding_id.clone(), pending.clone());
-        drop(prepared_profile);
-        self.preparing.lock().await.remove(&operation_id);
         crate::operation::mark_changed();
         crate::operation::check()?;
         let connection = runtime
@@ -137,7 +118,9 @@ impl CodexProvider {
         let validated =
             initialize_connection(&rpc, &self.command, ProviderOperation::ThreadOpen).await?;
 
-        let resource_config = resources.configure(&rpc, &request.workspace, &[]).await?;
+        let resource_config = resources
+            .configure(&rpc, &request.workspace, &[], isolated)
+            .await?;
         // Codex writes a thread's rollout with the thread's first turn. A thread whose first
         // turn a Stop ended before that write has an id and nothing to resume, and every later
         // open failed with "no rollout found", which left the session refusing each prompt.
@@ -160,7 +143,7 @@ impl CodexProvider {
                 &request.system_instructions,
                 &model,
                 &security,
-                Some(&resource_config),
+                &resource_config,
                 isolated,
             );
             let method = if resume.is_some() {
@@ -238,7 +221,6 @@ impl CodexProvider {
             normalization: Mutex::new(normalization),
             resources: Mutex::new(resources),
             mcp_context: Mutex::new(mcp_context),
-            profile: Mutex::new(pending.profile.lock().await.take()),
             _lease: request.resource_lease,
             system_instructions: request.system_instructions,
             access: Mutex::new(request.configuration.access.clone()),
@@ -266,7 +248,6 @@ impl CodexProvider {
             close_lock: Mutex::new(()),
             settlement_lock: Mutex::new(()),
             retired_rpcs: Mutex::new(Vec::new()),
-            retired_profiles: Mutex::new(Vec::new()),
             rollback: Mutex::new(None),
             turn_context: Mutex::new(Default::default()),
         });
@@ -392,39 +373,8 @@ impl CodexProvider {
                 ));
                 failed = true;
             }
-            let mut profile = pending.profile.lock().await;
-            if let Some(profile) = profile.as_mut()
-                && let Err(error) = profile.close()
-            {
-                errors.push(error.into_provider_error(ProviderOperation::ThreadClose));
-                failed = true;
-            }
             if !failed {
                 self.pending.lock().await.remove(&id);
-            }
-        }
-        let preparing = self
-            .preparing
-            .lock()
-            .await
-            .iter()
-            .filter(|(id, _)| operation.is_none_or(|operation| operation == *id))
-            .map(|(id, profile)| (id.clone(), profile.clone()))
-            .collect::<Vec<_>>();
-        for (id, prepared) in preparing {
-            let mut profile = prepared.profile.lock().await;
-            match profile
-                .as_mut()
-                .map(forge_provider_runtime::profile::ResourceProfile::close)
-                .transpose()
-            {
-                Ok(_) => {
-                    profile.take();
-                    self.preparing.lock().await.remove(&id);
-                }
-                Err(error) => {
-                    errors.push(error.into_provider_error(ProviderOperation::ThreadClose))
-                }
             }
         }
         combine_errors(errors)
@@ -436,12 +386,6 @@ pub(super) struct PendingOpen {
     pub(super) history: Mutex<Option<forge_provider_api::ProviderSessionId>>,
     pub(super) runtime: Arc<CodexRuntime>,
     pub(super) rpc: Mutex<Option<Arc<NativeRpc>>>,
-    pub(super) profile: Mutex<Option<forge_provider_runtime::profile::ResourceProfile>>,
-}
-
-/// Retain private profile cleanup before runtime selection or fallible native discovery begins.
-pub(super) struct PreparedProfile {
-    pub(super) profile: Mutex<Option<forge_provider_runtime::profile::ResourceProfile>>,
 }
 
 /// Initialize and validate every native connection before exposing it to callers.

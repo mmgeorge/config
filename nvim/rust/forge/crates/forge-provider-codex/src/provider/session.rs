@@ -150,7 +150,6 @@ pub(super) struct CodexBinding {
     pub(super) pending_messages: Mutex<std::collections::VecDeque<NativeMessage>>,
     pub(super) mcp_context: Mutex<crate::transport::protocol::McpContext>,
     pub(super) resources: Mutex<CodexResources>,
-    pub(super) profile: Mutex<Option<forge_provider_runtime::profile::ResourceProfile>>,
     pub(super) _lease: Option<Arc<dyn forge_provider_api::session::ResourceLease>>,
     pub(super) system_instructions: String,
     pub(super) access: Mutex<forge_provider_api::access::AccessPolicy>,
@@ -185,7 +184,6 @@ pub(super) struct CodexBinding {
     pub(super) close_lock: Mutex<()>,
     pub(super) settlement_lock: Mutex<()>,
     pub(super) retired_rpcs: Mutex<Vec<Arc<NativeRpc>>>,
-    pub(super) retired_profiles: Mutex<Vec<forge_provider_runtime::profile::ResourceProfile>>,
 }
 
 impl CodexBinding {

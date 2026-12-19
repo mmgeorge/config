@@ -1,7 +1,7 @@
 //! Keep the original native worker and callback collection under one turn owner.
 
+use super::BindingState;
 use super::callbacks::NativeCallbackRouter;
-use super::{BindingState, RetainedResources};
 use crate::handle::CopilotSession;
 use crate::sessions::CopilotSessions;
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ pub(super) struct CopilotTurnDriver {
     pub(super) start:
         Mutex<Option<tokio::sync::oneshot::Sender<forge_provider_api::NativeTurnStart>>>,
     pub(super) state: Arc<BindingState>,
-    pub(super) sessions: Arc<CopilotSessions<RetainedResources>>,
+    pub(super) sessions: Arc<CopilotSessions>,
     pub(super) session: Arc<CopilotSession>,
     pub(super) dispatch: Option<crate::operation::Admission>,
     pub(super) submission: forge_provider_api::SubmissionId,

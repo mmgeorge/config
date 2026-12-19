@@ -92,18 +92,25 @@ impl CodexProvider {
         &self,
         context: QueryContext,
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        let (rpc, workspace, _) = self.query_connection(context).await?;
+        let (rpc, workspace, session) = self.query_connection(context).await?;
+        if session.as_ref().is_some_and(|session| session.isolated) {
+            return Ok(Vec::new());
+        }
         let catalog = rpc
             .request_typed(
                 "skills/list",
                 requests::ListSkills {
-                    cwd: &workspace,
-                    force_reload: false,
+                    cwds: [&workspace],
+                    force_reload: true,
                 },
                 ProviderOperation::SkillList,
             )
             .await?;
-        Ok(crate::catalog::parse_skill_catalog(catalog))
+        let mut skills = crate::catalog::parse_skill_catalog(catalog);
+        if let Some(session) = session {
+            session.resources.lock().await.apply_skills(&mut skills);
+        }
+        Ok(skills)
     }
 
     /// Read configured definitions or observe readiness without applying resource configuration.
@@ -112,91 +119,74 @@ impl CodexProvider {
         query: McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
         let (rpc, workspace, session) = self.query_connection(query.context().clone()).await?;
-        if matches!(query, McpQuery::Observed(_))
-            && let Some(session) = &session
-        {
-            let statuses = rpc.mcp_status(session.history_id().as_str()).await;
-            return Ok(session.resources.lock().await.status_rows(&statuses));
-        }
-        let details = if let McpQuery::Details { name, .. } = &query {
-            let Some(session) = &session else {
+        let Some(session) = session else {
+            if matches!(query, McpQuery::Details { .. }) {
                 return Err(failure(
                     ProviderOperation::McpList,
                     ProviderFailureKind::SessionMissing,
                 ));
-            };
-            Some(
-                session
-                    .resources
-                    .lock()
-                    .await
-                    .mcp_name(name)
-                    .ok_or_else(|| {
-                        failure(ProviderOperation::McpList, ProviderFailureKind::Rejected)
-                    })?,
-            )
-        } else {
-            None
+            }
+            let config = rpc
+                .request_typed(
+                    "config/read",
+                    requests::ReadConfig {
+                        cwd: &workspace,
+                        include_layers: Some(false),
+                    },
+                    ProviderOperation::McpList,
+                )
+                .await?;
+            return Ok(crate::catalog::parse_mcp_catalog(Vec::new(), &config));
         };
-        let config = rpc
-            .request_typed(
-                "config/read",
-                requests::ReadConfig {
-                    cwd: &workspace,
-                    include_layers: Some(false),
-                },
-                ProviderOperation::McpList,
-            )
-            .await?;
+        if session.isolated {
+            return Ok(Vec::new());
+        }
+        let thread = session.history_id();
+        let name = match query {
+            McpQuery::Configured(_) => {
+                return Ok(session.resources.lock().await.normalize_mcp(Vec::new()));
+            }
+            McpQuery::Observed(_) => {
+                let statuses = rpc.mcp_status(thread.as_str()).await;
+                return Ok(session.resources.lock().await.status_rows(&statuses));
+            }
+            McpQuery::Details { name, .. } => name,
+        };
+        let native_name = session.resources.lock().await.mcp_name(&name).to_owned();
+        let before = rpc.mcp_status(thread.as_str()).await;
         let mut rows = Vec::new();
-        let mut reconcile = None;
-        if let (Some(native_name), Some(session)) = (details, &session) {
-            let thread = session.history_id();
-            let before = rpc.mcp_status(thread.as_str()).await;
-            let mut cursor = None::<String>;
-            let mut seen = std::collections::HashSet::new();
-            loop {
-                let params = requests::ServerStatus {
-                    detail: "toolsAndAuthOnly",
-                    cursor: cursor.as_deref(),
-                    server_name: &native_name,
-                    thread_id: thread.as_str(),
-                };
-                let page: crate::catalog::ServerPage = rpc
-                    .request_typed("mcpServerStatus/list", params, ProviderOperation::McpList)
-                    .await?;
-                rows.extend(page.data);
-                let Some(next) = page.next_cursor else {
-                    break;
-                };
-                if !seen.insert(next.to_owned()) {
-                    return Err(failure(
-                        ProviderOperation::McpList,
-                        ProviderFailureKind::Protocol,
-                    ));
-                }
-                cursor = Some(next);
+        let mut cursor = None::<String>;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let params = requests::ServerStatus {
+                detail: "toolsAndAuthOnly",
+                cursor: cursor.as_deref(),
+                server_name: &native_name,
+                thread_id: thread.as_str(),
+            };
+            let page: crate::catalog::ServerPage = rpc
+                .request_typed("mcpServerStatus/list", params, ProviderOperation::McpList)
+                .await?;
+            rows.extend(page.data);
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            if !seen.insert(next.to_owned()) {
+                return Err(failure(
+                    ProviderOperation::McpList,
+                    ProviderFailureKind::Protocol,
+                ));
             }
-            if rows.iter().any(|row| row.acknowledges(&native_name)) {
-                reconcile = Some((thread, before, native_name));
-            }
+            cursor = Some(next);
         }
-        let parsed = crate::catalog::parse_mcp_catalog(rows, config);
-        if let Some((thread, before, name)) = reconcile
-            && let Some(row) = parsed.iter().find(|row| row.name == name)
-        {
-            rpc.reconcile_mcp(thread.as_str(), &before, row).await;
+        let acknowledged = rows.iter().any(|row| row.acknowledges(&native_name));
+        let mut definitions = session.resources.lock().await.normalize_mcp(rows);
+        definitions.retain(|row| row.name == name);
+        if acknowledged && let Some(row) = definitions.first() {
+            rpc.reconcile_mcp(thread.as_str(), &before, native_name, row)
+                .await;
         }
-        match session {
-            Some(session) => {
-                let mut rows = session.resources.lock().await.normalize_mcp(parsed);
-                if let McpQuery::Details { name, .. } = query {
-                    rows.retain(|row| row.name == name);
-                }
-                Ok(rows)
-            }
-            None => Ok(parsed),
-        }
+        Ok(definitions)
     }
 
     /// Select a read-only native connection without opening a live history binding.

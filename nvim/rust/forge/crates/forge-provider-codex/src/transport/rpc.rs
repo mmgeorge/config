@@ -390,13 +390,13 @@ impl NativeRpc {
         &self,
         thread: &str,
         before: &Arc<McpStatuses>,
+        native_name: String,
         row: &forge_provider_api::catalog::McpDefinition,
     ) {
         if let Some(current) = self.mcp.lock().await.get_mut(thread)
             && Arc::ptr_eq(current, before)
         {
-            Arc::make_mut(current)
-                .insert(row.name.clone(), (row.status, row.status_detail.clone()));
+            Arc::make_mut(current).insert(native_name, (row.status, row.status_detail.clone()));
         }
     }
 

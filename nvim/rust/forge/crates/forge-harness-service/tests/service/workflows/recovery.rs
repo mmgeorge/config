@@ -81,21 +81,19 @@ async fn undo_warns_about_gaps_between_matching_exchanges_and_preserves_later_ed
     let mut client = Client::new(&host);
     let (session, store) = open(&client, &workspace, &data).await?;
     allow_writes(&mut client, &session).await?;
-    client.submit(&session, "first", "Keep this exchange").await?;
-    settled(&store, &session, 1).await?;
     client.provider(&session).turn([step::write_file(&path, "first edit\n")]).await?;
-    client.submit(&session, "second", "First removed exchange").await?;
-    let second = &settled(&store, &session, 2).await?[1];
-    let matching = client.rpc(Some(&session), PrepareRollback::new(&second.id)).await?;
+    client.submit(&session, "first", "First removed exchange").await?;
+    let first = &settled(&store, &session, 1).await?[0];
+    let matching = client.rpc(Some(&session), PrepareRollback::new(&first.id)).await?;
     assert_eq!(matching.files, 1);
     assert!(matching.warnings.is_empty(), "{:?}", matching.warnings);
 
     std::fs::write(&path, "between exchanges\n")?;
     client.provider(&session).turn([step::write_file(&path, "second edit\n")]).await?;
-    client.submit(&session, "third", "Second removed exchange").await?;
-    settled(&store, &session, 3).await?;
+    client.submit(&session, "second", "Second removed exchange").await?;
+    settled(&store, &session, 2).await?;
     std::fs::write(&path, "later edit\n")?;
-    let preview = client.rpc(Some(&session), PrepareRollback::new(&second.id)).await?;
+    let preview = client.rpc(Some(&session), PrepareRollback::new(&first.id)).await?;
     assert_eq!(preview.files, 1);
     assert_eq!(preview.warnings, [
         "Later changes will be overwritten: notes.txt",

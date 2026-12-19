@@ -302,8 +302,8 @@ pub struct SessionConfiguration {
     pub access: crate::access::AccessPolicy,
     /// Enforce normalized permission approval policy.
     pub approval: crate::approval::ApprovalMode,
-    /// Select the entire admitted skill and MCP resource set.
-    pub resources: ResourceSelection,
+    /// Apply explicit preferences over the provider's native resources.
+    pub resources: ResourceOverrides,
 }
 
 /// Select history lifetime independently of interactive, child, or background role.
@@ -330,11 +330,14 @@ impl SessionHistory {
     }
 }
 
-/// Select the complete resource set for one retained provider session.
-/// Empty selections request no resources; adapters suppress inherited resources where supported.
+/// Native resources inherit provider defaults until the user overrides a specific entry.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ResourceSelection {
-    /// Select portable skills by normalized definitions.
+pub struct ResourceOverrides {
+    /// Explicit choices keyed by native skill name.
+    pub skill_overrides: std::collections::BTreeMap<String, bool>,
+    /// Explicit choices keyed by native MCP server name.
+    pub mcp_overrides: std::collections::BTreeMap<String, bool>,
+    /// Native skill metadata for prompt references and file authorization.
     pub skills: Vec<crate::catalog::SkillDefinition>,
     /// Configure MCP launches without exposing provider-specific resource objects.
     pub mcp: Vec<McpLaunch>,

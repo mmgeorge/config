@@ -1,6 +1,88 @@
 //! Check configuration replacement and retained history ownership.
 use super::*;
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeStatus {
+    name: &'static str,
+    runtime_status: &'static str,
+    tools: Vec<&'static str>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetailsQuery {
+    server_name: String,
+    thread_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct SkillQuery {
+    cwds: Vec<String>,
+}
+
+/// Resolve native skills in the requested workspace even when the server's cwd differs.
+#[tokio::test]
+async fn skill_discovery_queries_the_binding_workspace() {
+    let (provider, session, _events, mut socket) = open_durable().await;
+    let binding = forge_provider_api::catalog::QueryContext::Binding(session.binding.id.clone());
+    let workspace = peer::WorkspaceSkills {
+        skills: vec![peer::SkillChoice {
+            name: "barometer".into(),
+            enabled: false,
+        }],
+    };
+    let reply = Reply::Result(peer::Page {
+        data: vec![workspace],
+    });
+    let (skills, request) = tokio::join!(
+        provider.skill_list(context(), binding),
+        answer_native_request(&mut socket, "skills/list", reply)
+    );
+    assert_eq!(request.parameters::<SkillQuery>().cwds, [session.workspace]);
+    let skills = skills.unwrap();
+    assert_eq!(skills[0].name, "barometer");
+    assert!(!skills[0].enabled);
+    provider.shutdown(context()).await.unwrap();
+}
+
+/// Preserve native tool details and readiness without launching a private alias.
+#[tokio::test]
+async fn native_server_details_update_the_live_catalog() {
+    use forge_provider_api::catalog::{McpQuery, McpStatus, QueryContext};
+
+    let (provider, session, _events, mut socket) = open_durable().await;
+    let binding = QueryContext::Binding(session.binding.id.clone());
+    let query = McpQuery::Details {
+        context: binding.clone(),
+        name: "weather".into(),
+    };
+    let status = NativeStatus {
+        name: "weather",
+        runtime_status: "ready",
+        tools: vec!["outlook"],
+    };
+    let reply = Reply::Result(peer::Page { data: vec![status] });
+    let (details, request) = tokio::join!(
+        provider.mcp_list(context(), query),
+        answer_native_request(&mut socket, "mcpServerStatus/list", reply)
+    );
+    let request: DetailsQuery = request.parameters();
+    assert_eq!(request.thread_id, peer::THREAD);
+    assert_eq!(request.server_name, "weather");
+    let details = details.unwrap();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].tools[0].name, "outlook");
+    let rows = provider
+        .mcp_list(context(), McpQuery::Observed(binding))
+        .await
+        .unwrap();
+    let status = |name| rows.iter().find(|row| row.name == name).unwrap().status;
+    assert_eq!(status("charts"), McpStatus::Disabled);
+    assert_eq!(status("weather"), McpStatus::Connected);
+    provider.shutdown(context()).await.unwrap();
+}
+
 /// Fail a replacement after the adapter has handed off observation.
 async fn invalidate(
     provider: &impl Provider,

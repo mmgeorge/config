@@ -6,6 +6,7 @@ use super::configure::{resolve_model, validate_model_selection};
 use super::session::ThreadReply;
 use super::turn::collect_settled_execution;
 use crate::error::{combine_errors, failure};
+use crate::resources::CodexResources;
 use crate::security::CodexSecurity;
 use crate::transport::requests::{History, OpenThread};
 use crate::transport::rpc::NativeRpc;
@@ -90,6 +91,10 @@ impl CodexProvider {
             ProviderOperation::ThreadFork,
         )
         .await?;
+        let mut resources = CodexResources::new(request.target.configuration.resources);
+        let config = resources
+            .configure(&rpc, &request.target.workspace, &[], false)
+            .await?;
         let parameters = OpenThread::new(
             &request.target.workspace,
             History::Existing {
@@ -100,7 +105,7 @@ impl CodexProvider {
             &request.target.system_instructions,
             &model,
             &security,
-            None,
+            &config,
             false,
         );
         let result = async {

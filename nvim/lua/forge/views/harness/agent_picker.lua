@@ -197,11 +197,16 @@ local function option_list(instance, state, selected_run_id)
       local entry = result[#result]
       local selection = run.selection or {}
       local catalog = state.model_provider == selection.provider and state.model_list or {}
-      local model = model_options.find(catalog, selection.model)
-      local effort = model_options.thinking(model, selection.reasoning_effort)
-      local tuning = selection.provider and (selection.provider .. " · " .. model_options.label(catalog, selection.model)
-        .. (effort and " · Thinking " .. effort or "") .. " · " .. (selection.service_tier or "default")) or ""
-      entry.columns = { entry.label, run.definition or "", entry.detail .. (tuning ~= "" and " · " .. tuning or "") }
+      local settings = { entry.detail }
+      if type(selection.provider) == "string" then settings[#settings + 1] = selection.provider end
+      if model_options.concrete(selection.model) then
+        settings[#settings + 1] = model_options.label(catalog, selection.model)
+      end
+      if type(selection.reasoning_effort) == "string" then
+        settings[#settings + 1] = "Thinking " .. selection.reasoning_effort
+      end
+      if type(selection.service_tier) == "string" then settings[#settings + 1] = selection.service_tier end
+      entry.columns = { entry.label, run.definition or "", table.concat(settings, " · ") }
     end
   end
   local initial = 1
@@ -224,7 +229,7 @@ build_spec = function(instance)
       {
         id = "agents",
         title = "Agents · model tools " .. (state.subagent_tools == true and "On" or "Off"),
-        column_headers = { "Timeline", "Profile", "Status" },
+        column_headers = { "Timeline", "Agent", "Status" },
         option_list = entries,
         selected_index = initial,
       },

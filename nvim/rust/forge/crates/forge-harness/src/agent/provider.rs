@@ -253,29 +253,30 @@ impl AgentProviderFactory {
             &profile_name,
         )?;
         let provider = profile.provider;
-        let same_provider = provider == root_provider;
         ensure!(
-            self.providers.resolve(&provider)?.selectable || same_provider,
-            "This provider is not available for manual selection"
+            provider == root_provider,
+            "agent definition belongs to a different provider"
         );
-        ensure!(
-            !profile.inherit_model || same_provider,
-            "profile {profile_name} inherits the parent's model but resolved provider {provider}"
-        );
-        let (model, effort, context_window, service_tier) = if profile.inherit_model {
-            (
-                root.model.clone(),
-                root.effort.clone(),
-                root.context_window.clone(),
-                root.service_tier,
-            )
+        let inherit_model = profile.model == "inherit";
+        let model = if inherit_model {
+            root.model.clone()
         } else {
-            (
-                profile.model,
-                profile.reasoning_effort,
-                profile.context_window,
-                service_tier(&profile.service_tier)?,
-            )
+            profile.model
+        };
+        let effort = if profile.reasoning_effort == "inherit" {
+            root.effort.clone()
+        } else {
+            profile.reasoning_effort
+        };
+        let service_tier = if profile.service_tier == "inherit" {
+            root.service_tier
+        } else {
+            service_tier(&profile.service_tier)?
+        };
+        let context_window = if inherit_model {
+            root.context_window.clone()
+        } else {
+            profile.context_window
         };
         let selection = AgentSelection {
             profile: profile_name,

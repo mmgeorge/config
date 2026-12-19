@@ -81,6 +81,7 @@ async fn workspace_models_use_an_unpersisted_process() {
     let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(ids, ["default", "haiku"]);
     let launches = launcher.record.lock().unwrap().launches.clone();
+    assert!(launches[0].iter().any(|arg| arg == "--strict-mcp-config"));
     assert!(
         launches[0]
             .iter()
@@ -149,9 +150,12 @@ async fn mcp_status_reads_the_native_reply_on_each_refresh() {
             .mcp_list(operation_context(), McpQuery::Observed(context.clone()))
             .await
             .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, expected);
-        assert!(rows[0].tools.is_empty());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "inherited");
+        assert_eq!(rows[0].status, McpStatus::Connected);
+        assert_eq!(rows[1].name, "sample");
+        assert_eq!(rows[1].status, expected);
+        assert!(rows.iter().all(|row| row.tools.is_empty()));
     }
     let rows = provider
         .mcp_list(
@@ -163,8 +167,85 @@ async fn mcp_status_reads_the_native_reply_on_each_refresh() {
         )
         .await
         .unwrap();
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tools[0].name, "search");
     assert!(launcher.frames("user").is_empty());
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Keep skills hidden at launch available for re-enabling alongside newly observed skills.
+#[tokio::test]
+async fn native_skill_discovery_retains_disabled_skills() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut peer = answering_peer(&["ready"]);
+        Box::new(move |frame| {
+            let mut replies = peer(frame)?;
+            let init = Reply::System {
+                uuid: uuid::Uuid::new_v4(),
+                update: peer::System::Init {
+                    session_id: "skills",
+                    skills: ["archive"],
+                },
+            };
+            replies.insert(0, init);
+            Some(replies)
+        })
+    });
+    let provider = ClaudeProvider::with_launcher(launcher, directory.path().join("runtime"));
+    let mut request = session_request(directory.path());
+    request
+        .configuration
+        .resources
+        .skill_overrides
+        .insert("report".into(), false);
+    let mut opened = provider
+        .thread_open(operation_context(), request)
+        .await
+        .unwrap();
+    start_prompt(&provider, &opened.binding.id, "turn-1").await;
+    let _ = until_completed(&mut opened.events).await;
+    let skills = provider
+        .skill_list(
+            operation_context(),
+            forge_provider_api::QueryContext::Binding(opened.binding.id.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(skills.iter().any(|skill| skill.name == "archive" && skill.enabled));
+    assert!(skills.iter().any(|skill| skill.name == "report" && !skill.enabled));
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Only explicit overrides accompany Claude's own skills and configured servers.
+#[tokio::test]
+async fn resource_overrides_apply_to_the_process_and_clear_on_reconfigure() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| Box::new(|_| None));
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut request = session_request(directory.path());
+    let defaults = request.configuration.clone();
+    let resources = &mut request.configuration.resources;
+    resources.skill_overrides.insert("audit".into(), false);
+    resources.skill_overrides.insert("release".into(), true);
+    resources.mcp_overrides.insert("reports".into(), false);
+    let opened = provider
+        .thread_open(operation_context(), request)
+        .await
+        .unwrap();
+    provider
+        .thread_configure(operation_context(), &opened.binding.id, defaults)
+        .await
+        .unwrap();
+    let settings = launcher.record.lock().unwrap().native_settings();
+    assert_eq!(settings.len(), 2);
+    assert_eq!(settings[0].skill_overrides["audit"], "off");
+    assert_eq!(settings[0].skill_overrides["release"], "on");
+    assert_eq!(settings[0].denied_mcp_servers[0].server_name, "reports");
+    assert!(settings[1].skill_overrides.is_empty());
+    assert!(settings[1].denied_mcp_servers.is_empty());
+    assert_eq!(settings[1].permissions.ask, ["*"]);
     provider.shutdown(operation_context()).await.unwrap();
 }
 

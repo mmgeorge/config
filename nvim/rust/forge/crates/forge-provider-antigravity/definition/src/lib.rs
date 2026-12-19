@@ -2,6 +2,9 @@
 
 mod features;
 
+use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
+use forge_provider_api::discovery::{AgentFormat, NativeSources};
+use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
@@ -23,9 +26,39 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         command: &["agy", "acp", "--process-per-session"],
         background_generation: None,
         capability,
+        native_sources,
         create,
         mcp_launch_incompatibility,
     }
+}
+
+/// Locate native definitions without constructing the provider.
+pub fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
+    let mut sources = NativeSources {
+        agent_format: Some(AgentFormat::Markdown),
+        workspace_mcp_read_only: true,
+        ..NativeSources::default()
+    };
+    let home = std::env::home_dir();
+    if let Some(directory) = &home {
+        sources.skills.push((directory.join(".agents/skills"), Global));
+    }
+    let configured = NativeSources::configured_directory("ANTIGRAVITY_GEMINI_DIR")
+        .unwrap_or_else(|| ".gemini".into());
+    let personal = if configured.is_absolute() {
+        Some(configured)
+    } else {
+        home.map(|root| root.join(configured))
+    };
+    if let Some(directory) = personal {
+        sources.include(&directory.join("config"), Global, "mcp_config.json");
+        sources.skills.push((directory.join("skills"), Global));
+        sources.skills.push((directory.join("antigravity-cli/skills"), Global));
+    }
+    for directory in NativeSources::workspace_layers(workspace) {
+        sources.include(&directory.join(".agents"), Workspace, "mcp_config.json");
+    }
+    sources
 }
 
 /// Declare support before any runtime restrictions apply.
@@ -41,7 +74,7 @@ fn capability() -> ProviderCapability {
             compact_tool_definitions: true,
             isolated_generation: true,
             tracked_submission: true,
-            resource_target: Some("antigravity-cli".into()),
+            native_resources: true,
             limitations: vec![
                 FeatureLimitation {
                     id: CapabilityId::FileDiff,

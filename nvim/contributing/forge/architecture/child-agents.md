@@ -8,11 +8,13 @@ The agent coordinator records the child, assignment and link to the assigning ex
 
 The parent can finish a provider turn while children are active. Its [exchange](harness.md#exchanges-and-cancellation) stays open. Child completions enter the parent's inbox, where the owner can deliver them to an active turn or start a continuation. The [timeline](timeline.md) summarizes each child and loads its transcript on demand.
 
-## Profiles
+## Agent definitions
 
-A profile selects the provider, model, instructions, history and access limits. The catalog combines built-ins with global and workspace Markdown definitions. Workspace definitions take precedence over global definitions of the same name. Built-ins reserve their names. A child retains its resolved selection across follow-ups.
+The root provider determines which [native agent files](../../../rust/forge/crates/forge-provider-api/src/discovery.rs) Harness reads. Harness extracts instructions and model defaults from Markdown or TOML and skips definitions that exclude subagent use. When directories in one scope define the same name, the last directory in the adapter's search order wins. Conflicting definitions in one directory are unavailable. An enabled workspace definition takes precedence over an enabled user definition of the same name.
 
-A fresh child starts with its assignment. A fork can inherit completed conversation history through a compatible provider checkpoint. Across providers, Harness prepares a text handoff. Inherited context conveys no authority. The child's [permissions](permissions.md#access-and-approval) can narrow the parent's access, and the parent retains control of planning, completion and delegation.
+Harness stores enablement and model preferences by provider, scope, file path and agent name. At launch it combines the native definition with the saved choices and validates the selection against the root provider. Follow-ups keep the child's original conversation and model selection. Harness checks that the name is still enabled before accepting work.
+
+When the provider supports a fork and the parent has a usable checkpoint, a new child inherits completed conversation history through that checkpoint. Otherwise it starts with the assignment. Inherited context conveys no authority. The child's [permissions](permissions.md#access-and-approval) can narrow the parent's access, and the parent retains control of planning, completion and delegation.
 
 ## Repository reservations
 

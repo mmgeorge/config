@@ -1037,39 +1037,31 @@ impl ProviderBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prepare(scope.clone())?;
         let (sink, events) = super::events::channel(scope.clone());
-        let skills = match self
-            .descriptor()
-            .capability
-            .integration
-            .resource_target
-            .as_deref()
-        {
-            Some(target) => {
-                let resource_error =
-                    |_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected);
-                let resources = if let Some(resources) = &bound.resources {
-                    resources.clone()
-                } else if request.mode == super::PromptMode::Background {
-                    Arc::new(crate::settings::SessionResources::default())
-                } else {
-                    Arc::new(
-                        crate::settings::SessionResources::load(
-                            self.providers,
-                            &self.root,
-                            (&request).into(),
-                            self.descriptor().kind.as_str(),
-                            target,
-                        )
-                        .map_err(resource_error)?,
+        let skills = if self.descriptor().capability.integration.native_resources {
+            let resource_error =
+                |_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected);
+            let resources = if let Some(resources) = &bound.resources {
+                resources.clone()
+            } else if request.mode == super::PromptMode::Background {
+                Arc::new(crate::settings::SessionResources::default())
+            } else {
+                Arc::new(
+                    crate::settings::SessionResources::load(
+                        self.providers,
+                        &self.root,
+                        (&request).into(),
+                        self.descriptor().kind.as_str(),
                     )
-                };
-                Some(
-                    self.permissions
-                        .skills(&request, &resources.selected_skill)
-                        .map_err(resource_error)?,
+                    .map_err(resource_error)?,
                 )
-            }
-            None => None,
+            };
+            Some(
+                self.permissions
+                    .skills(&request, &resources.selected_skill)
+                    .map_err(resource_error)?,
+            )
+        } else {
+            None
         };
         let mut context = request
             .control_context
@@ -1606,15 +1598,13 @@ impl ProviderBridge {
         self.descriptor()
             .capability
             .integration
-            .resource_target
-            .as_deref()
-            .map(|target| {
+            .native_resources
+            .then(|| {
                 crate::settings::SessionResources::load(
                     self.providers,
                     &self.root,
                     scope,
                     self.descriptor().kind.as_str(),
-                    target,
                 )
                 .map(Arc::new)
             })
@@ -1675,8 +1665,7 @@ impl ProviderBridge {
         self.descriptor()
             .capability
             .integration
-            .resource_target
-            .is_some()
+            .native_resources
             && [CapabilityId::SkillMutation, CapabilityId::McpMutation]
                 .into_iter()
                 .all(|id| !manifest.supports(id))
@@ -1760,16 +1749,15 @@ impl ProviderBridge {
         let descriptor = self.descriptor();
         let resources = match (
             bound.resources.as_ref(),
-            descriptor.capability.integration.resource_target.as_deref(),
+            descriptor.capability.integration.native_resources,
         ) {
             (Some(resources), _) => resources.clone(),
-            (None, Some(target)) => Arc::new(
+            (None, true) => Arc::new(
                 crate::settings::SessionResources::load_with_selection(
                     self.providers,
                     &self.root,
                     (&desired).into(),
                     descriptor.kind.as_str(),
-                    target,
                     Some(selection),
                 )
                 .map_err(|error| {
@@ -1780,7 +1768,7 @@ impl ProviderBridge {
                     )
                 })?,
             ),
-            (None, None) => Default::default(),
+            (None, false) => Default::default(),
         };
         let configuration = forge_provider_api::SessionConfiguration {
             model: model_selection(&desired),
@@ -3495,13 +3483,12 @@ impl ProviderBridge {
             session_id: owner.session_id().as_str(),
         };
         let descriptor = self.descriptor();
-        let resources = match descriptor.capability.integration.resource_target.as_deref() {
-            Some(target) => crate::settings::SessionResources::load(
+        let resources = match descriptor.capability.integration.native_resources {
+            true => crate::settings::SessionResources::load(
                 self.providers,
                 &self.root,
                 scope,
                 descriptor.kind.as_str(),
-                target,
             )
             .map_err(|error| {
                 failure_with_source(
@@ -3511,7 +3498,7 @@ impl ProviderBridge {
                 )
             })?
             .selection(),
-            None => Default::default(),
+            false => Default::default(),
         };
         let model = model_selection(&request.source);
         // The forked target opens with its own binding and delivery record.

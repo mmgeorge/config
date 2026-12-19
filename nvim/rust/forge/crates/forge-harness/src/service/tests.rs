@@ -97,10 +97,10 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
     use std::sync::atomic::AtomicUsize;
 
     let fixture = tempfile::tempdir()?;
-    let rulesync = fixture.path().join(".rulesync");
-    std::fs::create_dir(&rulesync)?;
+    let directory = fixture.path().join(".mock");
+    std::fs::create_dir(&directory)?;
     std::fs::write(
-        rulesync.join("mcp.json"),
+        directory.join("mcp.json"),
         r#"{"mcpServers":{"fixture-server":{"type":"http","url":"http://localhost/mcp"}}}"#,
     )?;
     let service = service();
