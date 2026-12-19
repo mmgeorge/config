@@ -4,56 +4,6 @@ use super::execution::cancellation;
 use super::*;
 use crate::exchange::command::CancellationOutcome;
 
-/// Capture a child provider and any previously retained cleanup obligation.
-pub(crate) struct ChildStopTarget {
-    pub(crate) owner: crate::provider::ThreadOwner,
-    execution_owner: crate::provider::ThreadOwner,
-    provider: Arc<Provider>,
-    registry: Option<Arc<crate::provider::session_execution::SessionExecutionRegistry>>,
-    pub(crate) retry_task: Option<String>,
-}
-
-impl ChildStopTarget {
-    /// Terminate only this child's binding and retry any outstanding private cleanup.
-    pub(crate) async fn terminate(
-        &self,
-        permissions: &crate::provider::approval::PermissionCoordinator,
-    ) -> (Result<(), ProviderError>, Result<(), ProviderError>) {
-        let (native, approvals) = tokio::join!(
-            async {
-                if self.retry_task.is_some() {
-                    if let Some(registry) = &self.registry {
-                        registry.terminate(&self.execution_owner).await?;
-                    } else {
-                        self.provider
-                            .session_terminate_owner(&self.execution_owner)
-                            .await?;
-                    }
-                    self.provider.shutdown().await?;
-                } else {
-                    if let Some(registry) = &self.registry
-                        && let Some(engine) = registry.existing_owner(&self.execution_owner)?
-                    {
-                        engine.begin_forced_stop();
-                    }
-                    self.provider
-                        .session_terminate_native(&self.execution_owner)
-                        .await?;
-                }
-                Ok(())
-            },
-            permissions.cancel_owner(&self.execution_owner, None)
-        );
-        let approvals = approvals.map_err(|error| {
-            crate::provider::lifecycle_error::classify(
-                forge_provider_api::ProviderOperation::ThreadClose,
-                error,
-            )
-        });
-        (native, approvals)
-    }
-}
-
 /// Capture the root exchange selected when an owner control command begins.
 pub(crate) struct ExchangeControlView {
     /// Current nonterminal exchange, if one exists.
@@ -135,7 +85,6 @@ impl HarnessBroker {
             pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
-            child_agent: None,
         })
     }
 
@@ -564,6 +513,9 @@ impl HarnessBroker {
                         )
                     })
                 })?;
+                // Stop can commit outside normal foreground finalization.
+                // Freeze the visible children while collection drains late evidence.
+                events.extend(self.retire_foreground_observations(&exchange_id)?);
                 self.interrupt_chat_questions(&exchange.id)?;
                 events.push(self.event(
                     forge_protocol::contract::SessionEventName::ExchangeComplete,
@@ -634,100 +586,6 @@ impl HarnessBroker {
             .admission
             .acknowledge_task_notice_projection(&id)?;
         Ok(patch)
-    }
-
-    /// Revoke queued child tasks and freeze active child history.
-    pub(crate) fn owner_stop_children(&mut self) -> Result<()> {
-        use crate::agent::AgentSource;
-
-        let targets = self.agent_coordinator.snapshot(None);
-        self.agent_coordinator.signal_user_interrupt_all();
-        for (agent, _) in targets {
-            self.owner_mark_child_stopped(&agent.id)?;
-            for task in self
-                .agent_coordinator
-                .interrupt(&agent.id, AgentSource::User)?
-            {
-                self.persist_queued_cancellation(
-                    &agent,
-                    task,
-                    QueuedTaskCancellation::Interrupted {
-                        by: AgentSource::User,
-                    },
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Freeze a selected child's active exchange before its worker finishes collection.
-    pub(crate) fn owner_mark_child_stopped(&mut self, agent: &str) -> Result<()> {
-        let Some(task) = self.agent_coordinator.active_task_id(agent) else {
-            return Ok(());
-        };
-        if let Some(runtime) = self.child_exchange_runtime_by_agent.get_mut(agent)
-            && runtime.exchange.id == task
-        {
-            if !runtime.exchange.is_finished() {
-                let now_ms = self.clock.now_ms();
-                self.store.save_resident_stop_cause(
-                    agent,
-                    &task,
-                    runtime.exchange.elapsed(now_ms),
-                )?;
-                runtime.exchange.cancellation_requested = true;
-                runtime.exchange.pause(now_ms);
-            }
-        } else if self
-            .agent_coordinator
-            .task_handle(&task)
-            .is_some_and(|task| {
-                matches!(task.state, ExchangeState::Queued | ExchangeState::Running)
-            })
-        {
-            self.store.save_resident_stop_cause(agent, &task, 0)?;
-        }
-        Ok(())
-    }
-
-    /// Capture every owned child provider before a stop's durable writes can fail.
-    pub(crate) fn owner_stop_child_targets(&self) -> Result<Vec<ChildStopTarget>> {
-        self.child_provider_by_agent
-            .iter()
-            .map(|(agent, provider)| {
-                let owner = crate::provider::ThreadOwner::new(
-                    self.session.id.clone().into(),
-                    crate::provider::AgentId::new(agent.clone())?,
-                )?;
-                let execution_owner = self.managed_execution_owner(&owner);
-                Ok(ChildStopTarget {
-                    owner,
-                    execution_owner,
-                    provider: provider.clone(),
-                    registry: self.child_execution_by_agent.get(agent).cloned(),
-                    retry_task: self
-                        .agent_coordinator
-                        .cleanup_task(agent)
-                        .map(|task| task.id),
-                })
-            })
-            .collect()
-    }
-
-    /// Release only a previously failed child cleanup that this Stop collected.
-    pub(crate) fn owner_release_stopped_child(
-        &mut self,
-        owner: &crate::provider::ThreadOwner,
-        expected_task: &str,
-    ) -> Result<()> {
-        let agent_id = owner.agent_id().as_str();
-        if let Some(task) = self.agent_coordinator.cleanup_task(agent_id)
-            && task.id == expected_task
-        {
-            let agent = self.agent_coordinator.resolve(agent_id)?;
-            self.release_child_cleanup(agent, task)?;
-        }
-        Ok(())
     }
 
     /// Commit an explicit task pause with the task's existing replay receipt.

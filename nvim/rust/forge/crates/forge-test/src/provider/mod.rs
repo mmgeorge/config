@@ -11,7 +11,7 @@ pub use turn::ProviderTurn;
 pub use events::{
     FailedRestart, activity, address, failed_restart, message, native_result, wait_gate,
 };
-pub use factory::{ChildPrompt, MockProvider, scripted};
+pub use factory::{MockProvider, scripted};
 pub use fixture::{EventFixtureProvider, call_tool, query_tool};
 pub use turns::{HeldTurn, held_provider, recording_provider};
 

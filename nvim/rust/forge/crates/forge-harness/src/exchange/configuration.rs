@@ -46,7 +46,6 @@ fn commit_configuration(
         | Command::CancelExchange(_)
         | Command::CompactContext(_)
         | Command::Input(_)
-        | Command::Agent(_)
         | Command::Rollback(_)
         | Command::ContinueWorkflow(_) => {
             unreachable!("configuration effects require an active configuration command")

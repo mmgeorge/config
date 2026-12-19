@@ -6,7 +6,13 @@ The provider reports an operation, Harness evaluates it against the invoking ses
 
 Filesystem access bounds what a session can read and write. Approval mode controls how Harness handles undecided requests. Ask prompts the user, Deny rejects the request and Allow grants it once. Changing approval mode leaves filesystem scope intact.
 
-Planning restricts writes to the active authoring directory. Implementation adds the workspace and designated amendment and report locations within the user's write authority. [Managed children](child-agents.md#agent-definitions) receive their own bounded access at launch. Changes to the root's settings cannot silently widen a child's existing authority.
+Planning restricts writes to the active authoring directory. Implementation adds the workspace and designated amendment and report locations within the user's write authority.
+
+### Native child callbacks
+
+The provider applies its native role and sandbox policy. It can approve or reject operations locally. A forwarded approval follows the ordinary host decision flow even if the provider omits the child's identity. A decision applies to the original request. Cancelling it does not imply that the child has stopped.
+
+[Main-only tool isolation](child-agents.md#provider-boundaries) depends on how the provider exposes and attributes tool calls. For an identified child, the [host dispatcher](../../../rust/forge/crates/forge-harness/src/provider/host_invocation.rs) validates the live parent link and allows only eligible LSP and repository operations. A request for a Main-only tool fails before execution regardless of approval mode. Shared endpoints without caller attribution cannot provide this guarantee.
 
 ## Evaluation order
 

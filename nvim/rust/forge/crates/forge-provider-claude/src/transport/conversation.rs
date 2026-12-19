@@ -404,7 +404,7 @@ impl ClaudeUsage {
 }
 
 /// Match a known model family alias or a family named in a native model id.
-fn model_matches_family(model: &str, family: &str) -> bool {
+pub(crate) fn model_matches_family(model: &str, family: &str) -> bool {
     model == family
         || model
             .strip_prefix("claude-")
@@ -1442,6 +1442,10 @@ fn initialize(options: &ConversationOptions, start: &SessionStart) -> Initialize
     let isolated = matches!(start, SessionStart::Ephemeral | SessionStart::AgentCatalog);
     Initialize {
         hooks: (!isolated).then_some(Hooks {
+            pre_tool_use: options.resources.native_agents.then_some([super::wire::control::AgentHook {
+                matcher: "^Agent$",
+                hook_callback_ids: ["forge-agent"],
+            }]),
             instructions_loaded: [Hook {
                 hook_callback_ids: ["forge-instructions"],
             }],

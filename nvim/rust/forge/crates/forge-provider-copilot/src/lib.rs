@@ -86,6 +86,7 @@ pub use file_change::SpillDirectory;
 pub use provider::CopilotProvider;
 pub use registration::REGISTRATION;
 
+mod agent_settings;
 mod catalog;
 mod client_generation;
 mod compaction;
@@ -137,10 +138,10 @@ mod test_client {
         handler: impl FnMut(&crate::test_peer::Request) -> Vec<super::test_peer::Outbound>
         + Send
         + 'static,
-    ) -> (github_copilot_sdk::Client, SdkPeer) {
+    ) -> (copilot_sdk::Client, SdkPeer) {
         let (reader, writer, peer) = streams(handler);
         (
-            github_copilot_sdk::Client::from_streams(reader, writer, std::env::temp_dir())
+            copilot_sdk::Client::from_streams(copilot_sdk::ClientMode::CodingAgent, reader, writer, std::env::temp_dir())
                 .expect("fixture streams form a client"),
             peer,
         )

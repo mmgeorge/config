@@ -104,13 +104,5 @@ impl ToolCounter {
     }
 }
 
-/// Keep the fitted record and exact source boundary fixed across launch retries.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct ManagedSpawnHistory {
-    pub through_session_id: String,
-    pub through_exchange_id: i64,
-    pub handoff: forge_provider_api::forge::Handoff,
-}
-
 pub mod error;
 pub use error::ExchangeError;

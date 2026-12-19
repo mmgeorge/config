@@ -33,7 +33,7 @@ pub struct OwnershipRegistry {
     threads: HashMap<ThreadId, EventScope>,
     turns: HashMap<TurnId, RegisteredTurn>,
     child_owners: HashMap<ThreadId, ThreadOwner>,
-    items: HashMap<ItemId, RegisteredItem>,
+    items: HashMap<(TurnId, ItemId), RegisteredItem>,
     agents: HashMap<AgentId, EventScope>,
     agent_threads: HashMap<AgentId, ThreadId>,
     parent_agents: HashMap<AgentId, AgentId>,
@@ -110,6 +110,47 @@ impl OwnershipRegistry {
             binding_id: self.binding.clone(),
             turn: original.scope.clone(),
         })
+    }
+
+    /// Require an unbroken chain of live turns back to the original root invocation.
+    /// Historical ownership is enough for display, but cannot authorize a new callback.
+    pub fn live_child(
+        &self,
+        parent: &InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+    ) -> Result<ObservedAgentAssociation, EventDeliveryError> {
+        if self.retired
+            || parent.owner() != self.owner
+            || child.scope.owner().thread_id() != child.thread_id
+            || child.scope.turn_id().map_err(|_| conflict())? != child.turn_id
+        {
+            return Err(conflict());
+        }
+        let proof = self.observed_child(&child.thread_id, &child.turn_id)?;
+        if proof.turn() != &child.scope {
+            return Err(conflict());
+        }
+        let mut scope = &child.scope;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let id = scope.turn_id().map_err(|_| conflict())?;
+            let turn = self.turns.get(&id).ok_or_else(|| conflict())?;
+            if turn.completed || &turn.scope != scope || !seen.insert(id) {
+                return Err(conflict());
+            }
+            if scope == parent {
+                return Ok(proof);
+            }
+            let agent = self.agent_threads.iter()
+                .find_map(|(agent, thread)| (thread == &turn.thread_id).then_some(agent))
+                .ok_or_else(|| conflict())?;
+            if self.retired_agents.contains(agent) {
+                return Err(conflict());
+            }
+            scope = self.agents.get(agent)
+                .and_then(EventScope::invocation)
+                .ok_or_else(|| conflict())?;
+        }
     }
 
     /// Retain a preparing invocation before the adapter may dispatch native work.
@@ -297,8 +338,9 @@ impl OwnershipRegistry {
                 );
                 let expected_tool =
                     matches!(event, forge_provider_api::message::ItemEvent::Tool { .. });
-                if let Some(item) = self.items.get_mut(item_id) {
-                    if &item.turn_id != turn_id || kind.is_some_and(|kind| kind != item.kind) {
+                let address = (turn_id.clone(), item_id.clone());
+                if let Some(item) = self.items.get_mut(&address) {
+                    if kind.is_some_and(|kind| kind != item.kind) {
                         return Err(conflict());
                     }
                     if (expected_message
@@ -336,9 +378,8 @@ impl OwnershipRegistry {
                         return Err(conflict());
                     };
                     self.items.insert(
-                        item_id.clone(),
+                        address,
                         RegisteredItem {
-                            turn_id: turn_id.clone(),
                             kind: kind.expect("started items always define their immutable type"),
                             background: false,
                         },
@@ -387,10 +428,7 @@ impl OwnershipRegistry {
             } => {
                 let turn = self.turns.get(turn_id).ok_or_else(|| conflict())?;
                 if &turn.thread_id != thread_id
-                    || self
-                        .items
-                        .get(item_id)
-                        .is_none_or(|item| &item.turn_id != turn_id)
+                    || !self.items.contains_key(&(turn_id.clone(), item_id.clone()))
                 {
                     return Err(conflict());
                 }
@@ -427,10 +465,7 @@ impl OwnershipRegistry {
                         return Err(conflict());
                     }
                     if let Some(item_id) = &delegation.parent_item_id
-                        && self
-                            .items
-                            .get(item_id)
-                            .is_none_or(|item| item.turn_id != delegation.parent_turn_id)
+                        && !self.items.contains_key(&(delegation.parent_turn_id.clone(), item_id.clone()))
                     {
                         return Err(conflict());
                     }
@@ -564,7 +599,6 @@ struct RegisteredTurn {
     completed: bool,
 }
 struct RegisteredItem {
-    turn_id: TurnId,
     kind: ItemKind,
     background: bool,
 }

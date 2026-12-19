@@ -61,6 +61,9 @@ impl DescendantTracker {
         }
 
         for lifecycle in lifecycle_list {
+            if matches!(lifecycle.status, super::decode::NativeAgentStatus::Interacted) {
+                continue;
+            }
             if !lifecycle
                 .parent_thread_id
                 .as_deref()

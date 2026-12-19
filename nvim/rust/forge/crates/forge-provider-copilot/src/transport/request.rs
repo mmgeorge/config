@@ -1,5 +1,5 @@
-use github_copilot_sdk::Client;
-use github_copilot_sdk::rpc::{EventLogReadRequest, EventsAgentScope};
+use copilot_sdk::Client;
+use copilot_sdk::rpc::{EventLogReadRequest, EventsAgentScope};
 use std::future::Future;
 
 /// Identify the session for methods without additional options.
@@ -26,7 +26,7 @@ pub(crate) async fn call<Response: serde::de::DeserializeOwned>(
     client: &Client,
     method: &'static str,
     params: Option<impl serde::Serialize>,
-) -> github_copilot_sdk::Result<serde_json::Result<Response>> {
+) -> copilot_sdk::Result<serde_json::Result<Response>> {
     let params = params.map(serde_json::to_value).transpose()?;
     let response = typed(method, client.call(method, params)).await?;
     Ok(serde_json::from_value(response))

@@ -806,11 +806,6 @@ impl TurnInput {
         if let Some(text) = instructions::for_kind(&self.kind) {
             parts.push(text);
         }
-        if let TurnKind::AgentTask { task } = self.kind.as_ref()
-            && let Some(prompt) = &task.builtin_prompt
-        {
-            parts.push(prompt.clone());
-        }
         if self.pending_review.is_some() {
             parts.push(instructions::PENDING_REVIEW.into());
         }

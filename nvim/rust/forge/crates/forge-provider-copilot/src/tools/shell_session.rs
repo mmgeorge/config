@@ -12,7 +12,7 @@ use forge_provider_api::{
 };
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
-use github_copilot_sdk::{SessionConfig, SessionId};
+use copilot_sdk::{CreateSessionOptions, SessionId};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
@@ -126,7 +126,7 @@ pub(crate) struct ShellSession {
 
 /// Expose only tool execution on a session whose model queue remains permanently paused.
 struct PausedShell {
-    session: Arc<github_copilot_sdk::session::Session>,
+    session: Arc<copilot_sdk::session::Session>,
     client: CopilotClient,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown: watch::Sender<bool>,
@@ -279,12 +279,12 @@ impl NativeToolResult {
     /// The model session reports the kind as the completed tool's error code, so a rejected
     /// launch keeps `denied` or `rejected`, which the event decoder records as a denial, and
     /// its text keeps the rejection feedback.
-    pub(crate) fn into_sdk(self) -> github_copilot_sdk::ToolResult {
-        let result = github_copilot_sdk::ToolResultExpanded::new(
+    pub(crate) fn into_sdk(self) -> copilot_sdk::ToolResult {
+        let result = copilot_sdk::ToolResultExpanded::new(
             self.text_result_for_llm,
             self.result_type.wire_name(),
         );
-        github_copilot_sdk::ToolResult::Expanded(match self.error {
+        copilot_sdk::ToolResult::Expanded(match self.error {
             Some(error) => result.with_error(error),
             None => result,
         })
@@ -456,7 +456,7 @@ impl ShellSession {
                 .session
                 .rpc()
                 .tasks()
-                .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
+                .cancel(copilot_sdk::rpc::TasksCancelRequest {
                     id: native_id.to_owned(),
                 }),
         )
@@ -549,7 +549,7 @@ impl ShellSession {
                             if let Err(error) = crate::transport::request::typed(
                                 "session.tasks.cancel",
                                 shell.session.rpc().tasks().cancel(
-                                    github_copilot_sdk::rpc::TasksCancelRequest {
+                                    copilot_sdk::rpc::TasksCancelRequest {
                                         id: id.as_str().to_owned(),
                                     },
                                 ),
@@ -1177,7 +1177,7 @@ async fn open(
     if let Err(error) = preparation.client.inner.delete_session(&id).await
         && !matches!(
             error.kind(),
-            github_copilot_sdk::ErrorKind::Session(github_copilot_sdk::SessionErrorKind::NotFound(
+            copilot_sdk::ErrorKind::Session(copilot_sdk::SessionErrorKind::NotFound(
                 _
             ))
         )
@@ -1188,7 +1188,7 @@ async fn open(
             error,
         ));
     }
-    let mut config = SessionConfig::default();
+    let mut config = CreateSessionOptions::default();
     let inherited_mcp = preparation
         .client
         .discover_mcp(&preparation.workspace.to_string_lossy())
@@ -1205,32 +1205,31 @@ async fn open(
     } else {
         ["bash", "read_bash", "stop_bash", "list_bash"]
     };
-    config.available_tools = Some(family.into_iter().map(str::to_owned).collect());
+    config.tools.available_tools = Some(family.into_iter().map(str::to_owned).collect());
     config.enable_config_discovery = Some(false);
-    config.enable_skills = Some(false);
+    config.skills.enabled = Some(false);
     // Pin the tools-only skill selection. Runtime 1.0.103 materializes the native
     // offered tool set when this post-create option is applied in CLI mode.
-    config.included_builtin_skills = Some(Vec::new());
-    config.enable_file_hooks = Some(false);
-    config.skip_custom_instructions = Some(true);
-    config.mcp_servers = Some(Default::default());
-    config.disabled_mcp_servers = Some(
+    config.skills.included_builtin_skills = Some(Vec::new());
+    config.hooks.enable_repository_hooks = Some(false);
+    config.instructions.skip_custom_instructions = Some(true);
+    config.mcp.servers = Some(Default::default());
+    config.mcp.disabled_servers = Some(
         inherited_mcp
             .into_iter()
             .map(|server| server.name)
             .collect(),
     );
-    config.autopilot = Some(github_copilot_sdk::types::AutopilotOptions {
+    config.execution.autopilot = Some(copilot_sdk::types::AutopilotOptions {
         continuation_enabled: Some(false),
         max_continues: Some(0),
     });
-    config.event_buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
-    let config = config
-        .with_permission_handler(crate::tools::permissions::shell_handler(
-            callbacks.clone(),
-            cancellation,
-        ))
-        .with_hooks(crate::tools::permissions::checkpoint_hooks(callbacks));
+    config.events.buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
+    config.permissions.on_request = Some(crate::tools::permissions::shell_handler(
+        callbacks.clone(),
+        cancellation,
+    ));
+    config.hooks.handlers = Some(crate::tools::permissions::checkpoint_hooks(callbacks));
     let session = Arc::new(
         preparation
             .client
@@ -1250,7 +1249,7 @@ async fn open(
         session
             .rpc()
             .queue()
-            .set_drain_paused(github_copilot_sdk::rpc::QueueSetDrainPausedRequest { paused: true }),
+            .set_drain_paused(copilot_sdk::rpc::QueueSetDrainPausedRequest { paused: true }),
     )
     .await
     .map_err(|error| {
@@ -1384,7 +1383,7 @@ async fn command_processes(
     let progress = crate::transport::request::typed(
         "session.tasks.getProgress",
         shell.session.rpc().tasks().get_progress(
-            github_copilot_sdk::rpc::TasksGetProgressRequest {
+            copilot_sdk::rpc::TasksGetProgressRequest {
                 id: native_id.to_owned(),
             },
         ),
@@ -1441,7 +1440,7 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
                 .session
                 .rpc()
                 .tasks()
-                .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
+                .cancel(copilot_sdk::rpc::TasksCancelRequest {
                     id: id.as_str().to_owned(),
                 }),
         )
@@ -1485,7 +1484,7 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
 
 /// Accept only the native not-found proof as successful idempotent history deletion.
 async fn delete_native_history(
-    client: &github_copilot_sdk::Client,
+    client: &copilot_sdk::Client,
     id: &SessionId,
 ) -> Result<(), ProviderError> {
     match client.delete_session(id).await {
@@ -1493,8 +1492,8 @@ async fn delete_native_history(
         Err(error)
             if matches!(
                 error.kind(),
-                github_copilot_sdk::ErrorKind::Session(
-                    github_copilot_sdk::SessionErrorKind::NotFound(_)
+                copilot_sdk::ErrorKind::Session(
+                    copilot_sdk::SessionErrorKind::NotFound(_)
                 )
             ) =>
         {

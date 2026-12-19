@@ -33,6 +33,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field option_list? table[] Page option rows.
 ---@field section_dividers? boolean Show headings only between visible groups.
 ---@field read_only? boolean Present rows as scrollable content without selection or confirmation.
+---@field inspect_only? boolean Navigate rows to read their descriptions without confirming or editing.
 ---@field right_aligned_columns? table<integer, boolean> Columns aligned to their right edge.
 ---@field fixed_column? {index: integer, width_ratio: number} Column sized as a share of the page width.
 ---@field field_descriptions? boolean Show focused-field help. Defaults to true.

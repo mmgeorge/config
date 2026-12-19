@@ -1792,20 +1792,31 @@ impl<'profile> TimelineRenderer<'profile> {
         self.literal(
             id,
             &observed_heading_text(
-                description,
+                agent.label(),
+                agent.model_label().as_deref(),
                 if unavailable {
                     "observation unavailable"
                 } else {
                     state
                 },
             ),
-            None,
+            Some(TranscriptAction::AgentExchange {
+                session_id: agent.notice_key(),
+                exchange_id: agent.parent_scope().exchange_id.as_str().to_owned(),
+            }),
         )?;
         let section = self.begin_section(2);
         if unavailable {
             self.literal(
                 &format!("{id}:last-state"),
                 &format!("Last native state: {state}"),
+                None,
+            )?;
+        }
+        if agent.exchanges().is_empty() && (unavailable || matches!(agent.state(), ObservedAgentState::Finished(_))) {
+            self.literal(
+                &format!("{id}:partial"),
+                "The provider supplied no child turn detail.",
                 None,
             )?;
         }
@@ -1848,6 +1859,34 @@ impl<'profile> TimelineRenderer<'profile> {
         agents: &HashMap<&str, &TimelineEntry>,
     ) -> Result<()> {
         let exchange = section.exchange;
+        if agents.values().any(|entry| matches!(entry, TimelineEntry::ObservedAgent { .. })) {
+            let mut pending = agents.values().copied().collect::<Vec<_>>();
+            let mut summaries = Vec::new();
+            while let Some(entry) = pending.pop() {
+                if let TimelineEntry::ObservedAgent { agent, children, .. } = entry {
+                    summaries.push(crate::agent::summary::ChildSummary::observed(agent));
+                    pending.extend(children);
+                }
+            }
+            summaries.sort_by(|a, b| (a.started, &a.key).cmp(&(b.started, &b.key)));
+            let identity = format!("{}:agents", section.id());
+            let heading = crate::agent::summary::heading(&summaries, self.heading_display);
+            self.literal(&identity, &heading, None)?;
+            let group = self.begin_section(2);
+            let labels = crate::agent::summary::labels(&summaries, self.heading_display, self.width)?;
+            for (child, label) in summaries.into_iter().zip(labels) {
+                self.literal(
+                    &format!("{identity}:{}", child.key),
+                    &label,
+                    Some(TranscriptAction::AgentExchange {
+                        session_id: child.key,
+                        exchange_id: exchange.id.clone(),
+                    }),
+                )?;
+            }
+            self.finish_section(group, &identity, true);
+            return Ok(());
+        }
         let delegations = section
             .nodes()
             .filter_map(|node| match node {
@@ -3888,7 +3927,7 @@ fn fold_heading<'a>(
     heading.metadata.node.insert(node)
 }
 
-fn observed_state_label(state: crate::agent::ObservedAgentState) -> &'static str {
+pub(crate) fn observed_state_label(state: crate::agent::ObservedAgentState) -> &'static str {
     use crate::agent::ObservedAgentState;
     use forge_provider_api::agent::{AgentActiveState, AgentOutcome};
 

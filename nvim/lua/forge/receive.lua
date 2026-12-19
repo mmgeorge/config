@@ -10,7 +10,7 @@ local BATCH_BUDGET_NS = 4 * 1000 * 1000
 local drain
 
 local function schedule(state)
-  if state.scheduled or state.closed then return end
+  if state.scheduled or state.draining or state.closed then return end
   state.scheduled = true
   vim.schedule(function() drain(state) end)
 end
@@ -91,18 +91,7 @@ function M.close(state)
   state.ending = nil
 end
 
-drain = function(state)
-  state.scheduled = false
-  if state.closed then return end
-  if state.options.active and not state.options.active() then M.close(state) return end
-  if state.failure then
-    -- A failure after `finish` means the process has already exited, so `failed` receives its
-    -- exit result and the owner completes the exit path instead of stopping a dead process.
-    local failure, ending = state.failure, state.ending
-    M.close(state)
-    if state.options.failed then state.options.failed(failure, ending and ending.result) end
-    return
-  end
+local function dispatch_batch(state)
   local frames, bytes = 0, 0
   local batch_started, over_budget = vim.uv.hrtime(), false
   while state.head <= state.tail and frames < MAX_BATCH_FRAMES do
@@ -135,7 +124,25 @@ drain = function(state)
     local ok, failure = pcall(state.options.consumed, bytes, frames)
     if not ok then fail(state, tostring(failure)) return end
   end
-  if state.closed or state.failure then return end
+  return over_budget
+end
+
+drain = function(state)
+  state.scheduled = false
+  if state.closed then return end
+  if state.options.active and not state.options.active() then M.close(state) return end
+  -- A notification can enter a nested editor loop. Keep ownership of the
+  -- current prefix until dispatch and its credit acknowledgement both return.
+  state.draining = true
+  local over_budget = not state.failure and dispatch_batch(state)
+  state.draining = false
+  if state.closed then return end
+  if state.failure then
+    local failure, ending = state.failure, state.ending
+    M.close(state)
+    if state.options.failed then state.options.failed(failure, ending and ending.result) end
+    return
+  end
   if state.head <= state.tail then
     if over_budget then continue_later(state) else schedule(state) end
   else

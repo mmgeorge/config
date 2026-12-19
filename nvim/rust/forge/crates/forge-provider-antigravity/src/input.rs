@@ -1,7 +1,7 @@
 //! Encode ACP input and correlate prompt publication with native delivery evidence.
 
 use super::AcpConnection;
-use agent_client_protocol::schema::v1::{self as acp, PromptRequest};
+use agent_client_protocol::v1::schema::{self as acp, PromptRequest};
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{
     FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,

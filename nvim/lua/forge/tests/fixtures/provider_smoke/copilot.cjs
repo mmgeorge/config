@@ -1,6 +1,6 @@
 // Offline Copilot SDK peer for the live Forge host smoke test.
-const version = "1.0.103";
-const protocolVersion = 3;
+const version = "1.0.129";
+const protocolVersion = 4;
 const timestamp = "2026-11-02T00:00:00Z";
 const sessionIds = new Set();
 let submitted = false;

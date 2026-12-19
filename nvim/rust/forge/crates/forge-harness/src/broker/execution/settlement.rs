@@ -237,6 +237,7 @@ impl ForegroundFinalization {
             "host publication is not pending"
         );
         self.settlement.validate_effects_settled()?;
+        self.events.extend(broker.retire_foreground_observations(&exchange.id)?);
         if outcome == crate::exchange::ExchangeOutcome::Cancelled
             && self.collection == Some(ForegroundCollection::Restart)
         {
@@ -1401,11 +1402,7 @@ impl HarnessBroker {
                     self.exchange_runtime.is_none(),
                     "another foreground runtime is already installed"
                 );
-                transaction.session_events.monitor_background(
-                    transaction.state.scope.clone(),
-                    transaction.native.watchdog.clone(),
-                    self.provider.clone(),
-                )?;
+                transaction.native.tool_admission.finish_foreground()?;
                 self.clear_host_settlement(&transaction.settlement)?;
                 self.discard_answered_timeout_feedback(transaction.state.interaction.record())?;
                 let response = finalization
@@ -1810,25 +1807,14 @@ impl HarnessBroker {
                 ForegroundJob::ClarificationPublication(delivery),
             ));
         }
-        // Only this exchange's own stopped turn interrupts it. A stopped descendant still blocks
-        // automatic continuation above, but the parent itself completed its work.
-        let own_turn_stopped = transaction
-            .state
-            .interaction
-            .record()
-            .turn
-            .last()
-            .is_some_and(|turn| turn.requires_explicit_continuation());
-        // A user's cancel ends the exchange even when its own turn had already completed, as
-        // when the parent was waiting for its children: the exchange stopped before its work
-        // finished, and reading it as complete hid the cancel.
+        // A cancel can arrive after the last turn completes but before the exchange settles.
         let cancelled = matches!(
             finalization.collection,
             Some(ForegroundCollection::Cancel(_))
         );
         let outcome = match &finalization.outcome {
             Ok(_) if cancelled => crate::exchange::ExchangeOutcome::Cancelled,
-            Ok(_) if own_turn_stopped => crate::exchange::ExchangeOutcome::Interrupted,
+            Ok(_) if native_stopped => crate::exchange::ExchangeOutcome::Interrupted,
             Ok(_) => crate::exchange::ExchangeOutcome::Complete,
             Err(ProviderError::Cancelled) => crate::exchange::ExchangeOutcome::Cancelled,
             Err(ProviderError::Interrupted) => crate::exchange::ExchangeOutcome::Interrupted,
@@ -1971,7 +1957,6 @@ impl HarnessBroker {
         (value, mut events): (CommandReply, Vec<SessionEvent>),
     ) -> Result<ForegroundAction> {
         self.refresh_input_schedule()?;
-        self.active_wait_projection = None;
         let response = if matches!(finalization.outcome, Err(ProviderError::Interrupted)) {
             PreparedResponse::Failure(Response::failure(
                 request_id,

@@ -2,7 +2,7 @@
 
 mod support;
 
-use agent_client_protocol::schema::v1::ContentBlock;
+use agent_client_protocol::v1::schema::ContentBlock;
 use async_trait::async_trait;
 use forge_provider_antigravity::{AcpProvider, AcpStreams};
 use forge_provider_api::ProviderError;
@@ -167,6 +167,7 @@ fn fixture_prompt_with_receipt(
         dispatch,
         execution: forge_provider_api::ExecutionMode::Default,
         configuration: forge_provider_api::session::InvocationConfiguration {
+            agent_overrides: Default::default(),
             model: Default::default(),
             access: forge_provider_api::access::AccessPolicy {
                 sandbox: false,
@@ -852,6 +853,39 @@ fn resume_request(fixture: &WireFixture, owner: &str) -> forge_provider_api::Ses
         tools: Vec::new(),
         tool_endpoint: None,
         system_instructions: String::new(),
+    }
+}
+
+/// ACP reads its tool list at startup. Never acknowledge a live change that
+/// would leave a delegating profile running after the user disables agents.
+#[tokio::test]
+async fn native_delegation_requires_an_interactive_profile_and_reopen() {
+    use forge_provider_api::{SessionMode, capability::CapabilityId, provider::Provider};
+    for (mode, handshake, enabled) in [
+        (SessionMode::Interactive, "ok", true),
+        (SessionMode::Interactive, "children", true),
+        (SessionMode::Background, "children", false),
+    ] {
+        let fixture = WireFixture::new(handshake);
+        let provider = fixture.provider();
+        let mut request = resume_request(&fixture, "library");
+        request.mode = mode;
+        request.configuration.resources.native_agents = true;
+        let mut configuration = request.configuration.clone();
+        let opened = provider.thread_open(operation_context(), request).await.unwrap();
+        let id = &opened.binding.id;
+        let report = provider.capabilities(Some(id)).await.unwrap();
+        assert_eq!(report.supports(CapabilityId::NativeSpawn), enabled);
+        assert_eq!(report.supports(CapabilityId::ChildActivity), enabled && handshake == "children");
+        if enabled {
+            configuration.resources.native_agents = false;
+            assert!(matches!(
+                provider.thread_configure(operation_context(), id, configuration).await,
+                Err(ProviderError::Unsupported(_))
+            ));
+        }
+        provider.thread_close(operation_context(), id).await.unwrap();
+        provider.shutdown(operation_context()).await.unwrap();
     }
 }
 

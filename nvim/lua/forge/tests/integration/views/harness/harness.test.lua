@@ -793,7 +793,7 @@ T["editor_prompt_captures_visual_text_and_active_session_before_input"] = functi
   eq(vim.api.nvim_get_current_buf(), source_buffer)
 end
 
-T["editor_and_agent_prompts_share_prompt_setup"] = function()
+T["editor prompt keeps the original session through tab changes"] = function()
   stub(require("forge.text.service"), "initialize", function() end)
   local session = require("forge.session")
   local prompts = require("forge.shared.prompt")
@@ -805,7 +805,6 @@ T["editor_and_agent_prompts_share_prompt_setup"] = function()
   host:handle(rpc.active.provider_skill_list, function(request)
     request:reply({ { name = request.spec.session_id .. "-skill", enabled = true } })
   end)
-  host:respond(rpc.active.agent_model_list, { models = { model }, capability = { model_selection = true } })
   host:respond(rpc.active.configure, {})
   local requests = host.requests
   require("plugins.forge")[1].config(nil, {})
@@ -863,24 +862,6 @@ T["editor_and_agent_prompts_share_prompt_setup"] = function()
   local message = sent.params.action.message
   eq(vim.split(message.text, "\n\n", { plain = true })[2], "[Image #1]")
 
-  local spawned
-  require("forge.views.harness.spawn_picker").open({
-    host = { control_win = vim.api.nvim_get_current_win() },
-    session = second, profile = "worker", access = "read",
-    document = { default_profile = "worker", profiles = { worker = { enabled = true, description = "Worker" } } },
-    sources = { { id = "local", scope = "workspace", name = "worker", enabled = true, description = "Worker",
-      provider = "mock", defaults = {}, effective = { model = model.id, effort = "low" } } },
-    on_spawn = function(request) spawned = request end,
-  })
-  local child = assert(prompts.get(vim.api.nvim_get_current_buf()))
-  eq({ child.target.profile, prompts.workspace(child) }, { "worker", second_workspace })
-  eq(skill_labels(child), { "$child-parent-skill" })
-  effort_up(child)
-  eq(child.target.selection.effort, "high")
-  attach_image(child)
-  keymap.feed("<C-s>")
-  wait_until(function() return spawned end, "child draft did not submit")
-  eq({ spawned.profile, spawned.selection.effort, spawned.draft.attachments }, { "worker", "high", { image } })
 end
 
 local function indexed_history_fixture()
@@ -2306,7 +2287,36 @@ T["delivery_turns_an_open_queue_edit_into_an_unsent_draft"] = function()
     "The queued message was sent before the edit took hold. Your changed text is now a normal draft. Press Up to recall your earlier draft.")
 end
 
-T["child_interrupt_and_approval_target_the_execution_owner"] = function()
+T["native timeline selection keeps the parent exchange when names repeat"] = function()
+  local state, controller = harness_controller.open()
+  local catalog = require("forge.views.harness.agent_catalog")
+  local summary = require("forge.render.harness.agent_summary")
+  local children = {
+    { id = "native-agent:blue", nickname = "atlas", parent_exchange = "12", state = "completed" },
+    { id = "native-agent:gold", nickname = "atlas", parent_exchange = "19", state = "incomplete" },
+  }
+  catalog.replace(state, { run = {}, observed = children })
+  eq(#catalog.run_list(state, false), 2)
+  eq(summary.status_detail(children[2], nil, 1000), "Incomplete")
+  local match, reason = catalog.resolve(state, "atlas")
+  assert(not match and reason:find("Multiple child agents", 1, true))
+  local selection
+  state.presentation.select_agent = function(id, settled, _, exchange)
+    selection = { id, exchange }
+    settled(nil)
+  end
+  controller.select_agent(children[2].id)
+  eq(selection, { children[2].id, "19" })
+  controller.select_agent("main")
+  eq(selection, {})
+  -- A provider label that resembles a picker ID must not shadow the exact destination.
+  children[1].nickname = children[2].id
+  catalog.replace(state, { run = {}, observed = children })
+  controller.select_agent(children[2].id)
+  eq(selection, { children[2].id, "19" })
+end
+
+T["inspecting a child preserves drafts and routes native approval cancellation"] = function()
   local state, controller, mock = harness_controller.open()
   local rpc = require("forge.rpc")
   local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
@@ -2315,12 +2325,8 @@ T["child_interrupt_and_approval_target_the_execution_owner"] = function()
   local child_request = {}
   mock.host:defer(rpc.active.prompt_history_record)
   mock.host:defer(rpc.active.state_get)
-  mock.host:handle(rpc.active.agent_interrupt, function(request)
-    child_request[#child_request + 1] = request.spec
-    request:reply({ status = "interrupting" })
-  end)
   local function capture(request) child_request[#child_request + 1] = request.spec end
-  mock.host:handle(rpc.active.agent_message_send, capture)
+  mock.host:handle(rpc.active.approval_resolve, capture)
   mock.host:handle(rpc.active.turn_cancel, capture)
   activity_fixture.set_busy(state, true)
   state.capability = { native_steer = true }
@@ -2332,18 +2338,10 @@ T["child_interrupt_and_approval_target_the_execution_owner"] = function()
   state.agent.summary = { child = { state = "running", target = { thread_id = "child-thread", turn_id = "child-turn" } } }
   buffer.set(state.composer_buf, { "" })
   controller.cancel_turn()
-  assert(child_request[1].method == "session.active.agent.interrupt" and child_request[1].params.target == "child")
-  assert(not state.cancel_requested, "settled child cancellation retained the parent cancellation flag")
-  buffer.set(state.composer_buf, { "child instruction" })
+  buffer.set(state.composer_buf, { "unsent draft" })
   controller.steer_submit()
-  assert(child_request[2].method == "session.active.agent.message.send" and child_request[2].params.target == "child")
-  state.cancel_requested = false
-  child_exchange.state = "complete"
-  state.agent.summary.child = { state = "complete" }
-  buffer.set(state.composer_buf, { "" })
-  controller.cancel_turn()
-  assert(child_request[#child_request].method == "session.active.agent.interrupt" and child_request[#child_request].params.target == "child",
-    "completed-child interruption must remain scoped to the child")
+  eq(buffer.text(state.composer_buf), "unsent draft")
+  eq(#child_request, 0)
   state.agent.run[1].task_name = "parser-review"
   state.agent.run[1].created_at_ms = os.time() * 1000
   state.agent.summary.child = { state = "running", elapsed_ms = 0, tool_label = "1/1 tools" }
@@ -2362,6 +2360,7 @@ T["child_interrupt_and_approval_target_the_execution_owner"] = function()
   picker.close(true)
   local child_permission = vim.deepcopy(permission)
   child_permission.request_id = "child-approval"
+  child_permission.execution_kind = "native_observed"
   child_permission.provider = "Fixture Alpha"
   child_permission.execution_owner = {session_id="native-controller",agent_id="child"}
   state.selected_agent_run_id = "different-child"
@@ -2373,8 +2372,8 @@ T["child_interrupt_and_approval_target_the_execution_owner"] = function()
     "approval must identify its requesting child")
   local interrupt_key = require("forge.shared.keymaps").view_keys_for("harness","cancel")[1]
   keymap.invoke(interrupt_key)
-  assert(child_request[#child_request].params.target == "child",
-    "approval interruption must ignore the selected timeline and target its owner")
+  eq(child_request[#child_request].params.approval_id, "child-approval")
+  eq(child_request[#child_request].params.answer_list[1].choice_id, "cancel")
   mock.host:publish("provider_event", {kind="approval_cancelled",data={request_id=child_permission.request_id}},"native-controller")
   state.cancel_requested = false
   local root_permission = vim.deepcopy(permission)
@@ -2459,8 +2458,6 @@ T["agents_command_routes_without_queueing_a_prompt"] = function()
   local profiles = require("forge.views.harness.subagent_profiles")
   local routed = {}
   profiles.open = function(selected_state, _, profile) assert(selected_state == state) routed = { "edit", profile } end
-  controller.spawn_agent = function(profile, text, access) routed = { "spawn", profile, text, access } end
-  controller.open_spawn_picker = function(profile, access) routed = { "spawn_picker", profile, access } end
   controller.open_agent_picker = function() routed = { "agents" } end
   controller.select_agent = function(name) routed = { "select", name } end
   controller.configure = function(params)
@@ -2473,11 +2470,6 @@ T["agents_command_routes_without_queueing_a_prompt"] = function()
     { "/agents off", { "tools", false } },
     { "/agents edit", { "edit" } },
     { "/agents edit reviewer", { "edit", "reviewer" } },
-    { "/agents spawn reviewer Inspect parser", { "spawn", "reviewer", "Inspect parser" } },
-    { "/agents spawn --read worker Inspect parser", { "spawn", "worker", "Inspect parser", "read" } },
-    { "/agents spawn --write worker", { "spawn_picker", "worker", "write" } },
-    { "/agents spawn reviewer", { "spawn_picker", "reviewer" } },
-    { "/agents spawn", { "spawn_picker" } },
     { "/agents", { "agents" } },
     { "/agents main", { "select", "main" } },
   }) do
@@ -3413,6 +3405,192 @@ T["input_timeout"] = function()
   assert(timer:is_closing(), "picker timer leaked")
 end
 
+local function capability_settings()
+  require("forge").setup({ harness = { provider = "mock" } })
+  local client = mock_client.new()
+  local picker = require("forge.views.picker")
+  local rpc = require("forge.rpc")
+  client:respond(rpc.host_trace_status, { level = "none" })
+  client:respond(rpc.settings_get, { provider_features = {} })
+  client:respond(rpc.active.provider_model_list, {})
+  client:handle(rpc.background_settings, function(request)
+    request:reply({ revision = 0, settings = request.spec.params.defaults })
+  end)
+  client:defer(rpc.active.provider_capabilities_get)
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  local win = vim.api.nvim_get_current_win()
+  local scene = { session = { id = "orchard", provider = "mock" } }
+  function scene.open()
+    require("forge.views.harness.settings").open(scene, { window_list = { win }, control_win = win })
+    scene.buf = picker._state_for_test().buf
+  end
+  function scene.enter()
+    keymap.invoke("<S-Tab>", { buffer = scene.buf })
+    return client:take(rpc.active.provider_capabilities_get)
+  end
+  scene.open()
+  client:expect_no_request(rpc.active.provider_capabilities_get)
+  return scene
+end
+
+local function capability_report(label)
+  return {
+    provider = "mock", label = label, provider_version = "1.5", revision = 8, effective_revision = 2,
+    source = "binding", transport = "Orchard API",
+    notice = {}, capability = {
+      { id = "harvest", label = "Harvest", group = "Orchard", required = false, support = "unsupported",
+        implementation = "provider", application = "immediate", reason = "Out of season" },
+      { id = "sort", label = "Sort", group = "Orchard", required = false, implementation = "forge", method = "forge",
+        support = { limited = { restrictions = { "checkpoint_required" } } },
+        application = "settled", reason = "Sort apples by size" },
+    },
+  }
+end
+
+T["session capabilities explain restrictions without offering edits"] = function()
+  vim.o.columns = 54
+  local scene = capability_settings()
+  scene.enter():reply(capability_report("Cider"))
+  wait_until(function() return buffer.find_row(scene.buf, "Out of season") end, "missing capability detail")
+  assert(buffer.find_row(scene.buf, "Cider · 1.5"))
+  assert(buffer.find_row(scene.buf, "─ Unsupported"))
+  eq(keymap.find("<CR>", { buffer = scene.buf }), nil)
+  eq(keymap.find("<Space>", { buffer = scene.buf }), nil)
+  keymap.invoke("<Down>", { buffer = scene.buf })
+  assert(buffer.find_row(scene.buf, "◐ Limited"))
+  assert(buffer.text(scene.buf):gsub("%s+", " "):find("checkpoint required", 1, true))
+  eq(buffer.find_row(scene.buf, "Out of season"), nil)
+  keymap.invoke("<Tab>", { buffer = scene.buf })
+  assert(keymap.find("<CR>", { buffer = scene.buf }))
+end
+
+T["wide capabilities keep provider details beside the selected operation"] = function()
+  vim.o.columns = 160
+  local scene = capability_settings()
+  local report = capability_report("Bloom")
+  local sort = report.capability[2]
+  sort.method = "file_scan"
+  sort.reason = "Sort apples by size.\nReads the orchard index."
+  scene.enter():reply(report)
+  wait_until(function() return buffer.find_row(scene.buf, "Out of season") end, "missing details")
+  keymap.invoke("<Down>", { buffer = scene.buf })
+  local text = buffer.text(scene.buf)
+  assert(text:match("Sort +◐ Limited +│"))
+  for _, phrase in ipairs({ "File scan", "Sort apples by size", "Reads the orchard index",
+    "Forge reads local configuration", "checkpoint required" }) do
+    assert(text:find("│[^\n]*" .. phrase), phrase)
+  end
+  eq(buffer.find_row(scene.buf, "Out of season"), nil)
+end
+
+T["capability refresh follows the selected operation when rows move"] = function()
+  local scene = capability_settings()
+  scene.enter():reply(capability_report("Bloom"))
+  wait_until(function() return buffer.find_row(scene.buf, "Bloom") end, "missing capabilities")
+  keymap.invoke("<Down>", { buffer = scene.buf })
+  keymap.invoke("<Tab>", { buffer = scene.buf })
+  local updated = capability_report("Summer")
+  updated.capability[1], updated.capability[2] = updated.capability[2], updated.capability[1]
+  scene.enter():reply(updated)
+  wait_until(function() return buffer.find_row(scene.buf, "Summer") end, "missing updated capabilities")
+  assert(buffer.find_row(scene.buf, "Sort apples by size"))
+end
+
+T["long capability details can scroll without changing operations"] = MiniTest.new_set({
+  parametrize = { { 50 }, { 160 } },
+})
+T["long capability details can scroll without changing operations"]["scrolls to the end"] = function(columns)
+  vim.o.columns = columns
+  local scene = capability_settings()
+  local report = capability_report("Bloom")
+  local notes = {}
+  for index = 1, 60 do notes[index] = ("Stored fruit in bin %d requires cooling."):format(index) end
+  report.capability[1].reason = table.concat(notes, " ") .. " Endnote"
+  scene.enter():reply(report)
+  wait_until(function() return buffer.find_row(scene.buf, "Stored fruit") end, "missing long detail")
+  eq(buffer.find_row(scene.buf, "Endnote"), nil)
+  local previous
+  while previous ~= buffer.text(scene.buf) do
+    previous = buffer.text(scene.buf)
+    keymap.invoke("<PageDown>", { buffer = scene.buf })
+  end
+  assert(buffer.find_row(scene.buf, "Endnote"))
+  keymap.invoke("<Down>", { buffer = scene.buf })
+  assert(buffer.find_row(scene.buf, "Sort apples by size"))
+end
+
+T["standalone capabilities distinguish a workaround from unverified support"] = function()
+  local client = mock_client.new()
+  local report = capability_report("Bloom")
+  report.source = "registration"
+  report.capability[1].unavailable = "unverified"
+  local sort = report.capability[2]
+  sort.implementation, sort.support, sort.method = "provider", "supported", "file_scan"
+  sort.reason = "Uses the local index"
+  client:respond(require("forge.rpc").active.provider_capabilities_get, report)
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  local state = require("forge.session").new_harness_state()
+  state.session = { id = "orchard", provider = "mock" }
+  require("forge.views.harness.capability_picker").open({ control_win = vim.api.nvim_get_current_win() }, state)
+  local buf = picker._state_for_test().buf
+  wait_until(function() return buffer.find_row(buf, "─ Unverified") end, "unverified operation missing")
+  assert(buffer.find_row(buf, "Provider defaults"))
+  keymap.invoke("<Down>", { buffer = buf })
+  assert(buffer.find_row(buf, "◐ Workaround"))
+  assert(buffer.find_row(buf, "File scan"))
+  assert(buffer.find_row(buf, "Uses the local index"))
+end
+
+T["main tool isolation distinguishes provider enforcement, emulation and disabled isolation"] = function()
+  vim.o.columns = 160
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  for _, case in ipairs({
+    { method = "native", support = "supported", expected = "Native" },
+    { method = "forge", support = "supported", expected = "Forge emulation" },
+    { method = "forge", support = { limited = { restrictions = { "attributed_calls_only" } } },
+      expected = "◐ Limited" },
+    { support = "unsupported", unavailable = "disabled", expected = "─ Disabled" },
+  }) do
+    local client = mock_client.new()
+    local report = capability_report("Bloom")
+    report.capability = { {
+      id = "main_tool_isolation", label = "Main tool isolation", group = "Tool access",
+      implementation = "provider", method = case.method, support = case.support,
+      unavailable = case.unavailable, application = "immediate", reason = "Restrict tool access",
+    } }
+    client:respond(require("forge.rpc").active.provider_capabilities_get, report)
+    local state = require("forge.session").new_harness_state()
+    state.session = { id = "orchard", provider = "mock" }
+    require("forge.views.harness.capability_picker").open({ control_win = vim.api.nvim_get_current_win() }, state)
+    local buf = picker._state_for_test().buf
+    wait_until(function() return buffer.find_row(buf, case.expected) end, "missing " .. case.expected)
+    assert(buffer.find_row(buf, "Main tool isolation"))
+    if type(case.support) == "table" then
+      assert(buffer.text(buf):gsub("%s+", " "):find("only calls identified as child requests", 1, true))
+    end
+    picker.close(false)
+  end
+end
+
+T["a delayed capability reply cannot replace a new session's discovery error"] = function()
+  local errors = notify.capture({ notifications = true })
+  local scene = capability_settings()
+  local previous = scene.enter()
+  require("forge.views.picker").close(false)
+  scene.session = { id = "market", provider = "other" }
+  scene.open()
+  scene.enter():fail("Catalog unavailable")
+  previous:reply(capability_report("Orchard"))
+  local drained = false
+  vim.schedule(function() drained = true end)
+  wait_until(function() return drained end, "capability callbacks did not run")
+  assert(buffer.find_row(scene.buf, "Catalog unavailable"))
+  eq(buffer.find_row(scene.buf, "Orchard"), nil)
+  assert(vim.tbl_contains(errors:messages(), "Catalog unavailable"))
+end
+
 local function timeout_editor(id)
   vim.o.columns = 130
   require("forge").setup({ harness = { provider = "mock" } })
@@ -3445,6 +3623,7 @@ local function timeout_editor(id)
       for index, option in ipairs(page.option_list) do
         if option.id == id then
           assert(#option.fields == 1, "timeout uses separate amount and unit fields")
+          timeout.label = option.label
           current.state.page_index = page_index
           current.state.selected_index_by_page[page.id] = index
           picker.update(current.spec)
@@ -3532,11 +3711,12 @@ end
 
 T["tool_timeout_saves_independently_of_approval_timeout"] = function()
   local timeout = timeout_editor("tool_timeout")
-  assert(timeout.shown() == "10m", "tool and shell timeout did not default to ten minutes")
+  eq(timeout.label, "Execution timeout")
+  eq(timeout.shown(), "10m")
   timeout.press("<Up>")
   timeout.press("<CR>")
   assert(timeout.count == 1 and timeout.configured.tool_timeout.amount == 11 and timeout.configured.tool_timeout.unit == "m",
-    "tool and shell deadline was not saved through the timeout editor")
+    "execution deadline was not saved through the timeout editor")
   eq(timeout.configured.approval_timeout.amount, 10)
 end
 
@@ -5203,6 +5383,9 @@ T["agent inspection shows reported built-ins without saved edits or guessed enab
   eq(#(view.spec.action_list or {}), 0)
   keymap.invoke("<CR>", { buffer = view.buf })
   eq(picker.is_open("subagent-profiles"), true)
+  assert(buffer.find_row(view.buf, "Read only"))
+  assert(buffer.find_row(view.buf, "Back to agents"))
+  host:expect_no_request(rpc.agent_profile_save)
   picker.close(false)
   view = inspect(false, {})
   eq(buffer.find_row(view.buf, "Agent discovery is unavailable") ~= nil, true)
@@ -5211,49 +5394,215 @@ T["agent inspection shows reported built-ins without saved edits or guessed enab
   eq(buffer.find_row(view.buf, "The provider reported no agents") ~= nil, true)
 end
 
-T["agent completion separates inspected definitions from spawnable profiles"] = function()
+T["agent completion excludes manual assignment and hidden configuration"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   host:defer(rpc.agent_profile_get)
   local source = require("forge.views.harness.completion.command_source").new()
-  local function complete(line, reported)
-    local items
+  local items
+  local function complete(line)
     source:get_completions({ line = line, cursor = { 1, #line } }, function(reply) items = reply.items end)
-    local request = host:take(rpc.agent_profile_get)
-    eq(request.spec.params, reported and { reported = true } or {})
-    request:reply({
-      sources = { { name = "teller", enabled = false, description = "Count parcels" } },
-      document = { profiles = { sorter = { enabled = true, description = "Sort parcels" } } },
-    })
-    eq(#items, 1)
-    return items[1].label
   end
-  eq(complete("/agents edit ", true), "teller")
-  eq(complete("/agents spawn ", false), "sorter")
+  complete("/agents edit ")
+  local request = host:take(rpc.agent_profile_get)
+  eq(request.spec.params, { reported = true })
+  request:reply({ sources = { { name = "teller", enabled = false, description = "Count parcels" } } })
+  eq(items[1].label, "teller")
+  complete("/agents spawn ")
+  eq(items, {})
+  require("forge.session").harness.session = { provider = "antigravity", id = "other" }
+  complete("/agents edit ")
+  eq(items, {})
+  eq(#host.requests, 1)
+  eq(require("forge.views.harness.slash_command").parse("/agents spawn").kind, "invalid")
 end
 
-T["subagent_spawn_access"] = function()
+T["agent name completion discards a previous binding and omits ambiguous names"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:defer(rpc.agent_profile_get)
+  local source = require("forge.views.harness.completion.command_source").new()
+  local state = require("forge.session").harness
+  state.session = { id = "warehouse", provider = "mock" }
+  local line = "/agents edit "
+  local function complete(epoch)
+    state.runtime_epoch = epoch
+    local result = {}
+    source:get_completions({ line = line, cursor = { 1, #line } }, function(reply)
+      result.labels = vim.tbl_map(function(item) return item.label end, reply.items)
+    end)
+    return result, host:take(rpc.agent_profile_get)
+  end
+  local stale, old_request = complete("first")
+  local current, request = complete("second")
+  request:reply({ sources = { { name = "sorter" }, { name = "packer" }, { name = "sorter" } } })
+  old_request:reply({ sources = { { name = "courier" } } })
+  eq(stale.labels, {})
+  eq(current.labels, { "packer" })
+end
+
+local function agent_preferences(controls, initial, catalog_error, direct)
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
   local picker = require("forge.views.picker")
-  local spawn_picker = require("forge.views.harness.spawn_picker")
-  local control_win = vim.api.nvim_get_current_win()
-  local spawned
-  local options = {
-    host = { window_list = { control_win }, control_win = control_win },
-    profile = "worker",
-    document = { profiles = { worker = { enabled = true, description = "Implement a task" } }, default_profile = "worker" },
-    on_spawn = function(request) spawned = request end,
-  }
-  eq(spawn_picker.open(options), true)
-  local spec = picker._state_for_test().spec
-  local access = spec.page_list[1]
-  eq(access.id, "spawn-access")
-  eq(vim.tbl_map(function(option) return option.id end, access.option_list), { "inherit", "read", "write" })
-  spec.on_confirm({ option = access.option_list[2] })
-  local task = picker._state_for_test().spec
-  eq(task.page_list[1].id, "spawn-task")
-  task.on_confirm({ text = "Inspect the sources" })
-  eq(spawned, { profile = "worker", text = "Inspect the sources", access = "read" })
-  picker.close()
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  local source = vim.tbl_extend("force", { id = "orchard/scout", name = "scout", capabilities = controls,
+    defaults = { model = "atlas" }, overrides = {} }, initial or {})
+  local catalog = { capabilities = { discovery = true }, sources = { source } }
+  host:respond(rpc.agent_profile_get, catalog)
+  host:respond(rpc.provider_model_pin_list, {})
+  host:defer(rpc.agent_profile_save)
+  if catalog_error then
+    host:handle(rpc.active.provider_model_list, function(request) request:fail(catalog_error) end)
+  else
+    host:respond(rpc.active.provider_model_list, {
+      { id = "atlas", reasoning = { "low", "medium" }, description = "Map trails", vision = true },
+      { id = "pocket", reasoning = { "high" } },
+    })
+  end
+  local state = require("forge.session").new_harness_state()
+  state.session = { id = "orchard", provider = "mock" }
+  local window = vim.api.nvim_get_current_win()
+  require("forge.views.harness.subagent_profiles").open(state, { control_win = window, window_list = { window } })
+  local function press(key) keymap.invoke(key, { buffer = picker._state_for_test().buf }) end
+  press(controls.model and not direct and "<Tab>" or "<CR>")
+  return { buf = picker._state_for_test().buf, press = press, catalog = catalog, save = function() return host:take(rpc.agent_profile_save) end }
+end
+
+T["native agent effort follows the selected model and saves a single override"] = function()
+  local scene = agent_preferences({ effort = true })
+  scene.press("<CR>")
+  assert(buffer.find_row(scene.buf, "medium"))
+  eq(buffer.find_row(scene.buf, "high"), nil)
+  scene.press("<Down>")
+  scene.press("<CR>")
+  local save = scene.save()
+  eq(save.spec.params, { reported = true, id = "orchard/scout", field = "effort", value = "low" })
+  local source = scene.catalog.sources[1]
+  source.pending, source.overrides.effort = true, "low"
+  save:reply(scene.catalog)
+  assert(buffer.find_row(scene.buf, "Pending"))
+  scene.press("<CR>")
+  scene.press("<CR>")
+  scene.press("<CR>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "effort" })
+end
+
+T["native agent disable preserves false without exposing unsupported choices"] = function()
+  local scene = agent_preferences({ enablement = true })
+  eq(buffer.find_row(scene.buf, "Model"), nil)
+  eq(buffer.find_row(scene.buf, "Thinking"), nil)
+  scene.press("<CR>")
+  scene.press("<Down>")
+  scene.press("<Down>")
+  scene.press("<CR>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "enabled", value = false })
+end
+
+T["native agent models come from the session catalog"] = function()
+  local scene = agent_preferences({ model = true }, nil, nil, true)
+  assert(buffer.find_row(scene.buf, "atlas"))
+  assert(buffer.find_row(scene.buf, "pocket"))
+  assert(buffer.find_row(scene.buf, "Map trails"))
+  eq(buffer.find_row(scene.buf, "Reasoning"), nil)
+  scene.press("<Down>")
+  scene.press("<CR>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "model", value = "pocket" })
+end
+
+T["agent model picker saves reasoning together and returns to the agent"] = function()
+  local scene = agent_preferences({ model = true, effort = true }, nil, nil, true)
+  local picker = require("forge.views.picker")
+  local page = picker._state_for_test().spec.page_list[1]
+  eq(page.title, "Select Model")
+  eq(page.column_headers, { "Model", "Reasoning", "Vision", "Description" })
+  scene.press("<Right>")
+  scene.press("<CR>")
+  local save = scene.save()
+  eq(save.spec.params, { reported = true, id = "orchard/scout", field = "selection",
+    value = { model = "atlas", effort = "medium" } })
+  scene.catalog.sources[1].overrides = { model = "atlas", effort = "medium" }
+  save:reply(scene.catalog)
+  assert(picker.is_open("subagent-profiles"))
+  assert(buffer.find_row(picker._state_for_test().buf, "medium"))
+  scene.press("<BS>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "selection" })
+end
+
+T["leaving the agent model picker returns to availability without saving a model"] = function()
+  local scene = agent_preferences({ model = true, enablement = true }, { enabled = true }, nil, true)
+  scene.press("<Esc>")
+  local picker = require("forge.views.picker")
+  wait_until(function() return picker.is_open("subagent-profiles") end, "agent list did not reopen")
+  scene.press("<Space>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "enabled", value = false })
+end
+
+T["a failed catalog refresh still allows clearing a stale agent model"] = function()
+  local scene = agent_preferences({ model = true }, { overrides = { model = "retired" } }, "Catalog offline")
+  assert(buffer.find_row(scene.buf, "Catalog offline"))
+  scene.press("<CR>")
+  scene.press("<CR>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "model" })
+end
+
+T["agent model selectors must also be available to the session"] = function()
+  local scene = agent_preferences({ model = true, model_ids = { "pocket", "meadow" } }, nil, nil, true)
+  assert(buffer.find_row(scene.buf, "pocket"))
+  eq(buffer.find_row(scene.buf, "atlas"), nil)
+  eq(buffer.find_row(scene.buf, "meadow"), nil)
+end
+
+T["a saved agent model narrows thinking choices even without a source file"] = function()
+  local scene = agent_preferences({ model = true, effort = true }, {
+    path = vim.NIL, enabled = false, overrides = { model = "pocket" }, applied = { model = "atlas" }, pending = true,
+  })
+  assert(buffer.find_row(scene.buf, "Applied"))
+  scene.press("<Down>")
+  scene.press("<CR>")
+  assert(buffer.find_row(scene.buf, "high"))
+  eq(buffer.find_row(scene.buf, "medium"), nil)
+  scene.press("<Down>")
+  scene.press("<CR>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "effort", value = "high" })
+end
+
+T["a stale agent model allows resetting thinking without guessing a level"] = function()
+  local scene = agent_preferences({ model = true, effort = true }, {
+    overrides = { model = "retired", effort = "intensive" },
+  })
+  assert(buffer.find_row(scene.buf, "retired"))
+  scene.press("<Down>")
+  scene.press("<CR>")
+  assert(buffer.find_row(scene.buf, "Inherit provider default"))
+  eq(buffer.find_row(scene.buf, "medium"), nil)
+  scene.press("<CR>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "effort" })
+end
+
+T["resetting a saved model restores the role's thinking levels"] = function()
+  local scene = agent_preferences({ model = true, effort = true }, { overrides = { model = "pocket" } })
+  scene.press("<BS>")
+  local save = scene.save()
+  eq(save.spec.params, { reported = true, id = "orchard/scout", field = "model" })
+  scene.catalog.sources[1].overrides = {}
+  save:reply(scene.catalog)
+  scene.press("<Tab>")
+  scene.press("<Down>")
+  scene.press("<CR>")
+  assert(buffer.find_row(scene.buf, "medium"))
+  eq(buffer.find_row(scene.buf, "high"), nil)
+end
+
+T["pending availability distinguishes a disabled choice from the provider default"] = function()
+  local scene = agent_preferences({ enablement = true }, {
+    enabled = true, defaults = { enabled = true }, overrides = { enabled = false }, pending = true,
+  })
+  local row = buffer.line(scene.buf, assert(buffer.find_row(scene.buf, "Availability")))
+  assert(row:find("Enabled +Disabled"), row)
+  scene.press("<CR>")
+  scene.press("<CR>")
+  eq(scene.save().spec.params, { reported = true, id = "orchard/scout", field = "enabled" })
 end
 
 local function selected_tab(window)

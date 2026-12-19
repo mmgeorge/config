@@ -2009,7 +2009,7 @@ impl CheckSupervisor {
         Ok(())
     }
 
-    /// Load the configured tool budget before admitting or launching execution.
+    /// Capture the session's execution timeout before admitting or launching a check.
     fn execution_timeout(&self) -> Result<std::time::Duration> {
         Ok(crate::settings::SettingsStore::open(&self.data_root)?
             .get(&self.workspace.to_string_lossy(), &self.session_id, "")?
@@ -2295,7 +2295,6 @@ impl CheckSupervisor {
         let workspace = dunce::canonicalize(&run.workspace)?;
         let context = ExecutionContext {
             ticket: target.ticket,
-            deadline: deadline.instant(),
             executor: self.executor.as_ref(),
             adapter: AdapterContext {
                 workspace: &workspace,

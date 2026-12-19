@@ -1,6 +1,5 @@
 //! Keep the active command's typed stage and completion ownership together.
 
-use super::agent_command::{AgentCommandEvent, AgentCommandRun};
 use super::command::{Command, CommandFailure, ConfigurationChange, PermissionChange};
 use super::input_command::{InputCommandRun, PreparedInput};
 use super::native_command::{NativeCommandEvent, NativeCommandRun};
@@ -12,8 +11,6 @@ use super::transition::TurnStatus;
 
 /// Own exactly one caller command while its asynchronous stages progress.
 pub(super) enum ActiveCommand {
-    /// Child commands retain their finite coordinator operation independently of its response waiters.
-    Agent(Box<AgentCommandRun>),
     /// Rollback retains native collection and detached filesystem work.
     Rollback(Box<RollbackRun>),
     /// Task control retains collection, atomic mutation, and journaled input scheduling.
@@ -42,7 +39,6 @@ impl ActiveCommand {
             Self::NativeCommand(run) => run.authorizes_foreground(work),
             Self::Task(_)
             | Self::Rollback(_)
-            | Self::Agent(_)
             | Self::Input(_)
             | Self::Configuration(_) => false,
         }
@@ -53,7 +49,7 @@ impl ActiveCommand {
             Self::Task(run) => run.take_collection_signal(),
             Self::NativeCommand(run) => run.take_collection_signal(),
             Self::Rollback(run) => run.take_collection_signal(),
-            Self::Agent(_) | Self::Input(_) | Self::Configuration(_) => None,
+            Self::Input(_) | Self::Configuration(_) => None,
         }
     }
     /// Close new invocation tools only for stages that require execution quiescence.
@@ -62,15 +58,14 @@ impl ActiveCommand {
             Self::Rollback(run) => run.closes_tool_admission(),
             Self::NativeCommand(run) => run.closes_tool_admission(),
             Self::Task(run) => run.closes_tool_admission(),
-            Self::Agent(_) | Self::Input(_) | Self::Configuration(_) => false,
+            Self::Input(_) | Self::Configuration(_) => false,
         }
     }
     /// Report whether this command is a compaction whose attempt has yet to start.
     pub(super) fn compaction_waiting(&self) -> bool {
         match self {
             Self::NativeCommand(run) => run.compaction_waiting(),
-            Self::Agent(_)
-            | Self::Rollback(_)
+            Self::Rollback(_)
             | Self::Task(_)
             | Self::Input(_)
             | Self::Configuration(_) => false,
@@ -80,7 +75,6 @@ impl ActiveCommand {
     /// Install the domain stage after the command's active revision commits.
     pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
         match &command.record.request.command {
-            Command::Agent(_) => Self::Agent(Box::new(AgentCommandRun::start(command, services))),
             Command::Rollback(_) => Self::Rollback(Box::new(RollbackRun::start(command, services))),
             Command::Task(_) | Command::ContinueWorkflow(_) => {
                 Self::Task(Box::new(TaskCommandRun::start(command, services)))
@@ -108,7 +102,6 @@ impl ActiveCommand {
     /// Get the current command's resolver owner for idempotent observer attachment.
     pub(super) fn queued_mut(&mut self) -> &mut QueuedCommand {
         match self {
-            Self::Agent(run) => &mut run.command,
             Self::Rollback(run) => &mut run.command,
             Self::Task(run) => &mut run.command,
             Self::Input(run) => &mut run.command,
@@ -141,8 +134,7 @@ impl ActiveCommand {
     ) {
         match self {
             Self::Task(run) => run.observe_dispatch(work, confirmation),
-            Self::Agent(_)
-            | Self::Rollback(_)
+            Self::Rollback(_)
             | Self::Input(_)
             | Self::Configuration(_)
             | Self::NativeCommand(_) => {}
@@ -154,7 +146,7 @@ impl ActiveCommand {
         match self {
             Self::Task(run) => run.dispatch_lost(work),
             Self::NativeCommand(run) => run.dispatch_lost(work),
-            Self::Agent(_) | Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
+            Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
         }
     }
 
@@ -163,7 +155,7 @@ impl ActiveCommand {
         match self {
             Self::Task(run) => run.dispatch_refused(work, cause),
             Self::NativeCommand(run) => run.dispatch_lost(work),
-            Self::Agent(_) | Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
+            Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
         }
     }
 
@@ -176,7 +168,6 @@ impl ActiveCommand {
         steering_active: bool,
     ) -> CommandEvent {
         match self {
-            Self::Agent(run) => CommandEvent::Agent(run.next().await),
             Self::Rollback(run) => CommandEvent::Rollback(run.next(collection.clone()).await),
             Self::Task(run) => CommandEvent::Task(run.next(collection.clone(), delivery).await),
             Self::Input(run) => CommandEvent::Input(run.next().await),
@@ -202,8 +193,6 @@ impl ActiveCommand {
 
 /// Route an identified asynchronous result back to the matching active command stage.
 pub(super) enum CommandEvent {
-    /// Child coordinator completion or its nonterminal observation deadline.
-    Agent(AgentCommandEvent),
     /// Rollback collection or detached file work produced one retained fact.
     Rollback(RollbackEvent),
     /// Task control has a correlated collection, commit, or input scheduling fact.

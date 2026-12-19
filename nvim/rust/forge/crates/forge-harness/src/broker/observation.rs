@@ -114,6 +114,7 @@ impl InputReadiness {
 
 /// Shares durable queries and published transient state without acquiring the execution owner.
 pub(crate) struct BrokerObserver {
+    pub(super) saved_children: Vec<super::ObservedTimeline>,
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     pub(super) presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     pub(crate) input: Arc<crate::input::SessionInputQueue>,
@@ -142,7 +143,6 @@ pub(crate) struct BrokerObserver {
     pub(crate) plan_file: Arc<PlanFileStore>,
     pub(super) permission_coordinator: Arc<PermissionCoordinator>,
     pub(super) permission_store: Arc<RwLock<PermissionStore>>,
-    pub(super) agent_coordinator: Arc<crate::agent::AgentCoordinator>,
     pub(super) check_runner: Arc<crate::checks::CheckSupervisor>,
 }
 
@@ -554,9 +554,7 @@ impl BrokerObserver {
     pub(super) fn agent_snapshot(&self, broker: &HarnessBroker) -> Result<AgentSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
         let run = broker.agent_registry.list();
-        let summary = broker
-            .agent_exchange_catalog
-            .summaries(&run, &broker.child_exchange_runtime_by_agent);
+        let summary = broker.saved_agent_summary.clone();
         let mut projection = self
             .opening_projection
             .write()
@@ -569,6 +567,8 @@ impl BrokerObserver {
             projection.agent_summary.clone_from(&summary);
         }
         Ok(AgentSnapshot {
+            observed: self.saved_children.iter().cloned()
+                .chain(broker.observed_children.timelines()).collect(),
             revision,
             runtime_epoch: self.runtime_epoch.clone(),
             summary,
@@ -633,12 +633,8 @@ impl BrokerObserver {
             broker.session_view()?
         };
         let agents = broker.agent_registry.list();
-        let summary = (broker.session.id == self.session_id).then(|| {
-            broker
-                .agent_exchange_catalog
-                .summaries(&agents, &broker.child_exchange_runtime_by_agent)
-        });
-        let result = self.build(
+        let summary = (broker.session.id == self.session_id).then(|| broker.saved_agent_summary.clone());
+        let mut result = self.build(
             &broker.store,
             &session,
             &metadata,
@@ -648,6 +644,11 @@ impl BrokerObserver {
             source,
         )?;
         if broker.session.id == self.session_id {
+            // Opening and resident snapshots omit transcript bodies but must
+            // preserve the same navigable destinations as an agent update.
+            if result.agent.observed.len() == self.saved_children.len() {
+                result.agent.observed.extend(broker.observed_children.timelines());
+            }
             let mut published = self
                 .metadata
                 .write()
@@ -895,7 +896,6 @@ impl BrokerObserver {
                 exchange,
             )
         };
-        let running_children = self.agent_coordinator.visible_active_count();
         let waiting = if matches!(
             status,
             crate::session::state_machine::SessionPhase::Idle
@@ -904,7 +904,6 @@ impl BrokerObserver {
             .filter(|exchange| exchange.is_waiting() && !exchange.cancellation_requested)
         {
             super::continuation_policy::outstanding_deliverables(
-                &self.agent_coordinator,
                 &self.check_runner,
                 &self.pending,
                 &exchange.id,
@@ -912,18 +911,10 @@ impl BrokerObserver {
         } else {
             false
         };
-        if waiting
-            || (status == crate::session::state_machine::SessionPhase::Idle
-                && running_children > 0
-                && !status_exchange.is_some_and(|exchange| {
-                    exchange.is_finished() && exchange.cancellation_requested
-                }))
-        {
+        if waiting {
             status =
                 crate::session::state_machine::SessionPhase::working_between_turns(status_exchange);
         }
-        // Children that still run keep the session from reading Paused, as in the live status,
-        // which also applies the pause after it names the running agents.
         if task
             .as_ref()
             .is_some_and(|task| task.status() == crate::task::TaskStatus::Paused)
@@ -1022,6 +1013,15 @@ impl BrokerObserver {
             }
         }
         let checks_running = active_check_run.is_some();
+        let observed_agents = if source_session.id == self.session_id
+            && (include_timeline || matches!(source, SnapshotSource::ClientState))
+        {
+            self.presentation.lock()
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                .observed_children()
+        } else {
+            Vec::new()
+        };
         let timeline = if include_timeline {
             {
                 // Indexed history pages project checks outside the exchanges retained here.
@@ -1048,6 +1048,14 @@ impl BrokerObserver {
                 plan_file: &self.plan_file,
             })?;
             let mut timeline = TimelineProjector::with_history(timeline, check_history, &retired)?;
+            for agent in &observed_agents {
+                if let Some(entry) = timeline.iter_mut().find(|entry| {
+                    matches!(entry, TimelineEntry::Exchange { exchange, .. }
+                        if exchange.id == agent.parent_scope().exchange_id.as_str())
+                }) {
+                    entry.attach_observed(agent);
+                }
+            }
             let agents = crate::timeline::running_agents(&timeline, status_thoughts);
             timeline.push(TimelineEntry::Status {
                 checks,
@@ -1117,8 +1125,8 @@ impl BrokerObserver {
             ask_model,
             access_preference: access_preference.unwrap_or_else(|| session.access.clone()),
             access_abbreviation: session.access.abbreviation().into(),
-            subagent_tools: self.agent_coordinator.enabled(),
-            subagent_limit: self.agent_coordinator.subagent_limit(),
+            subagent_tools: settings.subagent_tools.unwrap_or(false)
+                && metadata.capability.integration.native_delegation,
             lsp_tools: self.lsp.enabled(&source_session.id),
             session_tools: settings.session_tools.unwrap_or(true),
             status_thoughts,
@@ -1158,13 +1166,16 @@ impl BrokerObserver {
             active_wait,
             prompt_recall,
             agent: AgentSnapshot {
+                observed: self.saved_children.iter()
+                    .filter(|_| source_session.id == self.session_id)
+                    .cloned().chain(observed_agents.iter().map(super::ObservedTimeline::from)).collect(),
                 revision,
                 runtime_epoch: self.runtime_epoch.clone(),
                 summary: agent_summary,
                 run: agent_run_list,
             },
             approval,
-            observed_agents: Vec::new(),
+            observed_agents,
         })
     }
 

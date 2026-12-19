@@ -34,6 +34,73 @@ fn catalog_defaults_and_aliases_resolve_to_selectable_adapters() {
     }
 }
 
+/// Reading capabilities before a session must require no handshake or fallback binding.
+#[test]
+fn capability_queries_are_local_and_reject_foreign_bindings() {
+    use forge_provider_api::capability::{
+        CapabilityId, CapabilityMethod, CapabilitySource, Support, UnavailableReason,
+    };
+    use std::task::{Context, Poll, Waker};
+
+    let root = tempfile::tempdir().unwrap();
+    let foreign = forge_provider_api::BindingId::new("unopened").unwrap();
+    let mut context = Context::from_waker(Waker::noop());
+    for entry in catalog().descriptors() {
+        let owner = catalog()
+            .create(launch(&entry), root.path().to_owned())
+            .unwrap();
+        let adapter = owner.adapter();
+        let Poll::Ready(Ok(report)) = adapter.capabilities(None).as_mut().poll(&mut context) else {
+            panic!("{} requires asynchronous discovery", entry.id.as_str());
+        };
+        assert_eq!(report.provider, entry.id);
+        assert_eq!(report.source, CapabilitySource::Registration);
+        if entry.selectable {
+            let isolation = report.capability.iter()
+                .find(|row| row.id == CapabilityId::MainToolIsolation)
+                .expect("every provider reports Main tool isolation");
+            assert!(entry.capability.integration.native_delegation);
+            match entry.id.as_str() {
+                "antigravity" => {
+                    assert_eq!(isolation.support, Support::Unsupported);
+                    assert_eq!(isolation.unavailable, Some(UnavailableReason::Disabled));
+                }
+                "copilot" => {
+                    assert_eq!(isolation.method, CapabilityMethod::Forge);
+                    assert!(matches!(isolation.support, Support::Limited { .. }));
+                }
+                "claude" | "codex" => {
+                    assert_eq!(isolation.method, CapabilityMethod::Forge);
+                    assert_eq!(isolation.support, Support::Supported);
+                }
+                _ => panic!("missing isolation contract for {}", entry.id.as_str()),
+            }
+            assert!(isolation.explanation.as_ref().is_some_and(|text| !text.is_empty()));
+            // Registration has no active session toggle.
+            assert!(!report.supports(CapabilityId::NativeSpawn));
+            assert!(report.capability.iter().any(|row| {
+                row.id == CapabilityId::NativeSpawn
+                    && row.unavailable.is_some()
+                    && row.explanation.as_ref().is_some_and(|text| !text.is_empty())
+            }));
+        }
+        let ids = report
+            .capability
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), report.capability.len());
+        assert!(report.support(CapabilityId::ChildToolExclusion).is_some());
+        assert!(matches!(
+            adapter
+                .capabilities(Some(&foreign))
+                .as_mut()
+                .poll(&mut context),
+            Poll::Ready(Err(_))
+        ));
+    }
+}
+
 /// A linked worktree's .git file bounds discovery even when a parent also holds config.
 #[test]
 fn native_sources_stop_at_the_worktree_and_keep_nearest_project_settings_last() {

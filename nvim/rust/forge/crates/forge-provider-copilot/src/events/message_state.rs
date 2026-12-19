@@ -74,6 +74,14 @@ pub struct CopilotMessageStore {
 }
 
 impl CopilotMessageStore {
+    /// Do not classify a historical preamble as the final reply after later live text.
+    pub(super) fn can_recover(&self, thread: &str, id: &str, phase: CopilotPhaseMetadata) -> bool {
+        self.message.get(&(thread.into(), id.into())).is_some_and(|message| {
+            message.published && !message.completed && message.order + 1 == self.message.len()
+                && message.phase.clone().reconcile(phase).is_ok()
+        })
+    }
+
     pub fn has_unfinished_text(&self, thread: Option<&str>) -> bool {
         self.message.iter().any(|((owner, _), message)| {
             thread == Some(owner.as_str()) && message.published && !message.completed

@@ -287,7 +287,7 @@ impl SessionExecutionRegistry {
             .map_err(|_| protocol("execution registry poisoned"))?
             .remove(owner);
         if let Some(slot) = removed {
-            slot.observer.retire_background().await?;
+            slot.observer.retire()?;
         }
         Ok(())
     }
@@ -338,7 +338,7 @@ impl SessionExecutionRegistry {
                     _ => return Err(error),
                 }
             }
-            slot.observer.retire_background().await?;
+            slot.observer.retire()?;
             self.owners
                 .lock()
                 .map_err(|_| protocol("execution registry poisoned"))?
@@ -365,7 +365,7 @@ impl SessionExecutionRegistry {
             if !old.observer.ready_for_replacement()? {
                 return Err(protocol("old execution observations have not been consumed").into());
             }
-            old.observer.retire_background().await?;
+            old.observer.retire()?;
             let observer = Arc::new(super::SessionObservationInbox::default());
             self.owners
                 .lock()
@@ -383,7 +383,7 @@ impl SessionExecutionRegistry {
         if !old.observer.ready_for_replacement()? {
             return Err(protocol("old execution observations have not been consumed").into());
         }
-        old.observer.retire_background().await?;
+        old.observer.retire()?;
         self.provider.session_close_owner(&owner).await?;
         let observer = Arc::new(super::SessionObservationInbox::default());
         let engine = Arc::new(
@@ -447,7 +447,7 @@ impl SessionExecutionRegistry {
             {
                 failures.push(error);
             }
-            if let Err(error) = owner.observer.retire_background().await {
+            if let Err(error) = owner.observer.retire() {
                 failures.push(error);
             }
         }
@@ -1199,22 +1199,11 @@ enum Command {
         result: Result<Option<forge_provider_api::CoveredInput>, ProviderError>,
         reply: CancellationReply,
     },
-    SteerCurrent {
-        input: crate::provider::SteeringInput,
-        submission: Option<SubmissionId>,
-        authority: Option<crate::tools::TaskAuthority>,
-        reply: oneshot::Sender<Result<(), ProviderError>>,
-    },
     Steer {
         scope: InvocationScope,
         input: crate::provider::SteeringInput,
         submission: Option<SubmissionId>,
         publication: Option<Arc<tokio::sync::Notify>>,
-        authority: Option<crate::tools::TaskAuthority>,
-        reply: oneshot::Sender<Result<(), ProviderError>>,
-    },
-    ObserveSession {
-        sink: HarnessEventSink,
         reply: oneshot::Sender<Result<(), ProviderError>>,
     },
     Execute {
@@ -1250,7 +1239,7 @@ enum Delivery {
     Event {
         sink: HarnessEventSink,
         event: Box<OwnerObservation>,
-        fallback: Option<SessionObserver>,
+        fallback: Arc<super::SessionObservationInbox>,
     },
     Complete {
         reply: oneshot::Sender<Result<NativeReady, ProviderError>>,
@@ -1417,50 +1406,6 @@ enum CancellationKind {
     Native,
 }
 
-#[derive(Clone)]
-enum SessionObserver {
-    Inbox(Arc<super::SessionObservationInbox>),
-    Stream(Box<HarnessEventSink>),
-}
-
-impl SessionObserver {
-    /// Preserve an invocation event when its result observer has been dropped.
-    async fn retain(&self, event: OwnerObservation) -> Result<(), ProviderError> {
-        match self {
-            Self::Inbox(inbox) => inbox.push_observation(event),
-            Self::Stream(sink) => {
-                sink.bind_scope(event.scope())?
-                    .send_observation(event)
-                    .await?;
-                Ok(())
-            }
-        }
-    }
-
-    fn close(&self, reason: Option<OwnerCloseReason>) {
-        if let Self::Inbox(inbox) = self {
-            if let Some(reason) = reason {
-                inbox.close_collected(reason);
-            } else {
-                inbox.close();
-            }
-        }
-    }
-
-    fn diagnostic(&self, event: HarnessEvent) {
-        match self {
-            Self::Inbox(inbox) => {
-                let _ = inbox.push(event);
-            }
-            Self::Stream(sink) => {
-                if let Ok(scoped) = sink.bind_scope(event.scope().clone()) {
-                    let _ = scoped.send(event);
-                }
-            }
-        }
-    }
-}
-
 enum FailureOrigin {
     Observation,
     Error(ProviderError),
@@ -1500,7 +1445,7 @@ struct Driver {
     /// refusal record names the event even when the refusal surfaces from the receive loop.
     cleanup_failure: Option<Arc<forge_provider_api::error::ObservationCleanup>>,
     retiring: Option<OwnerCloseReason>,
-    idle: SessionObserver,
+    idle: Arc<super::SessionObservationInbox>,
     activity: Arc<Mutex<Option<InvocationScope>>>,
     admitted: AdmittedInvocationMap,
     attempts: HashMap<InvocationScope, AttemptControl>,
@@ -1734,7 +1679,7 @@ impl SessionExecution {
             pending_cleanup_failures: Vec::new(),
             cleanup_failure: None,
             retiring: None,
-            idle: SessionObserver::Inbox(observer.clone()),
+            idle: observer.clone(),
             activity: activity.clone(),
             admitted: admitted.clone(),
             attempts: HashMap::new(),
@@ -2018,9 +1963,11 @@ impl SessionExecution {
                     reply.complete_with_withdrawal(result);
                 }
             }
-            driver.idle.close(
-                (!driver.failed).then_some(driver.retiring.unwrap_or(OwnerCloseReason::Shutdown)),
-            );
+            if driver.failed {
+                driver.idle.close();
+            } else {
+                driver.idle.close_collected(driver.retiring.unwrap_or(OwnerCloseReason::Shutdown));
+            }
             if let Ok(mut activity) = driver.activity.lock() {
                 *activity = None;
             }
@@ -2048,11 +1995,6 @@ impl SessionExecution {
             activity,
             admitted,
         })
-    }
-
-    /// Close new actor admission while retaining existing invocations and their settlement delivery.
-    pub(crate) fn close_admission(&self) {
-        self.healthy.store(false, Ordering::Release);
     }
 
     /// Mark the native stream closure as intentional before shutting its provider down.
@@ -2153,68 +2095,6 @@ impl SessionExecution {
         }
     }
 
-    /// Share one ordered owner channel between active invocation and idle observation.
-    pub(crate) async fn session_observer(
-        &self,
-    ) -> Result<
-        (
-            HarnessEventSink,
-            crate::provider::events::HarnessEventStream,
-        ),
-        ProviderError,
-    > {
-        let (sink, stream) =
-            crate::provider::events::channel(crate::provider::EventScope::Binding {
-                thread_id: forge_provider_api::ThreadId::from(self.owner.clone()),
-            });
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(Command::ObserveSession {
-                sink: sink.clone(),
-                reply,
-            })
-            .await
-            .map_err(|_| protocol("execution owner is no longer available"))?;
-        response
-            .await
-            .map_err(|_| protocol("execution observation registration ended"))??;
-        Ok((sink, stream))
-    }
-
-    /// Resolve an owner-targeted control against the engine's latest retained invocation.
-    pub(crate) async fn steer_current(
-        &self,
-        input: crate::provider::SteeringInput,
-    ) -> Result<(), ProviderError> {
-        self.steer_current_authorized(input, None).await
-    }
-
-    /// Transfer callback authority to the native owner for checked control admission.
-    pub(crate) async fn steer_current_authorized(
-        &self,
-        input: crate::provider::SteeringInput,
-        authority: Option<crate::tools::TaskAuthority>,
-    ) -> Result<(), ProviderError> {
-        let submission = input
-            .submission()
-            .map(|receipt| SubmissionId::try_from(receipt.id().to_owned()))
-            .transpose()
-            .map_err(|error| protocol(&error.to_string()))?;
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(Command::SteerCurrent {
-                input,
-                submission,
-                authority,
-                reply,
-            })
-            .await
-            .map_err(|_| protocol("execution owner is no longer available"))?;
-        response
-            .await
-            .map_err(|_| protocol("execution owner closed before steering acknowledgment"))?
-    }
-
     /// Register a control on the original invocation before dispatching its native operation.
     pub(crate) async fn steer(
         &self,
@@ -2237,7 +2117,6 @@ impl SessionExecution {
                 input,
                 submission,
                 publication,
-                authority: None,
                 reply,
             })
             .await
@@ -2245,27 +2124,6 @@ impl SessionExecution {
         response
             .await
             .map_err(|_| protocol("execution owner closed before steering acknowledgment"))?
-    }
-
-    /// Await native readiness and explicitly commit each attempt for one-shot callers.
-    pub(crate) async fn run_once(
-        &self,
-        request: ProviderRequest,
-        sink: HarnessEventSink,
-        store: &Arc<crate::provider::submission::SubmissionStore>,
-    ) -> Result<ProviderCompletion, ProviderError> {
-        let scope = sink.invocation_scope()?.clone();
-        let mut ready = self.run_until_ready(request, sink, store).await?;
-        loop {
-            match ready.ticket.commit().await {
-                Ok(()) => return ready.outcome,
-                Err(SettlementError::Stale) => ready = self.wait_ready(scope.clone()).await?,
-                Err(SettlementError::Unavailable) => {
-                    return Err(protocol("execution owner closed before settlement"));
-                }
-                Err(SettlementError::Provider(error)) => return Err(error),
-            }
-        }
     }
 
     /// Admit an attempt and return its native-ready preview without releasing host ownership.
@@ -2764,12 +2622,7 @@ impl Driver {
             );
         }
         self.failed = true;
-        match &self.idle {
-            SessionObserver::Inbox(inbox) => inbox.fail(failure),
-            SessionObserver::Stream(sink) => sink.fail(
-                crate::provider::events::EventDeliveryError::Observation(failure),
-            ),
-        }
+        self.idle.fail(failure);
     }
     /// Retain a task or delivery failure as the origin of sticky observation loss.
     fn fail_operation(
@@ -2790,17 +2643,14 @@ impl Driver {
         self.healthy.store(false, Ordering::Release);
         let provider = self.provider.clone();
         let owner = self.owner.clone();
-        let observer = match &self.idle {
-            SessionObserver::Inbox(inbox) => Some(inbox.clone()),
-            SessionObserver::Stream(_) => None,
-        };
+        let observer = self.idle.clone();
         self.cleanup.spawn(async move {
             use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
             let collection = provider
                 .session_close_owner(&owner)
                 .await
                 .and_then(|binding| {
-                    if let (Some(observer), Some(binding)) = (&observer, binding) {
+                    if let Some(binding) = binding {
                         observer.record_retired_binding(binding)?;
                     }
                     Ok(())
@@ -3169,31 +3019,11 @@ impl Driver {
                 }
                 reply.complete_with_withdrawal(result);
             }
-            Command::SteerCurrent {
-                input,
-                submission,
-                authority,
-                reply,
-            } => {
-                let Some(scope) = self.state.latest_scope().cloned() else {
-                    let _ = reply.send(Err(not_admitted()));
-                    return;
-                };
-                self.command(Command::Steer {
-                    scope,
-                    input,
-                    submission,
-                    publication: None,
-                    authority,
-                    reply,
-                });
-            }
             Command::Steer {
                 scope,
                 input,
                 submission,
                 publication,
-                authority,
                 reply,
             } => {
                 if self.failed
@@ -3206,21 +3036,11 @@ impl Driver {
                     let _ = reply.send(Err(not_admitted()));
                     return;
                 }
-                if self
-                    .state
-                    .active_scope()
-                    .is_some_and(|active| active != &scope)
-                {
-                    let _ = reply.send(Err(not_admitted()));
-                    return;
-                }
                 let mut reply = Some(reply);
-                let dispatch_authority = authority.clone();
-                let dispatch = || -> Result<(), ProviderError> {
+                let admitted = (|| -> Result<(), ProviderError> {
                     let invocation = self
                         .invocations
                         .get_mut(&scope.turn_id)
-                        .or_else(|| self.committed_invocations.get_mut(&scope.turn_id))
                         .ok_or_else(|| protocol("steering has no retained host authority"))?;
                     let revision = invocation
                         .revision
@@ -3264,27 +3084,7 @@ impl Driver {
                                         ProviderError::PreparationFailed(Box::new(error))
                                     })?;
                             }
-                            if let Some(authority) = &dispatch_authority {
-                                authority.validate_scope().map_err(|error| {
-                                    ProviderError::PreparationFailed(Box::new(
-                                        crate::provider::lifecycle_error::classify(
-                                            forge_provider_api::ProviderOperation::TurnStart,
-                                            error,
-                                        ),
-                                    ))
-                                })?;
-                            }
-                            let result = provider
-                                .turn_steer(&scope.owner(), scope.clone(), input, publication)
-                                .await;
-                            if dispatch_authority
-                                .as_ref()
-                                .is_some_and(|authority| authority.validate_scope().is_err())
-                                && !matches!(&result, Err(ProviderError::NotConsumed))
-                            {
-                                return Err(ProviderError::MutationUnconfirmed);
-                            }
-                            result
+                            provider.turn_steer(&scope.owner(), scope.clone(), input, publication).await
                         }
                         .await;
                         SubmissionOutcome {
@@ -3297,47 +3097,12 @@ impl Driver {
                         }
                     });
                     Ok(())
-                };
-                let admitted = match authority {
-                    Some(authority) => authority.commit_control(dispatch),
-                    None => dispatch(),
-                };
+                })();
                 if let Err(error) = admitted
                     && let Some(reply) = reply
                 {
                     let _ = reply.send(Err(ProviderError::PreparationFailed(Box::new(error))));
                 }
-            }
-            Command::ObserveSession { sink, reply } => {
-                if self.failed || matches!(self.idle, SessionObserver::Stream(_)) {
-                    let _ = reply.send(Err(protocol(
-                        "session observer is already attached or closed",
-                    )));
-                    return;
-                }
-                let pending = match &self.idle {
-                    SessionObserver::Inbox(inbox) => match inbox.drain() {
-                        Ok(events) => events,
-                        Err(error) => {
-                            let _ = reply.send(Err(error));
-                            return;
-                        }
-                    },
-                    SessionObserver::Stream(_) => unreachable!("stream observer rejected above"),
-                };
-                self.idle = SessionObserver::Stream(Box::new(sink));
-                for event in pending {
-                    self.idle_observation(event);
-                }
-                if self.failed {
-                    let _ = reply.send(Err(ProviderError::Observation(
-                        self.first_failure
-                            .clone()
-                            .unwrap_or(ObservationFailure::Disconnected),
-                    )));
-                    return;
-                }
-                let _ = reply.send(Ok(()));
             }
             Command::Execute {
                 request,
@@ -4148,7 +3913,7 @@ impl Driver {
         if !self.enqueue(Delivery::Event {
             sink: output,
             event: Box::new(OwnerObservation::Event(event)),
-            fallback: Some(self.idle.clone()),
+            fallback: self.idle.clone(),
         }) {
             self.fail_observation(ObservationFailure::Disconnected);
             return;
@@ -4243,7 +4008,7 @@ impl Driver {
             if !self.enqueue(Delivery::Event {
                 sink,
                 event: Box::new(observation),
-                fallback: Some(self.idle.clone()),
+                fallback: self.idle.clone(),
             }) {
                 self.fail_observation(ObservationFailure::Disconnected);
             }
@@ -4259,59 +4024,11 @@ impl Driver {
 
     /// Preserve acceptance and activity ordering when foreground delivery has retired.
     fn idle_observation(&mut self, observation: OwnerObservation) {
-        match self.idle.clone() {
-            SessionObserver::Inbox(inbox) => {
-                if !self.enqueue(Delivery::Inbox {
-                    inbox,
-                    event: observation,
-                }) {
-                    self.fail_observation(ObservationFailure::Disconnected);
-                }
-            }
-            SessionObserver::Stream(idle) => {
-                let scope = observation.scope();
-                let bound = if scope.owner() == self.owner {
-                    idle.bind_scope(scope)
-                } else {
-                    match &observation {
-                        OwnerObservation::Event(HarnessEvent::Native { .. }) => {
-                            idle.registered_native_sink(&scope)
-                        }
-                        OwnerObservation::Event(HarnessEvent::Host { .. })
-                        | OwnerObservation::HostFileChange { .. } => match scope
-                            .invocation()
-                            .ok_or_else(|| {
-                                protocol("host child observation has no original invocation")
-                            })
-                            .and_then(|scope| self.provider.observed_scope(scope))
-                        {
-                            Ok(association) => idle.registered_observed_sink(&association),
-                            Err(_) => {
-                                self.fail_observation(ObservationFailure::ownership_conflict());
-                                return;
-                            }
-                        },
-                        OwnerObservation::InputAcceptance { .. } => {
-                            self.fail_observation(ObservationFailure::ownership_conflict());
-                            return;
-                        }
-                    }
-                };
-                let sink = match bound {
-                    Ok(sink) => sink,
-                    Err(error) => {
-                        self.fail_with_source("provider observation binding failed", error);
-                        return;
-                    }
-                };
-                if !self.enqueue(Delivery::Event {
-                    sink,
-                    event: Box::new(observation),
-                    fallback: None,
-                }) {
-                    self.fail_observation(ObservationFailure::Disconnected);
-                }
-            }
+        if !self.enqueue(Delivery::Inbox {
+            inbox: self.idle.clone(),
+            event: observation,
+        }) {
+            self.fail_observation(ObservationFailure::Disconnected);
         }
     }
 
@@ -4599,23 +4316,14 @@ impl Driver {
                 self.failed = true;
                 self.first_failure
                     .get_or_insert(ObservationFailure::LifecycleUnavailable);
-                match &self.idle {
-                    SessionObserver::Inbox(inbox) => inbox.fail(
-                        self.first_failure
-                            .clone()
-                            .expect("failed retirement records its cause"),
-                    ),
-                    SessionObserver::Stream(sink) => {
-                        sink.fail(crate::provider::events::EventDeliveryError::Observation(
-                            self.first_failure
-                                .clone()
-                                .expect("failed retirement records its cause"),
-                        ))
-                    }
-                }
+                self.idle.fail(
+                    self.first_failure
+                        .clone()
+                        .expect("failed retirement records its cause"),
+                );
             }
             self.cleanup_failure = Some(report.clone());
-            self.idle.diagnostic(HarnessEvent::Host {
+            let _ = self.idle.push(HarnessEvent::Host {
                 scope: crate::provider::EventScope::Binding {
                     thread_id: forge_provider_api::ThreadId::from(self.owner.clone()),
                 },
@@ -4725,16 +4433,13 @@ impl Driver {
             FailureOrigin::Observation => None,
             FailureOrigin::Error(error) => Some(error.clone()),
         };
-        let observer = match &self.idle {
-            SessionObserver::Inbox(inbox) => Some(inbox.clone()),
-            SessionObserver::Stream(_) => None,
-        };
+        let observer = self.idle.clone();
         self.cleanup.spawn(async move {
             let report = collect_failed_execution(
                 provider.as_ref(),
                 &owner,
                 observation,
-                observer.as_deref(),
+                Some(&observer),
             )
             .await;
             match cleanup_origin {
@@ -4742,12 +4447,7 @@ impl Driver {
                 None => report,
             }
         });
-        match &self.idle {
-            SessionObserver::Inbox(inbox) => inbox.fail(failure.clone()),
-            SessionObserver::Stream(sink) => sink.fail(
-                crate::provider::events::EventDeliveryError::Observation(failure.clone()),
-            ),
-        }
+        self.idle.fail(failure.clone());
         // Retain execution identity until close has consumed its terminal events.
         // Removing it here would reject settlement and strand the close watermark.
         let waiters: Vec<_> = self
@@ -4835,7 +4535,7 @@ impl Delivery {
 
 /// Preserve provider event order across foreground and idle presentation sinks.
 async fn deliver(mut pending: mpsc::Receiver<Delivery>) -> Result<(), ProviderError> {
-    use crate::provider::events::{EventDeliveryError, ObservationDeliveryError};
+    use crate::provider::events::ObservationDeliveryError;
 
     while let Some(delivery) = pending.recv().await {
         let result = match delivery {
@@ -4852,10 +4552,9 @@ async fn deliver(mut pending: mpsc::Receiver<Delivery>) -> Result<(), ProviderEr
                 fallback,
             } => match sink.try_send_observation(*event) {
                 Ok(()) => Ok(()),
-                Err(ObservationDeliveryError::Closed(observation)) => match fallback {
-                    Some(observer) => observer.retain(*observation).await,
-                    None => Err(EventDeliveryError::Closed.into()),
-                },
+                Err(ObservationDeliveryError::Closed(observation)) => {
+                    fallback.push_observation(*observation)
+                }
                 Err(ObservationDeliveryError::Rejected(error)) => Err(error.into()),
             },
             Delivery::Complete { reply, result } => {
@@ -5134,7 +4833,7 @@ mod tests {
                 pending_cleanup_failures: Vec::new(),
                 cleanup_failure: None,
                 retiring: None,
-                idle: SessionObserver::Inbox(Arc::default()),
+                idle: Arc::default(),
                 activity: Default::default(),
                 admitted: Default::default(),
                 attempts: HashMap::new(),
@@ -5205,37 +4904,17 @@ mod tests {
             committed.await??;
             assert!(slot.preview()?.completion.is_none());
             assert!(driver.committed_invocations.contains_key(&scope.turn_id));
-            let (_task_root, mut task_store, controller) =
-                crate::task::SessionTaskController::test_goal();
-            let task = controller.current()?.context("task fixture missing")?;
-            let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
-            context.bind_test_task_controller(controller.clone());
-            let authority = crate::tools::TaskAuthority::capture(&context)
-                .context("callback authority missing")?;
-            controller.change(
-                &mut task_store,
-                Some(&task.revision),
-                crate::task::TaskChange::Clear,
-                3,
-            )?;
             let (reply, response) = oneshot::channel();
-            driver.command(Command::SteerCurrent {
-                input: crate::provider::SteeringInput::AgentResult(
-                    forge_provider_api::forge::AgentResult {
-                        agent: "/stale".into(),
-                        task_id: "stale child message".into(),
-                        status: "completed".into(),
-                        response: None,
-                        error: None,
-                    },
-                ),
+            driver.command(Command::Steer {
+                scope: scope.clone(),
+                input: "stale steer".into(),
                 submission: None,
-                authority: Some(authority),
+                publication: None,
                 reply,
             });
             let response = response.await?;
             let Err(ProviderError::PreparationFailed(cause)) = response else {
-                panic!("collected owner admitted stale child control: {response:?}");
+                panic!("collected owner admitted stale steering: {response:?}");
             };
             assert!(
                 matches!(cause.as_ref(), ProviderError::Failure { failure, .. }
@@ -5246,7 +4925,7 @@ mod tests {
             );
             assert!(
                 driver.submissions.is_empty(),
-                "revoked callback dispatched native work"
+                "stale steer dispatched native work"
             );
         }
         Ok(())

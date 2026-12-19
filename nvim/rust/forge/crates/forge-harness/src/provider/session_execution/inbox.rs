@@ -2,36 +2,15 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::provider::ProviderError;
-type Result<T> = std::result::Result<T, ProviderError>;
 use tokio::sync::Notify;
 
 use super::OwnerObservation;
-use crate::provider::HarnessEvent;
-
+use crate::provider::tool_admission::ToolAdmission;
+use crate::provider::{HarnessEvent, ProviderError};
 use forge_provider_bridge::inbox::{InboxReceipts, inbox_poisoned};
 pub(crate) use forge_provider_bridge::inbox::{NativeAvailabilityReceipt, ObservationEnd};
 
-/// Route tool observations by exchange rather than by invocation.
-///
-/// A steering message, child result, or check repair continues the exchange under a successor
-/// invocation with a new id but the same owner and exchange. Its events pass this inbox before the
-/// foreground adopts the successor scope, so a registry keyed by invocation id never delivered
-/// them to the foreground's watchdog and a hung tool in any continuation had no deadline.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct WatchdogKey {
-    thread_id: forge_provider_api::ThreadId,
-    exchange_id: forge_provider_api::ExchangeId,
-}
-
-impl WatchdogKey {
-    fn of(scope: &crate::provider::InvocationScope) -> Self {
-        Self {
-            thread_id: scope.thread_id.clone(),
-            exchange_id: scope.exchange_id.clone(),
-        }
-    }
-}
+type Result<T> = std::result::Result<T, ProviderError>;
 
 /// Retain provider session events while the foreground request owns the broker.
 #[derive(Default)]
@@ -42,15 +21,11 @@ pub(crate) struct SessionObservationInbox {
     foreground_claims: AtomicUsize,
     /// Wakes the session-wide intake when events arrive or the last foreground claim ends.
     unclaimed_ready: Notify,
-    closed: Arc<AtomicBool>,
-    monitor_closed: Arc<Notify>,
+    closed: AtomicBool,
     receipts: InboxReceipts,
-    watchdogs: Mutex<HashMap<WatchdogKey, Vec<Weak<crate::provider::tool_timeout::ToolWatchdog>>>>,
-    /// The watchdog of the exchange whose foreground most recently registered, if any.
-    retained_watchdog: Mutex<Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>>,
-    background_tasks: Mutex<tokio::task::JoinSet<()>>,
-    background_collection: tokio::sync::Mutex<()>,
-    watchdog_failure: Mutex<Option<Arc<forge_provider_api::error::ObservationCleanup>>>,
+    // One inbox belongs to one binding. Its validated descendants and continuations
+    // share the parent exchange fence, while individual grants retain the full turn.
+    admissions: Mutex<HashMap<forge_provider_api::ExchangeId, Weak<ToolAdmission>>>,
 }
 
 impl SessionObservationInbox {
@@ -93,16 +68,11 @@ impl SessionObservationInbox {
     }
     /// Close observation only after the native owner has stopped publishing.
     pub(crate) fn close(&self) {
-        let _tasks = self
-            .background_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _pending = self
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Release);
-        self.monitor_closed.notify_waiters();
         self.ready.notify_waiters();
         self.unclaimed_ready.notify_waiters();
     }
@@ -164,268 +134,51 @@ impl SessionObservationInbox {
         Ok(())
     }
 
-    /// Notify every retained attempt watchdog before foreground or idle delivery.
+    /// Publish execution evidence to the owning admission before delivery.
     fn observe_tools(&self, event: &HarnessEvent) -> Result<()> {
-        if let Some(scope) = event.scope().invocation() {
-            let watchdogs: Vec<_> = self
-                .watchdogs
-                .lock()
-                .map_err(|_| inbox_poisoned())?
-                .get(&WatchdogKey::of(scope))
-                .into_iter()
-                .flatten()
-                .filter_map(Weak::upgrade)
-                .collect();
-            for watchdog in watchdogs {
-                watchdog.observe(event).map_err(|error| {
-                    crate::provider::lifecycle_error::classify(
-                        forge_provider_api::error::ProviderOperation::TurnStart,
-                        error,
-                    )
-                })?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Get the foreground tracker that will observe this invocation's tool settlement.
-    pub(crate) fn tool_watchdog(
-        &self,
-        scope: &crate::provider::InvocationScope,
-    ) -> Result<Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>> {
-        Ok(self
-            .watchdogs
-            .lock()
-            .map_err(|_| inbox_poisoned())?
-            .get(&WatchdogKey::of(scope))
-            .and_then(|watchdogs| watchdogs.iter().rev().find_map(Weak::upgrade)))
-    }
-
-    /// Route this exchange's tool observations, including those of its successor invocations, to
-    /// `watchdog`, and late command observations to the watchdog that admitted them.
-    ///
-    /// Registering a new foreground's watchdog retires the previously registered one: it keeps
-    /// its admitted background deadlines but adopts no later native execution, so its session
-    /// monitor ends once none of its tools is still running instead of parking for the session's
-    /// lifetime. Only the newest watchdog stays strongly retained here.
-    pub(crate) fn watch_tools(
-        &self,
-        scope: &crate::provider::InvocationScope,
-        watchdog: &Arc<crate::provider::tool_timeout::ToolWatchdog>,
-    ) -> Result<()> {
-        let mut current = self
-            .retained_watchdog
-            .lock()
-            .map_err(|_| inbox_poisoned())?;
-        let mut watchdogs = self.watchdogs.lock().map_err(|_| inbox_poisoned())?;
-        for retained in watchdogs.values_mut() {
-            retained.retain(|watchdog| watchdog.strong_count() > 0);
-        }
-        watchdogs.retain(|_, retained| !retained.is_empty());
-        let retained = watchdogs.entry(WatchdogKey::of(scope)).or_default();
-        if !retained
-            .iter()
-            .any(|previous| previous.ptr_eq(&Arc::downgrade(watchdog)))
+        if let Some(scope) = event.scope().invocation()
+            && let Some(admission) = self.tool_admission(scope)?
         {
-            retained.push(Arc::downgrade(watchdog));
-        }
-        if let Some(previous) = current.as_ref()
-            && !Arc::ptr_eq(previous, watchdog)
-        {
-            previous.retire_idle().map_err(|error| {
+            admission.observe(event).map_err(|error| {
                 crate::provider::lifecycle_error::classify(
                     forge_provider_api::error::ProviderOperation::TurnStart,
                     error,
                 )
             })?;
         }
-        *current = Some(watchdog.clone());
         Ok(())
     }
 
-    /// Retain admitted tool deadlines after the foreground result waiter leaves.
-    pub(crate) fn monitor_background(
-        self: &Arc<Self>,
-        scope: crate::provider::InvocationScope,
-        watchdog: Arc<crate::provider::tool_timeout::ToolWatchdog>,
-        provider: Arc<crate::provider::Provider>,
-    ) -> Result<()> {
-        watchdog.finish_foreground().map_err(|error| {
-            crate::provider::lifecycle_error::classify(
-                forge_provider_api::error::ProviderOperation::TurnStart,
-                error,
-            )
-        })?;
-        self.start_tool_monitor(scope, watchdog, provider)
-    }
-
-    /// Observe admitted tools independently of foreground request and result-waiter lifetimes.
-    pub(crate) fn start_tool_monitor(
-        self: &Arc<Self>,
-        scope: crate::provider::InvocationScope,
-        watchdog: Arc<crate::provider::tool_timeout::ToolWatchdog>,
-        provider: Arc<crate::provider::Provider>,
-    ) -> Result<()> {
-        let mut tasks = self.background_tasks.lock().map_err(|_| inbox_poisoned())?;
-        if self.is_closed() {
-            return Err(inbox_poisoned());
-        }
-        while let Some(result) = tasks.try_join_next() {
-            if let Err(error) = result
-                && !error.is_cancelled()
-            {
-                let failure = self.retain_watchdog_failure(
-                    crate::provider::lifecycle_error::classify_source(
-                        forge_provider_api::error::ProviderOperation::TurnStart,
-                        &error,
-                    ),
-                );
-                return Err(crate::provider::ProviderError::Cleanup(failure));
-            }
-        }
-        if watchdog.is_monitored() {
-            return Ok(());
-        }
-        if !watchdog.start_monitor() {
-            return Ok(());
-        }
-        let inbox = Arc::downgrade(self);
-        let closed = self.closed.clone();
-        let monitor_closed = self.monitor_closed.clone();
-        tasks.spawn(async move {
-            let result: Result<()> = async {
-                loop {
-                    let timeout = tokio::select! {
-                        biased;
-                        () = wait_for_close(&closed, &monitor_closed) => return Ok(()),
-                        timeout = watchdog.expired() => timeout.map_err(|error| crate::provider::lifecycle_error::classify(forge_provider_api::error::ProviderOperation::TurnStart, error))?,
-                    };
-                    let Some(timeout) = timeout else {
-                        if !tokio::select! {
-                            biased;
-                            () = wait_for_close(&closed, &monitor_closed) => Ok(false),
-                            resumed = watchdog.resumed() => resumed.map_err(|error| crate::provider::lifecycle_error::classify(forge_provider_api::error::ProviderOperation::TurnStart, error)),
-                        }? {
-                            return Ok(());
-                        }
-                        continue;
-                    };
-                    // The attached foreground fails its exchange and collects the native turn
-                    // itself. Collecting here as well closed the observation stream the
-                    // foreground was still reading, so its failure settlement could stop in
-                    // Finalizing. Only a deadline left unreported by the released foreground is
-                    // the monitor's to collect.
-                    tokio::select! {
-                        biased;
-                        () = wait_for_close(&closed, &monitor_closed) => return Ok(()),
-                        released = watchdog.foreground_released() => released.map_err(|error| crate::provider::lifecycle_error::classify(forge_provider_api::error::ProviderOperation::TurnStart, error))?,
-                    }
-                    if !timeout.claim_report() {
-                        return Ok(());
-                    }
-                    let publication = (|| -> Result<()> {
-                        let Some(inbox) = inbox.upgrade() else {
-                            return Ok(());
-                        };
-                        inbox.push(HarnessEvent::Host { scope: scope.clone().into(), event: crate::provider::HostEvent::Failure {
-                            failure: forge_provider_api::ProviderFailure::new(forge_provider_api::ProviderOperation::TurnStart,
-                                forge_provider_api::ProviderFailureKind::Timeout),
-                            message: forge_provider_api::SanitizedMessage::new("Tool execution timed out").expect("static text is nonempty"),
-                        } })
-
-                    })();
-                    if let Err(ProviderError::Observation(failure)) = &publication
-                        && let Some(inbox) = inbox.upgrade()
-                    {
-                        inbox.fail(failure.clone());
-                    }
-                    // Stop native work even when timeout publication fails.
-                    let cancellation = provider.collect_invocation(scope.clone()).await.map(|_| ());
-                    match (publication, cancellation) {
-                        (Err(publication), Err(cancellation)) => {
-                            return Err(ProviderError::Combined { primary: Box::new(publication), secondary: vec![cancellation] });
-                        }
-                        (Err(error), Ok(())) | (Ok(()), Err(error)) => return Err(error),
-                        (Ok(()), Ok(())) => {}
-                    }
-                    return Ok(());
-                }
-            }
-            .await;
-            if let Err(error) = result
-                && let Some(inbox) = inbox.upgrade()
-            {
-                let _ = inbox.push(HarnessEvent::Host { scope: scope.into(), event: crate::provider::HostEvent::Failure {
-                    failure: forge_provider_api::ProviderFailure::new(forge_provider_api::ProviderOperation::ThreadClose,
-                        forge_provider_api::ProviderFailureKind::Runtime),
-                    message: forge_provider_api::SanitizedMessage::new("Tool timeout cleanup failed").expect("static text is nonempty"),
-                } });
-                inbox.retain_watchdog_failure(error);
-                inbox.fail(forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable);
-                inbox.close();
-            }
-        });
-        Ok(())
-    }
-
-    /// Close idle watchdogs and join already-started collection before replacing their native owner.
-    pub(crate) async fn retire_background(&self) -> Result<()> {
-        let _collection = self.background_collection.lock().await;
-        self.close();
-        loop {
-            let result = std::future::poll_fn(|context| match self.background_tasks.lock() {
-                Ok(mut tasks) => tasks.poll_join_next(context).map(Ok),
-                Err(_) => std::task::Poll::Ready(Err(inbox_poisoned())),
-            })
-            .await?;
-            let Some(result) = result else {
-                break;
-            };
-            if let Err(error) = result
-                && !error.is_cancelled()
-            {
-                self.retain_watchdog_failure(crate::provider::lifecycle_error::classify_source(
-                    forge_provider_api::error::ProviderOperation::TurnStart,
-                    &error,
-                ));
-            }
-        }
-        let failure = self
-            .watchdog_failure
+    /// Get the active exchange's permission and write-scope owner.
+    pub(crate) fn tool_admission(
+        &self,
+        scope: &crate::provider::InvocationScope,
+    ) -> Result<Option<Arc<ToolAdmission>>> {
+        Ok(self
+            .admissions
             .lock()
             .map_err(|_| inbox_poisoned())?
-            .clone();
-        if let Some(failure) = failure {
-            return Err(crate::provider::ProviderError::Cleanup(failure));
-        }
+            .get(&scope.exchange_id)
+            .and_then(Weak::upgrade))
+    }
+
+    /// Register the foreground owner without keeping settled exchanges alive.
+    pub(crate) fn watch_tools(
+        &self,
+        scope: &crate::provider::InvocationScope,
+        admission: &Arc<ToolAdmission>,
+    ) -> Result<()> {
+        let mut admissions = self.admissions.lock().map_err(|_| inbox_poisoned())?;
+        admissions.retain(|_, owner| owner.strong_count() > 0);
+        admissions.insert(scope.exchange_id.clone(), Arc::downgrade(admission));
         Ok(())
     }
 
-    /// Retain every monitor failure while preserving the first observation across collection.
-    fn retain_watchdog_failure(
-        &self,
-        error: crate::provider::ProviderError,
-    ) -> Arc<forge_provider_api::error::ObservationCleanup> {
-        let observation = self
-            .receipts
-            .failure()
-            .unwrap_or(forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable);
-        let mut failure = self
-            .watchdog_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let report = failure.get_or_insert_with(|| {
-            Arc::new(forge_provider_api::error::ObservationCleanup::new(
-                observation,
-                None,
-                None,
-                None,
-            ))
-        });
-        Arc::make_mut(report).record_collection_failure(
-            forge_provider_api::error::CleanupFailure::Failed(Box::new(error)),
-        );
-        report.clone()
+    /// Close observation when the native owner retires.
+    pub(crate) fn retire(&self) -> Result<()> {
+        self.close();
+        self.admissions.lock().map_err(|_| inbox_poisoned())?.clear();
+        Ok(())
     }
 
     /// Take queued events in provider order without holding the lock during delivery.
@@ -553,30 +306,8 @@ impl Drop for SessionInboxClaim {
     }
 }
 
-impl Drop for SessionObservationInbox {
-    fn drop(&mut self) {
-        self.background_tasks
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .abort_all();
-    }
-}
-
-/// Wait for generation closure independently of ordinary event-queue readiness.
-async fn wait_for_close(closed: &AtomicBool, changed: &Notify) {
-    loop {
-        let notified = changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if closed.load(Ordering::Acquire) {
-            return;
-        }
-        notified.await;
-    }
-}
-
 impl crate::provider::events::EventObserver for SessionObservationInbox {
-    /// Route active invocation events to retained background watchdogs as well as the current attempt.
+    /// Route active invocation events through the same admission path as queued events.
     fn before_delivery(
         &self,
         event: &HarnessEvent,
@@ -593,9 +324,9 @@ mod tests {
     use super::*;
     use crate::error::Result;
 
-    /// Create an original-owner tool observation for deadline fixtures.
+    /// Create an original-owner tool observation for inbox fixtures.
     fn tool_observation(
-        address: crate::provider::ToolAddress,
+        address: crate::turn::ToolAddress,
         event: forge_provider_api::message::ItemEvent,
     ) -> HarnessEvent {
         crate::provider::test_support::native_event(
@@ -609,119 +340,10 @@ mod tests {
         )
     }
 
-    /// Retain real admitted native work independently of its foreground result waiter.
-    struct AdmittedWork {
-        _session: crate::provider::test_support::ProviderTestSession,
-        registry: super::super::SessionExecutionRegistry,
-        _engine: Arc<super::super::SessionExecution>,
-        provider: Arc<crate::provider::Provider>,
-        scope: crate::provider::InvocationScope,
-        result: tokio::task::JoinHandle<
-            std::result::Result<crate::provider::ProviderCompletion, ProviderError>,
-        >,
-        // Declared last: fields drop in order, and Windows cannot delete files still open.
-        _directory: Arc<tempfile::TempDir>,
-    }
-
-    impl AdmittedWork {
-        /// Admit a cancellable invocation and await its real native Started boundary.
-        async fn start() -> Result<Self> {
-            use crate::session::SessionStore;
-            use crate::storage::{SqliteStore, test};
-
-            let directory = Arc::new(tempfile::tempdir()?);
-            let workspace = directory.path().to_string_lossy().into_owned();
-            let scope = {
-                let mut history = SqliteStore::open(directory.path())?;
-                history.save_session(&test::session("session", &workspace))?;
-                let mut exchange = test::running_exchange("exchange");
-                history.save_allocated_exchange_opening(&mut exchange, None, None)?;
-                test::allocate_fixture_turn(&history, &exchange, 1)?.scope
-            };
-            let trace = Arc::new(crate::trace::open(directory.path())?);
-            let store = crate::provider::submission::SubmissionStore::open(directory.path())?;
-            let started = Arc::new(tokio::sync::Semaphore::new(0));
-            let entered = started.clone();
-            let native = crate::provider::test_support::EventFixtureProvider::new(
-                forge_provider_api::ProviderDescriptor {
-                    kind: forge_test::provider::catalog()
-                        .nonselectable_id()
-                        .expect("registry supplies fixture identity"),
-                    label: "Watchdog collection fixture".into(),
-                    capability: Default::default(),
-                },
-                move |request, _sink, start, mut cancelled| {
-                    let entered = entered.clone();
-                    async move {
-                        start.observed(1).await?;
-                        entered.add_permits(1);
-                        loop {
-                            if *cancelled.borrow_and_update() {
-                                break;
-                            }
-                            if cancelled.changed().await.is_err() {
-                                return Err(ProviderError::MutationUnconfirmed);
-                            }
-                        }
-                        Ok(crate::provider::test_support::native_result(
-                            &request,
-                            forge_provider_api::turn::TurnOutcome::Interrupted,
-                        ))
-                    }
-                },
-            );
-            let session = crate::provider::test_support::ProviderTestSession::from_native_in(
-                native,
-                directory.clone(),
-            )?;
-            let provider = session.provider_handle();
-            let registry = super::super::SessionExecutionRegistry::new(provider.clone(), trace);
-            let engine = registry.owner(scope.owner().clone()).await?;
-            let input = crate::provider::ProviderRequest {
-                dispatch: forge_provider_api::submission::DispatchTracker::default(),
-                execution_owner: Some(scope.owner().clone()),
-                harness_session_id: scope.owner().session_id().to_string(),
-                workspace,
-                input: crate::provider::ProviderInput::from_user_text("timeout fixture"),
-                mode: crate::provider::PromptMode::Chat,
-                model: "default".into(),
-                effort: "default".into(),
-                context_window: None,
-                service_tier: Default::default(),
-                access: Default::default(),
-                approval_mode: crate::session::ApprovalMode::Ask,
-                provider_session_id: None,
-                submission: None,
-                pending_inputs: Default::default(),
-                pending_message_ids: Vec::new(),
-                recovered_input: Default::default(),
-                control_context: None,
-                child_agent: None,
-            };
-            let (sink, _events) = crate::provider::events::channel(scope.clone());
-            let running = engine.clone();
-            let mut result =
-                tokio::spawn(async move { running.run_once(input, sink, &store).await });
-            tokio::select! {
-                started = crate::provider::test_support::wait_gate(&started) => started?,
-                outcome = &mut result => crate::error::bail!("timeout fixture settled before native start: {:?}", outcome?),
-            }
-            Ok(Self {
-                _directory: directory,
-                _session: session,
-                registry,
-                _engine: engine,
-                provider,
-                scope,
-                result,
-            })
-        }
-    }
-
     /// Create a tool start observation in the given invocation.
     fn tool_started(scope: &crate::provider::InvocationScope, item: &str) -> Result<HarnessEvent> {
         Ok(tool_observation(
-            crate::provider::ToolAddress {
+            crate::turn::ToolAddress {
                 turn: crate::provider::TurnAddress {
                     scope: scope.clone(),
                     thread_id: scope.owner().thread_id(),
@@ -733,16 +355,6 @@ mod tests {
                 event: forge_provider_api::tool::ToolItemEvent::ExecutionStarted,
             },
         ))
-    }
-
-    /// Create a one-second watchdog under the paused clock.
-    fn one_second_watchdog() -> Result<Arc<crate::provider::tool_timeout::ToolWatchdog>> {
-        Ok(Arc::new(crate::provider::tool_timeout::ToolWatchdog::new(
-            crate::session::InputTimeout {
-                amount: 1,
-                unit: crate::session::TimeoutUnit::S,
-            },
-        )?))
     }
 
     /// A live foreground is the inbox's only consumer: the session-wide intake sees nothing
@@ -782,71 +394,45 @@ mod tests {
         Ok(())
     }
 
-    /// A continuation runs under a successor invocation of the same exchange, and its hung tool
-    /// must still reach the foreground's deadline.
-    #[tokio::test(start_paused = true)]
-    async fn successor_invocation_tools_reach_the_exchange_watchdog() -> Result<()> {
+    /// Check the private overlap between delivery and callback release. Service fixtures
+    /// receive the permission answer only after this guard has already dropped.
+    #[tokio::test]
+    async fn completion_before_permission_release_does_not_reopen_work() -> Result<()> {
+        use forge_provider_api::permissions::PermissionSubject;
+        use forge_provider_api::{ItemCompletion, ItemEvent, ToolCompletion, ToolOutcome};
+        use futures_util::FutureExt;
+
         let inbox = SessionObservationInbox::default();
-        let previous = one_second_watchdog()?;
-        let first = crate::provider::InvocationScope::new(
-            crate::provider::ThreadOwner::root("session"),
-            "first-exchange",
-        );
-        inbox.watch_tools(&first, &previous)?;
-        assert!(!previous.finish_foreground()?);
-        let mut resumed = Box::pin(previous.resumed());
-        assert!(futures_util::poll!(resumed.as_mut()).is_pending());
-        let watchdog = one_second_watchdog()?;
-        let initial = crate::provider::InvocationScope::new(
+        let scope = crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root("session"),
             "exchange",
         );
-        inbox.watch_tools(&initial, &watchdog)?;
-        assert!(
-            !resumed.await?,
-            "the retired watchdog's monitor must stop waiting"
-        );
-        assert!(previous.expired().await?.is_none());
-        let successor = crate::provider::InvocationScope::new(initial.owner().clone(), "exchange");
-        assert_ne!(successor.turn_id, initial.turn_id);
-        inbox.push(tool_started(&successor, "continuation-tool")?)?;
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        let expired = watchdog.expired().await?;
-        assert_eq!(
-            expired.map(|timeout| timeout.address.turn.scope),
-            Some(successor)
-        );
-        Ok(())
-    }
-
-    /// A released foreground leaves the watchdog responsible for cancelling native work.
-    #[tokio::test(start_paused = true)]
-    async fn detached_watchdog_cancels_native_work_and_reports_the_timeout() -> Result<()> {
-        let work = AdmittedWork::start().await?;
-        let scope = work.scope.clone();
-        let inbox = Arc::new(SessionObservationInbox::default());
-        let watchdog = one_second_watchdog()?;
-        inbox.watch_tools(&scope, &watchdog)?;
-        inbox.push(tool_started(&scope, "stalled")?)?;
-        inbox.drain()?;
-        inbox.start_tool_monitor(scope.clone(), watchdog, work.provider.clone())?;
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        let cancellation = work.result.await?;
-        assert!(
-            matches!(cancellation, Err(ProviderError::Interrupted)),
-            "{cancellation:?}"
-        );
-        inbox.retire_background().await?;
-        assert!(matches!(
-            inbox.drain()?.as_slice(),
-            [OwnerObservation::Event(HarnessEvent::Host {
-                scope: owner,
-                event: crate::provider::HostEvent::Failure { failure, .. },
-            })] if owner == &crate::provider::EventScope::from(scope)
-                && failure.kind() == forge_provider_api::ProviderFailureKind::Timeout
-        ));
-        work.registry.close().await?;
-        work.provider.shutdown().await?;
-        Ok(())
+        let admission = Arc::new(ToolAdmission::default());
+        inbox.watch_tools(&scope, &admission)?;
+        let item_id = forge_provider_api::ItemId::new("query")?;
+        let subject = PermissionSubject::Tool(item_id.clone());
+        let mut call = admission.permission_call(&scope, &subject)?.unwrap();
+        call.allow();
+        let drain = admission.drain_write_scope()?;
+        let completion = ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+            outcome: ToolOutcome::Succeeded,
+            descriptor: None,
+            output: None,
+            changes: Default::default(),
+        }));
+        inbox.push(tool_observation(
+            crate::turn::ToolAddress {
+                turn: crate::provider::TurnAddress {
+                    thread_id: scope.thread_id.clone(),
+                    turn_id: scope.turn_id.clone(),
+                    scope,
+                },
+                item_id,
+            },
+            completion,
+        ))?;
+        assert!(drain.settled().now_or_never().is_none());
+        drop(call);
+        drain.settled().now_or_never().unwrap()
     }
 }

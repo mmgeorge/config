@@ -58,37 +58,6 @@ pub(crate) fn io_failure(error: std::io::Error) -> super::ProviderError {
     )
 }
 
-pub(crate) enum FixtureBatch {
-    Observation(Box<super::session_execution::OwnerObservation>),
-    Observations(Vec<super::session_execution::OwnerObservation>),
-    Event(Box<ProviderEvent>),
-    Sequence(Vec<ProviderEvent>),
-}
-
-impl From<super::session_execution::OwnerObservation> for FixtureBatch {
-    /// Retain an already scoped host owner observation without translating it into native activity.
-    fn from(event: super::session_execution::OwnerObservation) -> Self {
-        Self::Observation(Box::new(event))
-    }
-}
-impl From<Vec<super::session_execution::OwnerObservation>> for FixtureBatch {
-    /// Preserve ordered host owner observations in one reducer fixture batch.
-    fn from(event: Vec<super::session_execution::OwnerObservation>) -> Self {
-        Self::Observations(event)
-    }
-}
-impl From<ProviderEvent> for FixtureBatch {
-    fn from(event: ProviderEvent) -> Self {
-        Self::Event(Box::new(event))
-    }
-}
-
-impl From<Vec<ProviderEvent>> for FixtureBatch {
-    fn from(event: Vec<ProviderEvent>) -> Self {
-        Self::Sequence(event)
-    }
-}
-
 pub(crate) use forge_provider_runtime::test_fixtures::completed_turn;
 
 /// Supply explicit deterministic provenance for reducer fixtures without claiming live native delivery.

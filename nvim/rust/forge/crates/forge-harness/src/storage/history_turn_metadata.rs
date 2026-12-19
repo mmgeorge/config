@@ -101,7 +101,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("1");
         store.save_event_exchange_opening(&exchange)?;
         let address = super::super::test::allocate_fixture_turn(&store, &exchange, 9)?;

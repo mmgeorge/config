@@ -3,7 +3,7 @@ use super::session::AcpSessionState;
 use super::{AcpConnection, AcpConnectionError, AcpLaunch};
 use crate::events::{self as wire, Catalog, Choice, ConfigOption, Handshake};
 use crate::transport::PromptCancellation;
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use forge_provider_api::error::RuntimeLaunchFailure;
 use forge_provider_api::generation::ReasoningSelection;
 use forge_provider_api::version::RuntimeRequirement;
@@ -514,6 +514,11 @@ impl AcpConversation {
         }
     }
 
+    /// Check for negotiated session updates independently of MCP tool registration.
+    pub(super) fn reports_children(&self) -> bool {
+        self.initialized.agent_capabilities.session_capabilities.subagents.is_some()
+    }
+
     /// Refine the host descriptor using negotiated native capabilities.
     pub async fn capabilities(&self, mut capability: ProviderCapability) -> ProviderCapability {
         capability.native_fork &=
@@ -524,12 +529,7 @@ impl AcpConversation {
                     .session_capabilities
                     .fork
                     .is_some();
-        capability.agent.observe = self
-            .initialized
-            .agent_capabilities
-            .session_capabilities
-            .subagents
-            .is_some();
+        capability.agent.observe = self.reports_children();
         let catalog = self.state.catalog().await;
         capability.effort_selection = supports_effort(&catalog);
         capability
@@ -707,7 +707,7 @@ fn resume_failure(error: AcpConnectionError, id: &str) -> OpenError {
     let Some(native) = source.downcast_ref::<agent_client_protocol::Error>() else {
         return OpenError::Connection(error);
     };
-    if native.code != agent_client_protocol::ErrorCode::InternalError
+    if native.code != agent_client_protocol::ErrorCode::INTERNAL_ERROR
         || native.message
             != format!("Failed to read session {id}; retry, or load it with session/load")
     {

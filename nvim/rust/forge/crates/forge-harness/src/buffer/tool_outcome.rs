@@ -27,7 +27,7 @@ pub(crate) fn approval_timeout_body(
 pub(crate) fn timed_out<'exchange>(
     exchange: &'exchange Exchange,
     call: &ThoughtCall<'_>,
-) -> Option<&'exchange crate::provider::tool_timeout::ToolTimeoutRecord> {
+) -> Option<&'exchange forge_exchange::ToolTimeoutRecord> {
     exchange.tool_timeout.iter().find(|record| {
         record.thread_id == call.turn.provider().thread_id
             && record.turn_id == call.turn.provider().turn_id
@@ -64,7 +64,7 @@ pub(super) fn heading_state(
 /// the notice resolves the recorded call and names it through the row's own display rule.
 pub(super) fn timeout_notice(
     exchange: &Exchange,
-    record: &crate::provider::tool_timeout::ToolTimeoutRecord,
+    record: &forge_exchange::ToolTimeoutRecord,
 ) -> String {
     let call = exchange
         .tools()
@@ -80,7 +80,7 @@ pub(super) fn timeout_notice(
 /// Render a timeout notice using the original tool's display title when present.
 pub(crate) fn timeout_notice_for(
     call: Option<&crate::turn::ToolCall>,
-    record: &crate::provider::tool_timeout::ToolTimeoutRecord,
+    record: &forge_exchange::ToolTimeoutRecord,
 ) -> String {
     let title = call.map_or_else(
         || record.title.clone(),
@@ -153,7 +153,7 @@ pub(crate) fn native_outcome_line(outcome: &crate::provider::ToolOutcome) -> Opt
 }
 
 /// Describe how the watchdog ended the tool in the expanded row.
-pub(crate) fn timeout_line(record: &crate::provider::tool_timeout::ToolTimeoutRecord) -> String {
+pub(crate) fn timeout_line(record: &forge_exchange::ToolTimeoutRecord) -> String {
     format!(
         "Failed: timed out after {}; execution stopped.",
         record.timeout_label()

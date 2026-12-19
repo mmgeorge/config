@@ -124,11 +124,11 @@ impl CheckCommandExecutor for Commands {
                 let code = result.map_err(|_| AdapterError::Cancelled)?;
                 Ok(RunExit { code: Some(code), success: code == 0 })
             }
-            () = processes.cancelled() => {
+            error = processes.interrupted() => {
                 let _ = cancel.send(());
                 // Cancellation can precede collection while a process owner drains output.
                 let _ = finished.await;
-                Err(AdapterError::Cancelled)
+                Err(error)
             }
         }
     }

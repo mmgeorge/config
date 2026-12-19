@@ -66,7 +66,6 @@ enum Items {
 #[serde(untagged)]
 pub(crate) enum Schema {
     Generated(schemars::Schema),
-    Profile(crate::agents::ProfileSchema),
     Field(Field),
 }
 

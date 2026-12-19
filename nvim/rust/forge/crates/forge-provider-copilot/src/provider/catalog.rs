@@ -69,22 +69,17 @@ impl CopilotProvider {
         &self,
         context: QueryContext,
     ) -> Result<Option<Vec<AgentDefinition>>, ProviderError> {
-        use github_copilot_sdk::rpc::{AgentListRequest, AgentsDiscoverRequest};
+        use copilot_sdk::rpc::AgentsDiscoverRequest;
         crate::operation::check()?;
+        let mut bound = None;
         let result = match context {
             QueryContext::Binding(binding) => {
                 let state = self.binding(&binding, ProviderOperation::Inspect).await?;
                 let session = state.session.read().await.clone();
                 session.generation.ensure_healthy()?;
-                crate::transport::request::typed(
-                    "session.agent.list",
-                    session.inner.rpc().agent().list_with_params(AgentListRequest {
-                        include_built_in_agents: Some(true),
-                        ..Default::default()
-                    }),
-                )
-                .await
-                .map(|reply| reply.agents)
+                let result = session.agent_list().await;
+                bound = Some(session);
+                result
             }
             QueryContext::Workspace(workspace) => {
                 let client = self.runtime.client(&workspace.workspace).await?;
@@ -110,18 +105,11 @@ impl CopilotProvider {
                 ));
             }
         };
-        Ok(Some(
-            agents
-                .into_iter()
-                .map(|agent| AgentDefinition {
-                    name: agent.name,
-                    description: Some(agent.description),
-                    model: agent.model,
-                    path: agent.path.map(PathBuf::from),
-                    enabled: agent.disable_model_invocation.map(|disabled| !disabled),
-                })
-                .collect(),
-        ))
+        let mut roles = crate::agent_settings::definitions(agents);
+        if let Some(session) = bound {
+            session.agent_settings.lock().await.describe(&mut roles);
+        }
+        Ok(Some(roles))
     }
 
     pub(super) async fn skills(

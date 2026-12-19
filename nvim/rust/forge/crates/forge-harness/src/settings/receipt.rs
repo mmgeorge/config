@@ -128,7 +128,6 @@ submitted_layer! {
     approval_timeout: session::InputTimeout,
     tool_timeout: session::InputTimeout,
     subagent_tools: bool,
-    subagent_limit: crate::agent::SubagentLimit,
     lsp_tools: bool,
     session_tools: bool,
     status_thoughts: bool,

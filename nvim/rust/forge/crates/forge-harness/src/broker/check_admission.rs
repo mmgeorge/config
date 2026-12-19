@@ -166,7 +166,6 @@ impl HarnessBroker {
                 | crate::provider::PromptMode::RequestChanges
                 | crate::provider::PromptMode::GoalContinuation
         ) || self.check_setup
-            || self.agent_coordinator.active_count() != 0
             || self.questions.snapshot()?.required_pending()
             || self.task_controller.current()?.is_some()
         {
@@ -227,7 +226,6 @@ impl HarnessBroker {
         refresh: AutomaticCheckRefreshResult,
     ) -> Result<AutomaticCheckAction> {
         if self.task_controller.current()?.is_some()
-            || self.agent_coordinator.active_count() != 0
             || self.questions.snapshot()?.required_pending()
         {
             return Ok(AutomaticCheckAction::Revalidate);
@@ -283,7 +281,6 @@ impl HarnessBroker {
         result: AutomaticCheckResult,
     ) -> Result<AutomaticCheckAction> {
         if self.task_controller.current()?.is_some()
-            || self.agent_coordinator.active_count() != 0
             || self.questions.snapshot()?.required_pending()
         {
             return Ok(AutomaticCheckAction::Revalidate);
@@ -394,7 +391,6 @@ impl HarnessBroker {
         if !self.check_exchange_ready(latest, tx.foreground_finalizing)
             || latest.awaiting_input()
             || self.questions.snapshot()?.required_pending()
-            || self.agent_coordinator.active_count() != 0
             || self.task_controller.current()?.is_some()
         {
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
@@ -437,7 +433,6 @@ impl HarnessBroker {
             || interaction.awaiting_input()
             || interaction.check_owner.as_deref() != Some(tx.change_owner.as_str())
             || self.questions.snapshot()?.required_pending()
-            || self.agent_coordinator.active_count() != 0
             || self.task_controller.current()?.is_some()
         {
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));

@@ -21,7 +21,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-/// Native item identity of the command whose approval outlasts the tool timeout.
+/// Native item identity of the command awaiting approval.
 const COMMAND_ITEM: &str = "approval-gated-command";
 
 /// Run the first turn's approval-gated command: announce it as running, as Codex does, then ask
@@ -52,8 +52,7 @@ async fn run_command_requesting(
 ) -> std::result::Result<(), forge_provider_api::ProviderError> {
     let item_id = ItemId::new(command_item).expect("fixture item ID is valid");
     start_command(request, sink, &item_id).await?;
-    // Open the approval after the tool deadline starts, as Codex does, so the unsuspended tool
-    // deadline would expire before the approval timeout.
+    // The provider can announce a tool before requesting permission.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let response = request
         .permissions
@@ -404,73 +403,61 @@ async fn resolve_pending(
 }
 
 #[tokio::test(start_paused = true)]
-async fn tool_watchdog_reports_one_timeout_and_returns_to_idle() -> Result<()> {
+async fn incomplete_observation_does_not_interrupt_successful_retry() -> Result<()> {
     let providers = crate::MockProvider::default();
+    let (result, mut outcome) = tokio::sync::mpsc::unbounded_channel();
     let native = EventFixtureProvider::new(
         descriptor(),
-        |request, sink, start, mut cancelled| async move {
+        move |request, sink, start, mut cancelled| {
+        let result = result.clone();
+        async move {
             start.observed(1).await?;
-            let item = ItemId::new("held-command").expect("valid command ID");
-            start_command(&request, &sink, &item).await?;
-            cancelled
-                .wait_for(|flag| *flag)
-                .await
-                .map_err(|_| ProviderError::Cancelled)?;
-            finish_command(&request, &sink, &item, ToolOutcome::Interrupted).await?;
-            finished_turn(&request, vec![], TurnOutcome::Interrupted)
+            let first = ItemId::new("initial-operation").expect("valid item ID");
+            start_command(&request, &sink, &first).await?;
+            let decision = request.permissions.authorize(
+                &request.scope,
+                PermissionRequest {
+                    id: "reconcile-initial".into(),
+                    provider: descriptor().kind,
+                    subject: PermissionSubject::Tool(first),
+                    reason: None,
+                    target_list: vec![PermissionTarget::Tool { target: "reconcile".into() }],
+                },
+            ).await;
+            assert!(matches!(decision, PermissionResponse::Allow));
+            let retry = ItemId::new("retried-operation").expect("valid item ID");
+            start_command(&request, &sink, &retry).await?;
+            finish_command(&request, &sink, &retry, ToolOutcome::Succeeded).await?;
+            tokio::select! {
+                _ = cancelled.wait_for(|flag| *flag) => {
+                    let _ = result.send(false);
+                    return finished_turn(&request, vec![], TurnOutcome::Interrupted);
+                }
+                _ = tokio::time::sleep(Duration::from_secs(620)) => {}
+            }
+            let next = ItemId::new("follow-up").expect("valid item ID");
+            start_command(&request, &sink, &next).await?;
+            finish_command(&request, &sink, &next, ToolOutcome::Succeeded).await?;
+            let _ = result.send(true);
+            completed_turn(&request, vec![])
+        }
         },
     );
     providers.session(crate::with_models(native)?);
     let mut test = forge_test::Test::new().provider(providers).await?;
-    let prompt = test.submit("Run the held command").await?;
-    let notices = timeout_notices_before_idle(&mut test.client).await?;
-    assert_eq!(notices, 1);
+    let prompt = test.submit("Reconcile the order").await?;
+    wait_for_approval(&mut test.client).await?;
+    test.client.rpc(
+        Some(&test.session),
+        PermissionCommand::identified("mode", PermissionChange::SetApproval {
+            mode: forge_harness::session::ApprovalMode::Allow,
+        }),
+    ).await?;
+    assert_eq!(outcome.recv().await, Some(true), "provider was interrupted");
     let exchange = test.settled(&prompt).await?;
-    assert_eq!(exchange.state(), ExchangeState::Failed);
-    assert_eq!(exchange.tool_timeout.len(), 1);
-    assert_eq!(exchange.tool_timeout[0].item_id.as_str(), "held-command");
-    let text = test.client.transcript(&test.session).await?;
-    assert!(
-        text.contains("Approval-gated fixture command") && text.contains("timed out after 10m"),
-        "{text}"
-    );
+    assert_eq!(exchange.state(), ExchangeState::Complete);
+    assert!(exchange.tool_timeout.is_empty());
     test.shutdown().await
-}
-
-async fn timeout_notices_before_idle(client: &mut Client) -> Result<usize> {
-    use serde::Deserialize;
-    #[derive(Deserialize)]
-    struct ActivityUpdate {
-        activity: Activity,
-    }
-    #[derive(Deserialize)]
-    struct Activity {
-        phase: String,
-    }
-    let mut notices = 0;
-    loop {
-        let forge_protocol::message::Message::Event(frame) = client.frame().await? else {
-            continue;
-        };
-        if let Ok(notice) = frame.decode_payload::<super::ProviderNotice>()
-            && frame.event == "provider_event"
-            && notice.kind == "error"
-            && notice
-                .text
-                .as_deref()
-                .is_some_and(|text| text.contains("exceeded its"))
-        {
-            notices += 1;
-        }
-        if notices > 0
-            && let Ok(update) = frame.decode_payload::<ActivityUpdate>()
-            && frame.event == "activity_changed"
-            && update.activity.phase == "idle"
-        {
-            break;
-        }
-    }
-    Ok(notices)
 }
 
 // A queued prompt can carry the timeout notice instead of a standalone continuation.

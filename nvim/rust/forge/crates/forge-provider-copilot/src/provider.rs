@@ -602,6 +602,28 @@ impl CopilotProvider {
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for CopilotProvider {
+    async fn capabilities(
+        &self,
+        binding: Option<&BindingId>,
+    ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
+        let mut native_agents = false;
+        if let Some(id) = binding {
+            let state = self.binding(id, ProviderOperation::Inspect).await?;
+            let request = state.request.lock().await;
+            native_agents = profile::delegation_enabled(&request);
+            drop(request);
+            state.session.read().await.generation.ensure_healthy()?;
+            if state.closing.load(Ordering::Acquire) {
+                return Err(failure(
+                    ProviderOperation::Inspect,
+                    ProviderFailureKind::BindingClosed,
+                ));
+            }
+        }
+        let manifest = forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor());
+        Ok(forge_provider_copilot_definition::capability_report(manifest, binding, native_agents))
+    }
+
     fn thread_rename(&self, binding: &BindingId, name: &str) {
         let Some(state) = self
             .bindings
@@ -624,7 +646,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
                         .inner
                         .rpc()
                         .name()
-                        .set(github_copilot_sdk::rpc::NameSetRequest { name }),
+                        .set(copilot_sdk::rpc::NameSetRequest { name }),
                 )
                 .await;
             }

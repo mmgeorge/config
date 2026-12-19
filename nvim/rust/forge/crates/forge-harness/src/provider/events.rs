@@ -63,6 +63,7 @@ impl HarnessEvent {
 #[derive(Clone)]
 pub struct HarnessEventSink {
     scope: EventScope,
+    delegation: Option<InvocationScope>,
     sender: tokio::sync::mpsc::UnboundedSender<Result<OwnerObservation, EventDeliveryError>>,
     observers: Vec<std::sync::Arc<dyn EventObserver>>,
     failure: std::sync::Arc<std::sync::Mutex<Option<EventDeliveryError>>>,
@@ -89,6 +90,40 @@ impl HarnessEventSink {
     pub fn scope(&self) -> &EventScope {
         &self.scope
     }
+    /// Keep directory permissions anchored to the root while publishing under
+    /// the registered child turn that actually requested approval.
+    pub(crate) fn child_event_sink(
+        &self,
+        association: &super::ObservedAgentAssociation,
+    ) -> Result<Self, EventDeliveryError> {
+        let child = association.turn();
+        let parent = self.scope.invocation().ok_or_else(|| self.mismatch(child.clone().into()))?;
+        if !parent.owner().is_root() || parent.owner().session_id() != child.owner().session_id()
+            || parent.exchange_id != child.exchange_id {
+            return Err(self.mismatch(child.clone().into()));
+        }
+        let mut sink = self.scoped(child.clone().into());
+        sink.delegation = Some(parent.clone());
+        Ok(sink)
+    }
+
+    pub(crate) fn policy_scope(&self) -> Option<&InvocationScope> {
+        self.delegation.as_ref().or_else(|| self.scope.invocation())
+    }
+
+    pub(crate) fn publish_child_change(
+        &self,
+        binding_id: forge_provider_api::BindingId,
+        change: crate::tools::lsp::HostFileChange,
+    ) -> Result<(), super::ProviderError> {
+        self.try_send_observation(OwnerObservation::HostFileChange {
+            binding_id,
+            scope: change.scope.clone(),
+            change,
+        }).map_err(|_| super::ProviderError::Observation(
+            forge_provider_api::ObservationFailure::ownership_conflict(),
+        ))
+    }
     /// Get the invocation without inventing one for binding metadata.
     pub fn invocation_scope(&self) -> Result<&InvocationScope, super::ProviderError> {
         self.scope.invocation().ok_or_else(|| {
@@ -105,32 +140,6 @@ impl HarnessEventSink {
             return Err(self.mismatch(scope));
         }
         Ok(self.scoped(scope))
-    }
-    /// Route registry-validated native child observations through their original owner scope.
-    /// The binding consumer must validate the native source and relationship before calling.
-    pub(super) fn registered_native_sink(
-        &self,
-        scope: &EventScope,
-    ) -> Result<Self, EventDeliveryError> {
-        if !matches!(self.scope, EventScope::Binding { .. })
-            || self.scope.owner().session_id() != scope.owner().session_id()
-        {
-            return Err(self.mismatch(scope.clone()));
-        }
-        Ok(self.scoped(scope.clone()))
-    }
-    /// Route host child policy publications only under a registry-proven original child invocation.
-    pub(super) fn registered_observed_sink(
-        &self,
-        association: &super::ObservedAgentAssociation,
-    ) -> Result<Self, EventDeliveryError> {
-        let scope = association.turn();
-        if !matches!(self.scope, EventScope::Binding { .. })
-            || self.scope.owner().session_id() != scope.owner().session_id()
-        {
-            return Err(self.mismatch(scope.clone().into()));
-        }
-        Ok(self.scoped(scope.clone().into()))
     }
     /// Restrict binding authority to one admitted invocation.
     pub fn invocation_sink(&self, scope: &InvocationScope) -> Result<Self, EventDeliveryError> {
@@ -156,6 +165,7 @@ impl HarnessEventSink {
     fn scoped(&self, scope: EventScope) -> Self {
         Self {
             scope,
+            delegation: None,
             sender: self.sender.clone(),
             observers: self.observers.clone(),
             failure: self.failure.clone(),
@@ -309,6 +319,7 @@ pub fn channel(scope: impl Into<EventScope>) -> (HarnessEventSink, HarnessEventS
     (
         HarnessEventSink {
             scope: scope.into(),
+            delegation: None,
             sender,
             observers: Vec::new(),
             failure: Default::default(),

@@ -33,9 +33,6 @@ impl ControlToolRegistry {
         if context.is_some_and(|context| context.mode == crate::provider::PromptMode::Background) {
             return Vec::new();
         }
-        let agent = context
-            .and_then(|turn| turn.agent.as_ref())
-            .filter(|scope| root && scope.available());
         let eligibility = Eligibility {
             root,
             discussion: context.is_some_and(|turn| turn.question_discussion),
@@ -52,8 +49,6 @@ impl ControlToolRegistry {
                 .and_then(|turn| turn.lsp.as_ref())
                 .is_some_and(|scope| scope.available()),
             lsp_mutations: context.is_some_and(|turn| lsp::allowed_mode(turn.mode)),
-            agents: agent.is_some(),
-            profile_schema: agent.and_then(|scope| scope.profile_schema()),
         };
         Catalog.available(eligibility, |name| {
             context.is_some_and(|turn| turn.allows_task_tool(name))
@@ -64,10 +59,9 @@ impl ControlToolRegistry {
     pub fn definition_list_for_owner(
         &self,
         owner: &crate::provider::ThreadOwner,
-        agent_tools: bool,
         lsp_tools: bool,
     ) -> Vec<ControlToolDefinition> {
-        Catalog.definition_list_for_owner(owner.is_root(), agent_tools, lsp_tools)
+        Catalog.definition_list_for_owner(owner.is_root(), lsp_tools)
     }
 
     /// Convert the catalog to the MCP tool-list shape.

@@ -47,7 +47,9 @@ impl CodexProvider {
             ));
         }
         let history = session.history.lock_unpoisoned().clone();
-        let mut next_resources = CodexResources::new(configuration.resources.clone());
+        let mut selection = configuration.resources.clone();
+        selection.native_agents &= session.interactive;
+        let mut next_resources = CodexResources::new(selection);
         // Validate read-only native defaults and surviving resources while the existing reader remains authoritative.
         let current_rpc = session.rpc.lock().await;
         let prepared = async {
@@ -105,11 +107,12 @@ impl CodexProvider {
         let next_rpc = Arc::new(NativeRpc::new(connection));
         session.retired_rpcs.lock().await.push(next_rpc.clone());
         let resumed = async {
-            initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)
+            let validated = initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)
                 .await?;
-            let config = next_resources
+            let mut config = next_resources
                 .configure(&next_rpc, &session.workspace, &retired_aliases, false)
                 .await?;
+            config.native_agents &= validated.version() >= &semver::Version::new(0, 177, 3);
             let thread_id = session.history_id();
             let model = configuration.model.clone();
             let access = configuration.access.clone();
@@ -179,10 +182,11 @@ impl CodexProvider {
                 next_id,
                 native_model_confirmation(&applied)?,
                 model_provider,
+                config.native_agents && model_parameters.supports_v2,
             ))
         }
         .await;
-        let (model, access, approval, next_history, native_confirmation, model_provider) =
+        let (model, access, approval, next_history, native_confirmation, model_provider, native_agents) =
             match resumed {
                 Ok(settings) => settings,
                 Err(error) => {
@@ -211,6 +215,8 @@ impl CodexProvider {
             context.clear_calls();
         }
         *session.resources.lock().await = next_resources;
+        session.child_parents.lock().await.clear();
+        session.native_agents.store(native_agents, Ordering::Release);
         *session.model.lock().await = model;
         *session.native_confirmation.lock().await = native_confirmation;
         *session.native_model_provider.lock().await = model_provider;
@@ -473,10 +479,12 @@ pub(super) async fn resolve_model(
     validate_model_selection(selection)?;
     let models = rpc.models(operation).await?;
     let selected = match selection.model.as_deref() {
-        Some(id) => models.iter().find(|model| model.id == id),
-        None => models.iter().find(|model| model.is_default),
+        Some(id) => models.iter().find(|entry| entry.model.id == id),
+        None => models.iter().find(|entry| entry.model.is_default),
     }
     .ok_or_else(|| failure(operation, ProviderFailureKind::Rejected))?;
+    let supports_v2 = selected.supports_v2;
+    let selected = &selected.model;
     selection
         .service_tier
         .validate_model(selected)
@@ -492,6 +500,7 @@ pub(super) async fn resolve_model(
         ReasoningSelection::Lowest => selected.reasoning.first().cloned(),
     };
     Ok(Model {
+        supports_v2,
         model: selected.id.clone(),
         service_tier: selection.service_tier,
         reasoning,

@@ -9,7 +9,6 @@ impl HarnessBroker {
     /// Keep the exchange open until its background work and owed results settle.
     pub(crate) fn exchange_has_outstanding_deliverables(&self, exchange_id: &str) -> Result<bool> {
         outstanding_deliverables(
-            &self.agent_coordinator,
             &self.check_runner,
             &self.pending,
             exchange_id,
@@ -27,14 +26,11 @@ impl HarnessBroker {
 
 /// Test closure readiness against the same background owners used to project the open exchange.
 pub(super) fn outstanding_deliverables(
-    children: &crate::agent::AgentCoordinator,
     checks: &crate::checks::CheckSupervisor,
     pending: &crate::storage::pending_messages::PendingInbox,
     exchange_id: &str,
 ) -> Result<bool> {
-    if children.has_active_task(exchange_id)
-        || !checks.pending_exchange_check_ids(exchange_id)?.is_empty()
-    {
+    if !checks.pending_exchange_check_ids(exchange_id)?.is_empty() {
         return Ok(true);
     }
     for message in pending.snapshot() {

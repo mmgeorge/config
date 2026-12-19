@@ -126,8 +126,7 @@ fn list() -> ControlToolDefinition {
 fn run() -> ControlToolDefinition {
     ControlToolDefinition {
         name: RUN,
-        description: "Start one saved check with one operation and one selector. Checks cannot start while delegated \
-                agents are active. Active checks hold new launches. Discover supported \
+        description: "Start one saved check with one operation and one selector. Discover supported \
                 combinations with check_definition_list. When advertised, batch names with \
                 select:{type:\"filter\",filters:[\"first\",\"second\"]} or files with \
                 select:{type:\"file\",paths:[\"a.rs\",\"b.rs\"]}. Use one field per selector. Before filtering, \

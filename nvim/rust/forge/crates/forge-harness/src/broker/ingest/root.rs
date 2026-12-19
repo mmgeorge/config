@@ -112,9 +112,7 @@ impl HarnessBroker {
         }
         Ok(forge_exchange::ResponseDependencies {
             checks: self.check_runner.pending_exchange_checks(exchange)?,
-            awaiting_child: self
-                .agent_coordinator
-                .has_unresolved_task(&exchange.id, &self.pending),
+            awaiting_child: false,
         })
     }
 

@@ -1237,7 +1237,6 @@ impl HarnessBroker {
         if plan.accepted_revision != Some(current.revision)
             || control_fence_digest(&current)? != proposal.execution_digest
             || forge_plan::digest_serialized(plan.as_ref())? != proposal.plan_digest
-            || self.agent_coordinator.active_count() != 0
             || self.turn_cancellation.is_requested()
             || !interaction.turn.iter().any(|turn| {
                 turn.provider().scope == proposal.exchange.scope
@@ -1404,10 +1403,6 @@ impl HarnessBroker {
         );
         if phase_completion {
             reservation.context("phase completion requires reserved workspace access")?;
-            crate::error::ensure!(
-                self.agent_coordinator.active_count() == 0,
-                "child execution must settle before completing a plan phase"
-            );
             let document = self.plan_file.read_submitted_document(
                 &self.session.id,
                 &current_plan.id,

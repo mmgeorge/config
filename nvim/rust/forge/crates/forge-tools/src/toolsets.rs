@@ -13,8 +13,6 @@ use std::sync::{LazyLock, Mutex};
 pub(crate) const LSP: &str = super::lsp::TOOLSET;
 /// Session history inspection tools; `harness_config` stays available without them.
 pub(crate) const HARNESS_SESSION: &str = super::session::TOOLSET;
-/// Subagent tools, which follow the subagent setting.
-pub(crate) const AGENT: &str = super::agents::TOOLSET;
 /// Check configuration editing, which only the user can enable with `/checks edit on`.
 pub const CHECK_DEFINITION_EDIT: &str = super::checks::DEFINITION_EDIT;
 
@@ -29,10 +27,11 @@ fn member(toolset: &str, name: &str) -> bool {
 /// List the toolsets for the `Toolsets` line of the permissions section for one turn.
 pub fn list(tools: &[ControlToolDefinition]) -> Vec<forge_provider_api::forge::Toolset> {
     let mut sets = Vec::new();
-    for name in [LSP, HARNESS_SESSION, AGENT, CHECK_DEFINITION_EDIT] {
+    for name in [LSP, HARNESS_SESSION, CHECK_DEFINITION_EDIT] {
+        let enabled = tools.iter().any(|tool| member(name, tool.name));
         sets.push(forge_provider_api::forge::Toolset {
             name: name.into(),
-            enabled: tools.iter().any(|tool| member(name, tool.name)),
+            enabled,
         });
     }
     for family in ["plan_*", "goal_*"] {
@@ -63,11 +62,6 @@ pub(crate) fn requirement(name: &str) -> Option<&'static str> {
     if member(HARNESS_SESSION, name) {
         return Some(
             "Part of the harness_session_* toolset, available when the Toolsets line in <permissions> lists harness_session_* on; harness_config stays available without it.",
-        );
-    }
-    if member(AGENT, name) {
-        return Some(
-            "Part of the agent_* toolset, available when the Toolsets line in <permissions> lists agent_* on.",
         );
     }
     if member(CHECK_DEFINITION_EDIT, name) {

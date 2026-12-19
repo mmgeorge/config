@@ -189,6 +189,8 @@ pub(crate) struct Window {
 pub(crate) struct AssistantFrame {
     pub message: AssistantMessage,
     #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
     pub parent_tool_use_id: Option<String>,
     #[serde(default)]
     pub uuid: Option<String>,
@@ -200,6 +202,8 @@ pub(crate) struct AssistantFrame {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct UserFrame {
     pub message: UserMessage,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub parent_tool_use_id: Option<String>,
     #[serde(default)]
@@ -216,6 +220,17 @@ pub(crate) struct UserFrame {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(untagged, rename_all_fields = "camelCase")]
 pub(crate) enum ToolUseResult {
+    Agent {
+        #[serde(alias = "agent_id")]
+        agent_id: String,
+        status: String,
+        #[serde(default, deserialize_with = "super::optional_field")]
+        content: Option<Vec<super::content::ContentBlock>>,
+        #[serde(default)]
+        usage: Option<super::content::Usage>,
+        #[serde(default)]
+        total_duration_ms: Option<u64>,
+    },
     Write {
         file_path: String,
         #[serde(default, deserialize_with = "super::optional_field")]
@@ -312,6 +327,8 @@ impl ResultFrame {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct StreamEventFrame {
     pub event: StreamEvent,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub parent_tool_use_id: Option<String>,
 }

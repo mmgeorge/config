@@ -127,6 +127,7 @@ struct OpenSession {
     excerpts: super::source_excerpt::ExcerptCache,
     syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
     agent_scope: Option<String>,
+    observed_scope: Option<crate::agent::ObservedAgent>,
     saved_agent_scope: bool,
     history: Option<IndexedHistory>,
     staging: staging::Staging,
@@ -1223,7 +1224,21 @@ impl SessionPresentation {
                 if sequence <= open.view.selection_sequence {
                     return Ok(PresentationReply::Empty {});
                 }
+                let mut observed = None;
                 match (run_id.as_deref(), exchange_id.as_deref()) {
+                    (Some(key), Some(exchange)) if key.starts_with("native-agent:") => {
+                        // The picker can select a resident child even while its
+                        // parent fold is closed. Storage validates the viewer and
+                        // original exchange for a saved picker destination.
+                        observed = Some(if let Some(agent) = self.timeline.entry_list().iter()
+                            .find_map(|entry| entry.observed_child(key, exchange)) {
+                            agent.clone()
+                        } else {
+                            let history = open.history.as_ref().context("saved history is not open")?;
+                            let store = crate::storage::HistoryReader::current(&history.root)?;
+                            store.read_snapshot(|| store.observed_child(&self.session_id, key, exchange))?
+                        });
+                    }
                     (Some(run_id), Some(exchange_id)) => {
                         open.open_saved_agent_scope(run_id, exchange_id, self.heading_display)?;
                     }
@@ -1245,7 +1260,8 @@ impl SessionPresentation {
                     (None, None) => {}
                 }
                 let previous_saved =
-                    std::mem::replace(&mut open.saved_agent_scope, exchange_id.is_some());
+                    std::mem::replace(&mut open.saved_agent_scope, exchange_id.is_some() && observed.is_none());
+                let previous_observed = std::mem::replace(&mut open.observed_scope, observed);
                 let previous = std::mem::replace(&mut open.agent_scope, run_id);
                 if let Err(failure) = reflow(
                     open,
@@ -1256,6 +1272,7 @@ impl SessionPresentation {
                 ) {
                     open.agent_scope = previous;
                     open.saved_agent_scope = previous_saved;
+                    open.observed_scope = previous_observed;
                     return Err(failure);
                 }
                 open.view.selection_sequence = sequence;
@@ -1573,6 +1590,22 @@ impl SessionPresentation {
         self.timeline.owns_live_exchange(exchange_id)
     }
 
+    /// Publish a native child without replacing the root exchange or its presentation state.
+    pub(crate) fn publish_observed_child(&mut self, record: &crate::agent::ObservedAgent) -> Result<TimelinePatch> {
+        let patch = self.timeline.publish_observed_child(record)?;
+        self.project_patch(&patch);
+        Ok(patch)
+    }
+
+    /// Capture the resident observations for inspection and full timeline reconciliation.
+    pub(crate) fn observed_children(&self) -> Vec<crate::agent::ObservedAgent> {
+        let mut children = Vec::new();
+        for entry in self.timeline.entry_list() {
+            entry.collect_observed(&mut children);
+        }
+        children
+    }
+
     /// Get the root exchange whose work can still accept a check result.
     pub(crate) fn running_root_exchange_id(&self) -> Option<&str> {
         self.timeline
@@ -1754,47 +1787,6 @@ impl SessionPresentation {
             self.heading_display = enabled;
         }
         Ok(())
-    }
-
-    pub(crate) fn settle_retained_child(
-        &mut self,
-        exchange: &Exchange,
-        run: &crate::agent::Agent,
-        previous: &crate::exchange::ChildSettlementProjection,
-        status_thoughts: bool,
-        background_child_count: Option<usize>,
-    ) -> Result<Option<TimelinePatch>> {
-        let patch = self.timeline.settle_retained_child(
-            exchange,
-            run,
-            previous,
-            status_thoughts,
-            background_child_count,
-        )?;
-        if let Some(patch) = &patch {
-            self.project_patch(patch);
-        }
-        Ok(patch)
-    }
-
-    /// Rebuild managed routes while retaining the current saved transcript window.
-    pub(crate) fn reconcile_managed_agents(
-        &mut self,
-        runs: Vec<crate::agent::Agent>,
-        updates: Vec<Exchange>,
-        parent: Option<&Exchange>,
-        status: SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<TimelinePatch> {
-        let patch = self.timeline.reconcile_managed_agents(
-            runs,
-            updates,
-            parent,
-            status,
-            status_thoughts,
-        )?;
-        self.project_patch(&patch);
-        Ok(patch)
     }
 
     /// Remove an acknowledged output-free retraction from the live timeline.
@@ -2149,24 +2141,6 @@ impl SessionPresentation {
         Ok(patch)
     }
 
-    /// Project a committed child spawn and its queued status together.
-    pub(crate) fn publish_child_spawn(
-        &mut self,
-        parent: &Exchange,
-        run: crate::agent::Agent,
-        child: Exchange,
-        status: &SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<Option<TimelinePatch>> {
-        let patch =
-            self.timeline
-                .publish_child_spawn(parent, run, child, status, status_thoughts)?;
-        if let Some(patch) = &patch {
-            self.project_patch(patch);
-        }
-        Ok(patch)
-    }
-
     /// Publish the source-tail rows and lifecycle of a live plan submission.
     pub(crate) fn publish_plan_submission(
         &mut self,
@@ -2422,23 +2396,6 @@ impl SessionPresentation {
         let patch =
             self.timeline
                 .update_approval_observation(source, event, previous, live_root_status)?;
-        if let Some(patch) = &patch {
-            self.project_patch(patch);
-        }
-        Ok(patch)
-    }
-
-    /// Publish a child-wait heading and status without replacing the projected exchange.
-    pub(crate) fn update_agent_wait(
-        &mut self,
-        source: &Exchange,
-        previous: crate::exchange::WaitBlockerState,
-        status: &SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<Option<TimelinePatch>> {
-        let patch = self
-            .timeline
-            .update_agent_wait(source, previous, status, status_thoughts)?;
         if let Some(patch) = &patch {
             self.project_patch(patch);
         }
@@ -2857,6 +2814,7 @@ impl SessionPresentation {
             },
             syntax,
             agent_scope: None,
+            observed_scope: None,
             saved_agent_scope: false,
             history,
             staging,
@@ -4485,6 +4443,26 @@ fn reflow(
     now_ms: i64,
     heading_display: HeadingDisplay,
 ) -> Result<()> {
+    if let Some(agent) = &open.observed_scope
+        && let Some(key) = open.agent_scope.as_deref()
+        && let Some(live) = timeline.entry_list().iter()
+            .find_map(|entry| entry.observed_child(key, agent.parent_scope().exchange_id.as_str()))
+    {
+        open.observed_scope = Some(live.clone());
+    }
+    let observed = open.observed_scope.clone();
+    // Keep the observation heading and frozen clock for an incomplete run.
+    // That entry already renders any child exchanges beneath the heading.
+    let partial = observed.as_ref().filter(|agent| {
+        agent.exchanges().is_empty()
+            || agent.availability() == crate::agent::ObservedAgentAvailability::Unavailable
+    })
+        .map(|agent| TimelineEntry::ObservedAgent {
+            id: agent.storage_id(),
+            created_at_ms: agent.created_at_ms(),
+            agent: Box::new(agent.clone()),
+            children: Vec::new(),
+        });
     let source = match open.agent_scope.as_deref() {
         None => timeline
             .entry_list()
@@ -4502,6 +4480,10 @@ fn reflow(
             })
             .map(ProjectionSource::Entry)
             .collect::<Vec<_>>(),
+        Some(_) if partial.is_some() => partial.iter().map(ProjectionSource::Entry).collect(),
+        Some(_) if observed.is_some() => observed.iter()
+            .flat_map(|agent| agent.exchanges()).map(ProjectionSource::Exchange)
+            .collect(),
         Some(run_id) => timeline
             .agent_exchanges(run_id)
             .into_iter()

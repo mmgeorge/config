@@ -402,14 +402,39 @@ async fn observe_execution(
     let mut native_cleanup_failed = false;
     let mut cleanup_errors = Vec::new();
     let mut descendants = crate::events::descendants::DescendantTracker::default();
+    let mut children = super::children::Children::default();
+    let native_agents = session.native_agents.load(Ordering::Acquire);
+    if native_agents {
+        children.parents = std::mem::take(&mut *session.child_parents.lock().await);
+    }
     let mut parent_terminal = None::<Completion>;
     let mut root_completion = None;
     let mut active_parent_turn = Some(native_address.turn_id.clone());
     let mut queued = std::mem::take(&mut *session.pending_messages.lock().await);
     queued.extend(initial_messages);
-    let mut initial_messages = queued.into_iter();
     let result = loop {
-        let native = if let Some(message) = initial_messages.next() {
+        if active_parent_turn.is_none()
+            && children.settled()
+            && (!native_agents || queued.is_empty())
+            && let Some(terminal) = parent_terminal.take()
+        {
+            if children.unlinked() {
+                return Err(lose_observation(
+                    &session,
+                    &request,
+                    &native_address,
+                    &descendants,
+                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
+                    forge_provider_api::ObservationFailure::UnexpectedExecution,
+                )
+                .await);
+            }
+            if native_agents {
+                *session.child_parents.lock().await = children.parents;
+            }
+            break terminal;
+        }
+        let native = if let Some(message) = queued.pop_front() {
             Ok(message)
         } else {
             tokio::select! {
@@ -443,7 +468,12 @@ async fn observe_execution(
         let method = (!message.method.is_empty()).then_some(message.method.as_str());
         let id = message.id.clone();
         let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
-        if method.is_some_and(|method| method.eq_ignore_ascii_case("error")) {
+        if native_agents && method == Some("thread/started") && id.is_none() {
+            children.thread_started(&message);
+        }
+        if method.is_some_and(|method| method.eq_ignore_ascii_case("error"))
+            && (!native_agents || params.thread_id.is_none_or(|id| id == native_address.thread_id))
+        {
             let result = async {
                 let events = session
                     .normalization
@@ -475,11 +505,43 @@ async fn observe_execution(
             }
             continue;
         }
-        if let Ok(address) = crate::events::decode::NativeAddress::deserialize(&message.params) {
-            // Malformed collaboration items cannot establish ownership.
-            let lifecycle =
-                crate::events::decode::agent_lifecycle_list(&message, &message.method, &address)
-                    .unwrap_or_default();
+        if id.is_none()
+            && let Ok(address) = crate::events::decode::NativeAddress::deserialize(&message.params)
+        {
+            let mut lifecycle = match crate::events::decode::agent_lifecycle_list(
+                &message,
+                &message.method,
+                &address,
+            ) {
+                Ok(events) => events,
+                Err(source) if native_agents => {
+                    return Err(lose_observation(
+                        &session,
+                        &request,
+                        &native_address,
+                        &descendants,
+                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                            .with_source(source),
+                        forge_provider_api::ObservationFailure::Protocol,
+                    ).await);
+                }
+                Err(_) => Vec::new(),
+            };
+            if native_agents && !lifecycle.is_empty() {
+                session.normalization.lock().await.replay_sensitive = true;
+                if let Err(error) = children.link(
+                    &native_address,
+                    &request.scope,
+                    &params,
+                    &mut lifecycle,
+                    &mut queued,
+                ) {
+                    return Err(lose_observation(
+                        &session, &request, &native_address, &descendants, error,
+                        forge_provider_api::ObservationFailure::Protocol,
+                    ).await);
+                }
+            }
             descendants.observe(
                 &message.method,
                 &address,
@@ -501,7 +563,12 @@ async fn observe_execution(
                 continue;
             }
             let request_thread = params.thread_id;
-            if request_thread.is_some_and(|thread| thread != native_address.thread_id) {
+            let child = request_thread
+                .zip(params.turn_id())
+                .and_then(|(thread, turn)| children.caller(thread, turn));
+            if request_thread.is_some_and(|thread| thread != native_address.thread_id)
+                && child.is_none()
+            {
                 session
                     .rpc
                     .lock()
@@ -523,7 +590,7 @@ async fn observe_execution(
                     }
                     Ok(())
                 }
-                handled = handle_native_request(&session, &request, message) => handled,
+                handled = handle_native_request(&session, &request, message, child) => handled,
             };
             if let Err(error) = handled {
                 return Err(lose_observation(
@@ -557,6 +624,49 @@ async fn observe_execution(
             continue;
         };
         if thread_id != native_address.thread_id {
+            if native_agents {
+                if method == Some("turn/completed") && !cancelled
+                    && active_parent_turn.is_some() && queued.is_empty()
+                {
+                    match children.recover_reply(&session, thread_id, &message, &mut queued, &mut cancel).await {
+                        Ok(true) => {
+                            cancelled = true;
+                            let mut errors = Vec::new();
+                            record_interrupt_attempt(
+                                interrupt_native(&session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await,
+                                &mut retry_interrupt_on_start, &mut errors,
+                            );
+                            if !errors.is_empty() {
+                                native_cleanup_failed = true;
+                                cleanup_errors.extend(errors);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => return Err(lose_observation(
+                            &session, &request, &native_address, &descendants, error,
+                            forge_provider_api::ObservationFailure::Protocol,
+                        ).await),
+                    }
+                }
+                if let Err(error) = children.observe(&session, thread_id, &message).await {
+                    return Err(lose_observation(
+                        &session, &request, &native_address, &descendants, error,
+                        forge_provider_api::ObservationFailure::Protocol,
+                    ).await);
+                }
+                if cancelled && method == Some("turn/started")
+                    && let Some(turn) = params.turn_id()
+                    && children.caller(thread_id, turn).is_some()
+                    && let Err(error) = session.rpc.lock().await.acknowledge(
+                        "turn/interrupt",
+                        requests::Interrupt { thread_id, turn_id: turn },
+                        ProviderOperation::TurnInterrupt,
+                    ).await
+                {
+                    native_cleanup_failed = true;
+                    cleanup_errors.push(error);
+                }
+            }
             continue;
         }
         match method {
@@ -663,11 +773,6 @@ async fn observe_execution(
         if let Some(terminal) = terminal {
             parent_terminal.get_or_insert(terminal);
         }
-        if active_parent_turn.is_none()
-            && let Some(terminal) = parent_terminal.take()
-        {
-            break terminal;
-        }
     };
 
     session.finish_first_turn();
@@ -675,7 +780,7 @@ async fn observe_execution(
         .pending_messages
         .lock()
         .await
-        .extend(initial_messages);
+        .extend(queued);
     if let Some(execution) = session.active.lock().await.as_mut() {
         execution.turn_updates.send_replace(None);
     }

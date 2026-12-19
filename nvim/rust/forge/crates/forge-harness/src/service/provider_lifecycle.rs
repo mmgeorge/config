@@ -429,7 +429,6 @@ impl SessionController {
         messages: &MessageSender,
     ) -> Result<()> {
         self.attach_timeout(messages).await?;
-        self.attach_agents(messages).await?;
         self.attach_provider_events(&self.provider_handle(), Some(messages.clone()))
             .await?;
         Ok(())

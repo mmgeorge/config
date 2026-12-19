@@ -25,9 +25,6 @@ pub(super) fn apply(
                     submission,
                     Some(inbox),
                 ),
-                TurnStartInputs::Child => store
-                    .save_native_turn_start(record, edit, pending)
-                    .map(|saved| (saved, false)),
             },
         ),
         TurnEvent::Error { .. } | TurnEvent::ModelResolved(_) => {

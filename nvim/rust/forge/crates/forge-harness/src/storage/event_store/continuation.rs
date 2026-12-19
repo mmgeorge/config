@@ -10,7 +10,7 @@
 //! saved-history hydration rule.
 use super::{check::CheckOwner, fork_lineage};
 use forge_harness_storage::continuation::{
-    ChildHistory, ContinuationSource, child_history, continuation_source, has_started_turn,
+    ContinuationSource, continuation_source, has_started_turn,
     read_exchange,
 };
 pub(super) use forge_harness_storage::continuation::{
@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 
 use crate::error::{Context, Result};
 use crate::{
-    agent::ManagedSpawnHistory,
     checks::{CheckRun, CheckState, completion},
     storage::{SqliteStore, objects::ObjectStore},
 };
@@ -44,56 +43,12 @@ impl SqliteStore {
         self.read_snapshot(|| build_handoff(&self.connection, &self.objects, session_id))
     }
 
-    /// Freeze the visible parent conversation before the child provider starts.
-    pub(crate) fn managed_spawn_history(
-        &self,
-        session_id: &str,
-        assigning_exchange: &str,
-    ) -> Result<Option<ManagedSpawnHistory>> {
-        self.read_snapshot(|| {
-            capture_history(
-                &self.connection,
-                &self.objects,
-                session_id,
-                assigning_exchange,
-            )
-        })
-    }
-
     /// Report whether the interactive chat continues on a different provider.
     pub(crate) fn event_is_continuation(&self, session_id: &str) -> Result<bool> {
         Ok(continuation_source(&self.connection, session_id)?.is_some())
     }
 }
 
-/// Append only the immediate parent's closed exchanges to its pinned lineage.
-fn capture_history(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    assigning_exchange: &str,
-) -> Result<Option<ManagedSpawnHistory>> {
-    let Some(ChildHistory {
-        source,
-        history,
-        through_session_id,
-        through_exchange_id,
-    }) = child_history(connection, session_id, assigning_exchange)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(ManagedSpawnHistory {
-        through_session_id,
-        through_exchange_id,
-        handoff: assemble(
-            connection,
-            objects,
-            source,
-            history,
-            HandoffRecipient::Child,
-        )?,
-    }))
-}
 
 /// Build the handoff on one read snapshot.
 fn build_handoff(

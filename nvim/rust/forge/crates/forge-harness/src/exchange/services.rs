@@ -49,8 +49,6 @@ pub(crate) struct OwnerServices {
     pub(crate) cancellation: Arc<crate::broker::TurnCancellation>,
     /// Session approval resources collected by owner-issued cancellation work.
     pub(crate) permissions: Arc<crate::provider::approval::PermissionCoordinator>,
-    /// Child resource ownership retained throughout collection.
-    pub(crate) children: Arc<crate::agent::AgentCoordinator>,
     /// Identified project-check processes collected with current exchange work.
     pub(crate) checks: Arc<crate::checks::CheckSupervisor>,
     /// Session task budget used by owner-controlled task creation.

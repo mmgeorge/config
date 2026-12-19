@@ -27,6 +27,7 @@ pub(crate) struct HostInvocation {
     scope: InvocationScope,
     submission_invocation: super::contract::SubmissionInvocation,
     executor: ControlToolExecutor,
+    child_executor: ControlToolExecutor,
     template: ControlTurnContext,
     permissions: Arc<crate::permissions::provider::ProviderPermissionContext>,
     directories: Mutex<Option<super::approval::DirectoryExecution>>,
@@ -42,7 +43,13 @@ pub(crate) struct HostInvocation {
     state: Mutex<InvocationState>,
     changed: Notify,
     live_host_effects: Option<super::LiveHostEffectSender>,
-    calls: Mutex<std::collections::HashMap<forge_provider_api::control::ToolCallId, Arc<HostCall>>>,
+    calls: Mutex<std::collections::HashMap<CallAddress, Arc<HostCall>>>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct CallAddress {
+    actor: InvocationScope,
+    id: forge_provider_api::control::ToolCallId,
 }
 
 /// Answer a call that the host refused before it produced any effect.
@@ -84,6 +91,7 @@ impl HostCall {
 enum HostCallTransport {
     Direct,
     Http,
+    Child,
 }
 
 #[derive(Clone)]
@@ -265,6 +273,24 @@ impl HostInvocation {
             .as_ref()
             .map(crate::skill::SkillExecution::event_observer);
         let checkpoint = context.checkpoint.clone();
+        // Keep access checks and the task's revocation fence, without handing a
+        // child a check lease, task controls or an endpoint for session changes.
+        let child = ControlTurnContext {
+            checkpoint: checkpoint.clone(),
+            permission_policy: context.permission_policy.clone(),
+            permission_required: context.permission_required,
+            task_controller: context.task_controller.clone(),
+            task_generation: context.task_generation,
+            task_authority_progress: context.task_authority_progress.clone(),
+            submission_cancelled: context.submission_cancelled.clone(),
+            question_discussion: context.question_discussion,
+            workspace_root: context.workspace_root.clone(),
+            repository_access: context.repository_access.clone(),
+            repository_process: context.repository_process.clone(),
+            repository: context.repository.clone(),
+            lsp: context.lsp.clone(),
+            ..ControlTurnContext::inactive(context.mode)
+        };
         Self {
             provider_closed,
             provider_id,
@@ -273,6 +299,7 @@ impl HostInvocation {
             submission_invocation: request.submission_invocation(),
             template: context.clone(),
             executor: ControlToolExecutor::new(context),
+            child_executor: ControlToolExecutor::new(child),
             permissions,
             directories: Mutex::new(directories),
             tools: tools.iter().map(|tool| tool.name.to_owned()).collect(),
@@ -316,6 +343,7 @@ impl HostInvocation {
         let native_input = state.native_input;
         drop(state);
         self.executor.cancel();
+        self.child_executor.cancel();
         self.directories
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -457,6 +485,7 @@ impl HostInvocation {
             })
             .await;
         self.executor.finish().await;
+        self.child_executor.finish().await;
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -481,7 +510,7 @@ impl HostInvocation {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         endpoint_result?;
-        if self.executor.mutation_failed() || self.endpoint.mutation_failed() {
+        if self.executor.mutation_failed() || self.child_executor.mutation_failed() || self.endpoint.mutation_failed() {
             return Err(HostEffectFailure::Uncertain);
         }
         let mut state = self
@@ -573,9 +602,20 @@ impl HostInvocation {
         call_id: forge_provider_api::control::ToolCallId,
         record: &HostCall,
         admitted: &mut AdmittedEffect<'_>,
+        child: Option<&forge_provider_api::TurnAddress>,
     ) -> Result<ToolReply, ProviderError> {
-        let invocation = ControlToolInvocation::from(record.call.clone());
-        let outcome = self.executor.execute(invocation).await;
+        let mut invocation = ControlToolInvocation::from(record.call.clone());
+        if let Some(child) = child {
+            invocation.child = Some(crate::tools::ChildPublication {
+                binding: self.binding.clone(),
+                sink: self.permissions.child_sink(&self.scope, child).ok_or_else(rejected)?,
+            });
+        }
+        let executor = match record.transport {
+            HostCallTransport::Child => &self.child_executor,
+            HostCallTransport::Direct | HostCallTransport::Http => &self.executor,
+        };
+        let outcome = executor.execute(invocation).await;
         // A call that fails before producing its batch, such as a question wait retired by
         // cancellation, publishes no host effect. Its absence is certain, so it must not leave
         // the invocation's collection uncertain and fail the owner's observation.
@@ -630,8 +670,32 @@ impl ProviderTools for HostInvocation {
         scope: &InvocationScope,
         call: ToolCall,
     ) -> Result<ToolReply, ProviderError> {
-        self.dispatch_tool(scope, call, HostCallTransport::Direct)
+        self.dispatch_tool(scope, call, HostCallTransport::Direct, None)
             .await
+    }
+
+    async fn call_observed_child(
+        &self,
+        parent: &InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+        call: ToolCall,
+    ) -> Result<String, ProviderError> {
+        self.call_observed_child_reply(parent, child, call).await.map(|reply| reply.text)
+    }
+
+    async fn call_observed_child_reply(
+        &self,
+        parent: &InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+        call: ToolCall,
+    ) -> Result<ToolReply, ProviderError> {
+        if parent != &self.scope || !self.permissions.live_child(parent, child) {
+            return Err(rejected());
+        }
+        if !self.permissions.child_tool(&call.name) {
+            return Ok(ToolReply::failed("This tool requires the main agent."));
+        }
+        self.dispatch_tool(parent, call, HostCallTransport::Child, Some(child)).await
     }
 
     /// Gate the actual HTTP call under the invocation selected by the binding endpoint.
@@ -640,7 +704,7 @@ impl ProviderTools for HostInvocation {
         scope: &InvocationScope,
         call: ToolCall,
     ) -> Result<ToolReply, ProviderError> {
-        self.dispatch_tool(scope, call, HostCallTransport::Http)
+        self.dispatch_tool(scope, call, HostCallTransport::Http, None)
             .await
     }
 }
@@ -652,15 +716,20 @@ impl HostInvocation {
         scope: &InvocationScope,
         call: ToolCall,
         transport: HostCallTransport,
+        child: Option<&forge_provider_api::TurnAddress>,
     ) -> Result<ToolReply, ProviderError> {
         if scope != &self.scope || !self.tools.contains(&call.name) {
             return Err(rejected());
         }
+        let address = CallAddress {
+            actor: child.map_or(scope, |child| &child.scope).clone(),
+            id: call.id.clone(),
+        };
         // A committed reply remains deliverable after its own effect retires task authority.
         let retained = {
             let calls = self.calls.lock().map_err(|_| rejected())?;
             calls
-                .get(&call.id)
+                .get(&address)
                 .map(|record| {
                     if !record.matches(&call, transport) {
                         return Err(rejected());
@@ -679,7 +748,7 @@ impl HostInvocation {
         admitted.published = true;
         let (record, fresh) = {
             let mut calls = self.calls.lock().map_err(|_| rejected())?;
-            if let Some(record) = calls.get(&call.id) {
+            if let Some(record) = calls.get(&address) {
                 if !record.matches(&call, transport) {
                     return Err(rejected());
                 }
@@ -691,13 +760,27 @@ impl HostInvocation {
                     state: Mutex::new(HostCallState::Running),
                     changed: Notify::new(),
                 });
-                calls.insert(record.call.id.clone(), record.clone());
+                calls.insert(address, record.clone());
                 (record, true)
             }
         };
         if fresh {
             let _running = RunningHostCall(record.clone());
             let result = async {
+                if let Some(child) = child {
+                    let decision = self.permissions.authorize_observed_child(scope, child, PermissionRequest {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        provider: self.provider_id.clone(),
+                        subject: record.call.item_id.clone().map_or(PermissionSubject::Unattached, PermissionSubject::Tool),
+                        reason: None,
+                        target_list: vec![PermissionTarget::HostTool { name: record.call.name.clone() }],
+                    }).await;
+                    match decision {
+                        PermissionResponse::Allow => {}
+                        PermissionResponse::Cancelled => return Err(ProviderError::Cancelled),
+                        PermissionResponse::Deny { reason } => return Ok(ToolReply::failed(reason.unwrap_or_else(|| "Harness denied the child tool call.".into()))),
+                    }
+                }
                 if transport == HostCallTransport::Http
                     && let Some(denial) = self.authorize_http_tool(scope, &record.call.name).await?
                 {
@@ -705,7 +788,7 @@ impl HostInvocation {
                 }
                 // The exchange owner records and retires questions independently of their native reply.
                 admitted.published = record.call.name == "question_ask";
-                self.execute_call(record.call.id.clone(), &record, &mut admitted)
+                self.execute_call(record.call.id.clone(), &record, &mut admitted, child)
                     .await
             }
             .await;

@@ -93,26 +93,10 @@ pub enum AgentLifecycleEvent {
         outcome: AgentOutcome,
     },
 }
-#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-/// Reports Harness-owned execution independently of native provider delegation.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+/// Report whether a binding emits native child observations.
 pub struct AgentCapability {
     pub observe: bool,
-    pub spawn: bool,
-    pub input: bool,
-    pub interrupt: bool,
-    pub parallel: bool,
-}
-
-impl Default for AgentCapability {
-    fn default() -> Self {
-        Self {
-            observe: true,
-            spawn: true,
-            input: true,
-            interrupt: true,
-            parallel: true,
-        }
-    }
 }
 
 /// Identify the existing parent turn that initiated a child delegation.
@@ -129,6 +113,12 @@ pub struct AgentDelegation {
 /// Describe child metadata independently of the enclosing event's child identity.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentDescription {
+    /// Model observed at child dispatch, independent of requested role defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Thinking level reported for this child execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// Preserve an observed parent agent relationship.
     pub parent_agent_id: Option<AgentId>,
     /// Attribute delegation only to its original known parent turn.

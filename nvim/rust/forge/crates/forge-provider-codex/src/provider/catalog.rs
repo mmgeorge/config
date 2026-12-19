@@ -6,7 +6,7 @@ use super::session::CodexBinding;
 use crate::error::{connection_failure, failure};
 use crate::transport::requests;
 use crate::transport::rpc::NativeRpc;
-use forge_provider_api::catalog::{AgentDefinition, McpQuery, QueryContext};
+use forge_provider_api::catalog::{AgentDefinition, McpQuery, QueryContext, ResourceScope};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::{ProviderError, ProviderModel};
 use std::sync::Arc;
@@ -14,18 +14,26 @@ use std::sync::atomic::Ordering;
 
 /// Codex exposes no resolved role catalog. Files identify editable definitions
 /// but cannot establish which roles the current thread loaded.
-pub(super) fn agent_files(workspace: &str) -> std::io::Result<Vec<AgentDefinition>> {
+pub(crate) fn agent_files(workspace: &str) -> std::io::Result<Vec<(AgentDefinition, ResourceScope)>> {
+    let sources = (crate::REGISTRATION.native_sources)(std::path::Path::new(workspace), None);
+    discover_roles(&sources)
+}
+
+fn discover_roles(
+    sources: &forge_provider_api::discovery::NativeSources,
+) -> std::io::Result<Vec<(AgentDefinition, ResourceScope)>> {
     #[derive(serde::Deserialize)]
     struct Role {
         name: String,
         description: Option<String>,
         model: Option<String>,
         developer_instructions: String,
+        model_reasoning_effort: Option<String>,
     }
 
-    let sources = (crate::REGISTRATION.native_sources)(std::path::Path::new(workspace), None);
-    let mut roles = std::collections::BTreeMap::new();
-    for (path, _) in sources.agent_definition_list()? {
+    let mut roles = std::collections::BTreeMap::<String, (AgentDefinition, ResourceScope)>::new();
+    let mut duplicate = std::collections::BTreeSet::new();
+    for (path, scope) in sources.agent_definition_list()? {
         let document = match std::fs::read_to_string(&path) {
             Ok(document) => document,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -38,19 +46,38 @@ pub(super) fn agent_files(workspace: &str) -> std::io::Result<Vec<AgentDefinitio
         if name.is_empty() || role.developer_instructions.trim().is_empty() {
             continue;
         }
+        if roles.contains_key(name) {
+            duplicate.insert(name.to_owned());
+        }
         // First definition in a directory wins. Deeper workspace layers take precedence.
-        if roles.get(name).is_some_and(|existing: &AgentDefinition| {
+        if roles.get(name).is_some_and(|(existing, _)| {
             existing.path.as_deref().and_then(std::path::Path::parent) == path.parent()
         }) {
             continue;
         }
-        roles.insert(name.to_owned(), AgentDefinition {
+        let editable = path.is_absolute()
+            && crate::resources::role_document(&path, name, &document).is_ok();
+        let definition = AgentDefinition {
+            controls: forge_provider_api::catalog::AgentControls {
+                model_ids: None,
+                enablement: false,
+                model: editable,
+                effort: editable,
+            },
             name: name.to_owned(),
             description: role.description,
             model: role.model,
             path: Some(path),
             enabled: None,
-        });
+            effort: role.model_reasoning_effort,
+            ..Default::default()
+        };
+        roles.insert(name.to_owned(), (definition, scope));
+    }
+    for name in duplicate {
+        if let Some((role, _)) = roles.get_mut(&name) {
+            role.controls = Default::default();
+        }
     }
     Ok(roles.into_values().collect())
 }
@@ -127,7 +154,12 @@ impl CodexProvider {
         let connection = self.query_connection(context).await;
         let (rpc, _, _) = connection?;
 
-        rpc.models(ProviderOperation::ModelList).await
+        Ok(rpc
+            .models(ProviderOperation::ModelList)
+            .await?
+            .into_iter()
+            .map(|entry| entry.model)
+            .collect())
     }
 
     /// Read native skill definitions while preserving the existing reader and resource choices.
@@ -257,4 +289,41 @@ impl CodexProvider {
 pub(super) enum CatalogConnection {
     Starting(tokio::task::JoinHandle<Result<Arc<NativeRpc>, ProviderError>>),
     Ready(Arc<NativeRpc>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::ServerConfig;
+    use forge_provider_api::discovery::{AgentFormat, NativeSources};
+
+    #[test]
+    fn user_role_without_config_file_can_be_selected_until_shadowed() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user/agents");
+        let project = root.path().join("project/agents");
+        let sources = NativeSources {
+            agent_format: Some(AgentFormat::Toml),
+            agents: vec![(user.clone(), ResourceScope::Global), (project.clone(), ResourceScope::Workspace)],
+            ..Default::default()
+        };
+        let role = "name = 'baker'\ndescription = 'Test recipes'\ndeveloper_instructions = 'Use rye.'";
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("rye.toml"), role).unwrap();
+        let (definition, scope) = discover_roles(&sources).unwrap().pop().unwrap();
+        assert!(definition.controls.model && definition.controls.effort);
+        assert!(ServerConfig::default().accepts_role(&definition, scope));
+        let conflict: ServerConfig = serde_json::from_value(serde_json::json!({
+            "config": { "agents": { "baker": { "config_file": root.path().join("elsewhere.toml") } } }
+        })).unwrap();
+        assert!(!conflict.accepts_role(&definition, scope));
+
+        std::fs::create_dir_all(&project).unwrap();
+        let local = project.join("sourdough.toml");
+        std::fs::write(&local, role).unwrap();
+        let (shadow, scope) = discover_roles(&sources).unwrap().pop().unwrap();
+        assert_eq!(shadow.path, Some(local));
+        assert!(!shadow.controls.model && !shadow.controls.effort);
+        assert!(!ServerConfig::default().accepts_role(&shadow, scope));
+    }
 }

@@ -1341,7 +1341,10 @@ function M.open(options, callback)
         owner.timeline_navigation = navigation
         owner.timeline_key, owner.restore_timeline = target, target
       end
-      owner.focused_exchange = exchange_id
+      -- A native notice uses the parent exchange to authorize selection.
+      -- Its child transcript has independent exchange IDs.
+      owner.focused_exchange = nil
+      if not target:match("^native%-agent:") then owner.focused_exchange = exchange_id end
       owner.sync()
       settle(nil)
     end, nil, function()

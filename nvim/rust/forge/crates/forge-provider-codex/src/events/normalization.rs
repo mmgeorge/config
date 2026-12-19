@@ -561,6 +561,63 @@ impl CodexNormalization {
         Ok(vec![activity])
     }
 
+    /// Preserve live responses, including unphased messages that may already be the answer.
+    pub(crate) fn needs_child_reply(&self, address: &TurnAddress) -> bool {
+        !self.terminal.contains_key(&address.turn_id)
+            && !self.items.iter().any(|((turn, _, _), item)| {
+                turn == &address.turn_id
+                    && item.completed.is_some()
+                    && matches!(
+                        item.kind,
+                        NativeItemKind::AgentMessage(
+                            MessageClassification::Known(AgentMessageRole::Response)
+                                | MessageClassification::Unclassified
+                        )
+                    )
+            })
+    }
+
+    /// Complete a missing final answer through the live message path without replacing
+    /// an unrelated item, a conflicting partial text or an abandoned draft.
+    pub(crate) fn recover_child_reply(
+        &mut self,
+        address: &TurnAddress,
+        id: String,
+        text: &str,
+    ) -> Vec<AdapterActivity> {
+        if id.trim().is_empty() || text.trim().is_empty() || !self.needs_child_reply(address) {
+            return Vec::new();
+        }
+        let classification = MessageClassification::Known(AgentMessageRole::Response);
+        if self.items.iter().any(|((turn, native, _), item)| {
+            if turn != &address.turn_id {
+                return false;
+            }
+            let reply = matches!(item.kind, NativeItemKind::AgentMessage(role)
+                if role == classification || role == MessageClassification::Unclassified);
+            if native == &id {
+                !reply || !text.starts_with(&item.text)
+            } else {
+                reply
+            }
+        }) {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if self.message(
+            address, id, ItemPart::Message,
+            ItemStart::AgentMessage(AgentMessageStart {
+                text: Default::default(),
+                classification,
+            }),
+            NativeTextObservation::Completed(Some(text)),
+            &mut events,
+        ).is_err() {
+            return Vec::new();
+        }
+        events
+    }
+
     /// Normalize late observations only for exact retained native ownership.
     pub async fn normalize_retained(
         &mut self,
@@ -634,6 +691,15 @@ impl CodexNormalization {
         self.items
             .values()
             .any(|item| item.lifetime == NativeItemLifetime::Background && item.completed.is_none())
+    }
+
+    /// Preserve native worker ownership until every retained command on this turn ends.
+    pub(crate) fn pending_commands(&self, address: &TurnAddress) -> bool {
+        self.items.iter().any(|((turn, _, _), item)| {
+            turn == &address.turn_id
+                && item.lifetime == NativeItemLifetime::Background
+                && item.completed.is_none()
+        })
     }
 
     /// Resolve a retained host command to private protocol identities for exact native collection.

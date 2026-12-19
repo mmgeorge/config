@@ -1,7 +1,7 @@
 use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 use forge_provider_api::{Todo, TodoStatus};
 use forge_provider_runtime::error::now_ms;
-use github_copilot_sdk::SessionEvent;
+use copilot_sdk::SessionEvent;
 
 pub fn decode_compaction(
     event: &SessionEvent,
@@ -175,7 +175,7 @@ pub(crate) fn provider_change_set(envelope: Changes) -> ProviderChangeSet {
 }
 
 /// Decode the entire ordered list or reject the snapshot if any row is malformed.
-pub(crate) fn todos(rows: Vec<github_copilot_sdk::rpc::PlanSqlTodosRow>) -> Option<Vec<Todo>> {
+pub(crate) fn todos(rows: Vec<copilot_sdk::rpc::PlanSqlTodosRow>) -> Option<Vec<Todo>> {
     rows.into_iter()
         .map(|row| {
             let text = row
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn todos_require_complete_ordered_rows() {
         use forge_provider_api::{Todo, TodoStatus};
-        use github_copilot_sdk::rpc::PlanSqlTodosRow;
+        use copilot_sdk::rpc::PlanSqlTodosRow;
         let row = |id: &str, title: &str, status: &str| PlanSqlTodosRow {
             id: Some(id.to_owned()),
             title: Some(title.to_owned()),

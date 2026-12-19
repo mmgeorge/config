@@ -6,77 +6,13 @@ The transport metadata comes from the shared contract. Each entry summarizes the
 
 All calls inherit the [request lifecycle and failure contract](lua-client.md#requestspec-callback-progress). Method failures do not select another session or close an otherwise valid connection.
 
-## `session.active.agent.followup`
-
-Submit follow-up work to an existing agent.
-
-- **Context:** Explicit existing session/provider.
-- **Input:** target and message.
-- **Result and effects:** Returns the follow-up operation result.
-- **Boundary:** The agent's current lifecycle determines whether work starts or is queued.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
-
-### Contract
-
-Requires nonempty `target` and `message` strings. The target resolves within this root session. Returns `agent`, `task` and the `command_result` receipt after durable admission. The child retains its conversation and receives a new assignment, queued if earlier work is active. Repeating the same operation and work returns the existing result. Reusing an operation identity with different target or text fails. Unknown targets, invalid profiles, capacity, and persistence failures remain explicit. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
-
-## `session.active.agent.interrupt`
-
-Interrupt an explicitly identified agent.
-
-- **Context:** Explicit existing session/provider.
-- **Input:** Target agent and optional captured task identity.
-- **Result and effects:** Returns the interruption operation result.
-- **Boundary:** Interrupting does not erase the agent's recorded history.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
-
-### Contract
-
-Requires nonempty `target` (string). Pass the captured `task_id` to bind the operation to the selected child task. The service rejects a stale task identity and leaves the successor running. Returns `{ "status": "interrupting", "target": target }` after recording the interruption within the selected root session. Provider cleanup can continue after acknowledgement. Committed child history remains visible. Unknown targets and cancellation failures are explicit. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
-
-## `session.active.agent.interrupt_all`
-
-Interrupt the selected session's agents.
-
-- **Context:** Explicit existing session/provider.
-- **Input:** The explicit parent-session context.
-- **Result and effects:** Returns the aggregate interruption operation result.
-- **Boundary:** The scope is this session's agents, not unrelated host sessions.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
-
-### Contract
-
-Accepts an empty parameter object. Returns `{ "status": "interrupting" }` after requesting interruption for each managed child in this root session. The primary agent and unrelated root sessions are outside that iteration. A child interruption failure stops the call and can leave earlier interruption requests already applied. The response does not establish provider cleanup completion. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
-
-## `session.active.agent.message.send`
-
-Send a message to an existing agent.
-
-- **Context:** Explicit existing session/provider.
-- **Input:** target and message.
-- **Result and effects:** Returns the routed agent-operation result.
-- **Boundary:** A message is distinct from starting a new agent or resuming an idle one.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
-
-### Contract
-
-Requires nonempty `target` and `message` strings. Returns the saved message object with `id`, `ordinal`, `message`, `delivery`, `task_id`, and `created_at_ms`. Delivery is `steered` when an active provider accepts native steering, otherwise `queued` for an input boundary. This does not start an idle child or create a follow-up task. Repeating the same identity/text returns the saved message. Different text under that identity fails. Unknown targets and persistence failures are explicit. Provider steering rejection retains the message as queued. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
-
 ## `session.active.agent.model.list`
 
-List models usable for a child agent.
+List models for a background workflow in the current session's workspace.
 
 - **Context:** Explicit existing session/provider.
 - **Input:** provider and the explicit parent-session context.
-- **Result and effects:** Returns the agent-model catalog.
+- **Result and effects** Returns the selected provider’s models and capabilities.
 - **Boundary:** Provider availability and discovery failure remain explicit.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
 
@@ -84,23 +20,7 @@ List models usable for a child agent.
 
 ### Contract
 
-Requires `provider` (string), parsed as a supported backend kind. Returns an array of [BackendModel](runtime-schemas.md#backendmodel) for launching a child using the current session's workspace/access policy. Discovery may contact or launch that provider and has a 30-second deadline. It does not create a child agent or send a prompt. Unknown providers and discovery failures fail explicitly. It emits no request progress.
-
-## `session.active.agent.start`
-
-Start an agent within the selected session.
-
-- **Context:** Explicit existing session/provider.
-- **Input:** The agent launch request accepted by the coordinator.
-- **Result and effects:** Returns launch information and ensuing agent state.
-- **Boundary:** The agent receives its own execution identity under the parent session.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
-
-### Contract
-
-Requires nonblank `text` and accepts optional `profile`, `access`, `attachments` and model `selection`. `access: "read"` removes write authority and `access: "write"` requires write access from both the parent and the profile. Omit `access` to use the profile setting. The profile selects the child provider, model defaults and History. A caller-supplied `fork` fails decoding. Fork copies a usable native checkpoint or sends finished history as a text handoff across providers. Fresh, empty history or a missing same-provider checkpoint starts a new conversation. A copy failure rejects admission. Returns `agent`, `task` and the `command_result` receipt after durable admission. Repeating the same operation and captured work returns that result. Reusing the identity for different work fails. Admission may queue provider execution. Profile/provider resolution, capacity, persistence, and ownership failures remain explicit. Supply a stable `operation_id` string for recovery. Omission generates a new UUID, so a repeated request without that identity cannot establish replay equivalence.
+Requires a `provider` string. Returns `models` and `capability` for background configuration. Workspace discovery may launch the selected provider and has a 30-second deadline. It sends no prompt and creates no child. Unknown providers and discovery failures fail explicitly. It emits no request progress.
 
 ## `session.active.approval.resolve`
 

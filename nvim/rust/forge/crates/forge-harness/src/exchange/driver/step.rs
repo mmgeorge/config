@@ -162,10 +162,7 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
-        if !self.commands.waiting_for_children()
-            && self
-                .admission(services, state, closed)
-                .retry_deferred_configuration
+        if self.admission(services, state, closed).retry_deferred_configuration
             && self
                 .deferred_configuration
                 .as_ref()
@@ -200,7 +197,7 @@ impl ExchangeDriver {
                                 ),
                                 input_control: InputControl::AtExecution,
                             };
-                            match self.intake.submit(request, None, None, reply) {
+                            match self.intake.submit(request, None, reply) {
                                 Ok(_) => self.deferred_configuration = None,
                                 Err(ExecuteCommandError::QueueFull) => {}
                                 Err(error) => {
@@ -335,11 +332,6 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
-        if state.command.is_none() && self.commands.waiting_for_children() {
-            let status = self.turn_status(state);
-            self.commands
-                .refresh_child_wait(&status, &services.children);
-        }
         let admission = self.admission(services, state, closed);
         let DriverState {
             foreground,
@@ -476,10 +468,7 @@ impl ExchangeDriver {
             || self.input_delivery.is_some()
             || !self.steering.is_empty()
             || opening;
-        let child_work = services.children.collection_count().has_work();
-        let active = self.commands.waiting_for_children()
-            || provider_work
-            || child_work
+        let active = provider_work
             || !state.pending.is_empty()
             || !state.check_runs.is_empty()
             || state.automatic_checks.is_some()
@@ -493,15 +482,13 @@ impl ExchangeDriver {
             || state.command.as_ref().is_some_and(ActiveCommand::can_stop);
         let mut broker = broker.lock().await;
         let mut stops_work = false;
-        let mut quiescence = None;
+        let mut collect_stop = false;
         let mut background_interrupt = None;
         // A Stop sends the provider's own interrupt and keeps the provider, in every state of
         // the turn: a command running or finished, a background terminal, a send the provider
         // has not answered, an unanswered steer, and an opening provider. What the interrupt
         // leaves behind is the provider's to end. Forge does not terminate and restart a
-        // provider to stop a turn. Child agents are the one exception, because a root
-        // interrupt does not reach their sessions.
-        let mut interrupt = !child_work;
+        // provider unless the interrupt fails or times out.
         let result = (|| -> crate::error::Result<_> {
             let mut observed = Vec::new();
             background_interrupt = match state.foreground.as_ref() {
@@ -536,14 +523,9 @@ impl ExchangeDriver {
                     || provider_work
                     || task_has_work
                     || broker.exchange_waits_for_deliverables()?);
-            if stops_work && (provider_work || child_work) {
+            if stops_work && provider_work {
                 services.cancellation.request();
-                let hold = services.children.begin_quiescence();
-                quiescence = Some((hold, Vec::new()));
-                {
-                    let (_, children) = quiescence.as_mut().expect("termination owns quiescence");
-                    *children = broker.owner_stop_child_targets()?;
-                }
+                collect_stop = true;
             }
             let task = task?;
             let mut input = Vec::new();
@@ -629,39 +611,23 @@ impl ExchangeDriver {
                 ));
             }
             if stops_work {
-                // Only a Stop that terminates the provider can lose an input the adapter
-                // already handed over. An interrupted provider keeps the input it accepted.
-                let unproven = if interrupt {
-                    None
-                } else {
-                    state
-                        .foreground
-                        .as_ref()
-                        .map(|runtime| runtime.transaction.stop_unproven_prompt())
-                        .transpose()?
-                        .flatten()
-                };
                 // An interrupted provider can still acknowledge the turn's own send, which
                 // decides the copy this Stop queues for it. The turn's collection settles
                 // that copy, and every Stop with a foreground turn starts one.
-                let interrupted = if interrupt {
-                    state
-                        .foreground
-                        .as_ref()
-                        .and_then(|runtime| runtime.transaction.interrupted_send())
-                } else {
-                    None
-                };
+                let interrupted = state
+                    .foreground
+                    .as_ref()
+                    .and_then(|runtime| runtime.transaction.interrupted_send());
                 let update = if restore {
                     services.input.suspend_and_discard_stop_inputs(
                         id.as_str(),
-                        unproven.as_deref(),
+                        None,
                         interrupted.as_ref(),
                     )?
                 } else {
                     services.input.suspend_for_stop(
                         id.as_str(),
-                        unproven.as_deref(),
+                        None,
                         interrupted.as_ref(),
                     )?
                 };
@@ -672,7 +638,7 @@ impl ExchangeDriver {
                     .foreground
                     .as_ref()
                     .is_some_and(|runtime| runtime.transaction.stop_unrecorded_provider_work());
-                let stopped = broker.owner_commit_stop(
+                broker.owner_commit_stop(
                     state
                         .foreground
                         .as_ref()
@@ -680,20 +646,14 @@ impl ExchangeDriver {
                     restored_input.as_deref(),
                     unrecorded_provider_work,
                     true,
-                )?;
-                if quiescence.is_some() {
-                    broker.owner_stop_children()?;
-                }
-                stopped
+                )?
             } else {
                 (
                     crate::exchange::command::CancellationOutcome::NoWork,
                     Vec::new(),
                 )
             };
-            if broker.stopped_close_pending() && quiescence.is_none() {
-                quiescence = Some((services.children.begin_quiescence(), Vec::new()));
-            }
+            collect_stop |= broker.stopped_close_pending();
             let outcome = if let Some(pause) = pause {
                 let task = task.as_ref().ok_or(TaskCommandFailure::MissingTask)?;
                 CommandOutcome::Task(broker.owner_commit_task_pause(
@@ -713,48 +673,33 @@ impl ExchangeDriver {
             observed.append(&mut events);
             Ok((outcome, observed, input))
         })();
-        interrupt &= quiescence
-            .as_ref()
-            .is_some_and(|(_, children)| children.is_empty());
-        let mut engine = None;
-        if quiescence.is_some()
-            && let Ok(Some(actor)) = broker
-                .execution_registry()
+        let engine = if collect_stop {
+            broker.execution_registry()
                 .existing_owner(&crate::provider::ThreadOwner::root(session_id))
-        {
-            if interrupt {
-                engine = Some(actor);
-            } else {
-                actor.begin_forced_stop();
-            }
-        }
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let settlement = broker.host_settlement();
         drop(broker);
         if stops_work {
             self.execution_retire(services);
         }
-        if let Some((quiescence, children)) = quiescence {
+        if collect_stop {
             if let Some(runtime) = state.foreground.as_mut() {
                 // The stop already returned each staged steer to the paused queue, so the
                 // stopped turn answers their deliveries before the acknowledgment.
                 runtime.release_steering();
-                if let TurnTransaction::Running { transaction, .. }
-                | TurnTransaction::Finalizing { transaction, .. } = &mut runtime.transaction
-                {
-                    transaction.agent_foreground_claim.take();
-                }
             }
             state.tasks.failed_turns.spawn(collect_failed_foreground(
                 state.foreground.take(),
                 crate::broker::TurnCancelled.into(),
                 ForegroundRetirement::Stop {
-                    interrupt,
                     background_interrupt,
                     engine,
                     provider,
                     settlement,
-                    children,
-                    quiescence,
                     publications: services.publications.clone(),
                 },
                 services.permissions.clone(),
@@ -763,7 +708,6 @@ impl ExchangeDriver {
         }
         let mut cleanup_events = Vec::new();
         if stops_work {
-            self.commands.interrupt_child_wait(session_id, step);
             if let Some(ActiveCommand::Task(run)) = state.command.as_mut() {
                 run.stop();
             }
@@ -1331,7 +1275,6 @@ impl ExchangeDriver {
                     || command.is_some()
                     || !pending.is_empty()
                     || self.commands.has_pending()
-                    || self.commands.waiting_for_children()
                     || self.input_delivery.is_some()
                     || !self.steering.is_empty()
                     || !input_cleanup.is_empty()

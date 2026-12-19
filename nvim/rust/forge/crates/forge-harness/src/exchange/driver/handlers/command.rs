@@ -179,24 +179,6 @@ impl ExchangeDriver {
                     }
                 }
             }
-            CommandEvent::Agent(event) => {
-                let Some(ActiveCommand::Agent(run)) = command.take() else {
-                    unreachable!("child coordinator facts belong to the active agent command")
-                };
-                match event {
-                    crate::exchange::agent_command::AgentCommandEvent::Completed(outcome) => {
-                        self.commands.finish(
-                            run.command,
-                            outcome.map(CommandOutcome::Agent),
-                            session_id,
-                            step,
-                        );
-                    }
-                    crate::exchange::agent_command::AgentCommandEvent::ObservationDeadline => {
-                        *command = Some(ActiveCommand::Agent(run));
-                    }
-                }
-            }
             CommandEvent::Rollback(event) => {
                 let Some(ActiveCommand::Rollback(mut run)) = command.take() else {
                     unreachable!("rollback facts belong to the retained rollback command")
@@ -618,15 +600,6 @@ impl ExchangeDriver {
                 };
                 collection_signals_move(foreground.as_mut(), || run.take_collection_signal());
                 match progress {
-                    Ok(NativeCommandProgress::WaitForChildren(exchange)) => {
-                        let activity = services.children.activity();
-                        let mut waiting = (*run).into_pending_configuration();
-                        waiting.child_admission.get_or_insert_with(|| {
-                            services.children.hold_new_assignments(exchange.as_str())
-                        });
-                        self.commands.wait_for_children(waiting, exchange, activity);
-                        services.input.changed.notify_one();
-                    }
                     Ok(NativeCommandProgress::Waiting { events, updates }) => {
                         publish_control(events, None, env.context(step), &id);
                         publish_updates(
@@ -694,7 +667,7 @@ impl ExchangeDriver {
                         let steering_unsent = matches!(&error, OperationFailure::SteeringUnsent(_));
                         if let OperationFailure::Validation(error) = error {
                             if matches!(error.kind(), crate::error::HarnessError::ProviderError(provider_error)
-                                if configuration_waits_for_child(provider_error))
+                                if configuration_waits_for_execution(provider_error))
                                 && let Command::ConfigureSession(
                                     crate::exchange::command::ConfigurationChange::Settings(patch),
                                 ) = &run.command.record.request.command

@@ -1,8 +1,8 @@
 use crate::failure::{Context, Result};
 use forge_provider_api::lifecycle::ObservationFailure;
 use forge_provider_runtime::error::now_ms;
-use github_copilot_sdk::SessionEvent;
-use github_copilot_sdk::subscription::RecvErrorKind;
+use copilot_sdk::SessionEvent;
+use copilot_sdk::subscription::RecvErrorKind;
 use std::{sync::Arc, time::Instant};
 
 /// Distinguish pending initialization from its established native outcome.
@@ -96,7 +96,7 @@ impl SessionEventStream {
 
     /// Drain a subscription installed before the native session starts.
     pub(crate) fn from_subscription(
-        mut subscription: github_copilot_sdk::subscription::EventSubscription,
+        mut subscription: copilot_sdk::subscription::EventSubscription,
         session_id: String,
         accepts: fn(&SessionEvent) -> bool,
         harness_session_id: String,

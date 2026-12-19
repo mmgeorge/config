@@ -18,45 +18,56 @@ enum ConsumptionReport {
 
 #[tokio::test]
 async fn steering_reports_keep_one_consumed_input_in_the_original_exchange() -> Result<()> {
-    for report in [
-        ConsumptionReport::BeforeAcknowledgement,
-        ConsumptionReport::AfterAcknowledgement,
-        ConsumptionReport::AfterAnswer,
-        ConsumptionReport::Never,
-    ] {
-        let providers = crate::MockProvider::default();
-        let started = Arc::new(tokio::sync::Semaphore::new(0));
-        let native = steering_provider(report, started.clone(), None);
-        providers.session(crate::with_models(native)?);
-        let mut test = Test::new().provider(providers).await?;
-        test.client
-            .submit(&test.session, "original", "Explain")
-            .await?;
-        started.acquire().await?.forget();
-        test.client
-            .submit(&test.session, "steer-message", "prefer the short form")
-            .await?;
-        let exchange = settled(&test.store, &test.session, 1).await?.remove(0);
-        assert_eq!(exchange.state(), ExchangeState::Complete);
-        assert_eq!(exchange.turn.len(), 1);
-        assert_eq!(
-            exchange.response().context("missing answer")?.1.text(),
-            "Short form"
-        );
-        let input = exchange
-            .input_node("steer-message")
-            .context("steer missing from history")?;
-        assert!(input.consumption.is_consumed());
-        assert_eq!(
-            exchange
-                .input_nodes()
-                .filter(|node| node.id == "steer-message")
-                .count(),
-            1
-        );
-        test.shutdown().await?;
-    }
-    Ok(())
+    verify_consumption(ConsumptionReport::BeforeAcknowledgement).await
+}
+
+#[tokio::test]
+async fn steering_echo_after_acknowledgement_preserves_the_original_exchange() -> Result<()> {
+    verify_consumption(ConsumptionReport::AfterAcknowledgement).await
+}
+
+#[tokio::test]
+async fn steering_echo_after_answer_preserves_the_original_exchange() -> Result<()> {
+    verify_consumption(ConsumptionReport::AfterAnswer).await
+}
+
+#[tokio::test]
+async fn steering_without_an_echo_preserves_the_original_exchange() -> Result<()> {
+    verify_consumption(ConsumptionReport::Never).await
+}
+
+async fn verify_consumption(report: ConsumptionReport) -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let native = steering_provider(report, started.clone(), None);
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    test.client
+        .submit(&test.session, "original", "Explain")
+        .await?;
+    started.acquire().await?.forget();
+    test.client
+        .submit(&test.session, "steer-message", "prefer the short form")
+        .await?;
+    let exchange = settled(&test.store, &test.session, 1).await?.remove(0);
+    assert_eq!(exchange.state(), ExchangeState::Complete);
+    assert_eq!(exchange.turn.len(), 1);
+    assert_eq!(
+        exchange.response().context("missing answer")?.1.text(),
+        "Short form"
+    );
+    let input = exchange
+        .input_node("steer-message")
+        .context("steer missing from history")?;
+    assert!(input.consumption.is_consumed());
+    assert_eq!(
+        exchange
+            .input_nodes()
+            .filter(|node| node.id == "steer-message")
+            .count(),
+        1
+    );
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]

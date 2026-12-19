@@ -442,7 +442,7 @@ pub(crate) enum TimeoutConfigurationError {
     #[error("invalid approval timeout: {0}")]
     Approval(#[source] crate::session::InputTimeoutError),
     /// Execution requires a nonzero timeout that fits the platform timer range.
-    #[error("invalid tool timeout: {0}")]
+    #[error("invalid execution timeout: {0}")]
     Tool(#[source] crate::session::InputTimeoutError),
 }
 

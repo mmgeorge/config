@@ -44,14 +44,14 @@ pub(super) async fn execute(
     let scope = runtime.context.lsp.clone().ok_or(MutationError::Access(
         "LSP tools require an enabled active editor interaction",
     ))?;
-    let original_scope =
-        runtime
-            .context
-            .question_invocation
-            .clone()
-            .ok_or(MutationError::Access(
-                "Rename requires its original authenticated host invocation.",
-            ))?;
+    let child = invocation.child;
+    let original_scope = match &child {
+        Some(owner) => owner.sink.scope().invocation(),
+        None => runtime.context.question_invocation.as_ref(),
+    }.cloned().ok_or(MutationError::Access(
+        "Rename requires its original authenticated host invocation.",
+    ))?;
+    let native_item_id = child.as_ref().and(invocation.item_id);
     let call_id = invocation.call_id.clone().ok_or(MutationError::Access(
         "Rename requires its original authenticated host call.",
     ))?;
@@ -133,7 +133,7 @@ pub(super) async fn execute(
                     reservation: Some(std::sync::Arc::new(transaction.reservation())),
                     scope: original_scope,
                     call_id,
-                    native_item_id: None,
+                    native_item_id,
                     changes: transaction.changes(),
                 });
                 completion.native.evidence.workspace_changed = transaction.changed();
@@ -141,6 +141,12 @@ pub(super) async fn execute(
                 let batch = publication
                     .publish_batch(completion)
                     .map_err(MutationError::Publication)?;
+                if let Some(owner) = child {
+                    owner.sink.publish_child_change(
+                        owner.binding,
+                        batch.completion.host_file_changes[0].clone(),
+                    ).map_err(MutationError::Publication)?;
+                }
                 Ok((transaction.summary(), batch))
             },
         )

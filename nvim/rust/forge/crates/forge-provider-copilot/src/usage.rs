@@ -4,11 +4,11 @@ use forge_provider_api::usage::{
     SessionUsageUnit, UsageBalance, UsageGroup, UsageSource, UsageStatus, UsageWindow,
 };
 use forge_provider_runtime::error::now_ms;
-use github_copilot_sdk::rpc::{
+use copilot_sdk::rpc::{
     AccountGetQuotaResult, AuthInfoType, SessionQuotaPlanTier, SessionQuotaProjection,
 };
-use github_copilot_sdk::session::Session;
-use github_copilot_sdk::session_events::{
+use copilot_sdk::session::Session;
+use copilot_sdk::session_events::{
     AiCreditsStatus, ModelProviderKind, ProviderQuotaAccessState, ProviderQuotaAcquisitionStatus,
     ProviderQuotaBudgetMetadata, ProviderQuotaCapacityState, ProviderQuotaObservationKind,
     ProviderQuotaQuantityKind, ProviderQuotaUnit, UsageGetMetricsResult,
@@ -81,11 +81,11 @@ struct BillingCategory {
 
 /// Read only billing events, and accept category costs only when they reconcile to the receipt.
 pub(super) async fn token_credits(
-    client: &github_copilot_sdk::Client,
+    client: &copilot_sdk::Client,
     session_id: &str,
 ) -> Result<Option<[f64; 2]>, ProviderError> {
     use forge_provider_api::{ProviderFailureKind, ProviderOperation};
-    use github_copilot_sdk::rpc::EventsReadResult;
+    use copilot_sdk::rpc::EventsReadResult;
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct ReadEvents<'a> {
@@ -117,7 +117,7 @@ pub(super) async fn token_credits(
         .await?
         .map_err(|_| failure())?;
         let batch: EventsReadResult = reply.map_err(|_| failure())?;
-        if batch.cursor_status != github_copilot_sdk::rpc::EventsCursorStatus::Ok {
+        if batch.cursor_status != copilot_sdk::rpc::EventsCursorStatus::Ok {
             return Ok(None);
         }
         for event in batch.events {
@@ -575,6 +575,7 @@ fn snapshot_unit(id: &str, token_based: bool) -> &'static str {
 
 fn plan_name(tier: &SessionQuotaPlanTier) -> Option<&'static str> {
     Some(match tier {
+        SessionQuotaPlanTier::Access => "Copilot Access",
         SessionQuotaPlanTier::Free => "Copilot Free",
         SessionQuotaPlanTier::Edu => "Copilot Student",
         SessionQuotaPlanTier::Pro => "Copilot Pro",
@@ -606,8 +607,8 @@ mod tests {
         receipt.total_nano_aiu = 81.0;
         assert_eq!(itemized_receipt(&receipt), None);
     }
-    use github_copilot_sdk::rpc::{AccountQuotaSnapshot, SessionQuotaSnapshot};
-    use github_copilot_sdk::session_events::{ModelProviderRef, ProviderQuotaState};
+    use copilot_sdk::rpc::{AccountQuotaSnapshot, SessionQuotaSnapshot};
+    use copilot_sdk::session_events::{ModelProviderRef, ProviderQuotaState};
     use std::collections::HashMap;
 
     #[test]

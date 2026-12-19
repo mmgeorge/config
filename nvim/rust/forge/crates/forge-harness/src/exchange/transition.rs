@@ -28,12 +28,12 @@ pub(super) enum TurnStatus {
     Blocked,
 }
 
-/// Select whether a root transition changes authority used by existing child invocations.
+/// Choose whether a configuration change must stop active checks.
 #[derive(Clone, Copy)]
-pub(super) enum ChildCollectionPolicy {
-    /// Preserve independent child sessions while only the root invocation's configuration changes.
+pub(super) enum CheckCollectionPolicy {
+    /// Retain checks across an in-place change.
     Preserve,
-    /// Collect children and retain admission quiescence while their shared policy changes.
+    /// Collect checks before restarting the provider.
     Collect,
 }
 
@@ -43,8 +43,8 @@ pub(super) enum StopIntent {
     /// Settle explicit user cancellation, including local work and optional draft restoration.
     Cancel(CancelledInputPolicy),
     /// Park affected root work for owner-controlled reconfiguration and replacement dispatch.
-    Reconfigure { children: ChildCollectionPolicy },
-    /// Interrupt the active root turn for steering while its checks and children keep running.
+    Reconfigure { checks: CheckCollectionPolicy },
+    /// Interrupt the active root turn for steering while its checks keep running.
     SteeringInterrupt,
     /// Restart the root after its tool work settled, preserving independently owned resources.
     WriteScope,
@@ -66,25 +66,15 @@ impl StopIntent {
             }
         }
     }
-    /// Get collection scope without consulting semaphore counts or provider identity.
-    fn children(self) -> ChildCollectionPolicy {
-        match self {
-            Self::Cancel(_) => ChildCollectionPolicy::Collect,
-            Self::Reconfigure { children } => children,
-            Self::SteeringInterrupt | Self::WriteScope => ChildCollectionPolicy::Preserve,
-        }
-    }
-
     /// Get whether collection stops running checks.
     ///
-    /// Checks run in their own processes, so only Stop and a change that restarts the provider,
-    /// which also collects children, stop them; a settled reconfiguration keeps them running.
+    /// Checks run independently until Stop or a provider restart.
     fn collects_checks(self) -> bool {
         matches!(
             self,
             Self::Cancel(_)
                 | Self::Reconfigure {
-                    children: ChildCollectionPolicy::Collect
+                    checks: CheckCollectionPolicy::Collect
                 }
         )
     }
@@ -119,10 +109,9 @@ struct InvocationCollection {
     >,
 }
 
-/// Keep legacy admission and child resource gates owned until cancellation settles.
+/// Hold control admission until cancellation settles.
 pub(super) struct ControlOwnership {
     control: Option<OwnedSemaphorePermit>,
-    children: Option<crate::agent::AgentQuiescence>,
 }
 
 /// Retain one command's internal collection purpose, scope, and asynchronous stage.
@@ -301,14 +290,14 @@ impl ExchangeStop {
     /// Collect for an identified internal input without manufacturing a public command.
     pub(super) fn for_input(
         input: InputRevision,
-        children: ChildCollectionPolicy,
+        checks: CheckCollectionPolicy,
         services: &OwnerServices,
         generation: Option<ProviderGenerationPermit>,
         admitted_control: Option<OwnedSemaphorePermit>,
     ) -> Self {
         Self::begin(
             TransitionIdentity::Input(input),
-            StopIntent::Reconfigure { children },
+            StopIntent::Reconfigure { checks },
             services,
             generation,
             admitted_control,
@@ -327,15 +316,6 @@ impl ExchangeStop {
     ) -> Self {
         let reporting = TransitionReporting::new(&id, intent, admitted_at);
         let control = services.control.clone();
-        let children = services.children.clone();
-        let child_policy = intent.children();
-        let restart = matches!(
-            intent,
-            StopIntent::Reconfigure {
-                children: ChildCollectionPolicy::Collect
-            }
-        )
-        .then(|| id.clone());
         let task = tokio::spawn(async move {
             let control = match admitted_control {
                 Some(control) => Some(control),
@@ -345,18 +325,7 @@ impl ExchangeStop {
                     Err(_) => return Acquisition::Unavailable,
                 },
             };
-            let ownership = ControlOwnership {
-                control,
-                children: match child_policy {
-                    ChildCollectionPolicy::Collect => Some(children.begin_quiescence()),
-                    ChildCollectionPolicy::Preserve => None,
-                },
-            };
-            if let Some(id) = restart
-                && interrupt_children(&children, &id).await.is_err()
-            {
-                return Acquisition::Uncertain(ownership);
-            }
+            let ownership = ControlOwnership { control };
             Acquisition::Ready(ownership)
         });
         Self {
@@ -443,12 +412,6 @@ impl ExchangeStop {
                 self.stage = TransitionStage::Uncertain {
                     _ownership: ControlOwnership {
                         control: None,
-                        children: match self.intent.children() {
-                            ChildCollectionPolicy::Collect => {
-                                Some(services.children.begin_quiescence())
-                            }
-                            ChildCollectionPolicy::Preserve => None,
-                        },
                     },
                 };
                 Err(TransitionFailure::UncertainProvider(
@@ -462,20 +425,12 @@ impl ExchangeStop {
                     .with_source(error),
                 ))
             }
-            TransitionEvent::Acquired(Acquisition::Uncertain(ownership)) => {
-                self.stage = TransitionStage::Uncertain {
-                    _ownership: ownership,
-                };
-                Err(TransitionFailure::Uncertain)
-            }
             TransitionEvent::Acquired(Acquisition::Ready(ownership)) => {
                 self.stage = TransitionStage::Preparing { ownership };
                 let view: crate::broker::ExchangeControlView =
                     broker.owner_control_view().map_err(transition_failure)?;
-                let target = view.selection.filter(|selection| {
-                    !(view.waiting_for_deliverables
-                        && matches!(self.id, TransitionIdentity::Shutdown(_))
-                        && !services.children.has_active_task(selection.id().as_str()))
+                let target = view.selection.filter(|_| {
+                    !(view.waiting_for_deliverables && matches!(self.id, TransitionIdentity::Shutdown(_)))
                 });
                 let input = match self.intent {
                     StopIntent::Cancel(_) => {
@@ -533,14 +488,11 @@ impl ExchangeStop {
                         })
                     })
                     .transpose()?;
-                let children = self.intent.children();
                 let has_collection_work = (matches!(self.id, TransitionIdentity::Shutdown(_))
                     && services.termination.is_cancelled())
                     || matches!(foreground, TurnStatus::Running(_) | TurnStatus::Local)
                     || self.invocation.is_some()
-                    || !checks.is_empty()
-                    || (matches!(children, ChildCollectionPolicy::Collect)
-                        && services.children.collection_count().has_work());
+                    || !checks.is_empty();
                 if has_collection_work {
                     self.foreground_signals.push_back(
                         crate::broker::ForegroundSignal::CollectionStarted(match self.intent {
@@ -556,17 +508,15 @@ impl ExchangeStop {
                     );
                     services.cancellation.block_submissions();
                     let services = services.clone();
-                    let child_operation =
-                        matches!(self.intent, StopIntent::Cancel(_)).then(|| self.id.clone());
+                    let shutdown = matches!(self.id, TransitionIdentity::Shutdown(_));
                     let cancel_approvals = !matches!(self.intent, StopIntent::WriteScope);
                     let generation = self.generation.clone();
                     let invocation = self.invocation.clone();
                     let task = tokio::spawn(async move {
                         collect_resources(
                             &services,
-                            child_operation.as_ref(),
+                            shutdown,
                             checks,
-                            children,
                             cancel_approvals,
                             generation,
                             invocation,
@@ -863,7 +813,7 @@ impl ExchangeStop {
             intent: self.intent,
             collect_checks: !matches!(self.id, TransitionIdentity::Input(_))
                 && self.intent.collects_checks(),
-            child_operation: matches!(self.intent, StopIntent::Cancel(_)).then_some(self.id),
+            shutdown: matches!(self.id, TransitionIdentity::Shutdown(_)),
             jobs: Vec::new(),
             compaction_jobs: Vec::new(),
             compactions: Vec::new(),
@@ -884,14 +834,11 @@ enum TransitionIdentity {
 }
 
 impl TransitionIdentity {
-    /// Create a distinct subordinate resource-operation identity for the existing child coordinator.
     fn operation_id(&self) -> String {
         match self {
             Self::Command(id) => id.as_str().into(),
             Self::Shutdown(id) => format!("owner-shutdown:{id}"),
-            Self::Input(input) => {
-                format!("input-preparation:{}:{}", input.id.as_str(), input.revision)
-            }
+            Self::Input(input) => format!("input-preparation:{}:{}", input.id.as_str(), input.revision),
         }
     }
 }
@@ -901,7 +848,7 @@ pub(super) struct RetainedTransition {
     stage: TransitionStage,
     intent: StopIntent,
     collect_checks: bool,
-    child_operation: Option<TransitionIdentity>,
+    shutdown: bool,
     jobs: Vec<tokio::task::JoinHandle<Result<(), ProviderError>>>,
     generation: Option<ProviderGenerationPermit>,
     invocation: Option<InvocationCollection>,
@@ -921,14 +868,13 @@ impl RetainedTransition {
             stage: TransitionStage::Uncertain {
                 _ownership: ControlOwnership {
                     control,
-                    children: None,
                 },
             },
             intent: StopIntent::Reconfigure {
-                children: ChildCollectionPolicy::Preserve,
+                checks: CheckCollectionPolicy::Preserve,
             },
             collect_checks: true,
-            child_operation: None,
+            shutdown: false,
             jobs: Vec::new(),
             compaction_jobs: Vec::new(),
             compactions: Vec::new(),
@@ -1017,7 +963,7 @@ impl RetainedTransition {
             match event {
                 TransitionEvent::Acquired(acquired) => {
                     self.stage = match acquired {
-                        Acquisition::Ready(ownership) | Acquisition::Uncertain(ownership) => {
+                        Acquisition::Ready(ownership) => {
                             TransitionStage::Uncertain {
                                 _ownership: ownership,
                             }
@@ -1028,12 +974,6 @@ impl RetainedTransition {
                             TransitionStage::Uncertain {
                                 _ownership: ControlOwnership {
                                     control: None,
-                                    children: match self.intent.children() {
-                                        ChildCollectionPolicy::Collect => {
-                                            Some(services.children.begin_quiescence())
-                                        }
-                                        ChildCollectionPolicy::Preserve => None,
-                                    },
                                 },
                             }
                         }
@@ -1092,7 +1032,7 @@ impl RetainedTransition {
                 Err(error) => Acquisition::ObservationLost(error),
             };
             self.stage = match acquired {
-                Acquisition::Ready(ownership) | Acquisition::Uncertain(ownership) => {
+                Acquisition::Ready(ownership) => {
                     TransitionStage::Uncertain {
                         _ownership: ownership,
                     }
@@ -1103,12 +1043,6 @@ impl RetainedTransition {
                     TransitionStage::Uncertain {
                         _ownership: ControlOwnership {
                             control: None,
-                            children: match self.intent.children() {
-                                ChildCollectionPolicy::Collect => {
-                                    Some(services.children.begin_quiescence())
-                                }
-                                ChildCollectionPolicy::Preserve => None,
-                            },
                         },
                     }
                 }
@@ -1141,9 +1075,8 @@ impl RetainedTransition {
                     Ok(checks) => {
                         collect_resources(
                             services,
-                            self.child_operation.as_ref(),
+                            self.shutdown,
                             checks,
-                            self.intent.children(),
                             !matches!(self.intent, StopIntent::WriteScope),
                             self.generation.clone(),
                             self.invocation.clone(),
@@ -1216,12 +1149,7 @@ impl RetainedTransition {
         )
     }
 
-    /// Release compatibility admission and child quiescence after all owned host jobs have joined.
-    ///
-    /// The driver keeps a retained transition for the rest of the session as evidence, so any
-    /// guard left here outlives the stop. A held child quiescence parks every later root turn at
-    /// completion behind children that can no longer start. Root execution stays fenced by the
-    /// driver's execution state until the stop reopens it or a provider restart replaces it.
+    /// Release control admission after all owned host jobs have joined.
     pub(super) fn release_legacy_control(&mut self) {
         self.generation.take();
         let ownership = match &mut self.stage {
@@ -1238,7 +1166,6 @@ impl RetainedTransition {
             TransitionStage::Acquiring(_) | TransitionStage::Consumed => return,
         };
         ownership.control.take();
-        ownership.children.take();
     }
 
     /// Apply late collection evidence without rewriting the historical failed command result.
@@ -1295,9 +1222,9 @@ pub(super) enum TransitionFailure {
 
 /// Carry one fact from a retained cancellation effect to the owner update step.
 pub(super) enum TransitionEvent {
-    /// Outcome of the identified compatibility/child ownership acquisition.
+    /// Outcome of the identified compatibility ownership acquisition.
     Acquired(Acquisition),
-    /// Completed native, approval, check, and child collection attempt.
+    /// Completed native, approval, check collection attempt.
     Collected(Result<(), ProviderError>),
     /// Publish one nonterminal notice without releasing cleanup ownership.
     CollectionPending,
@@ -1319,10 +1246,8 @@ pub(super) enum TransitionEvent {
 
 /// Distinguish acquired resource guards from failed prerequisite collection.
 pub(super) enum Acquisition {
-    /// Compatibility control and child quiescence were acquired successfully.
+    /// Compatibility control was acquired successfully.
     Ready(ControlOwnership),
-    /// A restart could not collect its children while acquiring control.
-    Uncertain(ControlOwnership),
     /// Control admission ended before collection began.
     Unavailable,
     /// The acquisition worker's result was lost.
@@ -1482,12 +1407,11 @@ fn collection_completed_signal(
     crate::broker::ForegroundSignal::CollectionCompleted(disposition, withdrawn)
 }
 
-/// Collect native callbacks, child work, and the selected check without mutable broker access.
+/// Collect native callbacks and the selected check without mutable broker access.
 async fn collect_resources(
     services: &OwnerServices,
-    child_operation: Option<&TransitionIdentity>,
+    shutdown: bool,
     check_ids: Vec<String>,
-    child_policy: ChildCollectionPolicy,
     cancel_approvals: bool,
     generation: Option<ProviderGenerationPermit>,
     invocation: Option<InvocationCollection>,
@@ -1510,7 +1434,6 @@ async fn collect_resources(
     let native = async {
         // Closing a controller permanently retires its binding. An ordinary turn Stop
         // still needs the provider's interrupt receipt so it can reuse that binding.
-        let shutdown = matches!(child_operation, Some(TransitionIdentity::Shutdown(_)));
         let terminate = async {
             if let Some(invocation) = &invocation {
                 invocation.engine.begin_forced_stop();
@@ -1549,23 +1472,12 @@ async fn collect_resources(
         }
         Ok::<(), crate::error::HarnessError>(())
     };
-    let children = async {
-        if let Some(id) = child_operation {
-            interrupt_children(&services.children, id).await?;
-        } else if matches!(child_policy, ChildCollectionPolicy::Collect) {
-            let mut changed = services.children.activity();
-            children_settled(&services.children, &mut changed).await?;
-        }
-        Ok::<(), crate::error::HarnessError>(())
-    };
-    // Keep the root interrupt independent of the child command lane and check cleanup.
-    let (native, checks, children) = tokio::join!(native, checks, children);
+    let (native, checks) = tokio::join!(native, checks);
     let mut errors = Vec::new();
     for outcome in [
         approvals,
         native,
         checks.map_err(collection_failure),
-        children.map_err(collection_failure),
     ] {
         if let Err(error) = outcome {
             errors.push(error);
@@ -1581,50 +1493,6 @@ async fn collect_resources(
         primary: Box::new(primary),
         secondary: errors,
     })
-}
-
-/// Interrupt queued and active child work and wait for the coordinator's settlement evidence.
-async fn interrupt_children(
-    children: &crate::agent::AgentCoordinator,
-    id: &TransitionIdentity,
-) -> crate::error::Result<()> {
-    if !children.collection_count().has_work() {
-        return Ok(());
-    }
-    let mut changed = children.activity();
-    children
-        .sender()
-        .request(crate::agent::AgentRequest {
-            selection: None,
-            operation_id: format!("{}:collect-children", id.operation_id()),
-            source: crate::agent::AgentSource::User,
-            operation: crate::agent::AgentOperation::InterruptAll,
-        })
-        .await?;
-    children_settled(children, &mut changed).await
-}
-
-/// Wait until every child execution settled, failing once any settled with failed cleanup.
-///
-/// A child whose cleanup failed keeps its execution slot for the retained cleanup obligation, and
-/// no later event removes it, so waiting for the active count to reach zero never ended. Its
-/// failure instead makes the collection uncertain, which restarts the provider.
-async fn children_settled(
-    children: &crate::agent::AgentCoordinator,
-    changed: &mut tokio::sync::watch::Receiver<u64>,
-) -> crate::error::Result<()> {
-    loop {
-        let count = children.collection_count();
-        if count.running == 0 && count.queued == 0 {
-            crate::error::ensure!(
-                count.cleanup_failed == 0,
-                "{} child agent cleanup failed during collection",
-                count.cleanup_failed
-            );
-            return Ok(());
-        }
-        changed.changed().await?;
-    }
 }
 
 /// Normalize an existing host-effect error at the generic collection boundary.
@@ -1667,133 +1535,4 @@ fn collection_worker_failure(error: tokio::task::JoinError) -> ProviderError {
         None,
     )
     .with_source(error)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::agent::{
-        AgentCommit, AgentCoordinator, AgentOperation, AgentRequest, AgentSelection,
-        AgentSettlementDisposition, AgentSource, SpawnAgentRequest,
-    };
-
-    /// Reserve one child before the launch decision or a quiescence fence.
-    fn reserve_child(coordinator: &AgentCoordinator) -> crate::agent::AgentAdmission {
-        let spawn = SpawnAgentRequest {
-            profile: Some("review".into()),
-            access: None,
-            text: "bounded task".into(),
-        };
-        let request = AgentRequest {
-            selection: None,
-            operation_id: "collected-child".into(),
-            source: AgentSource::User,
-            operation: AgentOperation::Spawn(spawn.clone()),
-        };
-        let selection = AgentSelection {
-            builtin: None,
-            forked: false,
-            profile: "worker".into(),
-            instructions: String::new(),
-            provider: forge_test::provider::catalog()
-                .nonselectable_id()
-                .expect("registry supplies a nonselectable fixture identity"),
-            model: "model".into(),
-            reasoning_effort: "low".into(),
-            context_window: None,
-            service_tier: crate::provider::ServiceTier::Standard,
-            access: Default::default(),
-            approval_mode: crate::session::ApprovalMode::Ask,
-        };
-        coordinator
-            .reserve_spawn(
-                &request,
-                &spawn,
-                crate::agent::PreparedAgentSpawn::fresh(selection),
-                "parent",
-                1,
-            )
-            .expect("an idle coordinator admits one child")
-    }
-
-    /// End child collection once the only child settled with failed cleanup.
-    ///
-    /// The failed cleanup keeps the child's execution slot, so a collection that waited for the
-    /// active count to reach zero never ended, and a root stop waited on it forever.
-    #[tokio::test(start_paused = true)]
-    async fn child_collection_ends_when_child_cleanup_failed() {
-        let coordinator = AgentCoordinator::new("root".into());
-        let admission = reserve_child(&coordinator);
-        let task = admission.task.clone();
-        let AgentCommit::Admitted(child) = admission.commit(task).unwrap() else {
-            panic!("a new request reused an admission");
-        };
-        assert_eq!(coordinator.active_count(), 1);
-        let mut changed = coordinator.activity();
-        let collection = super::children_settled(&coordinator, &mut changed);
-        tokio::pin!(collection);
-        assert!(futures_util::poll!(collection.as_mut()).is_pending());
-        coordinator
-            .settled(
-                &child.agent.id,
-                &child.task.id,
-                AgentSettlementDisposition::CleanupFailed,
-            )
-            .expect("the running child settles");
-        assert_eq!(
-            coordinator.active_count(),
-            1,
-            "failed cleanup keeps the slot"
-        );
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(60), collection)
-            .await
-            .expect("collection waited on a child whose cleanup failed");
-        assert!(
-            settled.is_err(),
-            "failed child cleanup must leave collection uncertain"
-        );
-    }
-
-    /// Collect a queued launch that holds no execution slot.
-    ///
-    /// Collection previously skipped the interrupt whenever no slot was occupied, so admitted
-    /// work waiting for a launch outlived the cancellation that should have settled it.
-    #[tokio::test(start_paused = true)]
-    async fn cancel_collects_pending_children_without_execution_slots() {
-        let coordinator = AgentCoordinator::new("root".into());
-        let admission = reserve_child(&coordinator);
-        // A launch fence that begins between reservation and commit queues the task instead.
-        let quiescence = coordinator.begin_quiescence();
-        let task = admission.task.clone();
-        let queued = match admission.commit(task).expect("the child admission commits") {
-            AgentCommit::Admitted(work) => work,
-            AgentCommit::Existing(_) => panic!("a new request reused an admission"),
-        };
-        assert!(!queued.launch);
-        assert_eq!(coordinator.active_count(), 0);
-        assert!(coordinator.collection_count().has_work());
-        let mut changed = coordinator.activity();
-        let collection = super::children_settled(&coordinator, &mut changed);
-        tokio::pin!(collection);
-        assert!(
-            futures_util::poll!(collection.as_mut()).is_pending(),
-            "queued work keeps collection open"
-        );
-        let cancelled = coordinator
-            .interrupt(&queued.agent.id, crate::agent::AgentSource::User)
-            .expect("interrupt drains the queued launch");
-        assert_eq!(cancelled.len(), 1);
-        let mut task = cancelled.into_iter().next().unwrap();
-        task.state = crate::exchange::ExchangeState::Cancelled;
-        task.completed_at_ms = Some(2);
-        coordinator
-            .retain(queued.agent.clone(), task)
-            .expect("the cancellation is retained");
-        tokio::time::timeout(std::time::Duration::from_secs(60), collection)
-            .await
-            .expect("collection ends once the queued launch is cancelled")
-            .expect("cancelled queued work settles cleanly");
-        assert!(!coordinator.collection_count().has_work());
-        drop(quiescence);
-        assert!(coordinator.ready_launch().unwrap().is_none());
-    }
 }

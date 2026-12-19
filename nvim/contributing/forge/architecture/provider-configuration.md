@@ -28,6 +28,20 @@ Codex applies thread configuration. Copilot supplies exclusions at startup and v
 
 Native open and resource edits share an admission boundary. A pending open retains its selection until the outcome is known. If a provider cannot change resources on a live binding, the picker can update defaults for a later open while showing the current binding's effective selection.
 
+## Agent preferences
+
+The [role preference store](../../../rust/forge/crates/forge-harness/src/agent/preferences.rs) scopes explicit choices in `settings.db` to a provider and workspace. A definition's identity also includes its name and reported path. A save checks fresh discovery and rejects ambiguous names. Changing one preference leaves other fields intact. Resetting the last field restores inheritance. The editor offers only controls the adapter reports for that definition and filters thinking choices through the selected model's catalog.
+
+The native default, saved preference, confirmed setting and observed child execution are separate facts. A saved override can remain pending. Service tier, history and launch capacity stay with the provider.
+
+Codex accepts preferences for unique user roles before a thread opens. Workspace roles require a matching source path from Codex. On open or resume the adapter rechecks the source, resolves relative instruction paths and points the thread at a temporary TOML copy. Unsupported fields and ambiguous sources keep the role read-only. A named child can confirm the effective model and effort.
+
+If Codex omits the role from a child notification, opening the agent catalog can request the linked thread's metadata without loading turns. Forge checks both thread IDs before matching a role to the model and effort observed at creation. A nickname or a requested model alone cannot confirm an override.
+
+Harness samples role preferences when admitting a new interactive turn. Claude keeps its native definitions. A foreground Agent hook checks the selected name and applies model family and effort preferences to that invocation. Copilot merges eligible choices into the session's subagent settings and checks the returned configuration. A successful settings read does not prove which model ran.
+
+Forge leaves Antigravity agent definition discovery and editing to the provider. The [provider boundaries](child-agents.md#provider-boundaries) describe execution separately.
+
 ## ACP instructions
 
 Antigravity can accept base instructions through a negotiated ACP extension at open. Resumed conversations may retain an earlier system prompt, so Forge also supplies the instructions in ordinary primary prompts on resume. The same prelude covers connections without the extension. [Turn context](providers.md#turn-context) travels separately.

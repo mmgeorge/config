@@ -1,5 +1,6 @@
 //! Binding execution, resource ownership and normalization shared by native adapters.
 
+pub mod agent;
 pub mod error;
 pub mod instructions;
 pub mod pending_input;

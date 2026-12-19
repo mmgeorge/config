@@ -106,9 +106,15 @@ pub struct NativeSettings {
 
 #[derive(Serialize)]
 pub struct NativeResources {
+    pub agents: std::collections::BTreeMap<String, Role>,
     pub skills: NativeSkills,
     pub mcp_servers: std::collections::BTreeMap<&'static str, Server>,
     pub plugins: std::collections::BTreeMap<&'static str, Empty>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Role {
+    pub config_file: std::path::PathBuf,
 }
 
 #[derive(Serialize)]
@@ -125,6 +131,7 @@ pub struct Server {
 pub fn native_settings() -> Reply<'static, NativeSettings> {
     Reply::Result(NativeSettings {
         config: NativeResources {
+            agents: Default::default(),
             skills: NativeSkills {
                 config: vec![SkillChoice {
                     name: "maps".into(),
@@ -155,6 +162,12 @@ pub struct ThreadSettings {
 
 #[derive(Deserialize)]
 pub struct ResourceSettings {
+    #[serde(default)]
+    pub agents: std::collections::BTreeMap<String, Role>,
+    #[serde(rename = "features.multi_agent_v2_dynamic_tools")]
+    pub dynamic_tools: Option<bool>,
+    #[serde(rename = "features.multi_agent_v2.disable_native_tools")]
+    pub disable_native_tools: Option<bool>,
     pub mcp_servers: Option<std::collections::BTreeMap<String, Enablement>>,
     pub plugins: Option<std::collections::BTreeMap<String, Enablement>>,
     pub skills: Option<SkillSettings>,
@@ -230,7 +243,7 @@ pub struct Notification<P> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnEvent<'a> {
-    thread_id: &'static str,
+    pub thread_id: &'static str,
     turn: Turn<'a>,
 }
 
@@ -283,6 +296,7 @@ pub fn failed<'a>(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
+    multi_agent_version: &'static str,
     model: &'static str,
     is_default: bool,
     supported_reasoning_efforts: [Effort; 1],
@@ -298,6 +312,7 @@ struct Effort {
 pub fn models() -> Reply<'static, Page<Model>> {
     Reply::Result(Page {
         data: vec![Model {
+            multi_agent_version: "v2",
             model: "native-model",
             is_default: true,
             supported_reasoning_efforts: [Effort {

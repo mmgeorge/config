@@ -57,6 +57,54 @@ pub(crate) fn path(profile: &Path, session_id: &str) -> Option<PathBuf> {
     )
 }
 
+/// Follow a newly announced child only if it did not already have a transcript.
+/// The durable CLI directory itself is a profile link. Reject further redirections.
+pub(crate) async fn new_child_log(profile: &Path, session_id: &str) -> Option<PathBuf> {
+    let id = uuid::Uuid::parse_str(session_id).ok()?;
+    if id.hyphenated().to_string() != session_id {
+        return None;
+    }
+    let root = tokio::fs::canonicalize(profile.join("antigravity-cli")).await.ok()?;
+    let directory = root.join("brain").join(session_id);
+    if tokio::fs::try_exists(&directory).await.ok()? {
+        return None;
+    }
+    Some(directory.join(".system_generated/logs/transcript_full.jsonl"))
+}
+
+/// Read a single complete answer after a native terminal event, without attaching to a worker.
+pub(crate) async fn child_answer(path: PathBuf) -> Option<String> {
+    if tokio::fs::canonicalize(&path).await.ok()? != path {
+        return None;
+    }
+    let cursor = TranscriptCursor { path, offset: 0 };
+    // A root reply can be matched against the wire by suffix. With no streamed
+    // child reply, require one input and an unambiguous final response instead.
+    let mut answer = None;
+    let mut prompted = false;
+    let complete = cursor.read_records(|entry| {
+        if entry.status != "DONE" {
+            return None;
+        }
+        let tools = entry.tool_calls.is_some_and(|calls| !calls.is_empty());
+        match (entry.kind, entry.content, tools) {
+            ("USER_INPUT", TranscriptContent::Text(_), false) if !prompted => prompted = true,
+            ("USER_INPUT" | "ERROR_MESSAGE", _, _) => return None,
+            ("SYSTEM_MESSAGE", _, false) => {}
+            ("PLANNER_RESPONSE", TranscriptContent::Text(text), false) => {
+                if answer.is_some() || text.trim().is_empty() {
+                    return None;
+                }
+                answer = Some(text);
+            }
+            // An intervening tool makes earlier prose commentary.
+            _ => answer = None,
+        }
+        Some(())
+    }).await?;
+    complete.then_some(answer).flatten()
+}
+
 impl TranscriptCursor {
     /// Mark the native history visible before this invocation can publish its first input.
     pub(crate) async fn capture(path: &Path) -> Option<Self> {
@@ -73,6 +121,20 @@ impl TranscriptCursor {
 
     /// Read complete appended records and record whether the final line is still being written.
     pub(crate) async fn replies(self) -> Option<TranscriptReplies> {
+        let mut history = TranscriptReplies::default();
+        let complete = self.read_records(|entry| {
+            history.record(entry);
+            Some(())
+        }).await?;
+        history.incomplete_record = !complete;
+        Some(history)
+    }
+
+    /// Visit records from the initial input and report whether the last line was complete.
+    async fn read_records(
+        self,
+        mut visit: impl FnMut(TranscriptEntry<'_>) -> Option<()>,
+    ) -> Option<bool> {
         let mut file = tokio::fs::File::open(self.path).await.ok()?;
         if !file.metadata().await.ok()?.is_file() {
             return None;
@@ -80,12 +142,10 @@ impl TranscriptCursor {
         file.seek(SeekFrom::Start(self.offset)).await.ok()?;
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
-        let mut history = TranscriptReplies::default();
         let mut started = false;
         while reader.read_until(b'\n', &mut line).await.ok()? != 0 {
             if !line.ends_with(b"\n") {
-                history.incomplete_record = true;
-                break;
+                return started.then_some(false);
             }
             let entry: TranscriptEntry<'_> = serde_json::from_slice(&line).ok()?;
             if !started
@@ -102,10 +162,10 @@ impl TranscriptCursor {
                 return None;
             }
             started = true;
-            history.record(entry);
+            visit(entry)?;
             line.clear();
         }
-        started.then_some(history)
+        started.then_some(true)
     }
 }
 
@@ -200,6 +260,24 @@ mod tests {
     use super::*;
     use crate::session_fixture_test::transcript_line;
     use std::io::Write;
+
+    /// The root splitter can start over at an input boundary. A child replay must
+    /// never assign an answer from a later prompt to the original launch.
+    #[tokio::test]
+    async fn native_child_rejects_ambiguous_transcript_suffixes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("transcript.jsonl");
+        let prompt = transcript_line("USER_INPUT", "Choose a stone");
+        let answer = transcript_line("PLANNER_RESPONSE", "jade");
+        for middle in [
+            transcript_line("USER_INPUT", "Choose another stone"),
+            transcript_line("ERROR_MESSAGE", "catalog offline"),
+            transcript_line("PLANNER_RESPONSE", "agate"),
+        ] {
+            std::fs::write(&path, format!("{prompt}\n{middle}\n{answer}\n")).unwrap();
+            assert_eq!(child_answer(path.clone()).await, None);
+        }
+    }
 
     /// A cursor excludes prior invocations and preserves a trailing prefix without a known boundary.
     #[tokio::test]

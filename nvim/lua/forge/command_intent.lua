@@ -20,10 +20,6 @@ local routes = {
     fork_plan = "session.active.command.apply", replan = "session.active.command.apply", set_auto_accept = "session.active.command.apply",
   },
   continue_workflow = { default = "session.active.question.continue" },
-  agent = {
-    start = "session.active.agent.start", message = "session.active.agent.message.send", followup = "session.active.agent.followup",
-    interrupt = "session.active.agent.interrupt", interrupt_all = "session.active.agent.interrupt_all",
-  },
   rollback = {
     prepare = "session.active.exchange.rollback.prepare", apply = "session.active.exchange.rollback.apply",
     resume_restore = "session.active.exchange.recovery", prepare_undo_restore = "session.active.exchange.recovery",
@@ -48,10 +44,10 @@ for family, actions in pairs(routes) do
   end
 end
 
----@alias ForgeCommandFamily 'cancel_exchange'|'configure_session'|'compact_context'|'task'|'continue_workflow'|'agent'|'rollback'|'input'
+---@alias ForgeCommandFamily 'cancel_exchange'|'configure_session'|'compact_context'|'task'|'continue_workflow'|'rollback'|'input'
 ---@class ForgeCommandIntent
 ---@field command ForgeCommandFamily Caller operation family; no captured backend authority.
----@field action? string Family-specific operation, such as task.execute_plan or agent.start.
+---@field action? string Family-specific operation, such as task.execute_plan.
 ---@field request? table User content and observed public identities only.
 ---@class ForgeCommandSpec
 ---@field session_id string Session whose owner receives the command.

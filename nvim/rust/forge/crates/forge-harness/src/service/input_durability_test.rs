@@ -763,9 +763,8 @@ async fn receipt_test_controller(root: &std::path::Path) -> Result<Arc<SessionCo
     .await
 }
 
-/// Own one mock-provider session with the agent tools enabled, for prompts that arrive while
-/// the parent exchange delegates to children.
-struct DelegatingSession {
+/// Keep one mock session open for queued input, task and check delivery.
+struct InputSession {
     controller: Arc<SessionController>,
     session: String,
     sink: MessageSender,
@@ -774,7 +773,7 @@ struct DelegatingSession {
     _root: tempfile::TempDir,
 }
 
-impl DelegatingSession {
+impl InputSession {
     async fn start(client_id: &str) -> Result<Self> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
@@ -784,7 +783,6 @@ impl DelegatingSession {
         )?)
         .await?;
         let session = controller.observer.session_id().to_owned();
-        controller.agent_coordinator.set_enabled(true);
         let (sink, mut output) = forge_protocol::outbound::channel();
         let reader = tokio::spawn(async move {
             while output.recv().await?.is_some() {}
@@ -1088,7 +1086,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     use crate::provider::mock_response::MockResponseCommand;
     use crate::task::WorkflowSnapshot;
 
-    let fixture = DelegatingSession::start("goal-budget").await?;
+    let fixture = InputSession::start("goal-budget").await?;
     let controller = &fixture.controller;
     let session = &fixture.session;
     let budget = || {
@@ -1209,7 +1207,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
             .filter(|block| block.text.rows().any(|row| row.contains(STEER)))
             .count()
     };
-    let fixture = DelegatingSession::start("check-before-next-exchange").await?;
+    let fixture = InputSession::start("check-before-next-exchange").await?;
     let controller = &fixture.controller;
     let history = crate::storage::HistoryReader::current(&controller.data_root)?;
     let presentation = controller.broker.lock().await.presentation();
@@ -1281,9 +1279,9 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     }
 
     // Queue a new exchange, then submit a steer while the original exchange owns the result.
-    let next = DelegatingSession::submission("next", "Start the next exchange", InputIntent::Queue);
+    let next = InputSession::submission("next", "Start the next exchange", InputIntent::Queue);
     submissions.apply(next)?;
-    let steer = DelegatingSession::submission("steer", STEER, InputIntent::Auto);
+    let steer = InputSession::submission("steer", STEER, InputIntent::Auto);
     controller
         .input_request(
             forge_protocol::message::Request::new(2, "session.active.input.apply", steer)?,
@@ -1477,7 +1475,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
 /// A result addressed to a closed exchange cannot reach another exchange's provider turn.
 #[tokio::test]
 async fn check_result_waits_for_its_own_exchange() -> Result<()> {
-    let fixture = DelegatingSession::start("other-check-owner").await?;
+    let fixture = InputSession::start("other-check-owner").await?;
     fixture.submit("original", "Start checks")?;
     let origin = fixture.settled_exchanges(1).await?[0].id.clone();
     let barrier = fixture.hold().await?;

@@ -114,6 +114,7 @@ impl CompletionSlot {
     }
 
     /// Snapshot original committed physical facts after collection, independently of runnable batch draining.
+    #[cfg(test)]
     pub(crate) fn collected_file_changes(&self) -> Vec<crate::tools::lsp::HostFileChange> {
         // A poisoned effect queue cannot revoke physical writes already retained before publication.
         self.state

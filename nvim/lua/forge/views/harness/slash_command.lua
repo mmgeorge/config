@@ -22,11 +22,10 @@ M.completions = {
   { label = "/report bug", detail = "Draft a Forge bug report for review" },
   { label = "/report feat", detail = "Draft a Forge feature request for review" },
   { label = "/bg", detail = "List and terminate background terminals" },
-  { label = "/agents", detail = "Inspect and manage Main and child-agent timelines" },
-  { label = "/agents on", detail = "Enable subagent tools" },
-  { label = "/agents off", detail = "Disable subagent tools" },
-  { label = "/agents edit", detail = "Inspect agents reported by the active provider" },
-  { label = "/agents spawn", detail = "Delegate an assignment to an enabled native agent" },
+  { label = "/agents", detail = "Inspect Main and child timelines" },
+  { label = "/agents on", detail = "Request native delegation for this session" },
+  { label = "/agents off", detail = "Disable future native delegation" },
+  { label = "/agents edit", detail = "Inspect native definitions and edit supported preferences" },
   { label = "/artifacts", detail = "Browse artifacts in the current session" },
   { label = "/detach", detail = "Remove a file from the composer" },
   { label = "/plan", detail = "Browse saved plans and choose what to do with them" },
@@ -127,8 +126,6 @@ end
 ---@field permission? table
 ---@field threshold? number Auto-compaction threshold in tokens.
 ---@field profile? string Agent profile or selector.
----@field access? 'read'|'write'
----@field spawn_text? string Agent task text.
 
 ---@param text string
 ---@return ForgeHarnessSlashCommand
@@ -199,21 +196,10 @@ function M.parse(text)
     elseif argument:match("^edit%s") then
       return invalid("Use /agents edit or /agents edit <profile>")
     else
-      local spawn = argument:match("^spawn%s+(.+)$")
-      if spawn then
-        local access, rest = spawn:match("^%-%-(%S+)%s*(.*)$")
-        if access and access ~= "read" and access ~= "write" then
-          return invalid("Use --read or --write for subagent access")
-        end
-        parsed.label = "/agents spawn"
-        parsed.access = access
-        parsed.profile, parsed.spawn_text = (rest or spawn):match("^(%S+)%s*(.*)$")
-      elseif not fixed[words] then
-        if argument:find("%s") then
-          return invalid("Use /agents, /agents on|off, /agents edit [profile], or /agents spawn [--read|--write] [profile] [text]")
-        end
-        parsed.profile = argument
+      if argument == "spawn" or argument == "send" or argument:find("%s") then
+        return invalid("Use /agents, /agents on|off or /agents edit [name].")
       end
+      if not fixed[words] then parsed.profile = argument end
     end
   elseif name == "/worktree" then
     if argument == "" then return invalid("Describe the work after /worktree") end

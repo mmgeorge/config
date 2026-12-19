@@ -1,7 +1,6 @@
 mod active_command;
 mod activity;
 pub use activity::{ActivityPhase, ActivitySnapshot};
-pub(crate) mod agent_command;
 pub(crate) mod command;
 mod compaction;
 mod configuration;
@@ -78,7 +77,7 @@ pub use forge_exchange::metrics::ExchangeMetrics;
 pub use forge_exchange::task::{ExchangeOpening, TaskStart};
 pub(crate) use forge_exchange::tool_event;
 pub(crate) use forge_exchange::{
-    AcceptedInputSourceEdit, ApprovalObservationEdit, ChildSettlementProjection,
+    AcceptedInputSourceEdit, ApprovalObservationEdit,
     CommittedBackgroundTool, CommittedInputPlacement, MessageAppend, MessageUpdate,
     NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart, PreparedInput, ProjectedInput,
     TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate, ToolMetadataUpdate,
@@ -94,7 +93,7 @@ pub use forge_exchange::{
     HistoryDisposition,
 };
 pub(crate) use forge_exchange::{ExchangeActivity, ExchangeResumePredecessor};
-pub(crate) use metrics::{ThreadUsageBaseline, ToolTiming, UsageMutation, WaitBlockerState};
+pub(crate) use metrics::{ThreadUsageBaseline, ToolTiming, UsageMutation};
 pub(crate) use node::PlanSubmissionNodes;
 pub use node::{
     ActiveWait, ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,

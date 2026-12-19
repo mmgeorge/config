@@ -6,12 +6,20 @@ use forge_provider_api::SessionHistory;
 use forge_provider_api::session::SessionRequest;
 use std::sync::Arc;
 
+/// Apply one policy to session creation, observation and capability reporting.
+pub(super) fn delegation_enabled(request: &SessionRequest) -> bool {
+    request.configuration.resources.native_agents
+        && matches!(request.mode, forge_provider_api::session::SessionMode::Interactive)
+        && !matches!(request.history, SessionHistory::Temporary)
+}
+
 /// Keep open and replacement sessions on the same discovery and override policy.
 pub(super) fn options(
     request: &SessionRequest,
     callbacks: Arc<dyn NativeCallbackRouter>,
 ) -> SessionOptions {
     let mut resources = request.configuration.resources.clone();
+    resources.native_agents = delegation_enabled(request);
     // MCP launches are explicit extras. Copilot owns the native server definitions.
     resources
         .mcp

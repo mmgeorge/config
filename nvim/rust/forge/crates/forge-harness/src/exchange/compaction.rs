@@ -2,7 +2,7 @@
 
 use super::command::{CommandFailure, ContextCompactionFailure, ContextCompactionId};
 use super::failure::OperationFailure;
-use super::transition::{ChildCollectionPolicy, RetainedTransition, TransitionFailure};
+use super::transition::{CheckCollectionPolicy, RetainedTransition, TransitionFailure};
 use crate::broker::publication::SessionUpdate;
 use crate::broker::{CompactionProvenance, CompactionResult, HarnessBroker};
 
@@ -119,7 +119,7 @@ impl ContextCompactionRun {
                         ))
                     })?;
                     self.stage = CompactionStage::AwaitingCollection;
-                    Ok(CompactionProgress::Collect(ChildCollectionPolicy::Preserve))
+                    Ok(CompactionProgress::Collect(CheckCollectionPolicy::Preserve))
                 }
                 CompactionStage::Prepare => {
                     let (job, started) = broker
@@ -250,7 +250,7 @@ impl CompactionEvent {
 
 /// Distinguish collection admission, committed publications, and terminal compaction history.
 pub(super) enum CompactionProgress {
-    Collect(ChildCollectionPolicy),
+    Collect(CheckCollectionPolicy),
     Waiting {
         updates: Vec<SessionUpdate>,
     },

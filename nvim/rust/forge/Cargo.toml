@@ -120,14 +120,14 @@ forge-trace = { path = "crates/forge-trace" }
 forge-transcript = { path = "crates/forge-transcript" }
 forge-walkthrough = { path = "crates/forge-walkthrough" }
 
-agent-client-protocol = "=3.3.0"
+agent-client-protocol = "=5.9.0"
 async-trait = "0.1"
 base64 = "0.22.1"
 cc = "1"
 clap = "4.5"
 dunce = "1.0.5"
 futures-util = "0.3"
-github-copilot-sdk = { version = "=1.0.26", default-features = false, features = ["runtime"] }
+copilot-sdk = { version = "=2.0.16", default-features = false, features = ["runtime"] }
 gix = { version = "=0.87.1", default-features = false }
 glob = "=0.3.4"
 hex = "0.4"

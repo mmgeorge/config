@@ -70,7 +70,6 @@ impl ProviderRequest {
                 .as_ref()
                 .and_then(|context| context.aside.as_ref())
                 .map(|scope| scope.section()),
-            agent: self.child_agent.as_ref(),
             task: Some(self.task()),
             // The broker resolves the handoff into the control context only while the continued
             // chat still owes it.
@@ -155,28 +154,6 @@ impl ProviderRequest {
             read,
             write,
             toolsets: crate::tools::toolsets(tools),
-            // Reuse this invocation's resolved schema. The binding's tool registration
-            // can outlive changes to the enabled profiles or their workspace overrides.
-            agent_profiles: tools
-                .iter()
-                .find(|tool| tool.name == "agent_spawn")
-                .map(|tool| {
-                    #[derive(serde::Deserialize)]
-                    struct Schema {
-                        properties: Properties,
-                    }
-                    #[derive(serde::Deserialize)]
-                    struct Properties {
-                        profile: Profile,
-                    }
-                    #[derive(serde::Deserialize)]
-                    struct Profile {
-                        description: String,
-                    }
-                    <Schema as serde::Deserialize>::deserialize(tool.input_schema.as_value())
-                        .map(|schema| schema.properties.profile.description)
-                        .unwrap_or_else(|_| "No profile choices are available.".to_owned())
-                }),
         }
     }
 }

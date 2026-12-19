@@ -70,19 +70,6 @@ pub(crate) struct RepositoryReservation {
 }
 
 impl RepositoryReservation {
-    /// Retain a provider's enclosing reservation while its native process can execute work.
-    pub(crate) fn process_owner(&self) -> Arc<dyn forge_process::process::ProcessOwner> {
-        Arc::new(RepositorySessionProcess {
-            core: self.core.clone(),
-            id: self.id,
-        })
-    }
-
-    /// Mark the enclosing operation's durable result before releasing its reservation.
-    pub(crate) fn published(&self) -> Result<(), RepositoryAccessError> {
-        Ok(self.core.journal().published_for(self.id)?)
-    }
-
     /// Acquire source access in the per-user namespace without waiting on an owner.
     pub(crate) fn acquire(
         root: &Path,
@@ -95,21 +82,6 @@ impl RepositoryReservation {
             workspace,
             access,
             access.into(),
-        )
-    }
-
-    /// Retain a managed child's process ownership under a shared source lock.
-    pub(crate) fn acquire_for_child(
-        root: &Path,
-        workspace: &Path,
-        access: RepositoryAccess,
-    ) -> Result<Self, RepositoryAccessError> {
-        Self::acquire_at(
-            root,
-            &reservation_directory()?,
-            workspace,
-            access,
-            SourceLock::Shared,
         )
     }
 
@@ -362,45 +334,6 @@ struct RepositoryProcess {
 struct ExecutionLifetime {
     core: Arc<ReservationCore>,
     id: uuid::Uuid,
-}
-
-struct RepositorySessionProcess {
-    core: Arc<ReservationCore>,
-    id: uuid::Uuid,
-}
-
-impl forge_process::process::ProcessOwner for RepositorySessionProcess {
-    /// Admit provider startup under its enclosing reservation before any native child exists.
-    ///
-    /// Startup uses the reservation's operation rights. Source mutations require a `Write` borrow.
-    fn spawn(
-        &self,
-        command: tokio::process::Command,
-    ) -> std::io::Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
-        let state = self
-            .core
-            .state
-            .lock()
-            .map_err(|_| std::io::Error::other("repository execution state lock poisoned"))?;
-        let access = state
-            .levels
-            .iter()
-            .find(|level| level.id == self.id)
-            .map(|level| level.access)
-            .ok_or_else(|| {
-                std::io::Error::other(RepositoryAccessError::Expired(
-                    (*self.core.workspace).clone(),
-                ))
-            })?;
-        state
-            .authorize(self.id, access, &self.core.workspace)
-            .map_err(std::io::Error::other)?;
-        self.core
-            .journal()
-            .started(state.borrowers())
-            .map_err(std::io::Error::other)?;
-        self.core.journal().containment().spawn(command)
-    }
 }
 
 impl forge_process::process::ProcessOwner for RepositoryProcess {
@@ -794,7 +727,11 @@ mod tests {
                 .join("repository-operations")
                 .is_dir()
         );
-        second.published()?;
+        second
+            .core
+            .journal()
+            .published_for(second.id)
+            .map_err(RepositoryAccessError::from)?;
         Ok(())
     }
 

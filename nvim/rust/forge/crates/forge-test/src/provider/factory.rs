@@ -4,9 +4,7 @@ use forge_provider_api::{
     provider::Provider,
     registration::ProviderInstance,
     registry::{ProviderPurpose, ProviderSource},
-    testing::{
-        ProviderTestControl, TestControlCommand, TestControlResult, TestHoldId, root_thread,
-    },
+    testing::ProviderTestControl,
 };
 use std::{
     path::PathBuf,
@@ -27,7 +25,6 @@ pub struct MockProvider {
 #[derive(Default)]
 struct Routes {
     session: Option<Arc<Factory>>,
-    child: Option<Arc<Factory>>,
     generation: Option<Arc<Factory>>,
 }
 
@@ -69,10 +66,10 @@ impl MockProvider {
         ProviderSource::new(super::catalog(), move |launch, path, purpose| {
             let factory = {
                 let routes = routes.lock().unwrap();
-                match purpose {
-                    ProviderPurpose::Session | ProviderPurpose::Discovery => routes.session.clone(),
-                    ProviderPurpose::Child => routes.child.clone(),
-                    ProviderPurpose::Generation => routes.generation.clone(),
+                if purpose == ProviderPurpose::Generation {
+                    routes.generation.clone()
+                } else {
+                    routes.session.clone()
                 }
             };
             match factory {
@@ -119,82 +116,5 @@ impl MockProvider {
     /// Keep background requests independent of conversation holds.
     pub fn generation(&self, provider: Arc<dyn Provider>) {
         self.routes.lock().unwrap().generation = Some(adapter(provider));
-    }
-
-    /// Select a peer for delegated launches without replacing the parent.
-    pub fn child(&self, provider: Arc<dyn Provider>) {
-        self.routes.lock().unwrap().child = Some(adapter(provider));
-    }
-
-    /// Model discovery shuts down its adapter before launching the child.
-    pub fn child_with_catalog(&self, catalog: Arc<dyn Provider>, child: Arc<dyn Provider>) {
-        let catalog = Mutex::new(Some(catalog));
-        self.routes.lock().unwrap().child = Some(Arc::new(move |_, _, _| {
-            let adapter = catalog
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or_else(|| child.clone());
-            Ok(ProviderInstance {
-                adapter,
-                test_control: None,
-            })
-        }));
-    }
-
-    /// Arm each child's first input before exposing the child adapter.
-    pub fn hold_children(&self) -> mpsc::UnboundedReceiver<ChildPrompt> {
-        let (arrived, receiver) = mpsc::unbounded_channel();
-        let runtime = tokio::runtime::Handle::current();
-        self.routes.lock().unwrap().child = Some(Arc::new(move |launch, path, purpose| {
-            if arrived.is_closed() {
-                return scripted(launch, path, purpose);
-            }
-            let owner = root_thread("fixture");
-            let (instance, hold) = forge_provider_mock::held_instance(path, &owner)?;
-            let control = instance
-                .test_control
-                .clone()
-                .expect("scripted child has a control");
-            let arrived = arrived.clone();
-            runtime.spawn(async move {
-                tokio::select! {
-                    _ = arrived.closed() => {
-                        let _ = control.dispatch(&owner, TestControlCommand::Cancel { id: hold.clone() }).await;
-                    }
-                    result = control.dispatch(&owner, TestControlCommand::Wait { id: hold.clone() }) => {
-                        if let Ok(TestControlResult::Pending { response }) = result {
-                            let _ = arrived.send(ChildPrompt { control, hold, thread: response.thread_id });
-                        }
-                    }
-                }
-            });
-            Ok(instance)
-        }));
-        receiver
-    }
-}
-
-/// A child invocation that has actually reached its first prompt.
-pub struct ChildPrompt {
-    /// Inspect requests admitted to this child only.
-    pub control: Arc<dyn ProviderTestControl>,
-    hold: TestHoldId,
-    /// Correlate the pending response with the admitted child.
-    pub thread: forge_provider_api::ThreadId,
-}
-
-impl ChildPrompt {
-    /// Resume the first prompt without advancing other children.
-    pub async fn release(&self) -> Result<(), ProviderError> {
-        self.control
-            .dispatch(
-                &root_thread("fixture"),
-                TestControlCommand::Release {
-                    id: self.hold.clone(),
-                },
-            )
-            .await?;
-        Ok(())
     }
 }

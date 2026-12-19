@@ -158,21 +158,6 @@ impl TaskAuthority {
         self.commit(|| Ok(()))
     }
 
-    /// Commit typed provider control under the same atomic task authority.
-    pub(crate) fn commit_control<T>(
-        &self,
-        commit: impl FnOnce() -> std::result::Result<T, crate::provider::ProviderError>,
-    ) -> std::result::Result<T, crate::provider::ProviderError> {
-        // Keep callback errors as values inside the existing gate. Only the
-        // authority layer's own legacy validation failures cross its adapter.
-        self.commit(|| Ok(commit())).map_err(|source| {
-            crate::provider::lifecycle_error::classify(
-                forge_provider_api::error::ProviderOperation::TurnStart,
-                source,
-            )
-        })?
-    }
-
     /// Run a short synchronous section while the admitting task generation and permit remain current.
     fn with_task_gate<T>(&self, section: impl FnOnce() -> Result<T>) -> Result<T> {
         let controller = self

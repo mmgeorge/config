@@ -212,6 +212,87 @@ impl TimelineEntry {
         }
     }
 
+    /// Attach a provider-owned child beneath its proven immediate parent.
+    pub(crate) fn attach_observed(&mut self, record: &crate::agent::ObservedAgent) -> bool {
+        use crate::provider::ScopeOwner;
+        let make_entry = || Self::ObservedAgent {
+            id: record.storage_id(),
+            created_at_ms: record.created_at_ms(),
+            agent: Box::new(record.clone()),
+            children: Vec::new(),
+        };
+        let parent = record.parent_scope().owner();
+        match self {
+            Self::Exchange { exchange, agent_by_id, .. } => {
+                if exchange.id != record.parent_scope().exchange_id.as_str()
+                    || exchange.session_id != parent.session_id().as_str()
+                {
+                    return false;
+                }
+                if parent.is_root() && record.parent_agent_id().is_none_or(|id| id == parent.agent_id()) {
+                    let entry = agent_by_id.entry(record.storage_id()).or_insert_with(make_entry);
+                    return entry.attach_observed(record);
+                }
+                agent_by_id.values_mut().any(|entry| entry.attach_observed(record))
+            }
+            Self::ObservedAgent { agent, children, .. } => {
+                if agent.key() == record.key() {
+                    **agent = record.clone();
+                    return true;
+                }
+                if agent.key().binding_id() != record.key().binding_id() {
+                    return false;
+                }
+                if children.iter_mut().any(|entry| entry.attach_observed(record)) {
+                    return true;
+                }
+                if record.parent_agent_id().map_or_else(
+                    || agent.thread_id() == Some(&parent.thread_id()),
+                    |id| agent.key().agent_id() == id,
+                ) {
+                    children.push(make_entry());
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Locate a child only inside the exchange that originally delegated its work.
+    pub(crate) fn observed_child(&self, key: &str, exchange: &str) -> Option<&crate::agent::ObservedAgent> {
+        match self {
+            Self::Exchange { exchange: root, agent_by_id, .. } if root.id == exchange =>
+                agent_by_id.values().find_map(|entry| entry.observed_child(key, exchange)),
+            Self::ObservedAgent { agent, children, .. } => {
+                if agent.notice_key() == key && agent.parent_scope().exchange_id.as_str() == exchange {
+                    Some(agent)
+                } else {
+                    children.iter().find_map(|entry| entry.observed_child(key, exchange))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Read a parent-first snapshot without consulting any live provider.
+    pub(crate) fn collect_observed(&self, result: &mut Vec<crate::agent::ObservedAgent>) {
+        match self {
+            Self::Exchange { agent_by_id, .. } => {
+                for child in agent_by_id.values() {
+                    child.collect_observed(result);
+                }
+            }
+            Self::ObservedAgent { agent, children, .. } => {
+                result.push((**agent).clone());
+                for child in children {
+                    child.collect_observed(result);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Index each contained exchange by its retained top-level presentation owner.
     fn index_exchanges(&self, owner: usize, index: &mut HashMap<String, ExchangeLocation>) {
         self.index_exchange_paths(owner, &mut Vec::new(), index);

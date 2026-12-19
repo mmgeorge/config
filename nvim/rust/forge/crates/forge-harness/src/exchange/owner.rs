@@ -20,7 +20,6 @@ use crate::input::{InputOfferError, InputReadiness};
 pub(crate) struct ExchangeOwner {
     sender: mpsc::Sender<OwnerEvent>,
     intake: Arc<CommandIntake>,
-    child_sender: Arc<std::sync::OnceLock<crate::agent::AgentCommandSender>>,
     shutdown_retry: Arc<tokio::sync::Notify>,
 }
 
@@ -36,7 +35,6 @@ impl CommandIntake {
     pub(super) fn submit(
         &self,
         request: CommandRequest,
-        task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
         messages: Option<MessageSender>,
         reply: CommandReply,
     ) -> Result<Option<forge_protocol::message::SessionEvent>, ExecuteCommandError> {
@@ -95,7 +93,6 @@ impl CommandIntake {
         };
         permit.send(OwnerEvent::Command {
             request: Box::new(request),
-            task_admission,
             messages,
             reply,
         });
@@ -322,15 +319,13 @@ impl ExchangeOwner {
             session_id: session.to_owned(),
         });
         let shutdown_retry = Arc::new(tokio::sync::Notify::new());
-        let child_sender = Arc::new(std::sync::OnceLock::new());
         Ok((
             Self {
                 sender,
                 intake: intake.clone(),
-                child_sender: child_sender.clone(),
                 shutdown_retry: shutdown_retry.clone(),
             },
-            ExchangeDriver::new(receiver, child_sender, shutdown_retry, commands, intake),
+            ExchangeDriver::new(receiver, shutdown_retry, commands, intake),
         ))
     }
 
@@ -404,25 +399,10 @@ impl ExchangeOwner {
         request: CommandRequest,
         messages: Option<MessageSender>,
     ) -> Result<CommandResult, ExecuteCommandError> {
-        let (id, command) = (&request.id, &request.command);
-        let task_admission = if matches!(command, Command::Agent(command) if command.creates_task())
-            && self.command_status(id.clone()).await?.is_none()
-        {
-            let children = self
-                .child_sender
-                .get()
-                .ok_or(ExecuteCommandError::OwnerClosed)?;
-            tokio::select! {
-                permit = children.acquire_task_admission(id.as_str()) => permit.map_err(|_| ExecuteCommandError::OwnerClosed)?,
-                _ = self.sender.closed() => return Err(ExecuteCommandError::OwnerClosed),
-            }
-        } else {
-            None
-        };
         let (reply, response) = oneshot::channel();
         let receipt = self
             .intake
-            .submit(request, task_admission, messages.clone(), reply)?;
+            .submit(request, messages.clone(), reply)?;
         crate::admission::complete();
         if let (Some(output), Some(receipt)) = (messages, receipt) {
             // Losing a transport observer never withdraws a durable command.
@@ -639,7 +619,6 @@ pub(super) enum OwnerEvent {
     CommandStorageFailed(String),
     Command {
         request: Box<CommandRequest>,
-        task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
         messages: Option<MessageSender>,
         reply: CommandReply,
     },

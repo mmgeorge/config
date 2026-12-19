@@ -74,10 +74,6 @@ pub(super) struct AcpOperations {
     pub(super) usage: Store<BindingId, Option<ProviderUsage>>,
     pub(super) models:
         Store<forge_provider_api::catalog::QueryContext, Vec<forge_provider_api::ProviderModel>>,
-    pub(super) agents: Store<
-        forge_provider_api::catalog::QueryContext,
-        Option<Vec<forge_provider_api::catalog::AgentDefinition>>,
-    >,
     pub(super) mcp: Store<
         forge_provider_api::catalog::McpQuery,
         Vec<forge_provider_api::catalog::McpDefinition>,
@@ -104,7 +100,6 @@ impl AcpOperations {
             shutdown: Store::registered(identities.clone()),
             models: Store::registered(identities.clone()),
             usage: Store::registered(identities.clone()),
-            agents: Store::registered(identities.clone()),
             mcp: Store::registered(identities.clone()),
             terminals: Store::registered(identities.clone()),
             terminate: Store::registered(identities.clone()),
@@ -154,9 +149,6 @@ impl AcpOperations {
             failures.push(error);
         }
         if let Err(error) = self.usage.join_all_except(id).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.agents.join_all_except(id).await {
             failures.push(error);
         }
         if let Err(error) = self.mcp.join_all_except(id).await {

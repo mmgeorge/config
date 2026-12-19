@@ -1,5 +1,182 @@
 use super::*;
 
+/// Drive the real foreground hook and inspect the reply before any tool can execute.
+async fn palette_hook(
+    preference: forge_provider_api::AgentOverride,
+    effort: Option<&'static str>,
+) -> Option<peer::HookOutput> {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(move || {
+        let mut prompt = None;
+        Box::new(move |frame| {
+            if frame.request.subtype == "initialize" {
+                return Some(vec![success(frame.request_id.clone(), ControlResult::Agents {
+                    models: peer::catalog_models(),
+                    agents: vec![peer::Agent {
+                        name: "painter", description: "Choose a palette", model: "opus",
+                    }],
+                    claude_code_version: "2.1.317",
+                })]);
+            }
+            if let Some(uuid) = user_uuid(frame) {
+                let mut replies = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
+                prompt = Some(uuid);
+                replies.extend(Reply::agent_start(effort));
+                return Some(replies);
+            }
+            if frame.response.request_id == "palette-hook" {
+                let uuid = prompt.take()?;
+                let mut replies = vec![Reply::tool_interrupted()];
+                replies.extend(text_message("answer", &["done"]));
+                replies.push(lifecycle(&uuid, "completed"));
+                replies.push(result_success());
+                return Some(replies);
+            }
+            None
+        })
+    });
+    let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut session = session_request(directory.path());
+    session.configuration.resources.native_agents = true;
+    let mut opened = provider.thread_open(operation_context(), session).await.unwrap();
+    let mut request = prompt_request(
+        &opened.binding.id, "palette", receipt("first"),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    request.configuration.agent_overrides.insert("painter".into(), preference);
+    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    until_completed(&mut opened.events).await;
+    provider.shutdown(operation_context()).await.unwrap();
+    launcher.frames("control_response").into_iter()
+        .find(|frame| frame.response.request_id == "palette-hook").unwrap().response.response.hook
+}
+
+#[tokio::test]
+async fn agent_override_preserves_native_arguments_and_never_grants_permission() {
+    for (requested, expected) in [(None, "low"), (Some("high"), "high")] {
+        let reply = palette_hook(forge_provider_api::AgentOverride {
+            model: Some("haiku".into()), effort: Some("low".into()),
+            ..Default::default()
+        }, requested).await.unwrap();
+        assert_eq!(reply.permission_decision, None);
+        let call = reply.updated_input.unwrap();
+        assert_eq!(call.subagent_type, "painter");
+        assert_eq!(call.prompt, "Pick two colors");
+        assert_eq!(call.description, "Palette");
+        assert_eq!(call.model.as_deref(), Some("haiku"));
+        assert_eq!(call.effort.as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn agent_override_denies_disabled_role_but_reset_preserves_native_policy() {
+    let reply = palette_hook(forge_provider_api::AgentOverride {
+        enabled: Some(false), ..Default::default()
+    }, None).await.unwrap();
+    assert_eq!(reply.permission_decision.as_deref(), Some("deny"));
+    assert!(reply.updated_input.is_none());
+    assert!(palette_hook(Default::default(), None).await.is_none());
+}
+
+/// Read the child stream through Main completion so the test detects misplaced text.
+async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'static str]) -> (String, String) {
+    use forge_provider_api::{ProviderEvent, TurnEvent};
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(move || Box::new(move |frame| {
+        let uuid = user_uuid(frame)?;
+        let mut replies = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
+        replies.extend(Reply::agent_reply(forwarded, parents));
+        replies.extend(text_message("answer", &["done"]));
+        replies.push(lifecycle(&uuid, "completed"));
+        replies.push(result_success());
+        Some(replies)
+    }));
+    let provider = ClaudeProvider::with_launcher(launcher, directory.path().join("runtime"));
+    let mut session = session_request(directory.path());
+    session.configuration.resources.native_agents = true;
+    let root = session.thread_id.clone();
+    let mut opened = provider.thread_open(operation_context(), session).await.unwrap();
+    let request = prompt_request(
+        &opened.binding.id, "palette", receipt("first"),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    let mut main = Vec::new();
+    let mut child = Vec::new();
+    loop {
+        let event = opened.events.recv().await.unwrap().unwrap().event;
+        match &event {
+            ProviderEvent::Turn { thread_id, event: TurnEvent::Completed(_), .. } if thread_id == &root => break,
+            ProviderEvent::Item { thread_id, .. } if thread_id == &root => main.push(event),
+            ProviderEvent::Item { .. } => child.push(event),
+            _ => {}
+        }
+    }
+    provider.shutdown(operation_context()).await.unwrap();
+    (streamed_text(&main), streamed_text(&child))
+}
+
+#[tokio::test]
+async fn native_child_recovers_only_public_agent_result_text() {
+    assert_eq!(palette_reply(None, &["toolu_1"]).await, ("done".into(), "Blue".into()));
+}
+
+#[tokio::test]
+async fn native_child_prefers_forwarded_reply_over_result_summary() {
+    assert_eq!(palette_reply(Some("Azure"), &["toolu_1"]).await, ("done".into(), "Azure".into()));
+}
+
+#[tokio::test]
+async fn native_child_rejects_ambiguous_result_metadata() {
+    assert_eq!(palette_reply(None, &["toolu_1", "other"]).await, ("done".into(), String::new()));
+}
+
+/// Foreground delegation exposes Agent and preserves ordinary prompt delivery.
+#[tokio::test]
+async fn native_agents_allow_foreground_prompt_delivery() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| answering_peer(&["ready"]));
+    let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut session = session_request(directory.path());
+    session.configuration.resources.native_agents = true;
+    let mut opened = provider.thread_open(operation_context(), session).await.unwrap();
+    let request = prompt_request(
+        &opened.binding.id,
+        "turn-1",
+        receipt("first"),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    let (events, _) = until_completed(&mut opened.events).await;
+    assert_eq!(streamed_text(&events), "ready");
+    assert_eq!(launcher.frames("user").len(), 1);
+    let arguments = launcher.record.lock().unwrap().launches[0].clone();
+    assert!(arguments.iter().any(|argument| argument == "--forward-subagent-text"));
+    let disabled = arguments.iter().find_map(|arg| arg.strip_prefix("--disallowedTools=")).unwrap();
+    assert!(!disabled.split(',').any(|name| name == "Agent"));
+    assert!(!disabled.split(',').any(|name| name == "Task"));
+    assert!(disabled.split(',').any(|name| name == "SendMessage"));
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// A retained background process must not acquire the primary session's assignment tools.
+#[tokio::test]
+async fn background_rejects_inherited_native_delegation() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| answering_peer(&["ready"]));
+    let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut session = session_request(directory.path());
+    session.mode = forge_provider_api::SessionMode::Background;
+    session.configuration.resources.native_agents = true;
+    let _opened = provider.thread_open(operation_context(), session).await.unwrap();
+    let arguments = launcher.record.lock().unwrap().launches[0].clone();
+    assert!(!arguments.iter().any(|argument| argument == "--forward-subagent-text"));
+    let disabled = arguments.iter().find_map(|arg| arg.strip_prefix("--disallowedTools=")).unwrap();
+    assert!(disabled.split(',').any(|name| name == "Agent"));
+    assert!(disabled.split(',').any(|name| name == "Task"));
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// A prompt streams its text, classifies the only message as the response, and commits acceptance
 /// only after the CLI reports the input queued.
 #[tokio::test]

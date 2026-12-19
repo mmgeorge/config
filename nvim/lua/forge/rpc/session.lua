@@ -116,7 +116,6 @@ local M = {}
 ---@field access_abbreviation string
 ---@field ask_model {model?:string, effort?:string, service_tier?:ForgeSessionRpcTier}
 ---@field subagent_tools boolean
----@field subagent_limit integer
 ---@field lsp_tools boolean
 ---@field session_tools boolean
 ---@field status_thoughts boolean

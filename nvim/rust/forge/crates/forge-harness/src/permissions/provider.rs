@@ -37,7 +37,8 @@ pub(crate) struct ProviderPermissionContext {
     provider_fence: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
     retired: tokio::sync::watch::Sender<bool>,
     approval_authority: Arc<ApprovalAuthority>,
-    tool_watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
+    tool_admission: Option<Arc<crate::provider::tool_admission::ToolAdmission>>,
+    ownership: Option<Arc<StandardMutex<forge_provider_bridge::ownership::OwnershipRegistry>>>,
 }
 
 impl ProviderPermissionContext {
@@ -65,7 +66,8 @@ impl ProviderPermissionContext {
             provider_fence: std::sync::OnceLock::new(),
             retired: tokio::sync::watch::channel(false).0,
             approval_authority: Arc::new(ApprovalAuthority::default()),
-            tool_watchdog: None,
+            tool_admission: None,
+            ownership: None,
             state: StandardMutex::new(PermissionState {
                 task_authority: None,
                 checkpoint: None,
@@ -94,9 +96,9 @@ impl ProviderPermissionContext {
     /// Attach the root foreground's permission settlement tracker before callbacks bind.
     pub(crate) fn track_tool_work(
         mut self,
-        watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
+        tool_admission: Option<Arc<crate::provider::tool_admission::ToolAdmission>>,
     ) -> Self {
-        self.tool_watchdog = watchdog;
+        self.tool_admission = tool_admission;
         self
     }
 
@@ -184,6 +186,42 @@ impl ProviderPermissionContext {
 
 #[async_trait]
 impl ProviderPermissions for ProviderPermissionContext {
+    async fn before_observed_child(
+        &self,
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+    ) -> Result<(), ProviderError> {
+        if !self.live_child(parent, child) {
+            return Err(ProviderError::Cancelled);
+        }
+        self.before_tool(parent).await?;
+        if !self.live_child(parent, child) {
+            return Err(ProviderError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn authorize_observed_child(
+        &self,
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+        request: PermissionRequest,
+    ) -> PermissionResponse {
+        if request.target_list.iter().any(|target| matches!(target,
+            PermissionTarget::HostTool { name } if !self.child_tool(name)
+        )) {
+            return PermissionResponse::Deny { reason: Some("This tool requires the main agent.".into()) };
+        }
+        if self.before_observed_child(parent, child).await.is_err() {
+            return PermissionResponse::Cancelled;
+        }
+        let response = self.authorize_request(parent, request, PermissionOrigin::Ordinary, Some(child)).await;
+        if !self.live_child(parent, child) {
+            return PermissionResponse::Cancelled;
+        }
+        response
+    }
+
     async fn before_tool(
         &self,
         scope: &forge_provider_api::InvocationScope,
@@ -228,7 +266,7 @@ impl ProviderPermissions for ProviderPermissionContext {
         scope: &forge_provider_api::InvocationScope,
         request: PermissionRequest,
     ) -> PermissionResponse {
-        self.authorize_request(scope, request, PermissionOrigin::Ordinary)
+        self.authorize_request(scope, request, PermissionOrigin::Ordinary, None)
             .await
     }
 
@@ -237,22 +275,57 @@ impl ProviderPermissions for ProviderPermissionContext {
         scope: &forge_provider_api::InvocationScope,
         request: PermissionRequest,
     ) -> PermissionResponse {
-        self.authorize_request(scope, request, PermissionOrigin::SessionStorage)
+        self.authorize_request(scope, request, PermissionOrigin::SessionStorage, None)
             .await
     }
 }
 
 impl ProviderPermissionContext {
+    /// Bind the original generation without resolving the current conversation again on retry.
+    pub(crate) fn with_ownership(
+        mut self,
+        ownership: Arc<StandardMutex<forge_provider_bridge::ownership::OwnershipRegistry>>,
+    ) -> Self {
+        self.ownership = Some(ownership);
+        self
+    }
+
+    pub(crate) fn child_tool(&self, name: &str) -> bool {
+        self.host_tools.contains(&name)
+            && (forge_tools::lsp::is_tool(name) || forge_tools::repository::is_tool(name))
+    }
+
+    pub(crate) fn child_sink(
+        &self,
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+    ) -> Option<HarnessEventSink> {
+        let proof = self.ownership.as_ref()?.lock().ok()?.live_child(parent, child).ok()?;
+        let state = self.state.lock().ok()?;
+        state.event_sink.as_ref()?.child_event_sink(&proof).ok()
+    }
+
+    pub(crate) fn live_child(
+        &self,
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+    ) -> bool {
+        self.matches_scope(parent) && self.ownership.as_ref().is_some_and(|registry| {
+            registry.lock().is_ok_and(|owner| owner.live_child(parent, child).is_ok())
+        })
+    }
+
     /// Answer one request, recording any refusal Harness makes before the coordinator sees it.
     async fn authorize_request(
         &self,
         scope: &forge_provider_api::InvocationScope,
         request: PermissionRequest,
         origin: PermissionOrigin,
+        child: Option<&forge_provider_api::TurnAddress>,
     ) -> PermissionResponse {
         let recorded = request.clone();
-        let mut call = match self.tool_watchdog.as_ref() {
-            Some(watchdog) => match watchdog.permission_call(scope, &request.subject) {
+        let mut call = match self.tool_admission.as_ref() {
+            Some(tool_admission) => match tool_admission.permission_call(child.map_or(scope, |child| &child.scope), &request.subject) {
                 Ok(Some(call)) => Some(call),
                 Ok(None) => {
                     return Denial::unavailable(
@@ -269,7 +342,7 @@ impl ProviderPermissionContext {
             },
             None => None,
         };
-        let response = match self.evaluate_request(scope, request, origin).await {
+        let response = match self.evaluate_request(scope, request, origin, child).await {
             RequestDecision::Respond(response) => response,
             RequestDecision::Refuse {
                 denial,
@@ -301,6 +374,7 @@ impl ProviderPermissionContext {
         scope: &forge_provider_api::InvocationScope,
         mut request: PermissionRequest,
         origin: PermissionOrigin,
+        child: Option<&forge_provider_api::TurnAddress>,
     ) -> RequestDecision {
         if !self.matches_scope(scope) {
             return RequestDecision::Respond(
@@ -333,6 +407,14 @@ impl ProviderPermissionContext {
                     );
                 }
             };
+        let (event_sink, execution_kind) = if let Some(child) = child {
+            let Some(sink) = self.child_sink(scope, child) else {
+                return RequestDecision::Respond(PermissionResponse::Cancelled);
+            };
+            (Some(sink), crate::provider::ApprovalExecutionKind::NativeObserved)
+        } else {
+            (event_sink, execution_kind)
+        };
         // A mode change applies to callbacks already bound to this turn, so the coordinator's
         // current mode for the owner wins over the one captured when the turn started.
         let current_mode = || match owner
@@ -524,7 +606,7 @@ impl ProviderPermissionContext {
         let approval = self.coordinator.authorize_scoped(
             approval_mode,
             request,
-            None,
+            child.cloned(),
             event_sink.as_ref(),
             Some(self.approval_authority.clone()),
             execution_kind,
@@ -535,7 +617,8 @@ impl ProviderPermissionContext {
         let resolution = tokio::select! {
             resolution = &mut approval => resolution,
             _ = async { let _ = retired.wait_for(|retired| *retired).await; } => {
-                let _ = self.coordinator.cancel_owner(&scope.owner(), event_sink.as_ref()).await;
+                let owner = child.map_or(scope, |child| &child.scope).owner();
+                let _ = self.coordinator.cancel_owner(&owner, event_sink.as_ref()).await;
                 return deny(Denial::unavailable("Provider session observation was retired while approval was pending."));
             }
         };
@@ -870,7 +953,6 @@ mod tests {
             pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
-            child_agent: None,
         };
         let _directories = coordinator.directories(None, &provider_request, &scope)?;
         let context = ProviderPermissionContext::new(coordinator.clone());

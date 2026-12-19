@@ -300,19 +300,6 @@ pub fn newest_compaction(connection: &Connection, session_id: &str) -> Result<Op
         .query_row([session_id], |row| row.get(0))?)
 }
 
-/// Read the original checkpoint on the same snapshot as its pinned session lineage.
-pub fn inherited_agent_checkpoint<Task: DeserializeOwned, Settings: DeserializeOwned>(
-    connection: &Connection,
-    session_id: &str,
-    stops_at_compaction: bool,
-) -> Result<Option<(String, String)>> {
-    let source = session::get::<Task, Settings>(connection, session_id)?
-        .context("missing parent session for child fork")?;
-    let Some((owner, turn)) = inherited_tip(connection, &source, stops_at_compaction)? else {
-        return Ok(None);
-    };
-    Ok(owner.provider_thread_id.zip(turn.provider_boundary_id))
-}
 /// Find the original native checkpoint without following the parent's newer work.
 ///
 /// A pin can fall inside an open exchange. Only the turn must have finished. If the

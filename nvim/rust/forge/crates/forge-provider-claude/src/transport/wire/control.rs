@@ -297,6 +297,16 @@ pub(crate) struct FlagSettings {
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Hooks {
     pub instructions_loaded: [Hook; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_tool_use: Option<[AgentHook; 1]>,
+}
+
+/// Restrict the host admission hook to explicit agent launches.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentHook {
+    pub matcher: &'static str,
+    pub hook_callback_ids: [&'static str; 1],
 }
 
 /// Associate one native hook event with its host callback.
@@ -356,6 +366,8 @@ pub(crate) struct AgentInfo {
     pub name: String,
     pub description: Option<String>,
     pub model: Option<String>,
+    #[serde(default, deserialize_with = "super::optional_field")]
+    pub effort: Option<String>,
 }
 
 /// Account metadata needed to display tier or billing mode.
@@ -476,14 +488,90 @@ pub(crate) enum PermissionDecision {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "hook_event_name")]
 pub(crate) enum HookEvent {
+    PreToolUse {
+        tool_name: String,
+        tool_use_id: String,
+        agent_id: Option<String>,
+        tool_input: AgentInput,
+    },
     InstructionsLoaded {
         file_path: String,
         prompt_id: String,
     },
 }
 
+/// Reject launches outside the foreground conversation's collection boundary.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct AgentInput {
+    #[serde(default)]
+    pub run_in_background: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    // updatedInput replaces the complete invocation, including provider extensions.
+    #[serde(flatten)]
+    other: std::collections::BTreeMap<String, Value>,
+}
+
 /// Keep processing the CLI hook after recording its observation.
 #[derive(Serialize)]
 pub(crate) struct HookReply {
     pub r#continue: bool,
+    #[serde(rename = "hookSpecificOutput", skip_serializing_if = "Option::is_none")]
+    pub output: Option<AgentHookOutput>,
+}
+
+/// Keep input edits independent of Claude's normal permission decision.
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub(crate) enum AgentHookOutput {
+    Deny {
+        hook_event_name: &'static str,
+        permission_decision: &'static str,
+        permission_decision_reason: &'static str,
+    },
+    Update {
+        hook_event_name: &'static str,
+        updated_input: AgentInput,
+    },
+}
+
+impl AgentHookOutput {
+    /// Reject only the matching invocation without stopping the parent.
+    pub(crate) fn deny(reason: &'static str) -> Self {
+        Self::Deny {
+            hook_event_name: "PreToolUse",
+            permission_decision: "deny",
+            permission_decision_reason: reason,
+        }
+    }
+
+    /// Preserve the native definition, including hooks, tool denials and plugin settings.
+    pub(crate) fn apply(
+        mut input: AgentInput,
+        preference: &forge_provider_api::AgentOverride,
+    ) -> Option<Self> {
+        if preference.enabled == Some(false) {
+            return Some(Self::deny("This agent is disabled in Forge."));
+        }
+        // Agent accepts family selectors only. Never silently substitute a family for a version.
+        if let Some(model) = preference.model.as_deref() {
+            if !crate::AGENT_MODELS.contains(&model) {
+                return Some(Self::deny("Claude Agent requires a model family. Reset the model in /agents edit."));
+            }
+            input.model = Some(model.to_owned());
+        }
+        if preference.model.is_none() && (input.effort.is_some() || preference.effort.is_none()) {
+            return None;
+        }
+        if input.effort.is_none() {
+            input.effort.clone_from(&preference.effort);
+        }
+        Some(Self::Update { hook_event_name: "PreToolUse", updated_input: input })
+    }
 }

@@ -13,6 +13,79 @@ use forge_provider_api::{
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
 };
 
+/// Describe this transport's observable limits without starting a provider.
+pub fn capability_report(
+    manifest: forge_provider_api::CapabilityManifest,
+    binding: Option<&forge_provider_api::BindingId>,
+    native_agents: bool,
+) -> forge_provider_api::CapabilityManifest {
+    use forge_provider_api::capability::{
+        Capability, CapabilityApplication as Application, CapabilityId as Id, CapabilityMethod as Method,
+        CapabilityRestriction as Restriction, UnavailableReason as Reason,
+    };
+    manifest.report(
+        binding,
+        "Copilot SDK",
+        [
+            Capability::limited(
+                Id::MainToolIsolation,
+                Method::Forge,
+                Restriction::AttributedCallsOnly,
+                "Forge rejects Main-only tools for calls linked to a child. Unattributed calls may use Main's tools.",
+            ),
+            Capability::native(Id::InstructionCatalog, Application::Immediate),
+            Capability::native(Id::InstructionSelection, Application::Settled),
+            Capability::native(Id::AgentEnablement, Application::Settled),
+            Capability::native(Id::AgentModel, Application::Settled),
+            Capability::native(Id::AgentEffort, Application::Settled),
+            Capability::limited(
+                Id::AgentCatalog,
+                Method::Native,
+                Restriction::RoleMetadata,
+                "The SDK discovers workspace agents. A live session can also list built-ins when its server supports that operation.",
+            ),
+            if native_agents {
+                Capability::native(Id::NativeSpawn, Application::Settled)
+            } else {
+                Capability::unavailable(
+                    Id::NativeSpawn,
+                    Reason::Disabled,
+                    "Enable agents in an interactive Copilot session.",
+                )
+            },
+            Capability::limited(
+                Id::ChildApproval,
+                Method::Native,
+                Restriction::PermissionCallbacksOnly,
+                "Copilot forwards permission requests through the session. The SDK may omit the requesting agent.",
+            ),
+            Capability::limited(
+                Id::ChildToolInheritance,
+                Method::Native,
+                Restriction::RoleMetadata,
+                "Copilot roles can inherit registered tools subject to their native restrictions.",
+            ),
+            Capability::limited(
+                Id::ChildCallerIdentity,
+                Method::EventCorrelation,
+                Restriction::AttributedCallsOnly,
+                "Forge uses the SDK agent ID or a matching child tool event. Some calls have neither.",
+            ),
+            Capability::limited(
+                Id::ChildActivity,
+                Method::EventCorrelation,
+                Restriction::AttributedCallsOnly,
+                "Forge displays activity linked to a native launch. Detached or unattributed events may be missing.",
+            ),
+            Capability::unavailable(
+                Id::ChildReplay,
+                Reason::Unverified,
+                "While the SDK session is active, Forge can complete a partial child reply from matching history. A wholly missing message or a closed session cannot be recovered this way.",
+            ),
+        ],
+    )
+}
+
 /// Bind this adapter's declaration to the factory supplied by the caller.
 pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
     ProviderDefinition {
@@ -88,6 +161,7 @@ fn capability() -> ProviderCapability {
             isolated_generation: true,
             terminal_termination: true,
             native_agent_suppression: true,
+            native_delegation: true,
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
             tracked_submission: true,

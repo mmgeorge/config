@@ -83,6 +83,17 @@ impl TemporaryGenerationOperations {
 /// claiming unsupported changes. Catalog reads never become configuration writes.
 #[async_trait]
 pub trait Provider: Send + Sync + 'static {
+    /// Read the registration baseline or one exact binding's negotiated capabilities.
+    ///
+    /// Never start a process or probe the provider here. A stale binding must fail even
+    /// if the same conversation has since opened on a different binding.
+    async fn capabilities(
+        &self,
+        _binding: Option<&BindingId>,
+    ) -> Result<CapabilityManifest, ProviderError> {
+        Err(ProviderFailure::new(ProviderOperation::Inspect, ProviderFailureKind::Rejected).into())
+    }
+
     /// Select how the adapter receives verified images. Negotiated capability checks
     /// still run at native dispatch.
     fn image_attachment_delivery(&self) -> crate::input::ImageAttachmentDelivery {

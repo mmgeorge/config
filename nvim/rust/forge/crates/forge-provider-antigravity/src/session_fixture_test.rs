@@ -1,6 +1,6 @@
 use super::{AcpHandler, AcpKind, session::AcpSessionState};
 use crate::events::{Block, Body, Location, Reported, Tool};
-use agent_client_protocol::schema::v1::RequestPermissionResponse;
+use agent_client_protocol::v1::schema::RequestPermissionResponse;
 use async_trait::async_trait;
 use forge_provider_api::events;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
@@ -17,7 +17,10 @@ enum FixtureEvent {
     ToolCall(Tool),
     ToolCallUpdate(Tool),
     AgentThoughtChunk {
-        content: agent_client_protocol::schema::v1::ContentBlock,
+        content: agent_client_protocol::v1::schema::ContentBlock,
+    },
+    AgentMessageChunk {
+        content: agent_client_protocol::v1::schema::ContentBlock,
     },
     SubagentSpawned {
         subagent_session_id: &'static str,
@@ -150,7 +153,7 @@ fn permission_frame(
 }
 
 fn selected(reply: RequestPermissionResponse) -> Option<String> {
-    use agent_client_protocol::schema::v1::RequestPermissionOutcome;
+    use agent_client_protocol::v1::schema::RequestPermissionOutcome;
     match reply.outcome {
         RequestPermissionOutcome::Selected(choice) => Some(choice.option_id.to_string()),
         RequestPermissionOutcome::Cancelled => None,
@@ -242,7 +245,7 @@ async fn message_chunk(state: &AcpSessionState, id: Option<&str>, text: &str) {
     #[serde(rename_all = "camelCase")]
     struct Chunk<'a> {
         session_update: &'static str,
-        content: agent_client_protocol::schema::v1::ContentBlock,
+        content: agent_client_protocol::v1::schema::ContentBlock,
         #[serde(skip_serializing_if = "Option::is_none")]
         message_id: Option<&'a str>,
     }
@@ -1011,7 +1014,97 @@ async fn native_permission_preserves_encoded_command_and_reported_shell() {
     );
 }
 
-/// Reject both unregistered and announced child traffic without revoking root authority.
+/// Keep child messages and tools on the announced turn without sharing root authority.
+#[tokio::test]
+async fn native_child_records_only_linked_activity() {
+    use forge_provider_api::{AgentEvent, AgentLifecycleEvent, AgentOutcome, ItemCompletion, ItemEvent, ProviderEvent};
+    let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
+    let directory = tempfile::tempdir().unwrap();
+    state.enable_child_observation(directory.path());
+    let spawn = || FixtureEvent::SubagentSpawned { subagent_session_id: "orchard" };
+    session_update(&state, spawn()).await;
+    let address = state.address("orchard").await.unwrap();
+    assert_ne!(address.thread_id, state.address("root").await.unwrap().thread_id);
+    assert_eq!(selected(child_fixture_permission(&state, "orchard").await), None);
+    assert!(permission.observed.lock().unwrap().is_empty());
+    send_child_update(&state, "orchard", FixtureEvent::ToolCall(read_tool())).await;
+    send_child_update(&state, "orchard", FixtureEvent::ToolCallUpdate(status("fixture-read", "completed"))).await;
+    send_child_update(&state, "orchard", FixtureEvent::AgentMessageChunk { content: "ripe".into() }).await;
+    session_update(&state, FixtureEvent::SubagentStateUpdate { subagent_session_id: "orchard", state: "completed" }).await;
+    let events = drain(&mut stream);
+    assert!(events.iter().any(|event| matches!(event, ProviderEvent::Item {
+        thread_id, event: ItemEvent::Completed(ItemCompletion::ToolCall(_)), ..
+    } if *thread_id == address.thread_id)));
+    assert!(events.iter().any(|event| matches!(event, ProviderEvent::Item {
+        thread_id, event: ItemEvent::Completed(ItemCompletion::AgentMessage(reply)), ..
+    } if *thread_id == address.thread_id && reply.text.as_str() == "ripe")));
+    assert!(matches!(events.last(), Some(ProviderEvent::Agent { event: AgentEvent::Lifecycle {
+        event: AgentLifecycleEvent::Finished { outcome: AgentOutcome::Completed, .. }
+    }, .. })));
+    assert!(!state.take_completion().await.evidence.tool_called);
+    session_update(&state, spawn()).await;
+    send_child_update(&state, "orchard", FixtureEvent::AgentMessageChunk { content: "late".into() }).await;
+    assert!(drain(&mut stream).is_empty());
+}
+
+/// Recover only a newly linked answer, leaving old logs and streamed replies alone.
+#[tokio::test]
+async fn native_child_recovers_missing_answer_from_new_log() {
+    use forge_provider_api::MessageOutcome::Completed;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("antigravity-cli")).unwrap();
+    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    state.enable_child_observation(directory.path());
+    for (id, existing, streamed) in [
+        ("71dcc5c5-f347-492a-b383-74251c18b313", false, false),
+        ("22fbc3aa-5c09-4cf8-b9d8-693e1cc74bed", true, false),
+        ("cd8b750b-e206-40ae-9311-e749f9ac5bc0", false, true),
+    ] {
+        let path = crate::events::transcript::path(directory.path(), id).unwrap();
+        let write = || {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let prompt = transcript_line("USER_INPUT", "Find a fruit");
+            let reply = transcript_line("PLANNER_RESPONSE", "pear");
+            std::fs::write(&path, format!("{prompt}\n{reply}\n")).unwrap();
+        };
+        if existing { write() }
+        session_update(&state, FixtureEvent::SubagentSpawned { subagent_session_id: id }).await;
+        if !existing { write() }
+        if streamed {
+            send_child_update(&state, id, FixtureEvent::AgentMessageChunk { content: "plum".into() }).await;
+        }
+        session_update(&state, FixtureEvent::SubagentStateUpdate { subagent_session_id: id, state: "completed" }).await;
+        let expected = if existing { vec![] } else { vec![(if streamed { "plum" } else { "pear" }, Completed)] };
+        assert_reply_sequence(&drain(&mut stream), &expected);
+    }
+}
+
+/// The tool boundary establishes that the earlier prose was commentary.
+#[tokio::test]
+async fn native_child_recovers_final_reply_after_tool_commentary() {
+    use forge_provider_api::MessageOutcome::Completed;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("antigravity-cli")).unwrap();
+    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    state.enable_child_observation(directory.path());
+    let id = "d6e5ad7b-56ac-4c4b-bb28-0439102b73df";
+    session_update(&state, FixtureEvent::SubagentSpawned { subagent_session_id: id }).await;
+    let commentary = FixtureEvent::AgentMessageChunk { content: "Checking".into() };
+    send_child_update(&state, id, commentary).await;
+    send_child_update(&state, id, FixtureEvent::ToolCall(read_tool())).await;
+    let completed = FixtureEvent::ToolCallUpdate(status("fixture-read", "completed"));
+    send_child_update(&state, id, completed).await;
+    let path = crate::events::transcript::path(directory.path(), id).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let prompt = transcript_line("USER_INPUT", "Find a fruit");
+    let reply = transcript_line("PLANNER_RESPONSE", "apple");
+    std::fs::write(path, format!("{prompt}\n{reply}\n")).unwrap();
+    let end = FixtureEvent::SubagentStateUpdate { subagent_session_id: id, state: "completed" };
+    session_update(&state, end).await;
+    assert_reply_sequence(&drain(&mut stream), &[("Checking", Completed), ("apple", Completed)]);
+}
+
+/// Reject both unregistered and announced child traffic without negotiation.
 #[tokio::test]
 async fn native_child_work_preserves_root_authority() {
     let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;

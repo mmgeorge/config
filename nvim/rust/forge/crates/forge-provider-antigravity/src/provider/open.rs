@@ -34,6 +34,9 @@ impl AcpProvider {
             ));
         }
         validate_configuration(&request.configuration.model, &request.configuration.access)?;
+        request.configuration.resources.native_agents &=
+            request.mode == forge_provider_api::SessionMode::Interactive
+                && matches!(request.history, forge_provider_api::SessionHistory::Durable { .. });
         let selection = &request.configuration.resources;
         let mcp_servers = crate::resources::mcp_launches(ProviderOperation::ThreadOpen, selection)?;
         let runtime = self
@@ -217,6 +220,9 @@ impl AcpProvider {
             id: binding_id.clone(),
             provider_session_id: Some(session_id),
         };
+        if selection.native_agents && conversation.reports_children() {
+            state.enable_child_observation(profile.path());
+        }
         let requested_model = request.configuration.model.clone();
         let retained = Arc::new(AcpBinding {
             binding: binding.clone(),

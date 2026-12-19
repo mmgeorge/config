@@ -10,7 +10,6 @@ mod registry;
 mod runtime;
 mod stdio;
 
-mod agents;
 mod checks;
 mod config;
 mod goals;
@@ -32,6 +31,7 @@ pub use error::{ToolError, ToolResult};
 pub(crate) use executor::ControlToolExecutor;
 pub(crate) use failure::control_tool_failure_text;
 pub use invocation::{ControlToolInvocation, apply_invocation};
+pub(crate) use invocation::ChildPublication;
 pub(crate) use invocation::{validate_arguments, waits_for_answer};
 pub(crate) use origin::AsideToolScope;
 pub use questions::{

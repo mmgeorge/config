@@ -335,9 +335,6 @@ impl HarnessBroker {
             ForegroundSignal::Native(NativeForegroundSignal::Cancelled) => {
                 self.fail_foreground(transaction, TurnCancelled.into())
             }
-            ForegroundSignal::Native(NativeForegroundSignal::ToolExpired(expired)) => {
-                self.handle_foreground_timeout(transaction, expired)
-            }
             ForegroundSignal::QuestionChanged => {
                 self.handle_foreground_question_change(transaction)
             }
@@ -358,35 +355,6 @@ impl HarnessBroker {
                 drop(flight);
                 Ok(ForegroundAction::Wait)
             }
-            ForegroundSignal::AgentChanged => self.poll_foreground_agents(transaction),
-            ForegroundSignal::AgentApprovalsCancelled { completion, result } => {
-                self.apply_foreground_agent_completion(transaction, *completion, result)
-            }
-            ForegroundSignal::AgentInterrupted(operation) => {
-                self.apply_foreground_agent_interrupt(transaction, operation)
-            }
-            ForegroundSignal::AgentSpawnPrepared {
-                request,
-                prepared,
-                builtin_assignment,
-            } => self.apply_foreground_agent_preparation(
-                transaction,
-                request,
-                *prepared,
-                builtin_assignment,
-            ),
-            ForegroundSignal::AgentMessageSteered {
-                request,
-                recipient,
-                receipt,
-                result,
-            } => self.commit_foreground_agent_message(
-                transaction,
-                request,
-                recipient,
-                receipt,
-                result,
-            ),
             ForegroundSignal::ExecutionControl(control) => {
                 Ok(self.prepare_foreground_control(transaction, control))
             }
@@ -424,8 +392,6 @@ impl HarnessBroker {
                     }
                     transaction.state.interaction.request_cancellation();
                 }
-                transaction.collection_met_parked_result |=
-                    transaction.native_ready_parked && transaction.pending_native_ready.is_some();
                 transaction.collection = Some(disposition);
                 if let Some(finalization) = transaction.finalization.as_mut() {
                     finalization.set_collection(disposition);
@@ -544,10 +510,8 @@ impl HarnessBroker {
                     && !transaction.pending_session_observations.is_empty()
                 {
                     self.apply_foreground_session_observations(transaction)
-                } else if transaction.failure.is_some() {
-                    Ok(ForegroundAction::Wait)
                 } else {
-                    self.prepare_foreground_agent_launch(transaction)
+                    Ok(ForegroundAction::Wait)
                 }
             }
             ForegroundSignal::CommandEventsNeedForward { .. } => {
@@ -723,7 +687,9 @@ impl HarnessBroker {
                         | forge_provider_api::ThreadEvent::CompactionUpdated { turn_id: None, .. },
                     ..
                 }));
+            // Keep late child items on their original observation path even after a successor starts.
             if root_thread_event
+                || matches!(&observation, OwnerObservation::Event(event) if observed_agents::is_child(event))
                 || observation.scope().invocation().is_some_and(|scope| {
                     scope.exchange_id
                         == forge_provider_api::ExchangeId::from(
@@ -739,8 +705,8 @@ impl HarnessBroker {
             }
             let mut events = Vec::new();
             let applied = match &observation {
-                crate::provider::session_execution::OwnerObservation::HostFileChange { .. } => {
-                    crate::error::bail!("native child file effect has no managed assignment");
+                crate::provider::session_execution::OwnerObservation::HostFileChange { binding_id, scope, change } => {
+                    Some(self.apply_observed_file_change(binding_id, scope, change)?)
                 }
                 crate::provider::session_execution::OwnerObservation::Event(
                     event @ crate::provider::HarnessEvent::Native {
@@ -938,9 +904,7 @@ impl HarnessBroker {
         collection: crate::exchange::ExchangeCollection,
     ) -> Result<ForegroundAction> {
         let exchange = &mut transaction.state.interaction;
-        // A cancel announces its collection only after interrupting the children, and their
-        // completions can let finalization settle the exchange first. A label written then would
-        // outlive the stop, because only settlement clears it.
+        // Finalization can settle first. Only an open exchange may retain a collection label.
         if exchange.collect(collection) {
             exchange.present_clock_stop(self)?;
         }

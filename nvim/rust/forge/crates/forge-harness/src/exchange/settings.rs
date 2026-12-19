@@ -2,7 +2,7 @@
 
 use super::command::{CommandId, ConfigurationRejection, SessionConfigurationPatch};
 use super::failure::OperationFailure;
-use super::transition::ChildCollectionPolicy;
+use super::transition::CheckCollectionPolicy;
 use crate::broker::publication::SessionUpdate;
 use crate::broker::{
     ConfigurationCandidate, ConfigurationCatalogResult, ConfigurationEffect,
@@ -47,12 +47,6 @@ impl SettingsRun {
             resources: None,
             deadline: None,
         })
-    }
-
-    /// Keep only the selection while the owner releases preflight authority.
-    pub(super) fn pending_patch(&self) -> SessionConfigurationPatch {
-        assert!(matches!(self.stage, SettingsStage::AwaitingCollection));
-        self.patch.clone()
     }
 
     /// Rebuild authority after collection instead of committing the preflight snapshot.
@@ -330,18 +324,18 @@ impl SettingsRun {
             .build_configuration_candidate(preparation, models)
             .map_err(OperationFailure::Domain)?;
         if matches!(purpose, PreparationPurpose::Inspect) {
-            let children = match candidate.effect() {
+            let checks = match candidate.effect() {
                 ConfigurationEffect::Local => None,
                 ConfigurationEffect::WriteScope => {
                     self.stage = SettingsStage::AwaitingCollection;
                     return Ok(SettingsProgress::WriteScope);
                 }
-                ConfigurationEffect::Settled => Some(ChildCollectionPolicy::Preserve),
-                ConfigurationEffect::Restart => Some(ChildCollectionPolicy::Collect),
+                ConfigurationEffect::Settled => Some(CheckCollectionPolicy::Preserve),
+                ConfigurationEffect::Restart => Some(CheckCollectionPolicy::Collect),
             };
-            if let Some(children) = children {
+            if let Some(checks) = checks {
                 self.stage = SettingsStage::AwaitingCollection;
-                return Ok(SettingsProgress::Collect(children));
+                return Ok(SettingsProgress::Collect(checks));
             }
         }
         if candidate.has_resource_selection() {
@@ -436,7 +430,7 @@ impl SettingsEvent {
 /// Distinguish continued I/O, an owner-selected collection scope, and host commitment.
 pub(super) enum SettingsProgress {
     Waiting,
-    Collect(ChildCollectionPolicy),
+    Collect(CheckCollectionPolicy),
     WriteScope,
     Committed { updates: Vec<SessionUpdate> },
 }

@@ -205,7 +205,7 @@ end
 ---@param page ForgePickerPage
 ---@param selected_index integer
 ---@param width integer
----@param options? { input_visible?: boolean, search_visible?: boolean, field_by_option?: table<string, string>, field_message?: string }
+---@param options? { input_visible?: boolean, search_visible?: boolean, field_by_option?: table<string, string>, field_message?: string, available_height?: integer }
 ---@return table
 function PickerLayout.build(page, selected_index, width, options)
   options = options or {}
@@ -363,6 +363,21 @@ function PickerLayout.build(page, selected_index, width, options)
   end
   local section_prefix = string.rep(" ", section_indent)
   local header_height = #lines
+  local selected = page.option_list[selected_index]
+  local description_lines = {}
+  if page.inspect_only and selected then
+    local detail_width = divider and width - divider - 3 or usable_width
+    if divider then
+      details = wrap(selected.label, detail_width, "  ")
+      details[#details + 1] = ""
+    end
+    local target = details or description_lines
+    for paragraph in (selected.description or ""):gmatch("[^\n]+") do
+      append(target, wrap(paragraph, detail_width, "  "))
+    end
+  end
+  -- Let the selected row scroll with its explanation if a fixed footer would hide the list.
+  local inline_description = #description_lines + header_height + 3 > (options.available_height or math.huge)
   local previous_section = page.section_dividers and page.option_list[1] and page.option_list[1].section
   for index, option in ipairs(page.option_list) do
     if option.section and option.section ~= previous_section then
@@ -443,6 +458,7 @@ function PickerLayout.build(page, selected_index, width, options)
     end
     local primary = assert(row, "picker option must render at least one row")
     local primary_last = #lines
+    if inline_description and index == selected_index then append(lines, description_lines) end
     for _, child in ipairs(option.child_line_list or {}) do
       append(lines, wrap(child, usable_width, "    ", "      "))
     end
@@ -456,6 +472,10 @@ function PickerLayout.build(page, selected_index, width, options)
     if primary_last < #lines then child_range[index] = { first = primary_last + 1, last = #lines } end
   end
   if #page.option_list == 0 then append(lines, wrap(page.empty_text or "No matching options.", usable_width, "  ")) end
+  if details then
+    -- A short inspection list still needs room for the selected explanation.
+    while #lines < header_height + #details do lines[#lines + 1] = "" end
+  end
 
   local body_end = #lines
   local input_start = nil
@@ -465,7 +485,12 @@ function PickerLayout.build(page, selected_index, width, options)
     local reserve = math.max(3, page.input_height or 3)
     for _ = 1, reserve do lines[#lines + 1] = "" end
   end
-  if page.field_navigation and page.field_descriptions ~= false then
+  if not inline_description and #description_lines > 0 then
+    lines[#lines + 1] = ""
+    local first = #lines + 1
+    append(lines, description_lines)
+    content_range[#content_range + 1] = { first = first, last = #lines, group = "ForgePickerHint" }
+  elseif page.field_navigation and page.field_descriptions ~= false then
     local option = page.option_list[selected_index]
     local selected_id = option and (options.field_by_option or {})[option.id]
     local field = option and option.fields and option.fields[1]
@@ -553,6 +578,7 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
   local top = math.max(header_height + 1, previous_top or header_height + 1)
   local selected = frame.option_range[frame.selected_index]
   local option_scroll_max = selected and math.max(0, selected.last - selected.first + 1 - capacity) or 0
+  if frame.details then option_scroll_max = math.max(option_scroll_max, #frame.details - capacity) end
   option_offset = math.max(0, math.min(option_offset or 0, option_scroll_max))
   if selected then
     if selected.first < top then top = selected.first end
@@ -642,7 +668,8 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
       local line = visible_header_height + index
       local left = projected.lines[line]
       local prefix = left .. string.rep(" ", math.max(0, frame.divider - vim.fn.strdisplaywidth(left)))
-      local text = prefix .. "│" .. (frame.details[index] or "")
+      local detail_index = index + math.min(option_offset, math.max(0, #frame.details - capacity))
+      local text = prefix .. "│" .. (frame.details[detail_index] or "")
       projected.lines[line] = text
       local spans = projected.content_span_list
       spans[#spans + 1] = {
@@ -651,7 +678,7 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
       if #text > #prefix + #"│" then
         spans[#spans + 1] = {
           line = line, first = #prefix + #"│", last = #text,
-          group = index == 1 and "ForgePickerSection" or "ForgePickerText",
+          group = detail_index == 1 and "ForgePickerSection" or "ForgePickerText",
         }
       end
     end

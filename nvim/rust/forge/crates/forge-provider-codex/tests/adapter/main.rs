@@ -59,7 +59,7 @@ async fn open(
     history: forge_provider_api::SessionHistory,
 ) -> (impl Provider + Clone, Session, ProviderEventStream, Socket) {
     let (provider, result, socket, directory, listener) =
-        open_version(history, Some("codex/0.167.0"), true).await;
+        open_version(history, Some("codex/0.167.0"), true, false).await;
     let opened = result.unwrap();
     let session = Session {
         binding: opened.binding,
@@ -76,6 +76,7 @@ async fn open_version(
     history: forge_provider_api::SessionHistory,
     version: Option<&str>,
     accepted: bool,
+    native_agents: bool,
 ) -> (
     impl Provider + Clone,
     Result<forge_provider_api::OpenedSession, ProviderError>,
@@ -88,12 +89,29 @@ async fn open_version(
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
     let provider = forge_provider_codex::local_app_server(port, directory.path().join("runtime"));
     let isolated = matches!(history, forge_provider_api::SessionHistory::Temporary);
+    let mut settings = configuration();
+    settings.resources.native_agents = native_agents;
+    let mut resources = peer::native_settings();
+    let path = directory.path().join(".codex/agents/port-surveyor.toml");
+    let original = "name = 'port-surveyor'\ndeveloper_instructions = 'Survey docks.'\nsandbox_mode = 'read-only'\nmodel = 'tide'\nmodel_reasoning_effort = 'high'\nservice_tier = 'fast'\n";
+    if native_agents && let Reply::Result(settings_reply) = &mut resources {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+        settings_reply.config.agents.insert("port-surveyor".into(), peer::Role { config_file: path.clone() });
+        settings.resources.agent_overrides.insert("port-surveyor".into(), forge_provider_api::AgentOverride {
+            source: Some(path.clone()),
+            model: Some("native-model".into()),
+            effort: Some("low".into()),
+            enabled: None,
+        });
+    }
+    let method = if history.resume_id().is_some() { "thread/resume" } else { "thread/start" };
     let request = SessionRequest {
         thread_id: forge_provider_api::testing::root_thread("continuation-test"),
         mode: forge_provider_api::SessionMode::Interactive,
         workspace: directory.path().to_string_lossy().into_owned(),
         history,
-        configuration: configuration(),
+        configuration: settings,
         resource_lease: None,
         tools: Vec::new(),
         tool_endpoint: None,
@@ -113,7 +131,7 @@ async fn open_version(
         .await;
         if accepted {
             assert_eq!(receive(&mut socket).await.method, "initialized");
-            answer_native_request(&mut socket, "config/read", peer::native_settings()).await;
+            answer_native_request(&mut socket, "config/read", resources).await;
             if isolated {
                 let skills = peer::WorkspaceSkills {
                     skills: vec![peer::SkillChoice {
@@ -130,8 +148,22 @@ async fn open_version(
             }
             answer_native_request(&mut socket, "model/list", peer::models()).await;
             let start =
-                answer_native_request(&mut socket, "thread/start", opened(peer::THREAD)).await;
+                answer_native_request(&mut socket, method, opened(peer::THREAD)).await;
             let config = start.parameters::<peer::ThreadSettings>().config;
+            assert_eq!(config.dynamic_tools, native_agents.then_some(true));
+            assert_eq!(config.disable_native_tools, (!native_agents).then_some(true));
+            if native_agents {
+                let copy = &config.agents["port-surveyor"].config_file;
+                assert_ne!(copy, &path);
+                let text = std::fs::read_to_string(copy).unwrap();
+                let role: toml::Table = toml::from_str(&text).unwrap();
+                assert_eq!(role["model"].as_str(), Some("native-model"));
+                assert_eq!(role["model_reasoning_effort"].as_str(), Some("low"));
+                assert_eq!(role["service_tier"].as_str(), Some("fast"));
+                assert_eq!(role["developer_instructions"].as_str(), Some("Survey docks."));
+                assert_eq!(role["sandbox_mode"].as_str(), Some("read-only"));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            }
             if isolated {
                 let servers = config.mcp_servers.unwrap();
                 assert_eq!(servers.len(), 3);
@@ -239,6 +271,7 @@ async fn initialization_accepts_newer_versions_and_reports_invalid_versions() {
             forge_provider_api::SessionHistory::Temporary,
             reported,
             accepted,
+            false,
         )
         .await;
         if accepted {
@@ -520,6 +553,7 @@ fn request_for(session: &Session, invocation: &'static str) -> PromptRequest {
         scope,
         execution: forge_provider_api::ExecutionMode::Default,
         configuration: InvocationConfiguration {
+            agent_overrides: Default::default(),
             model: ModelSelection::default(),
             access: AccessPolicy::default(),
             approval: ApprovalMode::Ask,

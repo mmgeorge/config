@@ -1,6 +1,6 @@
 use crate::failure::{Context, Result, ensure};
 use forge_provider_api::catalog::{InstructionScope, InstructionSource as CatalogSource};
-use github_copilot_sdk::rpc::{
+use copilot_sdk::rpc::{
     InstructionSource, InstructionSourceLocation, SessionUpdateOptionsParams,
 };
 use serde::Deserialize;
@@ -135,7 +135,7 @@ pub(super) fn catalog(workspace: &Path, sources: Vec<InstructionSource>) -> Vec<
 /// Apply saved source paths before the binding can send a prompt.
 pub(super) async fn apply_exclusions(
     workspace: &Path,
-    session: &github_copilot_sdk::session::Session,
+    session: &copilot_sdk::session::Session,
     excluded_paths: &BTreeSet<String>,
     resumed: bool,
 ) -> Result<BTreeSet<String>> {
@@ -162,7 +162,10 @@ pub(super) async fn apply_exclusions(
     super::operation::check()?;
     let options = rpc.options();
     let response = super::operation::wait(options.update(SessionUpdateOptionsParams {
-        disabled_instruction_sources: Some(ids.iter().cloned().collect()),
+        instructions: Some(copilot_sdk::rpc::SessionUpdateInstructionOptions {
+            disabled_sources: Some(ids.iter().cloned().collect()),
+            ..Default::default()
+        }),
         ..Default::default()
     }))
     .await?
@@ -182,7 +185,7 @@ mod tests {
     #[test]
     fn instruction_catalog_preserves_scope_and_filters() -> Result<()> {
         let workspace = tempfile::tempdir()?;
-        use github_copilot_sdk::rpc::InstructionSourceType;
+        use copilot_sdk::rpc::InstructionSourceType;
         let sources = vec![
             InstructionSource {
                 id: "workspace".into(),

@@ -122,7 +122,6 @@ M.empty_diff_rows = {}
 ---@field show_exchange_timestamps? boolean
 ---@field show_sticky_prompt? boolean
 ---@field subagent_tools? boolean
----@field subagent_limit? integer
 ---@field lsp_tools? boolean
 ---@field session_tools? boolean
 ---@field check_editing? boolean
@@ -179,7 +178,6 @@ M.empty_diff_rows = {}
 ---@field prompt_recall boolean? The host serves composer history by cursor.
 ---@field prompt_recall_browse ForgePromptRecallBrowse?
 ---@field prompt_recall_writes {count: integer}?
----@field child_prompt_selection? table<string, ForgePromptModelSelection> Model choices awaiting the child's next assignment.
 ---@field agent table
 ---@field selected_agent_run_id string?
 ---@field selected_agent_exchange_id string?

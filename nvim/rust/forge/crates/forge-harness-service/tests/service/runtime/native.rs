@@ -129,6 +129,9 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
     }
     let open = instructions.try_recv()?;
     assert!(open.contains("## Forge context") && !open.contains("Tool approval:"));
+    for obsolete in ["### Delegation", "### Agent tools", "agent_*", "agent_spawn", "<agent", "multi-agent"] {
+        assert!(!open.contains(obsolete), "unexpected agent guidance: {obsolete}");
+    }
     assert!(open.contains("diff:typescript") && open.contains("diff src/file.ts@branch..master"));
     let owner = Some(test.session.as_str());
     test.client

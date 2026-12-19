@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 /// Represents one provider callback into a Harness control tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ControlToolInvocation {
+    /// A native child publishes physical edits to its original binding, even
+    /// when the callback waiter has already gone away.
+    #[serde(skip)]
+    pub(crate) child: Option<ChildPublication>,
     /// Authenticated adapter identity; untrusted argument decoding cannot populate it.
     #[serde(skip)]
     pub(crate) call_id: Option<forge_provider_api::control::ToolCallId>,
@@ -18,9 +22,22 @@ pub struct ControlToolInvocation {
     pub(crate) task_permit: Option<crate::task::TaskPermit>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ChildPublication {
+    pub binding: forge_provider_api::BindingId,
+    pub sink: crate::provider::HarnessEventSink,
+}
+
+impl std::fmt::Debug for ChildPublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChildPublication").field("binding", &self.binding).finish()
+    }
+}
+
 impl From<ToolCall> for ControlToolInvocation {
     fn from(call: ToolCall) -> Self {
         Self {
+            child: None,
             call_id: Some(call.id.clone()),
             item_id: call.item_id.clone(),
             request: call.into(),
@@ -189,7 +206,6 @@ pub fn apply_invocation(
 ) -> Result<()> {
     validate_arguments(invocation)?;
     match invocation.request.name() {
-        name if super::agents::is_tool(name) => super::agents::record(invocation, output)?,
         name if super::repository::is_tool(name) => super::repository::record(invocation, output)?,
         name if super::plan::is_tool(name) => super::plan::record(invocation, output)?,
         name if super::questions::is_tool(name) => super::questions::record(invocation, output)?,

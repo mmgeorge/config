@@ -63,7 +63,7 @@ impl ClaudeProvider {
         // history. A profile that could not be removed yet stays retained for the next open's
         // history reservation check or provider shutdown to retry.
         session.cleanup.terminate().await?;
-        session.state.mark_collected();
+        session.state.mark_collected().await;
         session.history_released.store(true, Ordering::Release);
         let mut owners = self.owners.lock().await;
         if owners.get(&session.owner) == Some(binding) {
@@ -254,7 +254,7 @@ async fn close_binding(session: Arc<ClaudeBinding>) -> Result<(), ProviderError>
         errors.push(error.for_operation(ProviderOperation::ThreadClose));
     }
     if errors.is_empty() && session.cleanup.is_collected() {
-        session.state.mark_collected();
+        session.state.mark_collected().await;
         session.history_released.store(true, Ordering::Release);
         return Ok(());
     }

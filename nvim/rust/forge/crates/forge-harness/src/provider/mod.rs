@@ -48,7 +48,7 @@ pub use catalog::{
 };
 pub use execution::{
     AgentId, EventScope, ExchangeId, InvocationScope, ScopeOwner, SessionId, TaskId, ThreadOwner,
-    ThreadOwnerError, ToolAddress, TurnAddress, TurnEvent, TurnId,
+    ThreadOwnerError, TurnAddress, TurnEvent, TurnId,
 };
 pub use forge_provider_api::terminal;
 pub mod terminal_status;
@@ -65,7 +65,7 @@ pub use forge_provider_api::message;
 pub use forge_provider_api::testing::TestMessageContent;
 pub use message::MessageClassification;
 mod tool_status;
-pub(crate) mod tool_timeout;
+pub(crate) mod tool_admission;
 pub use tool_status::{TextUpdate, ToolDiagnostic, ToolOutcome, ToolStatus};
 mod capability;
 pub mod capability_menu;

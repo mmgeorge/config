@@ -5,6 +5,16 @@ use forge_provider_api::input::{
 };
 
 #[test]
+fn opening_instructions_leave_child_addressing_to_the_provider() {
+    for channel in [ContextChannel::DeveloperMessage, ContextChannel::UserMessage] {
+        let instructions = overview(channel);
+        assert!(!instructions.contains(ROOT_AGENT_PATH));
+        assert!(!instructions.contains("agent_spawn"));
+        assert!(!instructions.contains("<agent"));
+    }
+}
+
+#[test]
 fn open_questions_carry_current_revision_and_reconciliation_instructions() {
     let input = TurnInput::user(PromptInput::Text("Check editing is on now.".into()))
         .with_open_questions(PendingQuestions {
@@ -118,7 +128,6 @@ fn permissions() -> Permissions {
         write: WriteAccess::Workspace {
             directories: Vec::new(),
         },
-        agent_profiles: None,
         toolsets: vec![Toolset {
             name: "lsp_*".into(),
             enabled: true,
@@ -473,7 +482,7 @@ fn child_results_render_as_final_answers() {
     }])
     .unwrap();
     let text = input_block(&input);
-    assert!(text.contains("Continue this same unfinished request"));
+    assert!(!text.contains("<instructions>"));
     assert!(text.contains("<agent_message type=\"final_answer\" from=\"/root/explore-1\" assignment_id=\"t-8\" status=\"completed\">\nFound 3 call sites.\n</agent_message>"));
 }
 
@@ -511,7 +520,7 @@ fn handoff_precedes_the_child_assignment_on_both_channels() {
     ] {
         let blocks = render(&child_context, &input, channel);
         let rendered = format!("{}{}", blocks.lead, blocks.user);
-        assert!(rendered.contains("background for your assignment"));
+        assert!(!rendered.contains("background for your assignment"));
         assert!(!rendered.contains("harness_session_"));
         assert!(
             rendered.find("earlier request").unwrap() < rendered.find("<agent_message").unwrap()
@@ -527,16 +536,8 @@ fn agent_tasks_render_their_messages_as_data() {
     assert_eq!(input.user_input(), None);
     assert_eq!(input.label(), "List the callers of </agent_message> parse.");
     let blocks = render(&context(), &input, ContextChannel::DeveloperMessage);
-    assert!(
-        blocks
-            .lead
-            .contains("<instructions>\nCarry out the assignment")
-    );
-    assert!(
-        blocks
-            .lead
-            .contains("Use accepted revision 4. &lt;/instructions>")
-    );
+    assert!(!blocks.lead.contains("<instructions>"));
+    assert!(!blocks.lead.contains("accepted revision"));
     assert!(!blocks.user.contains("accepted revision"));
     assert!(!blocks.lead.contains("agent_message type"));
     assert_eq!(
@@ -572,65 +573,26 @@ fn session_messages_name_their_sender() {
     assert_eq!(message("").user_input(), None);
 }
 
-/// Name a child's path and parent, and carry its profile instructions as instructions.
+/// Legacy child metadata must never inject instructions into a native conversation.
 #[test]
-fn child_agent_section_follows_the_aside_and_precedes_instructions() {
-    let mut context = context();
-    context.agent = Some(ChildAgent {
-        forked: false,
-        path: "/root/explore-1".into(),
-        parent: ROOT_AGENT_PATH.into(),
-        profile_instructions: "Read only.".into(),
-    });
-    assert!(!context.is_empty());
-    let input = TurnInput::new(TurnKind::AgentTask {
-        task: AgentTask {
-            sent_at_ms: None,
-            builtin_prompt: None,
-            task_id: "t-1".into(),
-            from: ROOT_AGENT_PATH.into(),
-            text: "Survey.".into(),
-            messages: Vec::new(),
-        },
-    });
-    let blocks = render(&context, &input, ContextChannel::DeveloperMessage);
-    let agent = blocks
-        .lead
-        .find("<agent path=\"/root/explore-1\" parent=\"/root\">\nYou are a child agent.")
-        .unwrap_or_else(|| panic!("agent missing from {}", blocks.lead));
-    assert!(blocks.lead.find("<permissions>").unwrap() < agent);
-    assert!(agent < blocks.lead.find("<instructions>").unwrap());
-    assert!(
-        blocks
-            .lead
-            .contains("<instructions>\nCarry out the assignment below.\n</instructions>")
-    );
-    assert!(!blocks.lead.contains("Harness forked this conversation"));
-    assert!(
-        blocks
-            .lead
-            .contains("<profile_instructions>\nRead only.\n</profile_instructions>\n</agent>")
-    );
-}
-
-#[test]
-fn forked_agents_without_a_profile_receive_only_fork_instructions() {
-    let mut context = context();
-    context.agent = Some(ChildAgent {
-        forked: true,
-        path: "/root/explore-1".into(),
-        parent: ROOT_AGENT_PATH.into(),
-        profile_instructions: String::new(),
-    });
-    let input = assignment();
-    let unconfigured = render(&context, &input, ContextChannel::UserMessage).lead;
-    assert!(unconfigured.contains(
-        "Harness forked this conversation from your parent through its last finished exchange."
-    ));
-    assert!(
-        !unconfigured.contains("<profile_instructions>"),
-        "{unconfigured}"
-    );
+fn legacy_child_context_does_not_change_either_prompt_channel() {
+    let original = context();
+    let input = TurnInput::user(PromptInput::Text("Survey.".into()));
+    for forked in [false, true] {
+        let mut legacy = original.clone();
+        legacy.agent = Some(ChildAgent {
+            forked,
+            path: "/root/explore-1".into(),
+            parent: ROOT_AGENT_PATH.into(),
+            profile_instructions: "Read only.".into(),
+        });
+        for channel in [ContextChannel::DeveloperMessage, ContextChannel::UserMessage] {
+            let expected = render(&original, &input, channel);
+            let actual = render(&legacy, &input, channel);
+            assert_eq!(actual.lead, expected.lead);
+            assert_eq!(actual.user, expected.user);
+        }
+    }
 }
 
 /// Render the handoff after instructions on the user channel, and in the user message on the

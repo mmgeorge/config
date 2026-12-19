@@ -97,14 +97,13 @@ impl ExchangeObservation for Exchange {
                     ExchangeChange::Read { .. }
                 ));
             }
-            // The broker owns pending approvals, grants, child waits, capability adoption, and
+            // The broker owns pending approvals, grants, capability adoption, and
             // host failure presentation; none of them changes persisted exchange content.
             HostEvent::PermissionApproval {
                 event: PermissionApprovalEvent::Requested(_),
                 ..
             }
             | HostEvent::DirectoryAccessGranted(_)
-            | HostEvent::ChildWait { .. }
             | HostEvent::CapabilitiesNegotiated { .. }
             | HostEvent::Failure { .. } => return Ok(false),
         }

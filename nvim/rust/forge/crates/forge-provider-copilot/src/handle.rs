@@ -10,22 +10,23 @@ use forge_provider_api::{
     CheckpointId, Compaction, CompactionState, FailureDisposition, ProviderError,
     ProviderFailureKind, ProviderModel, ProviderOperation, ProviderPhase,
 };
-use github_copilot_sdk::rpc::*;
-use github_copilot_sdk::session_events::{ReasoningSummary, SkillSource};
-use github_copilot_sdk::types::ContextTier;
-use github_copilot_sdk::{SessionId, SetModelOptions};
+use copilot_sdk::rpc::*;
+use copilot_sdk::session_events::{ReasoningSummary, SkillSource};
+use copilot_sdk::types::ContextTier;
+use copilot_sdk::{SessionId, SetModelOptions};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct CopilotClient {
-    pub(crate) inner: github_copilot_sdk::Client,
+    pub(crate) inner: copilot_sdk::Client,
     pub(crate) generation: super::client_generation::ClientGeneration,
 }
 
 pub struct CopilotSession {
-    pub(crate) inner: Arc<github_copilot_sdk::session::Session>,
+    pub(crate) agent_settings: tokio::sync::Mutex<crate::agent_settings::AgentSettings>,
+    pub(crate) inner: Arc<copilot_sdk::session::Session>,
     pub(crate) events: crate::events::intake::SessionIntake,
     pub(crate) generation: super::client_generation::ClientGeneration,
     pub(crate) instructions:
@@ -71,6 +72,7 @@ fn skill_definition(skill: Skill) -> SkillDefinition {
                 SkillSource::Custom => "custom",
                 SkillSource::Builtin => "builtin",
                 SkillSource::Sdk => "sdk",
+                SkillSource::Mcp => "mcp",
                 SkillSource::Unknown => "Unknown",
             }
             .to_owned(),
@@ -82,7 +84,7 @@ fn skill_definition(skill: Skill) -> SkillDefinition {
 impl CopilotClient {
     /// Bind a native transport to its single shared health generation.
     pub(super) fn new(
-        inner: github_copilot_sdk::Client,
+        inner: copilot_sdk::Client,
         spill_directory: Option<super::file_change::SpillDirectory>,
     ) -> Self {
         Self {
@@ -100,7 +102,7 @@ impl CopilotClient {
     }
 
     /// Collect the SDK runtime before marking its shared generation unavailable.
-    pub(crate) async fn stop(&self) -> Result<(), github_copilot_sdk::StopErrors> {
+    pub(crate) async fn stop(&self) -> Result<(), copilot_sdk::StopErrors> {
         self.inner.stop().await?;
         self.generation.mark_stopped();
         Ok(())
@@ -300,6 +302,12 @@ impl CopilotSession {
                 }),
             )
             .await
+            .map(|page| EventsReadResult {
+                cursor: page.cursor,
+                cursor_status: page.cursor_status,
+                has_more: page.has_more,
+                events: page.events.into_iter().map(|entry| entry.event).collect(),
+            })
             .map_err(|error| transport_failure(operation, error))
         })
         .await
@@ -406,7 +414,7 @@ impl CopilotSession {
                 (false, true) => Withdrawal::Interrupted,
                 (false, false) => Withdrawal::Refused,
             }),
-            Err(error) if matches!(error.kind(), github_copilot_sdk::ErrorKind::Json) => {
+            Err(error) if matches!(error.kind(), copilot_sdk::ErrorKind::Json) => {
                 Err(super::error::native_failure(
                     ProviderOperation::TurnInterrupt,
                     ProviderFailureKind::Protocol,
@@ -652,6 +660,7 @@ impl CopilotSession {
                 .rpc()
                 .metadata()
                 .context_info(MetadataContextInfoRequest {
+                    resolve_output_token_limit: None,
                     output_token_limit: 0,
                     prompt_token_limit: 0,
                     provider_id: None,
@@ -742,7 +751,7 @@ impl CopilotSession {
                 self.inner
                     .rpc()
                     .tasks()
-                    .cancel(github_copilot_sdk::rpc::TasksCancelRequest { id: id.into() }),
+                    .cancel(copilot_sdk::rpc::TasksCancelRequest { id: id.into() }),
             )
             .await?;
             crate::failure::ensure!(
@@ -775,6 +784,7 @@ impl CopilotSession {
         let history = crate::transport::request::typed(
             "session.eventLog.read",
             self.inner.rpc().event_log().read(EventLogReadRequest {
+                view: None,
                 agent_ids: None,
                 direction: Some(EventsReadDirection::Backward),
                 include_ephemeral: Some(false),
@@ -797,7 +807,7 @@ impl CopilotSession {
         }
         Ok((
             tail.cursor,
-            history.events.last().map(|event| event.id.clone()),
+            history.events.last().map(|event| event.event.id.clone()),
         ))
     }
 
@@ -819,6 +829,7 @@ impl CopilotSession {
                 let history = crate::transport::request::typed(
                     "session.eventLog.read",
                     self.inner.rpc().event_log().read(EventLogReadRequest {
+                        view: None,
                         agent_ids: None,
                         direction: None,
                         include_ephemeral: Some(false),
@@ -835,7 +846,7 @@ impl CopilotSession {
                     history.cursor_status == EventsCursorStatus::Ok,
                     "Copilot retraction boundary expired"
                 );
-                for event in history.events {
+                for event in history.events.into_iter().map(|entry| entry.event) {
                     last_event = Some(event.id.clone());
                     if event.agent_id.is_some() || event.event_type != "user.message" {
                         continue;
@@ -946,6 +957,7 @@ impl CopilotSession {
             let history = crate::transport::request::typed(
                 "session.eventLog.read",
                 self.inner.rpc().event_log().read(EventLogReadRequest {
+                    view: None,
                     agent_ids: None,
                     direction: Some(EventsReadDirection::Forward),
                     include_ephemeral: Some(false),
@@ -961,7 +973,7 @@ impl CopilotSession {
             if history.cursor_status != EventsCursorStatus::Ok {
                 return Err(transport());
             }
-            for event in history.events {
+            for event in history.events.into_iter().map(|entry| entry.event) {
                 if !past_checkpoint {
                     past_checkpoint = Some(event.id.as_str()) == after;
                     continue;
@@ -1457,7 +1469,7 @@ fn contextual_transport_failure(
 /// Preserve SDK transport diagnostics without including structured response data.
 fn transport_failure(
     operation: forge_provider_api::ProviderOperation,
-    error: github_copilot_sdk::Error,
+    error: copilot_sdk::Error,
 ) -> ProviderError {
     super::error::sdk_failure(operation, ProviderFailureKind::Transport, error)
 }

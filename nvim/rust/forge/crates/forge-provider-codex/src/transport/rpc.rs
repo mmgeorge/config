@@ -134,7 +134,7 @@ type RpcWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderE
 /// Share one successful model catalog among sockets attached to the same app-server.
 #[derive(Clone)]
 pub(crate) struct ModelCatalog(
-    watch::Sender<Arc<OnceCell<Vec<forge_provider_api::ProviderModel>>>>,
+    watch::Sender<Arc<OnceCell<Vec<crate::catalog::CatalogModel>>>>,
 );
 
 impl Default for ModelCatalog {
@@ -354,7 +354,7 @@ impl NativeRpc {
     pub(crate) async fn models(
         &self,
         operation: ProviderOperation,
-    ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
+    ) -> Result<Vec<crate::catalog::CatalogModel>, ProviderError> {
         loop {
             let catalog = self.models.0.borrow().clone();
             let models = catalog

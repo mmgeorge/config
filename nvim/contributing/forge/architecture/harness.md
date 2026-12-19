@@ -44,13 +44,15 @@ Queued input waits for an exchange boundary. Steering targets the current exchan
 
 ## Exchanges and cancellation
 
-The exchange owner collects provider completion, admitted callbacks, [child assignments](child-agents.md) and [project checks](project-checks.md). A native turn can finish while the exchange still has work to do. Outstanding results can start another turn before the exchange closes.
+The exchange owner collects provider completion, admitted callbacks and [project checks](project-checks.md). Checks can run alongside native agents in either launch order. The provider delivers [native child](child-agents.md) results inside its own conversation. Harness attaches observed activity to the originating exchange without injecting a second answer. An exchange can remain open after the provider turn ends while checks finish and their results reach the parent.
 
 Stop separates the user's decision from provider cleanup. The host acknowledges cancellation and clears the working status without waiting for an interrupt to finish. A new request can appear as working while execution waits for the previous invocation to release its resources. The provider owns interruption of its commands. If interruption fails or exceeds its deadline, Harness isolates the failed binding and attempts recovery before admitting further work.
 
 ## Tool execution deadlines
 
-The watchdog tracks unfinished tools across the exchange's invocations. A pending [approval](permissions.md) pauses the affected tool's remaining execution time. Progress output cannot extend the deadline. Expiry stops the affected execution and records the responsible tool so the timeline can distinguish a timeout from a user cancellation.
+Provider activity can omit an item's completion even when a later retry succeeds. Harness keeps the two observations separate. An incomplete observation cannot interrupt a turn, fail an exchange or pause a goal. The provider owns its execution limits. The [check supervisor](project-checks.md) captures the configured execution deadline when a check starts. Pending [approval](permissions.md) requests retain their own deadline.
+
+When write access changes, Harness closes admission to new callbacks and drains accepted work before replacing the active scope. This barrier uses the original invocation and item identity. A successful retry cannot release another item's access. Historical timeout records remain readable in the timeline.
 
 ## Tasks and recovery
 
@@ -74,4 +76,4 @@ Rollback selects the last exchange to retain. Harness coordinates the saved hist
 
 ## Embedded resources
 
-The embedded Harness resolves agent definitions, checks, skills and permission rules from caller-supplied data. It shares parsing and policy evaluation with the live host. The live host additionally owns filesystem discovery, session leases, history and provider processes.
+The embedded Harness resolves checks, skills and permission rules from caller-supplied data. It shares parsing and policy evaluation with the live host. The live host additionally owns filesystem discovery, session leases, history and provider processes.

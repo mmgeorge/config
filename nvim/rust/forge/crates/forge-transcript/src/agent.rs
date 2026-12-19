@@ -5,16 +5,12 @@ use forge_provider_api::ServiceTier;
 use crate::heading::{HeadingDisplay, HeadingMeasurements};
 use forge_buffer::width::LayoutWidth;
 
-pub fn observed_heading_text(
-    description: &forge_provider_api::agent::AgentDescription,
-    state: &str,
-) -> String {
-    let label = [&description.nickname, &description.definition]
-        .into_iter()
-        .filter_map(|label| label.as_deref())
-        .find(|label| !label.trim().is_empty())
-        .unwrap_or("child");
-    format!("Native agent {label} · {state}")
+/// Show only the model and thinking level observed for this child.
+pub fn observed_heading_text(name: &str, model: Option<&str>, state: &str) -> String {
+    match model {
+        Some(model) => format!("Agent {name} · {model} · {state}"),
+        None => format!("Agent {name} · {state}"),
+    }
 }
 
 /// Format a child's resolved speed icon before its model.
@@ -42,6 +38,17 @@ pub fn totals_label(
     running_count: u64,
     display: HeadingDisplay,
 ) -> String {
+    summary_label(totals, running_count, 0, 0, display)
+}
+
+/// A provider may close a thread or stop reporting it without a confirmed outcome.
+pub fn summary_label(
+    totals: &forge_exchange::agent::AgentTotals,
+    running_count: u64,
+    closed: u64,
+    incomplete: u64,
+    display: HeadingDisplay,
+) -> String {
     let completed = totals.agent_completed_count;
     let failed = totals.agent_failed_count;
     let cancelled = totals.agent_cancelled_count;
@@ -60,6 +67,8 @@ pub fn totals_label(
             && cancelled.unwrap_or_default() == 0
             && interrupted.unwrap_or_default() == 0
             && running_count == 0
+            && closed == 0
+            && incomplete == 0
         {
             label.push_str(&format!(" · {completed}/{settled_total} completed"));
         } else {
@@ -69,6 +78,8 @@ pub fn totals_label(
                 (cancelled.unwrap_or_default(), "cancelled"),
                 (interrupted.unwrap_or_default(), "interrupted"),
                 (running_count, "running"),
+                (closed, "closed"),
+                (incomplete, "incomplete"),
             ] {
                 if count > 0 {
                     label.push_str(&format!(" · {count} {status}"));
@@ -125,6 +136,56 @@ pub struct AgentResultRow {
     name: String,
     model: Option<String>,
     metrics: [Option<String>; 6],
+}
+
+impl AgentResultRow {
+    /// Native paths can end in a number that belongs to the name.
+    pub fn observed(
+        number: usize,
+        name: &str,
+        model: Option<String>,
+        status: &str,
+        totals: &forge_exchange::agent::AgentTotals,
+        display: HeadingDisplay,
+    ) -> Self {
+        let tools = crate::heading::ToolTally {
+            total: totals.agent_tool_count.unwrap_or_default() as usize,
+            successful: totals.agent_tool_success_count.unwrap_or_default() as usize,
+            denied: totals.agent_tool_denial_count.unwrap_or_default() as usize,
+        };
+        let usage = forge_provider_api::usage::TokenUsage {
+            input: totals.agent_token_input_count,
+            cached_input: totals.agent_token_cached_input_count,
+            reasoning: None,
+            output: totals.agent_token_output_count,
+        };
+        Self {
+            marker: match status {
+                "completed" => "✓",
+                "failed" | "cancelled" => "✗",
+                _ => "◐",
+            },
+            elapsed: totals.agent_elapsed_ms.map(crate::duration::duration_label),
+            number: format!("#{number}"),
+            name: name.to_owned(),
+            model,
+            metrics: result_metrics(
+                &HeadingMeasurements {
+                    elapsed_ms: totals.agent_elapsed_ms,
+                    tools,
+                    tool_duration_ms: totals.agent_tool_duration_ms,
+                    usage,
+                    output_tokens: None,
+                    estimated_model_active_ms: 0,
+                    context_before: None,
+                    context_after: None,
+                },
+                display,
+                totals.agent_file_changed_count,
+                Some(status.to_owned()),
+            ),
+        }
+    }
 }
 
 /// Align agent result rows by display cells using the widest value in each column.
@@ -247,37 +308,10 @@ impl AgentResult<'_> {
         let model = self.model.map(AgentModel::label);
         let elapsed = measurements.elapsed_ms.map(crate::duration::duration_label);
         let (name, number) = numbered_name(self.name).unwrap_or((self.name, self.number));
-        let speed = crate::heading::response_speed(
-            measurements.output_tokens,
-            measurements.estimated_model_active_ms,
-        );
-        let files = self
-            .changed_files
-            .and_then(crate::heading::agent_file_label);
-        let metrics = [
-            crate::heading::tool_count_label(measurements.tools, None),
-            (measurements.tools.total > 0)
-                .then_some(measurements.tool_duration_ms)
-                .flatten()
-                .map(crate::duration::duration_label),
-            display
-                .token_usage
-                .then(|| crate::heading::response_token_label(&measurements.usage, speed))
-                .flatten(),
-            display
-                .context_growth
-                .then(|| {
-                    crate::heading::context_growth_label(
-                        measurements.context_before,
-                        measurements.context_after,
-                    )
-                })
-                .flatten(),
-            files,
-            self.error
-                .filter(|error| !error.trim().is_empty())
-                .map(|error| format!("— {}", error.replace(['\n', '\r'], " "))),
-        ];
+        let detail = self.error
+            .filter(|error| !error.trim().is_empty())
+            .map(|error| format!("— {}", error.replace(['\n', '\r'], " ")));
+        let metrics = result_metrics(measurements, display, self.changed_files, detail);
         AgentResultRow {
             marker: agent_result_marker(self.state),
             elapsed,
@@ -287,6 +321,42 @@ impl AgentResult<'_> {
             metrics,
         }
     }
+}
+
+fn result_metrics(
+    measurements: &HeadingMeasurements,
+    display: HeadingDisplay,
+    changed_files: Option<u64>,
+    detail: Option<String>,
+) -> [Option<String>; 6] {
+    let speed = crate::heading::response_speed(
+        measurements.output_tokens,
+        measurements.estimated_model_active_ms,
+    );
+    let files = changed_files
+        .and_then(crate::heading::agent_file_label);
+    [
+        crate::heading::tool_count_label(measurements.tools, None),
+        (measurements.tools.total > 0)
+            .then_some(measurements.tool_duration_ms)
+            .flatten()
+            .map(crate::duration::duration_label),
+        display
+            .token_usage
+            .then(|| crate::heading::response_token_label(&measurements.usage, speed))
+            .flatten(),
+        display
+            .context_growth
+            .then(|| {
+                crate::heading::context_growth_label(
+                    measurements.context_before,
+                    measurements.context_after,
+                )
+            })
+            .flatten(),
+        files,
+        detail,
+    ]
 }
 
 /// Split the generated ordinal while preserving hyphens within profile names.

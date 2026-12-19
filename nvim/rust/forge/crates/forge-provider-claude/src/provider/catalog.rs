@@ -2,7 +2,7 @@
 
 use super::ClaudeProvider;
 use crate::process::SessionStart;
-use crate::transport::wire::control::{InitializeResponse, OutboundControl};
+use crate::transport::wire::control::{AgentInfo, InitializeResponse, OutboundControl};
 use forge_provider_api::catalog::{
     AgentDefinition, McpDefinition, McpStatus, McpTransportKind, QueryContext, SkillDefinition,
 };
@@ -13,7 +13,25 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::failure;
 use forge_provider_runtime::resource_cleanup::ResourceCleanup;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Identify unambiguous Agent tool selectors without reconstructing a native definition.
+/// Forks always inherit the parent settings, and anonymous metadata cannot identify a role.
+pub(super) fn invocation_roles(agents: &[AgentInfo]) -> BTreeSet<&str> {
+    let mut seen = BTreeSet::new();
+    let mut eligible = BTreeSet::new();
+    for agent in agents {
+        let name = agent.name.as_str();
+        if !seen.insert(name) {
+            eligible.remove(name);
+        } else if !name.is_empty() && name.trim() == name && name != "fork"
+            && agent.description.as_deref().is_some_and(|text| !text.trim().is_empty())
+        {
+            eligible.insert(name);
+        }
+    }
+    eligible
+}
 
 impl ClaudeProvider {
     pub(super) async fn query_models(
@@ -44,10 +62,12 @@ impl ClaudeProvider {
             context,
             query,
             |provider, context, query, cleanup| async move {
+                let mut observed = BTreeMap::new();
                 let agents = match query {
                     QueryContext::Binding(binding) => {
                         let session = provider.binding(&binding, ProviderOperation::Inspect)?;
                         session.state.ensure_admission(ProviderOperation::Inspect)?;
+                        observed = session.state.observed_agent_settings().await;
                         session.conversation.agents().await
                     }
                     QueryContext::Workspace(workspace) => provider
@@ -56,13 +76,25 @@ impl ClaudeProvider {
                         .agents,
                 };
                 Ok(agents.map(|agents| {
+                    let roles = invocation_roles(&agents);
                     agents
-                        .into_iter()
-                        .map(|agent| AgentDefinition {
-                            name: agent.name,
-                            description: agent.description,
-                            model: agent.model,
-                            ..Default::default()
+                        .iter()
+                        .map(|agent| {
+                            let eligible = roles.contains(agent.name.as_str());
+                            AgentDefinition {
+                                name: agent.name.clone(),
+                                description: agent.description.clone(),
+                                model: agent.model.clone(),
+                                effort: agent.effort.clone(),
+                                applied: observed.remove(&agent.name).filter(|_| eligible),
+                                controls: forge_provider_api::catalog::AgentControls {
+                                    model_ids: eligible.then_some(crate::AGENT_MODELS),
+                                    enablement: eligible,
+                                    model: eligible,
+                                    effort: eligible,
+                                },
+                                ..Default::default()
+                            }
                         })
                         .collect()
                 }))

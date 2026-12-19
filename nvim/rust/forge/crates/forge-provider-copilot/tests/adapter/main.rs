@@ -347,7 +347,7 @@ async fn thread_rename_uses_copilot_session_name() -> Result<()> {
     assert_eq!(request.session_id(), session.as_str());
     assert_eq!(
         request
-            .params::<github_copilot_sdk::rpc::NameSetRequest>()
+            .params::<copilot_sdk::rpc::NameSetRequest>()
             .name,
         "Release notes"
     );
@@ -675,7 +675,7 @@ fn assert_fork_requests(
     );
 }
 
-fn fork_history_page(request: &test_peer::Request) -> github_copilot_sdk::rpc::EventsReadResult {
+fn fork_history_page(request: &test_peer::Request) -> copilot_sdk::rpc::EventsReadResult {
     #[derive(serde::Deserialize)]
     struct Page<'a> {
         cursor: Option<&'a str>,
@@ -807,11 +807,11 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
             "models.list" => test_peer::response(request, test_peer::models()),
             "mcp.discover" | "session.mcp.listConfigured" => test_peer::response(
                 request,
-                github_copilot_sdk::rpc::McpDiscoverResult::default(),
+                copilot_sdk::rpc::McpDiscoverResult::default(),
             ),
             "session.skills.list" => test_peer::response(
                 request,
-                github_copilot_sdk::rpc::SessionSkillsListResult::default(),
+                copilot_sdk::rpc::SessionSkillsListResult::default(),
             ),
             "session.create" | "session.resume" => test_peer::response(
                 request,
@@ -826,7 +826,7 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
             }
             "session.tasks.list" => test_peer::response(
                 request,
-                github_copilot_sdk::rpc::SessionTasksListResult::default(),
+                copilot_sdk::rpc::SessionTasksListResult::default(),
             ),
             method => panic!("unexpected replacement method: {method}"),
         };
@@ -1106,11 +1106,11 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
     let steer = sends
         .nth(1)
         .unwrap()
-        .params::<github_copilot_sdk::rpc::SendRequest>();
+        .params::<copilot_sdk::rpc::SendRequest>();
     assert_eq!(steer.prompt, "change direction");
     assert_eq!(
         steer.mode,
-        Some(github_copilot_sdk::rpc::SendMode::Immediate)
+        Some(copilot_sdk::rpc::SendMode::Immediate)
     );
     assert!(sends.next().is_none());
     let interrupt = provider.turn_interrupt(
@@ -1139,7 +1139,7 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
     let requests = peer.requests();
     let withdrawal = requests.iter().position(|request| request.method == "session.queue.withdrawMessage")
         .expect("Stop must withdraw an acknowledged but unconsumed steer");
-    let target = requests[withdrawal].params::<github_copilot_sdk::rpc::QueueWithdrawMessageRequest>();
+    let target = requests[withdrawal].params::<copilot_sdk::rpc::QueueWithdrawMessageRequest>();
     assert_eq!(target.message_id, "accepted-steer");
     assert_eq!(target.expected_prompt, steer.prompt);
     assert!(withdrawal < requests.iter().position(|request| request.method == "session.abort").unwrap());
@@ -1193,11 +1193,11 @@ async fn restoring_stop_withdraws_accepted_queued_input() {
         .iter()
         .find(|request| request.method == "session.send")
         .unwrap();
-    let withdrawn = withdrawn.params::<github_copilot_sdk::rpc::QueueWithdrawMessageRequest>();
+    let withdrawn = withdrawn.params::<copilot_sdk::rpc::QueueWithdrawMessageRequest>();
     assert_eq!(withdrawn.message_id, "accepted-input");
     assert_eq!(
         withdrawn.expected_prompt,
-        sent.params::<github_copilot_sdk::rpc::SendRequest>().prompt
+        sent.params::<copilot_sdk::rpc::SendRequest>().prompt
     );
     assert!(
         !requests
@@ -1270,7 +1270,7 @@ test_peer::response(request, Attribution { context_attribution: None })
                         "assistant.turn_end", crate::test_peer::turn("0")),
                     test_peer::notification(session, "steer-user", Some("first-end"),
                         "user.message", UserMessage { message_id: "accepted-steer", turn_id: "1", content: "change direction" }),
-                    test_peer::response(request, github_copilot_sdk::rpc::QueueWithdrawMessageResult {
+                    test_peer::response(request, copilot_sdk::rpc::QueueWithdrawMessageResult {
                         removed: false, interrupted: false,
                     }),
                 ];
@@ -1278,7 +1278,7 @@ test_peer::response(request, Attribution { context_attribution: None })
             "session.queue.withdrawMessage"
                 if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) =>
             {
-                test_peer::response(request, github_copilot_sdk::rpc::QueueWithdrawMessageResult {removed:true,interrupted:false})
+                test_peer::response(request, copilot_sdk::rpc::QueueWithdrawMessageResult {removed:true,interrupted:false})
             }
             "session.send" if matches!(helper_behavior, HelperBehavior::DeferredStart(_) | HelperBehavior::DequeuedSteer) => {
                 send_count += 1;
@@ -1330,7 +1330,10 @@ struct Warning<'a> { warning_type: &'a str, message: &'a str }
 Warning { warning_type: "fixture", message: "fixture warning" }
 },
                     ),
-                    test_peer::notification(request.session_id(), &id("tool-start"), Some(&id("warning")),
+                    test_peer::notification(request.session_id(), &id("unmapped"), Some(&id("warning")),
+                        "fixture.unmapped", test_peer::Empty {},
+                    ),
+                    test_peer::notification(request.session_id(), &id("tool-start"), Some(&id("unmapped")),
                         "tool.execution_start",
                         {
 #[derive(serde::Serialize)]
@@ -1505,11 +1508,11 @@ async fn terminating_a_binding_preserves_the_sibling_client() {
                 "models.list" => test_peer::response(request, test_peer::models()),
                 "mcp.discover" | "session.mcp.listConfigured" => test_peer::response(
                     request,
-                    github_copilot_sdk::rpc::McpDiscoverResult::default(),
+                    copilot_sdk::rpc::McpDiscoverResult::default(),
                 ),
                 "session.skills.list" => test_peer::response(
                     request,
-                    github_copilot_sdk::rpc::SessionSkillsListResult::default(),
+                    copilot_sdk::rpc::SessionSkillsListResult::default(),
                 ),
                 "session.create" => test_peer::response(
                     request,
@@ -1517,7 +1520,7 @@ async fn terminating_a_binding_preserves_the_sibling_client() {
                 ),
                 "session.tasks.list" => test_peer::response(
                     request,
-                    github_copilot_sdk::rpc::SessionTasksListResult::default(),
+                    copilot_sdk::rpc::SessionTasksListResult::default(),
                 ),
                 "session.skills.reload"
                 | "session.queue.setDrainPaused"

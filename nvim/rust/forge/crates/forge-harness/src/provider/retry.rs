@@ -5,7 +5,6 @@ use super::{
     HarnessEventSink, HostEvent, ProviderCompletion, ProviderRequest, RetryEvent, TurnAddress,
 };
 use crate::error::Result;
-use forge_trace::TraceStore;
 
 const RETRY_DELAY_SECONDS: [u64; 5] = [1, 5, 30, 60, 300];
 
@@ -26,108 +25,6 @@ pub(crate) fn replay_safe(output: &super::ProviderCompletion) -> bool {
         && !output.structured_plan
         && !output.evidence.structured_complete
         && !output.evidence.structured_blocked
-}
-
-/// Close future retry admission independently of an already-owned native attempt.
-#[derive(Clone)]
-pub(crate) struct RetryAdmission {
-    source: tokio::sync::watch::Receiver<bool>,
-    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    changed: std::sync::Arc<tokio::sync::Notify>,
-    scope: std::sync::Arc<std::sync::Mutex<Option<super::InvocationScope>>>,
-}
-
-impl RetryAdmission {
-    /// Create retry admission tied to the child cancellation owner.
-    pub(crate) fn new(source: tokio::sync::watch::Receiver<bool>) -> Self {
-        Self {
-            source,
-            closed: Default::default(),
-            changed: Default::default(),
-            scope: Default::default(),
-        }
-    }
-
-    /// Prevent future attempts without discarding the currently admitted attempt's settlement waiter.
-    pub(crate) fn close(&self) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.changed.notify_waiters();
-    }
-
-    /// Get exact cancellation scope even while its transport handoff is still preparing.
-    pub(crate) fn current_scope(&self) -> Option<super::InvocationScope> {
-        self.scope
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn begin_attempt(&self, sink: &HarnessEventSink) -> Result<()> {
-        let mut scope = self.scope.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("retry admission poisoned".to_owned())
-        })?;
-        if self.is_closed() {
-            return Err(crate::broker::TurnCancelled.into());
-        }
-        *scope = Some(sink.invocation_scope()?.clone());
-        Ok(())
-    }
-
-    fn finish_attempt(&self) {
-        self.scope
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::Acquire) || *self.source.borrow()
-    }
-
-    async fn wait_closed(&mut self) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.is_closed() {
-                return;
-            }
-            tokio::select! {
-                () = changed => {},
-                result = self.source.changed() => { if result.is_err() { return; } }
-            }
-        }
-    }
-}
-
-/// Run child retry policy with closed admission observed before each attempt and during delays.
-pub(crate) async fn execute_cancellable(
-    engine: &super::session_execution::SessionExecution,
-    request: ProviderRequest,
-    event_sink: HarnessEventSink,
-    trace: &TraceStore,
-    submission_store: &std::sync::Arc<super::submission::SubmissionStore>,
-    admission: RetryAdmission,
-) -> Result<ProviderCompletion> {
-    run_policy_guarded(
-        request,
-        event_sink,
-        trace,
-        engine.provider_id(),
-        Some(admission),
-        |mut request, sink, initial| async move {
-            if !initial {
-                request.submission = Some(
-                    submission_store
-                        .prepare_continuation(&request, engine.provider_id())
-                        .map_err(super::submission::journal_failure)?,
-                );
-            }
-            engine.run_once(request, sink, submission_store).await
-        },
-    )
-    .await
 }
 
 /// Retry safe native failures while retaining one host invocation and its effects.
@@ -267,107 +164,6 @@ pub(crate) async fn execute_until_ready(
     }
 }
 
-async fn run_policy_guarded<F, Fut>(
-    mut request: ProviderRequest,
-    mut event_sink: HarnessEventSink,
-    trace: &TraceStore,
-    provider: forge_provider_api::ProviderId,
-    mut admission: Option<RetryAdmission>,
-    mut attempt: F,
-) -> Result<ProviderCompletion>
-where
-    F: FnMut(ProviderRequest, HarnessEventSink, bool) -> Fut,
-    Fut: std::future::Future<Output = Result<ProviderCompletion, super::ProviderError>>,
-{
-    let mut progress = RetryProgress {
-        attempt: 0,
-        pending: false,
-    };
-    let mut address = None;
-    loop {
-        if admission.as_ref().is_some_and(RetryAdmission::is_closed) {
-            return Err(crate::broker::TurnCancelled.into());
-        }
-        if let Some(admission) = &admission {
-            admission.begin_attempt(&event_sink)?;
-        }
-        let result = attempt(request.clone(), event_sink.clone(), progress.attempt == 0).await;
-        if let Some(admission) = &admission {
-            admission.finish_attempt();
-        }
-        let error = match result {
-            Ok(output) => {
-                if progress.attempt > 0 {
-                    publish(&event_sink, address.clone(), None).await?;
-                }
-                return Ok(output);
-            }
-            Err(error) => error,
-        };
-        let super::ProviderError::Retryable(failure) = &error else {
-            if progress.attempt > 0 {
-                publish(&event_sink, address.clone(), None).await?;
-            }
-            if matches!(error, super::ProviderError::Cancelled) {
-                return Err(crate::broker::TurnCancelled.into());
-            }
-            return Err(error.into());
-        };
-        let Some(delay) = retry_delay(progress.attempt, failure.retry_after()) else {
-            publish(&event_sink, address.clone(), None).await?;
-            return Err(error.into());
-        };
-        address = Some(failure.address().clone());
-        author_continuation(&mut request);
-        progress.attempt += 1;
-        progress.pending = true;
-        let retry_at_ms =
-            now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
-        publish(
-            &event_sink,
-            address.clone(),
-            Some(ProviderRetry {
-                attempt: progress.attempt,
-                max_attempts: RETRY_DELAY_SECONDS.len(),
-                retry_at_ms: Some(retry_at_ms),
-            }),
-        )
-        .await?;
-        if let Some(admission) = admission.as_mut() {
-            tokio::select! {
-                biased;
-                () = admission.wait_closed() => return Err(crate::broker::TurnCancelled.into()),
-                () = tokio::time::sleep(delay) => {}
-            }
-        } else {
-            tokio::time::sleep(delay).await;
-        }
-        if admission.as_ref().is_some_and(RetryAdmission::is_closed) {
-            return Err(crate::broker::TurnCancelled.into());
-        }
-        let previous = event_sink.invocation_scope()?;
-        let scope = crate::storage::SqliteStore::admit_provider_successor(
-            trace.root(),
-            request.clone(),
-            provider.as_str().to_owned(),
-            previous.exchange_id.clone(),
-            now_ms(),
-        )?;
-        let successor_sink = event_sink.successor_invocation_sink(&scope)?;
-        publish(
-            &event_sink,
-            address.clone(),
-            Some(ProviderRetry {
-                attempt: progress.attempt,
-                max_attempts: RETRY_DELAY_SECONDS.len(),
-                retry_at_ms: None,
-            }),
-        )
-        .await?;
-        event_sink = successor_sink;
-    }
-}
-
 /// Honor provider-required waits without shortening the host's retry schedule.
 fn retry_delay(attempt: usize, required: Option<Duration>) -> Option<Duration> {
     RETRY_DELAY_SECONDS
@@ -393,9 +189,6 @@ fn replace_input(request: &mut ProviderRequest, input: super::ProviderInput) {
     request.pending_message_ids.clear();
     if let Some(context) = request.control_context.as_mut() {
         context.task_start = None;
-        if request.child_agent.is_some() {
-            context.handoff = None;
-        }
     }
 }
 

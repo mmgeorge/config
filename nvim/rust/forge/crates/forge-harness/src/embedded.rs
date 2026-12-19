@@ -1,7 +1,6 @@
 //! Embed the resource and policy layer without a host, database or native provider.
 use crate::error::{Result, ensure};
 use crate::{
-    agent::AgentProfiles,
     checks::{self, ConfigSnapshot, Definition},
     permissions::{
         document::{PermissionDecision, PermissionDocument, default_permission_document},
@@ -20,7 +19,6 @@ use std::{
 
 /// An immutable workspace resource snapshot. Virtual paths never reach a process.
 pub struct Harness {
-    profiles: AgentProfiles,
     checks: ConfigSnapshot,
     skills: Vec<SkillResource>,
     files: SkillFiles,
@@ -35,7 +33,6 @@ enum SkillSource {
 
 #[derive(Default)]
 pub struct HarnessBuilder {
-    profiles: Vec<String>,
     checks: Vec<Definition>,
     ignored: BTreeSet<String>,
     documents: Vec<(String, SkillSource)>,
@@ -45,11 +42,6 @@ pub struct HarnessBuilder {
 }
 
 impl HarnessBuilder {
-    pub fn agent_profile(mut self, markdown: impl Into<String>) -> Self {
-        self.profiles.push(markdown.into());
-        self
-    }
-
     pub fn check(mut self, definition: Definition) -> Self {
         self.checks.push(definition);
         self
@@ -170,7 +162,6 @@ impl HarnessBuilder {
             files.insert(path, text);
         }
         Ok(Harness {
-            profiles: AgentProfiles::from_markdown(self.profiles)?,
             checks: checks::in_memory(&self.checks, &self.ignored)?,
             skills,
             files: SkillFiles::Memory(Arc::new(files)),
@@ -186,10 +177,6 @@ impl HarnessBuilder {
 impl Harness {
     pub fn in_memory() -> HarnessBuilder {
         HarnessBuilder::default()
-    }
-
-    pub fn profiles(&self) -> &AgentProfiles {
-        &self.profiles
     }
 
     pub fn checks(&self) -> &ConfigSnapshot {

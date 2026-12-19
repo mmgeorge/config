@@ -178,6 +178,7 @@ pub(super) fn start_tool(
         return Ok(Vec::new());
     }
     let kind = targets::tool_kind(&tool.name);
+    let delegation = super::children::Assignment::read(&tool);
     let name = targets::display_name(&tool.name);
     let (title, semantics) = targets::builtin_semantics(&tool.name, &ToolInput::read(&tool.input))
         .unwrap_or_else(|| {
@@ -210,6 +211,7 @@ pub(super) fn start_tool(
             started: false,
             finished: false,
             denied: None,
+            delegation,
         },
     );
     Ok(vec![item(address, &item_id, ItemEvent::Started(start))])
@@ -348,7 +350,7 @@ fn file_changes(result: &ToolUseResult) -> ProviderChangeSet {
                 Cow::Owned(updated),
             )
         }
-        ToolUseResult::Other(_) => return ProviderChangeSet::default(),
+        ToolUseResult::Agent { .. } | ToolUseResult::Other(_) => return ProviderChangeSet::default(),
     };
     if path.is_empty() {
         return ProviderChangeSet::default();

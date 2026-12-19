@@ -20,7 +20,7 @@ use super::{
     services::{OwnerServices, ProviderGenerationPermit},
     settings::{SettingsEvent, SettingsProgress, SettingsRun},
     transition::{
-        ChildCollectionPolicy, ExchangeStop, RetainedTransition, TransitionEvent,
+        CheckCollectionPolicy, ExchangeStop, RetainedTransition, TransitionEvent,
         TransitionOutcome, TransitionProgress, TurnStatus,
     },
 };
@@ -475,8 +475,8 @@ impl InputDeliveryRun {
                 }
                 match run.update(event, broker, can_commit)? {
                     SettingsProgress::Waiting => Ok(InputDeliveryProgress::waiting()),
-                    SettingsProgress::Collect(children) => {
-                        self.collect(children, services);
+                    SettingsProgress::Collect(checks) => {
+                        self.collect(checks, services);
                         Ok(InputDeliveryProgress::waiting())
                     }
                     SettingsProgress::WriteScope => {
@@ -519,8 +519,8 @@ impl InputDeliveryRun {
                     );
                 }
                 match run.update(event, broker, can_commit, self.selected.as_ref())? {
-                    CompactionProgress::Collect(children) => {
-                        self.collect(children, services);
+                    CompactionProgress::Collect(checks) => {
+                        self.collect(checks, services);
                         Ok(InputDeliveryProgress::waiting())
                     }
                     CompactionProgress::Waiting { updates } => Ok(InputDeliveryProgress::Waiting {
@@ -684,6 +684,9 @@ impl InputDeliveryRun {
                     (input, attachments)
                 } else {
                     let input = match &self.message.purpose {
+                        crate::input::InputPurpose::ChildResults { .. } => {
+                            return Err(OperationFailure::ExecutionUnavailable);
+                        }
                         crate::input::InputPurpose::Question {
                             reply,
                             additional_replies,
@@ -699,7 +702,6 @@ impl InputDeliveryRun {
                         crate::input::InputPurpose::Clarification { .. }
                         | crate::input::InputPurpose::User
                         | crate::input::InputPurpose::CheckResult { .. }
-                        | crate::input::InputPurpose::ChildResults { .. }
                         | crate::input::InputPurpose::QuestionContinuation { .. }
                         | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
                         | crate::input::InputPurpose::TaskNotice { .. }
@@ -873,6 +875,9 @@ impl InputDeliveryRun {
                         })?,
                     });
                     let steering = match &message.purpose {
+                        crate::input::InputPurpose::ChildResults { .. } => {
+                            return Err(OperationFailure::ExecutionUnavailable);
+                        }
                         crate::input::InputPurpose::Compact => {
                             unreachable!("compaction cannot steer a turn")
                         }
@@ -893,7 +898,6 @@ impl InputDeliveryRun {
                         | crate::input::InputPurpose::Clarification { .. }
                         | crate::input::InputPurpose::User
                         | crate::input::InputPurpose::CheckResult { .. }
-                        | crate::input::InputPurpose::ChildResults { .. }
                         | crate::input::InputPurpose::Question { .. }
                         | crate::input::InputPurpose::QuestionContinuation { .. }
                         | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
@@ -1522,7 +1526,7 @@ impl InputDeliveryRun {
     }
 
     /// Reuse root collection without waiting for this input preparation to collect itself.
-    fn collect(&mut self, children: ChildCollectionPolicy, services: &OwnerServices) {
+    fn collect(&mut self, checks: CheckCollectionPolicy, services: &OwnerServices) {
         let control = self.control.take().or_else(|| {
             self.transition
                 .as_mut()
@@ -1530,7 +1534,7 @@ impl InputDeliveryRun {
         });
         self.transition = Some(ExchangeStop::for_input(
             self.input.clone(),
-            children,
+            checks,
             services,
             self.generation.clone(),
             control,
@@ -1550,7 +1554,7 @@ impl InputDeliveryRun {
                 if matches!(self.destination, InputDestination::Foreground { .. })
                     && !self.collected
                 {
-                    self.collect(ChildCollectionPolicy::Preserve, services);
+                    self.collect(CheckCollectionPolicy::Preserve, services);
                     return;
                 }
                 let workspace = services.input.workspace().to_owned();

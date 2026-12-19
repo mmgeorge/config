@@ -278,7 +278,8 @@ fn same_resources(
     current: &forge_provider_api::session::ResourceOverrides,
     desired: &forge_provider_api::session::ResourceOverrides,
 ) -> bool {
-    current.skill_overrides == desired.skill_overrides
+    current.native_agents == desired.native_agents
+        && current.skill_overrides == desired.skill_overrides
         && current.mcp_overrides == desired.mcp_overrides
         && current.mcp == desired.mcp
 }

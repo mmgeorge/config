@@ -279,6 +279,17 @@ pub(super) async fn run_prompt(
             thread_id: request.thread_id.clone(),
             turn_id: request.turn_id.clone(),
         };
+        let native_agents = session.selection.lock().await.native_agents;
+        let mut overrides = request.configuration.agent_overrides.clone();
+        if native_agents && !overrides.is_empty() {
+            let agents = session.conversation.agents().await.unwrap_or_default();
+            let roles = super::catalog::invocation_roles(&agents);
+            overrides.retain(|name, preference| {
+                preference.source.is_none() && roles.contains(name.as_str())
+            });
+        } else {
+            overrides.clear();
+        }
         let turn_end = match session
             .state
             .begin_turn(
@@ -287,6 +298,8 @@ pub(super) async fn run_prompt(
                 request.permissions.clone(),
                 request.provider_tools.clone(),
                 start,
+                native_agents,
+                overrides,
             )
             .await
         {

@@ -5,9 +5,8 @@ impl HarnessBroker {
     /// Preserves unfinished setup decisions across ordinary follow-ups without extending them to another task.
     pub(super) fn continued_check_setup(
         &self,
-        admission: &ExchangeAdmission,
     ) -> Result<Option<crate::checks::CheckSetupState>> {
-        if self.task_controller.current()?.is_some() || admission.agent_run_id.is_some() {
+        if self.task_controller.current()?.is_some() {
             return Ok(None);
         }
         let active = self.owner_current_exchange()?;

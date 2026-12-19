@@ -8,6 +8,7 @@ use forge_provider_api::SubmissionId;
 use super::{SqliteStore, pending_messages::PendingInbox};
 
 impl SqliteStore {
+    #[cfg(test)]
     /// Append an admitted turn to the exact committed exchange predecessor.
     pub(crate) fn save_native_turn_start(
         &mut self,

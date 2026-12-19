@@ -77,7 +77,7 @@ impl ToolRequest {
         decode_arguments(self.arguments.as_ref())
     }
 
-    /// Let agent and check owners authorize a request before decoding its specific input.
+    /// Let check owners authorize a request before decoding its specific input.
     pub fn deserializer(&self) -> impl serde::Deserializer<'_, Error = serde_json::Error> + Send {
         self.arguments.as_ref()
     }

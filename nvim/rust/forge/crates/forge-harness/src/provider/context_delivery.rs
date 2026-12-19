@@ -7,7 +7,7 @@
 //! turn delivers every section again.
 
 use forge_provider_api::forge::{
-    Aside, ChildAgent, ExecuteTask, GoalTask, Handoff, PausedTask, Permissions, Task, TurnContext,
+    Aside, ExecuteTask, GoalTask, Handoff, PausedTask, Permissions, Task, TurnContext,
 };
 
 /// Delivery state for one native binding's standing sections.
@@ -19,8 +19,6 @@ pub(super) struct ContextDelivery {
     permissions: Option<Permissions>,
     /// Aside origin the conversation last accepted.
     aside: Option<Aside>,
-    /// Child agent identity the conversation last accepted.
-    agent: Option<ChildAgent>,
     /// Task the conversation last accepted.
     task: Option<Task>,
 }
@@ -31,8 +29,6 @@ pub(crate) struct StandingSections<'request> {
     pub(crate) permissions: Option<Permissions>,
     /// Present only in an aside session.
     pub(crate) aside: Option<Aside>,
-    /// Present only in a child agent's conversation.
-    pub(crate) agent: Option<&'request ChildAgent>,
     pub(crate) task: Option<StandingTask<'request>>,
     /// Present only while a continued chat's conversation has not received its source's record.
     /// The record never filters it: saved turns, not acceptance in memory, decide delivery.
@@ -82,7 +78,6 @@ impl ContextDelivery {
             record,
             permissions: None,
             aside: None,
-            agent: None,
             task: None,
         }
     }
@@ -97,10 +92,7 @@ impl ContextDelivery {
             aside: sections
                 .aside
                 .filter(|aside| self.aside.as_ref() != Some(aside)),
-            agent: sections
-                .agent
-                .filter(|agent| self.agent.as_ref() != Some(*agent))
-                .cloned(),
+            agent: None,
             task: sections
                 .task
                 .and_then(|task| task.pending(self.task.as_ref())),
@@ -114,7 +106,6 @@ impl ContextDelivery {
         let StandingSections {
             permissions,
             aside,
-            agent,
             task,
             handoff,
         } = sections;
@@ -122,7 +113,7 @@ impl ContextDelivery {
             record: self.record.clone(),
             permissions,
             aside,
-            agent: agent.cloned(),
+            agent: None,
             task: task.and_then(|task| task.pending(None)),
             handoff: handoff.cloned(),
         }
@@ -140,9 +131,6 @@ impl ContextDelivery {
         }
         if let Some(aside) = &context.aside {
             self.aside = Some(aside.clone());
-        }
-        if let Some(agent) = &context.agent {
-            self.agent = Some(agent.clone());
         }
         if let Some(task) = &context.task {
             self.task = Some(task.clone());

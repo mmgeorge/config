@@ -86,7 +86,9 @@ fn capability() -> ProviderCapability {
         permission_control: true,
         background_terminals: false,
         approval_mode_list: approvals,
-        agent: Default::default(),
+        agent: forge_provider_api::agent::AgentCapability {
+            observe: true,
+        },
         catalog: Default::default(),
         ..Default::default()
     }

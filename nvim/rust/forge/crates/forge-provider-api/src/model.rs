@@ -233,6 +233,9 @@ pub struct ProviderIntegration {
     pub isolated_generation: bool,
     pub terminal_termination: bool,
     pub native_agent_suppression: bool,
+    /// The adapter accepts a native delegation preference on interactive roots.
+    #[serde(default)]
+    pub native_delegation: bool,
     pub mcp_runtime_status: bool,
     pub mcp_tool_catalog: bool,
     pub tracked_submission: bool,

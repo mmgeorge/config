@@ -74,6 +74,8 @@ pub(super) enum McpServer {
 struct Settings<'a> {
     auto_memory_enabled: bool,
     permissions: Permissions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env: Option<Foreground>,
     #[serde(flatten)]
     resources: &'a ResourceSettings,
 }
@@ -82,6 +84,8 @@ struct Settings<'a> {
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResourceSettings {
+    #[serde(skip)]
+    pub(crate) native_agents: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     skill_overrides: BTreeMap<String, &'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -98,7 +102,10 @@ struct ServerName {
 
 impl ResourceSettings {
     pub(crate) fn new(resources: &forge_provider_api::session::ResourceOverrides) -> Self {
-        let mut settings = Self::default();
+        let mut settings = Self {
+            native_agents: resources.native_agents,
+            ..Self::default()
+        };
         for (name, enabled) in &resources.skill_overrides {
             settings
                 .skill_overrides
@@ -118,6 +125,12 @@ impl ResourceSettings {
         }
         settings
     }
+}
+
+#[derive(Serialize)]
+struct Foreground {
+    #[serde(rename = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")]
+    disable_background: &'static str,
 }
 
 #[derive(Serialize)]
@@ -181,6 +194,14 @@ pub(crate) const DISALLOWED_TOOLS: &[&str] = &[
 impl LaunchSpec {
     /// Build the CLI arguments that follow the executable and its fixed launcher arguments.
     pub(crate) fn arguments(&self) -> Vec<String> {
+        let delegation = self.resources.native_agents
+            && !matches!(self.start, SessionStart::Ephemeral | SessionStart::AgentCatalog);
+        let disallowed = DISALLOWED_TOOLS
+            .iter()
+            .copied()
+            // Claude also checks the Task alias when matching an Agent deny rule.
+            .filter(|name| !delegation || !matches!(*name, "Agent" | "Task" | "ListAgents"))
+            .collect::<Vec<_>>();
         let mut arguments = vec![
             "-p".to_owned(),
             "--input-format=stream-json".to_owned(),
@@ -193,6 +214,7 @@ impl LaunchSpec {
                 "--settings={}",
                 serde_json::to_string(&Settings {
                     auto_memory_enabled: false,
+                    env: delegation.then_some(Foreground { disable_background: "1" }),
                     permissions: Permissions { ask: ["*"] },
                     resources: &self.resources,
                 })
@@ -203,12 +225,15 @@ impl LaunchSpec {
                 McpConfig::Inline(config) => config.clone(),
                 McpConfig::File(path) => path.display().to_string(),
             },
-            format!("--disallowedTools={}", DISALLOWED_TOOLS.join(",")),
+            format!("--disallowedTools={}", disallowed.join(",")),
             format!(
                 "--permission-mode={}",
                 if self.planning { "plan" } else { "default" }
             ),
         ];
+        if delegation {
+            arguments.push("--forward-subagent-text".to_owned());
+        }
         if let Some(model) = &self.model {
             arguments.push(format!("--model={model}"));
         }

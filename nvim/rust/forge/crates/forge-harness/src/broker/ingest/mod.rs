@@ -4,7 +4,6 @@ use super::*;
 use crate::exchange::{ExchangeChange, MessageAddress};
 use forge_provider_api::TurnEvent;
 
-mod child;
 mod root;
 pub(super) mod thread;
 mod turn;
@@ -15,7 +14,6 @@ enum TurnStartInputs<'a> {
         submission: Option<&'a crate::provider::submission::Submission>,
         pending: &'a crate::storage::pending_messages::PendingInbox,
     },
-    Child,
 }
 
 struct IngestionContext<'a> {

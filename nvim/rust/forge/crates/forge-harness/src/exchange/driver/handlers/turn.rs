@@ -280,7 +280,6 @@ impl ExchangeDriver {
                     stop,
                     stop_failure,
                     stopped_settlement,
-                    collected_children,
                 } = collected;
                 let mut finalization = Vec::new();
                 if let Some(settlement) = stopped_settlement
@@ -290,15 +289,6 @@ impl ExchangeDriver {
                         .release_failed_host_settlement(&settlement)
                 {
                     finalization.push(error.context("release stopped host settlement"));
-                }
-                if !collected_children.is_empty() {
-                    let mut broker = broker.lock().await;
-                    for (owner, task) in collected_children {
-                        if let Err(error) = broker.owner_release_stopped_child(&owner, &task) {
-                            finalization
-                                .push(error.context(format!("release stopped child task {task}")));
-                        }
-                    }
                 }
                 if stop.is_some() && broker.lock().await.stopped_close_pending() {
                     let checkpoint = broker.lock().await.prepare_stopped_checkpoint();

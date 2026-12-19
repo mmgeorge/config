@@ -16,7 +16,6 @@ end
 ---@class ForgeRpcProfiles
 ---@field capabilities { discovery: boolean }
 ---@field sources table[]
----@field document? { profiles: table<string, { enabled: boolean, description: string }>, default_profile?: string }
 ---@field error? string
 
 ---@class ForgeRpcTrace
@@ -51,7 +50,7 @@ end
 ---@type fun(session_id:string?, params:{reported?:boolean}, callback:fun(result:ForgeRpcProfiles?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.agent_profile_get = bind("agent.profile.get")
 
----@type fun(session_id:string?, params:{id?:string, set_mode?:string, provider?:string, model?:string, history?:string}, callback:fun(result:ForgeRpcProfiles?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string?, params:{reported:boolean, id:string, field:string, value?:string|boolean}, callback:fun(result:ForgeRpcProfiles?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.agent_profile_save = bind("agent.profile.save")
 
 ---@type fun(session_id:string?, params:{level:string, default_only?:boolean}, callback:fun(result:ForgeRpcTrace?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?

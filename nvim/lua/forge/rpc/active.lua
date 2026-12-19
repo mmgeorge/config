@@ -47,13 +47,6 @@ local M = {}
 ---@field completed_at_ms? integer
 ---@field cancelled_by? string
 
----@alias ForgeActiveAdmission {agent:ForgeActiveAgent, task:ForgeActiveAgentTask}
----@alias ForgeActiveFollowup {operation_id?:string, target:string, message:string, selection?:ForgeActiveModel, attachments?:ForgeAttachmentSelection[]}
----@alias ForgeActiveStart {operation_id?:string, text:string, profile?:string, access?:"read"|"write", selection?:ForgeActiveModel, attachments?:ForgeAttachmentSelection[]}
----@alias ForgeActiveMessage {operation_id?:string, target:string, message:string, attachments?:ForgeAttachmentSelection[]}
----@alias ForgeActiveInterrupt {operation_id?:string, target:string, task_id?:string}
----@alias ForgeActiveInterruption {target:{agent_id:string, task_id?:string}, result:{Ok?:nil, Err?:string}}
----@alias ForgeActiveInterrupted {interrupted:boolean, targets:ForgeActiveInterruption[]}
 ---@alias ForgeActiveProvider {provider:string}
 ---@alias ForgeActiveApproval {approval_id:string, answer_list:ForgeApprovalAnswer[]}
 ---@alias ForgeActiveResolved {resolved:boolean, approval:ForgeApprovalRequest}
@@ -186,7 +179,6 @@ local M = {}
 ---@field approval_timeout? ForgeInputTimeout
 ---@field tool_timeout? ForgeInputTimeout
 ---@field subagent_tools? boolean
----@field subagent_limit? integer
 ---@field lsp_tools? boolean
 ---@field session_tools? boolean
 ---@field status_thoughts? boolean
@@ -242,10 +234,6 @@ local M = {}
 ---| {configuration:"check_preferences", check_timing:ForgeActiveTiming, automatic_checks:boolean, checks_deferred:boolean}
 ---| {configuration:"check_overrides", overrides:ForgeActiveCheckOverrides, check_configuration:ForgeActiveCheckSnapshot, scope:{scope:"conversation"|"task", task?:{id:string, revision:string}}}
 ---| {configuration:"input_timeouts", approval_timeout:ForgeInputTimeout, tool_timeout:ForgeInputTimeout}
----@alias ForgeActiveAgentOutcome
----| {outcome:"admitted", result:ForgeActiveAdmission}
----| {outcome:"message", result:{agent_id:string, message:ForgeActiveAgentMessage}}
----| {outcome:"interrupted", result:{targets:ForgeActiveInterruption[]}}
 ---@alias ForgeActiveTaskDisposition "plan_edited"|"plan_changes_requested"|"resumed"|"plan_cancelled"|"continuation_reserved"|"workflow_awaiting_input"|"continued"|"execution_updated"|"awaiting_input"|"attached"|"started"|"scheduled"|"paused"|"cleared"|"unchanged"
 ---@alias ForgeActiveTaskOutcome {disposition:ForgeActiveTaskDisposition, task?:string|{id:string, revision:string}, input?:string, plan?:string|ForgeSessionRpcPlan, source?:{id:string, session_id:string, document_version:integer, model_revision:integer, user_revision:integer, state:ForgeSessionRpcPlanState}}
 ---@alias ForgeActiveOutcome
@@ -253,7 +241,6 @@ local M = {}
 ---| {outcome:"input", result:{queue_revision:integer, change:ForgeActiveInputChange}}
 ---| {outcome:"configured", result:ForgeActiveConfigurationOutcome}
 ---| {outcome:"compacted", result:{compaction:string, disposition:ForgeActiveDisposition}}
----| {outcome:"agent", result:ForgeActiveAgentOutcome}
 ---| {outcome:"task", result:ForgeActiveTaskOutcome}
 ---| {outcome:"rollback", result:{disposition:"prepared"|"restored", files?:integer, warnings?:string[]}}
 
@@ -416,23 +403,9 @@ local M = {}
 ---@field restored_drafts? ForgeActiveDraft[]
 ---@field restored_draft_ids? {id:string, revision:integer}[]
 
----@type fun(session_id: string, params: ForgeActiveFollowup, callback: fun(result: ForgeActiveAdmission?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.agent_followup = bind("session.active.agent.followup")
-
----@type fun(session_id: string, params: ForgeActiveInterrupt, callback: fun(result: ForgeActiveInterrupted?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.agent_interrupt = bind("session.active.agent.interrupt")
-
----@type fun(session_id: string, params: ForgeActiveOperation, callback: fun(result: ForgeActiveInterrupted?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.agent_interrupt_all = bind("session.active.agent.interrupt_all")
-
----@type fun(session_id: string, params: ForgeActiveMessage, callback: fun(result: ForgeActiveAgentMessage?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.agent_message_send = bind("session.active.agent.message.send")
-
 ---@type fun(session_id: string, params: ForgeActiveProvider, callback: fun(result: ForgeHarnessModel[]?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.agent_model_list = bind("session.active.agent.model.list")
 
----@type fun(session_id: string, params: ForgeActiveStart, callback: fun(result: ForgeActiveAdmission?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.agent_start = bind("session.active.agent.start")
 
 ---@type fun(session_id: string, params: ForgeActiveApproval, callback: fun(result: ForgeActiveResolved?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.approval_resolve = bind("session.active.approval.resolve")

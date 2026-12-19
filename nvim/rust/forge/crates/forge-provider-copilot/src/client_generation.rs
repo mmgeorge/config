@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use forge_provider_api::ProviderError;
 use forge_provider_api::error::{CleanupFailure, ObservationCleanup};
 use forge_provider_api::lifecycle::ObservationFailure;
-use github_copilot_sdk::Client;
+use copilot_sdk::Client;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 

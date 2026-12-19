@@ -225,7 +225,7 @@ pub(super) struct TerminalPublication {
 
 /// Retains terminal observations after the prompt event subscription ends.
 pub struct CopilotTerminalMonitor {
-    session: std::sync::Weak<github_copilot_sdk::session::Session>,
+    session: std::sync::Weak<copilot_sdk::session::Session>,
     snapshot: tokio::sync::watch::Receiver<
         Option<
             std::result::Result<
@@ -263,7 +263,7 @@ impl CopilotTerminalMonitor {
     /// Retain the reader inside the cooperative monitor until explicit collection joins both.
     fn from_stream(
         mut event: stream::SessionEventStream,
-        session: std::sync::Weak<github_copilot_sdk::session::Session>,
+        session: std::sync::Weak<copilot_sdk::session::Session>,
         publication: TerminalPublication,
     ) -> Self {
         let monitored_session = session.clone();

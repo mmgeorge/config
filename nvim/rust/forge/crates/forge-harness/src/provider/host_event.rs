@@ -26,12 +26,6 @@ pub enum HostEvent {
         turn_id: TurnId,
         event: RetryEvent,
     },
-    /// Change a parent turn's wait for independent children.
-    ChildWait {
-        thread_id: ThreadId,
-        turn_id: TurnId,
-        event: ChildWaitEvent,
-    },
     /// Attribute verified skill reads to their original item.
     SkillRead {
         thread_id: ThreadId,
@@ -80,11 +74,4 @@ pub struct ApprovalRequestPresentation {
 pub enum RetryEvent {
     Scheduled(crate::provider::retry::ProviderRetry),
     Cleared,
-}
-/// Track the parent wait independently of child turn outcomes.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub enum ChildWaitEvent {
-    Started { agent_count: usize },
-    Updated { agent_count: usize },
-    Finished,
 }

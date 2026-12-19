@@ -73,14 +73,20 @@ fn shell_output(text_result_for_llm: &str, result_type: &str, error: Option<&str
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Create {
-    disabled_mcp_servers: Vec<String>,
-    mcp_servers: std::collections::HashMap<String, serde::de::IgnoredAny>,
+    mcp: ShellMcp,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellMcp {
+    disabled_servers: Vec<String>,
+    servers: std::collections::HashMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Options {
-    included_builtin_skills: Vec<String>,
+    skills: copilot_sdk::rpc::SessionUpdateSkillOptions,
 }
 
 #[derive(serde::Deserialize)]
@@ -221,10 +227,10 @@ impl Fixture {
                 ),
                 "session.create" => {
                     assert_eq!(
-                        request.params::<Create>().disabled_mcp_servers,
+                        request.params::<Create>().mcp.disabled_servers,
                         ["inherited-fixture"]
                     );
-                    assert!(request.params::<Create>().mcp_servers.is_empty());
+                    assert!(request.params::<Create>().mcp.servers.is_empty());
                     if defer_create {
                         pending_create = Some(request.clone());
                         return Vec::new();
@@ -242,7 +248,7 @@ impl Fixture {
                     assert!(
                         request
                             .params::<Options>()
-                            .included_builtin_skills
+                            .skills.included_builtin_skills.unwrap()
                             .is_empty()
                     );
                     test_peer::response(request, crate::test_peer::success())
@@ -252,7 +258,7 @@ impl Fixture {
                 "session.queue.setDrainPaused" => {
                     assert!(
                         request
-                            .params::<github_copilot_sdk::rpc::QueueSetDrainPausedRequest>()
+                            .params::<copilot_sdk::rpc::QueueSetDrainPausedRequest>()
                             .paused
                     );
                     if fail_pause {
@@ -602,7 +608,7 @@ async fn rejected_launch_keeps_later_launches_available() {
     ] {
         let fixture = Fixture::new(decision, false, true).await;
         let rejected = launch_background(&fixture.shell).await;
-        let github_copilot_sdk::ToolResult::Expanded(delivered) = rejected.into_sdk() else {
+        let copilot_sdk::ToolResult::Expanded(delivered) = rejected.into_sdk() else {
             panic!("missing rejection detail")
         };
         assert_eq!(delivered.result_type, kind);

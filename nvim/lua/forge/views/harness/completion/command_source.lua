@@ -226,29 +226,31 @@ function CommandSource:get_completions(context, callback)
     callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = false })
     return
   end
-  local edit_start = prefix:match("^%s*/agents%s+edit%s+()([^%s]*)$")
-  local spawn_start = prefix:match("^%s*/agents%s+spawn%s+()([^%s]*)$")
-  local profile_start = edit_start or spawn_start
-  if profile_start then
+  local profile_start = prefix:match("^%s*/agents%s+edit%s+()([^%s]*)$")
+  local can_edit = not state.switching_provider and (not state.session or state.session.provider ~= "antigravity")
+  if profile_start and can_edit then
     local selected = state.session
+    local epoch = state.runtime_epoch
     local session_id, provider = selected and selected.id, selected and selected.provider
-    rpc.agent_profile_get(session_id, edit_start and { reported = true } or {}, function(snapshot, failure)
-      if (state.session and state.session.id) ~= session_id or (state.session and state.session.provider) ~= provider
+    rpc.agent_profile_get(session_id, { reported = true }, function(snapshot, failure)
+      if state.switching_provider or state.runtime_epoch ~= epoch
+        or (state.session and state.session.id) ~= session_id or (state.session and state.session.provider) ~= provider
         or (not editor and state ~= session.harness) then
         callback({ items = {}, is_incomplete_backward = false, is_incomplete_forward = false })
         return
       end
       if failure then
         notifications.error(failure, "Subagents")
-      elseif edit_start and snapshot then
+      elseif snapshot then
+        -- Named lookup accepts one unambiguous token. Other roles remain accessible in the picker.
+        local counts = {}
         for _, source in ipairs(snapshot.sources) do
-          local detail = type(source.description) == "string" and source.description or ""
-          items[#items + 1] = value_completion(source.name, detail, row, profile_start - 1, cursor_column)
+          counts[source.name] = (counts[source.name] or 0) + 1
         end
-      elseif snapshot and snapshot.document then
-        for name, profile in pairs(snapshot.document.profiles) do
-          if profile.enabled then
-            items[#items + 1] = value_completion(name, profile.description, row, profile_start - 1, cursor_column)
+        for _, source in ipairs(snapshot.sources) do
+          if counts[source.name] == 1 and source.name:match("^%S+$") then
+            local detail = type(source.description) == "string" and source.description or ""
+            items[#items + 1] = value_completion(source.name, detail, row, profile_start - 1, cursor_column)
           end
         end
       end
@@ -257,7 +259,7 @@ function CommandSource:get_completions(context, callback)
     end)
     return
   end
-  if prefix:match("^%s*/agents%s+spawn%s+") or prefix:match("^%s*/agents%s+edit%s+") then
+  if prefix:match("^%s*/agents%s+%S+%s+") then
     callback({ items = items, is_incomplete_backward = false, is_incomplete_forward = false })
     return
   end
@@ -335,6 +337,9 @@ function CommandSource:get_completions(context, callback)
     if command_start then
       local command_prefix = command_label and prefix:sub(command_start):gsub("%s+", " ")
       for _, command in ipairs(command_list) do
+        if command.label == "/agents edit" and not can_edit then goto continue end
+        if (command.label == "/agents on" or command.label == "/agents off")
+          and (capability.integration or {}).native_delegation == false then goto continue end
         if editor and not prompt.supports_command(editor, command.label) then goto continue end
         if command_prefix and command.label:sub(1, #command_prefix) ~= command_prefix then
           goto continue

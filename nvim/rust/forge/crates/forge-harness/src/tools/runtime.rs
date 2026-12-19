@@ -31,14 +31,13 @@ pub struct ControlTurnContext {
         Option<Arc<crate::permissions::matcher::CompiledPermissionDocument>>,
     pub(crate) permission_required: bool,
     /// Observe root permission calls until the native item settles.
-    pub(crate) tool_watchdog: Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>,
+    pub(crate) tool_admission: Option<Arc<crate::provider::tool_admission::ToolAdmission>>,
     /// Authorize capture's source read and proposal write through the original invocation.
     pub(crate) file_permissions:
         Option<Arc<dyn forge_provider_api::permissions::ProviderPermissions>>,
     pub(crate) task_start: Option<crate::exchange::TaskStart>,
     pub(crate) submission_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub checkpoint: Option<crate::checkpoint::ToolGate>,
-    pub agent: Option<Arc<crate::agent::AgentToolScope>>,
     pub(crate) checks: Option<Arc<crate::checks::CheckToolScope>>,
     pub mode: PromptMode,
     pub check_shell: crate::session::CheckShell,
@@ -257,12 +256,11 @@ impl ControlTurnContext {
             task_generation: None,
             permission_policy: None,
             permission_required: false,
-            tool_watchdog: None,
+            tool_admission: None,
             file_permissions: None,
             task_start: None,
             submission_cancelled: None,
             checkpoint: None,
-            agent: None,
             checks: None,
             mode,
             check_shell: Default::default(),
@@ -456,9 +454,6 @@ impl ControlToolRuntime {
             authority.admit_mutation()?;
         }
         match invocation.request.name() {
-            name if super::agents::is_tool(name) => {
-                super::agents::execute(self, invocation, output).await
-            }
             name if super::repository::is_tool(name) => {
                 super::repository::execute(self, invocation, output).await
             }

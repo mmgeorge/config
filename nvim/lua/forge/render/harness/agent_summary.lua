@@ -55,6 +55,7 @@ end
 ---@return string detail Formatted status description string.
 function AgentSummary.status_detail(run, summary, now_ms)
   local status = execution_status(run, summary)
+  if run.parent_exchange and not summary then return status:sub(1, 1):upper() .. status:sub(2) end
   local elapsed_ms = summary and type(summary.elapsed_ms) == "number" and summary.elapsed_ms or 0
   local running_since_ms = summary and summary.running_since_ms
   if type(running_since_ms) == "number" then elapsed_ms = elapsed_ms + math.max(0, now_ms - running_since_ms) end

@@ -3,7 +3,7 @@ use crate::provider::ScopeOwner;
 mod continuation_policy;
 mod observed_agents;
 use crate::provider::session_execution::{InputPresentation, OwnerObservation};
-use crate::provider::{ChildWaitEvent, HostEvent, PermissionApprovalEvent};
+use crate::provider::{HostEvent, PermissionApprovalEvent};
 use forge_provider_api::ProviderEvent;
 mod clarification;
 mod rollback_effect;
@@ -61,7 +61,7 @@ mod new_session;
 pub(crate) mod observation;
 mod owner_control;
 pub(crate) use checkpoint_settlement::FinalCheckpointResult;
-pub(crate) use owner_control::{ChildStopTarget, ExchangeControlSelection, ExchangeControlView};
+pub(crate) use owner_control::{ExchangeControlSelection, ExchangeControlView};
 pub(crate) use prior_finalization::PriorFinalization;
 pub(crate) mod plan_entry;
 mod project_checks;
@@ -74,10 +74,10 @@ pub(crate) use fork::ForkTarget;
 pub use new_session::prepare_new_session;
 pub(crate) use new_session::{NewSessionModel, prepare_new_session_with_model};
 
-use self::agent_catalog::{AdmissionSource, AgentExchangeCatalog, agent_summaries};
-pub use self::agent_catalog::{AgentReply, AgentSummary, AgentSummaryState};
+use self::agent_catalog::agent_summaries;
+pub use self::agent_catalog::{AgentSummary, AgentSummaryState};
 pub use self::plan_execution::ExecutionControlReply;
-use crate::agent::{Agent, AgentRegistry, AgentState};
+use crate::agent::{Agent, AgentRegistry};
 use crate::buffer::session::SessionPresentation;
 use crate::checkpoint::{GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths};
 use crate::error::{Context, Result};
@@ -92,7 +92,7 @@ use crate::plan::{
     PlanRecord, PlanReview, PlanState,
 };
 use crate::protocol::RuntimeMethod;
-use crate::provider::approval::{CancelledApproval, PermissionCoordinator};
+use crate::provider::approval::PermissionCoordinator;
 use crate::provider::{
     HarnessEvent, HarnessEventSink, PromptMode, Provider, ProviderCapability,
     ProviderCatalogRequest, ProviderCompletion, ProviderError, ProviderId, ProviderInput,
@@ -119,25 +119,11 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::oneshot;
 use uuid::Uuid;
 
 /// Render an error followed by its causal chain for diagnostics.
 pub(crate) fn display_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     crate::HarnessError::render_diagnostic(error).0
-}
-
-/// Keep earlier evidence when another part of the assignment fails at settlement.
-fn append_child_diagnostic(saved: &mut Option<String>, error: &crate::HarnessError) {
-    let detail = crate::provider::lifecycle_error::display(error);
-    match saved {
-        Some(previous) if *previous != detail => {
-            previous.push('\n');
-            previous.push_str(&detail);
-        }
-        Some(_) => {}
-        None => *saved = Some(detail),
-    }
 }
 
 /// Defines wall-clock access consumed by durable timelines.
@@ -176,7 +162,7 @@ pub struct InitializeRequest {
     #[serde(alias = "backend")]
     pub provider: ProviderLaunch,
     #[serde(default)]
-    /// Supplies launch descriptors for root sessions and managed children.
+    /// Supplies launch descriptors for root sessions.
     #[serde(alias = "backend_launch_by_provider")]
     pub provider_launch_by_provider: HashMap<ProviderId, ProviderLaunch>,
     #[serde(default = "default_model")]
@@ -190,13 +176,6 @@ pub struct InitializeRequest {
     pub goal_max_turns: u32,
 }
 
-/// Summarize each child for the agents picker from its latest task's exchange.
-///
-/// The duration and tool tally come from the same exchange clock and tool counter that the
-/// child's status row, transcript row, and heading read, so every view shows one number:
-/// `elapsed_ms` is the accumulated execution time and `running_since_ms`, present only while
-/// the exchange runs, is the instant from which the editor keeps counting. `tool_label` is the
-/// status row's own tally text.
 /// Owns the complete client-visible state until it is published.
 #[derive(Debug, Serialize)]
 pub struct BrokerSnapshot {
@@ -209,8 +188,6 @@ pub struct BrokerSnapshot {
     /// Confirmed access label computed by the authoritative filesystem policy.
     pub access_abbreviation: String,
     pub subagent_tools: bool,
-    /// Current limit for concurrent managed children in this session.
-    pub subagent_limit: crate::agent::SubagentLimit,
     pub lsp_tools: bool,
     pub session_tools: bool,
     pub status_thoughts: bool,
@@ -271,6 +248,7 @@ impl BrokerSnapshot {
 /// Retains reusable child identities and their durable timelines inside one root.
 #[derive(Debug, Serialize)]
 pub struct AgentSnapshot {
+    pub observed: Vec<ObservedTimeline>,
     /// Snapshot revision of the read that produced this list.
     ///
     /// The editor receives agent lists both in `agent_updated` events and in whole session
@@ -281,6 +259,34 @@ pub struct AgentSnapshot {
     pub runtime_epoch: String,
     pub run: Vec<Agent>,
     pub summary: std::collections::HashMap<String, AgentSummary>,
+}
+
+/// A picker destination without an assignment, prompt or managed execution identity.
+#[derive(Clone, Debug, Serialize)]
+pub struct ObservedTimeline {
+    pub(crate) id: String,
+    pub(crate) parent_exchange: String,
+    pub(crate) nickname: String,
+    pub(crate) state: &'static str,
+    pub(crate) created_at_ms: i64,
+}
+
+impl From<&crate::agent::ObservedAgent> for ObservedTimeline {
+    fn from(agent: &crate::agent::ObservedAgent) -> Self {
+        Self {
+            id: agent.notice_key(),
+            parent_exchange: agent.parent_scope().exchange_id.as_str().to_owned(),
+            nickname: agent.label().to_owned(),
+            state: if agent.availability() == crate::agent::ObservedAgentAvailability::Unavailable
+                && !matches!(agent.state(), crate::agent::ObservedAgentState::Finished(_))
+            {
+                "incomplete"
+            } else {
+                crate::buffer::projection::observed_state_label(agent.state())
+            },
+            created_at_ms: agent.created_at_ms(),
+        }
+    }
 }
 
 /// Identify the saved session and the viewport that will display its preview.
@@ -509,16 +515,14 @@ pub(crate) struct ForegroundWait<T: Send + 'static> {
         Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send>>>,
     result_pending: bool,
     cancellation: Arc<TurnCancellationSignal>,
-    watchdog: Arc<crate::provider::tool_timeout::ToolWatchdog>,
-    /// Keep timeout collection with this foreground until the wait is dropped.
-    _tool_owner: crate::provider::tool_timeout::ForegroundToolOwner,
+    tool_admission: Arc<crate::provider::tool_admission::ToolAdmission>,
+
     stream_open: bool,
 }
 
 /// Describe one event returned by the independently owned native wait.
 pub(crate) enum NativeForegroundSignal<T> {
     Cancelled,
-    ToolExpired(crate::provider::tool_timeout::ToolTimeout),
     ProviderEvent(OwnerObservation),
     NativeReady(T),
 }
@@ -535,23 +539,20 @@ impl<T: Send + 'static> ForegroundWait<T> {
         events: crate::provider::events::HarnessEventStream,
         submission: impl std::future::Future<Output = Result<T>> + Send + 'static,
         cancellation: Arc<TurnCancellationSignal>,
-        watchdog: Arc<crate::provider::tool_timeout::ToolWatchdog>,
-    ) -> Result<Self> {
-        Ok(Self {
+        tool_admission: Arc<crate::provider::tool_admission::ToolAdmission>,
+    ) -> Self {
+        Self {
             events,
             task: tokio::task::JoinSet::new(),
             pending_submission: Some(Box::pin(submission)),
             result_pending: false,
             cancellation,
-            _tool_owner: crate::provider::tool_timeout::ForegroundToolOwner::attach(
-                watchdog.clone(),
-            )?,
-            watchdog,
+            tool_admission,
             stream_open: true,
-        })
+        }
     }
 
-    /// Continue the same invocation without replacing its event stream or watchdog.
+    /// Continue the same invocation without replacing its event stream or admission state.
     pub(crate) fn restart(
         &mut self,
         submission: impl std::future::Future<Output = Result<T>> + Send + 'static,
@@ -618,9 +619,6 @@ impl<T: Send + 'static> ForegroundWait<T> {
             tokio::select! {
                 biased;
                 () = self.cancellation.cancelled(), if matches!(mode, NativeWaitMode::Running) => return Ok(NativeForegroundSignal::Cancelled),
-                expired = self.watchdog.expired(), if matches!(mode, NativeWaitMode::Running) => {
-                    return Ok(NativeForegroundSignal::ToolExpired(expired?.context("tool watchdog ended during foreground execution")?));
-                }
                 event = self.events.recv(), if self.stream_open => match event {
                     Ok(Some(event)) => return Ok(NativeForegroundSignal::ProviderEvent(event)),
                     Ok(None) => self.stream_open = false,
@@ -670,23 +668,6 @@ pub(crate) enum ForegroundSignal {
     QuestionStopped(Box<Result<ProviderCompletion>>),
     Checkpoint(Result<crate::checkpoint::CheckpointRecord>),
     UserInput(crate::provider::SteerCommand),
-    AgentChanged,
-    AgentApprovalsCancelled {
-        completion: Box<AgentCompletion>,
-        result: Result<Vec<CancelledApproval>>,
-    },
-    AgentInterrupted(AgentInterrupt),
-    AgentSpawnPrepared {
-        request: OwnedAgentRequest,
-        prepared: Box<Result<crate::agent::PreparedAgentSpawn>>,
-        builtin_assignment: Option<crate::agent::BuiltinAssignment>,
-    },
-    AgentMessageSteered {
-        request: OwnedAgentRequest,
-        recipient: crate::provider::AgentId,
-        receipt: crate::agent::AgentMessage,
-        result: Result<()>,
-    },
     ExecutionControl(crate::plan::execution::ExecutionControl),
     ExecutionControlEvidence {
         response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
@@ -801,18 +782,12 @@ impl ForegroundSignal {
             Self::QuestionCatalog(..) => "QuestionCatalog",
             Self::ProviderPrepared(..) => "ProviderPrepared",
             Self::Native(NativeForegroundSignal::Cancelled) => "NativeCancelled",
-            Self::Native(NativeForegroundSignal::ToolExpired(_)) => "NativeToolExpired",
             Self::Native(NativeForegroundSignal::ProviderEvent(_)) => "NativeProviderEvent",
             Self::Native(NativeForegroundSignal::NativeReady(_)) => "NativeReady",
             Self::QuestionChanged => "QuestionChanged",
             Self::QuestionStopped(..) => "QuestionStopped",
             Self::Checkpoint(..) => "Checkpoint",
             Self::UserInput(..) => "UserInput",
-            Self::AgentChanged => "AgentChanged",
-            Self::AgentApprovalsCancelled { .. } => "AgentApprovalsCancelled",
-            Self::AgentInterrupted(..) => "AgentInterrupted",
-            Self::AgentSpawnPrepared { .. } => "AgentSpawnPrepared",
-            Self::AgentMessageSteered { .. } => "AgentMessageSteered",
             Self::ExecutionControl(..) => "ExecutionControl",
             Self::ExecutionControlEvidence { .. } => "ExecutionControlEvidence",
             Self::ExecutionControlReport { .. } => "ExecutionControlReport",
@@ -909,57 +884,6 @@ impl OwnedEffectReceipts {
     }
 }
 
-/// Retain a child launch and the response that becomes valid after it starts.
-pub(crate) struct PendingAgentLaunch {
-    work: crate::agent::AgentWork,
-    reply: Option<(tokio::sync::oneshot::Sender<Result<AgentReply>>, AgentReply)>,
-}
-
-/// Child completion retained while its approvals are cancelled unlocked.
-pub(crate) struct AgentCompletion {
-    owner: crate::provider::ThreadOwner,
-    task_id: String,
-    output: Result<crate::provider::ProviderCompletion>,
-    host_file_changes: Vec<crate::tools::lsp::HostFileChange>,
-    cleanup_error: Option<crate::HarnessError>,
-}
-
-/// Retain interruption ownership and its reply while child cleanup runs unlocked.
-///
-/// Every target is flagged when the interruption is captured, before any cleanup runs, and the
-/// reply reports every target's failure together.
-pub(crate) struct AgentInterrupt {
-    items: Vec<AgentInterruptItem>,
-    failures: Vec<crate::error::HarnessError>,
-    request: OwnedAgentRequest,
-    result: AgentReply,
-}
-
-/// Keep child request ownership and reply while provider work runs unlocked.
-pub(crate) struct OwnedAgentRequest {
-    request: crate::agent::AgentRequest,
-    authority: Option<crate::agent::AgentRequestAuthority>,
-    target: Option<crate::agent::AgentTarget>,
-    response: tokio::sync::oneshot::Sender<Result<AgentReply>>,
-    parent_id: String,
-    task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
-}
-
-struct AgentInterruptItem {
-    agent: Agent,
-    owner: crate::provider::ThreadOwner,
-    execution_owner: crate::provider::ThreadOwner,
-    /// Who requested the interrupt, which the cancelled tasks' reports name.
-    interrupted_by: crate::agent::AgentSource,
-    cancelled: Vec<crate::agent::AgentTask>,
-    cleanup: Option<crate::agent::AgentTask>,
-    provider: Option<Arc<Provider>>,
-    /// The approvals the unlocked job removed, or `None` when their cancellation failed.
-    approvals: Option<Vec<CancelledApproval>>,
-    /// Whether the unlocked cleanup retry for `cleanup` completed.
-    cleanup_succeeded: bool,
-}
-
 /// Classify work by its authority after the owner begins collection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1038,17 +962,6 @@ pub(crate) enum ForegroundJob {
         response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
     },
-    AgentCancelApprovals {
-        coordinator: Arc<PermissionCoordinator>,
-        execution_owner: crate::provider::ThreadOwner,
-        completion: Box<AgentCompletion>,
-    },
-    AgentInterrupt {
-        coordinator: Arc<PermissionCoordinator>,
-        operation: Box<AgentInterrupt>,
-    },
-    AgentSpawnPrepare(Box<AgentSpawnJob>),
-    AgentMessageSteer(Box<AgentMessageSteerJob>),
     AutomaticCheckRefresh(Box<check_admission::AutomaticCheckRefresh>),
     AutomaticCheckRun(Box<check_admission::AutomaticCheckRun>),
     FinalCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
@@ -1070,61 +983,6 @@ pub(crate) enum ForegroundJob {
     },
 }
 
-/// Capture history once for a new child. Follow-ups retain the admitted conversation.
-enum AgentPreparation {
-    Spawn(
-        crate::agent::SpawnSelection,
-        crate::agent::AgentHistory<crate::agent::AgentForkPoint>,
-    ),
-    Followup(crate::agent::AgentSelection),
-}
-
-impl AgentPreparation {
-    /// Apply manual model controls before copying a provider checkpoint.
-    async fn prepare(
-        self,
-        factory: &crate::agent::AgentProviderFactory,
-        root: ProviderRequest,
-        provider: &Provider,
-        prompt: Option<&crate::agent::AgentPromptSelection>,
-    ) -> Result<crate::agent::PreparedAgentSpawn> {
-        match self {
-            Self::Spawn(selected, history) => {
-                let label = format!(
-                    "prepare child {} on {}",
-                    selected.selection.profile, selected.selection.provider
-                );
-                Box::pin(factory.prepare_spawn(root, selected, provider, history, prompt))
-                    .await
-                    .context(label)
-            }
-            Self::Followup(selection) => factory
-                .resolve_prompt_selection(root, selection, prompt)
-                .await
-                .map(crate::agent::PreparedAgentSpawn::fresh),
-        }
-    }
-}
-
-/// Prepare a spawn or follow-up through the selected provider outside the owner.
-pub(crate) struct AgentSpawnJob {
-    factory: crate::agent::AgentProviderFactory,
-    root: ProviderRequest,
-    provider: Arc<Provider>,
-    preparation: AgentPreparation,
-    builtin_assignment: Option<crate::agent::BuiltinAssignment>,
-    request: OwnedAgentRequest,
-}
-
-/// Deliver an admitted message to its live child invocation outside the owner.
-pub(crate) struct AgentMessageSteerJob {
-    registry: Arc<crate::provider::session_execution::SessionExecutionRegistry>,
-    owner: crate::provider::ThreadOwner,
-    recipient: crate::provider::AgentId,
-    receipt: crate::agent::AgentMessage,
-    request: OwnedAgentRequest,
-}
-
 impl ForegroundJob {
     /// Identify cleanup and settlement work that remains authorized after new invocation effects close.
     pub(crate) fn disposition(&self) -> ForegroundEffectDisposition {
@@ -1139,8 +997,6 @@ impl ForegroundJob {
             | Self::PriorObservation(_)
             | Self::PriorInitial(_)
             | Self::PriorFinal(_)
-            | Self::AgentCancelApprovals { .. }
-            | Self::AgentInterrupt { .. }
             | Self::SettlementRefresh { .. }
             | Self::SettlementCommit { .. }
             | Self::GoalProgress(_)
@@ -1170,8 +1026,6 @@ impl ForegroundJob {
             | Self::PlanScan(_)
             | Self::ExecutionControl { .. }
             | Self::ExecutionControlReport { .. }
-            | Self::AgentSpawnPrepare(_)
-            | Self::AgentMessageSteer(_)
             | Self::UserSteering { .. } => ForegroundEffectDisposition::Invocation,
             Self::Compaction(_) | Self::AutomaticCheckRefresh(_) | Self::AutomaticCheckRun(_) => {
                 ForegroundEffectDisposition::Retire
@@ -1420,114 +1274,6 @@ impl ForegroundJob {
                 submission,
                 result: Box::new(job.run().await),
             }),
-            Self::AgentCancelApprovals {
-                coordinator,
-                execution_owner,
-                completion,
-            } => {
-                let result = coordinator
-                    .cancel_owner_approvals(&execution_owner, None)
-                    .await;
-                Ok(ForegroundSignal::AgentApprovalsCancelled { completion, result })
-            }
-            Self::AgentInterrupt {
-                coordinator,
-                mut operation,
-            } => {
-                let authority = operation
-                    .request
-                    .authority
-                    .as_ref()
-                    .and_then(|authority| authority.task.clone());
-                // One failing child never stops the others: each target's approvals and cleanup
-                // run independently and their failures are reported together.
-                for item in &mut operation.items {
-                    let cancelled = match &authority {
-                        Some(authority) => authority
-                            .commit(|| coordinator.cancel_owner_immediate(&item.execution_owner)),
-                        None => coordinator.cancel_owner_immediate(&item.execution_owner),
-                    };
-                    match cancelled {
-                        Ok(approvals) => item.approvals = Some(approvals),
-                        Err(error) => {
-                            operation
-                                .failures
-                                .push(error.context(format!("interrupt child {}", item.agent.id)));
-                            continue;
-                        }
-                    }
-                    if let Some(provider) = &item.provider {
-                        let cleanup =
-                            tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                                provider.session_close_owner(&item.execution_owner).await?;
-                                provider.shutdown().await
-                            })
-                            .await
-                            .context("child cleanup retry exceeded 30 seconds")
-                            .and_then(|result| result.map_err(crate::error::HarnessError::from));
-                        match cleanup {
-                            Ok(()) => item.cleanup_succeeded = true,
-                            Err(error) => operation
-                                .failures
-                                .push(error.context(format!("collect child {}", item.agent.id))),
-                        }
-                    }
-                }
-                Ok(ForegroundSignal::AgentInterrupted(*operation))
-            }
-            Self::AgentSpawnPrepare(job) => {
-                let AgentSpawnJob {
-                    factory,
-                    root,
-                    provider,
-                    preparation,
-                    builtin_assignment,
-                    request,
-                } = *job;
-                let prepared = Box::pin(preparation.prepare(
-                    &factory,
-                    root,
-                    &provider,
-                    request.request.selection.as_ref(),
-                ))
-                .await;
-                Ok(ForegroundSignal::AgentSpawnPrepared {
-                    request,
-                    prepared: Box::new(prepared),
-                    builtin_assignment,
-                })
-            }
-            Self::AgentMessageSteer(job) => {
-                let AgentMessageSteerJob {
-                    registry,
-                    owner,
-                    recipient,
-                    receipt,
-                    request,
-                } = *job;
-                let authority = request
-                    .authority
-                    .as_ref()
-                    .and_then(|authority| authority.task.clone());
-                let result = match registry.owner(owner).await {
-                    Ok(engine) => engine
-                        .steer_current_authorized(
-                            crate::provider::SteeringInput::AgentMessage(
-                                receipt.provider_message(),
-                            ),
-                            authority,
-                        )
-                        .await
-                        .map_err(crate::error::HarnessError::from),
-                    Err(error) => Err(error.into()),
-                };
-                Ok(ForegroundSignal::AgentMessageSteered {
-                    request,
-                    recipient,
-                    receipt,
-                    result,
-                })
-            }
             Self::AutomaticCheckRefresh(job) => Ok(ForegroundSignal::AutomaticCheckRefreshed(
                 Box::new(job.run().await),
             )),
@@ -1830,17 +1576,6 @@ impl Drop for ExchangeRuntime {
             gate.complete(Err(crate::checkpoint::CheckpointGateError::OwnerEnded));
         }
     }
-}
-
-struct ChildExchangeRuntime {
-    exchange: Exchange,
-    identity_source: Option<(
-        forge_provider_api::BindingId,
-        forge_provider_api::EventSequence,
-    )>,
-    pending: Arc<crate::storage::pending_messages::PendingInbox>,
-    pending_offer: Option<(crate::provider::InvocationScope, Arc<[String]>)>,
-    background_settled: Option<oneshot::Sender<Result<()>>>,
 }
 
 /// Preserve a settled command through internal foreground delivery.
@@ -2318,7 +2053,6 @@ pub fn request_failure_code(error: &crate::error::HarnessError) -> &'static str 
         HarnessError::RequestNotAdmitted(_) => "not_admitted",
         HarnessError::TurnCancelled(_) => "turn_cancelled",
         HarnessError::PromptRefused(_) => "prompt_refused",
-        HarnessError::ToolTimeout(_) => "tool_timeout",
         HarnessError::SessionNotFound(_) => "session_not_found",
         HarnessError::SessionOwnerUnavailable(_) => "session_not_active",
         HarnessError::ProviderLifecycleFailure(failure)
@@ -2352,7 +2086,6 @@ struct ExchangeAdmission {
     automatic_owner: Option<String>,
     plan_event_id: Option<String>,
     prompt: String,
-    agent_run_id: Option<String>,
 }
 
 /// Retain only admission-owned effects and the model selection they ran under.
@@ -2416,7 +2149,6 @@ impl ExchangeAdmission {
             automatic_owner: None,
             prompt: prompt.clone(),
             opening: crate::exchange::ExchangeOpening::user_text(prompt),
-            agent_run_id: None,
         }
     }
 }
@@ -2454,6 +2186,8 @@ pub struct HarnessBroker {
     /// Keep the active exchange's committed baseline for its closing comparison.
     resident_workspace_baseline: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     reported_edits: Option<reported_edits::RootEdits>,
+    /// Retain native children under their original provider generation across root turns.
+    observed_children: observed_agents::ObservedChildren,
     /// Keep the current Goal observation or Implement baseline across its exchanges.
     resident_task_checkpoint: Option<Arc<crate::checkpoint::CheckpointRecord>>,
     /// Keep the acknowledged Stop until its child work and workspace boundary settle.
@@ -2504,25 +2238,12 @@ pub struct HarnessBroker {
     pending_host_settlement: Option<Arc<crate::provider::session_execution::SettlementCell>>,
     settlement_events: Vec<SessionEvent>,
     agent_registry: AgentRegistry,
-    agent_exchange_catalog: AgentExchangeCatalog,
-    /// Keep committed child results available until their live routes adopt them.
-    unprojected_child_closes: HashMap<String, Exchange>,
-    /// Exchanges the user cancelled, whose native children present nothing more.
-    ///
-    /// A cancel ends every child the exchange delegated to. Observations the host places after
-    /// it, including output a child produced before the stop reached its provider but the host
-    /// had not yet drawn, belong to stopped work and are discarded.
-    agent_coordinator: Arc<crate::agent::AgentCoordinator>,
-    pub(crate) agent_provider_factory: crate::agent::AgentProviderFactory,
-    child_provider_by_agent: HashMap<String, Arc<Provider>>,
-    child_execution_by_agent:
-        HashMap<String, Arc<crate::provider::session_execution::SessionExecutionRegistry>>,
+    saved_agent_summary: HashMap<String, AgentSummary>,
     mcp_notice: HashMap<String, String>,
     reported_skill_overrides: HashSet<String>,
     resource_selection: configuration::ResourceSelection,
     new_session_model_verified: bool,
     session_tools_enabled: bool,
-    child_exchange_runtime_by_agent: HashMap<String, ChildExchangeRuntime>,
     presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     prompt_admission: Option<(Option<forge_buffer::identity::DocumentId>, u64)>,
     pub(crate) input_submission: Option<Arc<crate::provider::submission::Submission>>,
@@ -3008,13 +2729,6 @@ impl HarnessBroker {
                 },
             )?;
         }
-        if store
-            .list_agent_run(&session.id)?
-            .iter()
-            .all(|agent| agent.id != session.primary_agent_id)
-        {
-            store.save_agent_run(&Agent::primary(&session.id, now_ms))?;
-        }
         let previous_preference = store.load_preference(&session.workspace, &session.provider)?;
         // Opening saved sessions must not turn their models into workspace defaults.
         if created_session
@@ -3053,43 +2767,16 @@ impl HarnessBroker {
             .current_exchange_state(&session.id)?
             .follow_up_check_setup();
         let agent_registry = load_agent_registry(&store, &session.id)?;
-        let agent_exchange_catalog = AgentExchangeCatalog::from_saved(
-            &store.list_session_agent_exchange_metadata(&session.id, &agent_registry.list())?,
+        let runs = agent_registry.list();
+        let saved_agent_summary = agent_summaries(
+            &runs,
+            &store.list_session_agent_exchange_metadata(&session.id, &runs)?,
         );
         permission_coordinator.apply_write_scope(&session.id, session.access.write_access);
         startup_timing.permissions_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
-        let agent_coordinator = crate::agent::AgentCoordinator::new(session.id.clone());
-        agent_coordinator.set_enabled(shared.desired.subagent_tools.unwrap_or(false));
-        agent_coordinator.set_subagent_limit(shared.desired.subagent_limit.unwrap_or_default());
         runtime
             .lsp
             .set_enabled(&session.id, shared.desired.lsp_tools.unwrap_or(false));
-        agent_coordinator.restore(
-            store.list_agent_run(&session.id)?,
-            store.list_agent_task(&session.id)?,
-        )?;
-        let mut root_launch = request.provider.clone();
-        runtime
-            .provider_features
-            .apply(runtime.providers, &mut root_launch);
-        let mut child_launches = request.provider_launch_by_provider.clone();
-        for launch in child_launches.values_mut() {
-            runtime.provider_features.apply(runtime.providers, launch);
-        }
-        let agent_provider_factory = crate::agent::AgentProviderFactory::new(
-            runtime.source.clone(),
-            root_launch,
-            child_launches,
-            permission_coordinator.clone(),
-            data_root.clone(),
-            Arc::new(crate::agent::AgentProfileStore::new(
-                runtime.providers,
-                data_root.clone(),
-                PathBuf::from(&session.workspace),
-                runtime.providers.select(&session.provider)?,
-            )),
-        );
-        agent_coordinator.set_profiles(agent_provider_factory.profiles.clone());
         let presentation = presentation.unwrap_or_else(|| {
             Arc::new(std::sync::Mutex::new(SessionPresentation::with_clock(
                 session.id.clone(),
@@ -3129,6 +2816,7 @@ impl HarnessBroker {
         let history_writer = crate::storage::writer::HistoryWriter::for_root(&data_root)?;
         let pending = history_writer.attach_pending(&session.id, input.changed.clone())?;
         let observer = Arc::new(observation::BrokerObserver {
+            saved_children: store.observed_destinations(&session.id)?,
             providers: runtime.providers,
             presentation: Arc::clone(&presentation),
             pending: pending.clone(),
@@ -3169,7 +2857,6 @@ impl HarnessBroker {
             plan_file: Arc::clone(&plan_file),
             permission_coordinator: Arc::clone(&permission_coordinator),
             permission_store: Arc::clone(&permission_store),
-            agent_coordinator: Arc::clone(&agent_coordinator),
             check_runner: Arc::clone(&check_runner),
         });
         startup_timing.services_created_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
@@ -3232,6 +2919,7 @@ impl HarnessBroker {
             exchange_runtime: None,
             resident_workspace_baseline: None,
             reported_edits: None,
+            observed_children: Default::default(),
             resident_task_checkpoint,
             stopped_exchange: None,
             recorded_plan_approval: None,
@@ -3241,18 +2929,12 @@ impl HarnessBroker {
             pending_host_settlement: None,
             settlement_events: Vec::new(),
             agent_registry,
-            agent_exchange_catalog,
-            unprojected_child_closes: HashMap::new(),
-            agent_coordinator,
-            agent_provider_factory,
-            child_provider_by_agent: HashMap::new(),
-            child_execution_by_agent: HashMap::new(),
+            saved_agent_summary,
             mcp_notice: HashMap::new(),
             reported_skill_overrides: HashSet::new(),
             resource_selection: configuration::ResourceSelection::from(&shared.desired),
             new_session_model_verified,
             session_tools_enabled: shared.desired.session_tools.unwrap_or(true),
-            child_exchange_runtime_by_agent: HashMap::new(),
             presentation,
             prompt_admission: None,
             input_submission: None,
@@ -3299,11 +2981,6 @@ impl HarnessBroker {
 
     pub(crate) fn checks(&self) -> Arc<crate::checks::CheckSupervisor> {
         Arc::clone(&self.check_runner)
-    }
-
-    /// Share root-owned admission without requiring the active provider's broker lock.
-    pub(crate) fn agent_coordinator(&self) -> Arc<crate::agent::AgentCoordinator> {
-        self.agent_coordinator.clone()
     }
 
     /// Build the stable provider-catalog identity used outside serialized broker dispatch.
@@ -3400,14 +3077,13 @@ impl HarnessBroker {
             task_generation: Some(generation),
             permission_policy: Some(permission_policy),
             permission_required: true,
-            tool_watchdog: None,
+            tool_admission: None,
             file_permissions: None,
             submission_cancelled: Some(self.turn_cancellation.submission_flag()),
             checkpoint: self
                 .exchange_runtime
                 .as_ref()
                 .and_then(|runtime| runtime.tool_gate.clone()),
-            agent: None,
             checks: None,
             check_shell: self.session.shell,
             mode,
@@ -3819,11 +3495,6 @@ impl HarnessBroker {
                     .await
                     .and_then(|reply| encode_reply(id, reply))
             }),
-            RuntimeMethod::SessionAgentStart => Box::pin(async move {
-                self.start_agent(request.decode_params()?)
-                    .await
-                    .and_then(|reply| encode_reply(id, reply))
-            }),
             RuntimeMethod::SessionPlanEntityRename
             | RuntimeMethod::SessionPlanTestDelete
             | RuntimeMethod::SessionPlanCheckUpdate => Box::pin(async {
@@ -3951,84 +3622,12 @@ impl HarnessBroker {
             RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
                 crate::error::bail!("model jumplists require the service coordinator")
             }
-            RuntimeMethod::SessionAgentMessageSend
-            | RuntimeMethod::SessionAgentFollowup
-            | RuntimeMethod::SessionAgentInterrupt
-            | RuntimeMethod::SessionAgentInterruptAll => {
-                #[derive(Deserialize, Default)]
-                struct ChildAction {
-                    #[serde(default, deserialize_with = "parameter_hint")]
-                    target: Option<String>,
-                    #[serde(default, deserialize_with = "parameter_hint")]
-                    message: Option<String>,
-                }
-                let ChildAction { target, message } =
-                    request.decode_params::<ChildAction>().unwrap_or_default();
-                let target = || target.context("target is required");
-                let message = || message.context("message is required");
-                let operation = match method {
-                    RuntimeMethod::SessionAgentMessageSend => {
-                        crate::agent::AgentOperation::Message {
-                            target: target()?,
-                            message: message()?.into(),
-                        }
-                    }
-                    RuntimeMethod::SessionAgentFollowup => crate::agent::AgentOperation::Followup {
-                        target: target()?,
-                        message: message()?,
-                    },
-                    RuntimeMethod::SessionAgentInterrupt => {
-                        crate::agent::AgentOperation::Interrupt { target: target()? }
-                    }
-                    _ => crate::agent::AgentOperation::InterruptAll,
-                };
-                let mut event = Vec::new();
-                let result = self
-                    .handle_agent_request(
-                        crate::agent::AgentRequest {
-                            selection: None,
-                            operation_id: Uuid::new_v4().to_string(),
-                            source: crate::agent::AgentSource::User,
-                            operation,
-                        },
-                        None,
-                        &mut event,
-                    )
-                    .await?;
-                encode_reply(id, (result, event))
-            }
             RuntimeMethod::SessionAgentModelList => {
-                #[derive(Deserialize)]
-                struct AgentModels {
-                    provider: String,
-                }
-                let AgentModels { provider } = request.decode_params()?;
-                let provider = self.providers.select(&provider)?;
-                let model = self
-                    .agent_provider_factory
-                    .catalog(
-                        provider,
-                        self.provider_request(
-                            ProviderInput::from_user_text(String::new()),
-                            PromptMode::Chat,
-                        )?,
-                    )
-                    .await?;
-                encode_reply(id, (model, Vec::new()))
+                crate::error::bail!("model discovery requires the shared provider catalog")
             }
-            RuntimeMethod::AgentProfileGet => encode_reply(
-                id,
-                (self.agent_provider_factory.profiles.snapshot()?, Vec::new()),
-            ),
-            RuntimeMethod::AgentProfileSave => encode_reply(
-                id,
-                (
-                    self.agent_provider_factory
-                        .profiles
-                        .save(request.decode_params()?)?,
-                    Vec::new(),
-                ),
-            ),
+            RuntimeMethod::AgentProfileGet | RuntimeMethod::AgentProfileSave => {
+                crate::error::bail!("Native agent preferences require the shared provider catalog")
+            }
             RuntimeMethod::PermissionsDocumentOpen
             | RuntimeMethod::PermissionsDocumentSave
             | RuntimeMethod::SessionDelete
@@ -4210,32 +3809,6 @@ impl HarnessBroker {
         })
     }
 
-    /// Keep managed children under the active Plan task's access roots without adopting other task prompts.
-    fn child_access_mode(&self) -> Result<PromptMode> {
-        match self.task_prompt_mode()? {
-            mode @ (PromptMode::Plan | PromptMode::PlanDiscussion) => Ok(mode),
-            _ => Ok(PromptMode::Chat),
-        }
-    }
-
-    /// Prepare one built-in prompt from the broker's current task authority.
-    fn prepare_builtin_assignment(
-        &self,
-        id: Option<crate::agent::BuiltinAgentId>,
-    ) -> Result<Option<crate::agent::BuiltinAssignment>> {
-        let Some(id) = id else {
-            return Ok(None);
-        };
-        let task = self.task_controller.current()?;
-        let context = crate::agent::AgentContext {
-            workspace: Path::new(&self.session.workspace),
-            parent_task: task.as_ref().map(crate::task::Task::lifecycle),
-            plan_files: &self.plan_file,
-            read_access: self.session.access.read_access,
-        };
-        crate::agent::BuiltinAssignment::prepare(id, &context, task.as_ref()).map(Some)
-    }
-
     fn current_execution(&self) -> Result<Option<PlanExecutionRecord>> {
         Ok(self.capture_execution()?.map(|capture| capture.record))
     }
@@ -4284,1694 +3857,6 @@ impl HarnessBroker {
             .clone()
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| Uuid::new_v4().to_string())
-    }
-
-    async fn start_agent(
-        &mut self,
-        StartAgent {
-            operation_id,
-            spawn,
-        }: StartAgent,
-    ) -> Result<(AgentReply, Vec<SessionEvent>)> {
-        let operation_id = operation_id
-            .or_else(|| self.active_operation_id.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let request = crate::agent::AgentRequest {
-            selection: None,
-            operation_id,
-            source: crate::agent::AgentSource::User,
-            operation: crate::agent::AgentOperation::Spawn(spawn),
-        };
-        let mut event = Vec::new();
-        let result = self.handle_agent_request(request, None, &mut event).await?;
-        Ok((result, event))
-    }
-
-    /// A live send cannot bypass a queued assignment or an earlier undelivered message.
-    fn managed_message_target(
-        &self,
-        agent_id: &str,
-        receipt: &crate::agent::AgentMessage,
-    ) -> Option<&Arc<crate::provider::session_execution::SessionExecutionRegistry>> {
-        let registry = self.child_execution_by_agent.get(agent_id)?;
-        if receipt.task_id.as_ref()? != &self.agent_coordinator.active_task_id(agent_id)? {
-            return None;
-        }
-        if let Some(runtime) = self.child_exchange_runtime_by_agent.get(agent_id) {
-            let id = crate::agent::AgentMessage::pending_id(agent_id, &receipt.id);
-            if !runtime.pending.first_managed_message_is(&id) {
-                return None;
-            }
-        }
-        Some(registry)
-    }
-
-    /// Resolve one provider attempt identically for the editor and the parent tool.
-    fn settle_managed_message(
-        &mut self,
-        agent_id: &str,
-        mut receipt: crate::agent::AgentMessage,
-        attempt: Option<Result<()>>,
-    ) -> Result<AgentReply> {
-        use crate::agent::MessageOutcome;
-        use crate::provider::ProviderError;
-
-        let outcome = match attempt {
-            None => MessageOutcome::Pending,
-            Some(Ok(())) => MessageOutcome::Steered,
-            Some(Err(error)) => match error.kind() {
-                crate::error::HarnessError::ProviderError(provider_error) => {
-                    match provider_error.as_ref() {
-                        ProviderError::PreparationFailed(_)
-                        | ProviderError::NotConsumed
-                        | ProviderError::Unsupported(_) => MessageOutcome::Pending,
-                        ProviderError::Failure { failure, .. }
-                            if failure.disposition()
-                                == forge_provider_api::FailureDisposition::Unchanged =>
-                        {
-                            MessageOutcome::Pending
-                        }
-                        _ => MessageOutcome::Unconfirmed,
-                    }
-                }
-                _ => MessageOutcome::Unconfirmed,
-            },
-        };
-        if receipt.outcome != outcome
-            && let Err(error) = self
-                .store
-                .settle_managed_message(agent_id, &receipt, outcome)
-        {
-            self.publish_managed_message(agent_id, receipt);
-            return Err(error.context(format!("could not save child message outcome {outcome:?}")));
-        }
-        receipt.outcome = outcome;
-        let reply = AgentReply::Message(receipt.clone());
-        if outcome == MessageOutcome::Steered {
-            receipt.delivery = crate::agent::MessageDelivery::Steered;
-        }
-        self.publish_managed_message(agent_id, receipt);
-        Ok(reply)
-    }
-
-    /// Publish the message's current delivery display after its queue write commits.
-    fn publish_managed_message(&mut self, agent_id: &str, message: crate::agent::AgentMessage) {
-        if let Some(agent) = self.agent_registry.get_mut(agent_id) {
-            agent.inbox.push(message.clone());
-        }
-        self.agent_coordinator.append_message(agent_id, message);
-    }
-
-    async fn handle_agent_request(
-        &mut self,
-        request: crate::agent::AgentRequest,
-        parent: Option<&mut Exchange>,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<AgentReply> {
-        use crate::agent::{AgentOperation, AgentSource};
-        crate::error::ensure!(
-            request.source != AgentSource::Model || self.agent_coordinator.enabled(),
-            "model-facing subagent tools are disabled"
-        );
-        if let Some(task) = self
-            .store
-            .find_agent_task_operation(&self.session.id, &request.operation_id)?
-        {
-            let agent = self.agent_coordinator.resolve(&task.agent_id)?;
-            let same_work = match &request.operation {
-                AgentOperation::Spawn(spawn) => {
-                    spawn.matches_admission(&agent, &task)
-                        && request.selection.as_ref().is_none_or(|prompt| {
-                            agent
-                                .selection
-                                .as_ref()
-                                .is_some_and(|selection| prompt.matches(selection))
-                        })
-                }
-                AgentOperation::Followup { target, message } => {
-                    task.ordinal > 1
-                        && task.message == *message
-                        && self.agent_coordinator.resolve(target)?.id == agent.id
-                        && match &request.selection {
-                            Some(prompt) => self
-                                .store
-                                .managed_assignment_selection(&agent.id, &task.id)?
-                                .is_some_and(|selection| prompt.matches(&selection)),
-                            None => true,
-                        }
-                }
-                _ => false,
-            };
-            crate::error::ensure!(
-                same_work
-                    && task.source == request.source
-                    && parent
-                        .as_deref()
-                        .is_none_or(|parent| task.parent_exchange_id == parent.id),
-                "operation identity was reused for different child work"
-            );
-            return Ok(AgentReply::Admitted {
-                agent: Box::new(agent.clone()),
-                task: Box::new(task.clone()),
-                admission: AdmissionSource::Replay { replayed: true },
-            });
-        }
-        enum ChildWork<'request> {
-            Spawn(&'request crate::agent::SpawnAgentRequest),
-            Followup {
-                target: &'request str,
-                message: &'request str,
-            },
-        }
-        let work = match &request.operation {
-            AgentOperation::Activity { target, limit } => {
-                let limit = limit.unwrap_or(5);
-                let (agent, task) = self.agent_coordinator.inspection(target)?;
-                let saved;
-                let exchange = if let Some(runtime) = self
-                    .child_exchange_runtime_by_agent
-                    .get(&agent.id)
-                    .filter(|runtime| runtime.exchange.id == task.id)
-                {
-                    &runtime.exchange
-                } else {
-                    saved = self
-                        .store
-                        .load_exchange_metadata(&task.id)?
-                        .context("child activity exchange missing")?;
-                    &saved
-                };
-                let awaiting_approval =
-                    self.permission_coordinator
-                        .pending_list()?
-                        .iter()
-                        .any(|approval| {
-                            approval.execution_owner.as_ref().is_some_and(|owner| {
-                                self.matches_managed_execution(&agent.id, owner)
-                            })
-                        });
-                let result = AgentReply::Activity(Box::new(crate::agent::AgentActivity::capture(
-                    &agent,
-                    &task,
-                    exchange,
-                    limit,
-                    self.clock.now_ms(),
-                    awaiting_approval,
-                )?));
-                return Ok(result);
-            }
-            AgentOperation::ToolOutput {
-                call_ref,
-                offset,
-                limit,
-            } => {
-                return self.read_resident_agent_tool_output(call_ref, *offset, *limit);
-            }
-            AgentOperation::List { prefix } => return self.list_managed_agents(prefix.as_deref()),
-            AgentOperation::Message { target, message } => {
-                crate::error::ensure!(
-                    !message.trim().is_empty(),
-                    "informational message must contain nonempty text"
-                );
-                let (agent_id, task_id) = self.agent_coordinator.inbox_owner(target)?;
-                let (receipt, inserted) = self.store.append_agent_message(
-                    &self.session.id,
-                    &agent_id,
-                    request.operation_id,
-                    Arc::clone(message),
-                    task_id,
-                    self.clock.now_ms(),
-                )?;
-                if !inserted {
-                    return Ok(AgentReply::Message(receipt));
-                }
-                if let Some(registry) = self.managed_message_target(&agent_id, &receipt) {
-                    let owner = crate::provider::ThreadOwner::root(&agent_id);
-                    let result = match registry.owner(owner).await {
-                        Ok(engine) => engine
-                            .steer_current(crate::provider::SteeringInput::AgentMessage(
-                                receipt.provider_message(),
-                            ))
-                            .await
-                            .map_err(crate::error::HarnessError::from),
-                        Err(error) => Err(error.into()),
-                    };
-                    return self.settle_managed_message(&agent_id, receipt, Some(result));
-                }
-                return self.settle_managed_message(&agent_id, receipt, None);
-            }
-            AgentOperation::Interrupt { target } => {
-                self.interrupt_managed_agent(target, request.source, event)
-                    .await?;
-                return Ok(AgentReply::Interrupting {
-                    target: Some(target.clone()),
-                });
-            }
-            AgentOperation::InterruptAll => {
-                let targets = self
-                    .agent_coordinator
-                    .snapshot(None)
-                    .into_iter()
-                    .map(|(agent, _)| agent.id)
-                    .collect::<Vec<_>>();
-                self.interrupt_managed_agents(&targets, request.source, event)
-                    .await?;
-                return Ok(AgentReply::Interrupting { target: None });
-            }
-            AgentOperation::Spawn(spawn) => ChildWork::Spawn(spawn),
-            AgentOperation::Followup { target, message } => ChildWork::Followup { target, message },
-        };
-        let builtin = match &work {
-            ChildWork::Spawn(spawn) => spawn.profile.as_deref().and_then(crate::agent::builtin_id),
-            ChildWork::Followup { target, .. } => self
-                .agent_coordinator
-                .resolve(target)?
-                .selection
-                .as_ref()
-                .and_then(|selection| selection.builtin),
-        };
-        let builtin_assignment = self.prepare_builtin_assignment(builtin)?;
-        let mut detached_parent;
-        let (admitted_parent, owns_admission) = if let Some(parent) = parent {
-            (parent, false)
-        } else {
-            // History lists this host-made exchange, the `/undo` picker included, so its prompt
-            // names the child work the user asked for.
-            let admission_prompt = match &work {
-                ChildWork::Spawn(spawn) => format!("Child agent started: {}", spawn.text),
-                ChildWork::Followup { target, message } => format!(
-                    "Follow-up to child {}: {message}",
-                    self.agent_coordinator
-                        .resolve(target)
-                        .map_or_else(|_| (*target).to_owned(), |agent| agent.label().to_owned())
-                ),
-            };
-            detached_parent = Exchange::agent_admission(
-                &self.session.id,
-                0,
-                admission_prompt,
-                self.clock.now_ms(),
-            );
-            (&mut detached_parent, true)
-        };
-        let admission = match work {
-            ChildWork::Spawn(spawn) => {
-                let root = self.spawn_request()?;
-                let preparation = self.capture_agent_start(&root, spawn, &admitted_parent.id)?;
-                let prepared = Box::pin(preparation.prepare(
-                    &self.agent_provider_factory,
-                    root,
-                    &self.provider,
-                    request.selection.as_ref(),
-                ))
-                .await?;
-                crate::error::ensure!(
-                    request.source != AgentSource::Model || self.agent_coordinator.enabled(),
-                    "model-facing subagent tools are disabled"
-                );
-                self.validate_spawn_access(spawn, &prepared.selection)?;
-                self.agent_coordinator.reserve_spawn(
-                    &request,
-                    spawn,
-                    prepared,
-                    &admitted_parent.id,
-                    self.clock.now_ms(),
-                )?
-            }
-            ChildWork::Followup { target, message } => {
-                let agent = self.agent_coordinator.resolve(target)?;
-                self.agent_provider_factory
-                    .profiles
-                    .require_enabled(&agent.definition)?;
-                let selection = if request.selection.is_some() {
-                    let root = self.provider_request(
-                        ProviderInput::from_user_text(String::new()),
-                        PromptMode::Chat,
-                    )?;
-                    Some(
-                        self.agent_provider_factory
-                            .resolve_prompt_selection(
-                                root,
-                                agent
-                                    .selection
-                                    .context("managed child has no model settings")?,
-                                request.selection.as_ref(),
-                            )
-                            .await?,
-                    )
-                } else {
-                    None
-                };
-                self.agent_coordinator.reserve_followup_with_selection(
-                    &request,
-                    target,
-                    message,
-                    &admitted_parent.id,
-                    self.clock.now_ms(),
-                    selection,
-                )?
-            }
-        }
-        .with_builtin_assignment(builtin_assignment);
-        let admit = if owns_admission {
-            SqliteStore::admit_manual_agent_task
-        } else {
-            SqliteStore::admit_agent_with_history
-        };
-        let (admission, launch) =
-            match self.commit_agent_reservation(admitted_parent, admission, admit)? {
-                crate::agent::AgentCommit::Admitted(work) => (work, true),
-                crate::agent::AgentCommit::Existing(work) => (work, false),
-            };
-        self.agent_registry.insert(admission.agent.clone());
-        let warning = if matches!(request.operation, AgentOperation::Spawn(_)) {
-            self.agent_provider_factory.profiles.snapshot()?.error
-        } else {
-            None
-        };
-        let result = AgentReply::Admitted {
-            agent: Box::new(admission.agent.clone()),
-            task: Box::new(admission.task.clone()),
-            admission: AdmissionSource::New { warning },
-        };
-        if owns_admission {
-            let patch = self.refresh_indexed_exchange(&admission.task.parent_exchange_id)?;
-            let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
-            event.extend(delivery.deliver().await?);
-        }
-        if launch && admission.launch {
-            self.launch_managed_agent(admission, event).await?;
-        }
-        self.publish_agent_state(event).await?;
-        Ok(result)
-    }
-
-    pub(crate) fn commit_agent_reservation(
-        &mut self,
-        parent: &mut Exchange,
-        admission: crate::agent::AgentAdmission,
-        admit: fn(
-            &mut SqliteStore,
-            &Agent,
-            &crate::agent::AgentTask,
-            &Exchange,
-            Option<&crate::agent::ManagedSpawnHistory>,
-        ) -> Result<crate::agent::AgentTask>,
-    ) -> Result<crate::agent::AgentCommit> {
-        let mut reserved = Some(admission);
-        let result = (|| {
-            let admission = reserved.as_ref().expect("child reservation");
-            let task = admit(
-                &mut self.store,
-                &admission.agent,
-                &admission.task,
-                parent,
-                admission.history.as_deref(),
-            )?;
-            parent.id.clone_from(&task.parent_exchange_id);
-            parent.commit_agent_task(&task, |_| {
-                reserved
-                    .take()
-                    .expect("child reservation")
-                    .commit(task.clone())
-            })
-        })();
-        if let Ok(crate::agent::AgentCommit::Admitted(work)) = &result {
-            self.agent_exchange_catalog.admit(&work.task);
-        }
-        match (result, reserved) {
-            (Err(error), Some(admission)) => Err(match admission.cancel() {
-                Ok(()) => error,
-                Err(cancel) => error.with_secondary(cancel.context("release child reservation")),
-            }),
-            (result, _) => result,
-        }
-    }
-
-    async fn publish_agent_state(&mut self, event: &mut Vec<SessionEvent>) -> Result<()> {
-        let effects = self.prepare_agent_state()?;
-        event.extend(self.prepare_provider_delivery(effects)?.deliver().await?);
-        Ok(())
-    }
-
-    /// Stage the agent snapshot and timeline in their original delivery order.
-    ///
-    /// The snapshot reads current state, so it also carries every change a child backlog applied
-    /// while its publication was deferred.
-    fn prepare_agent_state(&mut self) -> Result<AppliedProviderEvent> {
-        self.prepare_resident_agent_state(None)
-    }
-
-    fn prepare_resident_agent_state(
-        &mut self,
-        parent: Option<&Exchange>,
-    ) -> Result<AppliedProviderEvent> {
-        let presentation = Arc::clone(&self.presentation);
-        let mut presentation = presentation
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-        let (snapshot, patch) = self.project_resident_agent_state(&mut presentation, parent)?;
-        Ok(AppliedProviderEvent::Effects(vec![
-            AppliedProviderEvent::Update(SessionUpdate::Agent { snapshot }),
-            AppliedProviderEvent::Timeline(patch),
-        ]))
-    }
-
-    fn project_resident_agent_state(
-        &mut self,
-        presentation: &mut SessionPresentation,
-        parent: Option<&Exchange>,
-    ) -> Result<(AgentSnapshot, TimelinePatch)> {
-        self.agent_coordinator.take_deferred_agent_publication();
-        let snapshot = self.observer.agent_snapshot(self)?;
-        let mut updates = self
-            .unprojected_child_closes
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut queued = HashSet::new();
-        for (run, task) in self.agent_coordinator.snapshot(None) {
-            if let Some(runtime) = self.child_exchange_runtime_by_agent.get(&run.id) {
-                updates.push(runtime.exchange.clone());
-            }
-            for task in task
-                .into_iter()
-                .chain(self.agent_coordinator.queued_followups(&run.id))
-            {
-                if task.state == ExchangeState::Queued && queued.insert(task.id.clone()) {
-                    updates.push(Self::queued_child_exchange(&task));
-                }
-            }
-        }
-        let status = self
-            .live_interaction_status(parent.or_else(|| presentation.latest_resident_exchange()))?;
-        let patch = presentation.reconcile_managed_agents(
-            snapshot.run.clone(),
-            updates,
-            parent,
-            status,
-            self.observer.status_thoughts.load(Ordering::Relaxed),
-        )?;
-        self.unprojected_child_closes.retain(|id, _| {
-            !presentation
-                .resident_exchange(id)
-                .is_some_and(Exchange::is_finished)
-        });
-        Ok((snapshot, patch))
-    }
-
-    async fn cancel_agent_approvals(
-        &mut self,
-        owner: &crate::provider::ThreadOwner,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        let cancelled = self
-            .permission_coordinator
-            .cancel_owner_approvals(&self.managed_execution_owner(owner), None)
-            .await?;
-        for approval in cancelled {
-            if let Some(update) = self.commit_managed_approval_cancellation(owner, approval)? {
-                self.emit_session_update(update, event).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Persist and publish the cancellation under the child invocation that requested approval.
-    fn commit_managed_approval_cancellation(
-        &mut self,
-        owner: &crate::provider::ThreadOwner,
-        receipt: CancelledApproval,
-    ) -> Result<Option<SessionUpdate>> {
-        let CancelledApproval { view, scope, event } = receipt;
-        let execution_owner = view
-            .execution_owner
-            .clone()
-            .context("approval lost original owner")?;
-        crate::error::ensure!(
-            execution_owner == self.managed_execution_owner(owner),
-            "approval cancellation crosses managed child ownership"
-        );
-        let now_ms = self.clock.now_ms();
-
-        let update = { event };
-        if let Some(runtime) = self
-            .child_exchange_runtime_by_agent
-            .get_mut(owner.agent_id().as_str())
-        {
-            {
-                if let Some(scope) = scope.as_ref()
-                    && scope
-                        .invocation()
-                        .is_some_and(|scope| scope.exchange_id.as_str() == runtime.exchange.id)
-                {
-                    crate::error::ensure!(
-                        scope.owner() == execution_owner,
-                        "approval cancellation crosses original execution scope"
-                    );
-                    let committed = runtime.exchange.commit_approval_observation(
-                        scope,
-                        &update,
-                        now_ms,
-                        |exchange, previous| {
-                            self.store
-                                .save_approval_observation(exchange, &update, previous)
-                        },
-                    )?;
-                    if committed.is_none() {
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-        Ok(Some(SessionUpdate::Approval {
-            execution_kind: crate::provider::ApprovalExecutionKind::Managed,
-            execution_owner,
-            update: Box::new(update),
-        }))
-    }
-
-    async fn interrupt_managed_agent(
-        &mut self,
-        target: &str,
-        source: crate::agent::AgentSource,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        self.interrupt_managed_agents(&[target.to_owned()], source, event)
-            .await
-    }
-
-    /// Interrupt every target before retrying any retained process cleanup.
-    ///
-    /// Each target is flagged first, so one child whose cleanup retry fails cannot leave a later
-    /// child running under a cancel that already reported failure. Every failure is reported
-    /// together after all targets were attempted, and the agent snapshot is published either way.
-    async fn interrupt_managed_agents(
-        &mut self,
-        targets: &[String],
-        source: crate::agent::AgentSource,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        let mut failures = Vec::new();
-        let mut flagged = Vec::new();
-        for target in targets {
-            match self
-                .flag_managed_agent_interrupt(target, source, event)
-                .await
-            {
-                Ok(agent) => flagged.push(agent),
-                Err(error) => failures.push(error.context(format!("interrupt child {target}"))),
-            }
-        }
-        for agent in flagged {
-            let agent_id = agent.id.clone();
-            if let Err(error) = self.retry_managed_agent_cleanup(agent).await {
-                failures.push(error.context(format!("collect child {agent_id}")));
-            }
-        }
-        if let Err(error) = self.publish_agent_state(event).await {
-            failures.push(error.context("publish child state after interruption"));
-        }
-        aggregate_failures(failures)
-    }
-
-    /// Cancel one child's queued work and approvals, then persist each cancelled task.
-    async fn flag_managed_agent_interrupt(
-        &mut self,
-        target: &str,
-        source: crate::agent::AgentSource,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<Agent> {
-        let agent = self.agent_coordinator.resolve(target)?;
-        let owner = crate::provider::ThreadOwner::new(
-            (self.session.id.clone()).into(),
-            crate::provider::AgentId::new(agent.id.clone())?,
-        )
-        .expect("registered session and agent identities are nonempty");
-        let cancelled = self.agent_coordinator.interrupt(target, source)?;
-        if source == crate::agent::AgentSource::User {
-            self.owner_mark_child_stopped(&agent.id)?;
-        }
-        self.cancel_agent_approvals(&owner, event).await?;
-        for task in cancelled {
-            self.persist_queued_cancellation(
-                &agent,
-                task,
-                QueuedTaskCancellation::Interrupted { by: source },
-            )?;
-        }
-        Ok(agent)
-    }
-
-    /// Build the terminal record of an admitted task that never dispatched.
-    fn cancelled_queued_task(
-        &self,
-        mut task: crate::agent::AgentTask,
-        cancellation: QueuedTaskCancellation,
-    ) -> Result<(crate::agent::AgentTask, Exchange)> {
-        crate::error::ensure!(
-            task.state == ExchangeState::Queued,
-            "child cancellation must name queued work"
-        );
-        let now_ms = self.clock.now_ms();
-        task.state = ExchangeState::Cancelled;
-        task.completed_at_ms = Some(now_ms);
-        match cancellation {
-            QueuedTaskCancellation::Interrupted { by } => {
-                task.error = Some(by.cancellation_reason().to_owned());
-                task.cancelled_by = Some(by);
-            }
-            QueuedTaskCancellation::PrerequisiteStopped { stopped_task_id } => {
-                task.error = Some(format!(
-                    "Cancelled before dispatch because prerequisite task {stopped_task_id} stopped"
-                ));
-                // The stopped task's report accounts for follow-ups cancelled before dispatch.
-                task.parent_reported = true;
-            }
-        }
-        let mut exchange = Self::child_assignment_exchange(&task);
-        exchange.finish(crate::exchange::ExchangeOutcome::Cancelled, now_ms)?;
-        Ok((task, exchange))
-    }
-
-    /// Create the local record for the assignment the coordinator already owns.
-    fn child_assignment_exchange(task: &crate::agent::AgentTask) -> Exchange {
-        let mut exchange = Exchange::agent_admission(
-            &task.agent_id,
-            task.ordinal,
-            task.message.clone(),
-            task.created_at_ms,
-        );
-        exchange.id.clone_from(&task.id);
-        exchange
-    }
-
-    /// Reconstruct the already committed opening of a queued child from its assignment.
-    fn queued_child_exchange(task: &crate::agent::AgentTask) -> Exchange {
-        Exchange::retained_root(
-            task.id.clone(),
-            task.agent_id.clone(),
-            task.ordinal,
-            task.message.clone(),
-            crate::exchange::ExchangeOpening::user_text(task.message.clone()),
-            ExchangeState::Queued,
-            task.created_at_ms,
-        )
-        .expect("queued child has an admitted opening")
-    }
-
-    /// Persist and retain the cancellation of one admitted task that never dispatched.
-    fn persist_queued_cancellation(
-        &mut self,
-        agent: &Agent,
-        task: crate::agent::AgentTask,
-        cancellation: QueuedTaskCancellation,
-    ) -> Result<()> {
-        let (task, exchange) = self.cancelled_queued_task(task, cancellation)?;
-        let parent = {
-            let presentation = self
-                .presentation
-                .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-            Self::resident_assignment_parent(
-                &presentation,
-                self.stopped_exchange.as_deref(),
-                &task.parent_exchange_id,
-            )
-        };
-        let parents = parent
-            .into_iter()
-            .map(|parent| (task.parent_exchange_id.clone(), parent))
-            .collect();
-        self.store
-            .complete_managed_agent_tasks(agent, &[(&task, &exchange)], &[], &parents)?;
-        self.agent_exchange_catalog.retain(&exchange);
-        self.unprojected_child_closes
-            .insert(exchange.id.clone(), exchange);
-        self.agent_coordinator.defer_agent_publication();
-        self.agent_coordinator.retain(agent.clone(), task)
-    }
-
-    fn resident_assignment_parent(
-        presentation: &SessionPresentation,
-        stopped: Option<&Exchange>,
-        id: &str,
-    ) -> Option<crate::storage::ResidentAssignmentParent> {
-        let exchange = stopped
-            .filter(|exchange| exchange.id == id)
-            .or_else(|| presentation.resident_exchange(id))?;
-        Some(crate::storage::ResidentAssignmentParent {
-            stopped: exchange.cancellation_requested,
-            finished: exchange.is_finished(),
-        })
-    }
-
-    /// Retry a flagged child's scoped native termination and release its execution on success.
-    async fn retry_managed_agent_cleanup(&mut self, agent: Agent) -> Result<()> {
-        let owner = crate::provider::ThreadOwner::new(
-            (self.session.id.clone()).into(),
-            crate::provider::AgentId::new(agent.id.clone())?,
-        )
-        .expect("registered session and agent identities are nonempty");
-        if let Some(task) = self.agent_coordinator.cleanup_task(&agent.id) {
-            let provider = self
-                .child_provider_by_agent
-                .get(&agent.id)
-                .cloned()
-                .context("child cleanup obligation has no retained provider adapter")?;
-            let execution_owner = self.managed_execution_owner(&owner);
-            let registry = self.child_execution_by_agent.get(&agent.id).cloned();
-            let termination = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                match registry {
-                    Some(registry) => registry.terminate_confirmed(&execution_owner).await,
-                    None => {
-                        provider.session_terminate_owner(&execution_owner).await?;
-                        Ok(None)
-                    }
-                }
-            })
-            .await
-            .context("child termination retry exceeded 30 seconds")??;
-            let shutdown =
-                tokio::time::timeout(std::time::Duration::from_secs(30), provider.shutdown())
-                    .await
-                    .map_err(|error| {
-                        crate::HarnessError::from(error)
-                            .context("child adapter shutdown retry exceeded 30 seconds")
-                    })
-                    .and_then(|result| result.map_err(Into::into));
-            shutdown?;
-            self.release_child_cleanup(agent, task)?;
-            if let Some(diagnostic) = termination {
-                return Err(diagnostic.into());
-            }
-        }
-        Ok(())
-    }
-
-    async fn launch_managed_agent(
-        &mut self,
-        admission: crate::agent::AgentWork,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        if let Some((owner, task_id, error)) = self.begin_managed_agent(admission)? {
-            self.complete_managed_agent(owner, task_id, Err(error), Vec::new(), None, event)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Transfer admitted child work to its owned runtime without awaiting it.
-    fn begin_managed_agent(
-        &mut self,
-        mut admission: crate::agent::AgentWork,
-    ) -> Result<
-        Option<(
-            crate::provider::ThreadOwner,
-            String,
-            crate::error::HarnessError,
-        )>,
-    > {
-        let owner = admission.owner().clone();
-        crate::error::ensure!(
-            *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str()),
-            "child execution belongs to another session"
-        );
-        let mut child_lease = false;
-        let prepared = (|| -> Result<_> {
-            let builtin_prompt = self
-                .agent_coordinator
-                .take_builtin_assignment(&admission.task.id)?
-                .map(|assignment| -> Result<String> {
-                    assignment.validate(self.task_controller.current()?.as_ref())?;
-                    Ok(assignment.into_prompt())
-                })
-                .transpose()?;
-            crate::error::ensure!(
-                builtin_prompt.is_some()
-                    == admission
-                        .agent
-                        .selection
-                        .as_ref()
-                        .is_some_and(|selection| selection.builtin.is_some()),
-                "built-in child prompt does not match its admitted profile"
-            );
-            let mut task = forge_provider_api::forge::AgentTask {
-                task_id: admission.task.id.clone(),
-                sent_at_ms: Some(admission.task.created_at_ms),
-                from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
-                text: admission.task.message.clone(),
-                builtin_prompt,
-                messages: Vec::new(),
-            };
-            let child = self
-                .store
-                .acquire_session_lease(&admission.agent.id, &self.client_id)?;
-            child_lease = true;
-            let pending = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?
-                .attach_pending(&child.id, Arc::new(tokio::sync::Notify::new()))?;
-            let mut pending_message_ids = Vec::new();
-            for queued in pending.snapshot() {
-                if let crate::storage::pending_messages::PendingPayload::ManagedMessage(message) =
-                    queued.decode()?
-                {
-                    if let Some(id) = &message.task_id
-                        && self
-                            .agent_coordinator
-                            .task_handle(id)
-                            .is_some_and(|task| task.ordinal > admission.task.ordinal)
-                    {
-                        break;
-                    }
-                    pending_message_ids.push(queued.id.clone());
-                    task.messages.push(message);
-                }
-            }
-            let offered: HashSet<_> = pending_message_ids.iter().collect();
-            for incoming in &mut admission.agent.inbox {
-                let pending_id = crate::agent::AgentMessage::pending_id(&child.id, &incoming.id);
-                if offered.contains(&pending_id) {
-                    incoming.delivery = crate::agent::MessageDelivery::Attached;
-                    incoming.attached_task_id = Some(admission.task.id.clone());
-                }
-            }
-            let mut request = self.agent_provider_factory.request(
-                &self.provider_request(
-                    ProviderInput::from_user_text(String::new()),
-                    self.child_access_mode()?,
-                )?,
-                &admission,
-                task,
-            )?;
-            request.pending_message_ids = pending_message_ids;
-
-            {
-                crate::error::ensure!(
-                    admission
-                        .agent
-                        .selection
-                        .as_ref()
-                        .is_some_and(|selection| { selection.provider.as_str() == child.provider }),
-                    "managed child provider selection differs from its session"
-                );
-                request.execution_owner = Some(self.managed_execution_owner(&owner));
-                request.harness_session_id = child.id;
-                if let Some(handoff) = self
-                    .store
-                    .pending_managed_handoff(&request.harness_session_id)?
-                {
-                    let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
-                    context.handoff = Some(Arc::new(handoff));
-                    request.control_context = Some(context);
-                }
-                request.workspace = child.workspace;
-                if let Some(selection) = self
-                    .store
-                    .managed_assignment_selection(&request.harness_session_id, &admission.task.id)?
-                {
-                    request.model = selection.model;
-                    request.effort = selection.reasoning_effort;
-                    request.context_window = selection.context_window;
-                    request.service_tier = selection.service_tier;
-                } else {
-                    request.model = child.model;
-                    request.effort = child.effort;
-                    request.context_window = child.context_window;
-                    request.service_tier = child.service_tier;
-                }
-                request.provider_session_id = child
-                    .provider_session_id
-                    .map(TryInto::try_into)
-                    .transpose()?;
-            }
-            let provider = self.agent_provider_factory.build(
-                admission
-                    .agent
-                    .selection
-                    .as_ref()
-                    .context("child selection missing")?
-                    .provider
-                    .clone(),
-            )?;
-            let cancellation = self
-                .agent_coordinator
-                .cancellation(&admission.agent.id, &admission.task.id)?;
-            let tool_timeout = crate::settings::SettingsStore::read_only(&self.data_root)?
-                .get(
-                    &self.session.workspace,
-                    &self.session.id,
-                    &self.session.provider,
-                )?
-                .desired
-                .tool_timeout
-                .unwrap_or(self.session.tool_timeout);
-            let lsp_lease = if self.lsp.enabled(&self.session.id) {
-                let policy = self
-                    .permission_store
-                    .read()
-                    .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
-                    .compiled()
-                    .clone();
-                let (scope, lease) = self.lsp.scope(
-                    self.session.id.clone(),
-                    admission.task.id.clone(),
-                    self.data_root.clone(),
-                    PathBuf::from(&self.session.workspace),
-                    policy,
-                    cancellation.clone(),
-                );
-                let context = request.control_context.get_or_insert_with(|| {
-                    crate::tools::ControlTurnContext::inactive(PromptMode::Chat)
-                });
-                context.lsp = Some(scope);
-                context.workspace_root = Some(PathBuf::from(&self.session.workspace));
-                Some(lease)
-            } else {
-                None
-            };
-            {
-                admission.agent.updated_at_ms = self.clock.now_ms();
-            }
-            self.store
-                .start_managed_task(&admission.agent, &admission.task.id)?;
-            {
-                let mut exchange = Self::child_assignment_exchange(&admission.task);
-                exchange.resume(self.clock.now_ms())?;
-                admission.task.state = ExchangeState::Running;
-                self.child_exchange_runtime_by_agent.insert(
-                    admission.agent.id.clone(),
-                    ChildExchangeRuntime {
-                        exchange,
-                        identity_source: None,
-                        pending,
-                        pending_offer: None,
-                        background_settled: None,
-                    },
-                );
-            }
-            self.agent_registry.insert(admission.agent.clone());
-            self.agent_coordinator
-                .retain(admission.agent.clone(), admission.task.clone())?;
-            self.child_provider_by_agent
-                .insert(admission.agent.id.clone(), provider.clone());
-            let execution_registry = Arc::new(
-                crate::provider::session_execution::SessionExecutionRegistry::new(
-                    provider.clone(),
-                    self.trace.clone(),
-                ),
-            );
-            self.child_execution_by_agent
-                .insert(admission.agent.id.clone(), execution_registry.clone());
-            Ok(crate::agent::AgentRuntime {
-                assignment_owner: owner.clone(),
-                execution_registry,
-                provider,
-                tool_timeout,
-                trace: self.trace.clone(),
-                submission_store: self.submission_store.clone(),
-                permission: self.permission_coordinator.clone(),
-                request,
-                task_id: admission.task_id().to_string(),
-                cancellation,
-                coordinator: self.agent_coordinator.clone(),
-                sender: self.agent_coordinator.sender(),
-                lsp_lease,
-            })
-        })();
-        match prepared {
-            Ok(runtime) => {
-                let sender = self.agent_coordinator.sender();
-                let task_id = admission.task.id;
-                tokio::spawn(async move {
-                    // The runtime reports its own completion, collecting any provider it
-                    // started. It fails only before acquiring resources or when that report
-                    // cannot be delivered, so this fallback carries no cleanup obligation.
-                    if let Err(error) = runtime.run().await {
-                        let _ = sender
-                            .send(crate::agent::AgentCommand::Completed {
-                                owner,
-                                task_id,
-                                output: Box::new(Err(error)),
-                                host_file_changes: Vec::new(),
-                                cleanup_error: None,
-                            })
-                            .await;
-                    }
-                });
-            }
-            Err(error) => {
-                if child_lease {
-                    self.store
-                        .release_session_lease(&admission.agent.id, &self.client_id)?;
-                }
-                return Ok(Some((owner, admission.task.id, error)));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Resolve provider ownership while keeping the assigning coordinator's agent ID.
-    fn managed_execution_owner(
-        &self,
-        assignment: &crate::provider::ThreadOwner,
-    ) -> crate::provider::ThreadOwner {
-        crate::provider::ThreadOwner::root(assignment.agent_id().as_str())
-    }
-
-    fn matches_managed_execution(
-        &self,
-        agent_id: &str,
-        owner: &crate::provider::ThreadOwner,
-    ) -> bool {
-        *owner == crate::provider::ThreadOwner::root(agent_id)
-    }
-
-    /// Settle one queued child command, returning `false` once the idle lane is empty.
-    ///
-    /// The broker lock can be released between calls, so a caller that drains command by command
-    /// never holds it across more than one command's provider work. When the lane is empty and no
-    /// root turn is active, this call launches the queued children that capacity admits before
-    /// returning `false`.
-    pub(crate) async fn drain_next_agent_command(
-        &mut self,
-        parent: Option<&mut Exchange>,
-        event: &mut Vec<SessionEvent>,
-    ) -> bool {
-        let Some(command) = self.agent_coordinator.try_receive_idle() else {
-            // A drained child backlog publishes the agent snapshot it deferred.
-            if self.agent_coordinator.take_deferred_agent_publication() {
-                let published = self.publish_agent_state(event).await;
-                self.report_agent_command_failure(published, event);
-            }
-            if parent.is_none() && !self.agent_coordinator.foreground_claimed() {
-                let launched = self.launch_ready_agents(event).await;
-                self.report_agent_command_failure(launched, event);
-            }
-            return false;
-        };
-        let settled = self.apply_agent_command(command, parent, event).await;
-        self.report_agent_command_failure(settled, event);
-        true
-    }
-
-    /// Launch every queued child the coordinator admits now, in queue order.
-    async fn launch_ready_agents(&mut self, event: &mut Vec<SessionEvent>) -> Result<()> {
-        while let Some(work) = self.agent_coordinator.ready_launch()? {
-            Box::pin(self.launch_managed_agent(work, event)).await?;
-        }
-        Ok(())
-    }
-
-    /// Publish one child command failure in band so the batch's other events still reach the
-    /// editor.
-    fn report_agent_command_failure(&self, result: Result<()>, event: &mut Vec<SessionEvent>) {
-        let Err(error) = result else {
-            return;
-        };
-        event.push(
-            SessionEvent::new(
-                self.session.id.clone(),
-                forge_protocol::contract::SessionEventName::ProviderEvent,
-                ProviderErrorEvent {
-                    kind: "error",
-                    text: format!(
-                        "Agent coordinator failed: {}",
-                        crate::broker::display_error_chain(&error)
-                    ),
-                },
-            )
-            .expect("provider error contains only text"),
-        );
-    }
-
-    /// Apply one dequeued child command; its failure never discards an earlier command's events.
-    async fn apply_agent_command(
-        &mut self,
-        command: crate::agent::AgentCommand,
-        parent: Option<&mut Exchange>,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        match command {
-            crate::agent::AgentCommand::Request {
-                request,
-                authority,
-                target,
-                response,
-                task_admission,
-            } => {
-                if response.is_closed() {
-                    return Ok(());
-                }
-                // The active root turn authenticates a live model request against its own
-                // exchange, so a drain without that parent hands the request to the turn.
-                if parent.is_none()
-                    && request.source == crate::agent::AgentSource::Model
-                    && authority
-                        .as_ref()
-                        .is_some_and(|authority| !*authority.expired.borrow())
-                    && self.agent_coordinator.foreground_claimed()
-                {
-                    self.agent_coordinator.defer_to_foreground(
-                        crate::agent::AgentCommand::Request {
-                            request,
-                            authority,
-                            target,
-                            response,
-                            task_admission,
-                        },
-                    );
-                    return Ok(());
-                }
-                let authenticated = if request.source == crate::agent::AgentSource::Model {
-                    authority.as_ref().is_some_and(|authority| {
-                        !*authority.expired.borrow()
-                            && authority.owner
-                                == crate::provider::ThreadOwner::root(&self.session.id)
-                            && parent
-                                .as_deref()
-                                .is_some_and(|parent| parent.id == authority.parent_exchange_id)
-                    })
-                } else {
-                    authority.is_none()
-                };
-                let scoped = target
-                    .as_ref()
-                    .map(|target| self.agent_coordinator.validate_target(target))
-                    .transpose();
-                let operation = request.operation_id.clone();
-                let result = if let Err(error) = scoped {
-                    Err(error)
-                } else if authenticated {
-                    self.handle_agent_request(*request, parent, event).await
-                } else {
-                    Err(crate::error::HarnessError::Rejected(
-                        "agent request has no active authenticated root authority".to_string(),
-                    ))
-                };
-                self.agent_coordinator
-                    .retain_task_admission(&operation, task_admission);
-                let _ = response.send(result);
-            }
-            crate::agent::AgentCommand::Event {
-                owner,
-                task_id,
-                access_label,
-                event: provider_event,
-            } => {
-                self.observe_managed_agent(owner, &task_id, access_label, *provider_event, event)
-                    .await?;
-            }
-            crate::agent::AgentCommand::AwaitBackgroundTerminals {
-                owner,
-                task_id,
-                ready,
-            } => {
-                self.await_child_background_terminals(&owner, &task_id, ready);
-            }
-            crate::agent::AgentCommand::Completed {
-                owner,
-                task_id,
-                output,
-                host_file_changes,
-                cleanup_error,
-            } => {
-                Box::pin(self.complete_managed_agent(
-                    owner,
-                    task_id,
-                    *output,
-                    host_file_changes,
-                    cleanup_error,
-                    event,
-                ))
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Release the waiting provider only after its exact child exchange has no terminal obligations.
-    fn await_child_background_terminals(
-        &mut self,
-        owner: &crate::provider::ThreadOwner,
-        task_id: &str,
-        ready: oneshot::Sender<Result<()>>,
-    ) {
-        let runtime = self
-            .child_exchange_runtime_by_agent
-            .get_mut(owner.agent_id().as_str());
-        let Some(runtime) = runtime.filter(|runtime| {
-            owner.session_id().as_str() == self.session.id
-                && !owner.is_root()
-                && runtime.exchange.id == task_id
-        }) else {
-            let _ = ready.send(Err(crate::error::HarnessError::Rejected(
-                "background wait has no original child exchange".to_string(),
-            )));
-            return;
-        };
-        if !runtime.exchange.has_running_background_terminals() {
-            let _ = ready.send(Ok(()));
-        } else if runtime
-            .background_settled
-            .as_ref()
-            .is_some_and(|previous| !previous.is_closed())
-        {
-            let _ = ready.send(Err(crate::error::HarnessError::Rejected(
-                "child already awaits background terminals".to_string(),
-            )));
-        } else {
-            runtime.background_settled = Some(ready);
-        }
-    }
-
-    async fn observe_managed_agent(
-        &mut self,
-        owner: crate::provider::ThreadOwner,
-        task_id: &str,
-        access_label: Option<&str>,
-        provider_event: OwnerObservation,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        let effects = self.apply_managed_agent_observation(
-            owner,
-            task_id,
-            access_label,
-            provider_event,
-            event,
-        )?;
-        event.extend(self.prepare_provider_delivery(effects)?.deliver().await?);
-        Ok(())
-    }
-
-    async fn complete_managed_agent(
-        &mut self,
-        owner: crate::provider::ThreadOwner,
-        task_id: String,
-        output: Result<crate::provider::ProviderCompletion>,
-        host_file_changes: Vec<crate::tools::lsp::HostFileChange>,
-        cleanup_error: Option<crate::HarnessError>,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
-        let task = self
-            .agent_coordinator
-            .task(&task_id)
-            .context("child completion has no admitted task")?;
-        crate::error::ensure!(
-            *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
-                && task.agent_id.as_str() == owner.agent_id().as_str(),
-            "child completion crosses execution ownership"
-        );
-        if task.completed_at_ms.is_some() {
-            return Ok(());
-        }
-        // Cancellation removes the child's approvals before any fallible publication, so a
-        // failure publishing their terminal events must not also lose the child's completion:
-        // an unapplied completion leaves an execution with no runtime that blocks fork and delete.
-        let approvals = self.cancel_agent_approvals(&owner, event).await;
-        let completion = async {
-            let (effects, next) = self.apply_managed_agent_completion(
-                owner,
-                task_id,
-                output,
-                host_file_changes,
-                cleanup_error,
-            )?;
-            event.extend(self.prepare_provider_delivery(effects)?.deliver().await?);
-            if let Some(next) = next {
-                Box::pin(self.launch_managed_agent(next, event)).await?;
-            }
-            Ok(())
-        }
-        .await;
-        crate::HarnessError::collect_failures([completion, approvals])
-    }
-
-    /// Apply a settled child after its pending approvals have been collected.
-    fn apply_managed_agent_completion(
-        &mut self,
-        owner: crate::provider::ThreadOwner,
-        task_id: String,
-        output: Result<crate::provider::ProviderCompletion>,
-        host_file_changes: Vec<crate::tools::lsp::HostFileChange>,
-        cleanup_error: Option<crate::HarnessError>,
-    ) -> Result<(AppliedProviderEvent, Option<crate::agent::AgentWork>)> {
-        let execution_owner = self.managed_execution_owner(&owner);
-        let mut task = self
-            .agent_coordinator
-            .task(&task_id)
-            .context("child completion has no admitted task")?;
-        crate::error::ensure!(
-            *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
-                && task.agent_id.as_str() == owner.agent_id().as_str(),
-            "child completion crosses execution ownership"
-        );
-        if task.completed_at_ms.is_some() {
-            return Ok((AppliedProviderEvent::Effects(Vec::new()), None));
-        }
-        let mut agent = self.agent_coordinator.resolve(owner.agent_id().as_str())?;
-        let interrupted_by = self
-            .agent_coordinator
-            .interruption(owner.agent_id().as_str(), &task_id);
-        let interrupted = interrupted_by.is_some()
-            || self
-                .agent_coordinator
-                .cancellation(owner.agent_id().as_str(), &task_id)
-                .is_ok_and(|cancel| *cancel.borrow());
-        let provider_cancelled = output.as_ref().is_err_and(|error| {
-            matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_))
-        });
-        // The presentation draws a running child's clock from its last snapshot and the current
-        // time whenever it refreshes. Holding it from the settle instant until the settled child
-        // replaces the running one orders every refresh before that instant, where its label
-        // cannot exceed the kept duration, or after the replacement, which no longer ticks. A
-        // refresh in between drew the running child past its settled duration, so its heading
-        // read less once it settled. A structural reconcile takes this lock while reading its
-        // snapshot, so the settled child is placed directly before releasing the lock.
-        let presentation = Arc::clone(&self.presentation);
-        let mut presentation = presentation
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-        let settled_at_ms = self.clock.now_ms();
-        task.completed_at_ms = Some(settled_at_ms);
-        if let Ok(output) = &output
-            && self
-                .child_exchange_runtime_by_agent
-                .get(&agent.id)
-                .is_none_or(|runtime| runtime.identity_source.is_none())
-        {
-            agent.provider_thread_id = output
-                .provider_session_id
-                .clone()
-                .map(Into::into)
-                .or(agent.provider_thread_id);
-        }
-        let runtime = self
-            .child_exchange_runtime_by_agent
-            .remove(owner.agent_id().as_str());
-        let (mut exchange, retained_runtime) = if let Some(runtime) = runtime {
-            if runtime.exchange.id != task_id {
-                self.child_exchange_runtime_by_agent
-                    .insert(owner.agent_id().to_string(), runtime);
-                crate::error::bail!("child completion crosses assignment ownership");
-            }
-            let ChildExchangeRuntime {
-                exchange,
-                identity_source,
-                pending,
-                pending_offer,
-                background_settled,
-            } = runtime;
-            (
-                exchange,
-                Some((identity_source, pending, pending_offer, background_settled)),
-            )
-        } else {
-            crate::error::ensure!(
-                task.state == ExchangeState::Queued,
-                "child completion lost its resident exchange"
-            );
-            (Self::child_assignment_exchange(&task), None)
-        };
-        let completion_file_changes = output.as_ref().map_or(&[][..], |completion| {
-            completion.host_file_changes.as_slice()
-        });
-        let previous_file_count = exchange.host_file_changes.len();
-        let previous_finalization_error = exchange.finalization_error.clone();
-        let mut staged_file_changes = std::collections::BTreeMap::new();
-        let completed = (|| {
-            for change in host_file_changes.iter().chain(completion_file_changes) {
-                if change.scope.owner() == execution_owner {
-                    exchange.commit_host_file_change(change, |_, edit| {
-                        staged_file_changes.entry(edit.position()).or_insert(edit);
-                        Ok::<_, crate::HarnessError>(())
-                    })?;
-                } else {
-                    crate::error::bail!("native child file effect has no managed assignment");
-                }
-            }
-            let file_changes = staged_file_changes.values().copied().collect::<Vec<_>>();
-            task.state = if exchange.cancellation_requested {
-                ExchangeState::Cancelled
-            } else if output.is_err() {
-                if provider_cancelled || interrupted {
-                    ExchangeState::Cancelled
-                } else {
-                    ExchangeState::Failed
-                }
-            } else {
-                match exchange.turn.last().map(|turn| turn.state()) {
-                    Some(crate::turn::TurnState::Finished {
-                        outcome:
-                            crate::turn::TurnOutcome::Completed {
-                                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                            },
-                    }) => ExchangeState::Complete,
-                    Some(crate::turn::TurnState::Finished {
-                        outcome:
-                            crate::turn::TurnOutcome::Completed {
-                                stop_reason:
-                                    forge_provider_api::turn::TurnCompletionReason::TokenLimit
-                                    | forge_provider_api::turn::TurnCompletionReason::RequestLimit
-                                    | forge_provider_api::turn::TurnCompletionReason::Refusal,
-                            }
-                            | crate::turn::TurnOutcome::Interrupted,
-                    }) => ExchangeState::Interrupted,
-                    Some(crate::turn::TurnState::Finished {
-                        outcome: crate::turn::TurnOutcome::Failed { .. },
-                    }) => ExchangeState::Failed,
-                    Some(crate::turn::TurnState::Running) | None => {
-                        if interrupted {
-                            ExchangeState::Cancelled
-                        } else {
-                            ExchangeState::Failed
-                        }
-                    }
-                }
-            };
-            if task.state == ExchangeState::Complete
-                && self.requires_explicit_continuation(&exchange)?
-            {
-                task.state = ExchangeState::Interrupted;
-            }
-            // A host cancellation explains a plain cancellation. Independent failures and
-            // the cleanup obligation remain separate evidence for the parent report.
-            task.cancelled_by = interrupted_by.filter(|_| task.state == ExchangeState::Cancelled);
-            if let Err(error) = &output
-                && !(task.cancelled_by.is_some()
-                    && matches!(error, crate::HarnessError::TurnCancelled(_)))
-            {
-                append_child_diagnostic(&mut task.error, error);
-            }
-            if task.error.is_none() {
-                task.error = task
-                    .cancelled_by
-                    .map(|source| source.cancellation_reason().to_owned());
-            }
-            if let Some(error) = &cleanup_error {
-                append_child_diagnostic(&mut exchange.finalization_error, error);
-            }
-            exchange.metrics.agent_totals = self.child_totals(&exchange, &presentation);
-            exchange.commit_finish(
-                task.state.try_into()?,
-                settled_at_ms,
-                |exchange, settlement| {
-                    if exchange.turn.is_empty() {
-                        for message in agent.inbox.iter_mut().filter(|message| {
-                            message.attached_task_id.as_deref() == Some(task_id.as_str())
-                                && message.delivery == crate::agent::MessageDelivery::Attached
-                        }) {
-                            message.delivery = crate::agent::MessageDelivery::Queued;
-                            message.attached_task_id = None;
-                        }
-                    }
-                    task.final_response = exchange
-                        .response()
-                        .map(|(_, message)| message.text().to_owned());
-                    agent.state = if cleanup_error.is_some() {
-                        AgentState::Closing
-                    } else {
-                        AgentState::Ready
-                    };
-                    agent.updated_at_ms = settled_at_ms;
-                    let stopped = matches!(
-                        task.state,
-                        ExchangeState::Interrupted
-                            | ExchangeState::Cancelled
-                            | ExchangeState::Failed
-                    ) || self.requires_explicit_continuation(exchange)?;
-                    let mut cancelled_followups = Vec::new();
-                    if stopped {
-                        // Terminalize follow-ups owned by the stopped task before releasing its slot.
-                        for queued in self
-                            .agent_coordinator
-                            .queued_followups(owner.agent_id().as_str())
-                        {
-                            let (queued, queued_exchange) = self.cancelled_queued_task(
-                                queued,
-                                QueuedTaskCancellation::PrerequisiteStopped {
-                                    stopped_task_id: task.id.clone(),
-                                },
-                            )?;
-                            cancelled_followups.push((queued, queued_exchange));
-                        }
-                    }
-                    let mut outcomes = vec![(&task, exchange)];
-                    outcomes.extend(
-                        cancelled_followups
-                            .iter()
-                            .map(|(queued, queued_exchange)| (queued, queued_exchange)),
-                    );
-                    let parents = outcomes
-                        .iter()
-                        .filter_map(|(task, _)| {
-                            Self::resident_assignment_parent(
-                                &presentation,
-                                self.stopped_exchange.as_deref(),
-                                &task.parent_exchange_id,
-                            )
-                            .map(|parent| (task.parent_exchange_id.clone(), parent))
-                        })
-                        .collect();
-                    self.store.complete_managed_agent_tasks(
-                        &agent,
-                        &outcomes,
-                        &file_changes,
-                        &parents,
-                    )?;
-                    let projection = settlement
-                        .filter(|_| !interrupted && cancelled_followups.is_empty())
-                        .map(|receipt| {
-                            receipt.child_projection(
-                                exchange,
-                                previous_file_count,
-                                file_changes,
-                                previous_finalization_error.clone(),
-                            )
-                        });
-                    Ok((stopped, cancelled_followups, projection))
-                },
-            )
-        })();
-        let (stopped, cancelled_followups, settlement_projection) = match completed {
-            Ok(results) => results,
-            Err(error) => {
-                exchange.finalization_error = previous_finalization_error;
-                for edit in staged_file_changes.into_values().rev() {
-                    exchange.restore_host_file_record(edit);
-                }
-                if let Some((identity_source, pending, pending_offer, background_settled)) =
-                    retained_runtime
-                {
-                    self.child_exchange_runtime_by_agent.insert(
-                        owner.agent_id().to_string(),
-                        ChildExchangeRuntime {
-                            exchange,
-                            identity_source,
-                            pending,
-                            pending_offer,
-                            background_settled,
-                        },
-                    );
-                }
-                return Err(error);
-            }
-        };
-        self.agent_exchange_catalog.retain(&exchange);
-        for (_, followup) in &cancelled_followups {
-            self.agent_exchange_catalog.retain(followup);
-        }
-        for change in &exchange.host_file_changes {
-            self.observe_host_edit(change);
-            change.recorded()?;
-        }
-        let saved_parents = std::iter::once(task.parent_exchange_id.as_str())
-            .chain(
-                cancelled_followups
-                    .iter()
-                    .map(|(queued, _)| queued.parent_exchange_id.as_str()),
-            )
-            .filter(|id| {
-                Self::resident_assignment_parent(
-                    &presentation,
-                    self.stopped_exchange.as_deref(),
-                    id,
-                )
-                .is_none_or(|parent| parent.finished && !parent.stopped)
-            })
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>();
-        self.agent_registry.insert(agent.clone());
-        self.agent_coordinator.retain(agent.clone(), task.clone())?;
-        for (queued, _) in &cancelled_followups {
-            self.agent_coordinator
-                .retain(agent.clone(), queued.clone())?;
-        }
-        let next = self.agent_coordinator.settled(
-            owner.agent_id().as_str(),
-            &task_id,
-            if cleanup_error.is_some() {
-                crate::agent::AgentSettlementDisposition::CleanupFailed
-            } else if stopped {
-                crate::agent::AgentSettlementDisposition::Stopped
-            } else {
-                crate::agent::AgentSettlementDisposition::Ready
-            },
-        )?;
-        if cleanup_error.is_none() {
-            self.child_provider_by_agent
-                .remove(owner.agent_id().as_str());
-            let execution = self
-                .child_execution_by_agent
-                .remove(owner.agent_id().as_str());
-            if execution.is_some() {
-                self.store
-                    .release_session_lease(owner.agent_id().as_str(), &self.client_id)?;
-            }
-        }
-        let status_thoughts = self.observer.status_thoughts.load(Ordering::Relaxed);
-        let retained_patch = if !self.agent_coordinator.take_deferred_agent_publication()
-            && let Some(receipt) = settlement_projection
-        {
-            let background_child_count = self
-                .active_wait_projection
-                .is_none()
-                .then(|| self.agent_coordinator.visible_active_count());
-            presentation.settle_retained_child(
-                &exchange,
-                &agent,
-                &receipt,
-                status_thoughts,
-                background_child_count,
-            )?
-        } else {
-            None
-        };
-        let (snapshot, patch) = if let Some(patch) = retained_patch {
-            (self.observer.agent_snapshot(self)?, patch)
-        } else {
-            for settled in std::iter::once(exchange).chain(
-                cancelled_followups
-                    .into_iter()
-                    .map(|(_, exchange)| exchange),
-            ) {
-                self.unprojected_child_closes
-                    .insert(settled.id.clone(), settled);
-            }
-            self.project_resident_agent_state(&mut presentation, None)?
-        };
-        drop(presentation);
-        let mut effects = vec![
-            AppliedProviderEvent::Timeline(patch),
-            AppliedProviderEvent::Update(SessionUpdate::Agent { snapshot }),
-        ];
-        for id in saved_parents {
-            if self.store.has_exchange_summary(&self.session.id, &id)? {
-                effects.push(AppliedProviderEvent::Timeline(
-                    self.refresh_indexed_exchange(&id)?,
-                ));
-            }
-        }
-        Ok((AppliedProviderEvent::Effects(effects), next))
     }
 
     async fn list_provider_model(
@@ -6574,7 +4459,6 @@ impl HarnessBroker {
             mode,
             PromptMode::Chat | PromptMode::RequestChanges | PromptMode::GoalContinuation
         ) || self.check_setup
-            || self.agent_coordinator.active_count() != 0
             || self.questions.has_interaction()
         {
             return Ok(result);
@@ -6783,7 +4667,6 @@ impl HarnessBroker {
             if latest.state() != ExchangeState::Complete
                 || latest.awaiting_input()
                 || self.questions.has_interaction()
-                || self.agent_coordinator.active_count() != 0
             {
                 return Ok(result);
             }
@@ -7193,13 +5076,7 @@ impl HarnessBroker {
             if !visited.insert(exchange_id.clone()) {
                 continue;
             }
-            let record = self
-                .child_exchange_runtime_by_agent
-                .get(&child_session_id)
-                .map(|runtime| &runtime.exchange)
-                .filter(|exchange| exchange.id == exchange_id)
-                .or_else(|| self.unprojected_child_closes.get(&exchange_id))
-                .or_else(|| presentation.resident_exchange(&exchange_id));
+            let record = presentation.resident_exchange(&exchange_id);
             // A managed route identifies a child session whose primary agent owns the exchange.
             let agent_id = forge_thread_identity::primary_agent_id(&child_session_id);
             let obligation = match record {
@@ -7244,8 +5121,7 @@ impl HarnessBroker {
         Ok(())
     }
 
-    /// Include committed child closes still waiting for presentation. Leave the heading
-    /// unmeasured if any latest assignment is missing rather than publishing a partial total.
+    /// Read historical assignment totals from resident history only.
     fn child_totals(
         &self,
         parent: &Exchange,
@@ -7263,9 +5139,7 @@ impl HarnessBroker {
         let children = latest
             .into_iter()
             .map(|(session, id)| {
-                self.unprojected_child_closes
-                    .get(id)
-                    .or_else(|| presentation.resident_exchange(id))
+                presentation.resident_exchange(id)
                     .filter(|child| child.session_id == *session && child.is_finished())
             })
             .collect::<Option<Vec<_>>>()?;
@@ -7360,7 +5234,7 @@ impl HarnessBroker {
         provider_event: HarnessEvent,
         receipt: Option<&forge_provider_api::SubmissionId>,
     ) -> Result<(AppliedProviderEvent, Vec<SessionEvent>)> {
-        if provider_event.scope().owner() != transaction.scope.owner() {
+        if observed_agents::is_child(&provider_event) {
             return Ok((self.apply_observed_child(&provider_event)?, Vec::new()));
         }
         crate::error::ensure!(
@@ -7407,8 +5281,9 @@ impl HarnessBroker {
         observation: OwnerObservation,
     ) -> Result<PendingProviderDelivery> {
         let observation = match observation {
-            OwnerObservation::HostFileChange { .. } => {
-                crate::error::bail!("native child file effect has no managed assignment");
+            OwnerObservation::HostFileChange { binding_id, scope, change } => {
+                let applied = self.apply_observed_file_change(&binding_id, &scope, &change)?;
+                return self.prepare_provider_delivery(applied);
             }
             OwnerObservation::Event(event) => event,
             OwnerObservation::InputAcceptance {
@@ -7443,7 +5318,7 @@ impl HarnessBroker {
             }
         };
 
-        if observation.scope().owner() != transaction.state.scope.owner() {
+        if observed_agents::is_child(&observation) {
             let applied = self.apply_observed_child(&observation)?;
             return self.prepare_provider_delivery(applied);
         }
@@ -7574,1086 +5449,6 @@ impl HarnessBroker {
         Ok(ForegroundAction::Wait)
     }
 
-    /// Capture a plan scan as owned work that can run without the broker lock.
-    pub(crate) fn apply_foreground_agent_observation(
-        &mut self,
-        owner: crate::provider::ThreadOwner,
-        task_id: &str,
-        access_label: Option<&str>,
-        observation: OwnerObservation,
-    ) -> Result<ForegroundAction> {
-        let mut events = Vec::new();
-        let effects = self.apply_managed_agent_observation(
-            owner,
-            task_id,
-            access_label,
-            observation,
-            &mut events,
-        )?;
-        let mut delivery = self.prepare_provider_delivery(effects)?;
-        events.append(&mut delivery.events);
-        delivery.events = events;
-        Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-            delivery,
-        )))
-    }
-
-    /// Capture a child completion and cancel only that owner's approvals unlocked.
-    pub(crate) fn prepare_foreground_agent_completion(
-        &self,
-        owner: crate::provider::ThreadOwner,
-        task_id: String,
-        output: Result<crate::provider::ProviderCompletion>,
-        host_file_changes: Vec<crate::tools::lsp::HostFileChange>,
-        cleanup_error: Option<crate::HarnessError>,
-    ) -> Result<ForegroundAction> {
-        let task = self
-            .agent_coordinator
-            .task(&task_id)
-            .context("child completion has no admitted task")?;
-        crate::error::ensure!(
-            *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
-                && task.agent_id.as_str() == owner.agent_id().as_str(),
-            "child completion crosses execution ownership"
-        );
-        if task.completed_at_ms.is_some() {
-            return Ok(ForegroundAction::Wait);
-        }
-        Ok(ForegroundAction::Effect(
-            ForegroundJob::AgentCancelApprovals {
-                coordinator: self.permission_coordinator.clone(),
-                execution_owner: self.managed_execution_owner(&owner),
-                completion: Box::new(AgentCompletion {
-                    owner,
-                    task_id,
-                    output,
-                    host_file_changes,
-                    cleanup_error,
-                }),
-            },
-        ))
-    }
-
-    /// Commit child completion only after its approval cancellation has settled.
-    ///
-    /// `result` carries exactly the approvals the cancellation removed, so each receives one
-    /// terminal event and none resolved meanwhile is reported as cancelled.
-    pub(crate) fn apply_foreground_agent_completion(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        completion: AgentCompletion,
-        result: Result<Vec<CancelledApproval>>,
-    ) -> Result<ForegroundAction> {
-        transaction.agent_command_active = false;
-        let approvals = match result {
-            Ok(approvals) => approvals,
-            Err(error) => {
-                if let Some((response, _)) = transaction.pending_agent_reply.take() {
-                    let _ = response.send(Err(crate::error::HarnessError::Rejected(
-                        crate::broker::display_error_chain(&error),
-                    )));
-                }
-                return Err(error);
-            }
-        };
-        let AgentCompletion {
-            owner,
-            task_id,
-            output,
-            host_file_changes,
-            cleanup_error,
-        } = completion;
-        let task = self
-            .agent_coordinator
-            .task(&task_id)
-            .context("child completion disappeared")?;
-        crate::error::ensure!(
-            *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
-                && task.agent_id.as_str() == owner.agent_id().as_str(),
-            "child completion owner changed during approval cancellation"
-        );
-        if task.completed_at_ms.is_some() {
-            return Ok(ForegroundAction::Wait);
-        }
-        crate::error::ensure!(
-            self.child_exchange_runtime_by_agent
-                .get(owner.agent_id().as_str())
-                .is_none_or(|runtime| runtime.exchange.id == task_id),
-            "late child completion cannot settle a newer child exchange"
-        );
-        let mut effects = Vec::new();
-        for approval in approvals {
-            if let Some(update) = self.commit_managed_approval_cancellation(&owner, approval)? {
-                effects.push(AppliedProviderEvent::Update(update));
-            }
-        }
-        let (state, next) = self.apply_managed_agent_completion(
-            owner,
-            task_id,
-            output,
-            host_file_changes,
-            cleanup_error,
-        )?;
-        effects.push(state);
-        if let Some(next) = next {
-            transaction
-                .pending_agent_launch
-                .push_back(PendingAgentLaunch {
-                    work: next,
-                    reply: None,
-                });
-        }
-        if let Some((response, value)) = transaction.pending_agent_reply.take() {
-            let _ = response.send(Ok(value));
-        }
-        Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-            self.prepare_provider_delivery(AppliedProviderEvent::Effects(effects))?,
-        )))
-    }
-
-    /// Launch a queued child only after the previous completion was applied.
-    pub(crate) fn prepare_foreground_agent_launch(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-    ) -> Result<ForegroundAction> {
-        let ready = match transaction.pending_agent_launch.pop_front() {
-            Some(pending) => Some(pending),
-            None => self
-                .agent_coordinator
-                .ready_launch()?
-                .map(|work| PendingAgentLaunch { work, reply: None }),
-        };
-        let Some(PendingAgentLaunch { work, reply }) = ready else {
-            return Ok(ForegroundAction::Wait);
-        };
-        let started = match self.begin_managed_agent(work) {
-            Ok(started) => started,
-            Err(error) => {
-                if let Some((response, _)) = reply {
-                    let _ = response.send(Err(error));
-                    return Ok(ForegroundAction::Wait);
-                }
-                return Err(error);
-            }
-        };
-        match started {
-            Some((owner, task_id, error)) => {
-                transaction.pending_agent_reply = reply;
-                let action = self.prepare_foreground_agent_completion(
-                    owner,
-                    task_id,
-                    Err(error),
-                    Vec::new(),
-                    None,
-                )?;
-                transaction.agent_command_active = matches!(
-                    &action,
-                    ForegroundAction::Effect(ForegroundJob::AgentCancelApprovals { .. })
-                );
-                Ok(action)
-            }
-            None => {
-                if let Some((response, value)) = reply {
-                    let _ = response.send(Ok(value));
-                }
-                Ok(ForegroundAction::Wait)
-            }
-        }
-    }
-
-    /// Flag every target child, then run approval/provider cleanup outside the broker.
-    ///
-    /// All targets are interrupted here, before any cleanup is attempted, so a failure for one
-    /// child cannot leave a later child running. Capture failures travel with the operation and
-    /// are reported after every other target was handled.
-    pub(crate) fn prepare_foreground_agent_interrupt(
-        &mut self,
-        targets: Vec<String>,
-        request: OwnedAgentRequest,
-        result: AgentReply,
-    ) -> Result<ForegroundAction> {
-        if targets.is_empty() {
-            let _ = request.response.send(Ok(result));
-            return Ok(ForegroundAction::Wait);
-        }
-        let mut items = Vec::new();
-        let mut failures = Vec::new();
-        for target in targets {
-            let captured = (|| -> Result<AgentInterruptItem> {
-                let agent = self.agent_coordinator.resolve(&target)?;
-                let owner = crate::provider::ThreadOwner::new(
-                    self.session.id.clone().into(),
-                    crate::provider::AgentId::new(agent.id.clone())?,
-                )
-                .expect("registered session and agent identities are nonempty");
-                let interrupted_by = request.request.source;
-                let cancelled = self.agent_coordinator.interrupt(&target, interrupted_by)?;
-                if interrupted_by == crate::agent::AgentSource::User {
-                    self.owner_mark_child_stopped(&agent.id)?;
-                }
-                let cleanup = self.agent_coordinator.cleanup_task(&agent.id);
-                let provider = if cleanup.is_some() {
-                    Some(
-                        self.child_provider_by_agent
-                            .get(&agent.id)
-                            .cloned()
-                            .context("child cleanup obligation has no retained provider adapter")?,
-                    )
-                } else {
-                    None
-                };
-                Ok(AgentInterruptItem {
-                    agent,
-                    execution_owner: self.managed_execution_owner(&owner),
-                    owner,
-                    interrupted_by,
-                    cancelled,
-                    cleanup,
-                    provider,
-                    approvals: None,
-                    cleanup_succeeded: false,
-                })
-            })();
-            match captured {
-                Ok(item) => items.push(item),
-                Err(error) => failures.push(error.context(format!("interrupt child {target}"))),
-            }
-        }
-        Ok(ForegroundAction::Effect(ForegroundJob::AgentInterrupt {
-            coordinator: self.permission_coordinator.clone(),
-            operation: Box::new(AgentInterrupt {
-                items,
-                failures,
-                request,
-                result,
-            }),
-        }))
-    }
-
-    fn validate_foreground_agent_request(
-        &self,
-        transaction: &ForegroundTransaction,
-        owned: &OwnedAgentRequest,
-    ) -> Result<()> {
-        self.validate_foreground_agent_identity(transaction, owned)?;
-        if let Some(task) = owned
-            .authority
-            .as_ref()
-            .and_then(|authority| authority.task.as_ref())
-        {
-            task.validate_scope()?;
-        }
-        Ok(())
-    }
-
-    fn validate_foreground_agent_identity(
-        &self,
-        transaction: &ForegroundTransaction,
-        owned: &OwnedAgentRequest,
-    ) -> Result<()> {
-        if let Some(target) = &owned.target {
-            self.agent_coordinator.validate_target(target)?;
-        }
-        crate::error::ensure!(
-            owned.parent_id == transaction.state.interaction.record().id,
-            "child request belongs to another parent exchange"
-        );
-        if owned.request.source == crate::agent::AgentSource::Model {
-            let authority = owned
-                .authority
-                .as_ref()
-                .context("agent request has no active authenticated root authority")?;
-            crate::error::ensure!(
-                !*authority.expired.borrow()
-                    && authority.owner == crate::provider::ThreadOwner::root(&self.session.id)
-                    && authority.parent_exchange_id == owned.parent_id
-                    && self.agent_coordinator.enabled(),
-                "agent request has no active authenticated root authority"
-            );
-        } else {
-            crate::error::ensure!(
-                owned.authority.is_none(),
-                "manual agent request has unexpected authority"
-            );
-        }
-        Ok(())
-    }
-
-    /// Admit one child command without awaiting provider work while holding the broker.
-    pub(crate) fn poll_foreground_agents(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-    ) -> Result<ForegroundAction> {
-        let Some(command) = self.agent_coordinator.try_receive_foreground() else {
-            // A drained child backlog publishes the agent snapshot it deferred, then drains again
-            // for the launches this step would otherwise have handled.
-            if self.agent_coordinator.take_deferred_agent_publication() {
-                self.agent_coordinator.notify_activity();
-                transaction.agent_revision.mark_changed();
-                let effects = self.prepare_agent_state()?;
-                return Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-                    self.prepare_provider_delivery(effects)?,
-                )));
-            }
-            if transaction.pending_agent_launch.is_empty()
-                && let Some(work) = self.agent_coordinator.ready_launch()?
-            {
-                transaction
-                    .pending_agent_launch
-                    .push_back(PendingAgentLaunch { work, reply: None });
-            }
-            if !transaction.pending_agent_launch.is_empty() {
-                return self.prepare_foreground_agent_launch(transaction);
-            }
-            return Ok(ForegroundAction::Wait);
-        };
-        // Schedule another drain after this owned command has been staged. The revision watch
-        // coalesces sends, so a burst of commands would otherwise wake this owner only once.
-        self.agent_coordinator.notify_activity();
-        transaction.agent_revision.mark_changed();
-        let action = match command {
-            crate::agent::AgentCommand::Event {
-                owner,
-                task_id,
-                access_label,
-                event,
-            } => self.apply_foreground_agent_observation(owner, &task_id, access_label, *event),
-            crate::agent::AgentCommand::AwaitBackgroundTerminals {
-                owner,
-                task_id,
-                ready,
-            } => {
-                self.await_child_background_terminals(&owner, &task_id, ready);
-                Ok(ForegroundAction::Wait)
-            }
-            crate::agent::AgentCommand::Completed {
-                owner,
-                task_id,
-                output,
-                host_file_changes,
-                cleanup_error,
-            } => self.prepare_foreground_agent_completion(
-                owner,
-                task_id,
-                *output,
-                host_file_changes,
-                cleanup_error,
-            ),
-            crate::agent::AgentCommand::Request {
-                request,
-                authority,
-                target,
-                response,
-                task_admission,
-            } => {
-                if response.is_closed() {
-                    return Ok(ForegroundAction::Wait);
-                }
-                let owned = OwnedAgentRequest {
-                    request: *request,
-                    authority,
-                    target,
-                    response,
-                    parent_id: transaction.state.interaction.record().id.clone(),
-                    task_admission,
-                };
-                if let Err(error) = self.validate_foreground_agent_request(transaction, &owned) {
-                    let _ = owned.response.send(Err(error));
-                    return Ok(ForegroundAction::Wait);
-                }
-                self.prepare_foreground_agent_request(transaction, owned)
-            }
-        }?;
-        transaction.agent_command_active = matches!(
-            &action,
-            ForegroundAction::Effect(
-                ForegroundJob::AgentCancelApprovals { .. }
-                    | ForegroundJob::AgentInterrupt { .. }
-                    | ForegroundJob::AgentSpawnPrepare(_)
-                    | ForegroundJob::AgentMessageSteer(_)
-            )
-        );
-        Ok(action)
-    }
-
-    fn prepare_foreground_agent_request(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        owned: OwnedAgentRequest,
-    ) -> Result<ForegroundAction> {
-        use crate::agent::AgentOperation;
-        let task = match self
-            .store
-            .find_agent_task_operation(&self.session.id, &owned.request.operation_id)
-        {
-            Ok(task) => task,
-            Err(error) => {
-                let _ = owned.response.send(Err(error));
-                return Ok(ForegroundAction::Wait);
-            }
-        };
-        if let Some(task) = task {
-            let replay = (|| {
-                let agent = self.agent_coordinator.resolve(&task.agent_id)?;
-                let same = match &owned.request.operation {
-                    AgentOperation::Spawn(spawn) => {
-                        spawn.matches_admission(&agent, &task)
-                            && owned.request.selection.as_ref().is_none_or(|prompt| {
-                                agent
-                                    .selection
-                                    .as_ref()
-                                    .is_some_and(|selection| prompt.matches(selection))
-                            })
-                    }
-                    AgentOperation::Followup { target, message } => {
-                        task.ordinal > 1
-                            && task.message == *message
-                            && self.agent_coordinator.resolve(target)?.id == agent.id
-                            && match &owned.request.selection {
-                                Some(prompt) => self
-                                    .store
-                                    .managed_assignment_selection(&agent.id, &task.id)?
-                                    .is_some_and(|selection| prompt.matches(&selection)),
-                                None => true,
-                            }
-                    }
-                    _ => false,
-                };
-                crate::error::ensure!(
-                    same && task.source == owned.request.source
-                        && task.parent_exchange_id == owned.parent_id,
-                    "operation identity was reused for different child work"
-                );
-                Ok(AgentReply::Admitted {
-                    agent: Box::new(agent.clone()),
-                    task: Box::new(task.clone()),
-                    admission: AdmissionSource::Replay { replayed: true },
-                })
-            })();
-            let _ = owned.response.send(replay);
-            return Ok(ForegroundAction::Wait);
-        }
-        match &owned.request.operation {
-            AgentOperation::Interrupt { target } => {
-                let result = AgentReply::Interrupting {
-                    target: Some(target.clone()),
-                };
-                self.prepare_foreground_agent_interrupt(vec![target.clone()], owned, result)
-            }
-            AgentOperation::InterruptAll => {
-                let targets = self
-                    .agent_coordinator
-                    .snapshot(None)
-                    .into_iter()
-                    .map(|(agent, _)| agent.id)
-                    .collect();
-                self.prepare_foreground_agent_interrupt(
-                    targets,
-                    owned,
-                    AgentReply::Interrupting { target: None },
-                )
-            }
-            AgentOperation::Spawn(spawn) => {
-                if let Err(error) = self.validate_foreground_agent_identity(transaction, &owned) {
-                    let _ = owned.response.send(Err(error));
-                    return Ok(ForegroundAction::Wait);
-                }
-                let builtin_assignment = match self.prepare_builtin_assignment(
-                    spawn.profile.as_deref().and_then(crate::agent::builtin_id),
-                ) {
-                    Ok(assignment) => assignment,
-                    Err(error) => {
-                        let _ = owned.response.send(Err(error));
-                        return Ok(ForegroundAction::Wait);
-                    }
-                };
-                let root = match self.spawn_request() {
-                    Ok(root) => root,
-                    Err(error) => {
-                        let _ = owned.response.send(Err(error));
-                        return Ok(ForegroundAction::Wait);
-                    }
-                };
-                let preparation = match self.capture_agent_start(&root, spawn, &owned.parent_id) {
-                    Ok(preparation) => preparation,
-                    Err(error) => {
-                        let _ = owned.response.send(Err(error));
-                        return Ok(ForegroundAction::Wait);
-                    }
-                };
-                Ok(ForegroundAction::Effect(ForegroundJob::AgentSpawnPrepare(
-                    Box::new(AgentSpawnJob {
-                        factory: self.agent_provider_factory.clone(),
-                        root,
-                        provider: Arc::clone(&self.provider),
-                        preparation,
-                        builtin_assignment,
-                        request: owned,
-                    }),
-                )))
-            }
-            AgentOperation::Followup { target, .. } if owned.request.selection.is_some() => {
-                let prepared = (|| {
-                    let selected = self
-                        .agent_coordinator
-                        .resolve(target)?
-                        .selection
-                        .context("managed child has no model settings")?;
-                    let root = self.provider_request(
-                        ProviderInput::from_user_text(String::new()),
-                        PromptMode::Chat,
-                    )?;
-                    Ok::<_, crate::error::HarnessError>((root, selected))
-                })();
-                match prepared {
-                    Ok((root, selected)) => Ok(ForegroundAction::Effect(
-                        ForegroundJob::AgentSpawnPrepare(Box::new(AgentSpawnJob {
-                            factory: self.agent_provider_factory.clone(),
-                            root,
-                            provider: Arc::clone(&self.provider),
-                            preparation: AgentPreparation::Followup(selected),
-                            builtin_assignment: None,
-                            request: owned,
-                        })),
-                    )),
-                    Err(error) => {
-                        let _ = owned.response.send(Err(error));
-                        Ok(ForegroundAction::Wait)
-                    }
-                }
-            }
-            AgentOperation::Followup { .. } => {
-                self.commit_foreground_agent_admission(transaction, owned, None, None)
-            }
-            AgentOperation::Message { target, message } => {
-                if message.trim().is_empty() {
-                    let _ = owned
-                        .response
-                        .send(Err(crate::error::HarnessError::Rejected(
-                            "informational message must contain nonempty text".to_string(),
-                        )));
-                    return Ok(ForegroundAction::Wait);
-                }
-                let (agent_id, task_id) = match self.agent_coordinator.inbox_owner(target) {
-                    Ok(owner) => owner,
-                    Err(error) => {
-                        let _ = owned.response.send(Err(error));
-                        return Ok(ForegroundAction::Wait);
-                    }
-                };
-                let authority = owned
-                    .authority
-                    .as_ref()
-                    .and_then(|authority| authority.task.clone());
-                let admit = || {
-                    self.validate_foreground_agent_identity(transaction, &owned)?;
-                    self.store.append_agent_message(
-                        &self.session.id,
-                        &agent_id,
-                        owned.request.operation_id.clone(),
-                        Arc::clone(message),
-                        task_id,
-                        self.clock.now_ms(),
-                    )
-                };
-                let admitted = match authority {
-                    Some(authority) => authority.commit(admit),
-                    None => admit(),
-                };
-                let (receipt, inserted) = match admitted {
-                    Ok(result) => result,
-                    Err(error) => {
-                        let _ = owned.response.send(Err(error));
-                        return Ok(ForegroundAction::Wait);
-                    }
-                };
-                if !inserted {
-                    let _ = owned.response.send(Ok(AgentReply::Message(receipt)));
-                    return Ok(ForegroundAction::Wait);
-                }
-                if let Some(registry) = self.managed_message_target(&agent_id, &receipt) {
-                    let recipient = crate::provider::AgentId::new(agent_id)?;
-                    let owner = crate::provider::ThreadOwner::root(recipient.as_str());
-                    Ok(ForegroundAction::Effect(ForegroundJob::AgentMessageSteer(
-                        Box::new(AgentMessageSteerJob {
-                            registry: registry.clone(),
-                            owner,
-                            recipient,
-                            receipt,
-                            request: owned,
-                        }),
-                    )))
-                } else {
-                    let reply = self.settle_managed_message(&agent_id, receipt, None);
-                    let _ = owned.response.send(reply);
-                    Ok(ForegroundAction::Wait)
-                }
-            }
-            AgentOperation::List { .. }
-            | AgentOperation::Activity { .. }
-            | AgentOperation::ToolOutput { .. } => {
-                let result = self.inspect_foreground_agent(owned.request.operation);
-                let _ = owned.response.send(result);
-                Ok(ForegroundAction::Wait)
-            }
-        }
-    }
-
-    fn inspect_foreground_agent(
-        &self,
-        operation: crate::agent::AgentOperation,
-    ) -> Result<AgentReply> {
-        use crate::agent::AgentOperation;
-        match operation {
-            AgentOperation::List { prefix } => self.list_managed_agents(prefix.as_deref()),
-            AgentOperation::Activity { target, limit } => {
-                let (agent, task) = self.agent_coordinator.inspection(&target)?;
-                let saved;
-                let exchange = if let Some(runtime) = self
-                    .child_exchange_runtime_by_agent
-                    .get(&agent.id)
-                    .filter(|runtime| runtime.exchange.id == task.id)
-                {
-                    &runtime.exchange
-                } else {
-                    saved = self
-                        .store
-                        .load_exchange_metadata(&task.id)?
-                        .context("child activity exchange missing")?;
-                    &saved
-                };
-                let awaiting =
-                    self.permission_coordinator
-                        .pending_list()?
-                        .iter()
-                        .any(|approval| {
-                            approval.execution_owner.as_ref().is_some_and(|owner| {
-                                self.matches_managed_execution(&agent.id, owner)
-                            })
-                        });
-                Ok(AgentReply::Activity(Box::new(
-                    crate::agent::AgentActivity::capture(
-                        &agent,
-                        &task,
-                        exchange,
-                        limit.unwrap_or(5),
-                        self.clock.now_ms(),
-                        awaiting,
-                    )?,
-                )))
-            }
-            AgentOperation::ToolOutput {
-                call_ref,
-                offset,
-                limit,
-            } => self.read_resident_agent_tool_output(&call_ref, offset, limit),
-            _ => crate::error::bail!("agent operation is not an inspection"),
-        }
-    }
-
-    /// Read a character page from the original managed child's resident tool.
-    fn read_resident_agent_tool_output(
-        &self,
-        call_ref: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<AgentReply> {
-        let reference = crate::agent::AgentToolReference::decode(call_ref)?;
-        crate::error::ensure!(
-            reference.session_id == self.session.id,
-            "tool reference belongs to another root session"
-        );
-        let agent = self.agent_coordinator.resolve(&reference.agent_id)?;
-        let task = self
-            .agent_coordinator
-            .task(&reference.exchange_id)
-            .context("tool reference has no admitted child run")?;
-        crate::error::ensure!(
-            task.agent_id == agent.id && task.session_id == self.session.id,
-            "tool reference crosses child ownership"
-        );
-        let presentation = self
-            .presentation
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-        let exchange = self
-            .child_exchange_runtime_by_agent
-            .get(&agent.id)
-            .map(|runtime| &runtime.exchange)
-            .filter(|exchange| exchange.id == reference.exchange_id)
-            .or_else(|| presentation.resident_exchange(&reference.exchange_id))
-            .context("tool output is available while its exchange is resident")?;
-        crate::error::ensure!(
-            exchange.agent_id == agent.id && exchange.session_id == self.session.id,
-            "tool reference crosses exchange ownership"
-        );
-        let tool = exchange
-            .tools_for_turn(&reference.turn_id)
-            .find(|tool| tool.id == reference.tool_id)
-            .context("tool reference does not identify a resident call")?;
-        let total_chars = tool.output.characters();
-        let output: String = tool
-            .output
-            .chunks()
-            .flat_map(str::chars)
-            .skip(offset)
-            .take(limit)
-            .collect();
-        let end = offset.saturating_add(limit);
-        let next_offset = (end < total_chars).then_some(end);
-        Ok(AgentReply::ToolOutput {
-            call_ref: call_ref.to_owned(),
-            status: crate::agent::tool_activity_status(tool),
-            failed: tool.failed,
-            output,
-            offset,
-            next_offset,
-            total_chars,
-        })
-    }
-
-    /// Settle only the original queued message when its native steering succeeds.
-    pub(crate) fn commit_foreground_agent_message(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        owned: OwnedAgentRequest,
-        recipient: crate::provider::AgentId,
-        receipt: crate::agent::AgentMessage,
-        result: Result<()>,
-    ) -> Result<ForegroundAction> {
-        transaction.agent_command_active = false;
-        let reply = self.settle_managed_message(recipient.as_str(), receipt, Some(result));
-        let _ = owned.response.send(reply);
-        Ok(ForegroundAction::Wait)
-    }
-
-    /// Commit a selected child under the captured root authority.
-    pub(crate) fn commit_foreground_agent_admission(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        mut owned: OwnedAgentRequest,
-        prepared: Option<crate::agent::PreparedAgentSpawn>,
-        builtin_assignment: Option<crate::agent::BuiltinAssignment>,
-    ) -> Result<ForegroundAction> {
-        use crate::agent::AgentOperation;
-        let authority = owned
-            .authority
-            .as_ref()
-            .and_then(|authority| authority.task.clone());
-        // Reading the current workflow roots takes the same gate as authority.commit.
-        // Capture them just before that gate revalidates the workflow generation.
-        let builtin_assignment = (|| {
-            if let AgentOperation::Spawn(spawn) = &owned.request.operation {
-                let prepared = prepared
-                    .as_ref()
-                    .context("child spawn preparation is missing")?;
-                self.validate_spawn_access(spawn, &prepared.selection)?;
-            }
-            if let AgentOperation::Followup { target, .. } = &owned.request.operation {
-                let agent = self.agent_coordinator.resolve(target)?;
-                return self.prepare_builtin_assignment(
-                    agent
-                        .selection
-                        .as_ref()
-                        .and_then(|selection| selection.builtin),
-                );
-            }
-            if let Some(assignment) = &builtin_assignment {
-                assignment.validate(self.task_controller.current()?.as_ref())?;
-            }
-            Ok(builtin_assignment)
-        })();
-        let admit = || {
-            let builtin_assignment = builtin_assignment?;
-            self.validate_foreground_agent_identity(transaction, &owned)?;
-            let parent = &mut transaction.state.interaction;
-            let admission = match &owned.request.operation {
-                AgentOperation::Spawn(spawn) => {
-                    let prepared = prepared.context("child spawn preparation is missing")?;
-                    self.agent_coordinator.reserve_spawn(
-                        &owned.request,
-                        spawn,
-                        prepared,
-                        &parent.record().id,
-                        self.clock.now_ms(),
-                    )?
-                }
-                AgentOperation::Followup { target, message } => {
-                    let agent = self.agent_coordinator.resolve(target)?;
-                    self.agent_provider_factory
-                        .profiles
-                        .require_enabled(&agent.definition)?;
-                    self.agent_coordinator.reserve_followup_with_selection(
-                        &owned.request,
-                        target,
-                        message,
-                        &parent.record().id,
-                        self.clock.now_ms(),
-                        prepared.map(|prepared| prepared.selection),
-                    )?
-                }
-                _ => crate::error::bail!("child admission has another operation"),
-            }
-            .with_builtin_assignment(builtin_assignment);
-            let (work, newly_admitted) = match parent.admit_child(self, admission)? {
-                crate::agent::AgentCommit::Admitted(work) => (work, true),
-                crate::agent::AgentCommit::Existing(work) => (work, false),
-            };
-            self.agent_registry.insert(work.agent.clone());
-            let spawn = matches!(&owned.request.operation, AgentOperation::Spawn(_));
-            let warning = if spawn {
-                self.agent_provider_factory.profiles.snapshot()?.error
-            } else {
-                None
-            };
-            let value = AgentReply::Admitted {
-                agent: Box::new(work.agent.clone()),
-                task: Box::new(work.task.clone()),
-                admission: AdmissionSource::New { warning },
-            };
-            let admitted_child =
-                (newly_admitted && spawn).then(|| (work.agent.clone(), work.task.clone()));
-            Ok((
-                value,
-                if newly_admitted && work.launch {
-                    Some(work)
-                } else {
-                    None
-                },
-                admitted_child,
-            ))
-        };
-        let admitted = match authority {
-            Some(authority) => authority.commit(admit),
-            None => admit(),
-        };
-        self.agent_coordinator
-            .retain_task_admission(&owned.request.operation_id, owned.task_admission.take());
-        match admitted {
-            Ok((value, work, admitted_child)) => {
-                if let Some(work) = work {
-                    transaction
-                        .pending_agent_launch
-                        .push_back(PendingAgentLaunch {
-                            work,
-                            reply: Some((owned.response, value)),
-                        });
-                } else {
-                    let _ = owned.response.send(Ok(value));
-                }
-                let effects = match admitted_child {
-                    Some((run, task)) => self.prepare_foreground_child_spawn(
-                        transaction.state.interaction.record(),
-                        run,
-                        &task,
-                    )?,
-                    None => self.prepare_resident_agent_state(Some(
-                        transaction.state.interaction.record(),
-                    ))?,
-                };
-                Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-                    self.prepare_provider_delivery(effects)?,
-                )))
-            }
-            Err(error) => {
-                let _ = owned.response.send(Err(error));
-                Ok(ForegroundAction::Wait)
-            }
-        }
-    }
-
-    /// Publish a committed fresh child admission before its queued launch can run.
-    fn prepare_foreground_child_spawn(
-        &mut self,
-        parent: &Exchange,
-        run: Agent,
-        task: &crate::agent::AgentTask,
-    ) -> Result<AppliedProviderEvent> {
-        if self.agent_coordinator.take_deferred_agent_publication() {
-            return self.prepare_resident_agent_state(Some(parent));
-        }
-        let child = Self::queued_child_exchange(task);
-        let status = self.live_interaction_status(Some(parent))?;
-        let snapshot = self.observer.agent_snapshot(self)?;
-        let patch = self
-            .presentation
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
-            .publish_child_spawn(
-                parent,
-                run,
-                child,
-                &status,
-                self.observer.status_thoughts.load(Ordering::Relaxed),
-            )?;
-        let Some(patch) = patch else {
-            return self.prepare_resident_agent_state(Some(parent));
-        };
-        Ok(AppliedProviderEvent::Effects(vec![
-            AppliedProviderEvent::Update(SessionUpdate::Agent { snapshot }),
-            AppliedProviderEvent::Timeline(patch),
-        ]))
-    }
-
-    pub(crate) fn apply_foreground_agent_preparation(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        owned: OwnedAgentRequest,
-        prepared: Result<crate::agent::PreparedAgentSpawn>,
-        builtin_assignment: Option<crate::agent::BuiltinAssignment>,
-    ) -> Result<ForegroundAction> {
-        transaction.agent_command_active = false;
-        match prepared {
-            Ok(prepared) => self.commit_foreground_agent_admission(
-                transaction,
-                owned,
-                Some(prepared),
-                builtin_assignment,
-            ),
-            Err(error) => {
-                let _ = owned.response.send(Err(error));
-                Ok(ForegroundAction::Wait)
-            }
-        }
-    }
-
-    /// Revalidate interrupted tasks before persisting cleanup and notifying the caller.
-    pub(crate) fn apply_foreground_agent_interrupt(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        operation: AgentInterrupt,
-    ) -> Result<ForegroundAction> {
-        transaction.agent_command_active = false;
-        let AgentInterrupt {
-            items,
-            mut failures,
-            request,
-            result: reply,
-        } = operation;
-        let mut effects = Vec::new();
-        for item in items {
-            let agent_id = item.agent.id.clone();
-            match self.apply_foreground_agent_interrupt_item(item) {
-                Ok(item_effects) => effects.extend(item_effects),
-                Err(error) => {
-                    failures.push(error.context(format!("record interrupted child {agent_id}")))
-                }
-            }
-        }
-        let delivery = self.prepare_agent_state().and_then(|state| {
-            effects.push(state);
-            self.prepare_provider_delivery(AppliedProviderEvent::Effects(effects))
-        });
-        let _ = request
-            .response
-            .send(aggregate_failures(failures).map(|()| reply));
-        Ok(ForegroundAction::Effect(ForegroundJob::Publication(
-            delivery?,
-        )))
-    }
-
-    /// Record one interrupted child whose approvals were cancelled under live authority.
-    ///
-    /// The approval events name exactly the requests the unlocked cancellation removed, and the
-    /// cleanup obligation is released only when that child's own retry succeeded.
-    fn apply_foreground_agent_interrupt_item(
-        &mut self,
-        item: AgentInterruptItem,
-    ) -> Result<Vec<AppliedProviderEvent>> {
-        let AgentInterruptItem {
-            agent,
-            owner,
-            execution_owner: _,
-            interrupted_by,
-            cancelled,
-            cleanup,
-            provider,
-            approvals,
-            cleanup_succeeded,
-        } = item;
-        let Some(approvals) = approvals else {
-            // The unlocked job already reported this child's approval cancellation failure.
-            return Ok(Vec::new());
-        };
-        crate::error::ensure!(
-            *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
-                && self.agent_coordinator.resolve(&agent.id)?.id == agent.id,
-            "interrupted child authority changed during cleanup"
-        );
-        if let Some(expected) = &provider {
-            crate::error::ensure!(
-                self.child_provider_by_agent
-                    .get(&agent.id)
-                    .is_some_and(|current| Arc::ptr_eq(current, expected)),
-                "interrupted child provider was replaced during cleanup"
-            );
-        }
-        let mut effects = Vec::new();
-        for approval in approvals {
-            if let Some(update) = self.commit_managed_approval_cancellation(&owner, approval)? {
-                effects.push(AppliedProviderEvent::Update(update));
-            }
-        }
-        for task in cancelled {
-            let current = self
-                .agent_coordinator
-                .task(&task.id)
-                .context("interrupted queued task disappeared")?;
-            crate::error::ensure!(
-                current == task,
-                "interrupted queued task changed during cleanup"
-            );
-            self.persist_queued_cancellation(
-                &agent,
-                task,
-                QueuedTaskCancellation::Interrupted { by: interrupted_by },
-            )?;
-        }
-        if let Some(task) = cleanup.filter(|_| cleanup_succeeded) {
-            let current = self
-                .agent_coordinator
-                .cleanup_task(&agent.id)
-                .context("child cleanup obligation disappeared")?;
-            crate::error::ensure!(
-                current == task,
-                "child cleanup obligation changed during cleanup"
-            );
-            self.release_child_cleanup(agent, task)?;
-        }
-        Ok(effects)
-    }
-
-    /// Release a collected child's retained cleanup obligation and its execution slot.
-    ///
-    /// Clear only the collection failure while retaining the task's original error and state.
-    fn release_child_cleanup(
-        &mut self,
-        mut agent: Agent,
-        task: crate::agent::AgentTask,
-    ) -> Result<()> {
-        agent.state = AgentState::Ready;
-        agent.updated_at_ms = self.clock.now_ms();
-        self.store.clear_managed_cleanup(&agent, &task)?;
-        self.agent_registry.insert(agent.clone());
-        let agent_id = agent.id.clone();
-        self.agent_coordinator.retain(agent, task.clone())?;
-        self.agent_coordinator.settled(
-            &agent_id,
-            &task.id,
-            if task.state == ExchangeState::Complete {
-                crate::agent::AgentSettlementDisposition::Ready
-            } else {
-                crate::agent::AgentSettlementDisposition::Stopped
-            },
-        )?;
-        self.child_provider_by_agent.remove(&agent_id);
-        let execution = self.child_execution_by_agent.remove(&agent_id);
-        if execution.is_some() {
-            self.store
-                .release_session_lease(&agent_id, &self.client_id)?;
-        }
-        Ok(())
-    }
     /// Capture a plan scan as owned work that can run without the broker lock.
     pub(crate) fn prepare_foreground_control(
         &self,
@@ -8983,7 +5778,7 @@ impl HarnessBroker {
                 scope,
                 event,
             } => match event.as_ref() {
-                ProviderEvent::Agent { .. } => Ok(AppliedProviderEvent::None),
+                ProviderEvent::Agent { .. } => self.apply_observed_child(&observation),
                 ProviderEvent::Provider {
                     event: forge_provider_api::ProviderConnectionEvent::Unavailable(_),
                 } => self.apply_observed_child(&observation),
@@ -9098,29 +5893,6 @@ impl HarnessBroker {
                         None => AppliedProviderEvent::None,
                     },
                 ),
-                HostEvent::ChildWait {
-                    thread_id,
-                    turn_id,
-                    event,
-                } => {
-                    let parent = crate::provider::TurnAddress {
-                        scope: scope
-                            .invocation()
-                            .context("child wait has no parent invocation")?
-                            .clone(),
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                    };
-                    crate::error::ensure!(
-                        interaction.has_turn(&parent),
-                        "child wait does not address its original parent turn"
-                    );
-                    Ok(AppliedProviderEvent::Live(self.apply_parent_boundary(
-                        runtime,
-                        interaction,
-                        event.clone(),
-                    )?))
-                }
                 HostEvent::RetryUpdated { .. } => {
                     self.apply_provider_retry(interaction, &observation)
                 }
@@ -9414,63 +6186,6 @@ impl HarnessBroker {
             },
             timeline,
         }))
-    }
-
-    /// Apply a parent wait transition and prepare its ordered publication.
-    fn apply_parent_boundary(
-        &mut self,
-        runtime: &mut ExchangeRuntime,
-        interaction: &mut Exchange,
-        update: ChildWaitEvent,
-    ) -> Result<PendingLivePublication> {
-        let now_ms = self.clock.now_ms();
-        let previous = match update {
-            ChildWaitEvent::Started { agent_count } => {
-                let previous = interaction
-                    .commit_agent_wait(true, now_ms, |_, _| Ok::<_, crate::HarnessError>(()))?;
-                runtime.active_wait = Some(ActiveWait {
-                    exchange_id: interaction.id.clone(),
-                    started_at_ms: now_ms,
-                    agent_count,
-                });
-                previous
-            }
-            ChildWaitEvent::Updated { agent_count } => {
-                if let Some(wait) = runtime.active_wait.as_mut() {
-                    wait.agent_count = agent_count;
-                }
-                None
-            }
-            ChildWaitEvent::Finished => {
-                let previous = interaction
-                    .commit_agent_wait(false, now_ms, |_, _| Ok::<_, crate::HarnessError>(()))?;
-                runtime.active_wait = None;
-                previous
-            }
-        };
-        self.active_wait_projection = runtime.active_wait.clone();
-        let update = SessionUpdate::Timeline {
-            update: TimelineUpdate::Wait {
-                exchange_id: interaction.id.clone(),
-                wait: runtime.active_wait.clone(),
-            },
-        };
-        let timeline = if let Some(previous) = previous {
-            let status = self.live_interaction_status(Some(interaction))?;
-            let status_thoughts = self.observer.status_thoughts.load(Ordering::Relaxed);
-            let patch = self
-                .presentation
-                .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
-                .update_agent_wait(interaction, previous, &status, status_thoughts)?;
-            match patch {
-                Some(patch) => patch,
-                None => self.reconcile_committed_live_interaction(interaction)?,
-            }
-        } else {
-            self.publish_retained_root_status(interaction)?
-        };
-        Ok(PendingLivePublication { update, timeline })
     }
 
     /// Apply an already committed acceptance receipt directly to its original session input owner.
@@ -9792,43 +6507,7 @@ impl HarnessBroker {
         // A native identity collision sends the observation to its addressed saved owner.
         let mut retained_elsewhere = false;
         if !owns_resident_attempt {
-            let child_id = self
-                .child_exchange_runtime_by_agent
-                .iter()
-                .find(|(_, child)| matches_exchange(&child.exchange))
-                .map(|(id, _)| id.clone());
-            if let Some(child_id) = child_id {
-                let mut child = self
-                    .child_exchange_runtime_by_agent
-                    .remove(&child_id)
-                    .context("compaction owner disappeared")?;
-                let origin = address
-                    .as_ref()
-                    .filter(|address| address.scope.exchange_id.as_str() == child.exchange.id);
-                let result = self
-                    .retain_live_exchange_compaction(
-                        &mut child.exchange,
-                        &compaction,
-                        now_ms,
-                        origin,
-                    )
-                    .and_then(|position| {
-                        self.publish_exchange_compaction(&child.exchange, position)
-                    });
-                self.child_exchange_runtime_by_agent.insert(child_id, child);
-                match result {
-                    Ok(patch) => return Ok(Some(patch)),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            crate::error::HarnessError::ExistingCompactionOwner(_)
-                        ) =>
-                    {
-                        retained_elsewhere = true
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else if matches_exchange(interaction) {
+            if matches_exchange(interaction) {
                 match compaction::retain_root_compaction(
                     self,
                     interaction,
@@ -10665,7 +7344,6 @@ impl HarnessBroker {
             self.active_wait_projection.as_ref(),
             interaction,
         );
-        let running_children = self.agent_coordinator.visible_active_count();
         let waiting = if matches!(
             status,
             crate::session::state_machine::SessionPhase::Idle
@@ -10677,13 +7355,7 @@ impl HarnessBroker {
         } else {
             false
         };
-        if waiting
-            || (status == crate::session::state_machine::SessionPhase::Idle
-                && running_children > 0
-                && !interaction.is_some_and(|exchange| {
-                    exchange.is_finished() && exchange.cancellation_requested
-                }))
-        {
+        if waiting {
             status =
                 crate::session::state_machine::SessionPhase::working_between_turns(interaction);
         }
@@ -10812,7 +7484,6 @@ impl HarnessBroker {
         }
         let waiting = self.exchange_waiting_for_deliverables()?;
         if waiting.as_ref().map(|id| id.as_str()) != Some(parked.id.as_str())
-            || self.agent_coordinator.has_active_task(&parked.id)
             || !self
                 .check_runner
                 .exchange_owes_only_retired_checks(&parked.id)?
@@ -11266,10 +7937,6 @@ impl HarnessBroker {
         &mut self,
         params: crate::protocol::rollback::PrepareRollback,
     ) -> Result<(crate::protocol::rollback::RestorePreview, Vec<SessionEvent>)> {
-        crate::error::ensure!(
-            self.agent_coordinator.active_count() == 0,
-            "child execution must settle before workspace rollback"
-        );
         let crate::protocol::rollback::PrepareRollback { exchange_id, .. } = params;
         let exchange_id = self
             .store
@@ -11397,10 +8064,6 @@ impl HarnessBroker {
             "workspace" => {}
             _ => crate::error::bail!("unknown rollback scope"),
         }
-        crate::error::ensure!(
-            self.agent_coordinator.active_count() == 0,
-            "child execution must settle before workspace rollback"
-        );
         let preview_id = params.preview_id.context("preview_id is required")?;
         let objects = self.store.objects.clone();
         let session_id = self.session.id.clone();
@@ -11492,10 +8155,6 @@ impl HarnessBroker {
         &mut self,
         params: RollbackTarget,
     ) -> Result<(RestoreReceipt, Vec<SessionEvent>)> {
-        crate::error::ensure!(
-            self.agent_coordinator.active_count() == 0,
-            "child execution must settle before conversation rollback"
-        );
         self.require_restore_recovered()?;
         let requested = params.exchange_id.context("exchange_id is required")?;
         let target = self.store.checkpoint_owner(&self.session.id, &requested)?;
@@ -11931,8 +8590,9 @@ impl HarnessBroker {
         observation: OwnerObservation,
     ) -> Result<Vec<SessionEvent>> {
         let observation = match observation {
-            OwnerObservation::HostFileChange { .. } => {
-                crate::error::bail!("native child file effect has no managed assignment");
+            OwnerObservation::HostFileChange { binding_id, scope, change } => {
+                let applied = self.apply_observed_file_change(&binding_id, &scope, &change)?;
+                return Ok(self.prepare_provider_delivery(applied)?.events);
             }
             OwnerObservation::Event(event) => event,
             OwnerObservation::InputAcceptance {
@@ -12573,28 +9233,6 @@ impl Drop for HarnessBroker {
     }
 }
 
-/// Distinguish why an admitted child task ends before it ever dispatched.
-enum QueuedTaskCancellation {
-    /// An explicit interrupt or a collecting transition cancelled it on behalf of `by`; the
-    /// parent receives its report like any other cancelled task.
-    Interrupted { by: crate::agent::AgentSource },
-    /// Its child stopped on the preceding assignment.
-    PrerequisiteStopped { stopped_task_id: String },
-}
-
-/// Report every failure of a multi-target operation, keeping a lone failure's original error.
-fn aggregate_failures(failures: Vec<crate::error::HarnessError>) -> Result<()> {
-    let count = failures.len();
-    match failures
-        .into_iter()
-        .reduce(crate::HarnessError::with_secondary)
-    {
-        None => Ok(()),
-        Some(error) if count == 1 => Err(error),
-        Some(error) => Err(error.context(format!("{count} child operations failed"))),
-    }
-}
-
 /// Resolve the admitted turn explicitly named by a compaction notification.
 fn observed_compaction_address(observation: &HarnessEvent) -> Option<crate::provider::TurnAddress> {
     let HarnessEvent::Native { scope, event, .. } = observation else {
@@ -12753,14 +9391,6 @@ struct RollbackTarget {
 pub struct InterruptedRestore {
     pub applied: usize,
     pub files: usize,
-}
-
-#[derive(Deserialize)]
-struct StartAgent {
-    #[serde(default, deserialize_with = "parameter_hint")]
-    operation_id: Option<String>,
-    #[serde(flatten)]
-    spawn: crate::agent::SpawnAgentRequest,
 }
 
 #[derive(Serialize)]

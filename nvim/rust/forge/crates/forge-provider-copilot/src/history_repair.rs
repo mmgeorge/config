@@ -1,9 +1,9 @@
 //! Validates resumed native history before admitting another model request.
 
 use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
-use github_copilot_sdk::SessionEvent;
-use github_copilot_sdk::rpc::{EventsCursorStatus, HistoryTruncateRequest};
-use github_copilot_sdk::session_events::{
+use copilot_sdk::SessionEvent;
+use copilot_sdk::rpc::{EventsCursorStatus, HistoryTruncateRequest};
+use copilot_sdk::session_events::{
     AssistantMessageData, SessionEventType, ToolExecutionCompleteData,
 };
 use std::collections::{HashMap, HashSet};
@@ -81,7 +81,7 @@ fn repair_cut(history: &[SessionEvent]) -> Result<Option<String>> {
 /// it, so an abort recorded while a delegated agent runs names that agent's event as its
 /// parent. The primary scope omits those events and breaks the ancestry that proves an abort
 /// closed a call; every other check reads only main-agent events.
-async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<Vec<SessionEvent>> {
+async fn read_history(session: &copilot_sdk::session::Session) -> Result<Vec<SessionEvent>> {
     let mut cursor = None;
     let mut history = Vec::new();
     let mut seen_cursor = HashSet::new();
@@ -107,7 +107,8 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
         history.extend(
             page.events
                 .into_iter()
-                .filter(|event| event.ephemeral != Some(true)),
+                .filter(|event| event.event.ephemeral != Some(true))
+                .map(|record| record.event),
         );
         if !page.has_more {
             return Ok(history);
@@ -536,7 +537,7 @@ mod tests {
     #[test]
     fn repair_cuts_only_the_unanswered_suffix() -> Result<()> {
         use crate::{fixture as input, test_peer::turn};
-        use github_copilot_sdk::session_events::{
+        use copilot_sdk::session_events::{
             HookEndData, HookStartData, SessionModelChangeData,
         };
         let mut history = vec![

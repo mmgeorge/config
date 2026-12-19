@@ -1,6 +1,4 @@
 use super::{HarnessBroker, resolve_fork_name};
-use crate::exchange::HistoryDisposition;
-use crate::exchange::rollback::NativeBoundary;
 use crate::provider::{
     PromptMode, ProviderCapability, ProviderForkRequest, ProviderForkResult, ProviderInput,
     ProviderRequest, ProviderTimingRecord,
@@ -76,7 +74,6 @@ fn provider_fork_request(
             pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
-            child_agent: None,
         },
         target: crate::provider::ThreadOwner::root(&child.id),
         checkpoint_id,
@@ -85,122 +82,6 @@ fn provider_fork_request(
 }
 
 impl HarnessBroker {
-    pub(super) fn spawn_request(&self) -> Result<ProviderRequest> {
-        let mut root = self.provider_request(
-            ProviderInput::from_user_text(String::new()),
-            self.child_access_mode()?,
-        )?;
-        if root.model == "default"
-            && let Some(model) = &self.session.resolved_model
-        {
-            root.model = model.clone();
-        }
-        Ok(root)
-    }
-
-    pub(super) fn validate_spawn_access(
-        &self,
-        spawn: &crate::agent::SpawnAgentRequest,
-        selection: &crate::agent::AgentSelection,
-    ) -> Result<()> {
-        self.agent_provider_factory
-            .validate_spawn_access(&self.spawn_request()?, spawn, selection)
-    }
-
-    /// Pin the profile and source together before releasing the foreground owner.
-    pub(super) fn capture_agent_start(
-        &self,
-        root: &ProviderRequest,
-        spawn: &crate::agent::SpawnAgentRequest,
-        assigning_exchange: &str,
-    ) -> Result<super::AgentPreparation> {
-        use crate::agent::{AgentHistory, ProfileHistory};
-        let parent = self.providers.select(&self.session.provider)?;
-        let selected = self
-            .agent_provider_factory
-            .select_spawn(root, parent.clone(), spawn)?;
-        let selection = &selected.selection;
-        let failure = || {
-            format!(
-                "capture history for {} on {}",
-                selection.profile, selection.provider
-            )
-        };
-        let history = match selected.history {
-            ProfileHistory::Fresh => AgentHistory::Fresh,
-            ProfileHistory::Fork if selection.provider != parent => self
-                .store
-                .managed_spawn_history(&self.session.id, assigning_exchange)
-                .with_context(failure)?
-                .map_or(AgentHistory::Fresh, |record| {
-                    AgentHistory::Handoff(Box::new(record))
-                }),
-            ProfileHistory::Fork if self.capability.native_fork => self
-                .settled_agent_fork_point()
-                .with_context(failure)?
-                .map_or(AgentHistory::Fresh, AgentHistory::Native),
-            ProfileHistory::Fork => AgentHistory::Fresh,
-        };
-        Ok(super::AgentPreparation::Spawn(selected, history))
-    }
-
-    /// Capture the immutable provider position a managed child can copy during a parent turn.
-    pub(super) fn settled_agent_fork_point(&self) -> Result<Option<crate::agent::AgentForkPoint>> {
-        let exchanges = self.store.list_exchange_metadata(&self.session.id)?;
-        let settled = exchanges.iter().filter(|exchange| {
-            exchange.disposition() == HistoryDisposition::Current && exchange.is_finished()
-        });
-        let (provider_session_id, checkpoint_id) = match NativeBoundary::after(settled.clone()) {
-            NativeBoundary::Checkpoint(checkpoint) => {
-                let Some(thread) = &self.session.provider_session_id else {
-                    return Ok(None);
-                };
-                let Some(exchange) = settled
-                    .rev()
-                    .find(|exchange| exchange.native_checkpoint().is_some())
-                else {
-                    return Ok(None);
-                };
-                // A later turn without a boundary invalidates earlier pins in this exchange.
-                let Some(turn) = exchange.turn.last() else {
-                    return Ok(None);
-                };
-                let checkpoints = self.store.fork_checkpoints(
-                    &self.session.id,
-                    exchange,
-                    &self.session.provider,
-                    &self.capability,
-                )?;
-                if checkpoints.unavailable(turn).is_some() {
-                    return Ok(None);
-                }
-                (thread.clone(), checkpoint)
-            }
-            NativeBoundary::Empty => {
-                let Some(pin) = self.store.inherited_agent_checkpoint(
-                    &self.session.id,
-                    self.capability.conversation_rewind_stops_at_compaction,
-                )?
-                else {
-                    return Ok(None);
-                };
-                pin
-            }
-            NativeBoundary::Unrecorded { .. } => return Ok(None),
-        };
-        let agent_id = Uuid::new_v4().to_string();
-        let assignment = crate::provider::ThreadOwner::new(
-            self.session.id.clone().into(),
-            crate::provider::AgentId::new(agent_id.clone())?,
-        )?;
-        Ok(Some(crate::agent::AgentForkPoint {
-            target: self.managed_execution_owner(&assignment),
-            agent_id,
-            provider_session_id: provider_session_id.try_into()?,
-            checkpoint_id,
-        }))
-    }
-
     /// Parse the optional exact historical boundary shared by preflight and admission.
     pub(crate) fn selected_fork_turn(params: &ForkSession) -> Result<Option<(&str, &str)>> {
         match (params.exchange_id.as_deref(), params.turn_id.as_deref()) {

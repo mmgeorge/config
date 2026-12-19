@@ -194,7 +194,7 @@ pub(crate) fn notification(
     #[serde(rename_all = "camelCase")]
     struct Params<'a> {
         session_id: &'a str,
-        event: github_copilot_sdk::SessionEvent,
+        event: copilot_sdk::SessionEvent,
     }
     #[derive(Serialize)]
     struct Notification<'a> {
@@ -218,8 +218,8 @@ pub(crate) fn event(
     kind: &str,
     timestamp: &str,
     data: impl Serialize,
-) -> github_copilot_sdk::SessionEvent {
-    github_copilot_sdk::SessionEvent {
+) -> copilot_sdk::SessionEvent {
+    copilot_sdk::SessionEvent {
         id: id.into(),
         timestamp: timestamp.into(),
         parent_id: parent_id.map(str::to_owned),
@@ -342,12 +342,12 @@ pub(crate) fn status() -> impl Serialize {
     struct Status<'a> {
         version: &'a str,
     }
-    Status { version: "1.0.103" }
+    Status { version: "1.0.129" }
 }
 
 /// Advertise one model without negotiated capabilities.
 pub(crate) fn models() -> impl Serialize {
-    use github_copilot_sdk::rpc;
+    use copilot_sdk::rpc;
     let auto = rpc::Model {
         id: "auto".into(),
         name: "Auto".into(),
@@ -361,7 +361,7 @@ pub(crate) fn models() -> impl Serialize {
 
 /// Supply the automatic model and an alternative for a session model change.
 pub(crate) fn selection() -> impl Serialize {
-    use github_copilot_sdk::rpc;
+    use copilot_sdk::rpc;
     let auto = rpc::Model {
         id: "auto".into(),
         name: "Auto".into(),

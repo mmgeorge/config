@@ -21,8 +21,8 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::failure;
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
-use github_copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
-use github_copilot_sdk::session::Session;
+use copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
+use copilot_sdk::session::Session;
 use std::sync::atomic::Ordering;
 use std::{collections::HashSet, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
@@ -164,7 +164,10 @@ impl CopilotProvider {
         let session = state.session.read().await.clone();
         // The SDK session's own workspace path is Copilot's session-state directory, so the
         // project directory comes from the request that opened this binding.
-        let workspace = state.request.lock().await.workspace.clone();
+        let (workspace, delegation) = {
+            let binding = state.request.lock().await;
+            (binding.workspace.clone(), super::profile::delegation_enabled(&binding))
+        };
         let client = state.runtime.client(&workspace).await?;
         let models = tokio::select! {
             biased;
@@ -189,7 +192,12 @@ impl CopilotProvider {
             )
             .await?;
         pending.check_admission(ProviderOperation::TurnStart)?;
+        if delegation {
+            session.apply_agents(&request.configuration.agent_overrides, ProviderOperation::TurnStart).await?;
+            pending.check_admission(ProviderOperation::TurnStart)?;
+        }
         let callbacks = InvocationCallbacks {
+            agent_sink: delegation.then(|| event_sink.clone()),
             scope: request.scope.clone(),
             generation: 0,
             permissions: request.permissions.clone(),
@@ -228,6 +236,7 @@ impl CopilotProvider {
         }
         let instructions = request.user_message_block();
         let options = TurnOptions {
+            delegation,
             workspace,
             reported_event_types: state.reported_event_types.clone(),
             model: selected_model,
@@ -415,7 +424,7 @@ struct NativeToolWaits {
 }
 
 impl NativeToolWaits {
-    fn observe(&mut self, event: &github_copilot_sdk::SessionEvent, at: Instant) {
+    fn observe(&mut self, event: &copilot_sdk::SessionEvent, at: Instant) {
         let kind = event.event_type.as_str();
         if event.agent_id.is_some()
             || !matches!(
@@ -473,6 +482,7 @@ impl NativeToolWaits {
 }
 
 struct TurnOptions {
+    delegation: bool,
     scope: forge_provider_api::InvocationScope,
     /// Project directory of the binding, against which reported paths become relative.
     workspace: String,
@@ -578,6 +588,8 @@ async fn run(
         CopilotEventDecoder::new(sink.invocation_scope()?.clone(), options.workspace.clone())
             .with_spill_directory(owned_session.generation.spill_directory())
             .with_callbacks(native_callbacks.clone())
+            .with_history(Arc::downgrade(session))
+            .with_agent_dispatch(owned_session.agent_settings.lock().await.dispatch())
             .with_instructions(owned_session.instructions.clone())
             .with_reported_event_types(options.reported_event_types.clone());
     let retained_context = Arc::new(tokio::sync::Mutex::new(
@@ -707,6 +719,10 @@ async fn run(
                             .with_source(error)
                     })?;
                     let (observed_at_ms, observed_at) = subscription.receipt_time(&provider_event);
+                    if crate::events::decoder::child_event(&provider_event) {
+                        decoder.decode_at(&provider_event, observed_at_ms, output, sink).await?;
+                        continue;
+                    }
                     native_tool_waits.observe(&provider_event, observed_at);
                     normalize_internal(turn_event.observe(&provider_event), ProviderOperation::TurnStart, ProviderFailureKind::Protocol)?;
                     if provider_event.agent_id.is_none()
@@ -724,7 +740,7 @@ async fn run(
                     {
                         provider_aborted |= fields::<Idle>(&provider_event.data).aborted;
                     }
-                    if completes_exchange(&provider_event) {
+                    if completes_exchange(&provider_event, options.delegation) {
                         let aborted = provider_aborted || fields::<Idle>(&provider_event.data).aborted;
                         if decoder.root_address().is_none() && !aborted {
                             continue;
@@ -956,17 +972,32 @@ fn normalize_internal<T>(
     })
 }
 
-fn completes_exchange(event: &github_copilot_sdk::SessionEvent) -> bool {
-    // Session-wide idle waits for background terminals. Root assistant idle
-    // settles the foreground loop while those terminals retain their own owner.
-    event.agent_id.is_none()
-        && matches!(event.event_type.as_str(), "assistant.idle" | "session.idle")
+fn completes_exchange(event: &copilot_sdk::SessionEvent, delegation: bool) -> bool {
+    // Delegated sessions require a root session idle. Standalone assistant idle
+    // preserves independent background terminal lifetimes.
+    !crate::events::decoder::child_event(event)
+        && (event.event_type == "session.idle" || !delegation && event.event_type == "assistant.idle")
 }
 
 #[cfg(test)]
 mod tests {
     use super::NativeToolWaits;
     use std::time::Instant;
+
+    #[test]
+    fn only_root_session_idle_settles_delegated_work() {
+        let mut idle = crate::test_peer::event(
+            "idle", None, None, "session.idle", "2026-01-01T00:00:00Z",
+            crate::test_peer::encode(crate::test_peer::Empty {}),
+        );
+        assert!(super::completes_exchange(&idle, true));
+        idle.agent_id = Some("reader".into());
+        assert!(!super::completes_exchange(&idle, true));
+        idle.agent_id = None;
+        idle.event_type = "assistant.idle".into();
+        assert!(!super::completes_exchange(&idle, true));
+        assert!(super::completes_exchange(&idle, false));
+    }
 
     #[test]
     fn native_tool_wait_requires_a_complete_gap() -> crate::failure::Result<()> {

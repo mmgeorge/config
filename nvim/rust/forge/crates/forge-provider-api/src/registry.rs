@@ -68,8 +68,6 @@ pub struct ProviderCatalog {
 pub enum ProviderPurpose {
     /// A session's primary adapter.
     Session,
-    /// A delegated agent's independent adapter.
-    Child,
     /// An isolated generation runtime.
     Generation,
     /// An adapter opened solely for settings discovery.

@@ -1,8 +1,4 @@
-use crate::agents::ProfileSchema;
-use crate::{
-    ControlToolDefinition, agents::is_tool as is_agent_tool, checks::is_tool as is_check_tool, lsp,
-    session,
-};
+use crate::{ControlToolDefinition, checks::is_tool as is_check_tool, lsp, session};
 
 /// Describe which tools the turn can advertise. The executor verifies authority again at dispatch.
 #[derive(Default)]
@@ -18,8 +14,6 @@ pub struct Eligibility {
     pub checks: Option<bool>,
     pub lsp: bool,
     pub lsp_mutations: bool,
-    pub agents: bool,
-    pub profile_schema: Option<ProfileSchema>,
 }
 
 /// Keep discussion discovery and dispatch restricted to the same operations.
@@ -46,9 +40,6 @@ pub fn is_read_only(name: &str) -> bool {
             "plan_read"
                 | "plan_status"
                 | "harness_config"
-                | "agent_activity"
-                | "agent_list"
-                | "agent_tool_output"
                 | "check_status"
                 | "check_list"
                 | "check_detail"
@@ -64,7 +55,7 @@ pub struct Catalog;
 impl Catalog {
     /// Register a stable superset without granting invocation authority to disabled tools.
     pub fn registration_definitions(&self, root: bool) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Provider, None)
+        Self::definitions(super::plan::Submission::Provider)
             .into_iter()
             .filter(|definition| {
                 root || definition.name.starts_with("repository_") || lsp::is_tool(definition.name)
@@ -75,15 +66,11 @@ impl Catalog {
 
     /// Build the complete provider-neutral control-tool definition list.
     pub fn definition_list(&self) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Replay, None)
+        Self::definitions(super::plan::Submission::Replay)
     }
 
-    fn definitions(
-        submission: super::plan::Submission,
-        profile: Option<ProfileSchema>,
-    ) -> Vec<ControlToolDefinition> {
+    fn definitions(submission: super::plan::Submission) -> Vec<ControlToolDefinition> {
         [
-            super::agents::definitions(profile),
             super::repository::definitions(),
             super::plan::definitions(submission),
             super::questions::definitions(),
@@ -102,10 +89,10 @@ impl Catalog {
     /// Select definitions from captured availability and the task owner's workflow policy.
     pub fn available(
         &self,
-        mut eligibility: Eligibility,
+        eligibility: Eligibility,
         allows_task: impl Fn(&str) -> bool,
     ) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Provider, eligibility.profile_schema.take()).into_iter().filter(|definition| {
+        Self::definitions(super::plan::Submission::Provider).into_iter().filter(|definition| {
             let name = definition.name;
             if eligibility.discussion && !allows_discussion_tool(name) {
                 return false;
@@ -125,10 +112,7 @@ impl Catalog {
             if lsp::is_tool(name) {
                 return eligibility.lsp && (!lsp::is_mutation(name) || (eligibility.lsp_mutations && !eligibility.discussion));
             }
-            if !eligibility.root {
-                return name.starts_with("repository_") && eligibility.repository;
-            }
-            !is_agent_tool(name) || eligibility.agents
+            eligibility.root || (name.starts_with("repository_") && eligibility.repository)
         }).map(|mut definition| {
             if definition.name == super::plan::STATUS && eligibility.plan_authoring {
                     definition.description = "Show the active plan ID, its planning directory, proposal inventory, and whether authored files differ from the saved submission. Supply plan_id. Read docs/ and files/ with your usual read tools and edit them with your file-editing tool, not virtual plan tools or shell commands.";
@@ -141,16 +125,15 @@ impl Catalog {
     pub fn definition_list_for_owner(
         &self,
         root: bool,
-        agent_tools: bool,
         lsp_tools: bool,
     ) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Provider, None)
+        Self::definitions(super::plan::Submission::Provider)
             .into_iter()
             .filter(|definition| {
                 if lsp::is_tool(definition.name) {
                     return lsp_tools;
                 }
-                root && (!is_agent_tool(definition.name) || agent_tools)
+                root
             })
             .map(super::toolsets::with_requirement)
             .collect()
@@ -158,7 +141,7 @@ impl Catalog {
 
     /// Convert the canonical definitions into the MCP tool-list shape.
     pub fn mcp_tool_list(&self) -> Vec<ControlToolDefinition> {
-        Self::definitions(super::plan::Submission::Provider, None)
+        Self::definitions(super::plan::Submission::Provider)
             .into_iter()
             .map(super::toolsets::with_requirement)
             .collect()

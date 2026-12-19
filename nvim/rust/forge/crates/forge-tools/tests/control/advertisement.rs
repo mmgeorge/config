@@ -10,7 +10,6 @@ fn advertisement_adds_the_unavailable_requirement_only_once() {
     for name in [
         "lsp_definition",
         "harness_session_list",
-        "agent_spawn",
         "check_definition_edit",
         "plan_capture_file",
         "plan_submit",
@@ -39,11 +38,12 @@ fn advertisement_adds_the_unavailable_requirement_only_once() {
 #[test]
 fn toolsets_follow_the_visible_catalog() {
     let catalog = Catalog.definition_list();
+    assert!(!list(&catalog).iter().any(|set| set.name == "agent_*"));
+    assert!(!unavailable_reason("agent_spawn").contains("agent_*"));
     assert!(list(&[]).iter().all(|toolset| !toolset.enabled));
     for (name, expected) in [
         ("lsp_definition", "lsp_*"),
         ("harness_session_list", "harness_session_*"),
-        ("agent_spawn", "agent_*"),
         ("check_definition_edit", "check_definition_edit"),
         ("plan_submit", "plan_submit"),
         ("goal_status", "goal_status"),

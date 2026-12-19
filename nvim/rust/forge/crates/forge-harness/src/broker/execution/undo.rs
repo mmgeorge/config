@@ -91,10 +91,6 @@ impl HarnessBroker {
         expected_latest: &str,
         recovering: bool,
     ) -> Result<ConversationRewind> {
-        crate::error::ensure!(
-            self.agent_coordinator.active_count() == 0,
-            "child execution must settle before conversation rollback"
-        );
         if !recovering {
             self.require_restore_recovered()?;
         }

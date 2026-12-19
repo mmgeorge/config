@@ -214,7 +214,7 @@ mod startup_diagnostic_tests {
             AcpConnectionError::Collection {
                 process: Some(std::io::Error::other("private process path")),
                 reader: Some(reader),
-                driver: Some(Box::new(agent_client_protocol::util::internal_error(
+                driver: Some(Box::new(agent_client_protocol::Error::internal_error().data(
                     "private driver detail",
                 ))),
                 stderr: Some(stderr),

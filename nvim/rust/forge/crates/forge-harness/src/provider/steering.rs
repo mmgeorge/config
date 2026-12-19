@@ -7,7 +7,7 @@ const MAX_STEERING_REQUESTS: usize = 256;
 use super::{HarnessEventSink, ProviderError};
 
 #[derive(Clone, Debug)]
-/// Distinguishes user steering from child results delivered without user-prompt rendering.
+/// Distinguishes user steering from task entries and notices.
 pub enum SteeringInput {
     /// Records an explicit user addition in the parent timeline.
     User {
@@ -26,44 +26,23 @@ pub enum SteeringInput {
         text: String,
         submission: Arc<super::submission::Submission>,
     },
-    /// Adds an attributed child result while its transcript remains under the child.
-    AgentResult(forge_provider_api::forge::AgentResult),
-    /// Shares one informational delivery attempt with the managed child's durable inbox.
-    AgentMessage(forge_provider_api::forge::AgentMessage),
 }
 
 impl SteeringInput {
-    /// Returns the user's or task entry's text; a child result has no text of its own.
+    /// Returns the user's or task entry's text.
     pub fn text(&self) -> &str {
         match self {
             Self::User { text, .. }
             | Self::TaskNotice { text, .. }
             | Self::TaskEntry { text, .. } => text,
-            Self::AgentResult(_) => "",
-            Self::AgentMessage(message) => &message.text,
         }
     }
 
-    /// Preserve the sender and role of untracked agent input through native steering.
-    pub(crate) fn agent_context(&self) -> Option<forge_provider_api::forge::TurnInput> {
-        use forge_provider_api::forge::{TurnInput, TurnKind};
-        match self {
-            Self::AgentResult(result) => TurnInput::child_continuation(vec![result.clone()]),
-            Self::AgentMessage(message) => Some(TurnInput::new(TurnKind::AgentMessage {
-                message: message.clone(),
-            })),
-            Self::User { .. } | Self::TaskNotice { .. } | Self::TaskEntry { .. } => None,
-        }
-    }
-
-    /// Return explicit files carried by user steering, excluding generated child reports.
+    /// Return explicit files carried by user steering.
     pub(crate) fn attachments(&self) -> &[crate::attachment::InputAttachment] {
         match self {
             Self::User { attachments, .. } => attachments,
-            Self::TaskEntry { .. }
-            | Self::TaskNotice { .. }
-            | Self::AgentResult(_)
-            | Self::AgentMessage(_) => &[],
+            Self::TaskEntry { .. } | Self::TaskNotice { .. } => &[],
         }
     }
 
@@ -73,7 +52,6 @@ impl SteeringInput {
             Self::TaskEntry { submission, .. } | Self::TaskNotice { submission, .. } => {
                 Some(submission.clone())
             }
-            Self::AgentResult(_) | Self::AgentMessage(_) => None,
         }
     }
 
@@ -322,7 +300,6 @@ impl SteerCommand {
                 TurnKind::UserMessage { .. }
                     | TurnKind::PendingQuestions { .. }
                     | TurnKind::PlanDiscussion { .. }
-                    | TurnKind::ChildResults
             )
         {
             return Ok(Some(self));
@@ -352,7 +329,7 @@ impl SteerCommand {
     /// Attribute this input's acceptance to the invocation it is dispatched to.
     ///
     /// The parent's input receiver binds its sink to the exchange's first invocation for the
-    /// exchange's whole life, while a child result, a retry, or a check result continues the
+    /// exchange's whole life, while a retry or a check result continues the
     /// exchange under a successor invocation. The execution owner admits a steer only into the
     /// invocation that is active, and both it and the foreground refuse an acceptance published
     /// under any other invocation, so a steer into a successor must publish under that successor.
@@ -491,10 +468,7 @@ impl SteerCommand {
             }
         }
         if result.is_ok()
-            && !matches!(
-                self.input,
-                SteeringInput::AgentResult(_) | SteeringInput::TaskNotice { .. }
-            )
+            && !matches!(self.input, SteeringInput::TaskNotice { .. })
             && let Some(event_sink) = self.event_sink.take()
         {
             let publication = async {

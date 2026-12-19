@@ -204,6 +204,10 @@ impl CodexProvider {
                 },
             );
         }
+        let native_agents = session.native_agents.load(Ordering::Acquire);
+        if native_agents && !model.supports_v2 {
+            return Err(failure(ProviderOperation::TurnStart, ProviderFailureKind::Policy));
+        }
         let params = requests::StartTurn::new(
             thread_id.as_str(),
             native_input,
@@ -211,6 +215,7 @@ impl CodexProvider {
             &model,
             &session.system_instructions,
             security.turn(&session.workspace, session.isolated, session.background),
+            native_agents,
         );
         let native_confirmation = session
             .native_confirmation
@@ -542,7 +547,7 @@ async fn await_admission(
                 let method = Some(message.method.as_str());
                 let id = message.id.as_ref();
                 if method == Some("account/chatgptAuthTokens/refresh") && id.is_some() {
-                    handle_native_request(session, request, message).await?;
+                    handle_native_request(session, request, message, None).await?;
                     continue;
                 }
                 let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();

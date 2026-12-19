@@ -34,7 +34,7 @@ async fn catalog_peer(
 
 #[tokio::test]
 async fn workspace_catalog_reads_agent_and_skill_reports_without_opening_a_session() {
-    use github_copilot_sdk::rpc::{
+    use copilot_sdk::rpc::{
         AgentInfo, AgentsDiscoverRequest, ServerAgentList, ServerSkill, ServerSkillList,
         SkillsDiscoverRequest,
     };
@@ -68,6 +68,7 @@ async fn workspace_catalog_reads_agent_and_skill_reports_without_opening_a_sessi
         model: Some("paper".into()),
         path: Some("press.md".into()),
         enabled: Some(false),
+        ..Default::default()
     }]);
     let skills = provider.skill_list(context("skills"), query).await.unwrap();
     assert_eq!(skills.len(), 1);
@@ -85,7 +86,7 @@ async fn workspace_catalog_reads_agent_and_skill_reports_without_opening_a_sessi
 
 #[tokio::test]
 async fn binding_agent_catalog_requests_builtins_and_distinguishes_missing_from_empty() {
-    use github_copilot_sdk::rpc::{AgentInfo, AgentList, AgentListRequest};
+    use copilot_sdk::rpc::{AgentInfo, AgentList, AgentListRequest};
     let mut call = 0;
     let (provider, opened, _root, peer) =
         crate::support::open(tempfile::tempdir().unwrap(), None, move |request| {
@@ -117,7 +118,7 @@ async fn binding_agent_catalog_requests_builtins_and_distinguishes_missing_from_
 
 #[tokio::test]
 async fn native_mcp_server_reports_tools_without_a_host_launch() {
-    use github_copilot_sdk::rpc::{
+    use copilot_sdk::rpc::{
         McpConfiguredServer, McpConfiguredServerList, McpListToolsResult, McpTools,
     };
     let (provider, opened, _root, peer) =
@@ -129,7 +130,7 @@ async fn native_mcp_server_reports_tools_without_a_host_launch() {
                         enabled: true,
                         ..Default::default()
                     };
-                    server.live.status = github_copilot_sdk::session_events::McpServerStatus::Connected;
+                    server.live.status = copilot_sdk::session_events::McpServerStatus::Connected;
                     test_peer::response(request, McpConfiguredServerList { servers: vec![server] })
                 }
                 "session.mcp.listTools" => test_peer::response(
@@ -160,7 +161,7 @@ async fn native_mcp_server_reports_tools_without_a_host_launch() {
 /// Leave unrelated discoveries untouched while reconciling explicit session choices.
 #[tokio::test]
 async fn session_overrides_target_only_named_native_resources() {
-    use github_copilot_sdk::rpc::{
+    use copilot_sdk::rpc::{
         McpConfiguredServer, McpConfiguredServerList, McpDisableRequest, SessionSkillsListResult,
         Skill, SkillsEnableRequest,
     };

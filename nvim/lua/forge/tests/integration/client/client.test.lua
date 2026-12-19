@@ -10,6 +10,30 @@ local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+T["a nested editor event loop cannot acknowledge a frame twice"] = function()
+  local receive = require("forge.receive")
+  local messages, bytes, frames = {}, 0, 0
+  local receiver
+  receiver = receive.new({
+    decode = function(line) return line end,
+    dispatch = function(line)
+      table.insert(messages, line)
+      if #messages == 1 then
+        receive.push(receiver, "pear\n")
+        local resumed = false
+        vim.schedule(function() resumed = true end)
+        wait_until(function() return resumed end, "nested editor event did not run")
+      end
+    end,
+    consumed = function(size, count) bytes, frames = bytes + size, frames + count end,
+  })
+  MiniTest.finally(function() receive.close(receiver) end)
+  receive.push(receiver, "fig\n")
+  wait_until(function() return frames >= 2 end, "missing acknowledgements")
+  eq(messages, { "fig", "pear" })
+  eq({ bytes, frames }, { 9, 2 })
+end
+
 T["explicit pruning reports the result from a separate process"] = function()
   local client = require("forge.client")
   local notices = notify.capture()

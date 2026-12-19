@@ -219,7 +219,7 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
     Ok(())
 }
 use forge_harness_storage::{
-    continuation::{child_history, continuation_source, has_started_turn, read_exchange},
+    continuation::{continuation_source, has_started_turn, read_exchange},
     objects::ObjectStore,
 };
 use forge_provider_api::forge::HandoffEntry;
@@ -298,30 +298,6 @@ fn continued() -> Result<(Connection, tempfile::TempDir, ObjectStore)> {
     admit(&transaction, "source", child, Boundary::Continuation)?;
     transaction.commit()?;
     Ok((connection, directory, objects))
-}
-
-#[test]
-fn managed_history_respects_lineage_closed_rows_and_equal_clocks() -> Result<()> {
-    let (connection, _directory, _objects) = continued()?;
-    assert!(child_history(&connection, "source", "1")?.is_none());
-    let inherited = child_history(&connection, "child", "")?.unwrap();
-    assert_eq!(inherited.through_session_id, "source");
-    connection.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, opening_text)
-         VALUES (2, 'child', 3, 101, 101, 0, 'second'),
-                (3, 'child', 3, 101, 101, 0, 'third'),
-                (4, 'child', 3, 101, 101, 0, 'removed'),
-                (5, 'child', 3, 101, 101, 0, 'rolled back'),
-                (6, 'child', 1, 101, NULL, 0, 'active');
-         UPDATE exchange SET retracted_at_ms = 102 WHERE id = 4;
-         UPDATE exchange SET history_disposition = 1 WHERE id = 5;",
-    )?;
-    let history = child_history(&connection, "child", "")?.unwrap();
-    assert_eq!(history.through_session_id, "child");
-    assert_eq!(history.through_exchange_id, 3);
-    assert_eq!(history.history.len(), 3);
-    assert_eq!(history.history[0], inherited.history[0]);
-    Ok(())
 }
 
 #[test]
@@ -1003,32 +979,22 @@ fn nested_subagent_stops_at_the_first_non_subagent() -> Result<()> {
         row::create(&transaction, &agent)?;
     }
     use forge_harness_storage::{
-        delegation::{
-            Admission, Assignment,
-            runtime::{operations, task_operation},
-        },
-        exchange::ExchangeOwner,
+        delegation::runtime::{operations, task_operation},
         state_code::StoredState,
     };
     transaction.execute(
         "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind) VALUES (1, 'first', ?1, 1, 0)",
         [forge_exchange::ExchangeState::Running.storage_code()],
     )?;
-    let assignment = Assignment {
-        parent: ExchangeOwner {
-            session_id: "first",
-            exchange_id: "1",
-        },
-        child_session_id: "nested",
-        operation_id: "nested-work",
-        source: forge_exchange::agent::AgentSource::Model,
-        instruction: "Inspect the changes",
-    };
-    let Admission::Inserted { child_exchange_id } =
-        assignment.admit::<(), Settings>(&transaction, 2, 1, None, None)?
-    else {
-        forge_harness_storage::bail!("fresh assignment was replayed");
-    };
+    let child_exchange_id = transaction.query_row(
+        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind,
+             assigning_session_id, assigning_exchange_id, assignment_operation_id,
+             assignment_source, assignment_ordinal, opening_stream_id, opening_text)
+         VALUES ('nested', ?1, 2, 1, 'first', 1, 'nested-work', 'model', 1,
+             'inspection', 'Inspect charts') RETURNING id",
+        [forge_exchange::ExchangeState::Queued.storage_code()],
+        |row| row.get::<_, i64>(0),
+    )?.to_string();
     let tasks = operations(&transaction, "fork")?;
     assert_eq!(tasks, [("first".to_owned(), "nested-work".to_owned())]);
     assert!(operations(&transaction, "source")?.is_empty());

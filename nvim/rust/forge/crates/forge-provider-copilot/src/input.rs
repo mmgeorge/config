@@ -2,7 +2,7 @@ use super::error::native_failure;
 use forge_provider_api::input::FileAttachment;
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
-use github_copilot_sdk::types::{Attachment, MessageOptions};
+use copilot_sdk::types::{Attachment, MessageOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ pub fn message<'attachment>(
     attachments: impl IntoIterator<Item = &'attachment FileAttachment>,
 ) -> MessageOptions {
     let message = MessageOptions::new(prompt)
-        .with_agent_mode(github_copilot_sdk::types::AgentMode::Interactive);
+        .with_agent_mode(copilot_sdk::types::AgentMode::Interactive);
     let attachments: Vec<_> = attachments
         .into_iter()
         .map(|attachment| Attachment::File {
@@ -30,7 +30,7 @@ pub fn message<'attachment>(
 
 /// Hand one tracked native input to the SDK writer before waiting for its acknowledgement.
 pub async fn send(
-    session: &github_copilot_sdk::session::Session,
+    session: &copilot_sdk::session::Session,
     message: MessageOptions,
     dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
     authority: super::turn::NativeSendAuthority<'_>,
@@ -43,17 +43,17 @@ pub async fn send(
     struct SendMessage<'a> {
         session_id: &'a str,
         prompt: String,
-        agent_mode: github_copilot_sdk::types::AgentMode,
+        agent_mode: copilot_sdk::types::AgentMode,
         #[serde(skip_serializing_if = "Option::is_none")]
         attachments: Option<Vec<Attachment>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        mode: Option<github_copilot_sdk::types::DeliveryMode>,
+        mode: Option<copilot_sdk::types::DeliveryMode>,
     }
     // Reject an unencodable attachment before committing native dispatch.
     let params = serde_json::to_value(SendMessage {
         session_id: session.id().as_ref(),
         prompt: message.prompt,
-        agent_mode: github_copilot_sdk::types::AgentMode::Interactive,
+        agent_mode: copilot_sdk::types::AgentMode::Interactive,
         attachments: message.attachments,
         mode: message.mode,
     })
@@ -115,9 +115,9 @@ struct Acknowledgement {
 /// Preserve the failing SDK boundary after the send reaches the native writer.
 fn acknowledgement(
     operation: ProviderOperation,
-    reply: github_copilot_sdk::Result<serde_json::Result<Acknowledgement>>,
+    reply: copilot_sdk::Result<serde_json::Result<Acknowledgement>>,
 ) -> Result<String, ProviderError> {
-    use github_copilot_sdk::{ErrorKind, ProtocolErrorKind, SessionErrorKind};
+    use copilot_sdk::{ErrorKind, ProtocolErrorKind, SessionErrorKind};
     let reply = reply.map_err(|error| {
         let kind = match error.kind() {
             ErrorKind::Rpc { .. } => ProviderFailureKind::Rejected,

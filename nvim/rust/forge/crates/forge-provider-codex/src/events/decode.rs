@@ -140,7 +140,7 @@ pub enum CollabAgentTool {
 impl CollabAgentTool {
     /// Report whether the tool restarts work in an already-owned child.
     pub fn resumes_child(self) -> bool {
-        matches!(self, Self::SendInput | Self::ResumeAgent | Self::Wait)
+        matches!(self, Self::SendInput | Self::ResumeAgent | Self::FollowupTask)
     }
 }
 
@@ -197,7 +197,7 @@ struct CollabAgentState {
     status: CollabAgentStatus,
 }
 
-/// Decode the two pinned Codex app-server 0.164 collaboration item variants.
+/// Decode V2 collaboration items without treating tool completion as child collection.
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum CollaborationItem {
@@ -207,8 +207,7 @@ enum CollaborationItem {
         status: CollabAgentToolCallStatus,
         sender_thread_id: String,
         receiver_thread_ids: Vec<String>,
-        #[serde(rename = "prompt")]
-        _prompt: Option<String>,
+        prompt: Option<String>,
         #[serde(default)]
         agents_states: std::collections::HashMap<String, CollabAgentState>,
     },
@@ -216,12 +215,17 @@ enum CollaborationItem {
     SubAgentActivity {
         kind: SubAgentActivityKind,
         agent_thread_id: String,
+        agent_path: Option<String>,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
     },
 }
 
 /// Distinguish live child work from an observed child end without an impossible combination.
 #[derive(Clone, Debug)]
 pub enum NativeAgentStatus {
+    /// A V2 message may resume a previous child or just queue input.
+    Interacted,
     /// The child still has live work or a resumable wait.
     Active,
     /// The child reported a terminal outcome.
@@ -238,6 +242,10 @@ impl NativeAgentStatus {
 /// Retain native ancestry evidence privately until the adapter normalizes it.
 #[derive(Clone, Debug)]
 pub struct NativeAgentLifecycle {
+    pub effort: Option<String>,
+    pub task: Option<String>,
+    pub path: Option<String>,
+    pub model: Option<String>,
     /// The collaboration tool, absent for `subAgentActivity` records.
     pub tool: Option<CollabAgentTool>,
     pub starts_child: bool,
@@ -285,16 +293,22 @@ pub(crate) fn agent_lifecycle_list(
         CollaborationItem::SubAgentActivity {
             kind,
             agent_thread_id,
+            agent_path,
+            model,
+            reasoning_effort,
         } => {
             let status = match kind {
                 SubAgentActivityKind::Started => NativeAgentStatus::Active,
-                // An interaction reports no child state, so it changes no lifecycle.
-                SubAgentActivityKind::Interacted => return Ok(Vec::new()),
+                SubAgentActivityKind::Interacted => NativeAgentStatus::Interacted,
                 SubAgentActivityKind::Interrupted | SubAgentActivityKind::Completed => {
                     NativeAgentStatus::Finished
                 }
             };
             Ok(vec![NativeAgentLifecycle {
+                effort: reasoning_effort,
+                path: agent_path,
+                model,
+                task: None,
                 tool: None,
                 starts_child: kind == SubAgentActivityKind::Started,
                 parent_thread_id: event.parent.filter(|id| !id.is_empty()),
@@ -307,7 +321,7 @@ pub(crate) fn agent_lifecycle_list(
             status,
             sender_thread_id,
             receiver_thread_ids,
-            _prompt: _,
+            prompt,
             agents_states,
         } => {
             let spawn = tool == CollabAgentTool::SpawnAgent;
@@ -325,6 +339,10 @@ pub(crate) fn agent_lifecycle_list(
                     None => continue,
                 };
                 lifecycle_list.push(NativeAgentLifecycle {
+                    effort: None,
+                    path: None,
+                    model: None,
+                    task: prompt.clone(),
                     tool: Some(tool),
                     starts_child: spawn,
                     parent_thread_id: Some(sender_thread_id.clone()),
@@ -334,6 +352,10 @@ pub(crate) fn agent_lifecycle_list(
             }
             if lifecycle_list.is_empty() && spawn {
                 lifecycle_list.push(NativeAgentLifecycle {
+                    effort: None,
+                    path: None,
+                    model: None,
+                    task: prompt,
                     tool: Some(tool),
                     starts_child: true,
                     parent_thread_id: Some(sender_thread_id),

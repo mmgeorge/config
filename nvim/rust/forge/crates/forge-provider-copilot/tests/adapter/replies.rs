@@ -1,7 +1,7 @@
 //! Native SDK replies for model discovery, usage and history tests.
 
 use crate::test_peer::{Empty, event};
-use github_copilot_sdk::rpc;
+use copilot_sdk::rpc;
 
 /// Contrast complete and incomplete limits for models with multiple billing tiers.
 pub(super) fn limits() -> rpc::ModelsListResult {
@@ -13,12 +13,8 @@ pub(super) fn limits() -> rpc::ModelsListResult {
         }),
         ..Default::default()
     };
-    #[expect(
-        deprecated,
-        reason = "verify older peers that only advertise context_max"
-    )]
     let partial = rpc::ModelBillingTokenPrices {
-        context_max: Some(168_000),
+        max_prompt_tokens: Some(168_000),
         long_context: Some(rpc::ModelBillingTokenPricesLongContext {
             input_price: Some(1.),
             ..Default::default()

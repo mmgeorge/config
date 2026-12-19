@@ -14,6 +14,101 @@ use forge_provider_api::{
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
 };
 
+/// Describe this transport's observable limits without starting a provider.
+pub fn capability_report(
+    manifest: forge_provider_api::CapabilityManifest,
+    binding: Option<&forge_provider_api::BindingId>,
+    native_agents: bool,
+) -> forge_provider_api::CapabilityManifest {
+    use forge_provider_api::capability::{
+        Capability, CapabilityId as Id, CapabilityMethod as Method,
+        CapabilityRestriction as Restriction, UnavailableReason as Reason,
+    };
+    let role_preference = |id| {
+        let mut preference = Capability::limited(
+            id,
+            Method::TemporaryConfiguration,
+            Restriction::CustomRoleFiles,
+            "Save a preference for a unique user role before enabling delegation. Workspace roles require a matching Codex source path. Forge applies the private copy on open or resume with agents enabled and waits for a named child to confirm the setting.",
+        );
+        preference.application = forge_provider_api::capability::CapabilityApplication::Restart;
+        preference
+    };
+    let mut report = manifest.report(
+        binding,
+        "App Server V2",
+        [
+            role_preference(Id::AgentModel),
+            role_preference(Id::AgentEffort),
+            Capability::forge(
+                Id::MainToolIsolation,
+                "Codex children inherit the tool catalog. Forge uses the calling thread and turn to reject Main-only tools at dispatch.",
+            ),
+            Capability::unavailable(
+                Id::NativeSpawn,
+                Reason::Disabled,
+                "Enable agents in an interactive session with a V2-capable model.",
+            ),
+            Capability::limited(
+                Id::AgentCatalog,
+                Method::FileScan,
+                Restriction::CustomRoleFiles,
+                "Forge scans custom TOML files because Codex exposes no resolved role list. Built-ins and configuration-only roles may be missing. File presence cannot confirm enablement.",
+            ),
+            Capability::unavailable(
+                Id::AgentEnablement,
+                Reason::Unsupported,
+                "Codex rejects the per-role enabled field. Disabling all delegation is separate.",
+            ),
+            Capability::unavailable(
+                Id::ChildToolInheritance,
+                Reason::Disabled,
+                "Codex V2 dynamic tool inheritance requires an opt-in switch and copies the entire tool set.",
+            ),
+            Capability::unavailable(
+                Id::ChildToolExclusion,
+                Reason::Unsupported,
+                "Codex copies registered dynamic tools as a group. Individual tools cannot be hidden at registration.",
+            ),
+            Capability::unavailable(
+                Id::ChildCallerIdentity,
+                Reason::Unverified,
+                "Native thread and turn IDs identify the caller in probes. Forge must validate them before accepting privileged calls.",
+            ),
+            Capability::unavailable(
+                Id::ChildReplay,
+                Reason::Unverified,
+                "While Main is active, Forge can fill a missing final answer from a linked persistent child turn. Live traffic takes priority. Ephemeral threads rely on live events. Full transcript replay is unavailable.",
+            ),
+            Capability::unavailable(
+                Id::ChildInterrupt,
+                Reason::Unverified,
+                "A targeted interrupt was acknowledged, but the parent remained waiting.",
+            ),
+        ],
+    );
+    if native_agents {
+        for (id, explanation) in [
+            (Id::NativeSpawn, "Codex owns V2 delegation. Main can run checks while children work."),
+            (Id::ChildToolInheritance, "Codex inherits the entire dynamic tool catalog. Forge rejects root-only calls at dispatch."),
+            (Id::ChildCallerIdentity, "Each callback must match an admitted child thread and turn."),
+            (Id::ChildActivity, "Forge associates child events using native delegation, thread and turn identifiers."),
+            (Id::ChildApproval, "Only native requests routed to Forge require a host decision."),
+            (Id::ChildEditAttribution, "Only structured child file events identify an author. Shell changes may remain unattributed."),
+        ] {
+            if let Some(entry) = report.capability.iter_mut().find(|entry| entry.id == id) {
+                entry.support = Support::Supported;
+                entry.unavailable = None;
+                entry.explanation = Some(explanation.to_owned());
+                if matches!(id, Id::ChildActivity | Id::ChildCallerIdentity | Id::ChildEditAttribution) {
+                    entry.method = Method::EventCorrelation;
+                }
+            }
+        }
+    }
+    report
+}
+
 /// Bind this adapter's declaration to the factory supplied by the caller.
 pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
     ProviderDefinition {
@@ -72,6 +167,7 @@ fn capability() -> ProviderCapability {
             isolated_generation: true,
             terminal_termination: true,
             native_agent_suppression: true,
+            native_delegation: true,
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
             tracked_submission: true,

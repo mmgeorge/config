@@ -75,7 +75,7 @@ where
             // when Forge is using a per-store dispatcher.
             let target = metadata.target();
             return !matches!(self.destination, Destination::Store { .. })
-                || (target != "github_copilot_sdk" && !target.starts_with("github_copilot_sdk::"));
+                || (target != "copilot_sdk" && !target.starts_with("copilot_sdk::"));
         }
         let Some(writer) = self.writer() else {
             return false;

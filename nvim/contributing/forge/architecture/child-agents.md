@@ -1,35 +1,44 @@
-# Harness child agents and inspection
+# Native child agents and inspection
 
-A managed child has its own conversation and provider binding. The root session owns the assignment, its authority and the obligation to deliver a result. This separation lets a parent continue working while a child runs without giving the child control of the parent's task.
+The active provider owns delegation. It chooses the role, context, model, capacity and scheduling policy, and returns the result to its parent. Harness owns the [exchange](harness.md#exchanges-and-cancellation), records what it can observe and controls admission to Forge tools. An unavailable role, disabled delegation or exhausted native capacity never causes Forge to select another provider or launch a replacement child.
 
-## Child ownership
+## Execution and observation
 
-The agent coordinator records the child, assignment and link to the assigning exchange together before publishing the launch. Each child processes one assignment at a time. Follow-ups reuse its conversation. Other children can run concurrently within the root's configured capacity.
+Main can start [project checks](project-checks.md#explicit-selection-and-execution) while a child works. The provider can launch children while checks run. These operations share a workspace, so edits during a run can affect the inputs a check reads.
 
-The parent can finish a provider turn while children are active. Its [exchange](harness.md#exchanges-and-cancellation) stays open. Child completions enter the parent's inbox, where the owner can deliver them to an active turn or start a continuation. The [timeline](timeline.md) summarizes each child and loads its transcript on demand.
+The [provider runtime](../../../rust/forge/crates/forge-provider-runtime/src/agent.rs) registers a child against the original parent turn before publishing its items. The link can also identify the delegating tool. Each child has its own turn address and activity writer on the provider stream. The [broker](../../../rust/forge/crates/forge-harness/src/broker/observed_agents.rs) scopes child identities and threads to the binding, keeping delayed events separate from a replacement conversation. A child completion updates its own record. It cannot settle the parent's turn or advance a task.
+
+The [timeline](timeline.md#exchange-content) consumes these records. A launch acknowledgement, a returned handle, a final message and confirmed collection describe different stages of work. Losing observation can leave the outcome unconfirmed. It does not establish that a writer stopped.
+
+## Provider boundaries
+
+Interactive delegation and main-only tool isolation are separate capabilities. **Native** isolation means the provider restricts tool availability to Main. When Forge emulates that restriction, an inherited tool may still appear in a child's catalog. Forge rejects the call at dispatch if it can identify the child. A disabled isolation capability leaves native delegation available.
+
+| Adapter | Interactive delegation | Main-only tool isolation |
+| --- | --- | --- |
+| Codex | App-server V2 with an eligible model | Forge emulates isolation by checking thread and turn IDs on dynamic tool calls. |
+| Claude Code | Foreground Agent calls | Forge emulates isolation by correlating SDK tool-use IDs with parent and child events. Native role limits also apply. |
+| Copilot | Native task tools | Best effort. Forge restricts attributed child tool calls. Calls without child attribution may use Main's tool context. |
+| Antigravity | Native tools in the interactive ACP profile | Disabled. Shared MCP requests do not reliably distinguish Main from a child. |
+
+A provider can route [approval requests](permissions.md#native-child-callbacks) without identifying the child. Permission prompts and tool isolation use separate evidence. The editor exposes parent Stop and read-only child inspection. A parent interruption does not guarantee that every detached descendant stopped. Forge offers no manual spawn, child messaging, follow-up queue or individual cancellation action.
 
 ## Agent definitions
 
-The inspection picker and its completion use the provider's role catalog. A row can represent a built-in with no file, and an omitted enablement field leaves invocation eligibility unknown. Managed assignments use a separate source of instructions and access limits because a reported role name alone cannot supply them.
+[Provider configuration](provider-configuration.md#agent-preferences) determines which roles Forge can inspect or customize. A reported name provides no execution authority. The provider may still reject a role, apply its own tool restrictions or resolve a different model. Reported execution settings belong to the observed run.
 
-The root provider determines which [native agent files](../../../rust/forge/crates/forge-provider-api/src/discovery.rs) Harness reads. Harness extracts instructions and model defaults from Markdown or TOML and skips definitions that exclude subagent use. When directories in one scope define the same name, the last directory in the adapter's search order wins. Conflicting definitions in one directory are unavailable. An enabled workspace definition takes precedence over an enabled user definition of the same name.
+## Older sessions and the mock provider
 
-Harness stores enablement and model preferences by provider, scope, file path and agent name. At launch it combines the native definition with the saved choices and validates the selection against the root provider. Follow-ups keep the child's original conversation and model selection. Harness checks that the name is still enabled before accepting work.
-
-When the provider supports a fork and the parent has a usable checkpoint, a new child inherits completed conversation history through that checkpoint. Otherwise it starts with the assignment. Inherited context conveys no authority. The child's [permissions](permissions.md#access-and-approval) can narrow the parent's access, and the parent retains control of planning, completion and delegation.
-
-## Repository reservations
-
-Children share the same checkout. A shared repository reservation protects each assignment from conflicting exclusive operations, but two write-capable children can still change the same files. Checks and managed child work exclude each other. The coordinator checks both under the same lock so a queued launch cannot race check admission.
-
-## Interruption
-
-An interrupt cancels queued work and closes the affected child's pending approvals. Running work keeps its slot and lease until the owner confirms provider cleanup. If cleanup fails, the child remains in a closing state and a later interrupt can retry collection. After owner loss, recovery marks unfinished assignments interrupted without replaying them.
-
-## Provider-native children
-
-A provider's internal child thread has no managed assignment or Harness callback authority. The bridge filters its lifecycle and output so they cannot appear as work by the delegating turn.
+Saved managed assignments retain their historical identities and transcripts. Opening one grants no execution authority. The mock provider emits native lifecycle events through the same observation path as interactive providers. Tests seed archived assignments directly when they need to exercise history readers.
 
 ## Session inspection
+
+Forge can recover some missing replies during active observation. Codex reads a persistent child turn when the parent, thread and turn match. Live traffic takes priority over that read. Claude uses a completed Agent result only when it identifies one foreground child. Copilot can complete an observed message fragment from SDK history for the same task and message. Antigravity requires a fresh log linked by ACP and an unambiguous answer. These paths preserve live answers and leave unverified details incomplete.
+
+Reopening a session reads the evidence Forge saved. It does not start a provider or search native transcript directories.
+
+The parent timeline keeps individual links under Thought and a separate Agents fold per exchange. The fold counts child identities independently of display names or the number of reported turns. The live view derives measurements from child exchanges. Each native notice stores a compact summary alongside its detail so saved views can render the same rows without reconstructing child turns. The child’s observed model and thinking level take precedence over role preferences. Missing measurements stay unknown.
+
+When a session forks, the picker lists saved native children from the exchanges the fork inherited. The timeline keeps the same read-only links. Selecting a child checks its original exchange against that history before opening the transcript. Later work in the source session stays outside the fork.
 
 Inspection reads saved history through a read-only snapshot. Access depends on the caller's permission to read the target workspace. The target session's grants do not transfer. Results are paged, and diagnostic log inspection omits private fields. Reading history never acquires execution ownership of the inspected session.

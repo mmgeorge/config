@@ -4,8 +4,8 @@ use super::{AcpConnection, AcpHandler, AcpLaunch, input::AcpSubmission};
 use crate::events::ClientRequest;
 use crate::support::peer::{Empty, RequestId, call, reply};
 use crate::support::{FixtureReceipt, InMemoryPeer, wire_peer_handler};
-use agent_client_protocol::schema::v1::RequestPermissionResponse;
-use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, RequestPermissionOutcome};
+use agent_client_protocol::v1::schema::RequestPermissionResponse;
+use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, RequestPermissionOutcome};
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
 use forge_provider_api::submission::InputReceipt;
@@ -95,7 +95,7 @@ impl WireFixture {
         self.connection
             .request(
                 "session/new",
-                agent_client_protocol::schema::v1::NewSessionRequest::new("."),
+                agent_client_protocol::v1::schema::NewSessionRequest::new("."),
             )
             .await
             .map_err(|error| {
@@ -153,7 +153,7 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
             request.params.prompt,
             vec![
                 ContentBlock::from("image context"),
-                ContentBlock::Image(agent_client_protocol::schema::v1::ImageContent::new(
+                ContentBlock::Image(agent_client_protocol::v1::schema::ImageContent::new(
                     "AQID",
                     "image/png"
                 )),

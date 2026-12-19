@@ -237,9 +237,7 @@ impl Handoff {
                 &self.from_provider,
                 &self.source_session_id,
             )),
-            HandoffRecipient::Child => writer.text(
-                "This is the parent’s earlier conversation. Use it as background for your assignment.",
-            ),
+            HandoffRecipient::Child => {}
         }
         for exchange in &self.exchanges {
             write_exchange(writer, exchange);

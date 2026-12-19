@@ -2,8 +2,8 @@ use crate::failure::{Context, Result};
 use forge_provider_api::session::McpLaunch;
 use forge_provider_api::{SanitizedMessage, catalog::McpStatus};
 use futures_util::{FutureExt, StreamExt, stream};
-use github_copilot_sdk::rpc::{McpDisableRequest, McpEnableRequest, McpStartServerRequest};
-use github_copilot_sdk::session_events::McpServerStatus;
+use copilot_sdk::rpc::{McpDisableRequest, McpEnableRequest, McpStartServerRequest};
+use copilot_sdk::session_events::McpServerStatus;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,12 +16,12 @@ pub(super) struct StatusMap {
 
 impl StatusMap {
     /// Apply a native update to its server without replacing observations for other servers.
-    pub(super) fn observe(&mut self, event: &github_copilot_sdk::SessionEvent) {
+    pub(super) fn observe(&mut self, event: &copilot_sdk::SessionEvent) {
         let kind = event.event_type.as_str();
         let data = &event.data;
         if kind == "session.mcp_servers_loaded" {
             if let Ok(loaded) =
-                github_copilot_sdk::session_events::SessionMcpServersLoadedData::deserialize(data)
+                copilot_sdk::session_events::SessionMcpServersLoadedData::deserialize(data)
             {
                 for server in loaded.servers {
                     self.rows.insert(
@@ -48,7 +48,7 @@ impl StatusMap {
         };
         let (status, error) = match kind {
             "session.mcp_server_status_changed" => {
-                let Ok(change) = github_copilot_sdk::session_events::SessionMcpServerStatusChangedData::deserialize(data) else {
+                let Ok(change) = copilot_sdk::session_events::SessionMcpServerStatusChangedData::deserialize(data) else {
                     return;
                 };
                 (
@@ -120,10 +120,10 @@ fn readiness(status: &McpServerStatus) -> McpStatus {
 }
 
 pub(super) fn scope(
-    source: &github_copilot_sdk::session_events::McpServerSource,
+    source: &copilot_sdk::session_events::McpServerSource,
 ) -> Option<forge_provider_api::catalog::ResourceScope> {
     use forge_provider_api::catalog::ResourceScope;
-    use github_copilot_sdk::session_events::McpServerSource;
+    use copilot_sdk::session_events::McpServerSource;
     match source {
         McpServerSource::Workspace => Some(ResourceScope::Workspace),
         McpServerSource::User => Some(ResourceScope::Global),
@@ -161,6 +161,7 @@ pub async fn apply_overrides(
                 crate::transport::request::typed(
                     "session.mcp.enable",
                     mcp.enable(McpEnableRequest {
+                        expected_installation_id: None,
                         server_name: server.name.clone(),
                     }),
                 )
@@ -170,6 +171,7 @@ pub async fn apply_overrides(
                 crate::transport::request::typed(
                     "session.mcp.disable",
                     mcp.disable(McpDisableRequest {
+                        expected_installation_id: None,
                         server_name: server.name.clone(),
                     }),
                 )
@@ -336,7 +338,7 @@ async fn verify_selected(
 }
 
 /// Extract the SDK's display message without including the RPC code or response data.
-pub(super) fn rpc_error_detail(error: &github_copilot_sdk::Error) -> Option<SanitizedMessage> {
+pub(super) fn rpc_error_detail(error: &copilot_sdk::Error) -> Option<SanitizedMessage> {
     super::error::sdk_message(error).and_then(SanitizedMessage::mcp_detail)
 }
 
@@ -396,6 +398,7 @@ fn launch_request(launch: &McpLaunch) -> McpStartServerRequest {
         tools,
     };
     McpStartServerRequest {
+        expected_installation_id: None,
         server_name: launch.name.clone(),
         config: Some(serde_json::to_value(config).expect("validated MCP config encodes as JSON")),
     }
@@ -471,8 +474,8 @@ mod tests {
 
     #[test]
     fn mcp_rpc_detail_keeps_the_native_reason() {
-        let error = github_copilot_sdk::Error::with_message(
-            github_copilot_sdk::ErrorKind::Rpc { code: -32603 },
+        let error = copilot_sdk::Error::with_message(
+            copilot_sdk::ErrorKind::Rpc { code: -32603 },
             "Request session.mcp.startServer failed with message: handshake closed\nprocess exited",
         );
         assert_eq!(

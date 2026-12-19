@@ -1,25 +1,8 @@
-//! Persist the parent exchange, assignment controls and managed identity.
+//! Read archived managed child identities and assignments.
 use super::{decode_source, entity};
-use crate::Result;
-use crate::ensure;
-use crate::{
-    admission::{ExchangeAdmission, allocate_exchange},
-    content,
-    exchange::{self, ExchangeOwner},
-    identity::{read_id, row_id},
-    session,
-};
-use forge_exchange::{
-    Exchange, ExchangeState, ManagedSpawnHistory,
-    agent::{AgentSource, AgentTask},
-};
+use crate::{Result, content, exchange::{self, ExchangeOwner}, identity::read_id, session};
+use forge_exchange::{ExchangeState, agent::AgentTask};
 use rusqlite::{Connection, OptionalExtension, params};
-
-#[derive(Clone, Copy)]
-pub enum ParentAdmission {
-    Retain,
-    CompleteManual,
-}
 
 const MANAGED_AGENT_SELECT: &str = "WITH RECURSIVE member(id) AS (
          SELECT id FROM session WHERE id = ?1
@@ -32,84 +15,6 @@ const MANAGED_AGENT_SELECT: &str = "WITH RECURSIVE member(id) AS (
      FROM member JOIN session AS child ON child.id = member.id
      JOIN subagent ON subagent.session_id = child.id
      WHERE child.id <> ?1 AND child.deleted = 0";
-
-pub fn admit_parent(
-    transaction: &Connection,
-    parent: &Exchange,
-    task: &AgentTask,
-    parent_admission: ParentAdmission,
-) -> Result<String> {
-    let parent_exists: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM exchange WHERE id = ?1 AND session_id = ?2)",
-        params![parent.id, parent.session_id],
-        |row| row.get(0),
-    )?;
-    if matches!(parent_admission, ParentAdmission::CompleteManual) {
-        ensure!(
-            !parent_exists
-                && task.source == AgentSource::User
-                && parent.state() == ExchangeState::Running
-                && parent.turn.is_empty()
-                && parent.input_message_id.is_none()
-                && parent.checkpoint_before.is_none()
-                && parent.checkpoint_after.is_none(),
-            "manual child admission requires a fresh user-owned parent without provider work"
-        );
-    }
-    let parent_exchange_id = if parent_exists {
-        parent.id.clone()
-    } else {
-        ensure!(
-            matches!(task.source, AgentSource::User),
-            "model delegation has no admitted parent exchange"
-        );
-        let opening = exchange::Opening {
-            ordinal: parent.ordinal,
-            state: ExchangeState::Running,
-            prompt_id: None,
-            approval_mode: parent.approval_mode,
-            access_label: parent.opening_access_label.clone(),
-            input: exchange::OpeningInput::UserText,
-        };
-        allocate_exchange(
-            transaction,
-            ExchangeAdmission {
-                origin: &crate::admission::ExchangeOrigin::load(transaction, &parent.session_id)?,
-                session_id: &parent.session_id,
-                opened_at_ms: parent.created_at_ms,
-                opening: &opening,
-                text: Some(&parent.prompt),
-                input_id: None,
-                question_id: None,
-                assigning_exchange_id: None,
-            },
-        )?
-        .to_string()
-    };
-
-    Ok(parent_exchange_id)
-}
-
-pub fn selection_json(
-    task: &AgentTask,
-    history: Option<&ManagedSpawnHistory>,
-    selection: Option<&forge_exchange::agent::AgentSelection>,
-) -> Result<Option<String>> {
-    // The first assignment owns the immutable handoff. Later manual rows own model controls.
-    ensure!(
-        task.ordinal == 1 || history.is_none(),
-        "a follow-up cannot replace child history"
-    );
-    let selection_json = if task.ordinal == 1 {
-        history.map(serde_json::to_string).transpose()?
-    } else if task.source == AgentSource::User {
-        selection.map(serde_json::to_string).transpose()?
-    } else {
-        None
-    };
-
-    Ok(selection_json)
-}
 
 pub fn operations(connection: &Connection, root: &str) -> Result<Vec<(String, String)>> {
     let mut statement = connection.prepare_cached(
@@ -131,22 +36,6 @@ pub fn operations(connection: &Connection, root: &str) -> Result<Vec<(String, St
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     Ok(operations)
-}
-
-pub fn write_identity(
-    connection: &Connection,
-    id: &str,
-    provider_thread_id: Option<&str>,
-    updated_at_ms: i64,
-) -> Result<bool> {
-    let changed = connection.execute(
-        "UPDATE session SET provider_thread_id = COALESCE(?2, provider_thread_id),
-                updated_at_ms = MAX(updated_at_ms, ?3)
-             WHERE id = ?1 AND deleted = 0 AND session_type = 4",
-        params![id, provider_thread_id, updated_at_ms],
-    )?;
-
-    Ok(changed == 1)
 }
 
 pub fn task_operation(
@@ -218,30 +107,6 @@ pub fn task_operation(
         completed_at_ms,
     }))
 }
-pub fn clear_cleanup(
-    transaction: &Connection,
-    agent_id: &str,
-    updated_at_ms: i64,
-    task: &AgentTask,
-    completed_at_ms: i64,
-) -> Result<()> {
-    let changed = transaction.execute(
-                "UPDATE exchange SET close_diagnostic = NULL
-                 WHERE id = ?1 AND session_id = ?2 AND assignment_operation_id = ?3 AND closed_at_ms = ?4",
-                params![row_id(&task.id)?, agent_id, task.operation_id, completed_at_ms],
-            )?;
-    ensure!(
-        changed == 1,
-        "child cleanup has no matching closed assignment"
-    );
-    transaction.execute(
-        "UPDATE session SET updated_at_ms = MAX(updated_at_ms, ?2) WHERE id = ?1 AND deleted = 0",
-        params![agent_id, updated_at_ms],
-    )?;
-
-    Ok(())
-}
-
 pub fn managed_agent_headers<Agent>(
     connection: &Connection,
     root: &str,

@@ -186,7 +186,7 @@ M.view_specs = {
       hints = { review_status = function() return "open plan" end } },
     { id = "compact", label = "compact", desc = "Compact the current session's context", modes = "n" },
     { id = "status_details", label = "status", desc = "Read the complete current Harness status", modes = "n" },
-    { id = "agent", label = "agents", desc = "Switch or start a child-agent timeline", modes = "n",
+    { id = "agent", label = "agents", desc = "Inspect Main and child timelines", modes = "n",
       prompt_slash = "/agents", prompt_picker = "open_agent_picker" },
     { id = "rename_session", label = "rename", desc = "Rename the current Harness session", modes = "n" },
     { id = "sessions", label = "sessions", desc = "Search and preview durable Harness sessions", modes = "n",

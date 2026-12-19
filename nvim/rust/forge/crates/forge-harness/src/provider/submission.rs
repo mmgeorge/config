@@ -538,7 +538,6 @@ impl SubmissionStore {
             pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
-            child_agent: None,
         }
     }
 }

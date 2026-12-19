@@ -1,6 +1,5 @@
 //! Define control tools and validate their inputs without acquiring execution authority.
 
-pub mod agents;
 pub mod checks;
 pub mod compact;
 pub mod config;

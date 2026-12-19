@@ -49,8 +49,8 @@ pub(super) fn hook(
     session_id: &str,
     tool_name: &str,
     tool_args: impl Serialize,
-) -> github_copilot_sdk::hooks::PreToolUseInput {
-    github_copilot_sdk::hooks::PreToolUseInput {
+) -> copilot_sdk::hooks::PreToolUseInput {
+    copilot_sdk::hooks::PreToolUseInput {
         session_id: session_id.into(),
         timestamp: 0.,
         working_directory: ".".into(),
@@ -225,7 +225,7 @@ pub(super) fn failed<'input>(
 
 /// Start a search agent on the parent tool's call identity.
 pub(super) fn agent_start(call: &str) -> impl Serialize {
-    github_copilot_sdk::session_events::SubagentStartedData {
+    copilot_sdk::session_events::SubagentStartedData {
         agent_description: "search".into(),
         agent_display_name: "Search".into(),
         agent_name: "search".into(),

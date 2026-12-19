@@ -1,5 +1,5 @@
 use forge_provider_api::{ProviderContextWindow, ProviderModel};
-use github_copilot_sdk::Model;
+use copilot_sdk::Model;
 
 /// Normalize a native model with tier-specific context sizes when available.
 pub fn model_descriptor(model: Model) -> ProviderModel {
@@ -15,7 +15,7 @@ pub fn model_descriptor(model: Model) -> ProviderModel {
     let long_context = token_prices.and_then(|prices| prices.long_context.as_ref());
     #[allow(deprecated)] // Copilot used contextMax for the same prompt budget.
     let default_capacity = token_prices.and_then(|prices| {
-        let prompt_tokens = prices.max_prompt_tokens.or(prices.context_max);
+        let prompt_tokens = prices.max_prompt_tokens;
         tier_limit(prompt_tokens)
     });
     let mut context_window = vec![ProviderContextWindow {
@@ -28,7 +28,7 @@ pub fn model_descriptor(model: Model) -> ProviderModel {
     }];
     if let Some(long_context) = long_context {
         #[allow(deprecated)]
-        let prompt_tokens = long_context.max_prompt_tokens.or(long_context.context_max);
+        let prompt_tokens = long_context.max_prompt_tokens;
         context_window.push(ProviderContextWindow {
             id: "long_context".into(),
             token_limit: tier_limit(prompt_tokens),

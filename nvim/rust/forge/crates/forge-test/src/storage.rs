@@ -193,6 +193,54 @@ impl Test {
     }
 }
 
+/// Attach a legacy child to a single completed exchange in a closed fixture.
+pub fn seed_archived_child(data: &Path, session: &str) -> Result<String> {
+    let mut connection = archive(data)?;
+    let transaction = connection.transaction()?;
+    let parent: i64 = transaction.query_row(
+        "SELECT id FROM exchange WHERE session_id = ?1",
+        [session],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
+             settings, deleted, created_at_ms, updated_at_ms)
+         SELECT 'archived', workspace_path, 'Survey', 4, id, provider, settings, 0, 1, 2
+         FROM session WHERE id = ?1",
+        [session],
+    )?;
+    transaction.execute(
+        "INSERT INTO subagent (session_id, profile, model_id, service_tier, source,
+             instructions, forked, reasoning_effort, approval_mode, write_access)
+         VALUES ('archived', 'survey', 'mock', 0, 'model', '', 0, 'medium', 'ask', 'off')",
+        [],
+    )?;
+    let child = transaction.query_row(
+        "INSERT INTO exchange (session_id, state, opened_at_ms, closed_at_ms, opening_kind,
+             assigning_exchange_id, assigning_session_id, assignment_operation_id,
+             assignment_source, assignment_ordinal, opening_stream_id, opening_text_end_byte, opening_text)
+         VALUES ('archived', 3, 1, 2, 1, ?1, ?2, 'count', 'model', 1,
+             'survey', 11, 'Count trees') RETURNING id",
+        rusqlite::params![parent, session],
+        |row| row.get::<_, i64>(0),
+    )?;
+    transaction.execute(
+        "INSERT INTO exchange_summary (exchange_id, opening_text_end_byte, thinking_has_detail,
+             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
+             check_has_detail, check_run_count, check_definition_count,
+             check_definition_passed_count, check_case_count, check_case_passed_count,
+             timeline_has_notices)
+         VALUES (?1, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
+        [child],
+    )?;
+    transaction.execute(
+        "UPDATE exchange_summary SET agent_completed_count = 1 WHERE exchange_id = ?1",
+        [parent],
+    )?;
+    transaction.commit()?;
+    Ok(child.to_string())
+}
+
 /// Include both incomplete child usage and usage outside the selected tree.
 pub fn seed_token_history(data: &Path, session: &str) -> Result<()> {
     let mut connection = archive(data)?;
@@ -211,7 +259,7 @@ pub fn seed_token_history(data: &Path, session: &str) -> Result<()> {
             transaction.execute(
                 "INSERT INTO subagent (session_id, profile, model_id, service_tier, source,
                     instructions, forked, reasoning_effort, approval_mode, write_access)
-                 VALUES (?1, 'worker', 'mock', 0, 'model', '', 0, 'medium', 'ask', 'read_only')",
+                 VALUES (?1, 'worker', 'mock', 0, 'model', '', 0, 'medium', 'ask', 'off')",
                 [id],
             )?;
         }

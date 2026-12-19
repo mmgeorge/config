@@ -72,12 +72,6 @@ impl ConfigureSession {
         self
     }
 
-    /// Select a positive limit on concurrent managed children.
-    pub fn subagent_limit(mut self, limit: usize) -> crate::error::Result<Self> {
-        self.fields.subagent_limit = Some(std::num::NonZeroUsize::try_from(limit)?.into());
-        Ok(self)
-    }
-
     /// Control the availability of language server tools.
     pub fn lsp_tools(mut self, enabled: bool) -> Self {
         self.fields.lsp_tools = Some(enabled);
@@ -121,11 +115,6 @@ impl forge_protocol::RpcRequest for ConfigureSession {
 pub(crate) struct SessionConfigurationPatch(SettingsFields);
 
 impl SessionConfigurationPatch {
-    /// A later approval-only command already committed while this selection waited.
-    pub(crate) fn preserve_current_approval(&mut self) {
-        self.0.approval_mode = None;
-    }
-
     /// Normalize the restricted queued model selection without caller application/restart authority.
     pub(crate) fn queued_model(
         settings: super::QueuedModelSettings,
@@ -167,7 +156,6 @@ impl SessionConfigurationPatch {
             approval_timeout: _,
             tool_timeout: _,
             subagent_tools,
-            subagent_limit: _,
             lsp_tools,
             session_tools,
             status_thoughts: _,
@@ -262,7 +250,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             approval_timeout,
             tool_timeout,
             subagent_tools,
-            subagent_limit,
             lsp_tools,
             session_tools,
             status_thoughts,
@@ -293,7 +280,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && approval_timeout.is_none()
             && tool_timeout.is_none()
             && subagent_tools.is_none()
-            && subagent_limit.is_none()
             && lsp_tools.is_none()
             && session_tools.is_none()
             && status_thoughts.is_none()
@@ -362,7 +348,7 @@ pub(crate) enum SettingsPatchError {
     #[error("invalid approval timeout: {0}")]
     ApprovalTimeout(#[source] crate::session::InputTimeoutError),
     /// Tool execution must have a nonzero deadline.
-    #[error("invalid tool timeout: {0}")]
+    #[error("invalid execution timeout: {0}")]
     ToolTimeout(#[source] crate::session::InputTimeoutError),
 }
 
@@ -537,11 +523,6 @@ pub(crate) struct SettingsFields {
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    pub(crate) subagent_limit: Option<crate::agent::SubagentLimit>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub(crate) lsp_tools: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
@@ -629,7 +610,6 @@ impl SettingsFields {
         self.plan_compact = Some(desired.plan_compact.unwrap_or(false) && native_compact);
         self.approval_timeout = Some(desired.approval_timeout.unwrap_or_default());
         self.tool_timeout = Some(desired.tool_timeout.unwrap_or_default());
-        self.subagent_limit = Some(desired.subagent_limit.unwrap_or_default());
         self.approval_mode = desired.approval_mode.or(self.approval_mode);
         if let Some(policy) = &desired.auto_compaction {
             self.auto_compaction = Some(policy.clone());

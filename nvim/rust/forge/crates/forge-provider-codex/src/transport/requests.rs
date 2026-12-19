@@ -48,6 +48,7 @@ struct Capabilities {
 
 /// Model resolved from the active runtime's catalog.
 pub(crate) struct Model {
+    pub supports_v2: bool,
     pub model: String,
     pub service_tier: ServiceTier,
     pub reasoning: Option<String>,
@@ -131,8 +132,10 @@ impl<'a> OpenThread<'a> {
             service_tier: model.service_tier,
             security: security.thread(isolated),
             config: ThreadConfig {
+                agents: (resources.native_agents && model.supports_v2 && !resources.agents.is_empty())
+                    .then_some(&resources.agents),
                 thread_unload_delay_secs: 0,
-                tools: ToolPolicy::HARNESS,
+                tools: ToolPolicy::new(resources.native_agents && model.supports_v2),
                 resources,
                 model_reasoning_effort: model.reasoning.as_deref(),
                 sandbox: security.config(cwd),
@@ -145,6 +148,8 @@ impl<'a> OpenThread<'a> {
 
 #[derive(Serialize)]
 struct ThreadConfig<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents: Option<&'a std::collections::BTreeMap<String, crate::resources::RoleFile>>,
     thread_unload_delay_secs: u32,
     #[serde(flatten)]
     tools: ToolPolicy,
@@ -184,6 +189,7 @@ impl<'a> StartTurn<'a> {
         model: &'a Model,
         instructions: &'a str,
         security: TurnSecurity,
+        native_agents: bool,
     ) -> Self {
         Self {
             thread_id,
@@ -195,7 +201,7 @@ impl<'a> StartTurn<'a> {
             summary: "concise",
             config: TurnConfig {
                 model_reasoning_effort: model.reasoning.as_deref(),
-                tools: ToolPolicy::HARNESS,
+                tools: ToolPolicy::new(native_agents && model.supports_v2),
             },
             collaboration_mode: Collaboration {
                 mode: "default",

@@ -26,9 +26,7 @@ pub(super) fn pending(
                     run_id: result.run_id.clone(),
                 }
             }
-            _ => InputPurpose::ChildResults {
-                exchange_id: exchange_id.to_owned(),
-            },
+            _ => continue,
         };
         return Ok(Some(
             InputMessage::queued(InputDraft {

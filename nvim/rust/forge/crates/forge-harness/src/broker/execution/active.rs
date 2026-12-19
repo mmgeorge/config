@@ -47,18 +47,6 @@ impl ActiveExchange {
         RunningTurn::current(&mut self.record, scope, thread)
     }
 
-    pub(crate) fn admit_child(
-        &mut self,
-        broker: &mut HarnessBroker,
-        admission: crate::agent::AgentAdmission,
-    ) -> Result<crate::agent::AgentCommit> {
-        broker.commit_agent_reservation(
-            &mut self.record,
-            admission,
-            crate::storage::SqliteStore::admit_agent_with_history,
-        )
-    }
-
     pub(crate) fn request_cancellation(&mut self) {
         self.record.cancellation_requested = true;
     }
@@ -85,14 +73,6 @@ impl ActiveExchange {
             .commit_question_waits(awaited, now_ms, |_, _, _, _| Ok(()))
     }
 
-    pub(crate) fn record_tool_timeout(
-        &mut self,
-        timeout: crate::provider::tool_timeout::ToolTimeoutRecord,
-    ) {
-        if !self.record.tool_timeout.contains(&timeout) {
-            self.record.tool_timeout.push(timeout);
-        }
-    }
 
     pub(crate) fn retract(
         &mut self,
@@ -147,7 +127,7 @@ impl ActiveExchange {
         broker.commit_host_file_change(&mut self.record, change, id, Some(settlement), false)
     }
 
-    /// Collect child measurements while the foreground still owns its pending close.
+    /// Preserve totals when finalizing a retained exchange with historical child records.
     pub(crate) fn prepare_agent_totals(&mut self, broker: &HarnessBroker) -> Result<()> {
         broker.prepare_agent_totals(&mut self.record)
     }

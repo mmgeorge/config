@@ -19,8 +19,7 @@ impl InputCommandRun {
     pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
         let input = match &command.record.request.command {
             Command::Input(input) => input,
-            Command::Agent(_)
-            | Command::ContinueWorkflow(_)
+            Command::ContinueWorkflow(_)
             | Command::Rollback(_)
             | Command::Task(_)
             | Command::CancelExchange(_)

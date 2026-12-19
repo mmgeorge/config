@@ -51,7 +51,7 @@ pub(crate) struct Request {
     pub(crate) method: String,
     pub(crate) id: RequestId,
     pub(crate) params: Parameters,
-    pub(crate) result: Option<agent_client_protocol::schema::v1::RequestPermissionResponse>,
+    pub(crate) result: Option<agent_client_protocol::v1::schema::RequestPermissionResponse>,
 }
 
 /// Inspect native requests independently of the adapter's request constructors.
@@ -62,7 +62,7 @@ pub(crate) struct Parameters {
     pub(crate) title: String,
     pub(crate) config_id: String,
     pub(crate) value: String,
-    pub(crate) prompt: Vec<agent_client_protocol::schema::v1::ContentBlock>,
+    pub(crate) prompt: Vec<agent_client_protocol::v1::schema::ContentBlock>,
     pub(crate) system_prompt: Option<serde::de::IgnoredAny>,
     #[serde(rename = "_meta")]
     pub(crate) meta: Option<Metadata>,

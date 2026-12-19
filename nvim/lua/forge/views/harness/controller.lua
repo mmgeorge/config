@@ -422,8 +422,7 @@ local function status_text()
   local selected_run = selected_agent_run(state)
   local child_selection = selected_run and selected_run.selection
   if type(child_selection) == "table" and type(child_selection.provider) == "string" then
-    -- A child's view names the child's own provider, model, and thinking level, which its
-    -- profile may choose independently of the root session's.
+    -- Display the execution settings observed for this child.
     local child_catalog = state.model_provider == child_selection.provider and state.model_list or nil
     local child_model = child_selection.model or "default"
     local description = require("forge.render.harness.model_status").describe(
@@ -1292,8 +1291,7 @@ function M.present_approval(reopen, target_state)
   local approval_host = {
     owner_label = owner_label,
     interrupt = function()
-      if child_id then M.with_state(state, function() M.agent_action("interrupt", child_id) end)
-      else cancel_exchange(state) end
+      if not child_id then cancel_exchange(state) end
     end,
     transcript_win = state.transcript_win,
     window_list = host.window_list,
@@ -1600,7 +1598,7 @@ function M.cancel_turn(reserved)
   if state.host_error or state.selected_agent_run_id then
     if reserved then M.withdraw_reserved_stop(reserved) end
     if state.host_error then M.render() return end
-    M.agent_action("interrupt", state.selected_agent_run_id)
+    notifications.warn("Return to Main to stop the parent turn.", "Agents")
     return
   end
   cancel_exchange(state, reserved)
@@ -2268,10 +2266,7 @@ local function select_agent_timeline(state, target_run_id, navigation, exchange_
   state.selected_agent_run_id = target_run_id
   state.selected_agent_exchange_id = exchange_id
   M.attach_prompt(state)
-  -- Composer input goes to the selected timeline, so a selection the presentation failed to show
-  -- reverts: otherwise Ctrl-S would address a child under a transcript still showing Main. The
-  -- presentation reports that failure through this callback, as a failure string or as `false`
-  -- followed by one, or by returning a failure string.
+  -- Keep the composer eligibility aligned with the transcript after a failed selection.
   local function selection_settled(outcome, detail)
     local failure = type(outcome) == "string" and outcome or (outcome == false and (detail or true)) or nil
     if not failure or state.selected_agent_run_id ~= target_run_id
@@ -2288,7 +2283,7 @@ local function select_agent_timeline(state, target_run_id, navigation, exchange_
   M.render()
 end
 
----Switch the transcript and composer target to one child-agent timeline or Main.
+---Inspect one child timeline or return to Main.
 ---@param selector string
 ---@param navigation? HarnessTimelineNavigation
 function M.select_agent(selector, navigation)
@@ -2301,6 +2296,10 @@ function M.select_agent(selector, navigation)
       return
     end
     run_id = run.id
+    if run.parent_exchange then
+      select_agent_timeline(state, run_id, navigation, run.parent_exchange)
+      return
+    end
   end
   select_agent_timeline(state, run_id, navigation)
 end
@@ -2312,95 +2311,6 @@ function M.select_agent_exchange(session_id, exchange_id)
   select_agent_timeline(harness_state(), session_id, "follow", exchange_id)
 end
 
---- Admit a child with the selected profile and an explicit assignment.
----@param profile string|ForgeSpawnRequest
----@param text? string
----@param access? ForgeSpawnAccess
----@param completed? fun(failure?: string)
-function M.spawn_agent(profile, text, access, completed)
-  local state = harness_state()
-  local request = type(profile) == "table" and profile or { profile = profile, text = text, access = access }
-  local draft = request.draft
-  local params = { profile = request.profile, access = request.access, text = draft and draft.text or request.text,
-    attachments = draft and #draft.attachments > 0 and draft.attachments or nil,
-    selection = request.selection and next(request.selection) and request.selection or nil }
-  if state.presentation then state.presentation.follow_tail() end
-  rpc.active.agent_start(state.session.id, params, function(result, request_error)
-    if request_error then notifications.error(request_error, "Harness agent") end
-    if result and result.warning then notifications.warn(result.warning, "Subagents") end
-    synchronize_state(nil, state)
-    if completed then completed(request_error) end
-  end)
-end
-
----Open the provider-backed child-agent timeline selector.
----@param action string
----@param run_id string?
----@param message string|ForgePromptDraft|nil
----@param on_result? fun(failure_message: string?, outcome?: string) Receives the failure or live message outcome.
-function M.agent_action(action, run_id, message, on_result)
-  local state = harness_state()
-  local draft = type(message) == "table" and message or nil
-  local text = type(message) == "string" and message or draft and draft.text
-  local buffer = state.composer_buf
-  local from_composer = type(message) == "string" and not state.queue_edit and buffer and vim.api.nvim_buf_is_valid(buffer)
-    and composer_text(buffer) == message
-  if from_composer then draft = attachment.capture(buffer) end
-  local paths = draft and draft.attachments
-  local pending_selection = run_id and state.child_prompt_selection and state.child_prompt_selection[run_id]
-  local selection = action == "followup" and pending_selection or nil
-  local params = { target = run_id, message = text, attachments = paths and #paths > 0 and paths or nil,
-    selection = selection }
-  if action == "interrupt" and run_id and state.agent then
-    local summary = (state.agent.summary or {})[run_id]
-    params.task_id = summary and summary.latest_exchange_id
-  end
-  if action == "tools" then M.configure({ subagent_tools = state.subagent_tools ~= true }) return end
-  if action == "message" or action == "followup" then
-    if (not text or text:match("^%s*$")) and not params.attachments then return end
-  end
-  local method = ({
-    message = rpc.active.agent_message_send,
-    followup = rpc.active.agent_followup,
-    interrupt = rpc.active.agent_interrupt,
-    interrupt_all = rpc.active.agent_interrupt_all,
-    start = rpc.active.agent_start,
-  })[action]
-  if not method then
-    local failure = "Unknown child action " .. tostring(action)
-    notifications.error(failure, "Harness child")
-    if on_result then on_result(failure) end
-    return
-  end
-  -- A message typed in the composer leaves it at submission, as a root prompt does, so a second
-  -- submit before the reply finds an empty composer instead of sending the message again.
-  local restore_draft = function() return false end
-  if from_composer then
-    dismiss_composer_completion(buffer)
-    restore_draft = require("forge.views.harness.composer_draft").take(buffer,
-      vim.api.nvim_buf_get_lines(buffer, 0, -1, false), attachment.capture(buffer).attachments,
-      function() return state.composer_buf == buffer and not state.queue_edit end)
-  end
-  method(state.session.id, params, function(result, failure)
-    if failure then
-      restore_draft()
-      notifications.error(failure, "Harness child " .. action)
-      if on_result then on_result(type(failure) == "table" and failure.message or tostring(failure)) end
-      return
-    end
-    -- An interrupt request succeeds as a whole and reports each child's outcome separately, so
-    -- a child that could not be interrupted is named here rather than passing silently.
-    local target_failure = require("forge.views.harness.agent_catalog").interrupt_failure(result)
-    if target_failure then notifications.warn(target_failure, "Harness child " .. action) end
-    if selection and run_id and state.child_prompt_selection
-      and state.child_prompt_selection[run_id] == selection then
-      state.child_prompt_selection[run_id] = nil
-    end
-    synchronize_state(nil, state)
-    if on_result then on_result(target_failure, result and result.outcome) end
-  end)
-end
-
 function M.open_agent_picker()
   local state = harness_state()
   require("forge.views.harness.agent_picker").open({
@@ -2409,37 +2319,7 @@ function M.open_agent_picker()
     on_select = function(run_id)
       M.with_state(state, function() M.select_agent(run_id and run_id or "main") end)
     end,
-    on_action = function(action, run_id, message, on_result)
-      M.with_state(state, function() M.agent_action(action, run_id, message, on_result) end)
-    end,
-    on_draft = function(action, run_id, draft, _, on_result)
-      M.with_state(state, function()
-        M.agent_action(action, run_id, draft, on_result)
-      end)
-    end,
   })
-end
-
---- Select an enabled profile and compose its task text.
----@param profile? string
----@param access? ForgeSpawnAccess
-function M.open_spawn_picker(profile, access)
-  local state = harness_state()
-  local session_id = state.session and state.session.id
-  local provider = state.session and state.session.provider
-  rpc.agent_profile_get(session_id, {}, function(snapshot, failure)
-    if not state.session or state.session.id ~= session_id or state.session.provider ~= provider then return end
-    if failure then notifications.error(failure, "Subagents") return end
-    if type(snapshot.error) == "string" then notifications.warn(snapshot.error, "Subagents") end
-    require("forge.views.harness.spawn_picker").open({
-      host = picker_host(state), profile = profile, access = access, session = state,
-      document = snapshot.document, sources = snapshot.sources,
-      on_spawn = function(request, completed)
-        M.with_state(state, function() M.spawn_agent(request, nil, nil, completed) end)
-        return true
-      end,
-    })
-  end)
 end
 
 function M.open_session_picker()
@@ -2695,7 +2575,7 @@ local function dispatch_slash_command(state, parsed)
   end
   if text == "/capabilities" then
     set_composer_text(state.composer_buf, "")
-    require("forge.views.harness.capability_picker").open(picker_host(state), state.session.id)
+    require("forge.views.harness.capability_picker").open(picker_host(state), state)
     return
   end
   if text == "/info" then
@@ -2841,6 +2721,10 @@ local function dispatch_slash_command(state, parsed)
   end
   local agent_tools_action = text:match("^/agents%s+(%S+)%s*$")
   if agent_tools_action == "on" or agent_tools_action == "off" then
+    if agent_tools_action == "on" and ((state.capability or {}).integration or {}).native_delegation == false then
+      notifications.warn("Native delegation is unavailable. See /capabilities for details.", "Agents")
+      return
+    end
     set_composer_text(state.composer_buf, "")
     M.configure({ subagent_tools = agent_tools_action == "on" })
     return
@@ -2871,29 +2755,6 @@ local function dispatch_slash_command(state, parsed)
       vim.api.nvim_buf_get_lines(composer, 0, -1, false), {},
       function() return harness_state() == state and state.composer_buf == composer end)
     M.open_undo_picker(function() refused() end)
-    return
-  end
-  if text == "/agents spawn" then
-    local buffer = state.composer_buf
-    local draft = attachment.capture(buffer)
-    if parsed.argument == "spawn" then
-      set_composer_text(buffer, "")
-      M.open_spawn_picker()
-      return
-    end
-    draft.text = parsed.spawn_text or ""
-    if draft.text ~= "" or #draft.attachments > 0 then
-      local restore = require("forge.views.harness.composer_draft").take(buffer,
-        vim.api.nvim_buf_get_lines(buffer, 0, -1, false), draft.attachments,
-        function() return state.composer_buf == buffer and not state.queue_edit end, draft.placement)
-      local function settled(failure) if failure then restore() end end
-      if #draft.attachments > 0 then
-        M.spawn_agent({ profile = parsed.profile, text = draft.text, access = parsed.access, draft = draft }, nil, nil, settled)
-      else M.spawn_agent(parsed.profile, draft.text, parsed.access, settled) end
-    else
-      set_composer_text(buffer, "")
-      M.open_spawn_picker(parsed.profile, parsed.access)
-    end
     return
   end
   if parsed.name == "/agents" then
@@ -3084,9 +2945,11 @@ local function submit_composer(intent)
   end
   state.execution_notice = nil
 
-  local shared_prompt = require("forge.shared.prompt")
-  local editor = composer and shared_prompt.get(composer)
-  if intent == "submit" and editor and editor.target.child_id and shared_prompt.dispatch_command(editor, parsed) then return end
+  -- Explicit queue input always targets Main, even while inspecting a child.
+  if state.selected_agent_run_id and not command and intent ~= "queue" then
+    notifications.warn("Child timelines are read-only. Return to Main to send a prompt.", "Agents")
+    return
+  end
   if parsed.report then
     if state.selected_agent_run_id then
       notifications.warn("Run /report in the main Harness conversation.", "ForgeHarness")
@@ -3115,12 +2978,8 @@ local function submit_composer(intent)
     if not admit_execution(state) then return end
     if intent == "queue" then submit_to_queue(state, draft, text) return end
     if intent == "submit" then leave_composer_insert(state) end
-    if not state.prompt_recall or state.selected_agent_run_id then prompt_history.record(text) end
-    if state.selected_agent_run_id then
-      M.agent_action(intent == "steer" and "message" or "followup", state.selected_agent_run_id, text)
-    else
-      begin_request(text, true, intent == "steer" and draft.attachments or nil)
-    end
+    if not state.prompt_recall then prompt_history.record(text) end
+    begin_request(text, true, intent == "steer" and draft.attachments or nil)
     return
   end
 
@@ -3204,7 +3063,7 @@ end
 ---Send the composer into the active provider turn without creating a new interaction.
 function M.steer_submit() submit_composer("steer") end
 
----Queue a follow-up independently of active waits and the selected child timeline.
+---Queue a follow-up in Main independently of active waits.
 function M.queue_submit() submit_composer("queue") end
 
 function M.edit_queued(direction)
@@ -4089,32 +3948,23 @@ function M.composer_command_set()
   return set
 end
 
----Bind the composer controls to the selected Main or managed child timeline.
+---The composer always belongs to Main. Child timelines are read-only.
 ---@param state ForgeHarnessPresentationState
 function M.attach_prompt(state)
   local buffer = state.composer_buf
   if not (buffer and vim.api.nvim_buf_is_valid(buffer)) then return end
   local shared_prompt = require("forge.shared.prompt")
-  local run = selected_agent_run(state)
   local previous = shared_prompt.get(buffer)
-  if previous and previous.target.session == state and previous.target.child_id == (run and run.id) then
+  if previous and previous.target.session == state then
     previous.target.window = state.composer_win
     return
   end
   local set = M.composer_command_set()
   ---@type ForgePromptTarget
   local target = { kind = "main", session = state, composer = true }
-  if run and state.session then
-    local selection = run.selection or {}
-    target = { kind = "turn", session = state, session_id = state.session.id, composer = true,
-      workspace = state.session.workspace or vim.fn.getcwd(), child_id = run.id, provider = selection.provider,
-      selection = { model = selection.model, effort = selection.reasoning_effort,
-        service_tier = selection.service_tier, context_window = selection.context_window } }
-    command_set.unregister(set, "model")
-  end
   target.window = state.composer_win
   target.is_current = function()
-    return state.composer_buf == buffer and state.selected_agent_run_id == (run and run.id)
+    return state.composer_buf == buffer
   end
   target.resize = function()
     if state.composer_win then layout.resize_composer(buffer, state.composer_win) end

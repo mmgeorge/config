@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v1::{ContentBlock, ImageContent};
+use agent_client_protocol::v1::schema::{ContentBlock, ImageContent};
 use base64::Engine;
 use forge_provider_api::{ProviderError, input::FileAttachment};
 

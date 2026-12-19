@@ -786,172 +786,6 @@ impl TimelineStream {
         }))
     }
 
-    /// Attach a newly spawned, queued child at its committed parent source tail.
-    pub(crate) fn publish_child_spawn(
-        &mut self,
-        source: &crate::exchange::Exchange,
-        run: crate::agent::Agent,
-        child: crate::exchange::Exchange,
-        status: &crate::session::state_machine::SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<Option<TimelinePatch>> {
-        use super::AgentBranch;
-        use crate::exchange::{ExchangeNode, ExchangeState, HistoryDisposition};
-
-        // Validate the exact durable edge and reject projections missing earlier changes.
-        let Some(position) = source.source_node_count().checked_sub(1) else {
-            return Ok(None);
-        };
-        let Some(node @ ExchangeNode::AgentReference { agent }) = source.source_node(position)
-        else {
-            return Ok(None);
-        };
-        if run.session_id != self.session_id
-            || source.session_id != self.session_id
-            || agent.parent_exchange_id != source.id
-            || agent.child_agent_id != run.id
-            || !super::agent_owns_exchange(&run, &child)
-            || agent.child_exchange_id != child.id
-            || child.state() != ExchangeState::Queued
-            || child.disposition() != HistoryDisposition::Current
-            || child.cancellation_requested
-            || !child.turn.is_empty()
-            || child.source_node_count() != 0
-            || self.exchange_owner.contains_key(&child.id)
-            || self.managed_agent_index.contains_key(&run.id)
-        {
-            return Ok(None);
-        }
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
-            return Ok(None);
-        };
-        let index = owner.entry;
-        let Some(status_index) = self.live_status_index(status_thoughts) else {
-            return Ok(None);
-        };
-        let TimelineEntry::Exchange {
-            exchange,
-            agent_by_id,
-            ..
-        } = &self.entry_list[index]
-        else {
-            return Ok(None);
-        };
-        if exchange.id != source.id
-            || source.state() != ExchangeState::Running
-            || exchange.state() != source.state()
-            || exchange.clock != source.clock
-            || exchange.turn.len() != source.turn.len()
-            || exchange
-                .turn
-                .last()
-                .map(|turn| (turn.provider(), turn.state()))
-                != source
-                    .turn
-                    .last()
-                    .map(|turn| (turn.provider(), turn.state()))
-            || exchange.source_node_count() != position
-            || position.checked_sub(1).is_some_and(|prior| {
-                exchange.source_node(prior).map(ExchangeNode::id)
-                    != source.source_node(prior).map(ExchangeNode::id)
-            })
-            || exchange.has_content_node(node.id())
-            || agent_by_id.contains_key(&run.id)
-        {
-            return Ok(None);
-        }
-        let TimelineEntry::Status {
-            agents,
-            status: visible,
-            ..
-        } = &self.entry_list[status_index]
-        else {
-            unreachable!("validated status entry");
-        };
-        if visible != status {
-            return Ok(None);
-        }
-
-        // Match snapshot traversal by root position and sibling creation order.
-        let mut status_position = agents.len();
-        for (position, agent) in agents.iter().enumerate() {
-            let Some(other) = self.exchange_owner.get(&agent.exchange_id) else {
-                return Ok(None);
-            };
-            let follows = if other.entry == index {
-                let Some(AgentBranch::Delegation(id)) = other.route.first() else {
-                    return Ok(None);
-                };
-                let Some(TimelineEntry::AgentLifecycle { run: sibling, .. }) =
-                    agent_by_id.get(id.as_ref())
-                else {
-                    return Ok(None);
-                };
-                (sibling.created_at_ms, sibling.id.as_str()) > (run.created_at_ms, run.id.as_str())
-            } else {
-                other.entry > index
-            };
-            if follows {
-                status_position = position;
-                break;
-            }
-        }
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-
-        // Install the new edge, child route and status in one revision.
-        let status_agent = super::status_agent::snapshot(&run, &child, 0, status_thoughts);
-        let run_id = run.id.clone();
-        let child_id = child.id.clone();
-        let child_ordinal = child.ordinal;
-        let TimelineEntry::Exchange {
-            exchange,
-            agent_by_id,
-            ..
-        } = &mut self.entry_list[index]
-        else {
-            unreachable!("validated root exchange");
-        };
-        exchange.append_content_node(node.clone());
-        agent_by_id.insert(
-            run_id.clone(),
-            TimelineEntry::AgentLifecycle {
-                id: run_id.clone(),
-                created_at_ms: run.created_at_ms,
-                run: Box::new(run),
-                exchange: vec![child],
-                agent: Vec::new(),
-            },
-        );
-        self.exchange_owner.insert(
-            child_id.clone(),
-            ExchangeLocation {
-                entry: index,
-                route: Box::new([AgentBranch::Delegation(run_id.as_str().into())]),
-                slot: ExchangeSlot::Managed(0),
-            },
-        );
-        self.managed_agent_index
-            .insert(run_id, vec![(child_ordinal, child_id)]);
-        let TimelineEntry::Status { agents, .. } = &mut self.entry_list[status_index] else {
-            unreachable!("validated status entry");
-        };
-        agents.insert(status_position, status_agent);
-        let base_revision = self.revision;
-        let mut operation = Vec::new();
-        self.publish_entry_change(index, &mut operation);
-        self.publish_entry_change(status_index, &mut operation);
-        self.revision += 1;
-        Ok(Some(TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation,
-        }))
-    }
-
     /// Append a committed plan submission and its source rows to a compatible live exchange.
     pub(crate) fn publish_plan_submission(
         &mut self,
@@ -1820,78 +1654,6 @@ impl TimelineStream {
         if !operation.is_empty() {
             self.revision += 1;
         }
-        Ok(Some(TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation,
-        }))
-    }
-
-    /// Apply the parent wait's committed occupancy to its retained root exchange.
-    pub(crate) fn update_agent_wait(
-        &mut self,
-        source: &crate::exchange::Exchange,
-        previous: crate::exchange::WaitBlockerState,
-        status: &crate::session::state_machine::SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<Option<TimelinePatch>> {
-        let Some(status_index) = self.live_status_index(status_thoughts) else {
-            return Ok(None);
-        };
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
-            return Ok(None);
-        };
-        let index = owner.entry;
-        let TimelineEntry::Exchange { exchange, .. } = &mut self.entry_list[index] else {
-            return Ok(None);
-        };
-        let count = source.source_node_count();
-        if exchange.id != source.id
-            || exchange.session_id != source.session_id
-            || exchange.agent_id != source.agent_id
-            || exchange.state() != source.state()
-            || exchange.clock != source.clock
-            || exchange.collection != source.collection
-            || exchange.source_node_count() != count
-            || count.checked_sub(1).is_some_and(|tail| {
-                exchange
-                    .source_node(tail)
-                    .map(crate::exchange::ExchangeNode::id)
-                    != source
-                        .source_node(tail)
-                        .map(crate::exchange::ExchangeNode::id)
-            })
-            || exchange.turn.len() != source.turn.len()
-            || exchange
-                .turn
-                .last()
-                .map(|turn| (turn.provider(), turn.state()))
-                != source
-                    .turn
-                    .last()
-                    .map(|turn| (turn.provider(), turn.state()))
-        {
-            return Ok(None);
-        }
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        if !exchange.metrics.project_wait_blocker(
-            "agent_wait",
-            previous,
-            source.metrics.agent_wait_state(),
-        ) {
-            return Ok(None);
-        }
-        let mut operation = vec![TimelineOperation::AgentWait {
-            index,
-            entry: self.entry_change(index),
-        }];
-        self.update_live_status(status_index, status, &mut operation);
-        let base_revision = self.revision;
-        self.revision += 1;
         Ok(Some(TimelinePatch {
             session_id: self.session_id.clone(),
             base_revision,
@@ -2988,177 +2750,6 @@ impl TimelineStream {
         })
     }
 
-    /// Settle one compatible managed child and remove its running row in the same revision.
-    pub(crate) fn settle_retained_child(
-        &mut self,
-        source: &crate::exchange::Exchange,
-        committed_run: &crate::agent::Agent,
-        previous: &crate::exchange::ChildSettlementProjection,
-        status_thoughts: bool,
-        background_child_count: Option<usize>,
-    ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
-            return Ok(None);
-        };
-        let ExchangeSlot::Managed(position) = owner.slot else {
-            return Ok(None);
-        };
-        let index = owner.entry;
-        let Some(status_index) = self.live_status_index(status_thoughts) else {
-            return Ok(None);
-        };
-        let TimelineEntry::Status { agents, status, .. } = &self.entry_list[status_index] else {
-            unreachable!("validated status entry");
-        };
-        use crate::session::state_machine::SessionPhase;
-        let background_count = match (status, background_child_count) {
-            // With no foreground wait to own this phase, the final background child can
-            // reveal a parked task or an outstanding question in the session snapshot.
-            (SessionPhase::WaitingForAgent { agent_count }, Some(0)) if *agent_count > 0 => {
-                return Ok(None);
-            }
-            (SessionPhase::WaitingForAgent { agent_count }, Some(count)) if *agent_count > 0 => {
-                Some(count)
-            }
-            _ => None,
-        };
-        let Some(row) = agents.iter().position(|agent| {
-            agent.exchange_id == source.id && !agent.starting && agent.clock == previous.clock
-        }) else {
-            return Ok(None);
-        };
-        let Some(run_tasks) = self.managed_agent_index.get(&committed_run.id) else {
-            return Ok(None);
-        };
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        let Some(TimelineEntry::AgentLifecycle { run, exchange, .. }) =
-            owner.target_entry_mut(&mut self.entry_list[index])
-        else {
-            return Ok(None);
-        };
-        // A reusable child may appear under multiple parents that all retain its identity.
-        if run.id != committed_run.id
-            || run.session_id != self.session_id
-            || committed_run.session_id != self.session_id
-            || run_tasks.len() != exchange.len()
-        {
-            return Ok(None);
-        }
-        let Some(retained) = exchange.get_mut(position) else {
-            return Ok(None);
-        };
-        if !retained.project_child_settlement(source, previous)? {
-            return Ok(None);
-        }
-        run.as_mut().clone_from(committed_run);
-        let TimelineEntry::Status { agents, status, .. } = &mut self.entry_list[status_index]
-        else {
-            unreachable!("validated status entry");
-        };
-        agents.remove(row);
-        if let Some(agent_count) = background_count {
-            *status = SessionPhase::WaitingForAgent { agent_count };
-        }
-        self.refresh_response_membership(&source.id);
-        let base_revision = self.revision;
-        let mut entry = self.entry_change(index);
-        entry.changed_exchange = Some(source.id.clone());
-        let mut operation = vec![TimelineOperation::Replace { index, entry }];
-        self.publish_entry_change(status_index, &mut operation);
-        self.revision += 1;
-        Ok(Some(TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation,
-        }))
-    }
-
-    /// Rebuild managed routes from committed owner records when an incremental patch misses.
-    pub(crate) fn reconcile_managed_agents(
-        &mut self,
-        runs: Vec<crate::agent::Agent>,
-        updates: Vec<crate::exchange::Exchange>,
-        parent: Option<&crate::exchange::Exchange>,
-        status: crate::session::state_machine::SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<TimelinePatch> {
-        let mut children = self
-            .managed_agent_index
-            .keys()
-            .filter_map(|run| self.agent_exchanges(run))
-            .flatten()
-            .map(|exchange| (exchange.id.clone(), exchange.clone()))
-            .collect::<HashMap<_, _>>();
-        children.extend(
-            updates
-                .into_iter()
-                .map(|exchange| (exchange.id.clone(), exchange)),
-        );
-        let mut entries = Vec::with_capacity(self.entry_list.len());
-        let mut active_checks = None;
-        let mut parent_present = false;
-        for entry in &self.entry_list {
-            match entry {
-                TimelineEntry::AgentLifecycle { .. } => {}
-                TimelineEntry::Status { checks, .. } => active_checks = checks.clone(),
-                TimelineEntry::Exchange {
-                    id,
-                    created_at_ms,
-                    exchange,
-                    agent_by_id,
-                } => {
-                    let selected = parent.filter(|parent| parent.id == exchange.id);
-                    parent_present |= selected.is_some();
-                    entries.push(TimelineEntry::Exchange {
-                        id: id.clone(),
-                        created_at_ms: *created_at_ms,
-                        exchange: Box::new(selected.unwrap_or(exchange.as_ref()).clone()),
-                        agent_by_id: agent_by_id
-                            .iter()
-                            .filter(|(_, entry)| {
-                                !matches!(entry, TimelineEntry::AgentLifecycle { .. })
-                            })
-                            .map(|(id, entry)| (id.clone(), entry.clone()))
-                            .collect(),
-                    });
-                }
-                _ => entries.push(entry.clone()),
-            }
-        }
-        if !parent_present && let Some(parent) = parent.filter(|parent| !parent.is_finished()) {
-            entries.push(TimelineEntry::Exchange {
-                id: parent.id.clone(),
-                created_at_ms: parent.created_at_ms,
-                exchange: Box::new(parent.clone()),
-                agent_by_id: HashMap::new(),
-            });
-        }
-        let mut children = children.into_values().collect::<Vec<_>>();
-        children.sort_by(|left, right| {
-            (left.created_at_ms, left.ordinal, &left.id).cmp(&(
-                right.created_at_ms,
-                right.ordinal,
-                &right.id,
-            ))
-        });
-        super::project_agent_tree(&mut entries, runs, children);
-        entries.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
-        let agents = super::running_agents(&entries, status_thoughts);
-        entries.push(TimelineEntry::Status {
-            id: format!("{}:status", self.session_id),
-            created_at_ms: 0,
-            checks: active_checks,
-            agents,
-            status,
-            status_thoughts,
-        });
-        self.reconcile(entries)
-    }
-
     /// Apply committed workflow notices to the attached exchanges and session status.
     pub(crate) fn reconcile_resident_tasks(
         &mut self,
@@ -3414,6 +3005,30 @@ impl TimelineStream {
             patch.revision = self.revision;
         }
         Ok(patch)
+    }
+
+    /// Replace only the owning root row and its running-child status.
+    pub(crate) fn publish_observed_child(&mut self, record: &crate::agent::ObservedAgent) -> Result<TimelinePatch> {
+        let Some(index) = self.exchange_owner.get(record.parent_scope().exchange_id.as_str()).map(|owner| owner.entry)
+            else { return self.indexed_document_change(false) };
+        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+        if !self.entry_list[index].attach_observed(record) {
+            return self.indexed_document_change(false);
+        }
+        self.entry_list[index].index_exchanges(index, &mut self.exchange_owner);
+        let mut operation = Vec::new();
+        self.publish_entry_change(index, &mut operation);
+        if let Some(TimelineEntry::Status { status_thoughts, .. }) = self.entry_list.last() {
+            let fresh = super::running_agents(&self.entry_list, *status_thoughts);
+            let position = self.entry_list.len() - 1;
+            if let TimelineEntry::Status { agents, .. } = &mut self.entry_list[position]
+                && *agents != fresh
+            {
+                *agents = fresh;
+                self.publish_entry_change(position, &mut operation);
+            }
+        }
+        Ok(self.finish_check_patch(self.revision, operation))
     }
 
     pub(crate) fn indexed_document_change(&mut self, changed: bool) -> Result<TimelinePatch> {
@@ -3998,7 +3613,6 @@ fn ticking(entry: &TimelineEntry) -> bool {
 #[cfg(test)]
 mod test {
     use super::{TimelineOperation, TimelineStream};
-    use crate::exchange::ExchangeObservation as _;
     use crate::timeline::TimelineEntry;
 
     #[test]
@@ -4120,138 +3734,4 @@ mod test {
         Ok(())
     }
 
-    #[test]
-    fn managed_child_settlement_preserves_retained_owners_and_rejects_stale_clocks()
-    -> crate::error::Result<()> {
-        use crate::agent::AgentState;
-        use crate::exchange::ExchangeOutcome;
-        use crate::session::state_machine::SessionPhase;
-        use crate::tools::lsp::HostFileChange;
-        use forge_provider_api::{control::ToolCallId, turn::TurnCompletionReason};
-
-        let mut entry = crate::buffer::projection::tests::delegating_exchange(
-            &["finishing", "sibling"],
-            &[None, None],
-        )?;
-        let TimelineEntry::Exchange { agent_by_id, .. } = &mut entry else {
-            unreachable!("delegation fixture has a root exchange");
-        };
-
-        let TimelineEntry::AgentLifecycle { run, exchange, .. } =
-            agent_by_id.get_mut("child-0").unwrap()
-        else {
-            unreachable!("delegation fixture has a managed child");
-        };
-        let retained = &mut exchange[0];
-        retained.agent_id.clone_from(&run.id);
-
-        let mut committed_run = run.as_ref().clone();
-        committed_run.state = AgentState::Ready;
-        committed_run.updated_at_ms = 90;
-        let mut source = crate::storage::test::running_exchange(&retained.id);
-        source.agent_id.clone_from(&retained.agent_id);
-        source.created_at_ms = retained.created_at_ms;
-        let address = crate::turn::test_support::address(&source, "terminal");
-        let completion = crate::turn::test_support::completed_event(
-            &address,
-            crate::turn::TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            },
-            50,
-        );
-        for exchange in [retained, &mut source] {
-            exchange.start_turn(address.clone(), 40)?;
-            exchange.observe_event(&completion, 51)?;
-        }
-        let status_id = format!("{}:status", source.session_id);
-        let phase = SessionPhase::WaitingForAgent { agent_count: 2 };
-        let status = TimelineEntry::Status {
-            id: status_id.clone(),
-            created_at_ms: 0,
-            status: phase.clone(),
-            status_thoughts: false,
-            agents: super::super::running_agents(std::slice::from_ref(&entry), false),
-            checks: None,
-        };
-        let mut stream = TimelineStream::new(source.session_id.clone());
-        stream.initialize(vec![entry, status])?;
-        let completion_change = HostFileChange {
-            reservation: None,
-            scope: address.scope.clone(),
-            call_id: ToolCallId::new("completion-file-change")?,
-            native_item_id: None,
-            changes: Default::default(),
-        };
-        let mut edits = Vec::new();
-        assert!(
-            source.commit_host_file_change(&completion_change, |_, edit| {
-                edits.push(edit);
-                Ok::<_, crate::HarnessError>(())
-            })?
-        );
-        let receipt = source.commit_finish(ExchangeOutcome::Complete, 90, |source, receipt| {
-            Ok::<_, crate::HarnessError>(
-                receipt
-                    .expect("ordinary managed completion")
-                    .child_projection(source, 0, edits, None),
-            )
-        })?;
-        let TimelineEntry::Status { agents, .. } = &mut stream.entry_list[1] else {
-            unreachable!("retained status");
-        };
-        let agent = agents
-            .iter_mut()
-            .find(|agent| agent.exchange_id == source.id)
-            .unwrap();
-        let retained_clock = agent.clock;
-        agent.clock.pause(70);
-        assert_ne!(agent.clock, retained_clock);
-        assert!(
-            stream
-                .settle_retained_child(&source, &committed_run, &receipt, false, None)?
-                .is_none()
-        );
-        let retained = stream.projected_exchange(0, &source.id).unwrap();
-        assert!(!retained.is_finished());
-        assert!(retained.host_file_changes.is_empty());
-        let TimelineEntry::Status { agents, .. } = &mut stream.entry_list[1] else {
-            unreachable!("retained status");
-        };
-        agents
-            .iter_mut()
-            .find(|agent| agent.exchange_id == source.id)
-            .unwrap()
-            .clock = retained_clock;
-        assert!(
-            stream
-                .settle_retained_child(&source, &committed_run, &receipt, false, Some(0))?
-                .is_none()
-        );
-        let patch = stream
-            .settle_retained_child(&source, &committed_run, &receipt, false, None)?
-            .expect("matched child predecessor");
-        assert!(matches!(patch.operation.as_slice(), [
-            TimelineOperation::Replace { index: 0, entry },
-            TimelineOperation::Replace { index: 1, .. },
-        ] if entry.changed_exchange.as_deref() == Some(source.id.as_str())));
-        let retained = stream.projected_exchange(0, &source.id).unwrap();
-
-        assert_eq!(retained, &source);
-        assert_eq!(retained.elapsed(9_000), retained.elapsed(90));
-        let TimelineEntry::Exchange { agent_by_id, .. } = &stream.entry_list[0] else {
-            unreachable!("retained parent");
-        };
-
-        let TimelineEntry::AgentLifecycle { run, .. } = &agent_by_id["child-0"] else {
-            unreachable!("retained run");
-        };
-        assert_eq!(run.state, AgentState::Ready);
-        let Some(TimelineEntry::Status { agents, status, .. }) = stream.entry(&status_id) else {
-            unreachable!("retained status");
-        };
-        assert_eq!(status, &phase);
-        assert_eq!(agents.len(), 1);
-        assert_ne!(agents[0].exchange_id, source.id);
-        Ok(())
-    }
 }

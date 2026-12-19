@@ -224,8 +224,7 @@ impl HarnessBroker {
         {
             current.provider_completion = old.provider_completion.clone();
             current.checkpoint = old.checkpoint.clone();
-            current.tool_watchdog = old.tool_watchdog.clone();
-            current.agent = old.agent.clone();
+            current.tool_admission = old.tool_admission.clone();
             current.checks = old.checks.clone();
             current.repository = old.repository.clone();
             current.harness = old.harness.clone();
@@ -258,7 +257,6 @@ impl HarnessBroker {
         if let Err(error) = self.refresh_input_schedule() {
             result = Err(error.context("publish input deadline"));
         }
-        self.active_wait_projection = None;
         let patch = self.reconcile_after_dispatch()?;
         let id = admission.request.id;
         let (response, events) = match result {
@@ -292,7 +290,7 @@ impl HarnessBroker {
         }
     }
 
-    /// Continue the retained invocation until its child and user inputs are settled.
+    /// Continue the retained invocation until all accepted inputs settle.
     pub(crate) fn complete_foreground_native(
         &mut self,
         dispatch: &mut TurnTransaction,
@@ -304,38 +302,6 @@ impl HarnessBroker {
         } = dispatch
         else {
             crate::error::bail!("native completion has no running owner");
-        };
-        if let Some(timeout) = transaction.native.watchdog.timeout()? {
-            if transaction.collection.is_none() {
-                return self.handle_foreground_timeout(transaction, timeout);
-            }
-            // A cancel or restart took this turn before its elapsed deadline was examined, so the
-            // collected outcome settles it and a cancelled prompt can still be restored. Claiming
-            // the report keeps the session's tool monitor from later publishing a stale timeout
-            // and collecting the already settled invocation.
-            timeout.claim_report();
-        }
-        // A restart that finds the parent waiting for its children wakes the result the parent
-        // parked for them. The parent's request is unfinished, because the reports it waited for
-        // never arrive, so the result settles as the stopped turn the restart runs again, exactly
-        // as a running turn's restart does. Finalizing it as complete captured a checkpoint over
-        // the delegation tree and ended the exchange with nothing left to continue it.
-        // The restart settles the children before this result wakes, and their last report
-        // clears the wait projection, so the projection alone missed a result that woke late:
-        // it finalized, and the exchange ended cancelled without running the parent again.
-        let waiting_for_children = transaction.collection_met_parked_result
-            || self
-                .active_wait_projection
-                .as_ref()
-                .is_some_and(|wait| wait.exchange_id == transaction.state.interaction.record().id);
-        let outcome = match outcome {
-            ForegroundOutcome::NativeReady(Ok(_))
-                if waiting_for_children
-                    && transaction.collection == Some(ForegroundCollection::Restart) =>
-            {
-                ForegroundOutcome::NativeReady(Err(ProviderError::Cancelled))
-            }
-            outcome => outcome,
         };
         let (mut output, question_override) = match outcome {
             ForegroundOutcome::NativeReady(Ok(output)) => (output, None),
@@ -441,23 +407,6 @@ impl HarnessBroker {
             .provider_session_id
             .clone()
             .or(transaction.request.provider_session_id.clone());
-        // A cancellation marks this turn collecting when it is admitted, before its acquisition
-        // has interrupted the children, so a result the parent had parked for its children wakes
-        // here with them still running. Finalization captures a checkpoint that requires a
-        // settled delegation tree, so the result stays parked until the interrupted children
-        // settle; their completions bump the agent revision that unparks it. Finalizing at once
-        // failed the cancelled turn on the descendant guard instead of cancelling it.
-        if matches!(
-            transaction.collection,
-            Some(ForegroundCollection::Cancel(_))
-        ) && self
-            .agent_coordinator
-            .has_active_task(&transaction.state.interaction.record().id)
-        {
-            transaction.pending_native_ready = Some(Ok(output));
-            transaction.native_ready_awaits_children = true;
-            return Ok(ForegroundAction::Wait);
-        }
         if !user_decision && transaction.collection.is_none() {
             if !explicit_continuation {
                 while let Some(input) = transaction.steering.active.try_receive() {
@@ -472,12 +421,6 @@ impl HarnessBroker {
                         deferred.push_back(input);
                     }
                 }
-            }
-            if self.agent_coordinator.is_quiescing() {
-                // Quiescence release bumps the agent revision, which unparks this result.
-                transaction.pending_native_ready = Some(Ok(output));
-                transaction.native_ready_parked = true;
-                return Ok(ForegroundAction::Wait);
             }
             if !explicit_continuation
                 && let Some(command) = transaction.steering.deferred.pop_front()

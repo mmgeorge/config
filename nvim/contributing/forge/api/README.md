@@ -82,12 +82,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `repository.status.navigate` | [repository](repository.md#repositorystatusnavigate) | Session ID forbidden |
 | `repository.walkthrough.document` | [repository](repository.md#repositorywalkthroughdocument) | Session ID forbidden |
 | `repository.write` | [repository](repository.md#repositorywrite) | Session ID forbidden |
-| `session.active.agent.followup` | [session](session.md#sessionactiveagentfollowup) | Required explicit session ID |
-| `session.active.agent.interrupt` | [session](session.md#sessionactiveagentinterrupt) | Required explicit session ID |
-| `session.active.agent.interrupt_all` | [session](session.md#sessionactiveagentinterrupt_all) | Required explicit session ID |
-| `session.active.agent.message.send` | [session](session.md#sessionactiveagentmessagesend) | Required explicit session ID |
 | `session.active.agent.model.list` | [session](session.md#sessionactiveagentmodellist) | Required explicit session ID |
-| `session.active.agent.start` | [session](session.md#sessionactiveagentstart) | Required explicit session ID |
 | `session.active.approval.resolve` | [session](session.md#sessionactiveapprovalresolve) | Required explicit session ID |
 | `session.active.check.complete` | [session](session.md#sessionactivecheckcomplete) | Required explicit session ID |
 | `session.active.check.editing.set` | [session](session.md#sessionactivecheckeditingset) | Required explicit session ID |

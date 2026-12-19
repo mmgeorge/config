@@ -262,6 +262,7 @@ fn prompt_request(
         dispatch,
         execution: forge_provider_api::ExecutionMode::Default,
         configuration: forge_provider_api::session::InvocationConfiguration {
+            agent_overrides: Default::default(),
             model: forge_provider_api::session::ModelSelection::default(),
             access: forge_provider_api::access::AccessPolicy {
                 sandbox: false,

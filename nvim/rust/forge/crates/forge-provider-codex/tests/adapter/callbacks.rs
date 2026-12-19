@@ -14,6 +14,368 @@ impl ProviderTools for UnreachableChildCallbacks {
     ) -> Result<String, ProviderError> {
         panic!("native child must never reach the root callback");
     }
+
+    async fn call_observed_child(
+        &self,
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+        call: ToolCall,
+    ) -> Result<String, ProviderError> {
+        assert_ne!(child.thread_id, parent.thread_id);
+        assert_eq!(call.name, "survey");
+        Ok("Confirmed".into())
+    }
+}
+
+struct DelegationAuthority;
+
+#[async_trait]
+impl ProviderPermissions for DelegationAuthority {
+    async fn before_tool(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        _: &forge_provider_api::InvocationScope,
+        _: PermissionRequest,
+    ) -> PermissionResponse {
+        panic!("the root must never authorize this child callback")
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ChildReply {
+    result: ToolResult,
+}
+
+#[derive(serde::Deserialize)]
+struct ToolResult {
+    success: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RoleThread {
+    id: &'static str,
+    agent_role: &'static str,
+    parent_thread_id: &'static str,
+}
+
+async fn surveyor(provider: &impl Provider, session: &Session) -> forge_provider_api::catalog::AgentDefinition {
+    let binding = forge_provider_api::QueryContext::Binding(session.binding.id.clone());
+    provider.agent_definition_list(context(), binding).await.unwrap().unwrap()
+        .into_iter().find(|role| role.name == "port-surveyor").unwrap()
+}
+
+/// A child can start before the parent reports its relationship and finish after the parent.
+#[tokio::test]
+async fn v2_routes_early_child_turn_to_its_own_callback_and_waits_for_collection() {
+    observe_role_settings(true).await;
+}
+
+#[tokio::test]
+async fn v2_recovers_missing_role_on_inspection_without_attaching_to_the_child() {
+    observe_role_settings(false).await;
+}
+
+async fn open_v2() -> (impl Provider + Clone, Session, ProviderEventStream, Socket) {
+    let (provider, opened, socket, directory, listener) = open_version(
+        forge_provider_api::SessionHistory::Durable { resume: None },
+        Some("codex/0.177.3"),
+        true,
+        true,
+    ).await;
+    let opened = opened.unwrap();
+    let session = Session {
+        binding: opened.binding,
+        workspace: directory.path().to_string_lossy().into_owned(),
+        configuration: configuration(),
+        _directory: directory,
+        listener,
+    };
+    (provider, session, opened.events, socket)
+}
+
+async fn observe_role_settings(announced: bool) {
+    let (provider, session, mut events, mut socket) = open_v2().await;
+    let role = surveyor(&provider, &session).await;
+    assert!(role.controls.model && role.controls.effort);
+    assert!(role.applied.is_none());
+    let mut input = request(&session);
+    input.permissions = Arc::new(DelegationAuthority);
+    input.provider_tools = Arc::new(UnreachableChildCallbacks);
+    input.tools.push(forge_provider_api::control::ControlToolDefinition {
+        name: "survey",
+        description: "Measure depth",
+        input_schema: Default::default(),
+    });
+    start(&provider, &session, &mut socket, input, "harbor").await;
+    let identity = || peer::Thread {
+        thread: RoleThread {
+            id: "sonar",
+            agent_role: "port-surveyor",
+            parent_thread_id: peer::THREAD,
+        },
+    };
+    if announced {
+        send(&mut socket, peer::Notification {
+            method: "thread/started",
+            params: identity(),
+        }).await;
+    }
+    let mut child = completed("depth", "inProgress");
+    child.method = "turn/started";
+    child.params.thread_id = "sonar";
+    send(&mut socket, child).await;
+    send(&mut socket, peer::Notification {
+        method: "item/completed",
+        params: Delegation {
+            thread_id: peer::THREAD,
+            turn_id: "harbor",
+            item: Child {
+                id: "assign",
+                kind: "started",
+                agent_thread_id: "sonar",
+                model: Some("native-model"),
+                reasoning_effort: Some("low"),
+            },
+        },
+    }).await;
+    no_background_terminals(&mut socket).await;
+    send(&mut socket, tool_call(32, "sonar", "depth", "measure", "survey")).await;
+    let frame = socket.next().await.unwrap().unwrap();
+    let reply: ChildReply = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert!(reply.result.success);
+    send(&mut socket, completed("harbor", "completed")).await;
+    let mut terminal = completed("depth", "completed");
+    terminal.params.thread_id = "sonar";
+    send(&mut socket, terminal).await;
+    let mut finished = false;
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Agent {
+                event: forge_provider_api::AgentEvent::Lifecycle {
+                    event: forge_provider_api::AgentLifecycleEvent::Finished { agent, .. },
+                },
+                ..
+            } => {
+                assert_eq!(agent.model.as_deref(), Some("native-model"));
+                assert_eq!(agent.reasoning_effort.as_deref(), Some("low"));
+                finished = true;
+            }
+            ProviderEvent::Turn {
+                thread_id,
+                event: forge_provider_api::TurnEvent::Completed(_),
+                ..
+            } if thread_id == session.binding.thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(finished);
+    let role = if announced {
+        surveyor(&provider, &session).await
+    } else {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Lookup {
+            thread_id: String,
+            include_turns: bool,
+        }
+        let (role, frame) = tokio::join!(
+            surveyor(&provider, &session),
+            answer_native_request(&mut socket, "thread/read", Reply::Result(identity())),
+        );
+        let lookup = frame.parameters::<Lookup>();
+        assert_eq!(lookup.thread_id, "sonar");
+        assert!(!lookup.include_turns);
+        role
+    };
+    let applied = role.applied.unwrap();
+    assert_eq!(applied.model.as_deref(), Some("native-model"));
+    assert_eq!(applied.effort.as_deref(), Some("low"));
+    // V2 emits an interaction instead of another spawn on a follow-up.
+    let mut input = request_for(&session, "return-visit");
+    input.permissions = Arc::new(DelegationAuthority);
+    input.provider_tools = Arc::new(UnreachableChildCallbacks);
+    input.tools.push(forge_provider_api::control::ControlToolDefinition {
+        name: "survey",
+        description: "Measure depth",
+        input_schema: Default::default(),
+    });
+    start(&provider, &session, &mut socket, input, "inlet").await;
+    let mut child = completed("tide", "inProgress");
+    child.method = "turn/started";
+    child.params.thread_id = "sonar";
+    send(&mut socket, child).await;
+    send(&mut socket, peer::Notification {
+        method: "item/completed",
+        params: Delegation {
+            thread_id: peer::THREAD,
+            turn_id: "inlet",
+            item: Child {
+                id: "revisit",
+                kind: "interacted",
+                agent_thread_id: "sonar",
+                model: None,
+                reasoning_effort: None,
+            },
+        },
+    }).await;
+    no_background_terminals(&mut socket).await;
+    send(&mut socket, tool_call(33, "sonar", "tide", "measure", "survey")).await;
+    let frame = socket.next().await.unwrap().unwrap();
+    let reply: ChildReply = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert!(reply.result.success);
+    let mut terminal = completed("tide", "completed");
+    terminal.params.thread_id = "sonar";
+    send(&mut socket, terminal).await;
+    send(&mut socket, completed("inlet", "completed")).await;
+    let mut collected = false;
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Agent {
+                event: forge_provider_api::AgentEvent::Lifecycle {
+                    event: forge_provider_api::AgentLifecycleEvent::Finished { .. },
+                },
+                ..
+            } => collected = true,
+            ProviderEvent::Turn {
+                thread_id,
+                event: forge_provider_api::TurnEvent::Completed(_),
+                ..
+            } if thread_id == session.binding.thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(collected);
+    // Interactions carry no new creation settings and cannot invalidate a confirmed override.
+    assert_eq!(surveyor(&provider, &session).await.applied, Some(applied));
+    provider.shutdown(context()).await.unwrap();
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SurveyThread {
+    id: &'static str,
+    parent_thread_id: &'static str,
+    ephemeral: bool,
+    turns: Vec<SurveyTurn>,
+}
+
+#[derive(Serialize)]
+struct SurveyTurn {
+    id: &'static str,
+    status: &'static str,
+    items: Vec<SurveyMessage>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "agentMessage")]
+struct SurveyMessage {
+    id: &'static str,
+    phase: &'static str,
+    text: &'static str,
+}
+
+#[tokio::test]
+async fn v2_recovers_only_the_linked_persistent_child_answer() {
+    assert_eq!(survey_replies(Some(peer::THREAD)).await, ["shallow"]);
+    assert!(survey_replies(Some("another-parent")).await.is_empty());
+}
+
+#[tokio::test]
+async fn v2_parent_completion_does_not_wait_for_child_history() {
+    assert!(survey_replies(None).await.is_empty());
+}
+
+/// Omit live child output and supply a persistent thread with an unrelated older turn.
+async fn survey_replies(parent_thread_id: Option<&'static str>) -> Vec<String> {
+    let (provider, session, mut events, mut socket) = open_v2().await;
+    let mut input = request(&session);
+    input.permissions = Arc::new(DelegationAuthority);
+    start(&provider, &session, &mut socket, input, "bay").await;
+    let thread = SurveyThread {
+        id: "soundings", parent_thread_id: peer::THREAD, ephemeral: false, turns: Vec::new(),
+    };
+    send(&mut socket, peer::Notification {
+        method: "thread/started",
+        params: peer::Thread { thread },
+    }).await;
+    send(&mut socket, peer::Notification {
+        method: "item/completed",
+        params: Delegation {
+            thread_id: peer::THREAD,
+            turn_id: "bay",
+            item: Child {
+                id: "chart", kind: "started", agent_thread_id: "soundings",
+                model: None, reasoning_effort: None,
+            },
+        },
+    }).await;
+    no_background_terminals(&mut socket).await;
+    let mut child = completed("reef", "inProgress");
+    child.method = "turn/started";
+    child.params.thread_id = "soundings";
+    send(&mut socket, child).await;
+    let mut terminal = completed("reef", "completed");
+    terminal.params.thread_id = "soundings";
+    send(&mut socket, terminal).await;
+    let turn = |id, text| SurveyTurn {
+        id,
+        status: "completed",
+        items: vec![
+            SurveyMessage { id: "note", phase: "commentary", text: "measuring" },
+            SurveyMessage { id: "report", phase: "final_answer", text },
+        ],
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Read {
+        thread_id: String,
+        include_turns: bool,
+    }
+    let frame = socket.next().await.unwrap().unwrap();
+    let frame = if let Some(parent_thread_id) = parent_thread_id {
+        let history = peer::Thread { thread: SurveyThread {
+            id: "soundings", parent_thread_id, ephemeral: false,
+            turns: vec![turn("bank", "deep"), turn("reef", "shallow")],
+        }};
+        reply_native_request(&mut socket, frame, "thread/read", Reply::Result(history)).await
+    } else {
+        send(&mut socket, completed("bay", "completed")).await;
+        let frame: Frame = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(frame.method, "thread/read");
+        frame
+    };
+    let request = frame.parameters::<Read>();
+    assert_eq!(request.thread_id, "soundings");
+    assert!(request.include_turns);
+    let mut answers = Vec::new();
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Item {
+                thread_id,
+                event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)), ..
+            } => {
+                assert_ne!(thread_id, session.binding.thread_id);
+                answers.push(message.text.as_ref().clone());
+            }
+            ProviderEvent::Agent {
+                event: forge_provider_api::AgentEvent::Lifecycle {
+                    event: forge_provider_api::AgentLifecycleEvent::Finished { .. },
+                },
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    if parent_thread_id.is_some() {
+        send(&mut socket, completed("bay", "completed")).await;
+    }
+    assert!(matches!(completion(&mut events).await.outcome(), TurnOutcome::Completed { .. }));
+    provider.shutdown(context()).await.unwrap();
+    answers
 }
 
 /// Native delegation metadata cannot authorize the child's native callback.
@@ -34,6 +396,8 @@ async fn native_child_host_callback_is_rejected() {
                     id: "delegation",
                     kind: "started",
                     agent_thread_id: "native-child",
+                    model: None,
+                    reasoning_effort: None,
                 },
             },
         },
@@ -437,6 +801,8 @@ struct Delegation {
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "subAgentActivity", rename_all = "camelCase")]
 struct Child {
+    model: Option<&'static str>,
+    reasoning_effort: Option<&'static str>,
     id: &'static str,
     kind: &'static str,
     agent_thread_id: &'static str,

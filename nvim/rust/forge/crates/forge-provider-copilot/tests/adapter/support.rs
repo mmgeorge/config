@@ -151,6 +151,7 @@ pub(crate) fn queued_request<R: forge_provider_api::submission::InputReceipt + '
         scope,
         execution: forge_provider_api::ExecutionMode::Default,
         configuration: forge_provider_api::session::InvocationConfiguration {
+            agent_overrides: Default::default(),
             model: configuration.model,
             access: configuration.access,
             approval: configuration.approval,
@@ -240,16 +241,16 @@ pub(crate) fn session_reply(request: &crate::test_peer::Request) -> Vec<test_pee
         "models.list" => test_peer::response(request, test_peer::selection()),
         "mcp.discover" | "session.mcp.listConfigured" => test_peer::response(
             request,
-            github_copilot_sdk::rpc::McpDiscoverResult::default(),
+            copilot_sdk::rpc::McpDiscoverResult::default(),
         ),
         "session.skills.list" => test_peer::response(
             request,
-            github_copilot_sdk::rpc::SessionSkillsListResult::default(),
+            copilot_sdk::rpc::SessionSkillsListResult::default(),
         ),
         // A binding's first turn reads its instruction sources once.
         "session.instructions.getSources" => test_peer::response(
             request,
-            github_copilot_sdk::rpc::InstructionsGetSourcesResult::default(),
+            copilot_sdk::rpc::InstructionsGetSourcesResult::default(),
         ),
         "session.create" | "session.resume" => test_peer::response(
             request,
@@ -328,9 +329,9 @@ pub(crate) fn session_reply(request: &crate::test_peer::Request) -> Vec<test_pee
         }
         "session.eventLog.read" => test_peer::response(
             request,
-            github_copilot_sdk::rpc::EventsReadResult {
+            copilot_sdk::rpc::EventsReadResult {
                 cursor: "anchor".into(),
-                cursor_status: github_copilot_sdk::rpc::EventsCursorStatus::Ok,
+                cursor_status: copilot_sdk::rpc::EventsCursorStatus::Ok,
                 has_more: false,
                 events: Vec::new(),
             },
@@ -369,7 +370,7 @@ pub(crate) fn session_reply(request: &crate::test_peer::Request) -> Vec<test_pee
         }
         "session.tasks.list" => test_peer::response(
             request,
-            github_copilot_sdk::rpc::SessionTasksListResult::default(),
+            copilot_sdk::rpc::SessionTasksListResult::default(),
         ),
         method => panic!("unexpected lifecycle fixture method: {method}"),
     };

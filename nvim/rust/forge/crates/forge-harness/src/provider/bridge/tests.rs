@@ -597,7 +597,6 @@ fn provider_request(root: &std::path::Path) -> ProviderRequest {
         pending_message_ids: Vec::new(),
         recovered_input: Default::default(),
         control_context: None,
-        child_agent: None,
     }
 }
 
@@ -706,6 +705,8 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                     event: forge_provider_api::agent::AgentEvent::Lifecycle {
                         event: forge_provider_api::agent::AgentLifecycleEvent::Started {
                             agent: forge_provider_api::agent::AgentDescription {
+                                model: None,
+                                reasoning_effort: None,
                                 parent_agent_id: Some(first_owner.agent_id().clone()),
                                 delegation: Some(forge_provider_api::agent::AgentDelegation {
                                     parent_thread_id: first_owner.thread_id(),
@@ -724,6 +725,58 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                 },
             )?;
             registry.admit_observed(child_address.clone())?;
+            assert_eq!(
+                registry.live_child(&original_scope, &child_address)?.turn(),
+                &child_scope
+            );
+            let unrelated = forge_provider_api::InvocationScope::new(
+                first_owner.clone(), "different-parent",
+            );
+            registry.prepare(unrelated.clone())?;
+            assert!(registry.live_child(&unrelated, &child_address).is_err());
+            let mut forged = child_address.clone();
+            forged.scope = unrelated;
+            assert!(registry.live_child(&original_scope, &forged).is_err());
+        }
+        // A shared catalog may advertise both operations. Only an authenticated
+        // child can reach the LSP handler and it never inherits check authority.
+        {
+            use forge_provider_api::permissions::{
+                PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
+                ProviderPermissions,
+            };
+            let (sink, _stream) = crate::provider::events::channel(original_scope.clone());
+            let context = crate::permissions::provider::ProviderPermissionContext::new(
+                provider.permissions.clone(),
+            )
+            .with_ownership(original.clone())
+            .with_host_tools(&crate::tools::ControlToolRegistry.definition_list());
+            context.configure(
+                first_owner.clone(),
+                crate::session::ApprovalMode::Allow,
+                root.path().display().to_string(),
+                Some(sink),
+            )?;
+            context.before_observed_child(&original_scope, &child_address).await?;
+            assert!(context.child_tool("lsp_references"));
+            let request = |name: &str| PermissionRequest {
+                id: uuid::Uuid::new_v4().to_string(),
+                provider: provider.descriptor().kind.clone(),
+                subject: PermissionSubject::Unattached,
+                reason: None,
+                target_list: vec![PermissionTarget::HostTool { name: name.into() }],
+            };
+            for name in ["check_run", "goal_complete", "plan_submit"] {
+                assert!(matches!(
+                    context.authorize_observed_child(&original_scope, &child_address, request(name)).await,
+                    PermissionResponse::Deny { .. }
+                ));
+            }
+            context.retire()?;
+            assert!(matches!(
+                context.authorize_observed_child(&original_scope, &child_address, request("lsp_references")).await,
+                PermissionResponse::Cancelled
+            ));
         }
         assert_eq!(
             provider.observed_scope(&child_scope)?.binding_id(),

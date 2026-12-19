@@ -864,47 +864,12 @@
       "admission": "ordinary",
       "recovery": "service"
     },
-    "session.active.agent.followup": {
-      "session_context": "required",
-      "ownership": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "session_command"
-    },
-    "session.active.agent.interrupt": {
-      "session_context": "required",
-      "ownership": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "session_command"
-    },
-    "session.active.agent.interrupt_all": {
-      "session_context": "required",
-      "ownership": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "session_command"
-    },
-    "session.active.agent.message.send": {
-      "session_context": "required",
-      "ownership": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "session_command"
-    },
     "session.active.agent.model.list": {
       "session_context": "required",
       "ownership": "required",
       "readiness": "runtime",
       "admission": "ordinary",
       "recovery": "none"
-    },
-    "session.active.agent.start": {
-      "session_context": "required",
-      "ownership": "required",
-      "readiness": "runtime",
-      "admission": "ordinary",
-      "recovery": "session_command"
     },
     "session.active.approval.resolve": {
       "session_context": "required",

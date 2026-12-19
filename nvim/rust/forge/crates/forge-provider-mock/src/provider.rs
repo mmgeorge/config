@@ -118,6 +118,17 @@ impl MockProvider {
 
 #[async_trait]
 impl Provider for MockProvider {
+    async fn capabilities(
+        &self,
+        binding: Option<&BindingId>,
+    ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
+        if let Some(id) = binding {
+            let session = self.binding(id, ProviderOperation::Inspect).await?;
+            ensure_open(&session, ProviderOperation::Inspect)?;
+        }
+        Ok(mock_capabilities().report(binding, "In process", []))
+    }
+
     async fn thread_open(
         &self,
         context: OperationContext,

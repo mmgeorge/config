@@ -246,14 +246,14 @@ fn remote_failure(source: &(dyn std::error::Error + 'static)) -> Option<AcpRemot
     while let Some(current) = cause {
         if let Some(error) = current.downcast_ref::<agent_client_protocol::Error>() {
             use agent_client_protocol::ErrorCode;
-            return match &error.code {
-                ErrorCode::AuthRequired => Some(AcpRemoteFailure::AuthenticationRequired),
-                ErrorCode::RequestCancelled => Some(AcpRemoteFailure::RequestCancelled),
-                ErrorCode::ResourceNotFound => Some(AcpRemoteFailure::ResourceNotFound),
-                ErrorCode::InvalidRequest | ErrorCode::InvalidParams => {
+            return match error.code {
+                ErrorCode::AUTH_REQUIRED => Some(AcpRemoteFailure::AuthenticationRequired),
+                ErrorCode::REQUEST_CANCELLED => Some(AcpRemoteFailure::RequestCancelled),
+                ErrorCode::RESOURCE_NOT_FOUND => Some(AcpRemoteFailure::ResourceNotFound),
+                ErrorCode::INVALID_REQUEST | ErrorCode::INVALID_PARAMS => {
                     Some(AcpRemoteFailure::Rejected)
                 }
-                ErrorCode::ParseError | ErrorCode::MethodNotFound | ErrorCode::InternalError => {
+                ErrorCode::PARSE_ERROR | ErrorCode::METHOD_NOT_FOUND | ErrorCode::INTERNAL_ERROR => {
                     Some(AcpRemoteFailure::Protocol)
                 }
                 _ => None,
@@ -274,7 +274,7 @@ pub(super) trait AcpHandler: Send + Sync {
     async fn request(
         &self,
         request: crate::events::ClientRequest,
-    ) -> Result<agent_client_protocol::schema::v1::RequestPermissionResponse, AcpConnectionError>;
+    ) -> Result<agent_client_protocol::v1::schema::RequestPermissionResponse, AcpConnectionError>;
 }
 
 /// Carry one ACP session over caller-owned I/O. Dropping the streams ends the connection.
@@ -401,7 +401,6 @@ impl AcpCliLaunch {
         let binding_closed_failure =
             || ProviderFailure::new(operation, ProviderFailureKind::BindingClosed);
         let arguments = match operation {
-            ProviderOperation::Inspect => vec!["agents".into()],
             ProviderOperation::McpList => vec!["mcp".into(), "list".into()],
             ProviderOperation::UsageRead => vec!["usage".into(), "--json".into()],
             _ => return Err(runtime_failure().into()),
@@ -710,7 +709,7 @@ where
                         duration_ms = started.elapsed().as_millis() as u64,
                     );
                     result.map_err(|error| {
-                        agent_client_protocol::util::internal_error(format!("{error:#}"))
+                        agent_client_protocol::Error::internal_error().data(format!("{error:#}"))
                     })
                 },
                 agent_client_protocol::on_receive_notification!(),
@@ -749,7 +748,7 @@ where
                             (work.await, false)
                         };
                         let response = response.map_err(|error| {
-                            agent_client_protocol::util::internal_error(format!("{error:#}"))
+                            agent_client_protocol::Error::internal_error().data(format!("{error:#}"))
                         });
                         tracing::trace!(
                             target: "forge::record",
@@ -1010,7 +1009,7 @@ impl AcpConnection {
     /// Require both the SDK and the adapter to recognize the complete option snapshot.
     pub(super) async fn request_config_option(
         &self,
-        parameter: agent_client_protocol::schema::v1::SetSessionConfigOptionRequest,
+        parameter: agent_client_protocol::v1::schema::SetSessionConfigOptionRequest,
         cancellation: Option<&PromptCancellation>,
     ) -> Result<Option<crate::events::Catalog>, ConfigOptionError> {
         use serde::Deserialize;
@@ -1021,7 +1020,7 @@ impl AcpConnection {
             return Ok(None);
         };
         let parsed =
-            agent_client_protocol::schema::v1::SetSessionConfigOptionResponse::deserialize(
+            agent_client_protocol::v1::schema::SetSessionConfigOptionResponse::deserialize(
                 &response,
             )?;
         let catalog: crate::events::Catalog = serde_json::from_value(response)?;
@@ -1066,7 +1065,7 @@ impl AcpConnection {
     pub(super) fn publish_prompt(
         &self,
         method: &str,
-        parameter: agent_client_protocol::schema::v1::PromptRequest,
+        parameter: agent_client_protocol::v1::schema::PromptRequest,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&PromptCancellation>,
         observation: Option<&dyn crate::input::PromptObservation>,
@@ -1253,8 +1252,8 @@ impl AcpConnection {
         let method = "session/cancel";
         let notification = request_message(
             method,
-            agent_client_protocol::schema::v1::CancelNotification::new(
-                agent_client_protocol::schema::v1::SessionId::new(session_id),
+            agent_client_protocol::v1::schema::CancelNotification::new(
+                agent_client_protocol::v1::schema::SessionId::new(session_id),
             ),
         )?;
         self.connection

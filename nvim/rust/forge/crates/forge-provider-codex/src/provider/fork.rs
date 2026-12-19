@@ -91,7 +91,11 @@ impl CodexProvider {
             ProviderOperation::ThreadFork,
         )
         .await?;
-        let mut resources = CodexResources::new(request.target.configuration.resources);
+        // Fork only creates a history checkpoint. The next open negotiates the target model
+        // and retains any private role files for the lifetime of the executing binding.
+        let mut selection = request.target.configuration.resources;
+        selection.native_agents = false;
+        let mut resources = CodexResources::new(selection);
         let config = resources
             .configure(&rpc, &request.target.workspace, &[], false)
             .await?;

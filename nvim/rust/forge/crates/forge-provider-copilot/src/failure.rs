@@ -32,7 +32,7 @@ pub enum CopilotError {
     #[error("{0}")]
     Elapsed(#[from] tokio::time::error::Elapsed),
     #[error("{0}")]
-    Sdk(#[source] Box<github_copilot_sdk::Error>),
+    Sdk(#[source] Box<copilot_sdk::Error>),
     #[error("{0}")]
     Provider(#[source] Box<forge_provider_api::ProviderError>),
 }
@@ -79,8 +79,8 @@ impl CopilotError {
     }
 }
 
-impl From<github_copilot_sdk::Error> for CopilotError {
-    fn from(source: github_copilot_sdk::Error) -> Self {
+impl From<copilot_sdk::Error> for CopilotError {
+    fn from(source: copilot_sdk::Error) -> Self {
         Self::Sdk(Box::new(source))
     }
 }

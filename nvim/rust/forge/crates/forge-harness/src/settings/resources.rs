@@ -10,6 +10,8 @@ use std::path::Path;
 /// Keeps native overrides separate from resources explicitly supplied for launch.
 #[derive(Default)]
 pub(crate) struct SessionResources {
+    pub(crate) native_agents: bool,
+    pub(crate) agent_overrides: BTreeMap<String, forge_provider_api::session::AgentOverride>,
     pub(crate) native_skills: BTreeMap<String, bool>,
     pub(crate) native_servers: BTreeMap<String, bool>,
     /// Imported or embedded skills with their effective enabled state.
@@ -32,6 +34,8 @@ impl SessionResources {
     /// Supply admitted selections without choosing any provider wire representation.
     pub(crate) fn selection(&self) -> ResourceOverrides {
         ResourceOverrides {
+            native_agents: self.native_agents,
+            agent_overrides: self.agent_overrides.clone(),
             skill_overrides: self.native_skills.clone(),
             mcp_overrides: self.native_servers.clone(),
             skills: self.skill.clone(),
@@ -45,9 +49,9 @@ impl SessionResources {
         providers: ProviderCatalog,
         root: &Path,
         scope: ResourceCatalogScope<'_>,
-        provider: &str,
+        descriptor: &forge_provider_api::ProviderDescriptor,
     ) -> Result<Self> {
-        Self::load_with_selection(providers, root, scope, provider, None)
+        Self::load_with_selection(providers, root, scope, descriptor, None)
     }
 
     /// Resolve a proposed selection before committing it to the host settings store.
@@ -55,9 +59,10 @@ impl SessionResources {
         providers: ProviderCatalog,
         root: &Path,
         scope: ResourceCatalogScope<'_>,
-        provider: &str,
+        descriptor: &forge_provider_api::ProviderDescriptor,
         selection: Option<&super::PortableSettings>,
     ) -> Result<Self> {
+        let provider = descriptor.kind.as_str();
         let store = SettingsStore::open(root)?;
         let copilot_instruction_exclusions = if provider == "copilot" {
             crate::storage::preferences::WorkspaceExclusion::CopilotInstruction
@@ -157,7 +162,16 @@ impl SessionResources {
                 tool_error: None,
             });
         }
+        // Tool isolation is reported independently of the delegation toggle.
+        let native_agents = descriptor.capability.integration.native_delegation
+            && settings.subagent_tools.unwrap_or(false);
         Ok(Self {
+            native_agents,
+            agent_overrides: if native_agents {
+                crate::agent::preferences::load(root, scope.workspace, provider)?
+            } else {
+                BTreeMap::new()
+            },
             mcp,
             launch,
             launch_notice,

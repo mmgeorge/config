@@ -6,7 +6,6 @@ use tokio::sync::oneshot;
 
 use super::command::{
     Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError, InputCommand,
-    SessionConfigurationPatch,
 };
 use super::journal::{CommandJournal, CommandJournalError, CommandRecord};
 
@@ -20,139 +19,23 @@ pub(super) struct StopTarget {
     pub(super) invocation: Option<forge_provider_api::InvocationScope>,
 }
 
-/// Transfer one identified command and its admitted completion/capacity ownership together.
+/// Transfer one identified command and its admitted completion ownership together.
 pub(super) struct CommandAdmission {
     pub(super) request: CommandRequest,
     pub(super) stop_target: Option<StopTarget>,
     pub(super) reply: CommandReply,
-    pub(super) task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Own durable FIFO admission without launching I/O or changing exchange state.
 pub(super) struct CommandQueue {
     journal: CommandJournal,
     order: VecDeque<CommandId>,
-    waiting: Option<ChildWait>,
     pending: HashMap<CommandId, QueuedCommand>,
     availability: tokio::sync::watch::Sender<QueueAvailability>,
     publications: Option<std::sync::Arc<super::publication::SessionPublications>>,
 }
 
-/// Keep all resolvers in the pending map while the owner runs eligible commands in FIFO order.
-struct ChildWait {
-    configuration: CommandId,
-    exchange: crate::provider::ExchangeId,
-    activity: tokio::sync::watch::Receiver<u64>,
-    held: VecDeque<CommandId>,
-}
-
 impl CommandQueue {
-    pub(super) fn waiting_for_children(&self) -> bool {
-        self.waiting.is_some()
-    }
-
-    pub(super) fn child_activity(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
-        self.waiting.as_ref().map(|wait| wait.activity.clone())
-    }
-
-    fn enqueue(&mut self, id: CommandId, command: &Command) {
-        if let Some(wait) = self.waiting.as_mut()
-            && !super::driver::can_pass_child_wait(command)
-        {
-            wait.held.push_back(id);
-            return;
-        }
-        self.order.push_back(id);
-    }
-
-    /// Partition once when inspection yields, never while polling a streaming turn.
-    pub(super) fn wait_for_children(
-        &mut self,
-        command: QueuedCommand,
-        exchange: crate::provider::ExchangeId,
-        mut activity: tokio::sync::watch::Receiver<u64>,
-    ) {
-        assert!(self.waiting.is_none());
-        activity.mark_changed();
-        let configuration = command.record.request.id.clone();
-        self.pending.insert(configuration.clone(), command);
-        let mut held = VecDeque::new();
-        self.order.retain(|id| {
-            if super::driver::can_pass_child_wait(&self.pending[id].record.request.command) {
-                true
-            } else {
-                held.push_back(id.clone());
-                false
-            }
-        });
-        self.waiting = Some(ChildWait {
-            configuration,
-            exchange,
-            activity,
-            held,
-        });
-    }
-
-    /// Subscribe before checking child state so a completion during inspection cannot be lost.
-    pub(super) fn refresh_child_wait(
-        &mut self,
-        status: &super::transition::TurnStatus,
-        children: &crate::agent::AgentCoordinator,
-    ) {
-        let Some(wait) = self.waiting.as_mut() else {
-            return;
-        };
-        if let super::transition::TurnStatus::Running(scope) = status
-            && scope.exchange_id == wait.exchange
-        {
-            if !wait.activity.has_changed().unwrap_or(true) {
-                return;
-            }
-            wait.activity.borrow_and_update();
-            if children.has_active_task(wait.exchange.as_str()) {
-                return;
-            }
-        }
-        if matches!(status, super::transition::TurnStatus::Local) {
-            wait.activity.mark_changed();
-            return;
-        }
-        // Stop still owns the uncommitted change if it arrived before this wake.
-        if self.pending_stop().is_some() {
-            self.waiting
-                .as_mut()
-                .expect("child wait")
-                .activity
-                .mark_changed();
-            return;
-        }
-        self.release_child_wait();
-    }
-
-    fn release_child_wait(&mut self) {
-        if let Some(wait) = self.waiting.take() {
-            self.order.extend(wait.held);
-            self.order
-                .make_contiguous()
-                .sort_unstable_by_key(|id| self.pending[id].record.sequence);
-            self.order.push_front(wait.configuration);
-        }
-    }
-
-    pub(super) fn interrupt_child_wait(&mut self, session: &str, step: u64) {
-        if self.waiting.is_some() {
-            self.release_child_wait();
-            let id = self.order.pop_front().expect("resumed configuration");
-            let command = self.pending.remove(&id).expect("waiting configuration");
-            self.finish(
-                command,
-                Err(super::command::CommandFailure::Interrupted),
-                session,
-                step,
-            );
-        }
-    }
-
     /// CommandIntake serializes sequence assignment with mailbox delivery. Once Stop
     /// reaches the owner, every earlier unapplied submit is already in this FIFO.
     pub(super) fn discard_before_stop(
@@ -251,7 +134,6 @@ impl CommandQueue {
         Ok(Self {
             journal,
             order: VecDeque::new(),
-            waiting: None,
             pending: HashMap::new(),
             availability: tokio::sync::watch::channel(QueueAvailability::Open).0,
             publications: None,
@@ -312,7 +194,6 @@ impl CommandQueue {
         let CommandAdmission {
             request,
             reply,
-            task_admission,
             stop_target,
         } = admission;
         if self.storage_unavailable() {
@@ -357,16 +238,13 @@ impl CommandQueue {
                     self.storage_failed(CommandJournalError::NotActive, reply);
                     return;
                 }
-                self.enqueue(id.clone(), &record.request.command);
+                self.order.push_back(id.clone());
                 let id = id.clone();
                 let command = QueuedCommand {
-                    child_admission: None,
-                    resolved_patch: None,
                     record,
                     stop_target,
                     waiters: vec![reply],
                     admitted_at: tokio::time::Instant::now(),
-                    task_admission,
                 };
                 self.pending.insert(id, command);
             }
@@ -427,11 +305,6 @@ impl CommandQueue {
             .pending
             .remove(&id)
             .expect("FIFO entries retain their command and resolvers");
-        if command.resolved_patch.is_some() {
-            // This operation already entered Active before its first inspection.
-            command.admitted_at = tokio::time::Instant::now();
-            return Some(command);
-        }
         match self.journal.start(&mut command.record) {
             Ok(()) => {
                 command.admitted_at = tokio::time::Instant::now();
@@ -470,19 +343,6 @@ impl CommandQueue {
         }
         match self.journal.finish(&command.record.request.id, outcome) {
             Ok(record) => {
-                if record.request.command.selects_approval_only()
-                    && matches!(
-                        record.state,
-                        super::journal::CommandState::Finished { outcome: Ok(_), .. }
-                    )
-                    && let Some(wait) = &self.waiting
-                    && let Some(patch) = self
-                        .pending
-                        .get_mut(&wait.configuration)
-                        .and_then(|waiting| waiting.resolved_patch.as_mut())
-                {
-                    patch.preserve_current_approval();
-                }
                 self.publish_completion(&record, session, step);
                 if command.notify(record).is_err() {
                     self.retention_failed(session, step);
@@ -555,7 +415,6 @@ impl CommandQueue {
             return;
         }
         self.availability.send_replace(QueueAvailability::Closing);
-        self.release_child_wait();
         while let Some(id) = self.order.pop_front() {
             let command = self
                 .pending
@@ -608,7 +467,6 @@ impl CommandQueue {
     /// Consume every queued resolver while retaining authoritative journal rows for recovery.
     fn fail_pending(&mut self, error: ExecuteCommandError) {
         self.order.clear();
-        self.waiting = None;
         for (_, command) in self.pending.drain() {
             command.fail_observers(error.clone());
         }
@@ -617,17 +475,12 @@ impl CommandQueue {
 
 /// Retain resolvers with the exact record they observe until terminal notification.
 pub(super) struct QueuedCommand {
-    pub(super) child_admission: Option<crate::agent::AgentAdmissionHold>,
-    /// Absolute selection retained across a child wait. Never resolve a toggle twice.
-    pub(super) resolved_patch: Option<Box<SessionConfigurationPatch>>,
     /// Immutable request and its committed active revision.
     pub(super) record: CommandRecord,
     /// Monotonic active-command admission; FIFO waiting does not consume its response budget.
     pub(super) admitted_at: tokio::time::Instant,
     /// Foreground invocation selected for Stop or steering collection.
     pub(super) stop_target: Option<StopTarget>,
-    /// Reserved child-task capacity acquired before this command entered its parent's FIFO.
-    pub(super) task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
     waiters: Vec<CommandReply>,
 }
 

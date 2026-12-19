@@ -63,9 +63,8 @@ end
 --- Replace the view's child list unless the incoming list was read before the current one.
 ---
 --- The host delivers child lists in `agent_updated` events and inside whole session snapshots,
---- and a list read earlier can arrive after a later one. Applying it showed a settled child as
---- running again, so an interrupt chosen from that list addressed a child that had already
---- finished. Revisions restart with each host run, so they compare only within one runtime epoch.
+--- and a late snapshot must not show a settled child as running again. Revisions restart
+--- with each host run, so they compare only within one runtime epoch.
 ---@param state table
 ---@param agent table
 ---@return boolean replaced
@@ -76,35 +75,12 @@ function AgentCatalog.replace(state, agent)
     return false
   end
   state.agent = vim.deepcopy(agent)
-  return true
-end
-
-local interrupt_failure_text = {
-  stale_target = "the child's assignment changed before the interrupt applied",
-  rejected = "the child coordinator rejected the interrupt",
-  cleanup_failed = "the child's cleanup remains unresolved",
-  outcome_uncertain = "the interrupt is still unconfirmed",
-  invalid_completion = "the child coordinator returned an invalid result",
-  worker_lost = "the interrupt ended without a result",
-}
-
---- Name the first child an interrupt response could not interrupt, with the reason.
----
---- `session.active.agent.interrupt` and `session.active.agent.interrupt_all` succeed as a request and carry one
---- `{ target, result }` entry per child, whose `result` is `{ Ok = vim.NIL }` or
---- `{ Err = { failure = <code> } }`.
----@param response table? Host response to an interrupt request.
----@return string? message
-function AgentCatalog.interrupt_failure(response)
-  if type(response) ~= "table" or type(response.targets) ~= "table" then return nil end
-  for _, entry in ipairs(response.targets) do
-    local failure = type(entry) == "table" and type(entry.result) == "table" and entry.result.Err
-    if failure then
-      local code = type(failure) == "table" and failure.failure or tostring(failure)
-      return interrupt_failure_text[code] or ("the interrupt failed: " .. tostring(code):gsub("_", " "))
-    end
+  if state.agent.observed then
+    state.agent.run = state.agent.run or {}
+    vim.list_extend(state.agent.run, state.agent.observed)
+    state.agent.observed = nil
   end
-  return nil
+  return true
 end
 
 ---@param state table
@@ -125,9 +101,11 @@ function AgentCatalog.resolve(state, selector)
 
   local match_list = {}
   for _, run in ipairs((agent and agent.run) or {}) do
-    if run.source ~= "root" and run.definition ~= "primary"
-      and (run.id == selector or run.task_path == selector or agent_summary.label(run):lower() == selector:lower()) then
-      match_list[#match_list + 1] = run
+    if run.source ~= "root" and run.definition ~= "primary" then
+      if run.id == selector then return run end
+      if run.task_path == selector or agent_summary.label(run):lower() == selector:lower() then
+        match_list[#match_list + 1] = run
+      end
     end
   end
   if #match_list == 1 then return match_list[1] end

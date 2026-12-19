@@ -222,6 +222,24 @@ pub(super) struct Answer {
 #[serde(default)]
 pub(super) struct Decision {
     pub behavior: String,
+    #[serde(rename = "hookSpecificOutput")]
+    pub hook: Option<HookOutput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HookOutput {
+    pub permission_decision: Option<String>,
+    pub updated_input: Option<AgentCall>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct AgentCall {
+    pub subagent_type: String,
+    pub prompt: String,
+    pub description: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -283,7 +301,7 @@ pub(super) enum Reply {
     },
     Assistant {
         message: Message,
-        parent_tool_use_id: (),
+        parent_tool_use_id: Option<&'static str>,
         uuid: Uuid,
     },
     Result(TurnResult),
@@ -295,6 +313,8 @@ pub(super) enum Reply {
     User {
         message: ToolResultMessage,
         parent_tool_use_id: (),
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_use_result: Option<AgentResult>,
         uuid: Uuid,
     },
 }
@@ -327,9 +347,10 @@ impl Reply {
 
     pub(super) fn tool_interrupted() -> Self {
         Self::User {
+            tool_use_result: None,
             message: ToolResultMessage {
                 role: "user",
-                content: [Block::ToolResult {
+                content: vec![Block::ToolResult {
                     tool_use_id: "toolu_1",
                     is_error: true,
                     content: "[Request interrupted by user for tool use]",
@@ -338,6 +359,70 @@ impl Reply {
             parent_tool_use_id: (),
             uuid: Uuid::new_v4(),
         }
+    }
+
+    /// Report the foreground reply separately from the annotated output shown to Main.
+    pub(super) fn agent_reply(forwarded: Option<&str>, parents: &[&'static str]) -> Vec<Self> {
+        let [start, _] = Self::agent_start(None);
+        let mut replies = vec![start];
+        if let Some(text) = forwarded {
+            let mut message = Message::start("paint", None);
+            message.content.push(Block::Text { text: text.into() });
+            replies.push(Self::Assistant {
+                message,
+                parent_tool_use_id: Some("toolu_1"),
+                uuid: Uuid::new_v4(),
+            });
+        }
+        replies.push(Self::User {
+            message: ToolResultMessage {
+                role: "user",
+                content: parents.iter().map(|&parent| Block::ToolResult {
+                    tool_use_id: parent,
+                    is_error: false,
+                    content: "Blue with annotations",
+                }).collect(),
+            },
+            parent_tool_use_id: (),
+            tool_use_result: Some(AgentResult {
+                agent_id: "artist",
+                status: "completed",
+                content: vec![
+                    Block::Thinking { thinking: "private", signature: None },
+                    Block::Text { text: "Blue".into() },
+                ],
+            }),
+            uuid: Uuid::new_v4(),
+        });
+        replies
+    }
+
+    /// Emit a native Agent call and the pre-tool hook for the same tool use.
+    pub(super) fn agent_start(effort: Option<&str>) -> [Self; 2] {
+        let input = AgentCall {
+            subagent_type: "painter".into(),
+            prompt: "Pick two colors".into(),
+            description: "Palette".into(),
+            model: Some("opus".into()),
+            effort: effort.map(str::to_owned),
+        };
+        [
+            Message::start("palette", None).assistant(Block::Agent {
+                id: "toolu_1", name: "Agent", input: input.clone(),
+            }),
+            Self::ControlRequest {
+                request_id: "palette-hook",
+                request: Hook::Agent {
+                    callback_id: "forge-agent",
+                    input: AgentHook {
+                        hook_event_name: "PreToolUse",
+                        tool_name: "Agent",
+                        tool_use_id: "toolu_1",
+                        tool_input: input,
+                    },
+                },
+            },
+        ]
     }
 
     pub(super) fn permission() -> Self {
@@ -402,6 +487,11 @@ pub(super) enum Control {
 #[derive(Clone, Serialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub(super) enum Hook {
+    #[serde(rename = "hook_callback")]
+    Agent {
+        callback_id: &'static str,
+        input: AgentHook,
+    },
     HookCallback {
         callback_id: &'static str,
         input: Instructions,
@@ -414,14 +504,30 @@ pub(super) enum Hook {
 }
 
 #[derive(Clone, Serialize)]
+pub(super) struct AgentHook {
+    hook_event_name: &'static str,
+    tool_name: &'static str,
+    tool_use_id: &'static str,
+    tool_input: AgentCall,
+}
+
+#[derive(Clone, Serialize)]
 pub(super) struct ShellCommand {
     command: &'static str,
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentResult {
+    agent_id: &'static str,
+    status: &'static str,
+    content: Vec<Block>,
+}
+
+#[derive(Clone, Serialize)]
 pub(super) struct ToolResultMessage {
     role: &'static str,
-    content: [Block; 1],
+    content: Vec<Block>,
 }
 
 #[derive(Clone, Serialize)]
@@ -466,6 +572,7 @@ pub(super) enum ControlResult {
         claude_code_version: &'static str,
     },
     Agents {
+        models: Vec<Model>,
         agents: Vec<Agent>,
         claude_code_version: &'static str,
     },
@@ -724,7 +831,7 @@ impl Message {
         self.content.push(block);
         Reply::Assistant {
             message: self,
-            parent_tool_use_id: (),
+            parent_tool_use_id: None,
             uuid: Uuid::new_v4(),
         }
     }
@@ -733,6 +840,12 @@ impl Message {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Block {
+    #[serde(rename = "tool_use")]
+    Agent {
+        id: &'static str,
+        name: &'static str,
+        input: AgentCall,
+    },
     ToolUse {
         id: &'static str,
         name: &'static str,
@@ -805,20 +918,24 @@ pub(super) struct Agent {
 }
 
 /// Answer configuration controls with success and the initialize request with a model catalog.
+pub(super) fn catalog_models() -> Vec<Model> {
+    [("default", "Default"), ("haiku", "Haiku")]
+        .into_iter()
+        .map(|(value, display_name)| Model {
+            value,
+            display_name,
+            supported_effort_levels: ["low", "high"],
+        })
+        .collect()
+}
+
 pub(super) fn default_reply(frame: &Frame) -> Vec<Reply> {
     if frame.kind != "control_request" {
         return Vec::new();
     }
     let response = match frame.request.subtype.as_str() {
         "initialize" => ControlResult::Catalog {
-            models: [("default", "Default"), ("haiku", "Haiku")]
-                .into_iter()
-                .map(|(value, display_name)| Model {
-                    value,
-                    display_name,
-                    supported_effort_levels: ["low", "high"],
-                })
-                .collect(),
+            models: catalog_models(),
             commands: [],
             claude_code_version: "2.1.317",
         },

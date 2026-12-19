@@ -18,6 +18,10 @@ Opening a fold loads its direct children from the owning records. Nested section
 
 An exchange groups an opening request, steering messages, reasoning, tools, child activity and the final response. Each event retains its owner even when a later exchange has started. Child results appear under their parent. Opening a child transcript changes which entries the view projects while preserving the parent session.
 
+[Native child observations](child-agents.md#execution-and-observation) use a binding-scoped identity. The broker filters full private reasoning before display and retains the last committed child state when a mismatched event arrives. A missing turn link or lost provider connection can leave partial detail. Neither condition implies success.
+
+The [history writer](../../../rust/forge/crates/forge-harness/src/storage/history_observed.rs) updates an exchange notice with child detail at lifecycle and completion boundaries. This lets the saved reader show captured content after the provider exits. Reopening a record cannot resume an assignment or prove that a previously active child is still running. Existing managed transcripts remain readable through their original records.
+
 The transcript keeps interim replies in the Thought fold and places the confirmed final reply outside it. Interrupted assistant messages remain in history but do not appear as completed answers. A suggestion preview uses the captured source and edit coordinates, so a later worktree change cannot silently change the proposal.
 
 ## Node state and paging

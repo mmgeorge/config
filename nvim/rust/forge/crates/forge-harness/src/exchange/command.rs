@@ -33,7 +33,6 @@ pub(crate) use task_requests::{PlanCancellation, PlanChangeRequest, TaskResumeRe
 
 use serde::{Deserialize, Serialize};
 
-use crate::exchange::agent_command::{AgentCommand, AgentFailure, AgentOutcome};
 use crate::exchange::rollback::{RollbackCommand, RollbackFailure, RollbackOutcome};
 
 use crate::attachment::AttachmentSelection;
@@ -57,8 +56,6 @@ impl From<forge_exchange::input::EmptyIdentity> for CommandDecodeError {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "command", content = "request", rename_all = "snake_case")]
 pub(crate) enum Command {
-    /// Control children through their owned lifecycle and input paths.
-    Agent(AgentCommand),
     /// Revalidate the captured workflow and dispatch its finite continuation.
     ContinueWorkflow(WorkflowContinuationRequest),
     /// Apply a captured restore or reverse operation through the owner.
@@ -76,25 +73,12 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    /// Approval choices can settle active requests while access or model changes wait.
-    pub(super) fn selects_approval_only(&self) -> bool {
-        matches!(
-            self,
-            Self::ConfigureSession(ConfigurationChange::Permission(
-                PermissionChange::ExecutionPolicy {
-                    change: crate::task::PermissionChange::SetApproval { .. },
-                }
-            ))
-        )
-    }
-
     /// Get the finite command log label without recording input or native payloads.
     pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Task(task) => task.name(),
             Self::Rollback(command) => command.name(),
             Self::ContinueWorkflow(_) => "continue_workflow",
-            Self::Agent(command) => command.name(),
             Self::CancelExchange(_) => "cancel_exchange",
             Self::CompactContext(_) => "compact_context",
             Self::ConfigureSession(ConfigurationChange::Permission(_)) => {
@@ -646,7 +630,6 @@ impl CommandRequest {
             | Command::CompactContext(_)
             | Command::Task(_)
             | Command::ConfigureSession(_)
-            | Command::Agent(_)
             | Command::Rollback(_)
             | Command::ContinueWorkflow(_) => {
                 unreachable!("only an admitted input command prepares an input operation")
@@ -774,9 +757,6 @@ impl From<CommandDecodeError> for crate::error::HarnessError {
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", content = "reason", rename_all = "snake_case")]
 pub enum CommandFailure {
-    /// Child agent admission or its captured authority failed.
-    #[error(transparent)]
-    Agent(#[from] AgentFailure),
     /// Restore authority or application failed without silently retargeting the journal.
     #[error(transparent)]
     Rollback(#[from] RollbackFailure),
@@ -881,7 +861,6 @@ impl CommandFailure {
         match self {
             Self::Task(failure) => failure.code(),
             Self::Rollback(failure) => failure.code(),
-            Self::Agent(failure) => failure.code(),
             // The editor keeps a submitted draft out of the composer only when it knows the task
             // change committed, so this variant has one code whatever stage failed after it.
             Self::TaskSynchronization {
@@ -930,8 +909,6 @@ pub(crate) struct CommandResult {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "outcome", content = "result", rename_all = "snake_case")]
 pub(crate) enum CommandOutcome {
-    /// The child operation reached its finite admission or control result.
-    Agent(AgentOutcome),
     /// The captured restore operation committed its finite result.
     Rollback(RollbackOutcome),
     /// Task policy or lifecycle committed and any required journaled input was scheduled.

@@ -12,9 +12,13 @@ Configuration updates validate the saved revision under a workspace lock. This p
 
 The selected operation and target determine what runs. Unsupported selections fail rather than expanding to a larger scope. A check in another workspace requires permission there and cannot satisfy verification for the requesting workspace.
 
-Verification runs can share repository access. Preparation that edits sources requires exclusive access. Serial groups coordinate checks that contend for the same resource, such as Rust compilation. Managed child assignments and checks exclude one another within a session.
+Verification runs can share repository access. Preparation that edits sources requires exclusive access among checks. Serial groups coordinate checks that contend for the same resource, such as Rust compilation.
+
+Main can request a check during [native delegation](child-agents.md#provider-boundaries). A queued or running check never blocks an agent launch. Forge applies the provider's main-only tool isolation to calls independently of scheduling. A rejected child call creates no run. Concurrent edits may change the files a check reads, so results can become stale before delivery.
 
 The supervisor records admission before launching work. Setup completes before the main command. Adapters interpret process output and exit status, retaining diagnostics, case outcomes and artifacts when available. Cancellation covers queued work and running processes. Collection completes before the supervisor releases the resources it owns.
+
+The supervisor captures the execution timeout for new work. Later preference changes leave that deadline intact. A tool callback may return before a check ends. The [provider observation lifecycle](harness.md#tool-execution-deadlines) cannot cancel or extend that check.
 
 ## Result delivery
 

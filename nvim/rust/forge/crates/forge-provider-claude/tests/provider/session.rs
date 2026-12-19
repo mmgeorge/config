@@ -93,7 +93,7 @@ async fn workspace_models_use_an_unpersisted_process() {
 #[tokio::test]
 async fn agent_catalog_distinguishes_missing_empty_and_reported_initialization() {
     use forge_provider_api::catalog::{AgentDefinition, QueryContext, WorkspaceContext};
-    for count in [None, Some(0), Some(1)] {
+    for count in [None, Some(0), Some(1), Some(2)] {
         let directory = tempfile::tempdir().unwrap();
         let launcher = PeerLauncher::new(move || {
             Box::new(move |frame| {
@@ -102,6 +102,7 @@ async fn agent_catalog_distinguishes_missing_empty_and_reported_initialization()
                     vec![success(
                         frame.request_id.clone(),
                         ControlResult::Agents {
+                            models: peer::catalog_models(),
                             agents: vec![peer::Agent {
                                 name: "painter",
                                 description: "Mix pigments",
@@ -120,6 +121,12 @@ async fn agent_catalog_distinguishes_missing_empty_and_reported_initialization()
                 name: "painter".into(),
                 description: Some("Mix pigments".into()),
                 model: Some("small".into()),
+                controls: forge_provider_api::catalog::AgentControls {
+                    model_ids: (count == 1).then_some(&["sonnet", "opus", "haiku", "fable"][..]),
+                    model: count == 1,
+                    effort: count == 1,
+                    enablement: count == 1,
+                },
                 ..Default::default()
             }; count]
         });

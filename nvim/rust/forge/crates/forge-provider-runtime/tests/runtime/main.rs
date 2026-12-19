@@ -1,3 +1,4 @@
+mod agent;
 mod error;
 mod instructions;
 mod permission_input;

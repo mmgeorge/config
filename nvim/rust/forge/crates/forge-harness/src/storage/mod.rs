@@ -1,5 +1,4 @@
 pub(crate) mod admission;
-mod agent_message;
 
 pub(crate) mod configuration;
 mod current;
@@ -29,6 +28,7 @@ pub(crate) use history_compaction::{
 mod history_host_effect;
 mod history_input;
 mod history_message;
+mod history_observed;
 mod history_order;
 pub(crate) use history_order::{CommittedReadRows, RetainedRead};
 mod history_terminal;
@@ -76,12 +76,6 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-
-/// Parent state already held by the live owner when a child settles.
-pub(crate) struct ResidentAssignmentParent {
-    pub(crate) stopped: bool,
-    pub(crate) finished: bool,
-}
 
 /// Keeps storage failures explicit at the host boundary, including the configured contention wait.
 pub fn error_message(error: &crate::HarnessError) -> String {
@@ -388,118 +382,9 @@ impl SqliteStore {
         self.transfer_event_exchange_inputs(exchange, transfer)
     }
 
-    /// Commit a child identity, causal delegation, exchange, and task before dispatch.
-    pub fn admit_agent_task(
-        &mut self,
-        agent: &Agent,
-        task: &crate::agent::AgentTask,
-        parent: &Exchange,
-    ) -> Result<crate::agent::AgentTask> {
-        self.admit_agent_with_history(agent, task, parent, None)
-    }
-
-    /// Admit model work with the exact history captured before provider preparation.
-    pub(crate) fn admit_agent_with_history(
-        &mut self,
-        agent: &Agent,
-        task: &crate::agent::AgentTask,
-        parent: &Exchange,
-        history: Option<&crate::agent::ManagedSpawnHistory>,
-    ) -> Result<crate::agent::AgentTask> {
-        self.verify_agent_admission(agent, task, parent)?;
-        self.event_admit_agent_task(agent, task, parent, history)
-    }
-
-    fn verify_agent_admission(
-        &self,
-        agent: &Agent,
-        task: &crate::agent::AgentTask,
-        parent: &Exchange,
-    ) -> Result<()> {
-        crate::error::ensure!(
-            agent.session_id == task.session_id && parent.session_id == task.session_id,
-            "agent admission crosses session ownership"
-        );
-        crate::error::ensure!(
-            agent.id == task.agent_id && parent.id == task.parent_exchange_id,
-            "agent admission has inconsistent causal ownership"
-        );
-        crate::error::ensure!(
-            !agent.is_primary()
-                && parent.agent_id == forge_thread_identity::primary_agent_id(&parent.session_id),
-            "only the root can delegate child work"
-        );
-        if let Some(failure) = self.history_write_failure(&parent.session_id) {
-            return Err(failure.into());
-        }
-        Ok(())
-    }
-
-    /// Commits one child's durable outcome without exposing a partially completed task.
-    pub fn complete_agent_task(
-        &mut self,
-        agent: &Agent,
-        task: &crate::agent::AgentTask,
-        exchange: &Exchange,
-    ) -> Result<()> {
-        self.complete_agent_tasks(agent, &[(task, exchange)])
-    }
-
-    /// Commit several terminal outcomes of one child together with its identity.
-    ///
-    /// A stop that requires authorization also cancels the follow-ups queued behind it; one
-    /// transaction keeps a reader from observing the stop while those follow-ups look runnable.
-    pub fn complete_agent_tasks(
-        &mut self,
-        agent: &Agent,
-        outcomes: &[(&crate::agent::AgentTask, &Exchange)],
-    ) -> Result<()> {
-        self.complete_managed_agent_tasks(agent, outcomes, &[], &Default::default())
-    }
-
-    /// Commit the first managed outcome's addressed edits with the agent and any queued outcomes.
-    pub(crate) fn complete_managed_agent_tasks(
-        &mut self,
-        agent: &Agent,
-        outcomes: &[(&crate::agent::AgentTask, &Exchange)],
-        file_changes: &[crate::exchange::HostFileChangeEdit],
-        parents: &std::collections::HashMap<String, ResidentAssignmentParent>,
-    ) -> Result<()> {
-        for (task, exchange) in outcomes {
-            let owns_exchange = {
-                exchange.session_id == agent.id
-                    && exchange.agent_id == forge_thread_identity::primary_agent_id(&agent.id)
-            };
-            crate::error::ensure!(
-                agent.session_id == task.session_id
-                    && agent.id == task.agent_id
-                    && owns_exchange
-                    && exchange.id == task.id,
-                "child completion crosses execution ownership"
-            );
-            crate::error::ensure!(
-                task.completed_at_ms.is_some() && exchange.state() == task.state,
-                "child completion has inconsistent task and exchange outcomes"
-            );
-        }
-        if let Some(failure) = self.history_write_failure(&agent.session_id) {
-            return Err(failure.into());
-        }
-        self.event_close_managed_tasks(agent, outcomes, file_changes, parents)
-    }
-
     /// Restore ordered task outcomes within one visible root session.
     pub fn list_agent_task(&self, session_id: &str) -> Result<Vec<crate::agent::AgentTask>> {
         self.event_list_agent_tasks(session_id)
-    }
-
-    /// Resolve the original child receipt by its unique session operation identity.
-    pub(crate) fn find_agent_task_operation(
-        &self,
-        session_id: &str,
-        operation_id: &str,
-    ) -> Result<Option<crate::agent::AgentTask>> {
-        self.event_find_agent_task_operation(session_id, operation_id)
     }
 
     /// Remove one provisional interaction after its provider turn is retracted.
@@ -805,11 +690,6 @@ impl SqliteStore {
         self.read_snapshot(|| self.list_event_prompts())
     }
 
-    /// Write one concrete child-agent run into its owning Harness session.
-    pub fn save_agent_run(&mut self, run: &Agent) -> Result<()> {
-        self.event_save_agent_identity(run)
-    }
-
     /// Load child-agent runs in creation order for one Harness session.
     pub fn list_agent_run(&self, session_id: &str) -> Result<Vec<Agent>> {
         self.event_list_agents(session_id)
@@ -895,28 +775,6 @@ pub(crate) mod test {
     /// Open the indexed schema through its ordinary staged storage boundary.
     pub(crate) fn event_history(root: &Path) -> Result<SqliteStore> {
         SqliteStore::open(root)
-    }
-
-    /// Resolve managed-child authority for storage fixtures using the root's permissions.
-    pub(crate) fn managed_child_selection(
-        root: &HarnessSession,
-        profile: &str,
-    ) -> Result<crate::agent::AgentSelection> {
-        Ok(crate::agent::AgentSelection {
-            builtin: None,
-            forked: false,
-            profile: profile.to_owned(),
-            instructions: "Inspect the workspace.".into(),
-            provider: forge_test::provider::catalog()
-                .nonselectable_id()
-                .context("fixture provider is available")?,
-            model: "mock".into(),
-            reasoning_effort: "low".into(),
-            context_window: None,
-            service_tier: Default::default(),
-            access: root.access.clone(),
-            approval_mode: root.approval_mode,
-        })
     }
 
     /// Build a normalized fixture address for the requested SQLite row ID.

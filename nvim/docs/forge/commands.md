@@ -1555,10 +1555,9 @@ entry queued with Ctrl-Q, from the moment it is queued until its hand-off applie
 and a change made with the effort keys or a picker during a turn, which restarts the
 turn on the new settings, until that restart applies it. A change made while the turn's
 prompt is still being sent waits until the provider has started the turn, then restarts it
-the same way. Running children keep the settings they started with, and running checks
-continue. When children run or the turn waits for them, the change waits until that turn
-ends and applies before the next one, without stopping the children. Only a skill or MCP
-change on Claude stops children and checks first, because Claude restarts to load it. An idle or paused change shows
+the same way. Running checks continue across a model change. The provider controls
+how the restart affects its native children. Claude restarts to load skill or MCP
+changes. An idle or paused change shows
 its value at once and no marker, though the host takes a second or two to check it
 against the provider's model list before it applies. The marker disappears when all
 selected values are applied, and a rejected change leaves the field with the applied
@@ -1600,10 +1599,9 @@ This includes writes you have asked Forge to disable. While a change waits on ch
 work, you can queue prompts, steer, or use Ctrl-I on an unread steer. The root cannot
 start additional delegated work during this wait. A later approval choice takes precedence.
 
-Existing children keep the access and approval mode they received at spawn, even
-on follow-ups. Disabling writes on the parent leaves a writable child able to write.
-Children spawned after the change takes effect inherit the new settings, subject
-to their agent definition and requested access.
+Native agents use provider permissions and definition-specific tool restrictions.
+When a provider forwards an approval, Forge identifies the child if known.
+Cancelling a native permission request declines the operation.
 
 During a response, Forge lets admitted tool work settle, then resumes the same request
 on that connection under the new scope while independent checks keep running.
@@ -1688,10 +1686,10 @@ popup by default. Saved tool rules still apply. File access, write mode, and
 protected-path checks remain enforced. External MCP and provider tools keep their
 normal approval behavior.
 
-Forge suppresses competing native question, agent, plan, and task tools where the
-provider supports suppression. File, shell, and web tools remain available.
-Antigravity retains its native task, question, messaging, and subagent tools. Its
-Forge profile excludes the CLI scheduler. Codex's separate `send_message_to_user_async`
+Forge suppresses competing native question, plan and task tools where the
+provider supports suppression. File, shell and web tools remain available.
+Antigravity retains its native task and question tools. Its private Forge profile
+excludes delegation, messaging and the CLI scheduler. Codex's separate `send_message_to_user_async`
 tool may still appear when its model catalog enables it.
 
 Choose **Always allow exact: shell copilot --version** to save permission for
@@ -1818,74 +1816,76 @@ Open a skill or instruction row to visit its source. Consecutive skill reads, in
 
 The live check status shows test progress as counts, including for a single test. Test names and IDs appear in check details.
 
-Select an assignment in the Thought fold to visit the child's transcript.
-The first assignment reads `◇ Spawned worker #1 · gpt-6.3-astra` for a worker
-using that model. Follow-ups use `Resumed`. The child's address remains
-`/root/worker-1`.
+Open `/agents` to inspect Main and the running or finished children the provider
+reports. Select an entry with Enter, or use `/agents main` to return to Main.
+On a linked agent row, press `.` or Enter to inspect the timeline and `,` to
+return to the parent position. Child timelines are read-only. Return to Main
+before sending a prompt or stopping the turn. A draft stays in the composer.
 
-Forge shows a single running agent on one status line. Multiple agents share headings by agent name, model, and speed, with up to two previews per row. The status area grows to 16 rows. On narrow windows, Forge shortens the previews first.
+The **Agents** fold lists each child once per exchange. Expand it to compare
+outcomes, timing, tool calls and token usage. Open a row to inspect the child.
+The **Thought** entry also links to the child. Its heading shows the child's
+model and thinking level when reported. A missing child transcript can limit
+the view to the invocation and its result.
 
-When a child finishes, the **Agents** fold starts closed. Its heading summarizes the latest assignment per agent, including the elapsed span, tool totals, optional token usage, and distinct changed files when available. Older exchanges may show a plain **Agents** heading. Expand the fold to see individual outcomes. Enter opens the selected child's transcript. Automatic child reports no longer appear as user messages.
+After Stop, **Incomplete** means Forge stopped receiving updates before it saw
+a final child result. Open the child to inspect its last reported state. A
+last state of **running** records what the provider reported at that time.
+It does not tell you whether the process is still running.
 
-The child's winbar shows its provider, model, thinking level and name. A child runs on the parent's provider and can use its own model settings. The exchange that started the child includes its changes under **Edits**, so the child's transcript has no separate Edits row.
+Use `/agents on` or `/agents off` to control native delegation in an interactive
+session. Main can start checks while children work. A queued or running check
+never blocks a new child. If a child changes the files under test, ask Main
+to rerun the affected checks.
 
-When a child fails, its report to the parent includes the failure and any
-errors from shutting down the child. If shutdown fails twice, the report
-labels the initial attempt and the retry. An interruption can appear alongside
-the failure that preceded it.
+In `/config`, **Capabilities → Main tool isolation** reports who can keep
+tools such as `check_run` and `plan_complete` exclusive to Main. **Native**
+means the provider enforces the restriction. Forge can also enforce it when
+the provider identifies child calls. Delegation remains available even when
+tool isolation is disabled.
 
-The agents picker (`/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its assignment ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
+| Provider | Interactive delegation | Main-only tool isolation |
+| --- | --- | --- |
+| Codex | Eligible V2 models | Forge rejects inherited Main-only tools by thread and turn. |
+| Claude Code | Foreground agents | Forge matches tool calls to child activity and rejects Main-only calls. |
+| Copilot | Native tasks | Best effort. Forge restricts calls identified as coming from a child. |
+| Antigravity | When the ACP session exposes delegation tools | Disabled. The shared MCP connection does not distinguish children from Main. |
 
-Use `Ctrl-G` to send information without starting a new assignment. The picker shows whether the provider accepted the message, Forge queued it, or delivery remains unconfirmed. Acceptance alone does not tell you whether the child acted on the message. An idle child stays idle. Use `Ctrl-F` to give it another assignment. Forge delivers queued messages and assignments in send order, with timestamps.
+Where attribution is missing, children may be able to use Main's tools.
+The usual approval popup can appear without a child name.
 
-After you stop the parent, Forge cancels its queued child assignments and collects its running children. Once collection finishes, the parent can assign new work to the same child conversations.
+Antigravity reads the delegation setting when it starts an ACP session.
+After changing it, reopen the session with a fresh provider process.
+Enabling agents lets the provider expose delegation tools. Some sessions
+still lack those tools, even when the setting is on.
 
-Press `.` or `Enter` on a linked subagent row to open its timeline. Press `,` in the child timeline to return to the parent timeline at the position you left.
+Run `/agents edit` to inspect native definitions. Use `/agents edit <name>`
+to select a unique definition. Press `.` to visit its source file if available.
+Codex lists custom TOML files in its home and workspace agent directories.
+A file alone cannot confirm enablement. Antigravity's configuration is hidden.
+Its reported activity remains available through `/agents`.
 
-`/agents on` and `/agents off` take effect at once: the picker's title shows the new setting, and a model that tries to start a child after `/agents off` is refused. Changing the setting while children run stops nothing; the children finish and report to the parent, and the model's own tool list changes when its next turn starts.
+Press Enter on an agent that supports model selection to open the same picker
+as `/model`. It shows the current provider's eligible models and pins. Use
+Left and Right to change thinking where supported. Enter saves the selection
+for this agent and Escape returns to the list. Backspace resets the model and
+thinking together. Space toggles availability where supported.
 
-`/agents spawn` lets you choose an agent, access mode and assignment. Use
-`/agents spawn --read <name> <text>` for an inspection or `--write` to require
-write access from both the session and the agent definition. The model can
-request the same access with `agent_spawn`. Omitting access uses the definition's
-limits within the parent's permissions.
+Tab opens individual preferences, including provider defaults, saved choices
+and confirmed values. Backspace there resets only the highlighted preference.
+For agents without model selection, Enter opens this detail view directly.
+Forge leaves the original definition and Main's model unchanged. **Pending**
+means the provider has yet to confirm the change.
 
-`/agents spawn` uses definitions from the current provider's **User** and
-**Workspace** directories. To add an agent to a workspace, put its definition
-in the directory for the active provider.
+| Provider | When saved preferences take effect |
+| --- | --- |
+| Codex | Reopen the session with agents enabled. Unique user roles can be edited before opening a thread. Workspace roles need a matching source path from Codex. A named child confirms its model and effort. |
+| Claude Code | New turns use preferences for named foreground agents. Choose a model family. An explicit effort in the call takes precedence over the saved default. Forks inherit the parent settings. |
+| Copilot | New turns apply preferences to eligible agents through the session's subagent settings. A saved choice may stay pending until a child runs. |
 
-- Codex uses `.codex/agents/`.
-- Claude uses `.claude/agents/`.
-- Copilot reads `.github/agents/` and `.claude/agents/`.
-- Antigravity uses `.agents/agents/`.
-
-Forge supplies no fallback agents when the list is empty. If two
-enabled definitions have the same name, Forge uses the workspace definition.
-When the model omits `profile`, Forge prefers an enabled `explore` agent and
-otherwise picks the first enabled name in alphabetical order.
-
-Run `/agents edit` to inspect the agents the provider reports, including
-built-ins when available. Press Enter to open a reported source path.
-`/agents edit <name>` selects that agent or opens its file directly.
-Entries without a source path are read-only. Codex supplies no structured
-agent catalog. Its adapter lists custom TOML files in the Codex home and
-workspace agent directories. A file does not confirm that Codex loaded it.
-
-Forge stores overrides in `settings.db` for that provider and definition.
-New children use the current settings. Follow-ups keep the child's conversation
-and original model selection. If the agent is missing or disabled, its history
-remains available but Forge refuses further assignments.
-
-Children use the parent's provider. When it supports forking and has a usable
-checkpoint, Forge copies history through the last completed exchange. Otherwise
-the child starts fresh. A failed copy reports an error. Include decisions
-from the current exchange in the assignment. The parent retains responsibility
-for Git workspace checkpoints.
-
-During Implement, an enabled native definition named `plan-implementor` can
-take a workstream of the accepted plan. Forge supplies the accepted revision
-and submitted snapshot. Name the files the child owns in the assignment.
-The parent owns project checks, amendments and conformance.
+Disabling a role in Forge restricts its use. Enabling it still leaves the
+provider's own restrictions in place. A provider that omits confirmation
+can leave a working preference marked pending.
 
 Thoughts with activity start collapsed and preserve the assistant's text in their heading.
 Tool rows and tool summaries show milliseconds below one second. From one second, thought and tool durations show completed whole seconds. From one minute, they show tenths of a minute, such as `2.5m` for 150 seconds. Longer durations use hours or days.
@@ -2265,8 +2265,7 @@ Enter `/usage` to inspect token usage and the active provider's account limits,
 even during a turn. The picker occupies 30% of the host area's height, including
 its borders. **Overview** opens on account quotas, balances, and reset
 dates. **By session** shows total input and output tokens, followed by
-**Main agent** and **Subagents**. The subagent row includes all Forge-managed
-descendants and their follow-up runs. Token counts include reported usage and
+**Main agent** and **Subagents**. Child totals depend on reported usage and
 display rounded to the nearest thousand.
 Missing measurements appear as blank cells.
 Tokens from history inherited by a fork are not charged to the new session.
@@ -2512,15 +2511,16 @@ While a tool approval is pending, `Ctrl-S` can steer the active turn. The steer 
 under **Steering active turn** while the provider handles it. The approval still governs
 its own tool request. An explicitly queued follow-up waits for the exchange to finish
 and for any pending question to be answered.
-Pending check or child work keeps the exchange open and its status **Working**.
-When the provider turn has finished, `Ctrl-S` can start another turn in that
-exchange while checks or children are still running. Ready results can travel
-with that turn. If a provider can accept steering into an active turn, Forge
-delivers results there. Otherwise the results stay pending for the next turn.
+Pending checks keep the exchange open and its status **Working**.
+When the provider turn finishes, `Ctrl-S` can start another turn in that
+exchange while checks are still running. Ready check results can travel
+with that turn. If the provider accepts steering into an active turn, Forge
+can deliver check results there. The provider handles native child replies.
 `Ctrl-Q` waits to open a separate exchange after the existing exchange closes.
 `Ctrl-I` (**Interrupt**) appears while user steering is pending on the active root turn.
 Forge interrupts the root turn running when it handles the keypress and continues
-that exchange, while checks and child agents keep running. If the provider has
+that exchange while checks keep running. The provider controls what happens
+to its native children during an interrupt. If the provider has
 already confirmed every selected steer, the command does nothing. Forge sends the
 steers still awaiting confirmation after the interrupt together in the replacement
 turn, in order.
@@ -2562,9 +2562,9 @@ conversation, whatever the turn was doing: answering, running a tool or a shell 
 waiting for the provider to confirm the prompt, or holding an unanswered steering
 message. Forge does not end the provider's processes to stop a turn. A command that
 the provider leaves running after its interrupt is the provider's to end, and Ctrl-C
-with nothing running does not end it either. The exception is a turn with child agents:
-a root interrupt does not reach them, so Forge ends the provider processes and restarts
-the provider. Ctrl-C does not interrupt a context compaction that the provider has
+with nothing running does not end it either. Whether a parent interrupt reaches
+native children depends on the provider. Ctrl-C does not interrupt a context
+compaction that the provider has
 already begun, which runs to its end.
 
 The session reads as stopped as soon as you press Ctrl-C, and a prompt, `/goal resume`,
@@ -2618,8 +2618,8 @@ typed answer while a question needs its own reply, stays in the queue marked fai
 the reason. No turn runs or fails and the provider is not restarted; edit, retry, or
 remove the entry there.
 
-Forge shows child results in the agent summary and keeps them out of
-**Steering active turn**, even when it delivers them to the active turn.
+Forge shows observed child replies in the agent summary. They do not appear
+under **Steering active turn**.
 
 Forge sends your steer immediately. If the provider reads it within 64 ms,
 it goes straight to the transcript. Otherwise it appears above queued follow-ups
@@ -2785,15 +2785,32 @@ effective values. A running session never follows a change another editor makes 
 defaults; only sessions started afterwards begin from it.
 
 The **Settings** picker groups settings under **Models**, **Workflow**, **Permissions**, **Tools**,
-**Providers**, and **System**. It opens at full width at the bottom of the host,
+**Providers**, **System** and **Worktree**. Sessions also have a **Capabilities**
+tab. The picker opens at full width at the bottom of the host,
 using 80% of its height up to 30 rows including the border and footer.
 Tab and Shift-Tab cycle through tabs. Up and Down select settings without wrapping.
 Enter activates a setting, Space also toggles booleans, and Left/Right cycle choices.
-Under **Tools**, the selected **Subagent limit** shows arrow hints. Left decreases it
-by one to a minimum of one, and Right increases it by one. Each adjustment saves immediately.
 Press `?` for the full key help. The right pane describes the selected setting.
 Narrow windows show help below the list. The picker keeps your selection through
 resizing, updates, and returns from child editors.
+
+Open **Capabilities** in a session's `/config` or use `/capabilities` to inspect
+the current session. Both views are read-only. The heading identifies the
+provider and shows its version and connection type when available. **Provider
+defaults** describes support before a connection opens. **Current session**
+shows what the provider reports for this conversation. Use Up and Down to
+select an operation. The right pane explains what it does, how Forge or the
+provider implements it, and any workarounds or limits. Narrow windows show
+the explanation below the list or under the selected row. Page Up and Page
+Down scroll long explanations without changing the selection.
+
+**✓ Supported** means the operation is available. **◐ Limited** means it has
+restrictions. **◐ Workaround** identifies another way Forge supplies a feature,
+such as scanning files. A dash marks an unavailable operation. The label tells
+you whether it is unsupported, disabled or unverified.
+For example, a provider may send approval requests for only some commands.
+Select the row to see the restriction and when a change takes effect. Return
+to the tab to refresh the report. Global defaults have no session to inspect.
 
 **Providers** shows global settings for Codex CLI, Copilot CLI, Claude Code and
 Antigravity. Select a row marked `(managed)` to see why Forge controls it. Space and
@@ -2857,7 +2874,7 @@ their names.
 
 **Permissions** groups read/write scopes and extra directories under **Access**.
 Its **Tools** subsection contains Mode (Ask, Deny, or Approve), Approval timeout,
-and Tool / shell timeout.
+and Execution timeout.
 Ask is the default; Mode changes the same current-session policy as `/ask`, `/deny`,
 and `/allow`. The status suffixes are `dx` for Deny and `ax` for Approve; `rx`
 is a read-access label. **Checks** contains Allow editing, also controlled by
@@ -2936,14 +2953,8 @@ Answers retain this presentation while being delivered to an active turn; they d
 not appear briefly as steering messages.
 Expand it to read the questions and answers. Pending questions retain their status display
 and picker behavior.
-**Tools** contains toggles for Subagents, LSP, and Session history.
-**Subagent limit** sets the maximum number of Forge-managed subagents that can run
-concurrently in one session. It defaults to **8**. Press Enter to edit the limit
-as a positive integer. Additional work waits for a slot. Lowering the limit lets
-active subagents keep their slots until they finish. Edits in a session apply to
-that session, and the standalone configuration editor sets the global default.
-Read-only and write-capable subagents can run concurrently in the same checkout.
-Write-capable subagents share the same files and can overwrite one another's edits.
+**Tools** contains toggles for LSP and Session history. The Subagents toggle
+appears when the provider supports native delegation.
 Both timeout settings show one value, such as `10m`. Enter opens an
 inline editor: Up/Down adjust the duration, Enter saves, and Esc cancels. Values
 step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
@@ -2988,17 +2999,16 @@ Copilot tiers without an explicit numeric limit display their identifier, such a
 `long_context`, until the provider reports their active capacity. Billing thresholds
 and output allowances do not increase the displayed context size.
 
-Tool / shell timeout defaults to **10 minutes** for each invocation. It covers
-Harness tools, provider tools, shell commands, child-agent tools, and background
-shell commands. Output and progress do not extend a deadline. Expiry records an
-error and stops execution; it does not retry the command. Check commands use the
-same policy and stop the remaining check run on expiry. Changing this setting
-applies to subsequent provider turns and newly started check commands. A running
-invocation retains its captured deadline. Time a tool spends waiting for your
-approval does not count against this deadline: the deadline pauses while the
-approval is pending and resumes with its remaining time afterwards. Approvals
-that Harness tools raise for their own work, such as checks and plan capture,
-do not pause it.
+**Execution timeout** defaults to **10 minutes**. Forge keeps the deadline for
+each check even after `check_run` returns. Output, progress and later setting
+changes do not extend it. If the deadline expires, Forge stops the check and
+reports a failure after collecting the process. A separate inactivity limit
+can stop a check sooner if it produces no output or progress for five minutes.
+
+Native tools use this setting as a default only where the provider supports it.
+Other tools follow provider limits and may run until you use Stop. Some changes
+require reopening the session. Forge does not interrupt a turn just because a
+provider omitted a tool completion event.
 
 Approval timeouts run independently of the picker. An expired approval rejects
 that one request, not your instruction: the agent receives the rejection and

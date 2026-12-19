@@ -155,25 +155,20 @@ impl EditPublication {
 }
 
 impl HarnessBroker {
-    /// Resolve nested managed assignments through the resident coordinator.
     fn owns_report(&self, exchange_id: &str) -> bool {
-        let Some(root) = self.reported_edits.as_ref() else { return false };
-        let mut id = exchange_id.to_owned();
-        while id != root.owner {
-            let Some(task) = self.agent_coordinator.task_handle(&id) else { return false };
-            if task.parent_exchange_id == id {
-                return false;
-            }
-            id.clone_from(&task.parent_exchange_id);
-        }
-        true
+        self.reported_edits.as_ref().is_some_and(|root| root.owner == exchange_id)
     }
 
     pub(super) fn observe_edit(&mut self, exchange: &Exchange, change: &crate::exchange::ExchangeChange) {
         use crate::exchange::{ExchangeChange, ToolEdit};
         let ExchangeChange::Tool(ToolEdit::Lifecycle(update)) = change else { return };
         let Some((_, tool, _)) = exchange.tool_history_record(&update.call) else { return };
-        if tool.kind != "file_change" || !self.owns_report(&exchange.id) {
+        let report_owner = if exchange.opening == crate::exchange::ExchangeOpening::NativeAgent {
+            update.call.turn.scope.exchange_id.as_str()
+        } else {
+            exchange.id.as_str()
+        };
+        if tool.kind != "file_change" || !self.owns_report(report_owner) {
             return;
         }
         let root = self.reported_edits.as_mut().expect("verified root");

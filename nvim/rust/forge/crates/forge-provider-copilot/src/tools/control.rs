@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
 use forge_provider_api::control::{ControlToolDefinition, ToolCall, ToolReply};
-use github_copilot_sdk::{Tool, ToolInvocation, ToolResult, ToolResultExpanded, tool::ToolHandler};
+use copilot_sdk::{Tool, ToolInvocation, ToolResult, ToolResultExpanded, tool::ToolHandler};
 use std::sync::Arc;
 
 /// Bind host tool definitions to the native Copilot callback interface.
@@ -31,24 +31,22 @@ impl ToolHandler for ControlToolHandler {
     async fn call(
         &self,
         invocation: ToolInvocation,
-    ) -> Result<ToolResult, github_copilot_sdk::Error> {
+    ) -> Result<ToolResult, copilot_sdk::Error> {
         let Ok(id) = forge_provider_api::control::ToolCallId::new(invocation.tool_call_id.clone())
         else {
             return Ok(ToolResult::Text("Invalid tool call identity".into()));
         };
         let name = invocation.tool_name;
-        let result = self
-            .callbacks
-            .call_native(
-                &invocation.tool_call_id,
-                ToolCall {
+        let call = ToolCall {
                     item_id: None,
                     id,
                     name: name.clone(),
                     arguments: invocation.arguments.into(),
-                },
-            )
-            .await;
+                };
+        let result = match invocation.agent_id.as_deref() {
+            Some(actor) => self.callbacks.call_child(actor, call).await,
+            None => self.callbacks.call_native(&invocation.tool_call_id, call).await,
+        };
         Ok(native_result(&name, result))
     }
 }

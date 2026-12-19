@@ -1,5 +1,13 @@
 # Harness migration debt
 
+## Native child summaries
+
+Earlier native child notices lack the compact summary in `notice.detail_json`.
+The saved timeline uses the recorded identity and lifecycle state for these
+rows and leaves missing measurements blank. At the next approved fresh
+history format, require the summary for native child notices and remove
+the metadata fallback. Preserve child links across inherited exchanges.
+
 ## Require an exchange workspace
 
 `session.workspace_path` is the last workspace that owned the conversation.

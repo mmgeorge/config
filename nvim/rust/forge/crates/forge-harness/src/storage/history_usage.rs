@@ -39,7 +39,6 @@ mod tests {
 
     fn usage_exchange(store: &mut SqliteStore, id: &str) -> Result<Exchange> {
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange(id);
         {
             store.save_allocated_exchange_opening(&mut exchange, None, None)?;

@@ -563,7 +563,6 @@ impl HarnessBroker {
             && !automatic_repair
             && admission.is_none_or(|admission| {
                 admission.plan_event_id.is_none()
-                    && admission.agent_run_id.is_none()
                     && admission.check_owner.is_none()
             }))
         .then(|| {
@@ -597,7 +596,7 @@ impl HarnessBroker {
             if self.check_setup {
                 interaction.check_setup = Some(crate::checks::CheckSetupState::Discovery);
             } else if mode == PromptMode::Chat {
-                interaction.check_setup = self.continued_check_setup(admission)?;
+                interaction.check_setup = self.continued_check_setup()?;
             }
             interaction.check_owner.clone_from(&admission.check_owner);
         }
@@ -654,14 +653,6 @@ impl HarnessBroker {
                 prompt_id,
                 admission.and_then(|value| value.plan_event_id.as_deref()),
             )?;
-            if let Some(run_id) = admission.and_then(|value| value.agent_run_id.as_deref())
-                && let Some(run) = self.agent_registry.get(run_id).cloned()
-            {
-                self.agent_registry.execution_mut(run_id).parent_exchange_id =
-                    Some(interaction.id.clone());
-                self.store.save_agent_run(&run)?;
-                self.agent_registry.insert(run);
-            }
         } else {
             crate::error::bail!("retained exchange admission has no recorded resume");
         }
@@ -688,7 +679,6 @@ impl HarnessBroker {
                     check_owner: None,
                     automatic_owner: None,
                     plan_event_id: None,
-                    agent_run_id: None,
                     ..
                 })
             );
@@ -816,7 +806,7 @@ impl HarnessBroker {
             if let Some(guard) = &mut guard {
                 guard.begin_mutation();
             }
-            crate::error::bail!("native child file effect has no managed assignment");
+            crate::error::bail!("file effect does not belong to the active exchange");
         }
         if let Some(guard) = guard {
             guard.commit_output(HostEffectOutput {

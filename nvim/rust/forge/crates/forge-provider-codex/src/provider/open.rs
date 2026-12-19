@@ -84,7 +84,10 @@ impl CodexProvider {
             .context
             .id()
             .clone();
-        let mut resources = CodexResources::new(request.configuration.resources.clone());
+        let interactive = !isolated && request.mode == forge_provider_api::SessionMode::Interactive;
+        let mut selection = request.configuration.resources.clone();
+        selection.native_agents &= interactive;
+        let mut resources = CodexResources::new(selection);
         let runtime = if self.generation_only {
             self.runtime.clone()
         } else {
@@ -118,15 +121,16 @@ impl CodexProvider {
         let validated =
             initialize_connection(&rpc, &self.command, ProviderOperation::ThreadOpen).await?;
 
-        let resource_config = resources
+        let mut resource_config = resources
             .configure(&rpc, &request.workspace, &[], isolated)
             .await?;
+        resource_config.native_agents &= validated.version() >= &semver::Version::new(0, 177, 3);
         // Codex writes a thread's rollout with the thread's first turn. A thread whose first
         // turn a Stop ended before that write has an id and nothing to resume, and every later
         // open failed with "no rollout found", which left the session refusing each prompt.
         // Codex holds no conversation for such an id, so the open starts a new thread.
         let mut resume = request.history.resume_id().cloned();
-        let result = loop {
+        let (result, native_agents) = loop {
             let model = resolve_model(
                 &rpc,
                 &request.configuration.model,
@@ -158,7 +162,7 @@ impl CodexProvider {
                 Err(error) if resume.is_some() && lacks_saved_conversation(&error) => {
                     resume = None;
                 }
-                result => break result?,
+                result => break (result?, resource_config.native_agents && model.supports_v2),
             }
         };
         let mut result = result.map_err(|source| {
@@ -196,6 +200,9 @@ impl CodexProvider {
         );
         normalization.admit_thread(session_id.as_str(), &request.thread_id)?;
         let retained = Arc::new(CodexBinding {
+            interactive,
+            native_agents: AtomicBool::new(native_agents),
+            child_parents: Mutex::default(),
             binding: binding.clone(),
             history: std::sync::Mutex::new(if resume.is_none() {
                 NativeHistory::Virgin(session_id)

@@ -65,8 +65,13 @@ pub(crate) fn create(
 ) -> Result<(ResourceProfile, Vec<String>), ProviderError> {
     let interactive = request.mode != SessionMode::Background
         && matches!(request.history, SessionHistory::Durable { .. });
-    let profile = antigravity(root, interactive, &request.history)
-        .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
+    let profile = antigravity(
+        root,
+        interactive,
+        &request.history,
+        request.configuration.resources.native_agents,
+    )
+    .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
     let native = native_directory();
     write_native_settings(
         profile.path(),
@@ -104,7 +109,7 @@ pub(super) fn agent_name(profile: &Path) -> String {
 
 /// Open a disposable catalog profile with its own native storage.
 pub(super) fn discovery(root: &Path) -> Result<ResourceProfile, ProviderError> {
-    let profile = antigravity(root, false, &SessionHistory::Temporary)
+    let profile = antigravity(root, false, &SessionHistory::Temporary, false)
         .map_err(|error| error.into_provider_error(ProviderOperation::ModelList))?;
     write_native_settings(
         profile.path(),
@@ -188,6 +193,7 @@ fn antigravity(
     root: &Path,
     inherit: bool,
     history: &SessionHistory,
+    native_agents: bool,
 ) -> Result<ResourceProfile, ProfileError> {
     let mut profile = ResourceProfile::create(root, "antigravity")?;
     match history {
@@ -198,12 +204,21 @@ fn antigravity(
         }
         SessionHistory::Temporary => {}
     }
-    write_agent_definition(profile.path(), inherit)?;
+    write_agent_definition(profile.path(), inherit, native_agents)?;
     Ok(profile)
 }
 
-/// Restrict native tools while preserving ambient customizations on user and child threads.
-fn write_agent_definition(profile: &Path, inherit: bool) -> Result<(), ProfileError> {
+/// Grant delegation independently of inherited skills and MCP configuration.
+fn write_agent_definition(
+    profile: &Path,
+    inherit: bool,
+    native_agents: bool,
+) -> Result<(), ProfileError> {
+    let delegation = if inherit && native_agents {
+        ", define_subagent, invoke_subagent, manage_subagents, send_message"
+    } else {
+        ""
+    };
     let config = profile.join("config");
     // Keep native migration from moving legacy skill files out of shared runtime storage.
     std::fs::create_dir_all(config.join("skills"))?;
@@ -213,7 +228,7 @@ fn write_agent_definition(profile: &Path, inherit: bool) -> Result<(), ProfileEr
     std::fs::write(
         agents.join(format!("{agent_name}.md")),
         format!(
-            "---\nname: {agent_name}\ndescription: Forge Harness main agent.\nmainAgent: true\nsubagent: false\ninheritMcp: {inherit}\ninheritCustomizations: {inherit}\ntools: [read_file, write_file, edit_file, run_command, manage_task, search_web, ask_question, define_subagent, invoke_subagent, manage_subagents, send_message]\n---\n"
+            "---\nname: {agent_name}\ndescription: Forge Harness main agent.\nmainAgent: true\nsubagent: false\ninheritMcp: {inherit}\ninheritCustomizations: {inherit}\ntools: [read_file, write_file, edit_file, run_command, manage_task, search_web, ask_question{delegation}]\n---\n"
         ),
     )?;
     Ok(())
@@ -292,14 +307,17 @@ mod tests {
     fn antigravity_profiles_share_history_and_isolate_customizations() {
         let root = tempfile::tempdir().unwrap();
         let durable = SessionHistory::Durable { resume: None };
-        let first = antigravity(root.path(), true, &durable).unwrap();
-        let second = antigravity(root.path(), true, &durable).unwrap();
+        let first = antigravity(root.path(), true, &durable, true).unwrap();
+        let second = antigravity(root.path(), true, &durable, false).unwrap();
         let first_agent = agent_name(first.path());
         let second_agent = agent_name(second.path());
         assert_ne!(first_agent, second_agent);
         let history = "antigravity-cli/history-fixture";
         std::fs::write(first.path().join(history), "native history").unwrap();
         let first_path = first.path().to_owned();
+        let enabled = std::fs::read_to_string(
+            first_path.join(format!("config/agents/{first_agent}.md")),
+        ).unwrap();
         drop(first);
 
         assert!(!first_path.exists());
@@ -317,9 +335,13 @@ mod tests {
         assert!(definition.contains("run_command"));
         assert!(definition.contains("inheritMcp: true\ninheritCustomizations: true"));
         assert!(!definition.contains("schedule"));
+        for tool in ["define_subagent", "invoke_subagent", "manage_subagents", "send_message"] {
+            assert!(enabled.contains(tool));
+            assert!(!definition.contains(tool));
+        }
         assert!(!second.path().join("config/mcp_config.json").exists());
 
-        let temporary = antigravity(root.path(), false, &SessionHistory::Temporary).unwrap();
+        let temporary = antigravity(root.path(), false, &SessionHistory::Temporary, true).unwrap();
         let temporary_path = temporary.path().to_owned();
         let temporary_agent = agent_name(&temporary_path);
         let isolated = std::fs::read_to_string(
@@ -327,6 +349,7 @@ mod tests {
         )
         .unwrap();
         assert!(isolated.contains("inheritMcp: false\ninheritCustomizations: false"));
+        assert!(!isolated.contains("invoke_subagent"));
         let temporary_history = temporary_path.join("antigravity-cli");
         std::fs::create_dir_all(&temporary_history).unwrap();
         assert!(!temporary.path().join(history).exists());
@@ -349,7 +372,7 @@ mod tests {
         let skills = native.join("config/skills");
         std::fs::create_dir_all(&skills).unwrap();
         let profile =
-            antigravity(root.path(), true, &SessionHistory::Durable { resume: None }).unwrap();
+            antigravity(root.path(), true, &SessionHistory::Durable { resume: None }, false).unwrap();
         let mut overrides = ResourceOverrides::default();
         overrides.skill_overrides.insert("paint".into(), false);
         overrides.skill_overrides.insert("bake".into(), true);
@@ -424,8 +447,8 @@ mod tests {
         .unwrap();
         std::fs::write(&source, &settings).unwrap();
         let durable = SessionHistory::Durable { resume: None };
-        let first = antigravity(root.path(), true, &durable).unwrap();
-        let second = antigravity(root.path(), true, &durable).unwrap();
+        let first = antigravity(root.path(), true, &durable, false).unwrap();
+        let second = antigravity(root.path(), true, &durable, false).unwrap();
         write_native_settings(first.path(), Some(&source), ProviderOperation::ThreadOpen).unwrap();
         write_native_settings(second.path(), Some(&source), ProviderOperation::ThreadOpen).unwrap();
 
@@ -493,7 +516,7 @@ mod tests {
         })
         .unwrap();
         std::fs::write(&source, &invalid).unwrap();
-        let profile = antigravity(root.path(), false, &SessionHistory::Temporary).unwrap();
+        let profile = antigravity(root.path(), false, &SessionHistory::Temporary, false).unwrap();
 
         let error =
             write_native_settings(profile.path(), Some(&source), ProviderOperation::ModelList)

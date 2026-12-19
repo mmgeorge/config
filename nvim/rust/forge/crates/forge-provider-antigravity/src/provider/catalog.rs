@@ -1,10 +1,10 @@
 use super::{AcpProvider, runtime_unavailable};
 use crate::AcpKind;
 use crate::session::AcpSessionState;
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
 use forge_provider_api::catalog::{
-    AgentDefinition, McpDefinition, McpQuery, McpStatus, McpTransportKind, QueryContext,
+    McpDefinition, McpQuery, McpStatus, McpTransportKind, QueryContext,
 };
 use forge_provider_api::retained_operation::{Interruption, without_cleanup};
 use forge_provider_api::{
@@ -256,44 +256,6 @@ pub(super) async fn model_list(
                     async move { interrupt_cleanup.shutdown().await },
                 )
             },
-        )
-        .await
-}
-
-pub(super) async fn agent_definition_list(
-    adapter: &AcpProvider,
-    context: OperationContext,
-    query: QueryContext,
-) -> Result<Option<Vec<AgentDefinition>>, ProviderError> {
-    let provider = adapter.clone();
-    let operation = ProviderOperation::Inspect;
-    let worker = context.clone();
-    adapter
-        .operations
-        .agents
-        .observe(
-            context,
-            operation,
-            query.clone(),
-            async move {
-                let output = provider.catalog_output(&worker, &query, operation).await?;
-                Ok(output.map(|names| {
-                    names
-                        .lines()
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .map(|name| AgentDefinition {
-                            name: name.to_owned(),
-                            ..AgentDefinition::default()
-                        })
-                        .collect()
-                }))
-            },
-            without_cleanup(
-                operation,
-                ProviderPhase::Observation,
-                FailureDisposition::Unchanged,
-            ),
         )
         .await
 }

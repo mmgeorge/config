@@ -16,7 +16,6 @@ use std::sync::atomic::AtomicUsize;
 type Coverage = Arc<Mutex<Vec<CoveredInput>>>;
 
 const ROOT_SESSION: &str = "conversation";
-const CHILD_SESSION: &str = "managed-child";
 const BACKGROUND_SESSION: &str = "background-session";
 
 /// Control actual native work independently of its already persisted acceptance receipt.
@@ -201,19 +200,15 @@ impl Fixture {
     ) -> Result<InvocationScope> {
         let mut history = SqliteStore::open(self.directory.path())?;
         let session_id = owner.session_id().as_str();
-        let exchange_id = if session_id == CHILD_SESSION {
-            Self::admit_indexed_assignment(&mut history, exchange, request)?
-        } else {
-            if history.load_session(session_id)?.is_none() {
-                history.save_session(&storage::test::session(session_id, &request.workspace))?;
-            }
-            let mut opened = storage::test::running_exchange(exchange);
-            opened.session_id = session_id.into();
-            opened.agent_id = owner.agent_id().as_str().into();
-            opened.ordinal = history.next_exchange_ordinal(session_id)?;
-            history.save_allocated_exchange_opening(&mut opened, None, None)?;
-            opened.id
-        };
+        if history.load_session(session_id)?.is_none() {
+            history.save_session(&storage::test::session(session_id, &request.workspace))?;
+        }
+        let mut opened = storage::test::running_exchange(exchange);
+        opened.session_id = session_id.into();
+        opened.agent_id = owner.agent_id().as_str().into();
+        opened.ordinal = history.next_exchange_ordinal(session_id)?;
+        history.save_allocated_exchange_opening(&mut opened, None, None)?;
+        let exchange_id = opened.id;
         history.admit_provider_scope(
             request,
             forge_test::provider::catalog()
@@ -226,67 +221,6 @@ impl Fixture {
         )
     }
 
-    fn admit_indexed_assignment(
-        history: &mut SqliteStore,
-        exchange: &str,
-        request: &ProviderRequest,
-    ) -> Result<String> {
-        use crate::{
-            agent::{Agent, AgentSelection, AgentSource, AgentTask},
-            exchange::{Exchange, ExchangeState},
-        };
-
-        if history.load_session(ROOT_SESSION)?.is_none() {
-            history.save_session(&storage::test::session(ROOT_SESSION, &request.workspace))?;
-        }
-        let mut child = Agent::pending(ROOT_SESSION, CHILD_SESSION, "inspect", 1);
-        child.id = CHILD_SESSION.into();
-        child.source = AgentSource::User;
-        child.selection = Some(AgentSelection {
-            builtin: None,
-            forked: false,
-            profile: child.definition.clone(),
-            instructions: "Inspect the workspace".into(),
-            provider: forge_test::provider::catalog()
-                .nonselectable_id()
-                .context("fixture provider is unavailable")?,
-            model: request.model.clone(),
-            reasoning_effort: request.effort.clone(),
-            context_window: request.context_window.clone(),
-            service_tier: request.service_tier,
-            access: request.access.clone(),
-            approval_mode: request.approval_mode,
-        });
-        let mut parent = Exchange::agent_admission(
-            ROOT_SESSION,
-            history.next_exchange_ordinal(ROOT_SESSION)?,
-            "Assign inspection".into(),
-            1,
-        );
-        history.save_allocated_exchange_opening(&mut parent, None, None)?;
-        let assignment = AgentTask {
-            id: exchange.into(),
-            session_id: ROOT_SESSION.into(),
-            agent_id: child.id.clone(),
-            operation_id: exchange.into(),
-            ordinal: history.next_exchange_ordinal(CHILD_SESSION)?,
-            source: child.source,
-            parent_exchange_id: parent.id.clone(),
-            message: "inspect".into(),
-            state: ExchangeState::Queued,
-            final_response: None,
-            error: None,
-            parent_reported: false,
-            cancelled_by: None,
-            created_at_ms: 1,
-            last_activity_at_ms: None,
-            completed_at_ms: None,
-        };
-        let admitted = history.admit_agent_task(&child, &assignment, &parent)?;
-        history.start_managed_task(&child, &admitted.id)?;
-        Ok(admitted.id)
-    }
-
     /// Collect original owners through the same shutdown sequence used by production callers.
     async fn close(self) -> Result<()> {
         self.registry.begin_orderly_shutdown().await?;
@@ -296,14 +230,9 @@ impl Fixture {
     }
 }
 
-/// Match root, managed-child, and isolated Background ownership.
-fn owners() -> [ThreadOwner; 3] {
-    let child = { ThreadOwner::root(CHILD_SESSION) };
-    [
-        ThreadOwner::root(ROOT_SESSION),
-        child,
-        ThreadOwner::root(BACKGROUND_SESSION),
-    ]
+/// Match root and isolated Background ownership.
+fn owners() -> [ThreadOwner; 2] {
+    [ThreadOwner::root(ROOT_SESSION), ThreadOwner::root(BACKGROUND_SESSION)]
 }
 /// Prepare input using the same durable journal and exact owner as production.
 fn request(owner: &ThreadOwner, directory: &std::path::Path) -> ProviderRequest {
@@ -330,7 +259,6 @@ fn request(owner: &ThreadOwner, directory: &std::path::Path) -> ProviderRequest 
         pending_message_ids: Vec::new(),
         recovered_input: Default::default(),
         control_context: None,
-        child_agent: None,
     }
 }
 /// Prepare steering with real journal authority rather than a fabricated input identity.

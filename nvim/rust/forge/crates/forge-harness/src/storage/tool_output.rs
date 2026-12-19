@@ -162,59 +162,6 @@ mod tests {
         Ok(())
     }
 
-    fn open_indexed_managed_fixture_exchange(
-        store: &mut SqliteStore,
-        id: &str,
-    ) -> Result<Exchange> {
-        use crate::agent::{Agent, AgentSelection, AgentTask};
-        use crate::exchange::ExchangeState;
-
-        let root = store
-            .load_session("session")?
-            .context("managed fixture parent")?;
-        let mut agent = Agent::pending(&root.id, "worker", "Produce output", 1);
-        agent.selection = Some(AgentSelection {
-            builtin: None,
-            forked: false,
-            profile: "worker".into(),
-            instructions: "Produce output".into(),
-            provider: forge_test::provider::catalog()
-                .nonselectable_id()
-                .context("fixture provider")?,
-            model: "mock".into(),
-            reasoning_effort: "low".into(),
-            context_window: None,
-            service_tier: Default::default(),
-            access: root.access,
-            approval_mode: root.approval_mode,
-        });
-        let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
-        store.save_allocated_exchange_opening(&mut parent, None, None)?;
-        let task = AgentTask {
-            id: id.into(),
-            session_id: root.id,
-            agent_id: agent.id.clone(),
-            operation_id: format!("assign-{id}"),
-            ordinal: 1,
-            source: agent.source,
-            parent_exchange_id: parent.id.clone(),
-            message: "Produce output".into(),
-            state: ExchangeState::Queued,
-            final_response: None,
-            error: None,
-            parent_reported: false,
-            cancelled_by: None,
-            created_at_ms: 1,
-            last_activity_at_ms: None,
-            completed_at_ms: None,
-        };
-        let task = store.admit_agent_task(&agent, &task, &parent)?;
-        store.start_managed_task(&agent, &task.id)?;
-        store
-            .load_exchange(&task.id)?
-            .context("indexed managed fixture exchange")
-    }
-
     /// Commit the same native tool admission and activity observations as the foreground.
     fn open_indexed_fixture_tool(
         store: &mut SqliteStore,
@@ -268,7 +215,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("approval-wait");
         let address = open_fixture_turn(&mut store, &mut exchange)?;
         let owner = crate::provider::EventScope::from(address.scope.clone());
@@ -396,9 +342,11 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-
-        let target = { open_indexed_managed_fixture_exchange(&mut store, "target")? };
+        let mut parent = super::super::test::running_exchange("parent");
+        store.save_allocated_exchange_opening(&mut parent, None, None)?;
+        let child = forge_test::storage::seed_archived_child(root.path(), "session")
+            .expect("seed archived child");
+        let target = store.load_exchange(&child)?.context("archived child exchange")?;
         let mut sibling = super::super::test::running_exchange("sibling");
         sibling.ordinal = target.ordinal + 1;
         let sibling_turn = {
@@ -433,7 +381,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("active");
         let address = open_fixture_turn(&mut store, &mut exchange)?;
 

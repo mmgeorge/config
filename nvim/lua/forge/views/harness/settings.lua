@@ -55,9 +55,8 @@ local configuration_field_description = {
   ["write-access"] = "Directories the assistant may modify.",
   ["writable-directories"] = "Edit additional writable directories, one directory per line.",
   ["approval_timeout"] = "Time allowed for approval. Enter to edit; Up/Down adjust from 15 seconds to 60 minutes.",
-  ["tool_timeout"] = "Deadline for each tool call and shell command. Expiry stops execution with an error. Enter to edit.",
+  ["tool_timeout"] = "Deadline for new Forge checks. Native tools use provider limits unless they support this default.",
   ["subagent-tools"] = "Allow the assistant to delegate work to subagents.",
-  ["subagent_limit"] = "Maximum concurrent subagents in a session. Adjusts by one, with a minimum of one.",
   ["lsp-tools"] = "Allow the assistant to use language-server tools.",
   ["session-tools"] = "Allow the assistant to search and read session history.",
   ["status-thoughts"] = "Show model thoughts in the status display.",
@@ -76,8 +75,9 @@ local configuration_field_description = {
 --- Partition settings into category pages, keeping only compound values in one row.
 ---@param row_list table[]
 ---@param provider_features ForgeProviderFeatureController
+---@param capabilities? ForgePickerPage
 ---@return ForgePickerPage[]
-local function configuration_pages(row_list, provider_features)
+local function configuration_pages(row_list, provider_features, capabilities)
   local page_list, page_by_category = {}, {}
   for _, category in ipairs(configuration_category_list) do
     local page = {
@@ -106,6 +106,7 @@ local function configuration_pages(row_list, provider_features)
     end
   end
   provider_features.populate(page_by_category.providers)
+  if capabilities then page_list[#page_list + 1] = capabilities end
   return page_list
 end
 
@@ -701,6 +702,12 @@ function M.open(state, host, resume_state, defaults)
     local provider_features = require("forge.views.harness.provider_features").new(current, function()
       if picker.is_open("harness-config") then picker.update(build_spec()) end
     end)
+    local capabilities
+    if not defaults then
+      capabilities = require("forge.views.harness.capability_picker").new(state, function()
+        return current() and picker.is_open("harness-config")
+      end, function() picker.update(build_spec()) end)
+    end
     local function change_main(id, direction)
       if id == "main-model" then
         local models = main_catalog.model_list or {}
@@ -897,6 +904,7 @@ function M.open(state, host, resume_state, defaults)
         owner = "harness-config", title = defaults and "Global defaults" or "Settings", host = host,
         size_ratio = 0.8, max_height = 30, width_ratio = 1, placement = "bottom",
         page_navigation = "tabs", wrap_pages = true, resume_state = resume_state,
+        on_change = capabilities and capabilities.on_change,
         keymaps = {
           previous_field = "<C-Left>", next_field = "<C-Right>",
         },
@@ -935,19 +943,16 @@ function M.open(state, host, resume_state, defaults)
             row("permissions", "approval-timeout", "Tools", "Approval timeout", {
               field("approval_timeout", "input", duration.render(active.approval_timeout), nil),
             }),
-            row("permissions", "tool-timeout", "Tools", "Tool / shell timeout", {
+            row("permissions", "tool-timeout", "Tools", "Execution timeout", {
               field("tool_timeout", "input", duration.render(active.tool_timeout), nil),
             }),
             row("permissions", "check-editing", "Checks", "Allow editing", {
               field("check-editing", "toggle", state.check_editing == true, nil),
             }),
             row("permissions", "sandbox", "Sandbox", "Sandbox", sandbox),
-            row("tools", "subagent-tools", "Tools", "Subagents", {
+            row("tools", "subagent-tools", "Tools", "Subagents", (capability.integration or {}).native_delegation and {
               field("subagent-tools", "toggle", (active.subagent_tools == nil and state.subagent_tools or active.subagent_tools) == true, "Enabled"),
-            }),
-            row("tools", "subagent-limit", "Tools", "Subagent limit", {
-              field("subagent_limit", "choice", tostring(active.subagent_limit or state.subagent_limit or 8)),
-            }),
+            } or {}),
             row("tools", "lsp-tools", "Tools", "LSP", {
               field("lsp-tools", "toggle", (active.lsp_tools == nil and state.lsp_tools or active.lsp_tools) == true, "Enabled"),
             }),
@@ -987,7 +992,7 @@ function M.open(state, host, resume_state, defaults)
             row("system", "logging", "Debug", "Logging", {
               field("logging", "action", status.level, "Level"),
             }),
-        }, provider_features),
+        }, provider_features, capabilities and capabilities.page()),
         on_field_submit = function(context, value, complete)
           if not current() then complete("This session is no longer active.") return end
           if pending then complete("Another setting is being saved. Try again.") return end
@@ -1014,12 +1019,6 @@ function M.open(state, host, resume_state, defaults)
           if not current() or pending then return end
           local id = context.field.id
           if context.page and context.page.id == "providers" then provider_features.toggle(id)
-          elseif id == "subagent_limit" then
-            local limit = active.subagent_limit or state.subagent_limit or 8
-            local next_limit = math.max(1, limit + direction)
-            if action == "change" and next_limit ~= limit then
-              configure({ subagent_limit = next_limit })
-            end
           elseif action == "activate" then activate(id)
           elseif id == "compact-threshold" then
             local policy = vim.deepcopy(active.auto_compaction or { enabled = false, threshold_tokens = 128000 })

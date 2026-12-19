@@ -14,7 +14,7 @@ use self::events::decode::{
 use crate::tools::targets::{self, HOST_TOOL_SERVER, ToolKind};
 use crate::transport::wire::content::{ToolInput, Usage};
 use crate::transport::wire::control::{
-    CanUseTool, ControlReply, HookEvent, HookReply, InboundControl, InboundControlRequest,
+    AgentHookOutput, CanUseTool, ControlReply, HookEvent, HookReply, InboundControl, InboundControlRequest,
     PermissionDecision,
 };
 use crate::transport::wire::stdout::{
@@ -120,11 +120,17 @@ struct ToolItem {
     started: bool,
     finished: bool,
     denied: Option<String>,
+    delegation: Option<events::children::Assignment>,
 }
 
 /// Per-turn normalization state.
 #[derive(Default)]
 struct TurnDecoder {
+    children: HashMap<String, events::children::Child>,
+    child_calls: HashSet<String>,
+    native_agents: bool,
+    agent_overrides: std::collections::BTreeMap<String, AgentOverride>,
+    observed_agent_settings: std::collections::BTreeMap<String, AgentOverride>,
     current_api_message: Option<String>,
     native_tool_waits: Vec<(std::time::Instant, std::time::Instant)>,
     native_wait_started: Option<std::time::Instant>,
@@ -317,7 +323,10 @@ impl ClaudeSessionState {
     }
 
     /// Record positive full-resource collection separately from admission revocation.
-    pub(crate) fn mark_collected(&self) {
+    pub(crate) async fn mark_collected(&self) {
+        let mut decoder = self.decoder.lock().await;
+        decoder.children.clear();
+        decoder.native_agents = false;
         self.collected.store(true, Ordering::Release);
     }
 
@@ -415,6 +424,11 @@ impl ClaudeSessionState {
 
     // ----- Turn lifecycle ------------------------------------------------------------------
 
+    /// Snapshot confirmed settings from the most recently admitted invocation.
+    pub(crate) async fn observed_agent_settings(&self) -> std::collections::BTreeMap<String, AgentOverride> {
+        self.decoder.lock().await.observed_agent_settings.clone()
+    }
+
     /// Install the invocation's callback authority before its prompt is written.
     pub(crate) async fn begin_turn(
         &self,
@@ -423,6 +437,8 @@ impl ClaudeSessionState {
         permissions: Arc<dyn permissions::ProviderPermissions>,
         provider_tools: Arc<dyn control::ProviderTools>,
         start: NativeTurnStart,
+        native_agents: bool,
+        agent_overrides: std::collections::BTreeMap<String, AgentOverride>,
     ) -> Result<oneshot::Receiver<Result<TurnEnd, ProviderError>>, ProviderError> {
         if self.operation.lock().await.is_some() {
             return Err(provider_failure(ProviderFailureKind::ExecutionActive));
@@ -434,7 +450,11 @@ impl ClaudeSessionState {
         }
         *self.retained.write().await = None;
         *self.output.lock().await = completion::ProviderCompletion::default();
-        *self.decoder.lock().await = TurnDecoder::default();
+        *self.decoder.lock().await = TurnDecoder {
+            native_agents,
+            agent_overrides,
+            ..TurnDecoder::default()
+        };
         let (ended, receiver) = oneshot::channel();
         *self.turn_end.lock_unpoisoned() = Some(ended);
         *active = Some(ActiveTurn {
@@ -661,59 +681,13 @@ impl ClaudeSessionState {
         self.started_steering()
             .retain(|steering| steering.scope != address.scope);
         let completed = matches!(outcome, turn::TurnOutcome::Completed { .. });
-        let mut events = Vec::new();
-        {
+        let (events, unfinished) = {
             let mut decoder = self.decoder.lock().await;
-            // The end of the turn settles every pending role, whatever the outcome. Harness
-            // hides an interrupted response and keeps other prose, so a reply left unclassified
-            // at an interruption would stay in the transcript as no other provider's does.
-            events.extend(classify_pending(
-                &mut decoder,
-                &address,
-                Some(AgentMessageRole::Response),
-            ));
-            for message in std::mem::take(&mut decoder.messages) {
-                let completion = MessageCompletion {
-                    text: message.text.into(),
-                    outcome: if completed {
-                        MessageOutcome::Completed
-                    } else {
-                        MessageOutcome::Interrupted
-                    },
-                };
-                events.push(item(
-                    &address,
-                    &message.item_id,
-                    ItemEvent::Completed(if message.reasoning {
-                        ItemCompletion::Reasoning(completion)
-                    } else {
-                        ItemCompletion::AgentMessage(completion)
-                    }),
-                ));
-            }
-            for tool_use_id in std::mem::take(&mut decoder.tool_order) {
-                let Some(tool) = decoder.tools.get_mut(&tool_use_id) else {
-                    continue;
-                };
-                if tool.finished {
-                    continue;
-                }
-                tool.finished = true;
-                events.push(item(
-                    &address,
-                    &tool.item_id,
-                    ItemEvent::Completed(tool_completion(
-                        tool.kind,
-                        ToolCompletion {
-                            outcome: ToolOutcome::Interrupted,
-                            descriptor: Some(tool.descriptor.clone()),
-                            output: None,
-                            changes: Default::default(),
-                        },
-                    )),
-                ));
-            }
-        }
+            let unfinished = !decoder.children.is_empty() || decoder.tools.values().any(|tool| {
+                decoder.native_agents && tool.delegation.is_some() && !tool.finished
+            });
+            (finish_items(&mut decoder, &address, completed), unfinished)
+        };
         let mut result = Ok(());
         for event in events {
             if let Err(error) = self.publish(event).await {
@@ -722,6 +696,15 @@ impl ClaudeSessionState {
             }
         }
         *self.retained.write().await = self.active.write().await.take();
+        if unfinished {
+            // A root result alone cannot retire a child.
+            let failure = provider_failure(ProviderFailureKind::ResourceConflict);
+            self.invalidate_binding(failure.clone()).await;
+            return Err(failure);
+        }
+        if self.is_admitting() {
+            self.decoder.lock().await.native_agents = false;
+        }
         result
     }
 
@@ -1257,6 +1240,27 @@ impl ClaudeSessionState {
             )),
             InboundControl::HookCallback { callback_id, input } => {
                 let _callback = self.callback_work.read().await;
+                if callback_id.as_deref() == Some("forge-agent") {
+                    let decoder = self.decoder.lock().await;
+                    let output = if let Some(HookEvent::PreToolUse {
+                        tool_name, tool_use_id, agent_id: None, tool_input,
+                    }) = input
+                        && self.is_admitting() && decoder.native_agents
+                        && tool_name == "Agent" && !tool_input.run_in_background
+                        && tool_input.team_name.is_none()
+                        && decoder.caller(Some(&tool_use_id), "Agent", None).is_some()
+                    {
+                        let name = tool_input.subagent_type.as_deref().unwrap_or("general-purpose");
+                        decoder.agent_overrides.get(name)
+                            .and_then(|preference| AgentHookOutput::apply(tool_input, preference))
+                    } else {
+                        Some(AgentHookOutput::deny("Only verified foreground agents are available."))
+                    };
+                    return Ok(ControlReply::Hook(HookReply {
+                        r#continue: true,
+                        output,
+                    }));
+                }
                 if callback_id.as_deref() == Some("forge-instructions")
                     && let Some(HookEvent::InstructionsLoaded {
                         file_path,
@@ -1293,7 +1297,7 @@ impl ClaudeSessionState {
                         }
                     }
                 }
-                Ok(ControlReply::Hook(HookReply { r#continue: true }))
+                Ok(ControlReply::Hook(HookReply { r#continue: true, output: None }))
             }
             InboundControl::Other { subtype } => {
                 Err(format!("Unsupported control request subtype: {subtype}"))
@@ -1334,17 +1338,17 @@ impl ClaudeSessionState {
         let _callback = self.callback_work.read().await;
         let authorizing = async {
             self.observe_native_start(now_ms()).await?;
-            permissions.before_tool(&address.scope).await?;
-            // The decoder admits each `tool_use` block before Claude asks to run it.
-            let subject = self
-                .decoder
-                .lock()
-                .await
-                .tools
-                .get(&tool_use_id)
-                .map_or(PermissionSubject::Unattached, |tool| {
-                    PermissionSubject::Tool(tool.item_id.clone())
-                });
+            let caller = self.decoder.lock().await.caller(
+                Some(&tool_use_id), targets::display_name(&permission.tool_name), permission.agent_id.as_deref()
+            );
+            let Some((child, item_id)) = caller else {
+                return Ok(Some(PermissionDecision::Deny {
+                    message: "Claude tool request has no verified caller".to_owned(),
+                    interrupt: false,
+                    tool_use_id: tool_use_id.clone(),
+                }));
+            };
+            let subject = item_id.map_or(PermissionSubject::Unattached, PermissionSubject::Tool);
             let request = PermissionRequest {
                 id: uuid::Uuid::new_v4().to_string(),
                 provider: super::REGISTRATION.identity(),
@@ -1356,7 +1360,12 @@ impl ClaudeSessionState {
                     permission.blocked_path.as_deref(),
                 ),
             };
-            let response = permissions.authorize(&address.scope, request).await;
+            let response = if let Some(child) = &child {
+                permissions.authorize_observed_child(&address.scope, child, request).await
+            } else {
+                permissions.before_tool(&address.scope).await?;
+                permissions.authorize(&address.scope, request).await
+            };
             let current = self.active.read().await.as_ref().is_some_and(|current| {
                 Arc::ptr_eq(&current.generation, &generation) && !current.revocation.is_cancelled()
             });
@@ -1365,7 +1374,9 @@ impl ClaudeSessionState {
             }
             let decision = match response {
                 PermissionResponse::Allow => {
-                    self.tool_execution_started(&address, &tool_use_id).await?;
+                    if child.is_none() {
+                        self.tool_execution_started(&address, &tool_use_id).await?;
+                    }
                     PermissionDecision::Allow {
                         updated_input: permission.input,
                         tool_use_id: tool_use_id.clone(),
@@ -1374,7 +1385,13 @@ impl ClaudeSessionState {
                 PermissionResponse::Deny { reason } => {
                     let message =
                         reason.unwrap_or_else(|| "Forge denied this tool call".to_owned());
-                    if let Some(tool) = self.decoder.lock().await.tools.get_mut(&tool_use_id) {
+                    let mut decoder = self.decoder.lock().await;
+                    let owner = match child {
+                        Some(child) => decoder.children.values_mut()
+                            .find(|run| run.agent.address() == &child).map(|run| &mut run.decoder),
+                        None => Some(&mut *decoder),
+                    };
+                    if let Some(tool) = owner.and_then(|owner| owner.tools.get_mut(&tool_use_id)) {
                         tool.denied = Some(message.clone());
                     }
                     PermissionDecision::Deny {
@@ -1463,25 +1480,109 @@ impl ClaudeSessionState {
             )
         };
         let _callback = self.callback_work.read().await;
-        let item_id = match call.tool_use_id() {
-            Some(id) => self
-                .decoder
-                .lock()
-                .await
-                .tools
-                .get(id)
-                .map(|tool| tool.item_id.clone()),
-            None => None,
-        };
+        let (child, item_id) = self.decoder.lock().await
+            .caller(call.tool_use_id(), name, None)
+            .ok_or_else(|| "Claude SDK tool has no verified caller".to_owned())?;
         let call = call.into_invocation(item_id)?;
         tokio::select! {
             biased;
             _ = revocation.cancelled() => Err("The Forge turn ended".to_owned()),
-            outcome = provider_tools.call_reply(&scope, call) => {
+            outcome = async {
+                match child {
+                    Some(child) => provider_tools.call_observed_child_reply(&scope, &child, call).await,
+                    None => provider_tools.call_reply(&scope, call).await,
+                }
+            } => {
                 host_tool_result(outcome)
             }
         }
     }
+}
+
+impl TurnDecoder {
+    /// Require one live tool-use block for inherited calls. A retired child ID never falls back to Main.
+    fn caller(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        agent: Option<&str>,
+    ) -> Option<(Option<TurnAddress>, Option<ItemId>)> {
+        if !self.native_agents {
+            if agent.is_some() || name == "Agent" || id.is_some_and(|id| self.child_calls.contains(id)) {
+                return None;
+            }
+            return Some((None, id.and_then(|id| self.tools.get(id)).map(|t| t.item_id.clone())));
+        }
+        let id = id?;
+        if self.child_calls.contains(id) {
+            if self.tools.contains_key(id) || name == "Agent" { return None }
+            let child = self.children.values().find(|run| run.decoder.tools.contains_key(id))?;
+            let tool = child.decoder.tools.get(id)?;
+            if tool.finished || tool.descriptor.name != name || child.native_id.is_none()
+                || agent.is_some_and(|agent| Some(agent) != child.native_id.as_deref()) {
+                return None;
+            }
+            return Some((Some(child.agent.address().clone()), Some(tool.item_id.clone())));
+        }
+        let tool = self.tools.get(id)?;
+        (agent.is_none() && !tool.finished && tool.descriptor.name == name)
+            .then(|| (None, Some(tool.item_id.clone())))
+    }
+}
+
+/// Finish one decoder's pending messages and tools in their original order.
+fn finish_items(decoder: &mut TurnDecoder, address: &TurnAddress, completed: bool) -> Vec<AdapterActivity> {
+    let mut events = Vec::new();
+    // The end of the turn settles every pending role, whatever the outcome. Harness
+    // hides an interrupted response and keeps other prose, so a reply left unclassified
+    // at an interruption would stay in the transcript as no other provider's does.
+    events.extend(classify_pending(
+        decoder,
+        address,
+        Some(AgentMessageRole::Response),
+    ));
+    for message in std::mem::take(&mut decoder.messages) {
+        let completion = MessageCompletion {
+            text: message.text.into(),
+            outcome: if completed {
+                MessageOutcome::Completed
+            } else {
+                MessageOutcome::Interrupted
+            },
+        };
+        events.push(item(
+            address,
+            &message.item_id,
+            ItemEvent::Completed(if message.reasoning {
+                ItemCompletion::Reasoning(completion)
+            } else {
+                ItemCompletion::AgentMessage(completion)
+            }),
+        ));
+    }
+    for tool_use_id in std::mem::take(&mut decoder.tool_order) {
+        let Some(tool) = decoder.tools.get_mut(&tool_use_id) else {
+            continue;
+        };
+        if tool.finished {
+            continue;
+        }
+        tool.finished = true;
+        events.push(item(
+            address,
+            &tool.item_id,
+            ItemEvent::Completed(tool_completion(
+                tool.kind,
+                ToolCompletion {
+                    outcome: ToolOutcome::Interrupted,
+                    descriptor: Some(tool.descriptor.clone()),
+                    output: None,
+                    changes: Default::default(),
+                },
+            )),
+        ));
+    }
+    events
 }
 
 /// Map a Harness tool reply to the MCP call outcome, where `Err` becomes an `isError` result.

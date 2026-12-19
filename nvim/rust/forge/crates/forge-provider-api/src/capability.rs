@@ -22,6 +22,8 @@ pub enum Support {
 pub enum CapabilityRestriction {
     /// Enforce filesystem scopes only for operations which use normalized permission callbacks.
     PermissionCallbacksOnly,
+    /// Only tool calls with a provider-supplied child identity can be restricted.
+    AttributedCallsOnly,
     /// The selected read scope is not enforced as operating-system read confinement.
     UnconfinedReads,
     /// Native edit tools may omit structured diff output; host checkpoint review remains available.
@@ -34,6 +36,12 @@ pub enum CapabilityRestriction {
     CheckpointRequired,
     /// Require settled foreground execution before applying configuration or history mutation.
     SettledOnly,
+    /// Only file-backed custom roles are visible, without proof of enablement.
+    CustomRoleFiles,
+    /// Only the fields reported by the native catalog are available.
+    RoleMetadata,
+    /// Changes after compaction require a newer checkpoint.
+    AfterCompaction,
 }
 
 /// Identify a provider-implemented capability independently of provider names or native
@@ -105,6 +113,86 @@ pub enum CapabilityId {
     McpToolCatalog,
     /// Normalized filesystem authority and its typed restrictions.
     FilesystemAccess,
+    /// List provider-reported instruction sources.
+    InstructionCatalog,
+    /// Exclude or restore a native instruction source.
+    InstructionSelection,
+    /// Discover the provider's agent definitions.
+    AgentCatalog,
+    /// Permit the provider to dispatch a child.
+    NativeSpawn,
+    /// Control automatic and explicit selection of a named role.
+    AgentEnablement,
+    /// Override a role's default model.
+    AgentModel,
+    /// Override a role's default reasoning effort.
+    AgentEffort,
+    /// Override the service tier independently of the parent.
+    AgentServiceTier,
+    /// Expose registered Forge tools to native children.
+    ChildToolInheritance,
+    /// Remove one registered tool from every child catalog.
+    ChildToolExclusion,
+    /// Prevent children from executing Forge operations reserved for Main.
+    MainToolIsolation,
+    /// Authenticate the native caller of a registered tool.
+    ChildCallerIdentity,
+    /// Route native child approval requests to the owner.
+    ChildApproval,
+    /// Collect a single child without interrupting the parent.
+    ChildInterrupt,
+    /// Observe native child activity as it happens.
+    ChildActivity,
+    /// Read retained child events after execution.
+    ChildReplay,
+    /// Associate a native edit with its originating child.
+    ChildEditAttribution,
+    /// Apply the execution preference to model-initiated shell commands.
+    ShellTimeout,
+    /// Apply the execution preference to inherited MCP tool calls.
+    McpTimeout,
+}
+
+/// Identify the state used to answer an explicit capability query.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySource {
+    /// Static registration before a conversation has opened.
+    #[default]
+    Registration,
+    /// State retained for the addressed binding.
+    Binding,
+}
+
+/// Explain why an adapter declines a feature, independently of its implementation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReason {
+    /// The adapter has no operation with the required semantics.
+    Unsupported,
+    /// Forge has explicitly disabled the path.
+    Disabled,
+    /// The transport has not established the required guarantees.
+    Unverified,
+}
+
+/// Describe how the integration delivers an available operation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityMethod {
+    /// Use an operation on the native transport.
+    #[default]
+    Native,
+    /// Inspect native definition files directly.
+    FileScan,
+    /// Apply settings through a private copy of the native configuration.
+    TemporaryConfiguration,
+    /// Resolve ownership from multiple native events.
+    EventCorrelation,
+    /// Recover events from a retained transcript.
+    TranscriptReplay,
+    /// Implement a host-owned operation independently of the provider.
+    Forge,
 }
 
 /// Specify when a changed setting takes effect.
@@ -129,6 +217,72 @@ pub struct Capability {
     pub support: Support,
     /// Describes the configuration application boundary.
     pub application: CapabilityApplication,
+    /// Identify the active adapter path when the operation is available.
+    #[serde(default)]
+    pub method: CapabilityMethod,
+    /// Explain a declined operation when the reason is more specific than unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<UnavailableReason>,
+    /// Describe an adapter-specific limitation without exposing provider configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+}
+
+impl Capability {
+    /// Describe an operation that Forge enforces at dispatch.
+    pub fn forge(id: CapabilityId, explanation: &str) -> Self {
+        Self {
+            id,
+            support: Support::Supported,
+            application: CapabilityApplication::Immediate,
+            method: CapabilityMethod::Forge,
+            unavailable: None,
+            explanation: Some(explanation.to_owned()),
+        }
+    }
+
+    /// Describe a supported native operation.
+    pub fn native(id: CapabilityId, application: CapabilityApplication) -> Self {
+        Self {
+            id,
+            support: Support::Supported,
+            application,
+            method: CapabilityMethod::Native,
+            unavailable: None,
+            explanation: None,
+        }
+    }
+
+    /// Describe a restricted operation and the method that supplies it.
+    pub fn limited(
+        id: CapabilityId,
+        method: CapabilityMethod,
+        restriction: CapabilityRestriction,
+        explanation: &str,
+    ) -> Self {
+        Self {
+            id,
+            support: Support::Limited {
+                restrictions: vec![restriction],
+            },
+            application: CapabilityApplication::Immediate,
+            method,
+            unavailable: None,
+            explanation: Some(explanation.to_owned()),
+        }
+    }
+
+    /// Explain an operation that the adapter cannot currently perform.
+    pub fn unavailable(id: CapabilityId, reason: UnavailableReason, explanation: &str) -> Self {
+        Self {
+            id,
+            support: Support::Unsupported,
+            application: CapabilityApplication::Immediate,
+            method: CapabilityMethod::Native,
+            unavailable: Some(reason),
+            explanation: Some(explanation.to_owned()),
+        }
+    }
 }
 
 /// Own one coherent baseline or negotiated support snapshot for admission.
@@ -138,6 +292,12 @@ pub struct Capability {
 /// menus and Harness-owned workflow availability from these facts.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct CapabilityManifest {
+    /// Identify a registration or a binding in an explicit snapshot read.
+    #[serde(default)]
+    pub source: CapabilitySource,
+    /// Name the adapter transport without launch arguments or credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
     /// Identifies the selected provider.
     pub provider: ProviderId,
     /// Capability schema version, independent of event sequencing and negotiated support changes.
@@ -252,6 +412,9 @@ impl CapabilityManifest {
         .into_iter()
         .map(|(id, supported, application)| Capability {
             id,
+            method: CapabilityMethod::Native,
+            unavailable: None,
+            explanation: None,
             support: if supported {
                 Support::Supported
             } else {
@@ -262,11 +425,30 @@ impl CapabilityManifest {
         .collect();
         capability.push(Capability {
             id: CapabilityId::FilesystemAccess,
+            method: CapabilityMethod::Forge,
+            unavailable: None,
+            explanation: None,
             support: Support::Limited {
                 restrictions: vec![CapabilityRestriction::PermissionCallbacksOnly],
             },
             application: Settled,
         });
+        if flags.native_conversation_rewind
+            && (flags.conversation_rewind_requires_checkpoint
+                || flags.conversation_rewind_stops_at_compaction)
+            && let Some(rewind) = capability
+                .iter_mut()
+                .find(|entry| entry.id == CapabilityId::NativeConversationRewind)
+        {
+            let mut restrictions = Vec::new();
+            if flags.conversation_rewind_requires_checkpoint {
+                restrictions.push(CapabilityRestriction::CheckpointRequired);
+            }
+            if flags.conversation_rewind_stops_at_compaction {
+                restrictions.push(CapabilityRestriction::AfterCompaction);
+            }
+            rewind.support = Support::Limited { restrictions };
+        }
         for limitation in &integration.limitations {
             if let Some(entry) = capability
                 .iter_mut()
@@ -281,6 +463,8 @@ impl CapabilityManifest {
         }
         Self {
             provider: descriptor.kind,
+            source: CapabilitySource::Registration,
+            transport: None,
             revision: 8,
             effective_revision: 0,
             capability,
@@ -324,8 +508,95 @@ impl CapabilityManifest {
             .iter_mut()
             .find(|capability| capability.id == id)
         {
+            if !matches!(support, Support::Unsupported) {
+                capability.unavailable = None;
+            }
             capability.support = support;
         }
+    }
+
+    /// Align a report with the capabilities consumed by the same binding's admission path.
+    ///
+    /// The caller fences the binding before this merge. Never expose an event ahead of its
+    /// owner or let an older query replace a newer consumed decision.
+    pub fn apply_observation(&mut self, observed: &Self) -> Result<(), crate::ProviderError> {
+        if self.source != CapabilitySource::Binding
+            || self.provider != observed.provider
+            || self.revision != observed.revision
+            || self.effective_revision > observed.effective_revision
+        {
+            return Err(crate::ProviderFailure::new(
+                crate::ProviderOperation::Inspect,
+                crate::ProviderFailureKind::OperationConflict,
+            )
+            .into());
+        }
+        self.effective_revision = observed.effective_revision;
+        self.provider_version.clone_from(&observed.provider_version);
+        self.notice.clone_from(&observed.notice);
+        for entry in &observed.capability {
+            if let Some(previous) = self.capability.iter_mut().find(|item| item.id == entry.id) {
+                previous.clone_from(entry);
+            } else {
+                self.capability.push(entry.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach adapter evidence to the existing negotiated snapshot for a read-only query.
+    ///
+    /// An adapter must explicitly opt in to every additional operation. Preserve effective
+    /// decisions on the ordered stream when an adapter already negotiates one of them.
+    pub fn report(
+        mut self,
+        binding: Option<&crate::BindingId>,
+        transport: &str,
+        declarations: impl IntoIterator<Item = Capability>,
+    ) -> Self {
+        use CapabilityId::*;
+        use UnavailableReason::{Disabled, Unsupported, Unverified};
+        self.source = if binding.is_some() {
+            CapabilitySource::Binding
+        } else {
+            CapabilitySource::Registration
+        };
+        self.transport = Some(transport.to_owned());
+        let defaults = [
+            (InstructionCatalog, Unsupported, "Forge cannot list native instruction sources on this transport."),
+            (InstructionSelection, Unsupported, "The provider loads its own instructions. Forge cannot change individual sources."),
+            (AgentCatalog, Unsupported, "The adapter cannot enumerate native roles."),
+            (NativeSpawn, Disabled, "Forge has not enabled native spawning on this path."),
+            (AgentEnablement, Unverified, "Named suppression must cover both automatic and explicit invocation."),
+            (AgentModel, Unverified, "Model overrides require a verified native launch with the original role restrictions."),
+            (AgentEffort, Unverified, "Child reasoning defaults have not been verified through this adapter."),
+            (AgentServiceTier, Unsupported, "The provider controls child service tier."),
+            (ChildToolInheritance, Unverified, "Inheritance of registered tools has not been verified on this binding."),
+            (ChildToolExclusion, Unverified, "Role restrictions alone cannot exclude a tool from every child."),
+            (MainToolIsolation, Disabled, "This adapter cannot prevent children from calling tools reserved for Main."),
+            (ChildCallerIdentity, Unverified, "A tool call ID alone cannot identify its caller."),
+            (ChildApproval, Unverified, "Only requests forwarded by the provider can prompt in Forge."),
+            (ChildInterrupt, Unverified, "Stopping one child must preserve parent and sibling progress."),
+            (ChildActivity, Unverified, "The adapter has not verified live child event attribution."),
+            (ChildReplay, Unverified, "Recovering an individual child's events requires a verified history link."),
+            (ChildEditAttribution, Unverified, "Workspace changes alone cannot identify the child that made an edit."),
+            (ShellTimeout, Unverified, "Model-initiated commands retain provider deadlines."),
+            (McpTimeout, Unverified, "Inherited MCP calls retain server and provider deadlines."),
+        ];
+        let mut declared = declarations
+            .into_iter()
+            .map(|entry| (entry.id, entry))
+            .collect::<std::collections::HashMap<_, _>>();
+        for (id, reason, explanation) in defaults {
+            if self.support(id).is_none() {
+                self.capability.push(
+                    declared
+                        .remove(&id)
+                        .unwrap_or_else(|| Capability::unavailable(id, reason, explanation)),
+                );
+            }
+        }
+        self
     }
 }
 

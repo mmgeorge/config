@@ -1,6 +1,6 @@
 use forge_process::process::ProcessOwner;
 use forge_provider_api::ProviderError;
-use github_copilot_sdk::{CliProgram, Client, ClientOptions};
+use copilot_sdk::{CliProgram, Client, ClientOptions};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{path::PathBuf, process::Stdio};
 use tokio::sync::Mutex;
@@ -92,7 +92,7 @@ impl CopilotRuntime {
             ));
         }
         *client = Some(RuntimeClient::Unvalidated(CopilotClient::new(
-            Client::from_streams(reader, writer, workspace).map_err(|error| {
+            Client::from_streams(copilot_sdk::ClientMode::CodingAgent, reader, writer, workspace).map_err(|error| {
                 super::error::sdk_failure(
                     forge_provider_api::error::ProviderOperation::TurnStart,
                     forge_provider_api::error::ProviderFailureKind::Transport,
@@ -224,7 +224,7 @@ impl CopilotRuntime {
                 .take()
                 .expect("configured Copilot stdout is piped");
             let client =
-                Client::from_streams(reader, writer, workspace.into()).map_err(start_error)?;
+                Client::from_streams(copilot_sdk::ClientMode::CodingAgent, reader, writer, workspace.into()).map_err(start_error)?;
             *self.process.lock().await = Some(process);
             client
                 .verify_protocol_version()
@@ -235,16 +235,23 @@ impl CopilotRuntime {
         if let Some(owner) = owner {
             owner.register_external().map_err(|_| process_error())?;
         }
-        let mut options = ClientOptions::new().with_cwd(workspace);
+        let mut options = copilot_sdk::SpawnedProcessOptions::new().with_working_directory(workspace);
         if let Some(directory) = &spill_directory {
-            options = options.with_env(directory.environment());
+            // The SDK replaces the entire process environment when given overrides.
+            // Match Command::envs on the supervised path, including login discovery.
+            let spill = directory.environment().map(|(name, path)| {
+                (std::ffi::OsString::from(name), path.as_os_str().to_owned())
+            });
+            options = options.with_env(std::env::vars_os().chain(spill));
         }
         if let Some(program) = explicit {
             options = options.with_program(CliProgram::Path(program));
             if self.command.len() > 1 {
-                options = options.with_prefix_args(self.command.iter().skip(1));
+                options = options.with_args(self.command.iter().skip(1));
             }
         }
+        let options = ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+            .with_runtime(copilot_sdk::RuntimeConnection::SpawnedStdio(options));
         let client = Client::start(options).await.map_err(start_error)?;
         if let (Some(owner), Some(process_id)) = (owner, client.pid()) {
             owner
@@ -385,10 +392,10 @@ fn process_error() -> ProviderError {
     )
 }
 
-fn start_error(error: github_copilot_sdk::Error) -> ProviderError {
+fn start_error(error: copilot_sdk::Error) -> ProviderError {
     let kind = if matches!(
         error.kind(),
-        github_copilot_sdk::ErrorKind::BinaryNotFound { .. }
+        copilot_sdk::ErrorKind::BinaryNotFound { .. }
     ) {
         forge_provider_api::error::ProviderFailureKind::Runtime
     } else {
@@ -421,7 +428,7 @@ pub(crate) async fn validate_version(
             .first()
             .map(PathBuf::from)
             .unwrap_or_else(|| "SDK-managed Copilot".into()),
-        semver::Version::new(1, 0, 103),
+        semver::Version::new(1, 0, 129),
     );
     let status = super::operation::wait(crate::transport::request::call::<Status>(
         client,

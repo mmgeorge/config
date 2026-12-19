@@ -1,7 +1,7 @@
 use crate::failure::Result;
 use forge_provider_api::{ObservationFailure, ProviderError, ProviderEventSink};
 use forge_provider_runtime::error::LockUnpoisoned;
-use github_copilot_sdk::SessionEvent;
+use copilot_sdk::SessionEvent;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,

@@ -106,16 +106,6 @@ pub enum RuntimeMethod {
     ProviderModelPinSet,
     #[serde(rename = "provider.registry.list")]
     ProviderRegistryList,
-    #[serde(rename = "session.active.agent.start")]
-    SessionAgentStart,
-    #[serde(rename = "session.active.agent.message.send")]
-    SessionAgentMessageSend,
-    #[serde(rename = "session.active.agent.followup")]
-    SessionAgentFollowup,
-    #[serde(rename = "session.active.agent.interrupt")]
-    SessionAgentInterrupt,
-    #[serde(rename = "session.active.agent.interrupt_all")]
-    SessionAgentInterruptAll,
     #[serde(rename = "session.active.agent.model.list")]
     SessionAgentModelList,
     #[serde(rename = "agent.profile.get")]
@@ -317,7 +307,6 @@ impl RuntimeMethod {
             self,
             Self::SessionPromptSubmit
                 | Self::SessionCheckComplete
-                | Self::SessionAgentStart
                 | Self::SessionQuestionContinue
         )
     }

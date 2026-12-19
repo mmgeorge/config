@@ -78,6 +78,8 @@ impl ClaudeProvider {
     ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
         context.check_admission(ProviderOperation::ThreadConfigure)?;
         let session = self.binding(binding, ProviderOperation::ThreadConfigure)?;
+        let mut configuration = configuration;
+        configuration.resources.native_agents &= session.interactive;
         session
             .state
             .ensure_admission(ProviderOperation::ThreadConfigure)?;
@@ -326,7 +328,8 @@ fn same_resources(
     current: &forge_provider_api::session::ResourceOverrides,
     desired: &forge_provider_api::session::ResourceOverrides,
 ) -> bool {
-    current.skill_overrides == desired.skill_overrides
+    current.native_agents == desired.native_agents
+        && current.skill_overrides == desired.skill_overrides
         && current.mcp_overrides == desired.mcp_overrides
         && current.mcp == desired.mcp
 }

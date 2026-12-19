@@ -23,23 +23,6 @@ pub(crate) struct ForegroundFailure {
     admission_events: Vec<SessionEvent>,
     baseline_cleanup: FailureBaselinePhase,
     settlement_commit: FailureSettlementCommit,
-    child_collection: FailureChildCollection,
-}
-
-/// Track collection of the failed exchange's own children before its terminal checkpoint.
-///
-/// The checkpoint's descendant guard rejects an unfinished child, and no later event would
-/// finish one that failure settlement neither interrupts nor services, so the parent stayed
-/// finalizing until a later prompt found the same child.
-enum FailureChildCollection {
-    /// No child of this exchange has been interrupted yet.
-    Unrequested,
-    /// The interrupt job reports its outcome here; children then settle through their own
-    /// completions.
-    Requested(tokio::sync::oneshot::Receiver<Result<AgentReply>>),
-    /// The interrupt failed. The checkpoint guard then reports the remaining child with its
-    /// identity, and a later finalization retry finds it again.
-    Abandoned,
 }
 
 /// Track who returns a failed invocation's native settlement to its execution owner.
@@ -467,14 +450,14 @@ impl HarnessBroker {
 
     /// Decide whether foreground cleanup stops only the failed exchange instead of closing its engine.
     ///
-    /// Cancellation and an elapsed tool deadline leave the session usable, so cleanup collects the
+    /// Cancellation leaves the session usable, so cleanup collects the
     /// exchange's native turn through its scope and failure settlement later commits that turn's
     /// ticket. Every other failure closes the engine.
     pub(crate) fn collects_exchange_scope(original: &crate::error::HarnessError) -> bool {
         matches!(
             original.kind(),
             crate::error::HarnessError::TurnCancelled(_)
-        ) || matches!(original.kind(), crate::error::HarnessError::ToolTimeout(_))
+        )
     }
 
     /// Commit a scoped-collected invocation's settlement after failure settlement drains.
@@ -610,22 +593,6 @@ impl HarnessBroker {
         }))
     }
 
-    /// Retain the watchdog's failed tool observation before fencing the owner.
-    pub(crate) fn handle_foreground_timeout(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-        expired: crate::provider::tool_timeout::ToolTimeout,
-    ) -> Result<ForegroundAction> {
-        if !expired.claim_report() {
-            return self.fail_foreground(transaction, expired.into());
-        }
-        // The provider reports the stopped invocation only as interrupted, so the exchange keeps
-        // the deadline as the reason its tool failed and its execution stopped. The exchange's
-        // failure is the one notice; the transcript row keeps the reason after it fades.
-        let record = expired.record(self.clock.now_ms());
-        transaction.state.interaction.record_tool_timeout(record);
-        self.fail_foreground(transaction, expired.into())
-    }
 
     /// Start failure processing even if the request has not acquired a native owner.
     pub(crate) fn fail_foreground_dispatch(
@@ -676,8 +643,6 @@ impl HarnessBroker {
                     admission_events: Vec::new(),
                     baseline_cleanup: FailureBaselinePhase::Unexamined,
                     settlement_commit: FailureSettlementCommit::Closed,
-                    // A rejected admission never ran a provider turn that could delegate.
-                    child_collection: FailureChildCollection::Abandoned,
                 });
                 Ok(ForegroundAction::WaitForPublicationDrain)
             }
@@ -1109,7 +1074,6 @@ impl HarnessBroker {
                 admission_events: Vec::new(),
                 baseline_cleanup: FailureBaselinePhase::Unexamined,
                 settlement_commit,
-                child_collection: FailureChildCollection::Unrequested,
             });
         }
         if let Err(error) = self.collect_foreground_observations(transaction) {
@@ -1157,9 +1121,7 @@ impl HarnessBroker {
         {
             return Ok(ForegroundAction::Wait);
         }
-        if let Some(action) = self.collect_failed_exchange_children(transaction)? {
-            return Ok(action);
-        }
+        admission.events.extend(self.retire_foreground_observations(&transaction.state.interaction.record().id)?);
         // Restoration deletes the exchange as if the provider never saw its prompt. A collection
         // that failed proves nothing about what the provider consumed, so the exchange stays.
         let restores_prompt = super::cancellation::restores_prompt(transaction)
@@ -1465,81 +1427,6 @@ impl HarnessBroker {
             }
         }
         self.prepare_foreground_failure_publication(admission)
-    }
-
-    /// Interrupt and await this failed exchange's unfinished children before its checkpoint.
-    ///
-    /// Returns the action that keeps failure settlement waiting, or `None` once no child of the
-    /// exchange remains unfinished or collection was abandoned. The interrupt reuses the
-    /// foreground child-interrupt job, which persists cancelled queued tasks and flags running
-    /// children; each running child then reports its own completion, which this owner services
-    /// while `failure_child_collection` keeps child commands waking it.
-    fn collect_failed_exchange_children(
-        &mut self,
-        transaction: &mut ForegroundTransaction,
-    ) -> Result<Option<ForegroundAction>> {
-        let parent_exchange_id = transaction.state.interaction.record().id.clone();
-        let unfinished = if transaction.state.interaction.record().is_finished() {
-            Vec::new()
-        } else {
-            self.agent_coordinator
-                .unfinished_task_agents(&parent_exchange_id)
-        };
-        let failure = transaction
-            .failure
-            .as_mut()
-            .expect("child collection runs only during failure settlement");
-        if unfinished.is_empty()
-            || matches!(failure.child_collection, FailureChildCollection::Abandoned)
-        {
-            transaction.failure_child_collection = false;
-            return Ok(None);
-        }
-        if let FailureChildCollection::Requested(receiver) = &mut failure.child_collection {
-            let error = match receiver.try_recv() {
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) | Ok(Ok(_)) => {
-                    return Ok(Some(ForegroundAction::Wait));
-                }
-                Ok(Err(error)) => error,
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    crate::error::HarnessError::Rejected(
-                        "child interrupt ended without reporting".to_owned(),
-                    )
-                }
-            };
-            failure
-                .secondary
-                .push(error.context("collect failed exchange children"));
-            failure.child_collection = FailureChildCollection::Abandoned;
-            transaction.failure_child_collection = false;
-            return Ok(None);
-        }
-        let (response, receiver) = tokio::sync::oneshot::channel();
-        failure.child_collection = FailureChildCollection::Requested(receiver);
-        transaction.failure_child_collection = true;
-        let request = OwnedAgentRequest {
-            request: crate::agent::AgentRequest {
-                selection: None,
-                operation_id: format!("{parent_exchange_id}:failure-collect-children"),
-                source: crate::agent::AgentSource::User,
-                operation: crate::agent::AgentOperation::InterruptAll,
-            },
-            authority: None,
-            target: None,
-            response,
-            parent_id: parent_exchange_id,
-            task_admission: None,
-        };
-        let action = self.prepare_foreground_agent_interrupt(
-            unfinished,
-            request,
-            AgentReply::Interrupting { target: None },
-        )?;
-        transaction.agent_command_active = matches!(
-            &action,
-            ForegroundAction::Effect(ForegroundJob::AgentInterrupt { .. })
-        );
-        Ok(Some(action))
     }
 
     /// Apply collection or cancellation proof only to the failed exchange that owns the baseline.
@@ -2033,14 +1920,9 @@ impl HarnessBroker {
             self.event_sink = None;
         }
         // Positive owner collection makes admission cancellation, and the output-free
-        // retraction it authorized, a settled result. An elapsed tool deadline is settled by the
-        // failure cleanup's own scoped collection. Sending any of them through fatal recovery
+        // retraction it authorized, a settled result. Sending either through fatal recovery
         // would fence an already-quiescent session, so queued input could never dispatch again.
-        let tool_timeout = matches!(
-            failure.original.kind(),
-            crate::error::HarnessError::ToolTimeout(_)
-        );
-        if (admission.owner_collection_complete() || tool_timeout)
+        if admission.owner_collection_complete()
             && failure.cleanup.is_none()
             && failure.secondary.is_empty()
         {
@@ -2067,12 +1949,6 @@ impl HarnessBroker {
                     } else {
                         "turn_cancelled"
                     },
-                    failure.original.to_string(),
-                ))
-            } else if tool_timeout {
-                Some(Response::failure(
-                    admission.request.id,
-                    crate::broker::request_failure_code(&failure.original),
                     failure.original.to_string(),
                 ))
             } else {

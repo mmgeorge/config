@@ -13,7 +13,7 @@ impl RpcRequest for StopSession {
     type Response = StoppedSession;
 }
 
-/// Force collection of only the addressed session and its managed children.
+/// Force collection of only the addressed session.
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct TerminateSession {}
 
@@ -93,8 +93,6 @@ pub struct SessionSnapshot {
     pub runtime_epoch: String,
     /// Access choices before applying provider limits.
     pub access_preference: crate::session::AccessPolicy,
-    /// Concurrent child capacity inherited from settings.
-    pub subagent_limit: usize,
     /// Initial visibility of transcript gutter guides.
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Defines the lifecycle of a persistent provider-backed agent identity.
+/// Lifecycle recorded with a saved agent identity.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
@@ -11,14 +11,7 @@ pub enum AgentState {
     Closed,
 }
 
-impl AgentState {
-    /// Return whether the identity can own another exchange.
-    pub fn is_open(self) -> bool {
-        matches!(self, Self::Starting | Self::Ready)
-    }
-}
-
-/// Stores one reusable provider-backed agent identity and lifecycle.
+/// A primary timeline identity or a historical managed assignment.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Agent {
     pub id: String,
@@ -28,13 +21,13 @@ pub struct Agent {
     pub nickname: Option<String>,
     /// Retains the unique generic task name independently of native provider roles.
     pub task_name: String,
-    /// Resolves stable tool targets inside this root session.
+    /// Original path displayed in saved sessions.
     pub task_path: String,
     /// Distinguishes model delegation from manual admission and root ownership.
     pub source: super::AgentSource,
-    /// Retains independent child tuning and the effective access policy.
+    /// Preserves the model and access policy recorded at assignment.
     pub selection: Option<super::AgentSelection>,
-    /// Preserves informational messages across interruption and process restart.
+    /// Messages recorded with the assignment.
     #[serde(default)]
     pub inbox: Vec<super::AgentMessage>,
     pub state: AgentState,
@@ -62,7 +55,7 @@ impl Agent {
         }
     }
 
-    /// Create one pending run before the provider reports its child thread.
+    /// Construct an incomplete historical run with no provider thread.
     pub fn pending(session_id: &str, definition: &str, _task: &str, now_ms: i64) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),

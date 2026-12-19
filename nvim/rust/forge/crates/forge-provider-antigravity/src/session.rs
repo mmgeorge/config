@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use forge_provider_api::lifecycle::ObservationFailure;
 use forge_provider_api::permissions::{PermissionResponse, ScopedPermissions};
 use forge_provider_api::*;
+use forge_provider_runtime::agent::ObservedAgent;
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,6 +61,7 @@ pub struct AcpSessionState {
     started_tool: Mutex<HashSet<(String, String)>>,
     compaction: Mutex<HashMap<String, Compaction>>,
     root_turn: RwLock<Option<RootTurn>>,
+    children: OnceLock<Mutex<ChildSessions>>,
     message: Mutex<HashMap<TurnAddress, Vec<AcpMessage>>>,
     usage_owner: Mutex<HashMap<UsageReportId, TurnAddress>>,
     unsupported_updates: Mutex<HashSet<String>>,
@@ -124,6 +126,14 @@ struct ActiveTurn {
 struct RootTurn {
     session_id: String,
     address: TurnAddress,
+}
+
+/// Keep each child on its originating publisher, even after the next root prompt starts.
+struct ChildSessions {
+    profile: std::path::PathBuf,
+    announced: HashSet<String>,
+    active: HashMap<String, ObservedAgent>,
+    logs: HashMap<String, std::path::PathBuf>,
 }
 
 struct ActiveOperation {
@@ -223,6 +233,7 @@ impl AcpSessionState {
             started_tool: Mutex::new(HashSet::new()),
             compaction: Mutex::new(HashMap::new()),
             root_turn: RwLock::new(None),
+            children: OnceLock::new(),
             message: Mutex::new(HashMap::new()),
             usage_owner: Mutex::new(HashMap::new()),
             unsupported_updates: Mutex::new(HashSet::new()),
@@ -245,22 +256,7 @@ impl AcpSessionState {
         *self.retained.write().await = None;
         *self.output.lock().await = forge_provider_api::completion::ProviderCompletion::default();
         self.compaction.lock().await.clear();
-        self.tool
-            .lock()
-            .await
-            .retain(|(session, _), _| session != session_id);
-        self.tool_owner
-            .lock()
-            .await
-            .retain(|(session, _), _| session != session_id);
-        self.admitted_tool
-            .lock()
-            .await
-            .retain(|(session, _), _| session != session_id);
-        self.started_tool
-            .lock()
-            .await
-            .retain(|(session, _)| session != session_id);
+        self.forget_tools(session_id).await;
         *self.root_turn.write().await = Some(RootTurn {
             session_id: session_id.to_owned(),
             address: TurnAddress {
@@ -397,6 +393,18 @@ impl AcpSessionState {
         };
         if starts_root {
             self.observe_native_start(now_ms()).await?;
+        }
+        if let AdapterActivity::Item { thread_id, turn_id, .. } = &event
+            && root.as_ref().is_none_or(|root| &root.thread_id != thread_id)
+            && let Some(children) = self.children.get()
+        {
+            let writer = children.lock().await.active.values().find(|child| {
+                &child.address().thread_id == thread_id && &child.address().turn_id == turn_id
+            }).map(|child| child.writer().clone());
+            if let Some(writer) = writer {
+                writer.send_wait(event).await?;
+                return Ok(());
+            }
         }
         let sink = self
             .publication_sink()
@@ -610,13 +618,25 @@ impl AcpSessionState {
             .is_some_and(|root| root.session_id == session_id)
     }
 
+    /// Admit observations only for an opted-in, negotiated interactive binding.
+    pub(super) fn enable_child_observation(&self, profile: &std::path::Path) {
+        self.children.get_or_init(|| Mutex::new(ChildSessions {
+            profile: profile.to_owned(),
+            announced: HashSet::new(),
+            active: HashMap::new(),
+            logs: HashMap::new(),
+        }));
+    }
+
+    /// Look up an observed turn without granting its session root authorization.
     pub async fn address(&self, session_id: &str) -> Option<TurnAddress> {
-        self.root_turn
-            .read()
-            .await
-            .as_ref()
-            .filter(|root| root.session_id == session_id)
-            .map(|root| root.address.clone())
+        if let Some(root) = self.root_turn.read().await.as_ref()
+            && root.session_id == session_id
+        {
+            return Some(root.address.clone());
+        }
+        self.children.get()?.lock().await.active.get(session_id)
+            .map(|child| child.address().clone())
     }
 
     async fn root_address(&self) -> Option<TurnAddress> {
@@ -1013,7 +1033,7 @@ impl AcpSessionState {
     async fn authorize(
         &self,
         request: wire::Permission,
-    ) -> Result<agent_client_protocol::schema::v1::RequestPermissionResponse> {
+    ) -> Result<agent_client_protocol::v1::schema::RequestPermissionResponse> {
         if !self.is_admitting() {
             return Ok(permission_reply(None));
         }
@@ -1185,13 +1205,13 @@ impl AcpSessionState {
         {
             return Ok(false);
         }
-        if !self.is_root(session_id).await
-            || matches!(
-                kind,
-                UpdateKind::SubagentSpawned | UpdateKind::SubagentStateUpdate
-            )
-        {
-            return Ok(false);
+        if !self.is_root(session_id).await {
+            return Ok(matches!(kind, UpdateKind::AgentMessageChunk | UpdateKind::AgentThoughtChunk
+                | UpdateKind::ToolCall | UpdateKind::ToolCallUpdate)
+                && self.address(session_id).await.is_some());
+        }
+        if matches!(kind, UpdateKind::SubagentSpawned | UpdateKind::SubagentStateUpdate) {
+            return Ok(self.children.get().is_some());
         }
         let starts_unowned_work = self.active.read().await.is_none()
             && matches!(
@@ -1218,9 +1238,108 @@ impl AcpSessionState {
         Ok(true)
     }
 
+    /// Drop tool payloads after settlement while retaining IDs that reject replays.
+    async fn forget_tools(&self, session_id: &str) {
+        self.tool.lock().await.retain(|(session, _), _| session != session_id);
+        self.tool_owner.lock().await.retain(|(session, _), _| session != session_id);
+        self.admitted_tool.lock().await.retain(|(session, _), _| session != session_id);
+        self.started_tool.lock().await.retain(|(session, _)| session != session_id);
+    }
+
+    /// Attach a newly announced session to the prompt that received the parent frame.
+    async fn start_child(&self, id: &str) -> Result<()> {
+        let Some(children) = self.children.get() else { return Ok(()) };
+        if id.trim().is_empty() || self.is_root(id).await {
+            return Ok(());
+        }
+        let Some(sink) = self.active.read().await.as_ref().map(|active| active.sink.clone()) else {
+            return Ok(());
+        };
+        let profile = {
+            let mut sessions = children.lock().await;
+            if !sessions.announced.insert(id.to_owned()) {
+                return Ok(());
+            }
+            sessions.profile.clone()
+        };
+        let log = wire::transcript::new_child_log(&profile, id).await;
+        let started = now_ms();
+        self.observe_native_start(started).await?;
+        let agent = ObservedAgent::start(
+            &sink,
+            sink.invocation_scope()?,
+            AgentId::new(uuid::Uuid::new_v4().to_string())
+                .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?,
+            AgentDescription {
+                model: None,
+                reasoning_effort: None,
+                parent_agent_id: None,
+                delegation: None,
+                thread_id: None,
+                definition: None,
+                nickname: None,
+                task: None,
+            },
+            started,
+        ).await?;
+        let mut sessions = children.lock().await;
+        if let Some(log) = log {
+            sessions.logs.insert(id.to_owned(), log);
+        }
+        sessions.active.insert(id.to_owned(), agent);
+        Ok(())
+    }
+
+    /// Finish only the announced child, never infer completion from the parent's reply.
+    async fn finish_child(&self, child: wire::ChildSession<'_>) -> Result<()> {
+        use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+        let outcome = match child.state {
+            Some("completed") => TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal },
+            Some("failed") => TurnOutcome::uncertain_failure(),
+            Some("cancelled") => TurnOutcome::Interrupted,
+            _ => return Ok(()),
+        };
+        let Some(children) = self.children.get() else { return Ok(()) };
+        let id = child.subagent_session_id;
+        let Some(address) = children.lock().await.active.get(id).map(|agent| agent.address().clone())
+        else {
+            return Ok(());
+        };
+        let log = children.lock().await.logs.remove(id);
+        let has_reply = self.message.lock().await.get(&address).is_some_and(|messages| {
+            messages.iter().any(|message| {
+                matches!(message.role, None | Some(AcpMessageRole::Response))
+            })
+        });
+        if !has_reply && matches!(outcome, TurnOutcome::Completed { .. })
+            && let Some(log) = log
+            && let Some(answer) = wire::transcript::child_answer(log).await
+        {
+            // The log may still end at commentary seen before the last tool.
+            let repeated = self.message.lock().await.get(&address).is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message.role == Some(AcpMessageRole::Commentary) && message.text == answer
+                })
+            });
+            if !repeated {
+                self.message_chunk(id, Some(AcpMessageRole::Response), None, &answer).await?;
+            }
+        }
+        self.finish_messages(&address, outcome, None).await?;
+        self.finish_tools(&address).await?;
+        let Some(agent) = children.lock().await.active.remove(id) else { return Ok(()) };
+        self.forget_tools(id).await;
+        let now = now_ms();
+        let result = TurnResult::new(outcome, now, None, Vec::new(), Vec::new(), None)
+            .map_err(|source| provider_failure(ProviderFailureKind::Protocol).with_source(source))?;
+        agent.collected(result, now).await
+    }
+
     async fn apply_update(&self, session_id: &str, update: wire::SessionUpdate<'_>) -> Result<()> {
         use wire::SessionUpdate;
         match update {
+            SessionUpdate::Spawned(child) => self.start_child(child.subagent_session_id).await?,
+            SessionUpdate::ChildState(child) => self.finish_child(child).await?,
             SessionUpdate::AvailableCommands => self.publish_capabilities().await,
             SessionUpdate::Configuration(catalog) => {
                 self.update_options(catalog.config_options).await
@@ -1502,7 +1621,8 @@ impl AcpSessionState {
             ))
             .await?;
         }
-        if starts_execution || matches!(status, ToolStatus::Succeeded | ToolStatus::Failed) {
+        let root_tool = self.is_root(session_id).await;
+        if root_tool && (starts_execution || matches!(status, ToolStatus::Succeeded | ToolStatus::Failed)) {
             self.output.lock().await.evidence.tool_called = true;
         }
         if patch.output_changed && patch.previous_output != output {
@@ -1522,7 +1642,7 @@ impl AcpSessionState {
             ))
             .await?;
         }
-        if status == ToolStatus::Succeeded && !changes.is_empty() {
+        if root_tool && status == ToolStatus::Succeeded && !changes.is_empty() {
             self.output.lock().await.evidence.workspace_changed = true;
         }
         if patch.changes_changed && (patch.had_diff || !changes.is_empty()) {
@@ -1814,7 +1934,7 @@ impl AcpHandler for AcpSessionState {
     async fn request(
         &self,
         request: wire::ClientRequest,
-    ) -> Result<agent_client_protocol::schema::v1::RequestPermissionResponse, AcpConnectionError>
+    ) -> Result<agent_client_protocol::v1::schema::RequestPermissionResponse, AcpConnectionError>
     {
         let response = match request {
             wire::ClientRequest::Permission(request) => self.authorize(*request).await,

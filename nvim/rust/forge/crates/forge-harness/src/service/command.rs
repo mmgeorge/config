@@ -55,7 +55,6 @@ pub(super) struct CompletedCommand<'a> {
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum CommandReplyBody<'a> {
-    Agent(Box<owner_commands::AgentReply>),
     Rollback(RollbackPreview<'a>),
     Restored(crate::protocol::rollback::RestoreResult),
     Receipt(CommandReceipt<'a>),
@@ -165,9 +164,6 @@ impl SessionController {
             })
         };
         let response = match &result.outcome {
-            CommandOutcome::Agent(outcome) => {
-                CommandReplyBody::Agent(Box::new(owner_commands::agent_response(outcome)))
-            }
             CommandOutcome::Rollback(RollbackOutcome::Prepared {
                 token,
                 files,
@@ -253,7 +249,6 @@ impl SessionController {
                 }
                 Command::Task(_)
                 | Command::ContinueWorkflow(_)
-                | Command::Agent(_)
                 | Command::Rollback(_)
                 | Command::ConfigureSession(_)
                 | Command::CompactContext(_)

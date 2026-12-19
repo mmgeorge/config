@@ -255,7 +255,7 @@ pub fn host_remove(root: &Path, name: &str) -> Result<()> {
 }
 
 /// Write a preference within the caller's transaction when supplied.
-fn host_set_on<Value: serde::Serialize>(
+pub fn host_set_on<Value: serde::Serialize>(
     connection: &Connection,
     name: &str,
     value: &Value,

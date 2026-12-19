@@ -62,6 +62,9 @@ pub use registration::REGISTRATION;
 mod process;
 mod profile;
 mod provider;
+
+/// The foreground Agent tool accepts family aliases rather than versioned model IDs.
+const AGENT_MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable"];
 mod recovery;
 mod session;
 mod tools;

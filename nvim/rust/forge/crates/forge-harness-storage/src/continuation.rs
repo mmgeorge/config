@@ -1,9 +1,8 @@
-//! Read continuation and child history from visible entity rows in a single snapshot.
+//! Read continuation history from visible entity rows in a single snapshot.
 use crate::Result;
 use crate::{
     activity::TextKind,
     artifact::record::ArtifactId,
-    fork_lineage,
     state_code::{OpeningKind, StateCode},
 };
 use forge_provider_api::forge::{HandoffEntry, HandoffExchange, HandoffOpening};
@@ -56,64 +55,6 @@ type ChildRow = (
     String,
     Option<String>,
 );
-
-/// Pin the original source and the complete list of exchanges visible to a child.
-pub struct ChildHistory {
-    pub source: ContinuationSource,
-    pub history: Vec<(String, i64)>,
-    pub through_session_id: String,
-    pub through_exchange_id: i64,
-}
-
-pub fn child_history(
-    connection: &Connection,
-    session_id: &str,
-    assigning_exchange: &str,
-) -> Result<Option<ChildHistory>> {
-    let mut source = connection.query_row(
-        "SELECT name, provider FROM session WHERE id = ?1 AND deleted = 0",
-        [session_id],
-        |row| {
-            Ok(ContinuationSource {
-                source_session_id: session_id.to_owned(),
-                source_name: row.get(0)?,
-                from_provider: row.get(1)?,
-                from_model: String::new(),
-            })
-        },
-    )?;
-    let mut history = fork_lineage::inherited_exchanges(connection, session_id)?;
-    let mut local = connection.prepare_cached(
-        "SELECT id FROM exchange WHERE session_id = ?1 AND id <> ?2
-         AND assigning_exchange_id IS NULL AND closed_at_ms IS NOT NULL
-         AND history_disposition = 0 AND retracted_at_ms IS NULL ORDER BY opened_at_ms, id",
-    )?;
-    for id in local.query_map(params![session_id, assigning_exchange], |row| row.get(0))? {
-        history.push((session_id.to_owned(), id?));
-    }
-    let Some((through_session_id, through_exchange_id)) = history.last().cloned() else {
-        return Ok(None);
-    };
-    let mut model = connection.prepare_cached(
-        "SELECT model_id FROM turn WHERE exchange_id = ?1 AND provider = ?2
-         AND model_id IS NOT NULL ORDER BY requested_at_ms DESC, id DESC LIMIT 1",
-    )?;
-    for (_, exchange_id) in history.iter().rev() {
-        if let Some(name) = model
-            .query_row(params![exchange_id, source.from_provider], |row| row.get(0))
-            .optional()?
-        {
-            source.from_model = name;
-            break;
-        }
-    }
-    Ok(Some(ChildHistory {
-        source,
-        history,
-        through_session_id,
-        through_exchange_id,
-    }))
-}
 
 /// Read the source of a fork whose provider differs from its parent's.
 ///

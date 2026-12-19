@@ -338,7 +338,7 @@ impl ShutdownRetirement {
         self.registry.retire_for_shutdown(&self.owner).await?;
         self.inbox
             .close_collected(crate::provider::session_execution::OwnerCloseReason::Shutdown);
-        self.inbox.retire_background().await?;
+        self.inbox.retire()?;
         Ok(())
     }
 }

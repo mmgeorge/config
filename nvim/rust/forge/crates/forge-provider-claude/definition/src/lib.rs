@@ -14,6 +14,95 @@ use forge_provider_api::{
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
 };
 
+/// Describe this transport's observable limits without starting a provider.
+pub fn capability_report(
+    manifest: forge_provider_api::CapabilityManifest,
+    binding: Option<&forge_provider_api::BindingId>,
+    native_agents: bool,
+) -> forge_provider_api::CapabilityManifest {
+    use forge_provider_api::capability::{
+        Capability, CapabilityId as Id, CapabilityMethod as Method,
+        CapabilityRestriction as Restriction, UnavailableReason as Reason,
+    };
+    manifest.report(
+        binding,
+        "Stream JSON",
+        [
+            Capability::forge(
+                Id::MainToolIsolation,
+                "Forge checks the linked Agent tool use and rejects Main-only tools during discovery or dispatch.",
+            ),
+            if native_agents {
+                Capability::limited(
+                    Id::NativeSpawn,
+                    Method::Native,
+                    Restriction::RoleMetadata,
+                    "Foreground Agent calls only. Main can run checks while children work. Role restrictions still apply.",
+                )
+            } else {
+                Capability::unavailable(
+                    Id::NativeSpawn,
+                    Reason::Disabled,
+                    "Enable agents in an interactive session to allow foreground Agent calls.",
+                )
+            },
+            Capability::limited(
+                Id::AgentCatalog,
+                Method::Native,
+                Restriction::RoleMetadata,
+                "Claude reports role metadata during initialization. A listed role may still be denied.",
+            ),
+            Capability::limited(
+                Id::AgentEnablement,
+                Method::Forge,
+                Restriction::RoleMetadata,
+                "Forge denies disabled names in Claude's Agent hook. Enabling a name removes that restriction without overriding Claude's own denials.",
+            ),
+            Capability::limited(
+                Id::AgentModel,
+                Method::Forge,
+                Restriction::RoleMetadata,
+                "Forge sets the model family on a named foreground Agent call. Claude loads the original role, permissions and hooks. Forks inherit the parent model.",
+            ),
+            Capability::limited(
+                Id::AgentEffort,
+                Method::Forge,
+                Restriction::RoleMetadata,
+                "Forge supplies the default effort on foreground Agent calls. An explicit effort on the invocation takes precedence. Forks inherit the parent's effort.",
+            ),
+            Capability::limited(
+                Id::ChildToolInheritance,
+                Method::Native,
+                Restriction::RoleMetadata,
+                "Interactive foreground agents inherit SDK tools subject to each native role's permissions.",
+            ),
+            Capability::limited(
+                Id::ChildCallerIdentity,
+                Method::EventCorrelation,
+                Restriction::PermissionCallbacksOnly,
+                "Forge rejects calls without a matching live tool-use ID and verified agent link.",
+            ),
+            Capability::limited(
+                Id::ChildApproval,
+                Method::EventCorrelation,
+                Restriction::PermissionCallbacksOnly,
+                "Only forwarded requests reach Forge. Claude may apply its own role restrictions locally.",
+            ),
+            Capability::limited(
+                Id::ChildActivity,
+                Method::EventCorrelation,
+                Restriction::RoleMetadata,
+                "Forge links forwarded assistant blocks and tool results to foreground agents.",
+            ),
+            Capability::unavailable(
+                Id::ChildReplay,
+                Reason::Unverified,
+                "Forge can fill a missing reply from a completed Agent result linked to one foreground child. Claude does not supply a verified transcript link for reopening the child later.",
+            ),
+        ],
+    )
+}
+
 /// Bind this adapter's declaration to the factory supplied by the caller.
 pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
     ProviderDefinition {
@@ -69,6 +158,7 @@ fn capability() -> ProviderCapability {
             isolated_generation: true,
             tracked_submission: true,
             native_agent_suppression: true,
+            native_delegation: true,
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
             native_resources: true,

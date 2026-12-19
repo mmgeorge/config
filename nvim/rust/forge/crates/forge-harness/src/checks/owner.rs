@@ -31,7 +31,6 @@ pub(crate) struct ToolCheckRequest {
     pub(crate) run: PreparedCheckRun,
     pub(crate) sink: Option<SessionUpdateSink>,
     pub(crate) cancelled: tokio::sync::watch::Receiver<bool>,
-    pub(crate) launch_hold: crate::agent::AgentLaunchHold,
     pub(crate) reply: oneshot::Sender<Result<ToolCheckAdmission, CheckOwnerFailure>>,
 }
 
@@ -122,7 +121,6 @@ impl CheckOwnerSender {
         run: PreparedCheckRun,
         sink: Option<SessionUpdateSink>,
         cancelled: tokio::sync::watch::Receiver<bool>,
-        launch_hold: crate::agent::AgentLaunchHold,
     ) -> Result<ToolCheckAdmission, CheckOwnerFailure> {
         let (reply, receiver) = oneshot::channel();
         self.send(CheckOwnerEvent::StartTool(Box::new(ToolCheckRequest {
@@ -133,7 +131,6 @@ impl CheckOwnerSender {
             run,
             sink,
             cancelled,
-            launch_hold,
             reply,
         })))
         .await?;
@@ -254,7 +251,6 @@ struct QueuedToolCheck {
     run: PreparedCheckRun,
     sink: Option<SessionUpdateSink>,
     cancelled: tokio::sync::watch::Receiver<bool>,
-    launch_hold: crate::agent::AgentLaunchHold,
 }
 
 /// Report actual process collection with its original invocation identity.
@@ -367,7 +363,6 @@ impl CheckOwnerRuns {
             sink,
             cancelled,
             reply,
-            launch_hold,
         } = request;
         let key = (scope.clone(), call_id.clone());
         let target = std::path::Path::new(&run.workspace);
@@ -486,7 +481,6 @@ impl CheckOwnerRuns {
             run,
             sink,
             cancelled,
-            launch_hold,
         });
         let _ = reply.send(Ok(admission));
         Ok(())
@@ -518,7 +512,6 @@ impl CheckOwnerRuns {
                 run,
                 sink,
                 cancelled: invocation_cancelled,
-                launch_hold,
             } = self
                 .queued
                 .remove(index)
@@ -547,7 +540,6 @@ impl CheckOwnerRuns {
                         .and_then(|result| result.map(|_| ()).map_err(CheckOwnerFailure::Worker)),
                     Err(settled) => settled,
                 };
-                drop(launch_hold);
                 CheckOwnerCompletion {
                     scope,
                     run_id,
@@ -719,7 +711,6 @@ mod tests {
                     run,
                     sink: None,
                     cancelled: tokio::sync::watch::channel(false).1,
-                    launch_hold: broker.agent_coordinator().hold_launches()?,
                     reply,
                 })),
                 response,

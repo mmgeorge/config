@@ -42,7 +42,7 @@ struct ActivityOwnership {
     resolution_changed: std::sync::Arc<tokio::sync::Notify>,
     pending_models:
         std::collections::HashMap<(crate::ThreadId, crate::TurnId), Vec<crate::ResolvedModel>>,
-    items: std::collections::HashMap<crate::ItemId, ItemOwner>,
+    items: std::collections::HashMap<(crate::ThreadId, crate::TurnId, crate::ItemId), ItemOwner>,
     identical_replays: u64,
 }
 
@@ -72,8 +72,6 @@ enum ObservationAdmission {
 /// serialized bodies, so tool output and message text are not held for the binding's life.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ItemOwner {
-    thread_id: crate::ThreadId,
-    turn_id: crate::TurnId,
     kind: ItemKind,
     initial: ContentFingerprint,
     completion: Option<ContentFingerprint>,
@@ -909,6 +907,8 @@ impl ProviderEventSink {
             let key = (thread_id.clone(), turn_id.clone());
             let turn_completed =
                 ownership.completed_turns.contains(&key) || ownership.ended_turns.contains(&key);
+            // A provider may restart its item sequence for each native turn.
+            let address = (key.0, key.1, item_id.clone());
             match event {
                 crate::ItemEvent::Started(start) => {
                     let kind = match start {
@@ -922,10 +922,8 @@ impl ProviderEventSink {
                     let initial = ContentFingerprint::of(
                         &serde_json::to_vec(start).map_err(EventDeliveryError::transport)?,
                     );
-                    if let Some(previous) = ownership.items.get(item_id) {
-                        if previous.thread_id != *thread_id
-                            || previous.turn_id != *turn_id
-                            || previous.kind != kind
+                    if let Some(previous) = ownership.items.get(&address) {
+                        if previous.kind != kind
                             || previous.initial != initial
                         {
                             return Err(invalid());
@@ -936,10 +934,8 @@ impl ProviderEventSink {
                             return Err(retired());
                         }
                         ownership.items.insert(
-                            item_id.clone(),
+                            address,
                             ItemOwner {
-                                thread_id: thread_id.clone(),
-                                turn_id: turn_id.clone(),
                                 kind,
                                 initial,
                                 completion: None,
@@ -960,10 +956,8 @@ impl ProviderEventSink {
                     }
                 }
                 crate::ItemEvent::Message { event } => {
-                    let owner = ownership.items.get_mut(item_id).ok_or_else(invalid)?;
-                    if owner.thread_id != *thread_id
-                        || owner.turn_id != *turn_id
-                        || !matches!(
+                    let owner = ownership.items.get_mut(&address).ok_or_else(invalid)?;
+                    if !matches!(
                             owner.kind,
                             ItemKind::UserMessage | ItemKind::AgentMessage | ItemKind::Reasoning
                         )
@@ -1000,10 +994,8 @@ impl ProviderEventSink {
                     }
                 }
                 crate::ItemEvent::Tool { event } => {
-                    let owner = ownership.items.get_mut(item_id).ok_or_else(invalid)?;
-                    if owner.thread_id != *thread_id
-                        || owner.turn_id != *turn_id
-                        || !matches!(
+                    let owner = ownership.items.get_mut(&address).ok_or_else(invalid)?;
+                    if !matches!(
                             owner.kind,
                             ItemKind::CommandExecution | ItemKind::FileChange | ItemKind::ToolCall
                         )
@@ -1037,10 +1029,8 @@ impl ProviderEventSink {
                     }
                 }
                 crate::ItemEvent::Completed(completion) => {
-                    let owner = ownership.items.get_mut(item_id).ok_or_else(invalid)?;
-                    if owner.thread_id != *thread_id || owner.turn_id != *turn_id {
-                        return Err(invalid());
-                    }
+                    let owner = ownership.items.get_mut(&address).ok_or_else(invalid)?;
+
                     let kind = match completion {
                         crate::ItemCompletion::UserMessage(_) => ItemKind::UserMessage,
                         crate::ItemCompletion::AgentMessage(_) => ItemKind::AgentMessage,

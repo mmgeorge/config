@@ -80,7 +80,6 @@ pub enum HarnessError {
     SessionNotFound(#[from] crate::broker::SessionNotFound),
     TurnRetracted(#[from] crate::broker::TurnRetracted),
     CompactionEvidenceError(#[from] crate::broker::compaction::CompactionEvidenceError),
-    ToolTimeout(#[source] Box<crate::provider::tool_timeout::ToolTimeout>),
     SessionOwnerUnavailable(#[from] crate::session::SessionOwnerUnavailable),
     ExistingCompactionOwner(#[from] crate::storage::ExistingCompactionOwner),
     ProviderLifecycleFailure(
@@ -185,7 +184,6 @@ impl std::fmt::Display for HarnessError {
             Self::SessionNotFound(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::TurnRetracted(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::CompactionEvidenceError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::ToolTimeout(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::SessionOwnerUnavailable(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ExistingCompactionOwner(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ProviderLifecycleFailure(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -484,11 +482,6 @@ impl From<crate::broker::ForegroundFailureContext> for HarnessError {
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = HarnessError> = std::result::Result<T, E>;
 
-impl From<crate::provider::tool_timeout::ToolTimeout> for HarnessError {
-    fn from(error: crate::provider::tool_timeout::ToolTimeout) -> Self {
-        Self::ToolTimeout(Box::new(error))
-    }
-}
 
 impl From<String> for HarnessError {
     fn from(message: String) -> Self {

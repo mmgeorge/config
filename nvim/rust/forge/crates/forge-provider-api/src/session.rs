@@ -265,6 +265,9 @@ pub struct ModelSelection {
 /// Snapshot the model and permission configuration for one admitted invocation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvocationConfiguration {
+    /// Explicit choices sampled at admission. Adapters that configure roles at
+    /// startup continue using the binding's resource selection instead.
+    pub agent_overrides: std::collections::BTreeMap<String, AgentOverride>,
     /// Complete effective model controls for this invocation only.
     pub model: ModelSelection,
     /// Filesystem and sandbox authority captured for this invocation.
@@ -333,6 +336,11 @@ impl SessionHistory {
 /// Native resources inherit provider defaults until the user overrides a specific entry.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResourceOverrides {
+    /// Request native delegation only on an eligible interactive binding.
+    /// Unsupported modes keep delegation disabled.
+    pub native_agents: bool,
+    /// Explicit per-definition preferences keyed by native agent name.
+    pub agent_overrides: std::collections::BTreeMap<String, AgentOverride>,
     /// Explicit choices keyed by native skill name.
     pub skill_overrides: std::collections::BTreeMap<String, bool>,
     /// Explicit choices keyed by native MCP server name.
@@ -343,6 +351,15 @@ pub struct ResourceOverrides {
     pub mcp: Vec<McpLaunch>,
     /// Canonical source paths excluded by the user's Copilot workspace preferences.
     pub copilot_instruction_exclusions: std::collections::BTreeSet<String>,
+}
+
+/// Values supplied by the user for an unambiguous provider definition.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AgentOverride {
+    pub source: Option<std::path::PathBuf>,
+    pub enabled: Option<bool>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// Keep host-owned temporary resources alive for the binding or invocation which received the lease.

@@ -126,8 +126,8 @@ enum FileOperation {
 /// Encode a one-time choice or cancel without granting authority.
 pub(crate) fn permission_reply(
     selection: Option<&str>,
-) -> agent_client_protocol::schema::v1::RequestPermissionResponse {
-    use agent_client_protocol::schema::v1::{
+) -> agent_client_protocol::v1::schema::RequestPermissionResponse {
+    use agent_client_protocol::v1::schema::{
         RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
     };
     let outcome = match selection {

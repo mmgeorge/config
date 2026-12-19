@@ -12,7 +12,7 @@ When a reply arrives, the editor checks whether it still belongs to the current 
 
 The [editor](../../../lua/forge/init.lua) connects to the [host](../../../rust/forge/src/main.rs) through a typed protocol. Feature services in the [Rust workspace](../../../rust/forge/Cargo.toml) own their state and publish documents. The editor turns those documents into buffer text, highlights, folds and navigation targets.
 
-Harness coordinates conversations, permissions and tools. Provider adapters translate native events into the shared session model. Tree-sitter supplies syntax for captured source, while Neovim's language servers answer semantic questions about a live project.
+Harness coordinates conversations, permissions and tools. Providers own native delegation. Harness links child observations to the parent exchange and reports [main-only tool isolation](child-agents.md#provider-boundaries) separately from spawning. Tree-sitter supplies syntax for captured source, while Neovim's language servers answer semantic questions about a live project.
 
 ## Subsystem documents
 
@@ -27,10 +27,10 @@ Each chapter follows one part of this flow.
 | [Host and protocol](host-and-protocol.md) | Executable ownership, transport, admission, cancellation, and worker shutdown |
 | [Harness](harness.md) | Sessions, exchanges, input delivery, tasks, recovery, and compaction |
 | [Permissions](permissions.md) | Access scopes, approval modes, saved rules, and shell command analysis |
-| [Child agents](child-agents.md) | Delegated conversations, native agent definitions, and session inspection tools |
+| [Child agents](child-agents.md) | Native execution, provider limits, observation, and historical assignments |
 | [Timeline](timeline.md) | Transcript publication, paging, check results, status, and metrics |
 | [Providers](providers.md) | Provider adapters, capabilities, normalized activity, and cancellation |
-| [Provider configuration](provider-configuration.md) | Settings, MCP servers, skills, and models |
+| [Provider configuration](provider-configuration.md) | Settings, role preferences, MCP servers, skills, and models |
 | [Planning](planning.md) | Plan documents, control tools, validation, acceptance, and conformance |
 | [Plan review](plan-review.md) | Review document, navigation, edits, annotations, and decisions |
 | [Project checks](project-checks.md) | Check definitions, selection, execution, evidence, and repair |

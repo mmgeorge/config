@@ -8,7 +8,7 @@ use forge_provider_api::lifecycle::ObservationFailure;
 use forge_provider_api::{
     AdapterActivityWriter, ProviderError, ProviderFailureKind, ProviderOperation,
 };
-use github_copilot_sdk::SessionEvent;
+use copilot_sdk::SessionEvent;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -108,7 +108,7 @@ impl SessionIntake {
                                 if let IntakeState::Unbound(pending) = &mut state {
                                     let mut retained = VecDeque::new();
                                     while let Some(event) = pending.pop_front() {
-                                        if event.event_type == "session.error" && event.agent_id.is_none() {
+                                        if event.event_type == "session.error" && !crate::events::decoder::child_event(&event) {
                                             publish_session_error(&writer, &mut session_errors, &event).await?;
                                         } else { retained.push_back(event); }
                                     }
@@ -152,15 +152,13 @@ impl SessionIntake {
                                     )
                                 })
                             })?;
-                            if event.agent_id.is_some() || event.event_type.starts_with("subagent.") {
-                                continue;
-                            }
+                            let child = crate::events::decoder::child_event(&event);
                             if event.agent_id.is_none() && matches!(event.event_type.as_str(),
                                 "session.mcp_servers_loaded" | "session.mcp_server_status_changed" | "session.mcp_server_removed" | "session.mcp_server_needs_reconnect") {
                                 statuses.lock().expect("MCP status lock poisoned").observe(&event);
                                 continue;
                             }
-                            if event.event_type == "session.error" && event.agent_id.is_none()
+                            if event.event_type == "session.error" && !child
                                 && let Some(writer) = &binding_writer {
                                 publish_session_error(writer, &mut session_errors, &event).await?;
                                 continue;
@@ -397,7 +395,7 @@ async fn decode_retained(
         output,
         sink,
     } = &mut *context;
-    if event.agent_id.is_none()
+    if !crate::events::decoder::child_event(&event)
         && event.event_type == "assistant.turn_start"
         && !decoder.owns_event(&event)
         && decoder
@@ -451,7 +449,7 @@ fn native_failure(
 mod tests {
     use super::*;
     use forge_provider_api::{BindingId, InvocationScope};
-    use github_copilot_sdk::Client;
+    use copilot_sdk::Client;
 
     /// Construct native envelopes without contacting a billable provider.
     fn event(id: &str, kind: &str, contents: impl serde::Serialize) -> SessionEvent {
@@ -705,7 +703,7 @@ mod tests {
     async fn fixture() -> (SessionIntake, mpsc::Sender<SessionEvent>) {
         let (read, _read_peer) = tokio::io::duplex(4096);
         let (write, _write_peer) = tokio::io::duplex(4096);
-        let client = Client::from_streams(read, write, std::env::temp_dir()).unwrap();
+        let client = Client::from_streams(copilot_sdk::ClientMode::CodingAgent, read, write, std::env::temp_dir()).unwrap();
         let (sender, receiver) = mpsc::channel(32);
         let producer = tokio::spawn(std::future::pending::<crate::failure::Result<()>>());
         (
@@ -753,7 +751,7 @@ mod tests {
     async fn close_retains_observation_and_subscription_collection_failures() {
         let (read, _read_peer) = tokio::io::duplex(4096);
         let (write, _write_peer) = tokio::io::duplex(4096);
-        let client = Client::from_streams(read, write, std::env::temp_dir()).unwrap();
+        let client = Client::from_streams(copilot_sdk::ClientMode::CodingAgent, read, write, std::env::temp_dir()).unwrap();
         let generation = ClientGeneration::new(client, None);
         generation.fail(ObservationFailure::Disconnected);
         let (_events, receiver) = mpsc::channel(1);

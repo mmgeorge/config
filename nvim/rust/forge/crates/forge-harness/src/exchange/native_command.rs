@@ -29,9 +29,9 @@ pub(super) struct NativeCommandRun {
     pub(super) handoff_input: Option<super::input_command::InputCommandRun>,
     transition: Option<ExchangeStop>,
     write_scope_change: bool,
-    /// The change applies on the existing native process, so children and checks keep running.
+    /// The change applies on the existing native process, so checks keep running.
     settled_change: bool,
-    write_drain: Option<crate::provider::tool_timeout::WriteScopeDrain>,
+    write_drain: Option<crate::provider::tool_admission::WriteScopeDrain>,
     work: NativeWork,
     stage: NativeCommandStage,
     steering_replacement: Option<SteeringReplacement>,
@@ -147,7 +147,7 @@ impl NativeCommandRun {
     }
 
     /// Acquire compatibility control before generation observation and any configuration effect.
-    pub(super) fn start(mut command: QueuedCommand, services: &OwnerServices) -> Self {
+    pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
         let (work, native_authority) = match &command.record.request.command {
             Command::CancelExchange(request) if !request.steering.is_empty() => (
                 NativeWork::SteeringInterrupt {
@@ -158,10 +158,7 @@ impl NativeCommandRun {
             Command::ConfigureSession(ConfigurationChange::Settings(patch)) => (
                 NativeWork::Settings(Box::new(SettingsRun::new(
                     command.record.request.id.clone(),
-                    command
-                        .resolved_patch
-                        .take()
-                        .map_or_else(|| patch.as_ref().clone(), |resolved| *resolved),
+                    patch.as_ref().clone(),
                     command.admitted_at,
                 ))),
                 patch.requires_native_authority(),
@@ -179,7 +176,6 @@ impl NativeCommandRun {
                 | ConfigurationChange::CheckPreferences(_)
                 | ConfigurationChange::InputTimeouts(_),
             )
-            | Command::Agent(_)
             | Command::ContinueWorkflow(_)
             | Command::Rollback(_)
             | Command::Task(_)
@@ -272,7 +268,7 @@ impl NativeCommandRun {
                 let result = match (foreground, &self.write_drain) {
                     (TurnStatus::Idle | TurnStatus::Blocked, _) => Ok(()),
                     (_, Some(drain)) => drain.settled().await,
-                    (_, None) => unreachable!("write drain must own its watchdog"),
+                    (_, None) => unreachable!("write drain must own its admission state"),
                 };
                 NativeCommandEvent::WriteScopeDrained(result)
             }
@@ -365,12 +361,9 @@ impl NativeCommandRun {
                             "only permission intent requires execution-time settings resolution"
                         )
                     };
-                    let patch = match self.command.resolved_patch.take() {
-                        Some(resolved) => *resolved,
-                        None => broker
-                            .owner_permission_patch(*change)
-                            .map_err(OperationFailure::Validation)?,
-                    };
+                    let patch = broker
+                        .owner_permission_patch(*change)
+                        .map_err(OperationFailure::Validation)?;
                     self.policy_baseline = Some(broker.owner_policy_baseline());
                     self.work = NativeWork::Settings(Box::new(SettingsRun::new(
                         self.command.record.request.id.clone(),
@@ -393,21 +386,11 @@ impl NativeCommandRun {
                         events: Vec::new(),
                         updates: Vec::new(),
                     }),
-                    SettingsProgress::Collect(children) => {
+                    SettingsProgress::Collect(checks) => {
                         self.settled_change =
-                            matches!(children, super::transition::ChildCollectionPolicy::Preserve);
-                        if self.settled_change
-                            && let TurnStatus::Running(scope) = &foreground
-                            && services
-                                .children
-                                .has_active_task(scope.exchange_id.as_str())
-                        {
-                            return Ok(NativeCommandProgress::WaitForChildren(
-                                scope.exchange_id.clone(),
-                            ));
-                        }
+                            matches!(checks, super::transition::CheckCollectionPolicy::Preserve);
                         self.begin_collection(
-                            StopIntent::Reconfigure { children },
+                            StopIntent::Reconfigure { checks },
                             foreground,
                             services,
                         )
@@ -432,8 +415,8 @@ impl NativeCommandRun {
                     unreachable!("compaction facts belong to the active compaction work")
                 };
                 match compaction.update(event, broker, can_commit, self.selected.as_ref())? {
-                    CompactionProgress::Collect(children) => self.begin_collection(
-                        StopIntent::Reconfigure { children },
+                    CompactionProgress::Collect(checks) => self.begin_collection(
+                        StopIntent::Reconfigure { checks },
                         foreground,
                         services,
                     ),
@@ -812,7 +795,6 @@ impl NativeCommandRun {
                                 | ConfigurationChange::CheckPreferences(_)
                                 | ConfigurationChange::InputTimeouts(_),
                             )
-                            | Command::Agent(_)
                             | Command::ContinueWorkflow(_)
                             | Command::Rollback(_)
                             | Command::Task(_)
@@ -883,16 +865,7 @@ impl NativeCommandRun {
         }
     }
 
-    /// Release control and generation permits before waiting. Inspection has no outstanding jobs.
-    pub(super) fn into_pending_configuration(mut self) -> QueuedCommand {
-        let NativeWork::Settings(settings) = self.work else {
-            unreachable!("only inspected settings can wait for children")
-        };
-        self.command.resolved_patch = Some(Box::new(settings.pending_patch()));
-        self.command
-    }
-
-    /// Drain callbacks that can survive a normal permission change and preserve child owners.
+    /// Drain write callbacks before changing the permission scope.
     fn begin_write_scope(
         &mut self,
         foreground: TurnStatus,
@@ -900,22 +873,15 @@ impl NativeCommandRun {
     ) -> Result<NativeCommandProgress, OperationFailure> {
         let wait = match &foreground {
             TurnStatus::Running(scope) => {
-                let children = services
-                    .children
-                    .has_active_task(scope.exchange_id.as_str());
-                if children {
-                    return Ok(NativeCommandProgress::WaitForChildren(
-                        scope.exchange_id.clone(),
-                    ));
-                } else if !matches!(self.stage, NativeCommandStage::DrainingWriteScope) {
-                    let watchdog = services
+                if !matches!(self.stage, NativeCommandStage::DrainingWriteScope) {
+                    let tool_admission = services
                         .observer
                         .session_events()
-                        .tool_watchdog(scope)
+                        .tool_admission(scope)
                         .map_err(|error| OperationFailure::Domain(error.into()))?
                         .ok_or(OperationFailure::ExecutionUnavailable)?;
                     self.write_drain = Some(
-                        watchdog
+                        tool_admission
                             .drain_write_scope()
                             .map_err(OperationFailure::Domain)?,
                     );
@@ -997,8 +963,6 @@ impl NativeCommandRun {
                 self.policy_baseline.as_ref(),
             )
             .map_err(OperationFailure::Domain)?;
-        // The old foreground is collected and surviving helpers now use the committed scope.
-        self.command.child_admission.take();
         self.write_drain.take();
         updates.extend(completed.delivery.into_updates());
         self.stage = match (
@@ -1121,7 +1085,6 @@ impl NativeCommandEvent {
 
 /// Distinguish published commit facts, replacement work, and command completion.
 pub(super) enum NativeCommandProgress {
-    WaitForChildren(ExchangeId),
     Waiting {
         events: Vec<SessionEvent>,
         updates: Vec<SessionUpdate>,

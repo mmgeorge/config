@@ -150,7 +150,7 @@ impl Transcript {
         Ok(())
     }
 
-    pub async fn activate(&self, frame: &BufferSnapshot, block: &str) -> Result<TranscriptAction> {
+    pub async fn activate(&self, frame: &BufferSnapshot, block: &str, sequence: u64) -> Result<TranscriptAction> {
         let leaf = frame
             .block
             .iter()
@@ -167,7 +167,7 @@ impl Transcript {
                     document: self.document.clone(),
                     view: self.view.clone(),
                     revision: frame.revision,
-                    sequence: InputSequence(1),
+                    sequence: InputSequence(sequence),
                     action: "activate".into(),
                     block: leaf.id.clone(),
                     position: target.range.start,
@@ -181,16 +181,26 @@ impl Transcript {
         Ok(*action)
     }
 
-    pub async fn select_agent(
-        &self,
-        sequence: u64,
-        child: Option<&forge_harness::agent::AgentTask>,
-    ) -> Result<BufferSnapshot> {
+    /// Follow the exact child action exposed by a historical or live timeline row.
+    pub async fn follow_child(&self, action: TranscriptAction, sequence: u64) -> Result<BufferSnapshot> {
+        let TranscriptAction::AgentExchange { session_id, exchange_id } = action else {
+            forge_harness::bail!("expected a child transcript action")
+        };
         self.call(PresentationRequest::SelectAgent {
             document: self.document.clone(),
             sequence,
-            run_id: child.map(|task| task.agent_id.clone()),
-            exchange_id: child.map(|task| task.id.clone()),
+            run_id: Some(session_id),
+            exchange_id: Some(exchange_id),
+        }).await?;
+        self.snapshot().await
+    }
+
+    pub async fn select_main(&self, sequence: u64) -> Result<BufferSnapshot> {
+        self.call(PresentationRequest::SelectAgent {
+            document: self.document.clone(),
+            sequence,
+            run_id: None,
+            exchange_id: None,
         })
         .await?;
         self.snapshot().await

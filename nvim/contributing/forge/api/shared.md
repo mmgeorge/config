@@ -30,25 +30,17 @@ Examples below were captured from an isolated run that exercised every method wi
 
 ## `agent.profile.get`
 
-List built-in and Rulesync subagent definitions and effective spawn names.
+List native roles from the [active provider catalog](../../../rust/forge/crates/forge-harness/src/service/shared.rs). The optional session supplies the workspace and provider. Without it, discovery uses the initialized workspace and provider.
 
-- **Context:** Shared service with explicit evaluation context.
-- **Input:** Empty object. The optional envelope session supplies the workspace and root provider. Otherwise the method uses the initialized workspace and provider.
-- **Result and effects:** `sources` lists the picker rows with source ID, name, scope, enabled state, provider choices, selected provider, the model override for a specific provider, `effective_provider` (resolved provider ID), `history` (`fork` or `fresh`) and `history_overridden` (whether this scope has an explicit value). File-backed rows also carry a path and `default_provider`, the provider their `default` choice selects. Built-in rows use scope `builtin` and a stable ID such as `builtin:worker`. `document` lists profiles by spawn name and the default Rulesync profile, if any. `error` describes rejected source files.
-- **Boundary:** The response does not include subagent instructions or change existing children.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).
+Send `{ "reported": true }`. The response includes `capabilities.discovery` and `sources`. Each row carries an opaque ID, name, available source metadata, supported controls, defaults, saved overrides and any confirmed settings. A pending value awaits provider confirmation. An unavailable catalog is distinct from an empty one.
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 
 ## `agent.profile.save`
 
-Save one setting for a built-in or Rulesync profile.
+Save one [native role preference](../../../rust/forge/crates/forge-harness/src/agent/preferences.rs) for the current workspace and provider.
 
-- **Context:** Shared service with explicit evaluation context.
-- **Input:** `id` from the source row, the displayed `mode` (`global` or `provider`), and exactly one of `enabled`, `provider`, `model_provider` with `model_override`, `history` (`fork` or `fresh`) or `reset_history: true`. Reset removes this scope's History override only. A separate `set_mode` request switches scopes. `provider` is one of the row's `provider_choices`: `inherit`, `default` for Markdown rows, or a provider ID. A model override requires a specific provider. The model override replaces the definition's settings. It includes `model` and optional `effort`, `context_window`, and `service_tier`, which use provider or model defaults when absent. Use a null `model_override` to restore the definition's settings for that provider.
-- **Result and effects:** Updates `settings.db` and returns a fresh snapshot in the same format as `agent.profile.get`.
-- **Boundary:** The definition must still exist. The current provider must match `model_provider` when saving a model choice. This method never writes to the Markdown file.
-- **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).
+Supply `reported: true`, the row's `id`, a `field` of `enabled`, `model` or `effort`, and its `value`. Omit the value to reset that field. Forge checks the current source, supported controls and model choices before writing to `settings.db`. It rejects ambiguous or replaced sources and leaves provider files untouched. The response has the same shape as `agent.profile.get`.
 
 **Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
 

@@ -357,6 +357,32 @@ fn runtime_unavailable(
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for AcpProvider {
+    async fn capabilities(
+        &self,
+        binding: Option<&BindingId>,
+    ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
+        let (manifest, native_agents, reports_children) = match binding {
+            Some(id) => {
+                let session = self.binding(id, ProviderOperation::Inspect)?;
+                let manifest = session.state.effective_capabilities().await.ok_or_else(|| {
+                    failure(ProviderOperation::Inspect, ProviderFailureKind::Initialization)
+                })?;
+                session.state.ensure_admission(ProviderOperation::Inspect)?;
+                (manifest, session.selection.native_agents, session.conversation.reports_children())
+            }
+            None => (
+                forge_provider_api::CapabilityManifest::from_descriptor(
+                    crate::REGISTRATION.registration().descriptor(),
+                ),
+                false,
+                false,
+            ),
+        };
+        Ok(forge_provider_antigravity_definition::capability_report(
+            manifest, binding, native_agents, reports_children,
+        ))
+    }
+
     fn thread_rename(&self, binding: &BindingId, name: &str) {
         let Ok(session) = self.binding(binding, ProviderOperation::ThreadConfigure) else {
             return;
@@ -494,14 +520,6 @@ impl forge_provider_api::provider::Provider for AcpProvider {
         binding: &BindingId,
     ) -> Result<Option<ProviderUsage>, ProviderError> {
         usage::usage_read(self, context, binding).await
-    }
-
-    async fn agent_definition_list(
-        &self,
-        context: OperationContext,
-        query: forge_provider_api::catalog::QueryContext,
-    ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
-        catalog::agent_definition_list(self, context, query).await
     }
 
     async fn mcp_list(

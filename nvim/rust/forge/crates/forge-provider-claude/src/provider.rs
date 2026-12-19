@@ -83,6 +83,7 @@ impl LedgerTurn {
 }
 
 struct ClaudeBinding {
+    interactive: bool,
     binding: SessionBinding,
     name: Arc<forge_provider_runtime::thread_name::ThreadName>,
     owner: ThreadId,
@@ -365,6 +366,29 @@ impl ClaudeProvider {
 
 #[async_trait]
 impl forge_provider_api::provider::Provider for ClaudeProvider {
+    async fn capabilities(
+        &self,
+        binding: Option<&BindingId>,
+    ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
+        let mut native_agents = false;
+        let manifest = match binding {
+            Some(id) => {
+                let session = self.binding(id, ProviderOperation::Inspect)?;
+                let manifest = session.state.effective_capabilities().await.ok_or_else(|| {
+                    failure(ProviderOperation::Inspect, ProviderFailureKind::Initialization)
+                })?;
+                let selection = session.selection.lock().await;
+                native_agents = session.interactive && selection.native_agents;
+                session.state.ensure_admission(ProviderOperation::Inspect)?;
+                manifest
+            }
+            None => forge_provider_api::CapabilityManifest::from_descriptor(
+                crate::REGISTRATION.registration().descriptor(),
+            ),
+        };
+        Ok(forge_provider_claude_definition::capability_report(manifest, binding, native_agents))
+    }
+
     fn thread_rename(&self, binding: &BindingId, name: &str) {
         self.rename_session(binding, name)
     }

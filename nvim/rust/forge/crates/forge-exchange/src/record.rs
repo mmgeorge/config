@@ -1932,8 +1932,7 @@ impl Exchange {
         ))
     }
 
-    /// Apply fixture evidence to the record without a backing writer.
-    #[cfg(any(test, feature = "test-fixtures"))]
+    /// Apply addressed evidence in memory when the caller persists the resulting record.
     pub fn observe_provider_evidence(
         &mut self,
         scope: &forge_provider_api::EventScope,

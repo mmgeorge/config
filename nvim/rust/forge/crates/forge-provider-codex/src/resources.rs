@@ -16,12 +16,21 @@ use std::path::Path;
 /// Apply explicit changes without replacing the native configuration of other resources.
 #[derive(Serialize)]
 pub(super) struct ResourceConfig<'a> {
+    #[serde(skip)]
+    pub(super) agents: BTreeMap<String, RoleFile>,
+    #[serde(skip)]
+    pub(crate) native_agents: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     mcp_servers: BTreeMap<String, Server<'a>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     plugins: BTreeMap<String, Enablement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: Option<Skills>,
+}
+
+#[derive(Serialize)]
+pub(super) struct RoleFile {
+    config_file: std::path::PathBuf,
 }
 
 #[derive(Serialize)]
@@ -78,12 +87,28 @@ enum Transport<'a> {
 
 /// Own native MCP aliases and Codex resource configuration for one binding.
 pub(super) struct CodexResources {
+    /// Retain private copies through publication and the entire native binding.
+    role_files: BTreeMap<String, tempfile::NamedTempFile>,
+    confirmed_roles: std::collections::BTreeSet<String>,
+    /// Child creation observations without a role on the notification stream.
+    pub(super) pending_roles: BTreeMap<String, RoleObservation>,
     selection: ResourceOverrides,
     native_name: HashMap<String, String>,
     native: crate::catalog::ServerConfig,
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct RoleObservation {
+    pub parent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 impl CodexResources {
+    pub(super) fn needs_role_confirmation(&self) -> bool {
+        !self.role_files.is_empty()
+    }
+
     /// Build native MCP aliases from already admitted normalized resources.
     pub(super) fn new(selection: ResourceOverrides) -> Self {
         let native_name = selection
@@ -110,6 +135,9 @@ impl CodexResources {
             })
             .collect();
         Self {
+            role_files: BTreeMap::new(),
+            confirmed_roles: std::collections::BTreeSet::new(),
+            pending_roles: BTreeMap::new(),
             selection,
             native_name,
             native: crate::catalog::ServerConfig::default(),
@@ -215,11 +243,86 @@ impl CodexResources {
                 config,
             }
         });
+        let native_agents = !isolated && self.selection.native_agents && self.native.permits_agents();
+        let mut agents = BTreeMap::new();
+        if native_agents && !self.selection.agent_overrides.is_empty() {
+            // A file may have moved or acquired a second declaration since it was selected.
+            let directory = workspace.to_owned();
+            let eligible = tokio::task::spawn_blocking(move || {
+                crate::provider::catalog::agent_files(&directory)
+            })
+            .await
+            .map_err(|error| role_error().with_source(error))?
+            .map_err(|error| role_error().with_source(error))?;
+            for (name, preference) in &self.selection.agent_overrides {
+                let Some(source) = preference.source.as_deref() else {
+                    continue;
+                };
+                let matches_source = eligible.iter().any(|(item, scope)| {
+                    item.name == *name
+                        && item.controls.model
+                        && item.path.as_deref() == Some(source)
+                        && self.native.accepts_role(item, *scope)
+                });
+                if !matches_source
+                    || preference.enabled.is_some()
+                    || (preference.model.is_none() && preference.effort.is_none())
+                {
+                    continue;
+                }
+                let source = source.to_owned();
+                let role = name.clone();
+                let preference = preference.clone();
+                let copy = tokio::task::spawn_blocking(move || {
+                    private_role(&source, &role, &preference)
+                })
+                .await
+                .map_err(|error| role_error().with_source(error))??;
+                agents.insert(name.clone(), RoleFile { config_file: copy.path().to_owned() });
+                self.role_files.insert(name.clone(), copy);
+            }
+        }
         Ok(ResourceConfig {
+            agents,
+            native_agents,
             mcp_servers: servers,
             plugins,
             skills,
         })
+    }
+
+    /// Require the same named child to confirm every requested field. A parent model and a
+    /// successful thread/start reply do not establish which configuration a role actually used.
+    pub(super) fn observe_role(&mut self, name: &str, model: Option<&str>, effort: Option<&str>) {
+        if !self.role_files.contains_key(name) {
+            return;
+        }
+        let Some(saved) = self.selection.agent_overrides.get(name) else {
+            return;
+        };
+        if saved.model.as_deref().is_none_or(|value| model == Some(value))
+            && saved.effort.as_deref().is_none_or(|value| effort == Some(value))
+        {
+            self.confirmed_roles.insert(name.to_owned());
+        } else {
+            self.confirmed_roles.remove(name);
+        }
+    }
+
+    pub(super) fn describe_role(
+        &self,
+        role: &mut forge_provider_api::catalog::AgentDefinition,
+        scope: forge_provider_api::catalog::ResourceScope,
+    ) {
+        if !self.native.accepts_role(role, scope) {
+            role.controls = Default::default();
+            return;
+        }
+        if role.controls.model && self.confirmed_roles.contains(&role.name) {
+            role.applied = self.selection.agent_overrides.get(&role.name)
+                .filter(|saved| saved.source == role.path)
+                .cloned();
+        }
     }
 
     /// Resolve an enabled, user-invocable skill through native discovery before encoding its item.
@@ -291,6 +394,73 @@ impl CodexResources {
         }
         rows
     }
+}
+
+/// Validate the exact provider-owned role and resolve paths before relocating it.
+pub(super) fn role_document(
+    source: &Path,
+    role: &str,
+    original: &str,
+) -> Result<toml::Table, ProviderError> {
+    let directory = source.parent().ok_or_else(role_error)?;
+    if source.is_symlink() || directory.is_symlink() || !source.is_file() || role.is_empty()
+        || !role.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(role_error());
+    }
+    let mut document = toml::from_str::<toml::Table>(original).map_err(|_| role_error())?;
+    if document.get("name").and_then(toml::Value::as_str) != Some(role)
+        || document.get("developer_instructions").and_then(toml::Value::as_str)
+            .is_none_or(|instructions| instructions.trim().is_empty())
+    {
+        return Err(role_error());
+    }
+    for (key, value) in document.iter_mut() {
+        match key.as_str() {
+            "name" | "description" | "developer_instructions" | "nickname_candidates"
+            | "model" | "model_reasoning_effort" | "service_tier" | "sandbox_mode" | "approval_policy"
+            | "model_reasoning_summary" | "model_verbosity" | "web_search" | "tools" => {}
+            "model_instructions_file" | "experimental_instructions_file" => {
+                let path = directory.join(value.as_str().ok_or_else(role_error)?);
+                *value = toml::Value::String(path.to_str().ok_or_else(role_error)?.to_owned());
+            }
+            _ => return Err(role_error()),
+        }
+    }
+    Ok(document)
+}
+
+/// Copy the full role into a private file without changing the provider's original.
+fn private_role(
+    source: &Path,
+    role: &str,
+    preference: &forge_provider_api::session::AgentOverride,
+) -> Result<tempfile::NamedTempFile, ProviderError> {
+    use std::io::Write;
+    if source.is_symlink() || !source.is_file() {
+        return Err(role_error());
+    }
+    let original = std::fs::read_to_string(source).map_err(|error| role_error().with_source(error))?;
+    let mut document = role_document(source, role, &original)?;
+    for (key, setting) in [
+        ("model", &preference.model),
+        ("model_reasoning_effort", &preference.effort),
+    ] {
+        if let Some(setting) = setting {
+            document.insert(key.to_owned(), toml::Value::String(setting.clone()));
+        }
+    }
+    let text = toml::to_string(&document).map_err(|_| role_error())?;
+    let mut file = tempfile::Builder::new()
+        .suffix(".toml")
+        .tempfile()
+        .map_err(|error| role_error().with_source(error))?;
+    file.write_all(text.as_bytes()).map_err(|error| role_error().with_source(error))?;
+    Ok(file)
+}
+
+fn role_error() -> ProviderError {
+    failure(ProviderOperation::ThreadConfigure, ProviderFailureKind::Policy)
 }
 
 fn native_server(resource: &McpLaunch) -> Result<Server<'_>, ProviderError> {

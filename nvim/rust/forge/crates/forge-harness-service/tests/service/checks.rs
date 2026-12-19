@@ -4,7 +4,7 @@ use forge_harness::error::{Context, Result};
 use forge_harness::protocol::CommandCompletionState;
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::{
-    ConfigurationState, ConfigureSession, PermissionChange, SetPermission,
+    ConfigurationState, PermissionChange, SetPermission,
 };
 use forge_harness::{
     exchange::{Exchange, ExchangeState},
@@ -19,7 +19,7 @@ use forge_provider_api::{
 use forge_test::{
     Test,
     checks::Command,
-    provider::{ChildPrompt, HeldTurn, activity, address, call_tool, held_provider, message, step},
+    provider::{HeldTurn, activity, address, call_tool, held_provider, message, step},
 };
 const COMPLETED: TurnOutcome = TurnOutcome::Completed {
     stop_reason: TurnCompletionReason::Normal,
@@ -28,8 +28,9 @@ use forge_checks::explicit::{Builtin, Definition};
 use forge_checks::request::{DefinitionDetails, DefinitionList, RunToolRequest};
 use forge_harness::protocol::{
     session::SessionSnapshot,
-    settings::{DeleteCheck, SetCheckIgnored},
+    settings::{ConfigureTimeouts, DeleteCheck, SetCheckIgnored},
 };
+use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -205,6 +206,46 @@ fn cross_workspace_invocation(workspace: &std::path::Path) -> RunToolRequest {
         operation: forge_checks::explicit::Operation::Run,
         select: forge_checks::explicit::Selector::All,
     }
+}
+
+/// Enforce the captured execution limit even after check_run and its provider turn finish.
+#[tokio::test]
+async fn check_deadline_survives_the_requesting_turn() -> Result<()> {
+    let (mut test, mut turns) = cross_workspace_check_session().await?;
+    let timeout = |amount| ConfigureTimeouts {
+        approval_timeout: None,
+        tool_timeout: Some(InputTimeout {
+            amount,
+            unit: TimeoutUnit::S,
+        }),
+    };
+    test.client.rpc(Some(&test.session), timeout(15)).await?;
+    let prompt = test.submit("Verify the index").await?;
+    let turn = turns.recv().await.context("missing provider turn")?;
+    let started: StartedReply = forge_test::provider::query_tool(
+        &turn.request,
+        "check_run",
+        step::check_request("local-build"),
+    )
+    .await?;
+    let mut command = test.checks.started("local-build").await?;
+    turn.finish(COMPLETED)?;
+    parked(&test.store, &test.session, 1).await?;
+    test.client.rpc(Some(&test.session), timeout(60)).await?;
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::timeout(Duration::from_secs(1), command.cancelled())
+        .await
+        .context("the running check lost its 15-second deadline")??;
+    tokio::time::resume();
+    command.exit(0)?;
+    let result = delivered_check(&mut turns, &started).await?;
+    assert_eq!(result.state, CheckResultState::Failed);
+    let error = result.checks[0].error.as_deref().context("missing failure")?;
+    assert!(error.contains("execution deadline"), "{error}");
+    test.settled(&prompt).await?;
+    test.shutdown().await
 }
 
 /// Keep a third identical request queued until the first command actually exits.
@@ -424,52 +465,33 @@ async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
     test.shutdown().await
 }
 
-/// Keep the child pending until the parked parent has received the check result.
+/// Offer a check result to Main while its native child is still active.
 #[tokio::test]
 async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<()> {
-    use forge_provider_api::forge::TurnKind;
-    let (test, mut turns, parent_id, child) = parent_with_pending_child().await?;
-    let store = &test.store;
-    let session = &test.session;
-    let result = turns.recv().await.context("check result missing")?;
-    assert!(matches!(
-        result.request.input.kind(),
-        TurnKind::CheckResult { .. }
-    ));
-    assert_eq!(result.request.scope.exchange_id.as_str(), parent_id);
-    for event in message(
-        &address(&result.request.scope),
-        "checked",
-        Some(forge_provider_api::TestMessageContent::Response),
-        "The check passed. I am waiting for the child.",
-    ) {
-        result.sink.send_wait(activity(event)?).await?;
-    }
-    result.finish(COMPLETED)?;
-    assert_eq!(parked(store, session, 2).await?.id, parent_id);
-    child.release().await?;
-    let report = turns.recv().await.context("child report missing")?;
-    assert!(matches!(
-        report.request.input.kind(),
-        TurnKind::ChildResults
-    ));
-    assert_eq!(report.request.input.child_results().len(), 1);
-    report.finish(COMPLETED)?;
-    let exchange = settled(store, session, 1).await?.remove(0);
-    assert_eq!(exchange.id, parent_id);
-    assert_eq!(exchange.state(), ExchangeState::Complete);
-    assert_eq!(exchange.turn.len(), 3);
-    assert!(
-        exchange.turn[1]
-            .messages()
-            .iter()
-            .any(|message| message.text() == "The check passed. I am waiting for the child.")
-    );
-    test.shutdown().await
+    overlapping_work(FirstLaunch::Check).await
 }
 
-async fn parent_with_pending_child()
--> Result<(Test, mpsc::UnboundedReceiver<HeldTurn>, String, ChildPrompt)> {
+/// A running child must not prevent Main from launching and consuming a check.
+#[tokio::test]
+async fn check_starts_while_a_child_is_running() -> Result<()> {
+    overlapping_work(FirstLaunch::Child).await
+}
+
+#[derive(Clone, Copy)]
+enum FirstLaunch {
+    Check,
+    Child,
+}
+
+async fn overlapping_work(first: FirstLaunch) -> Result<()> {
+    use forge_provider_api::forge::TurnKind;
+    use forge_harness::agent::ObservedAgentState;
+    use forge_provider_api::{
+        AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent,
+        AgentOutcome,
+    };
+    use std::sync::Arc;
+
     let providers = crate::MockProvider::default();
     let (provider, mut turns) = held_provider(super::descriptor());
     let (offered, mut offers) = mpsc::unbounded_channel();
@@ -482,40 +504,81 @@ async fn parent_with_pending_child()
     let client = &mut test.client;
     let session = &test.session;
     client
-        .rpc(
-            Some(session),
-            ConfigureSession::default()
-                .subagent_tools(true)
-                .subagent_limit(1)?,
-        )
-        .await?;
-    let mut arrivals = test.providers.hold_children();
-    client
         .submit(session, "delegate", "Delegate an inspection")
         .await?;
     let parent = turns.recv().await.context("missing parent")?;
     let parent_id = parent.request.scope.exchange_id.as_str().to_owned();
-    call_tool(&parent.request, "check_run", step::check_request("first")).await?;
-    test.checks.started("first").await?.exit(0)?;
-
-    // Collection reopens child admission. Declining the steer keeps the result owed to this parent.
-    offers
-        .recv()
-        .await
-        .context("check result was not offered")?;
-    call_tool(
-        &parent.request,
-        "agent_spawn",
-        forge_harness::agent::SpawnAgentRequest {
-            profile: Some("worker".into()),
-            text: "Inspect the sources".into(),
-            access: None,
-        },
-    )
-    .await?;
-    let child = arrivals.recv().await.context("missing child")?;
+    let check = async {
+        let reply = call_tool(&parent.request, "check_run", step::check_request("first")).await?;
+        assert!(!reply.is_failure(), "{}", reply.text);
+        test.checks.started("first").await
+    };
+    let turn = address(&parent.request.scope);
+    let agent_id = AgentId::new("surveyor")?;
+    let agent = Arc::new(AgentDescription {
+        model: None,
+        reasoning_effort: None,
+        parent_agent_id: None,
+        delegation: Some(AgentDelegation {
+            parent_thread_id: turn.thread_id.clone(),
+            parent_turn_id: turn.turn_id,
+            parent_item_id: None,
+        }),
+        thread_id: Some(turn.thread_id.child(&agent_id).expect("valid fixture thread")),
+        definition: Some("surveyor".into()),
+        nickname: None,
+        task: None,
+    });
+    let lifecycle = |event| AdapterActivity::Agent {
+        agent_id: agent_id.clone(),
+        event: AgentEvent::Lifecycle { event },
+    };
+    let child = async {
+        parent.sink.send_wait(lifecycle(AgentLifecycleEvent::Started {
+            agent: agent.clone(),
+            state: AgentActiveState::Running,
+        })).await?;
+        loop {
+            let state = client.state(session).await?;
+            if state.observed_agents.iter().any(|child| {
+                child.state() == ObservedAgentState::Active(AgentActiveState::Running)
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, forge_harness::HarnessError>(())
+    };
+    let check = match first {
+        FirstLaunch::Check => {
+            let running = check.await?;
+            child.await?;
+            running
+        }
+        FirstLaunch::Child => {
+            child.await?;
+            check.await?
+        }
+    };
+    check.exit(0)?;
+    offers.recv().await.context("check result was not offered")?;
+    let active = client.state(session).await?;
+    assert_eq!(active.observed_agents.len(), 1);
+    assert_eq!(active.observed_agents[0].state(), ObservedAgentState::Active(AgentActiveState::Running));
+    parent.sink.send_wait(lifecycle(AgentLifecycleEvent::Finished {
+        agent,
+        outcome: AgentOutcome::Completed,
+    })).await?;
     parent.finish(COMPLETED)?;
-    Ok((test, turns, parent_id, child))
+    let result = turns.recv().await.context("check result missing")?;
+    assert!(matches!(result.request.input.kind(), TurnKind::CheckResult { .. }));
+    assert_eq!(result.request.scope.exchange_id.as_str(), parent_id);
+    result.finish(COMPLETED)?;
+    let exchange = settled(&test.store, session, 1).await?.remove(0);
+    assert_eq!(exchange.id, parent_id);
+    assert_eq!(exchange.state(), ExchangeState::Complete);
+    assert_eq!(exchange.turn.len(), 2);
+    test.shutdown().await
 }
 
 /// Leave a check in flight while the service interrupts its requesting turn.

@@ -109,7 +109,7 @@ fn chunk(message_id: Option<&str>, text: &str) -> Message {
         session_update: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         message_id: Option<&'a str>,
-        content: agent_client_protocol::schema::v1::ContentBlock,
+        content: agent_client_protocol::v1::schema::ContentBlock,
     }
     peer::call(
         None,
@@ -154,6 +154,8 @@ pub(crate) fn handshake(mode: &str) -> impl Serialize {
         resume: Empty,
         close: Empty,
         #[serde(skip_serializing_if = "Option::is_none")]
+        subagents: Option<Empty>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<Empty>,
     }
 
@@ -169,6 +171,7 @@ pub(crate) fn handshake(mode: &str) -> impl Serialize {
             session_capabilities: Sessions {
                 resume: Empty {},
                 close: Empty {},
+                subagents: (mode == "children").then_some(Empty {}),
                 title: (mode == "title").then_some(Empty {}),
             },
             mcp_capabilities: Mcp { http: true },

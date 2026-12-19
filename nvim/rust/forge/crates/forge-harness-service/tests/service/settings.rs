@@ -12,7 +12,6 @@ use forge_harness::{
     session::{ApprovalMode, SessionStore, WriteScope},
 };
 use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 /// A feature edit is visible immediately but takes effect only on the next host launch.
@@ -152,7 +151,6 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
         defaults.revision,
         PortableSettings {
             approval_mode: Some(ApprovalMode::Deny),
-            subagent_limit: Some(NonZeroUsize::try_from(12usize)?.into()),
             show_token_usage: Some(false),
             show_sticky_prompt: Some(false),
             ..PortableSettings::default()
@@ -178,7 +176,6 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     let initial: forge_harness::protocol::session::SessionSnapshot = opened
         .decode_result()?
         .context("missing initial snapshot")?;
-    assert_eq!(initial.subagent_limit, 12);
     assert_eq!(initial.show_token_usage, Some(false));
     assert!(!initial.show_sticky_prompt);
     assert_eq!(initial.session.approval_mode, ApprovalMode::Deny);
@@ -236,7 +233,6 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
         global.revision,
         PortableSettings {
             approval_mode: Some(ApprovalMode::Ask),
-            subagent_limit: Some(NonZeroUsize::try_from(20usize)?.into()),
             ..PortableSettings::default()
         },
         ProviderDefaults {
@@ -264,7 +260,6 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
     let next = client
         .rpc(Some(session), NewSessionRequest::default())
         .await?;
-    assert_eq!(next.subagent_limit, 20);
     assert_eq!(next.session.approval_mode, ApprovalMode::Ask);
     assert_eq!(next.session.effort, "medium");
     assert_eq!(preview.initial_model.effort, next.session.effort);
@@ -307,7 +302,6 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
             session,
             ConfigureSession::default()
                 .access(access)
-                .subagent_limit(24)?
                 .show_transcript_guides(false)
                 .show_exchange_timestamps(false)
                 .show_sticky_prompt(false),
@@ -329,7 +323,6 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
         WriteScope::Workspace
     );
     assert_eq!(current.session.approval_timeout, timeout);
-    assert_eq!(current.subagent_limit, 24);
     assert!(!current.show_transcript_guides);
     assert!(!current.show_exchange_timestamps);
     assert!(!current.show_sticky_prompt);
@@ -338,15 +331,10 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
         .await?
         .settings()?;
     let layers = saved.layers;
-    assert_eq!(
-        layers.session.subagent_limit,
-        Some(NonZeroUsize::try_from(24usize)?.into())
-    );
     assert_eq!(layers.session.show_transcript_guides, Some(false));
     assert_eq!(layers.session.show_exchange_timestamps, Some(false));
     assert_eq!(layers.session.show_sticky_prompt, Some(false));
     assert_eq!(layers.session.approval_timeout, Some(timeout));
-    assert!(layers.global.subagent_limit.is_none());
     assert!(layers.global.show_transcript_guides.is_none());
     assert!(layers.global.show_exchange_timestamps.is_none());
     assert!(layers.global.show_sticky_prompt.is_none());
@@ -355,7 +343,6 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     assert!(sibling.show_transcript_guides);
     assert!(sibling.show_exchange_timestamps);
     assert!(sibling.show_sticky_prompt);
-    assert_eq!(sibling.subagent_limit, 8);
     let sibling_id = sibling.session.id.as_str();
     let other = client
         .rpc(Some(sibling_id), GetSettings::default())

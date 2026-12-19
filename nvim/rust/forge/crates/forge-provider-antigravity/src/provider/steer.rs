@@ -2,7 +2,7 @@
 
 use super::{AcpBinding, AcpProvider};
 use crate::input::user_text;
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use forge_provider_api::session::{BindingId, SteeringRequest};
 use forge_provider_api::{
     OperationContext, ProviderError, ProviderFailureKind, ProviderOperation, ProviderPhase,

@@ -221,7 +221,9 @@ impl ClaudeProvider {
             .as_ref()
             .and_then(|lease| lease.process_owner());
         cleanup.retain_lease(request.resource_lease.take());
-        let selection = request.configuration.resources.clone();
+        let interactive = request.mode == forge_provider_api::SessionMode::Interactive && !isolated;
+        let mut selection = request.configuration.resources.clone();
+        selection.native_agents &= interactive;
         let state = Arc::new(ClaudeSessionState::new(self.admission.clone()));
         state.replace_host_tools(request.tools.clone());
         let requested_model = request.configuration.model.clone();
@@ -265,6 +267,7 @@ impl ClaudeProvider {
             provider_session_id: (!isolated).then_some(provider_session_id),
         };
         let retained = Arc::new(ClaudeBinding {
+            interactive,
             binding: binding.clone(),
             name: forge_provider_runtime::thread_name::ThreadName::new(),
             owner: request.thread_id.clone(),

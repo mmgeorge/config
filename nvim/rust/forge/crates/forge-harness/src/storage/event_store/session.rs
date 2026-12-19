@@ -1,4 +1,4 @@
-use crate::error::{Context, Result};
+use crate::error::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -136,13 +136,6 @@ impl From<&HarnessSession> for AppliedSessionSettings {
 }
 
 pub(super) trait SessionProjection: Sized {
-    /// Capture an independent managed conversation under the root's agent tree.
-    fn managed_child(
-        root: &Self,
-        spawning_session_id: &str,
-        agent: &crate::agent::Agent,
-    ) -> Result<Self>;
-
     /// Capture durable metadata, with lineage selected independently from the projection.
     fn from_session(session: &HarnessSession, fork: Option<ForkLineage>) -> Self;
 
@@ -155,46 +148,6 @@ pub(super) trait SessionProjection: Sized {
 }
 
 impl SessionProjection for SessionRow {
-    /// Capture an independent managed conversation under the root's agent tree.
-    fn managed_child(
-        root: &Self,
-        spawning_session_id: &str,
-        agent: &crate::agent::Agent,
-    ) -> Result<Self> {
-        let selection = agent
-            .selection
-            .as_ref()
-            .context("managed child has no provider selection")?;
-        let mut settings = root.settings.clone();
-        settings.overrides = None;
-        settings.application = None;
-        settings.applied.git_checkpoints_disabled = true;
-        settings.applied.model = selection.model.clone();
-        settings.applied.model_label = None;
-        settings.applied.provider_label = selection.provider.as_str().to_owned();
-        settings.applied.resolved_model = None;
-        settings.applied.effort = selection.reasoning_effort.clone();
-        settings.applied.context_window = selection.context_window.clone();
-        settings.applied.service_tier = selection.service_tier;
-        settings.applied.access = selection.access.clone();
-        settings.applied.approval_mode = selection.approval_mode;
-        Ok(Self {
-            id: agent.id.clone(),
-            workspace_path: root.workspace_path.clone(),
-            repository_id: root.repository_id.clone(),
-            name: agent.task_name.clone(),
-            parent: SessionParent::Subagent(spawning_session_id.to_owned()),
-            fork: None,
-            task: None,
-            provider: selection.provider.as_str().to_owned(),
-            provider_thread_id: agent.provider_thread_id.clone(),
-            settings,
-            deleted: false,
-            created_at_ms: agent.created_at_ms,
-            updated_at_ms: agent.updated_at_ms,
-        })
-    }
-
     /// Capture durable metadata, with lineage selected independently from the projection.
     fn from_session(session: &HarnessSession, fork: Option<ForkLineage>) -> Self {
         let parent = if let Some(fork) = &fork {

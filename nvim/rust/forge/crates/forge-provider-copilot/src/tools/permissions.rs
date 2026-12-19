@@ -147,9 +147,9 @@ fn permission_from_copilot(
 use crate::provider::callbacks::NativeToolIdentity;
 use async_trait::async_trait;
 use forge_provider_api::permissions::PermissionResponse;
-use github_copilot_sdk::handler::{PermissionHandler, PermissionResult};
-use github_copilot_sdk::hooks::{HookActor, HookEvent, HookOutput, PreToolUseOutput, SessionHooks};
-use github_copilot_sdk::{PermissionRequestData, PermissionRequestKind, RequestId, SessionId};
+use copilot_sdk::handler::{PermissionHandler, PermissionResult};
+use copilot_sdk::hooks::{HookActor, HookEvent, HookOutput, PreToolUseOutput, SessionHooks};
+use copilot_sdk::{PermissionRequestData, PermissionRequestKind, RequestId, SessionId};
 use std::sync::Arc;
 
 /// Bind native permission callbacks to the host's authorization policy.
@@ -207,19 +207,17 @@ struct Callback {
 
 #[async_trait]
 impl SessionHooks for Callback {
-    /// Apply the root barrier only to a hook from this binding's native root session.
+    /// Bind tool admission to the SDK actor before any root permission lookup.
     async fn on_hook_with_actor(&self, event: HookEvent, actor: HookActor) -> HookOutput {
         let HookEvent::PreToolUse { input, ctx } = event else {
             return self.on_hook(event).await;
         };
-        if actor.agent_id().is_some()
-            || input.session_id != ctx.session_id.as_str()
-            || self
-                .context
-                .before_tool_native(NativeToolIdentity::RootHook)
-                .await
-                .is_err()
-        {
+        let allowed = match actor.agent_id() {
+            Some(id) => !id.is_empty() && self.context.before_child(id).await.is_ok(),
+            None if input.session_id != ctx.session_id.as_str() || actor.parent_agent_id().is_some() => false,
+            None => self.context.before_tool_native(NativeToolIdentity::RootHook).await.is_ok(),
+        };
+        if !allowed {
             HookOutput::PreToolUse(PreToolUseOutput {
                 permission_decision: Some("deny".into()),
                 permission_decision_reason: Some(HOST_BARRIER_DENIAL.into()),
@@ -251,6 +249,23 @@ impl PermissionHandler for Callback {
         let Some(tool_call_id) = tool_call_id.as_deref() else {
             return PermissionResult::reject(None);
         };
+        // SDK 2.0.16 preserves the request data in extra, but not the event envelope.
+        // Never fall back to the root decision for an explicitly attributed request.
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Actor<'a> {
+            agent_id: Option<&'a str>,
+        }
+        if let Some(actor) = crate::transport::wire::fields::<Actor>(&data.extra).agent_id {
+            if actor.is_empty() || self.context.before_child(actor).await.is_err() {
+                return PermissionResult::reject(None);
+            }
+            return match self.context.authorize_child(actor, request).await {
+                PermissionResponse::Allow if self.context.before_child(actor).await.is_ok() => PermissionResult::approve_once(),
+                PermissionResponse::Deny { reason } => PermissionResult::reject(reason),
+                PermissionResponse::Cancelled | PermissionResponse::Allow => PermissionResult::reject(None),
+            };
+        }
         if self
             .context
             .before_tool_native(NativeToolIdentity::Call(tool_call_id))
@@ -421,7 +436,7 @@ mod tests {
                 .on_hook_with_actor(
                     HookEvent::PreToolUse {
                         input: crate::fixture::hook("native", "read", crate::test_peer::Empty {}),
-                        ctx: github_copilot_sdk::hooks::HookContext {
+                        ctx: copilot_sdk::hooks::HookContext {
                             session_id: SessionId::new("native"),
                         },
                     },

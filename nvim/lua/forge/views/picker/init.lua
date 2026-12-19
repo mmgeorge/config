@@ -530,6 +530,7 @@ render_view = function(instance)
   local input_visible = instance.input_visible == true
   local border_footer = Picker._border_footer(instance, page, width)
   local frame = layout.build(page, selected, width, {
+    available_height = page.inspect_only and window_height(instance.spec, bounds.height, bounds.height) or nil,
     input_visible = input_visible,
     search_visible = (not page.search or not page.search.start_in_normal
       or instance.search_visible or valid_window(instance.search_win)) == true,
@@ -1020,6 +1021,8 @@ install_keymaps = function(instance)
   if not page.read_only then
     command_set.register(set, "previous", function() move_selection(instance, -1) end)
     command_set.register(set, "next", function() move_selection(instance, 1) end)
+  end
+  if not page.read_only and not page.inspect_only then
     command_set.register(set, "select", function() confirm(instance, false) end)
     command_set.register(set, "feedback", function() confirm(instance, true) end)
   end
@@ -1038,7 +1041,7 @@ install_keymaps = function(instance)
   end
   command_set.register(set, "scroll_previous", function() Picker.scroll_content(-1) end)
   command_set.register(set, "scroll_next", function() Picker.scroll_content(1) end)
-  if not page.read_only then
+  if not page.read_only and not page.inspect_only then
     command_set.register(set, "focus_input", function() focus_input(instance) end)
   end
   command_set.register(set, "close", function() Picker.close(true, "user") end)

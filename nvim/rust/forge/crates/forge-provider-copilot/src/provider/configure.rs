@@ -65,6 +65,24 @@ impl CopilotProvider {
             ));
         }
         let session = state.session.read().await.clone();
+        let mut agent_change = next_request.configuration.clone();
+        agent_change.resources.agent_overrides.clone_from(&configuration.resources.agent_overrides);
+        if agent_change == configuration && super::profile::delegation_enabled(&next_request) {
+            crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+            session.apply_agents(
+                &configuration.resources.agent_overrides,
+                ProviderOperation::ThreadConfigure,
+            ).await?;
+            state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
+            state.request.lock().await.configuration = configuration.clone();
+            return Ok(ConfiguredSession {
+                configuration,
+                capabilities: forge_provider_api::capability::CapabilityManifest::from_descriptor(
+                    self.descriptor(),
+                ),
+                watermark: state.sink.watermark(),
+            });
+        }
         if configuration.access == next_request.configuration.access
             && configuration.approval == next_request.configuration.approval
             && configuration.resources == next_request.configuration.resources

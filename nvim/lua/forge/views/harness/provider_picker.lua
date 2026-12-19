@@ -257,7 +257,7 @@ function M.open_skills(options)
     end
     local pending_by_id = {}
     local available = type(skill_list) == "table"
-    local current_skill_list = available and skill_list or {}
+    local current_skill_list = available and vim.deepcopy(skill_list) or {}
     local expanded_by_id = {}
     local default_notice
     local function spec()
@@ -296,14 +296,15 @@ function M.open_skills(options)
               local skill = context.option and context.option.value
               if not skill or (options.is_current and not options.is_current()) then return end
               local id = skill.resource_id or skill.name
-              if pending_by_id[id] then return end
               local change = {}
               pending_by_id[id] = change
+              skill.enabled = not skill.enabled
               picker.update(spec())
-              provider_catalog.set_skill_enabled(skill.name, not skill.enabled, function(_, toggle_error)
+              provider_catalog.set_skill_enabled(skill.name, skill.enabled, function(_, toggle_error)
                 if pending_by_id[id] ~= change then return end
                 pending_by_id[id] = nil
                 if toggle_error then
+                  skill.enabled = not skill.enabled
                   notifications.error(toggle_error, "Harness skills")
                 end
                 if not picker.is_open(owner) or (options.is_current and not options.is_current()) then return end
@@ -317,7 +318,7 @@ function M.open_skills(options)
                   end
                   if next(pending_by_id) then return end
                   available = type(refreshed) == "table"
-                  current_skill_list = available and refreshed or {}
+                  current_skill_list = available and vim.deepcopy(refreshed) or {}
                   if picker.is_open(owner) then picker.update(spec()) end
                 end, options.state)
               end, skill.resource_id, skill.scope, options.state)
@@ -366,6 +367,7 @@ function M.open_mcp(options)
 
   local servers = {}
   local pending_by_id = {}
+  local desired_by_id = {}
   local loading = true
   local failure
   local poll
@@ -376,12 +378,12 @@ function M.open_mcp(options)
     local server = context.option and context.option.value
     if not server or not current() then return end
     local id = server.resource_id or server.name
-    if pending_by_id[id] then return end
     if options.future_defaults and (not server.resource_id or (server.scope ~= "global" and server.scope ~= "workspace")) then
       notifications.error("This server has no editable global or workspace default", "Harness MCP")
       return
     end
     local enabled = not server.enabled
+    desired_by_id[id] = enabled
     local change = {}
     pending_by_id[id] = change
     if options.on_mutation_start then options.on_mutation_start(server, enabled) end
@@ -390,6 +392,7 @@ function M.open_mcp(options)
       if pending_by_id[id] ~= change then return end
       pending_by_id[id] = nil
       if toggle_error then
+        desired_by_id[id] = nil
         if options.on_mutation_error then options.on_mutation_error(toggle_error) end
         notifications.error(toggle_error, "Harness MCP")
       elseif options.on_mutation then
@@ -413,14 +416,18 @@ function M.open_mcp(options)
     local headers = { "Server", "Source", "Transport", "Tokens" }
     local rows = {}
     for _, server in ipairs(servers) do
+      -- Keep the status dot on the last confirmed state while a second toggle
+      -- acts on the user's most recent choice.
+      local id = server.resource_id or server.name
+      local desired = desired_by_id[id]
       local label = (server.enabled and "● " or "○ ") .. server.name
       local problem = mcp_error(server)
       if problem then headers[5] = "Status" end
       local transport = server.transport or "unknown"
       local tokens = token_label(server.token_count, server.token_estimated)
       rows[#rows + 1] = {
-        id = server.resource_id or server.name,
-        value = server,
+        id = id,
+        value = desired == nil and server or vim.tbl_extend("force", server, { enabled = desired }),
         label = label,
         detail = table.concat({ transport, tokens, problem }, "  "),
         columns = { label, source_label(server.scope), transport, tokens, problem },
@@ -466,6 +473,7 @@ function M.open_mcp(options)
         servers = {}
       else
         servers = rows
+        desired_by_id = {}
       end
       render()
       if failure or options.future_defaults or poll then return end

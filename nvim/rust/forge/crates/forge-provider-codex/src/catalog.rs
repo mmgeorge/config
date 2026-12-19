@@ -216,6 +216,46 @@ pub(super) struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Codex auto-discovers user roles without adding a config_file to config/read.
+    /// A workspace file still needs a matching native declaration before promotion.
+    pub(super) fn accepts_role(
+        &self,
+        role: &forge_provider_api::catalog::AgentDefinition,
+        scope: forge_provider_api::catalog::ResourceScope,
+    ) -> bool {
+        match self.config.agents.as_ref().and_then(|agents| agents.get(&role.name)) {
+            Some(AgentSetting::Role { config_file: Some(config_file) }) => {
+                config_file.is_absolute() && role.path.as_ref() == Some(config_file)
+            }
+            Some(AgentSetting::Other(_)) => false,
+            Some(AgentSetting::Role { config_file: None }) | None => {
+                scope == forge_provider_api::catalog::ResourceScope::Global
+                    && role.description.as_deref().is_some_and(|text| !text.trim().is_empty())
+            }
+        }
+    }
+
+    /// Keep user and managed restrictions stronger than an interactive opt-in.
+    pub(super) fn permits_agents(&self) -> bool {
+        let Some(features) = &self.config.features else {
+            return true;
+        };
+        features.multi_agent != Some(false)
+            && features.multi_agent_v2_dynamic_tools != Some(false)
+            && !matches!(
+                features.multi_agent_v2,
+                Some(AgentFeature::Enabled(false))
+                    | Some(AgentFeature::Settings {
+                        disable_native_tools: Some(true),
+                        ..
+                    })
+                    | Some(AgentFeature::Settings {
+                        enabled: Some(false),
+                        ..
+                    })
+            )
+    }
+
     /// A thread override replaces the native array. Preserve earlier name and path rules.
     pub(super) fn skill_rules(&self) -> Vec<crate::resources::SkillRule> {
         self.config.skills.as_ref().and_then(|skills| skills.config.clone()).unwrap_or_default()
@@ -239,12 +279,39 @@ impl ServerConfig {
 
 #[derive(Default, Deserialize)]
 struct Config {
+    agents: Option<BTreeMap<String, AgentSetting>>,
+    features: Option<Features>,
     skills: Option<SkillSettings>,
     // Temporary threads only need plugin names to disable inherited plugins.
     plugins: Option<BTreeMap<String, IgnoredAny>>,
     mcp_servers: Option<BTreeMap<String, Server>>,
     #[serde(rename = "mcpServers")]
     legacy_servers: Option<BTreeMap<String, Server>>,
+}
+
+/// The same native table includes scalar controls such as max_threads.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AgentSetting {
+    Role { config_file: Option<std::path::PathBuf> },
+    Other(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct Features {
+    multi_agent: Option<bool>,
+    multi_agent_v2_dynamic_tools: Option<bool>,
+    multi_agent_v2: Option<AgentFeature>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AgentFeature {
+    Enabled(bool),
+    Settings {
+        enabled: Option<bool>,
+        disable_native_tools: Option<bool>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -390,6 +457,7 @@ pub(super) struct ModelCatalog {
 #[serde(rename_all = "camelCase")]
 struct Model {
     model: Option<String>,
+    multi_agent_version: Option<String>,
     id: Option<String>,
     display_name: Option<String>,
     default_reasoning_effort: Option<String>,
@@ -411,8 +479,15 @@ struct Tier {
     id: Option<String>,
 }
 
+/// Keep the adapter-only V2 decision with the exact model catalog generation.
+#[derive(Clone)]
+pub(crate) struct CatalogModel {
+    pub(crate) model: ProviderModel,
+    pub(crate) supports_v2: bool,
+}
+
 /// Decode supported models, reasoning levels, and service tiers.
-pub(super) fn parse_model_catalog(result: ModelCatalog) -> Vec<ProviderModel> {
+pub(super) fn parse_model_catalog(result: ModelCatalog) -> Vec<CatalogModel> {
     result
         .data
         .into_iter()
@@ -423,7 +498,8 @@ pub(super) fn parse_model_catalog(result: ModelCatalog) -> Vec<ProviderModel> {
                 .into_iter()
                 .filter_map(|entry| entry.reasoning_effort)
                 .collect();
-            Some(ProviderModel {
+            let supports_v2 = model.multi_agent_version.as_deref() == Some("v2");
+            let model = ProviderModel {
                 service_tiers: model
                     .service_tiers
                     .unwrap_or_default()
@@ -445,7 +521,8 @@ pub(super) fn parse_model_catalog(result: ModelCatalog) -> Vec<ProviderModel> {
                 vision: model.supports_vision.unwrap_or_default(),
                 description: model.description,
                 is_default: model.is_default.unwrap_or_default(),
-            })
+            };
+            Some(CatalogModel { model, supports_v2 })
         })
         .collect()
 }

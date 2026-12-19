@@ -1,5 +1,6 @@
 //! Route native callbacks and normalize the ordered Claude stdout stream.
 
+pub(super) mod children;
 pub(super) mod decode;
 
 use self::decode::{
@@ -69,19 +70,19 @@ impl FrameHandler for ClaudeSessionState {
 impl ClaudeSessionState {
     async fn handle_frame(&self, frame: StdoutFrame) -> Result<(), ProviderError> {
         match frame {
-            StdoutFrame::StreamEvent(frame) if frame.parent_tool_use_id.is_none() => {
+            StdoutFrame::StreamEvent(frame) if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() => {
                 self.stream_event(frame.event).await
             }
-            StdoutFrame::Assistant(frame) if frame.parent_tool_use_id.is_none() => {
+            StdoutFrame::Assistant(frame) if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() => {
                 self.assistant(frame).await
             }
-            StdoutFrame::User(frame) if frame.parent_tool_use_id.is_none() => {
+            StdoutFrame::User(frame) if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() => {
                 self.user(frame).await
             }
-            // Native subagents are disallowed, so nested frames carry nothing Harness owns.
-            StdoutFrame::StreamEvent(_) | StdoutFrame::Assistant(_) | StdoutFrame::User(_) => {
-                Ok(())
-            }
+            StdoutFrame::Assistant(frame) => children::assistant(self, frame).await,
+            StdoutFrame::User(frame) => children::user(self, frame).await,
+            // Child text arrives as complete assistant blocks. Never add partial deltas twice.
+            StdoutFrame::StreamEvent(_) => Ok(()),
             StdoutFrame::Result(result) => self.result(result).await,
             StdoutFrame::System(system) => self.system(system).await,
             StdoutFrame::CommandLifecycle(lifecycle) => self.command_lifecycle(lifecycle).await,
@@ -327,6 +328,16 @@ impl ClaudeSessionState {
         let mut events = Vec::new();
         let mut workspace_changed = false;
         let mut tool_called = false;
+        // Claude supplies one metadata object per frame. A batch cannot prove its owner.
+        let mut results = blocks.iter().filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result),
+            _ => None,
+        });
+        if let (Some(result), None) = (results.next(), results.next())
+            && !frame.is_replay && !frame.is_synthetic
+        {
+            children::tool_result(self, result, frame.tool_use_result.as_ref()).await?;
+        }
         {
             let mut decoder = self.decoder.lock().await;
             for block in blocks {
@@ -396,10 +407,13 @@ impl ClaudeSessionState {
                 result.context_tokens_after = metadata.post_tokens;
                 Ok(())
             }
-            SystemFrame::TaskStarted(task) if task.is_backgrounded == Some(true) => {
-                self.notice("Claude Code started a background task, which Forge does not track")
-                    .await
+            SystemFrame::TaskStarted(task) => {
+                if !children::task_started(self, &task).await? && task.is_backgrounded == Some(true) {
+                    self.notice("Claude Code started a background task, which Forge does not track").await?;
+                }
+                Ok(())
             }
+            SystemFrame::TaskNotification(task) => children::notification(self, task).await,
             SystemFrame::ApiRetry(retry) => {
                 let attempt = match (retry.attempt, retry.max_retries) {
                     (Some(attempt), Some(maximum)) => format!(" (attempt {attempt} of {maximum})"),
@@ -424,9 +438,7 @@ impl ClaudeSessionState {
             SystemFrame::Unknown { subtype, .. } => {
                 self.unsupported(&format!("system/{subtype}")).await
             }
-            SystemFrame::TaskStarted(_)
-            | SystemFrame::TaskNotification(_)
-            | SystemFrame::ThinkingTokens
+            SystemFrame::ThinkingTokens
             | SystemFrame::SessionStateChanged { .. }
             | SystemFrame::Recognized { .. } => Ok(()),
         }

@@ -1,12 +1,8 @@
-//! Compose the `/capabilities` menu from provider facts and Harness-owned workflows.
-//!
-//! The provider API reports only which provider operations are supported and when a change to
-//! them applies. Menu grouping, labels, required-contract markers, implementation ownership, and
-//! explanations are presentation policy, so Harness derives them here. Harness-owned workflows
-//! such as goals, queues, and child agents never depend on a provider and appear as Forge rows.
+//! Compose the read-only Capabilities tab from the adapter report and effective host settings.
 
 use forge_provider_api::capability::{
-    Capability, CapabilityApplication, CapabilityId, CapabilityManifest, Support,
+    Capability, CapabilityApplication, CapabilityId, CapabilityManifest, CapabilityMethod,
+    CapabilitySource, Support, UnavailableReason,
 };
 use serde::Serialize;
 
@@ -30,16 +26,10 @@ pub enum HostCapabilityId {
     Plans,
     Questions,
     SessionDelete,
-    AgentObserve,
-    AgentSpawn,
-    AgentFollowup,
-    AgentMessage,
-    AgentInterrupt,
-    AgentCrossProvider,
+    Checks,
+    CheckTimeout,
     LspTools,
-    SubagentTools,
     SessionTools,
-    NativeImport,
 }
 
 /// Identify one menu row by its provider or host capability; both serialize as one flat string.
@@ -60,10 +50,12 @@ pub struct CapabilityRow {
     pub implementation: CapabilityImplementation,
     pub support: Support,
     pub application: CapabilityApplication,
-    pub reason: &'static str,
+    pub method: Option<CapabilityMethod>,
+    pub unavailable: Option<UnavailableReason>,
+    pub reason: String,
 }
 
-/// Present the provider manifest and Harness workflows as one `/capabilities` response.
+/// Present the provider manifest and Harness workflows as one inspect-only response.
 #[derive(Clone, Debug, Serialize)]
 pub struct CapabilityMenu {
     pub provider: forge_provider_api::ProviderId,
@@ -71,6 +63,8 @@ pub struct CapabilityMenu {
     pub revision: u64,
     pub effective_revision: u64,
     pub provider_version: Option<String>,
+    pub source: CapabilitySource,
+    pub transport: Option<String>,
     pub notice: Vec<String>,
     pub capability: Vec<CapabilityRow>,
 }
@@ -104,139 +98,138 @@ const fn provider_row(
 
 fn provider_row_text(id: CapabilityId) -> ProviderRowText {
     use CapabilityImplementation::{Forge, Provider};
-    const REQUIRED: &str = "Required provider contract";
-    let required = |label| ProviderRowText {
+    let required = |label, reason| ProviderRowText {
         required: true,
-        ..provider_row("Conversation", label, Provider, REQUIRED)
+        ..provider_row("Conversation", label, Provider, reason)
     };
     match id {
-        CapabilityId::Prompt => required("Streaming prompts"),
-        CapabilityId::Cancel => required("Cancel active work"),
-        CapabilityId::Resume => required("Resume conversation"),
-        CapabilityId::Cleanup => required("Collect provider execution"),
-        CapabilityId::Tools => required("Harness control tools"),
+        CapabilityId::Prompt => required("Streaming prompts", "Send a message and display the provider's response as it arrives, including progress and tool activity."),
+        CapabilityId::Cancel => required("Cancel active work", "Ask the provider to stop the current turn. Stopping work leaves completed edits on disk."),
+        CapabilityId::Resume => required("Resume conversation", "Reconnect to the provider's saved conversation so the next prompt continues with its earlier context."),
+        CapabilityId::Cleanup => required("Collect provider execution", "Wait for outstanding provider work to finish and release its resources before closing the session."),
+        CapabilityId::Tools => required("Harness control tools", "Let the provider call tools registered by Forge. Session settings determine which tools are available."),
         CapabilityId::NativeFork => provider_row(
-            "Provider",
+            "History",
             "Fork provider conversation",
             Provider,
-            "Requires native provider history fork",
+            "Start a separate conversation from a point in provider history. Later prompts in the new branch leave the original conversation unchanged.",
         ),
         CapabilityId::NativeCompact => provider_row(
-            "Provider",
+            "History",
             "Compact context manually",
             Provider,
-            "Requires an explicit provider compaction operation",
+            "Ask the provider to summarize earlier messages to free context space before the next prompt.",
         ),
         CapabilityId::NativeSteer => provider_row(
-            "Provider",
+            "Steering",
             "Steer active work",
             Provider,
-            "Queued prompts remain available when steering is unsupported",
+            "Deliver new instructions to a running turn. If the provider cannot accept them, you can still queue a follow-up.",
         ),
         CapabilityId::NativeTurnRollback => provider_row(
-            "Provider",
+            "History",
             "Retract output-free cancelled prompt",
             Provider,
-            "Cancellation still stops work without history retraction",
+            "Remove a cancelled prompt from provider history when it produced no output. Cancellation can still stop work if the prompt stays in history.",
         ),
         CapabilityId::NativeConversationRewind => provider_row(
-            "Provider",
+            "History",
             "Roll back conversation",
             Provider,
-            "Undo reports conversation rollback as unsupported without native rewind",
+            "Discard later native history. Workspace checkpoint restoration is separate.",
         ),
         CapabilityId::CompactionLifecycle => provider_row(
-            "Provider",
+            "History",
             "Compaction timeline events",
             Provider,
-            "Shows provider evidence only",
+            "Show when the provider starts and finishes shortening context. Forge relies on provider events to mark these boundaries.",
         ),
         CapabilityId::BackgroundCompaction => provider_row(
-            "Provider",
+            "History",
             "Observe background compaction",
             Provider,
-            "Requires compaction events outside an active prompt",
+            "Track automatic context reduction between turns, even when no prompt is running.",
         ),
         CapabilityId::CompactionSummary => provider_row(
-            "Provider",
+            "History",
             "Compaction summary",
             Provider,
-            "Requires a provider-exposed summary",
+            "Show the condensed text the provider kept in place of earlier messages, when it shares that text.",
         ),
         CapabilityId::CompactionMetrics => provider_row(
-            "Provider",
+            "History",
             "Compaction metrics",
             Provider,
-            "Requires provider-exposed usage evidence",
+            "Show how context usage changes during compaction using token counts reported by the provider.",
         ),
         CapabilityId::ModelSelection => provider_row(
-            "Provider",
+            "Models",
             "Select model",
             Provider,
-            "Model preferences remain specific to each provider",
+            "Choose which model answers subsequent prompts. Forge remembers the choice separately for each provider.",
         ),
         CapabilityId::EffortSelection => provider_row(
-            "Provider",
+            "Models",
             "Select reasoning effort",
             Provider,
-            "Choices come from the selected provider",
+            "Adjust how much reasoning the model uses before answering. The available levels depend on the selected model.",
         ),
         CapabilityId::FastMode => provider_row(
-            "Provider",
+            "Models",
             "Fast service tier",
             Provider,
-            "Requires provider service-tier support",
+            "Request the provider's fast processing tier for eligible models. Pricing and availability depend on the account.",
         ),
         CapabilityId::UltrafastMode => provider_row(
-            "Provider",
+            "Models",
             "Ultrafast service tier",
             Provider,
-            "Requires provider service-tier support",
+            "Request the provider's ultrafast processing tier. The provider determines which models and accounts can use it.",
         ),
         CapabilityId::SkillCatalog => provider_row(
-            "Provider",
-            "Select skills",
+            "Skills",
+            "Discover skills",
             Provider,
-            "Requires an enforceable skill selection",
+            "List skill definitions separately from changing their enablement.",
         ),
         CapabilityId::McpCatalog => provider_row(
-            "Provider",
-            "Select MCP servers",
+            "MCP",
+            "Discover MCP servers",
             Provider,
-            "Requires enforceable server selection",
+            "List configured servers separately from connection status or selection.",
         ),
         CapabilityId::PermissionCallbacks => ProviderRowText {
             required: true,
             ..provider_row(
                 "Security",
-                "Saved approval rules",
-                Forge,
-                "Forge persists rules and answers individual provider requests",
+                "Provider approval requests",
+                Provider,
+                "Forge can answer requests the provider forwards. Native decisions can bypass callbacks.",
             )
         },
         CapabilityId::OsSandbox => provider_row(
             "Security",
             "Enforce OS sandbox",
             Provider,
-            "Only integrations that declare enforced OS isolation enable this control",
+            "Restrict provider processes through the operating system. Forge approval prompts alone cannot confine a process.",
         ),
         CapabilityId::BackgroundTerminals => provider_row(
-            "Provider",
+            "Execution",
             "Inspect background terminals",
             Provider,
-            "Requires an explicit provider terminal inventory",
+            "List background commands that the provider still tracks so you can inspect work continuing after a turn.",
         ),
         CapabilityId::FileDiff => provider_row(
-            "Provider",
+            "Observability",
             "Provider file diffs",
             Provider,
-            "Projects structured provider changes into tool history and the exchange timeline",
+            "Show changes reported by native editing tools in tool history and the timeline. Shell writes may lack a structured diff.",
         ),
         CapabilityId::BackgroundTermination => provider_row(
-            "Provider",
+            "Execution",
             "Terminate one background terminal",
             Provider,
-            "Root cancellation remains available without independent terminal controls",
+            "Stop one background command while leaving the rest of the session running. Without individual controls you can still cancel the active turn.",
         ),
         CapabilityId::IsolatedGeneration => ProviderRowText {
             unsupported_reason: Some(
@@ -246,24 +239,24 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
                 "Harness",
                 "Generate recap, session name, and commit text",
                 Provider,
-                "Generation must not append to the main provider conversation",
+            "Use a separate prompt for short text such as a recap or commit message. Its output stays out of the main conversation.",
             )
         },
         CapabilityId::NativeAgentSuppression => provider_row(
-            "Provider",
+            "Subagents",
             "Disable provider-native agent tools",
             Provider,
-            "Requires an integration that can disable provider-native delegation",
+            "Prevent the provider from starting new children when you turn agents off. Existing child transcripts remain available.",
         ),
         CapabilityId::SkillMutation => ProviderRowText {
             unsupported_reason: Some(
                 "This integration cannot replace skill selections on an existing binding",
             ),
             ..provider_row(
-                "Settings",
+                "Skills",
                 "Apply skill selection",
                 Provider,
-                "Forge persists desired selection and verifies the provider result",
+            "Choose which skills the provider should load. Forge saves the selection and checks whether the provider applied it.",
             )
         },
         CapabilityId::McpMutation => ProviderRowText {
@@ -271,23 +264,137 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
                 "This integration cannot replace MCP selections on an existing binding",
             ),
             ..provider_row(
-                "Settings",
+                "MCP",
                 "Apply MCP selection",
                 Provider,
-                "Forge persists desired selection independently of native provider configuration",
+            "Choose which MCP servers the session should use. Forge stores this preference separately from the provider's own configuration.",
             )
         },
         CapabilityId::McpRuntimeStatus => provider_row(
-            "Provider",
+            "MCP",
             "Inspect MCP connection status",
             Provider,
-            "Requires provider observation of server readiness or tool inventory",
+            "Check which configured MCP servers are connected and ready to serve requests.",
         ),
         CapabilityId::McpToolCatalog => provider_row(
-            "Provider",
+            "MCP",
             "Browse MCP tool definitions",
             Provider,
-            "Requires provider observation of server readiness or tool inventory",
+            "Inspect the tools each MCP server advertises. A configured server may not yet have reported its tools.",
+        ),
+        CapabilityId::InstructionCatalog => provider_row(
+            "Instructions",
+            "List instruction sources",
+            Provider,
+            "List instructions resolved by this provider.",
+        ),
+        CapabilityId::InstructionSelection => provider_row(
+            "Instructions",
+            "Select instruction sources",
+            Provider,
+            "Apply workspace exclusions to native instruction files.",
+        ),
+        CapabilityId::AgentCatalog => provider_row(
+            "Subagents",
+            "Agent discovery",
+            Provider,
+            "List native agent definitions.",
+        ),
+        CapabilityId::NativeSpawn => provider_row(
+            "Subagents",
+            "Native spawning",
+            Provider,
+            "Let the provider delegate work to a child using its own agent tools. The selected model must expose those tools.",
+        ),
+        CapabilityId::AgentEnablement => provider_row(
+            "Subagents",
+            "Enable individual agents",
+            Provider,
+            "Control automatic selection and explicit requests by name.",
+        ),
+        CapabilityId::AgentModel => provider_row(
+            "Subagents",
+            "Child model override",
+            Provider,
+            "Choose a role's default model.",
+        ),
+        CapabilityId::AgentEffort => provider_row(
+            "Subagents",
+            "Child reasoning override",
+            Provider,
+            "Choose a role's default reasoning effort.",
+        ),
+        CapabilityId::AgentServiceTier => provider_row(
+            "Subagents",
+            "Child service tier",
+            Provider,
+            "Select a child service tier independently of the parent.",
+        ),
+        CapabilityId::ChildToolInheritance => provider_row(
+            "Tool access",
+            "Child tool inheritance",
+            Provider,
+            "Expose registered tools to a native child.",
+        ),
+        CapabilityId::ChildToolExclusion => provider_row(
+            "Tool access",
+            "Individual tool exclusion",
+            Provider,
+            "Hide a registered tool from every child.",
+        ),
+        CapabilityId::MainToolIsolation => provider_row(
+            "Tool access",
+            "Main tool isolation",
+            Provider,
+            "Prevent children from running tools reserved for Main, including check_run and goal_complete.",
+        ),
+        CapabilityId::ChildCallerIdentity => provider_row(
+            "Tool access",
+            "Child caller identification",
+            Provider,
+            "Match a tool request to the child that issued it before Forge runs the tool. This lets Forge enforce Main-only restrictions on identified calls.",
+        ),
+        CapabilityId::ChildApproval => provider_row(
+            "Tool access",
+            "Child approval requests",
+            Provider,
+            "Show approval requests that the provider forwards during child work. A request can use the session's approval rules without naming a child.",
+        ),
+        CapabilityId::ChildInterrupt => provider_row(
+            "Subagents",
+            "Individual cancellation",
+            Provider,
+            "Stop one child without affecting its parent or siblings.",
+        ),
+        CapabilityId::ChildActivity => provider_row(
+            "Observability",
+            "Live child activity",
+            Provider,
+            "Observe child events while the child runs.",
+        ),
+        CapabilityId::ChildReplay => provider_row(
+            "Observability",
+            "Child timeline recovery",
+            Provider,
+            "Read retained child history after execution.",
+        ),
+        CapabilityId::ChildEditAttribution => provider_row(
+            "Observability",
+            "Changed files by child",
+            Provider,
+            "Show which child changed a file when a reported edit identifies its author. A workspace diff alone cannot establish who made the change.",
+        ),
+        CapabilityId::ShellTimeout => provider_row(
+            "Timeouts",
+            "Native shell deadline",
+            Provider,
+            "Apply the configured timeout to model-initiated shell commands.",
+        ),
+        CapabilityId::McpTimeout => provider_row(
+            "Timeouts",
+            "MCP tool deadline",
+            Provider,
+            "Apply the configured timeout to inherited MCP tool calls.",
         ),
         CapabilityId::FilesystemAccess => provider_row(
             "Security",
@@ -298,140 +405,107 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
     }
 }
 
-/// Harness-owned workflows, grouped as the menu presents them. Every entry is supported for
-/// every provider because Harness implements it.
+/// Describe host workflows separately from the session settings that enable them.
 const HOST_WORKFLOW: &[(HostCapabilityId, &str, &str, CapabilityApplication, &str)] = &[
     (
         HostCapabilityId::Goals,
         "Harness",
         "Set, pause, resume, and clear goals",
         CapabilityApplication::Immediate,
-        "Forge owns this workflow",
+        "Keep an objective active across turns. Pause it to work on something else, resume it later or clear it to end the workflow.",
     ),
     (
         HostCapabilityId::Queue,
         "Harness",
         "Queue prompts",
         CapabilityApplication::Immediate,
-        "Forge owns this workflow",
+        "Save a follow-up while the current turn runs. Forge delivers it when the session is ready, even if the provider cannot steer active work.",
     ),
     (
         HostCapabilityId::Undo,
         "Harness",
         "Restore workspace checkpoint",
         CapabilityApplication::Immediate,
-        "Forge owns this workflow",
+        "Restore files captured by a workspace checkpoint. Rewinding the provider's conversation is a separate operation.",
     ),
     (
         HostCapabilityId::Plans,
         "Harness",
         "Plan review and execution",
         CapabilityApplication::Immediate,
-        "Forge owns this workflow",
+        "Review proposed changes before implementation. Forge keeps the accepted revision so it can compare the finished work with the plan.",
     ),
     (
         HostCapabilityId::Questions,
         "Harness",
         "Harness question forms",
         CapabilityApplication::Immediate,
-        "Forge owns this workflow",
+        "Answer structured questions in the editor. Forge sends the selected choices or written answers back to the waiting interaction.",
     ),
     (
         HostCapabilityId::SessionDelete,
         "Harness",
         "Delete Forge history",
         CapabilityApplication::Immediate,
-        "Forge owns this workflow",
+        "Remove the saved session from Forge history. This does not undo workspace edits or guarantee deletion of the provider's own history.",
     ),
     (
-        HostCapabilityId::AgentObserve,
-        "Harness",
-        "Inspect child timelines",
+        HostCapabilityId::Checks,
+        "Tool access",
+        "Main-only checks",
         CapabilityApplication::Immediate,
-        CHILD_AGENT_REASON,
+        "Run saved checks from Main while children work. Main tool isolation determines whether Forge can reject child calls to check_run.",
     ),
     (
-        HostCapabilityId::AgentSpawn,
-        "Harness",
-        "Spawn independent child conversations",
+        HostCapabilityId::CheckTimeout,
+        "Timeouts",
+        "Check execution timeout",
         CapabilityApplication::Immediate,
-        CHILD_AGENT_REASON,
-    ),
-    (
-        HostCapabilityId::AgentFollowup,
-        "Harness",
-        "Queue child follow-up tasks",
-        CapabilityApplication::Immediate,
-        CHILD_AGENT_REASON,
-    ),
-    (
-        HostCapabilityId::AgentMessage,
-        "Harness",
-        "Persist child informational messages",
-        CapabilityApplication::Immediate,
-        CHILD_AGENT_REASON,
-    ),
-    (
-        HostCapabilityId::AgentInterrupt,
-        "Harness",
-        "Interrupt one child or all children",
-        CapabilityApplication::Immediate,
-        CHILD_AGENT_REASON,
-    ),
-    (
-        HostCapabilityId::AgentCrossProvider,
-        "Harness",
-        "Select each child's provider and model",
-        CapabilityApplication::Immediate,
-        CHILD_AGENT_REASON,
+        "The check supervisor keeps the deadline assigned when each check starts.",
     ),
     (
         HostCapabilityId::LspTools,
-        "Settings",
-        "Query running editor language servers",
+        "Tool access",
+        "Language server tools",
         CapabilityApplication::Settled,
-        "Off by default. Read-only agent queries; interactive plan navigation stays available",
-    ),
-    (
-        HostCapabilityId::SubagentTools,
-        "Settings",
-        "Enable root model delegation tools",
-        CapabilityApplication::Settled,
-        "Off by default. Manual child spawning remains available and children cannot delegate",
+        "Use running editor language servers within the caller's access scope.",
     ),
     (
         HostCapabilityId::SessionTools,
-        "Settings",
+        "Tool access",
         "Inspect and search Harness sessions",
         CapabilityApplication::Settled,
-        "On by default. Disabling hides history tools but retains configuration inspection and the Harness skill",
-    ),
-    (
-        HostCapabilityId::NativeImport,
-        "Settings",
-        "Import native skills and MCP definitions",
-        CapabilityApplication::Settled,
-        "Explicit source preview and selection. Imported entries start disabled and preserve native value references",
+        "Disabling history tools leaves configuration inspection available.",
     ),
 ];
 
-const CHILD_AGENT_REASON: &str =
-    "Harness owns child identity, fresh history, task queues, cancellation, and durable outcomes";
-
 fn provider_capability_row(capability: &Capability) -> CapabilityRow {
     let text = provider_row_text(capability.id);
-    let reason = match (&capability.support, text.unsupported_reason) {
-        (Support::Unsupported, Some(unsupported_reason)) => unsupported_reason,
-        _ => text.reason,
-    };
+    let mut reason = text.reason.to_owned();
+    let detail = capability.explanation.as_deref().or_else(|| {
+        matches!(capability.support, Support::Unsupported)
+            .then_some(text.unsupported_reason)
+            .flatten()
+    });
+    if let Some(detail) = detail.filter(|detail| !detail.is_empty() && *detail != text.reason) {
+        reason.push('\n');
+        reason.push_str(detail);
+    }
     CapabilityRow {
         id: CapabilityRowId::Provider(capability.id),
         group: text.group,
         label: text.label,
         required: text.required,
-        implementation: text.implementation,
+        implementation: if capability.method == CapabilityMethod::Forge {
+            CapabilityImplementation::Forge
+        } else {
+            text.implementation
+        },
         support: capability.support.clone(),
         application: capability.application,
+        method: (!matches!(capability.support, Support::Unsupported)).then_some(capability.method),
+        unavailable: matches!(capability.support, Support::Unsupported)
+            .then_some(capability.unavailable.unwrap_or(UnavailableReason::Unsupported)),
         reason,
     }
 }
@@ -442,7 +516,11 @@ impl CapabilityMenu {
     /// Provider rows keep the manifest order; Harness workflow rows follow the required
     /// conversation contract so the menu lists Forge-owned behavior before optional provider
     /// features.
-    pub fn compose(provider_label: String, manifest: CapabilityManifest) -> Self {
+    pub fn compose(
+        provider_label: String,
+        manifest: CapabilityManifest,
+        settings: &crate::broker::BrokerSnapshot,
+    ) -> Self {
         let (required, optional): (Vec<_>, Vec<_>) = manifest
             .capability
             .iter()
@@ -450,15 +528,39 @@ impl CapabilityMenu {
             .partition(|row| row.group == "Conversation");
         let host = HOST_WORKFLOW
             .iter()
-            .map(|&(id, group, label, application, reason)| CapabilityRow {
-                id: CapabilityRowId::Host(id),
-                group,
-                label,
-                required: false,
-                implementation: CapabilityImplementation::Forge,
-                support: Support::Supported,
-                application,
-                reason,
+            .map(|&(id, group, label, application, reason)| {
+                let enabled = match id {
+                    HostCapabilityId::LspTools => settings.lsp_tools,
+                    HostCapabilityId::SessionTools => settings.session_tools,
+                    HostCapabilityId::Goals
+                    | HostCapabilityId::Queue
+                    | HostCapabilityId::Undo
+                    | HostCapabilityId::Plans
+                    | HostCapabilityId::Questions
+                    | HostCapabilityId::SessionDelete
+                    | HostCapabilityId::Checks
+                    | HostCapabilityId::CheckTimeout => true,
+                };
+                CapabilityRow {
+                    id: CapabilityRowId::Host(id),
+                    group,
+                    label,
+                    required: false,
+                    implementation: CapabilityImplementation::Forge,
+                    support: if enabled {
+                        Support::Supported
+                    } else {
+                        Support::Unsupported
+                    },
+                    application,
+                    method: enabled.then_some(CapabilityMethod::Forge),
+                    unavailable: (!enabled).then_some(UnavailableReason::Disabled),
+                    reason: if enabled {
+                        reason.to_owned()
+                    } else {
+                        format!("Disabled in the current session. {reason}")
+                    },
+                }
             });
         Self {
             provider: manifest.provider,
@@ -466,8 +568,26 @@ impl CapabilityMenu {
             revision: manifest.revision,
             effective_revision: manifest.effective_revision,
             provider_version: manifest.provider_version,
+            source: manifest.source,
+            transport: manifest.transport,
             notice: manifest.notice,
             capability: required.into_iter().chain(host).chain(optional).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_menu_keeps_operation_and_provider_explanation() {
+        let capability = Capability::forge(
+            CapabilityId::MainToolIsolation,
+            "The orchard adapter checks the caller before opening the gate.",
+        );
+        let row = provider_capability_row(&capability);
+        assert!(row.reason.contains("Prevent children"));
+        assert!(row.reason.contains("checks the caller"));
     }
 }

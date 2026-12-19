@@ -21,6 +21,23 @@ struct SkillQuery {
     cwds: Vec<String>,
 }
 
+/// Ordinary resume and opening a durable fork both rebuild overrides from the original file.
+#[tokio::test]
+async fn resumed_role_receives_a_private_override_until_a_child_confirms_it() {
+    let history = forge_provider_api::SessionHistory::Durable {
+        resume: Some(forge_provider_api::ProviderSessionId::try_from(peer::THREAD.to_owned()).unwrap()),
+    };
+    let (provider, opened, _socket, _directory, _listener) =
+        open_version(history, Some("codex/0.177.3"), true, true).await;
+    let opened = opened.unwrap();
+    let query = forge_provider_api::QueryContext::Binding(opened.binding.id.clone());
+    let roles = provider.agent_definition_list(context(), query).await.unwrap().unwrap();
+    let role = roles.iter().find(|role| role.name == "port-surveyor").unwrap();
+    assert!(role.controls.model && role.controls.effort);
+    assert!(role.applied.is_none());
+    provider.shutdown(context()).await.unwrap();
+}
+
 /// Resolve editable role files without implying the running thread accepted them.
 #[tokio::test]
 async fn agent_files_follow_workspace_layers_and_refresh_for_bindings() {
@@ -37,6 +54,12 @@ async fn agent_files_follow_workspace_layers_and_refresh_for_bindings() {
     assert_eq!(role.path.as_ref(), Some(&path));
     assert_eq!(role.model.as_deref(), Some("coastal"));
     assert_eq!(role.enabled, None);
+    assert!(!role.controls.model && !role.controls.effort);
+    let scoped = QueryContext::Binding(session.binding.id.clone());
+    let observed = provider.agent_definition_list(context(), scoped).await.unwrap().unwrap();
+    let same = observed.iter().find(|role| role.name == "tide-reader").unwrap();
+    assert!(!same.controls.model && !same.controls.effort);
+    assert!(same.applied.is_none());
     std::fs::remove_file(&path).unwrap();
     let binding = QueryContext::Binding(session.binding.id.clone());
     let roles = provider.agent_definition_list(context(), binding).await.unwrap().unwrap();

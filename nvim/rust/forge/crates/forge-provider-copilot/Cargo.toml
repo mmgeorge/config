@@ -16,7 +16,7 @@ forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-provider-runtime = { workspace = true }
 futures-util = { workspace = true }
-github-copilot-sdk = { workspace = true, features = ["derive"] }
+copilot-sdk = { workspace = true, features = ["derive"] }
 hex = { workspace = true }
 process-wrap = { workspace = true, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
 semver = { workspace = true }

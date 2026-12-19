@@ -145,6 +145,48 @@ fn collect<'source>(
                     result,
                 );
             }
+            TimelineEntry::ObservedAgent { id, agent, children, .. } => {
+                if agent.availability() == crate::agent::ObservedAgentAvailability::Available
+                    && !matches!(agent.state(), crate::agent::ObservedAgentState::Finished(_))
+                {
+                    if agent.exchanges().is_empty()
+                        && let crate::agent::ObservedAgentState::Active(state) = agent.state()
+                        && seen.insert(id.as_str())
+                    {
+                        result.push(StatusAgent {
+                            exchange_id: id.clone(),
+                            depth,
+                            label: agent.label().to_owned(),
+                            model_label: None,
+                            starting: state == forge_provider_api::agent::AgentActiveState::Starting,
+                            clock: ExchangeClock::Running { elapsed_ms: 0, started_at_ms: agent.created_at_ms() },
+                            tool_timing: crate::exchange::ExchangeMetrics::default().tool_timing(),
+                            tool_completed: 0,
+                            tool_total: 0,
+                            reasoning_summary: None,
+                        });
+                    }
+                    for exchange in agent.exchanges().iter().filter(|exchange| !exchange.is_finished()) {
+                        if !seen.insert(exchange.id.as_str()) {
+                            continue;
+                        }
+                        result.push(StatusAgent {
+                            exchange_id: exchange.id.clone(),
+                            depth,
+                            label: agent.label().to_owned(),
+                            model_label: exchange.turn.first().and_then(|turn| turn.resolved_model())
+                                .map(|model| model.model_id.as_str().to_owned()),
+                            starting: false,
+                            clock: exchange.clock,
+                            tool_timing: exchange.metrics.tool_timing(),
+                            tool_completed: exchange.tool_counter.completed,
+                            tool_total: exchange.tool_counter.total,
+                            reasoning_summary: None,
+                        });
+                    }
+                }
+                collect(in_creation_order(children), depth + 1, status_thoughts, seen, result);
+            }
             _ => {}
         }
     }
@@ -157,7 +199,8 @@ fn in_creation_order<'source>(
     let mut ordered = entry_list.into_iter().collect::<Vec<_>>();
     ordered.sort_by_cached_key(|entry| {
         let created_at_ms = match entry {
-            TimelineEntry::AgentLifecycle { created_at_ms, .. } => *created_at_ms,
+            TimelineEntry::AgentLifecycle { created_at_ms, .. }
+            | TimelineEntry::ObservedAgent { created_at_ms, .. } => *created_at_ms,
             _ => 0,
         };
         (created_at_ms, entry.id())

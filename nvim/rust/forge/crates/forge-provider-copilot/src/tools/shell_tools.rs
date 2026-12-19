@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use github_copilot_sdk::{Tool, ToolInvocation, ToolResult, tool::ToolHandler};
+use copilot_sdk::{Tool, ToolInvocation, ToolResult, tool::ToolHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -338,10 +338,15 @@ impl ToolHandler for ShellHandler {
     async fn call(
         &self,
         invocation: ToolInvocation,
-    ) -> Result<ToolResult, github_copilot_sdk::Error> {
+    ) -> Result<ToolResult, copilot_sdk::Error> {
+        if invocation.agent_id.is_some() {
+            return Ok(ToolResult::Expanded(copilot_sdk::ToolResultExpanded::new(
+                "The root shell helper is unavailable to subagents", "failure",
+            )));
+        }
         let Some(tool) = ShellTool::parse(&invocation.tool_name) else {
             return Ok(ToolResult::Expanded(
-                github_copilot_sdk::ToolResultExpanded::new(
+                copilot_sdk::ToolResultExpanded::new(
                     "Unsupported shell operation",
                     "failure",
                 ),
@@ -373,7 +378,7 @@ impl ToolHandler for ShellHandler {
                     _ => "Shell operation failed",
                 };
                 ToolResult::Expanded(
-                    github_copilot_sdk::ToolResultExpanded::new(message, "failure")
+                    copilot_sdk::ToolResultExpanded::new(message, "failure")
                         .with_error(message),
                 )
             }

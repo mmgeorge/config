@@ -4,7 +4,7 @@
 
 ## Capture
 
-With Git checkpoints enabled, Harness captures a baseline before tools can edit the workspace and a closing checkpoint after delegated work, checks and repairs settle. Managed children share their parent's workspace evidence. Read-only Plan Review answers skip capture. If the host stops before a closing checkpoint commits, file undo cannot infer that boundary from a later workspace.
+With Git checkpoints enabled, Harness captures a baseline before tools can edit the workspace and a closing checkpoint after delegated work, checks and repairs settle. Native child writes in the same checkout share the parent's workspace evidence. Read-only Plan Review answers skip capture. If the host stops before a closing checkpoint commits, file undo cannot infer that boundary from a later workspace.
 
 The [repository service](git-repositories.md) identifies changed paths. Each checkpoint references a Git tree plus overrides for local content, deletions, file modes and checkout conversions. The initial baseline includes pre-existing staged and unstaged work. Capture observes files individually, so edits concurrent with capture can fall into the next checkpoint.
 
@@ -17,6 +17,8 @@ Providers with a pre-tool hook can start reasoning during capture. Others wait b
 ## Change attribution
 
 The timeline offers two accounts of an exchange. **Checkpoint** compares the complete snapshots, including changes from commands, formatters and external writers. **Edits** replays successful structured operations from the parent, children and host in commit order. A missing starting version or uncertain ordering can leave that replay incomplete.
+
+The broker forwards a structured child edit under the child turn that produced it. An LSP operation can also supply host-side evidence. A shell command may change the checkpoint without reporting a structured edit. Overlapping activity and a later disk read cannot supply a missing original version or establish authorship.
 
 A path alone cannot identify who wrote each part of a file. Undo compares the recorded endpoints and warns about discrepancies, including edits between exchanges. Only the checkpoint pair determines which paths it restores.
 

@@ -130,6 +130,8 @@ struct ExpandedSections {
     thought: Option<Vec<ProjectedEntry>>,
     checks: Option<ProjectedEntry>,
     agents: Option<ProjectedEntry>,
+    agents_expanded: bool,
+    observed_heading: Option<String>,
     questions: Option<Vec<ProjectedEntry>>,
     notice_patches: HashMap<i64, Vec<ProjectedEntry>>,
 }
@@ -270,15 +272,9 @@ pub(super) fn collapsed_exchanges(
         .map(SavedExchange::closed_record)
         .collect::<Vec<_>>();
     exchanges.extend(open::unfinished_exchanges(connection, session_id, None)?);
-    let flagged = exchanges
-        .iter()
-        .filter(|exchange| {
-            exchange.closed().is_none_or(|summary| summary.timeline_has_notices)
-        })
-        .map(SavedExchange::id)
-        .collect::<Vec<_>>();
-    let mut notices = exchange_notices(connection, &flagged)?;
     let exchange_ids = exchanges.iter().map(SavedExchange::id).collect::<Vec<_>>();
+    // Native child notices commit independently of the root summary. Read only visible headers.
+    let mut notices = exchange_notices(connection, &exchange_ids)?;
     let mut questions = HashMap::<i64, Vec<SavedQuestion>>::new();
     for question in saved_question::list(connection, &exchange_ids)? {
         questions
@@ -372,12 +368,7 @@ pub(in crate::storage::event_store) fn saved_exchange(
         return open::unfinished_exchange(connection, session_id, exchange_id);
     };
     let mut exchange = SavedExchange::closed_record(record);
-    if exchange
-        .closed()
-        .is_some_and(|summary| summary.timeline_has_notices)
-    {
-        exchange.notices = notice::current_for_exchanges(connection, &[exchange_id])?;
-    }
+    exchange.notices = notice::current_for_exchanges(connection, &[exchange_id])?;
     exchange.questions = saved_question::list(connection, &[exchange_id])?
         .into_iter()
         .filter(|question| question.exchange_id == exchange_id)
@@ -563,7 +554,8 @@ fn render_expanded_sections(
             );
         }
     }
-    if exchange.has_agents && folds.contains(&FoldId(format!("{key}:agents"))) {
+    sections.agents_expanded = folds.contains(&FoldId(format!("{key}:agents")));
+    if exchange.has_agents && sections.agents_expanded {
         let agents = saved_agents(connection, exchange_id)?;
         sections.agents = Some(render_agent_results(width, &key, &agents, heading_display)?);
     }
@@ -1266,6 +1258,56 @@ fn text_range(stream_id: Option<&str>, byte_end: Option<u64>) -> Result<Option<T
     }
 }
 
+use crate::agent::summary::ChildSummary;
+
+/// Restrict the summary to the same visible notices as the inline child links.
+/// Earlier snapshots contain lifecycle metadata but no compact measurements.
+fn observed_summaries(connection: &Connection, exchange: &SavedExchange) -> Result<Vec<ChildSummary>> {
+    use crate::agent::ObservedAgentState;
+    let ids = exchange.notices.iter()
+        .filter(|notice| notice.body.as_ref().is_some_and(|body| body.stream_id.starts_with("native-agent:")))
+        .map(|notice| notice.id)
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT item_id, json_extract(detail_json, '$.summary'), display_at_ms,
+                coalesce(json_extract(detail_json, '$.description.nickname'),
+                         json_extract(detail_json, '$.description.definition'),
+                         json_extract(detail_json, '$.key.agent_id'), 'child'),
+                json_extract(detail_json, '$.state')
+         FROM notice WHERE id IN (SELECT value FROM json_each(?1))
+           AND exchange_id = ?2 AND item_id = body_stream_id AND retired_at_ms IS NULL
+         ORDER BY display_at_ms, item_id",
+    )?;
+    let mut rows = statement.query(rusqlite::params![serde_json::to_string(&ids)?, exchange.id()])?;
+    let mut children = Vec::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let mut child = if let Some(json) = row.get::<_, Option<String>>(1)? {
+            let summary: ChildSummary = serde_json::from_str(&json)?;
+            ensure!(summary.key == key, "native summary has a different child identity");
+            summary
+        } else {
+            ChildSummary {
+                key,
+                name: row.get(3)?,
+                state: serde_json::from_str(&row.get::<_, String>(4)?)?,
+                started: row.get(2)?,
+                finished: None,
+                model: None,
+                totals: Default::default(),
+            }
+        };
+        if !matches!(child.state, ObservedAgentState::Finished(_)) {
+            child.state = ObservedAgentState::NotObserved;
+        }
+        children.push(child);
+    }
+    Ok(children)
+}
+
 fn render_exchange_with_sections(
     connection: &Connection,
     width: &WidthProfile,
@@ -1304,7 +1346,29 @@ fn render_exchange_with_sections(
         entry.retain_rows([ProjectedEntry::retained_block(block, width, false)?]);
     }
     if let Some(summary) = exchange.closed() {
-        if summary.agent_totals.agent_completed_count.is_some() {
+        let observed = observed_summaries(connection, exchange)?;
+        if !observed.is_empty() {
+            entry.agent_summary_version = Some(forge_plan::digest_serialized(&observed)?);
+            sections.observed_heading = Some(crate::agent::summary::heading(&observed, heading_display));
+            if sections.agents_expanded {
+                let rows = crate::agent::summary::labels(&observed, heading_display, width.into())?;
+                for (child, label) in observed.into_iter().zip(rows) {
+                    let block_id = BlockId(format!("{id}:agents:{}", child.key));
+                    let mut block = renderer.literal(block_id, &label, 2)?;
+                    block.metadata.transcript_exchange = Some(id.clone());
+                    let mut row = ProjectedEntry::retained_block(block, width, false)?;
+                    retained_row_action(&mut row, TranscriptAction::AgentExchange {
+                        session_id: child.key,
+                        exchange_id: id.clone(),
+                    });
+                    if let Some(group) = &mut sections.agents {
+                        group.retain_rows([row]);
+                    } else {
+                        sections.agents = Some(row);
+                    }
+                }
+            }
+        } else if summary.agent_totals.agent_completed_count.is_some() {
             entry.agent_summary_version =
                 Some(forge_plan::digest_serialized(&summary.agent_totals)?);
         }
@@ -1374,8 +1438,12 @@ fn render_exchange_with_sections(
 }
 
 fn retain_inherited_navigation(entry: &mut ProjectedEntry) {
-    // Source links keep their original destinations. Session actions require a local owner.
+    // Saved native child links are read-only. Selection checks the original
+    // exchange against the viewer's inherited prefix before loading detail.
     entry.action.retain(|_, action| {
+        if let TranscriptAction::AgentExchange { session_id, .. } = action {
+            return session_id.starts_with("native-agent:");
+        }
         matches!(
             action,
             TranscriptAction::File { .. }
@@ -1553,9 +1621,9 @@ fn render_sections(
             summary.check_has_detail,
         )?);
     }
-    if has_agents {
-        let agent_heading =
-            forge_transcript::agent::totals_label(&summary.agent_totals, 0, heading_display);
+    if has_agents || sections.observed_heading.is_some() {
+        let agent_heading = sections.observed_heading.take().unwrap_or_else(||
+            forge_transcript::agent::totals_label(&summary.agent_totals, 0, heading_display));
         let mut group = render_group(
             width,
             renderer,
@@ -1727,6 +1795,12 @@ pub(in crate::storage::event_store) fn render_notice(
         }),
         NoticeKind::ImplementationReport(_) => {
             exchange_id.map(crate::plan::implementation_report::review_action)
+        }
+        NoticeKind::Status(StatusNotice::TurnDiagnostic) if notice.body.as_ref().is_some_and(|body| body.stream_id.starts_with("native-agent:")) => {
+            exchange_id.map(|exchange| TranscriptAction::AgentExchange {
+                session_id: notice.body.as_ref().expect("identified native child").stream_id.clone(),
+                exchange_id: exchange.to_owned(),
+            })
         }
         NoticeKind::Status(_) => None,
     };

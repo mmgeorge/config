@@ -93,7 +93,7 @@ impl NativePromptEnd {
     ) -> Result<Self, serde_json::Error> {
         Ok(Self {
             outcome: prompt_outcome(
-                agent_client_protocol::schema::v1::PromptResponse::deserialize(value)?.stop_reason,
+                agent_client_protocol::v1::schema::PromptResponse::deserialize(value)?.stop_reason,
             )?,
             completed_at_ms,
             observed_order,
@@ -129,9 +129,9 @@ impl NativePromptEnd {
 
 /// Decode known ACP stop reasons without treating missing or unknown values as success.
 fn prompt_outcome(
-    reason: agent_client_protocol::schema::v1::StopReason,
+    reason: agent_client_protocol::v1::schema::StopReason,
 ) -> Result<PromptOutcome, serde_json::Error> {
-    use agent_client_protocol::schema::v1::StopReason;
+    use agent_client_protocol::v1::schema::StopReason;
     use serde::de::Error as _;
 
     match reason {

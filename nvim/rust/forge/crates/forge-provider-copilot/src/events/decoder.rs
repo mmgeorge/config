@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::transport::wire::{Identity, Row, Text, ToolEvent, ToolRequest, Usage, fields};
-use github_copilot_sdk::SessionEvent;
+use copilot_sdk::SessionEvent;
 use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 
@@ -139,12 +139,16 @@ impl ReportedEventTypes {
 }
 
 pub struct CopilotEventDecoder {
+    history: std::sync::Weak<copilot_sdk::session::Session>,
+    dispatch: crate::agent_settings::Dispatch,
+    children: HashMap<String, NativeChild>,
     scope: InvocationScope,
     workspace: String,
     spill_directory: Option<std::sync::Arc<crate::file_change::SpillDirectory>>,
     root_thread: Option<String>,
     turn: HashMap<String, NativeTurn>,
     message: CopilotMessageStore,
+    unphased_answer: Option<ItemAddress>,
     reasoning: CopilotMessageStore,
     message_address: HashMap<(String, String), ItemAddress>,
     reasoning_address: HashMap<(String, String), ItemAddress>,
@@ -163,12 +167,16 @@ pub struct CopilotEventDecoder {
 impl CopilotEventDecoder {
     pub fn new(scope: InvocationScope, workspace: String) -> Self {
         Self {
+            history: std::sync::Weak::new(),
+            children: HashMap::new(),
+            dispatch: Default::default(),
             scope,
             workspace,
             spill_directory: None,
             root_thread: None,
             turn: HashMap::new(),
             message: Default::default(),
+            unphased_answer: None,
             reasoning: Default::default(),
             message_address: HashMap::new(),
             reasoning_address: HashMap::new(),
@@ -182,6 +190,18 @@ impl CopilotEventDecoder {
             reported_event_types: Default::default(),
             instructions: Default::default(),
         }
+    }
+
+    /// Retired decoders cannot keep their SDK session alive for history reads.
+    pub(crate) fn with_history(mut self, session: std::sync::Weak<copilot_sdk::session::Session>) -> Self {
+        self.history = session;
+        self
+    }
+
+    /// Associate observed child settings with the preference revision admitted for this turn.
+    pub(crate) fn with_agent_dispatch(mut self, dispatch: crate::agent_settings::Dispatch) -> Self {
+        self.dispatch = dispatch;
+        self
     }
 
     /// Restrict spill recovery to the SDK client that owns these native events.
@@ -235,6 +255,14 @@ impl CopilotEventDecoder {
     pub(crate) fn owns_event(&self, event: &SessionEvent) -> bool {
         if self.observed.contains_key(&event.id) {
             return true;
+        }
+        if child_event(event) {
+            return if event.event_type == "subagent.started" {
+                event.agent_id.is_some() && fields::<Identity>(&event.data).tool_call_id
+                    .is_some_and(|id| self.tool.keys().any(|(_, call)| call == id))
+            } else {
+                self.child_actor(event).is_some()
+            };
         }
         let Some(thread) = self.root_thread.as_ref() else {
             return false;
@@ -392,9 +420,170 @@ impl CopilotEventDecoder {
         output: &mut impl TurnProgress,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        if event.agent_id.is_some() || event.event_type.starts_with("subagent.") {
+        if child_event(event) {
+            return self.decode_child(event, observed_at_ms).await;
+        }
+        self.decode_addressed(event, observed_at_ms, output, sink).await
+    }
+
+    /// Late events must resolve to the same launch before and after the parent goes idle.
+    /// Only lifecycle terminals use their own toolCallId to identify the spawning task.
+    fn child_actor(&self, event: &SessionEvent) -> Option<&str> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Link<'a> {
+            parent_tool_call_id: Option<&'a str>,
+            tool_call_id: Option<&'a str>,
+            interaction_id: Option<&'a str>,
+        }
+        let link: Link<'_> = serde::Deserialize::deserialize(&event.data).ok()?;
+        let terminal = matches!(event.event_type.as_str(), "subagent.completed" | "subagent.failed");
+        let (actor, child) = if let Some(actor) = &event.agent_id {
+            self.children.get_key_value(actor)?
+        } else {
+            let parent = if terminal { link.tool_call_id? } else { link.parent_tool_call_id? };
+            let mut matches = self.children.iter().filter(|(_, child)| child.call == parent);
+            let found = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            found
+        };
+        if link.parent_tool_call_id.is_some_and(|id| id != child.call)
+            || (terminal && (link.tool_call_id != Some(child.call.as_str())
+                || link.interaction_id.zip(child.interaction.as_deref()).is_some_and(|(a, b)| a != b)))
+        {
+            return None;
+        }
+        Some(actor)
+    }
+
+    /// Link child activity to a native launch and retain its actor on tool callbacks.
+    async fn decode_child(&mut self, event: &SessionEvent, at: i64) -> Result<(), ProviderError> {
+        use copilot_sdk::session_events::{SubagentStartedData, SubagentCompletedData};
+        let Some(callbacks) = &self.callbacks else { return Ok(()) };
+        let lifecycle = matches!(event.event_type.as_str(),
+            "subagent.started" | "subagent.completed" | "subagent.failed");
+        if lifecycle {
+            if event.id.trim().is_empty() {
+                return Err(Self::protocol("Copilot child lifecycle omitted event identity"));
+            }
+            if let Some(previous) = self.observed.get(&event.id) {
+                if previous != &ReplayDigest::event(event) {
+                    return Err(Self::protocol("Copilot replay changed child lifecycle"));
+                }
+                return Ok(());
+            }
+        }
+        if event.event_type == "subagent.started" {
+            let Some(actor) = event.agent_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+                return Ok(());
+            };
+            let data: SubagentStartedData = fields(&event.data);
+            if self.children.contains_key(actor) || data.tool_call_id.trim().is_empty()
+                || !self.tool.keys().any(|(_, call)| call == &data.tool_call_id)
+            {
+                return Ok(());
+            }
+            let Some(agent) = callbacks.start_child(&self.scope, actor, &data, at).await? else {
+                return Ok(());
+            };
+            let mut decoder = Self::new(agent.address().scope.clone(), self.workspace.clone());
+            decoder.spill_directory.clone_from(&self.spill_directory);
+            let mut output = forge_provider_api::completion::ProviderCompletion::default();
+            output.provider_session_id = Some(actor.to_owned().try_into()
+                .map_err(|_| Self::protocol("invalid Copilot actor"))?);
+            self.observed.insert(event.id.clone(), ReplayDigest::event(event));
+            self.children.insert(actor.to_owned(), NativeChild {
+                launch: event.id.clone(),
+                interaction: data.interaction_id,
+                role: data.agent_type.filter(|name| !name.is_empty()).unwrap_or(data.agent_name),
+                configured: None,
+                call: data.tool_call_id, agent, decoder, output,
+            });
             return Ok(());
         }
+        let Some(actor) = self.child_actor(event).map(str::to_owned) else { return Ok(()) };
+        let actor = actor.as_str();
+        let child = self.children.get_mut(actor).expect("matched actor");
+        let outcome = match event.event_type.as_str() {
+            "subagent.configured" => {
+                let data: copilot_sdk::session_events::SubagentConfiguredData = fields(&event.data);
+                child.decoder.decode_addressed(event, at, &mut child.output, child.agent.writer()).await?;
+                child.configured = Some(data);
+                return Ok(());
+            }
+            "subagent.completed" => {
+                let Ok(data) = <SubagentCompletedData as serde::Deserialize>::deserialize(&event.data)
+                else { return Ok(()) };
+                // A task argument is only a request. Copilot identifies the actual
+                // inference model separately and can override the configured choice.
+                if let Some(model) = data.first_dispatched_model.or(data.model) {
+                    let effort = child.configured.take()
+                        .filter(|settings| settings.model == model)
+                        .and_then(|settings| settings.reasoning_effort);
+                    child.agent.confirm_model(&model, effort.as_deref());
+                    self.dispatch.observe(&child.role, model, effort);
+                }
+                if data.cancelled == Some(true) {
+                    TurnOutcome::Interrupted
+                } else {
+                    TurnOutcome::Completed { stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal }
+                }
+            }
+            "subagent.failed" => {
+                TurnOutcome::Failed {
+                    error: forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::TurnStart, ProviderFailureKind::Unknown),
+                    retry: forge_provider_api::turn::RetryDecision::NotAllowed,
+                }
+            }
+            "assistant.idle" | "session.idle" | "user.message" | "session.todos_changed" => return Ok(()),
+            _ => {
+                child.decoder.decode_addressed(event, at, &mut child.output, child.agent.writer()).await?;
+                if let Some(call) = fields::<Identity>(&event.data).tool_call_id {
+                    match event.event_type.as_str() {
+                        "tool.execution_start" => callbacks.bind_child_call(actor, call).await?,
+                        "tool.execution_complete" => callbacks.release_owned_native_call(call, &self.scope).await,
+                        _ => {}
+                    }
+                }
+                return Ok(());
+            }
+        };
+        if matches!(outcome, TurnOutcome::Completed { .. })
+            && child.decoder.message.has_unfinished_text(Some(actor))
+        {
+            if let Some(session) = self.history.upgrade() {
+                let session = &session;
+                child.recover_messages(actor, &event.id, |request: copilot_sdk::rpc::EventLogReadRequest| async move {
+                    crate::transport::request::typed(
+                        "session.eventLog.read",
+                        session.rpc().event_log().read(request),
+                    ).await.ok()
+                }).await?;
+            }
+            // An observed task completion cannot certify missing message text.
+            // Keep unmatched fragments partial without failing the parent's turn.
+            child.decoder.interrupt_messages(child.agent.writer()).await?;
+        }
+        child.decoder.finish_native(outcome, child.agent.writer()).await?;
+        let result = forge_provider_api::TurnResult::new(outcome, at, None, Vec::new(), Vec::new(), None)
+            .map_err(|_| Self::protocol("invalid child completion"))?;
+        callbacks.end_child(actor).await;
+        let child = self.children.remove(actor).expect("matched actor");
+        self.observed.insert(event.id.clone(), ReplayDigest::event(event));
+        child.agent.collected(result, at).await
+    }
+
+    /// Apply a single event to the decoder that owns its conversation.
+    async fn decode_addressed(
+        &mut self,
+        event: &SessionEvent,
+        observed_at_ms: i64,
+        output: &mut impl TurnProgress,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
         let snapshot = ReplayDigest::event(event);
         if let Some(previous) = self.observed.get(&event.id) {
             if previous != &snapshot {
@@ -424,6 +613,7 @@ impl CopilotEventDecoder {
         if matches!(
             event.event_type.as_str(),
             "assistant.turn_start"
+                | "subagent.configured"
                 | "assistant.turn_end"
                 | "assistant.turn_retry"
                 | "assistant.usage"
@@ -435,6 +625,23 @@ impl CopilotEventDecoder {
             self.pending_model.insert(thread.clone(), model);
         }
         match event.event_type.as_str() {
+            "session.warning" => {
+                let warning: copilot_sdk::session_events::SessionWarningData = fields(&event.data);
+                let category = match warning.warning_type.as_str() {
+                    "policy" => ProviderFailureKind::Policy,
+                    "subscription" => ProviderFailureKind::Quota,
+                    _ => ProviderFailureKind::Unknown,
+                };
+                if let Ok(message) = SanitizedMessage::new(warning.message) {
+                    sink.send_wait(AdapterActivity::Warning(forge_provider_api::ProviderWarning {
+                        scope: forge_provider_api::WarningScope::Thread {
+                            thread_id: sink.scope().thread_id().clone(),
+                        },
+                        kind: forge_provider_api::ProviderWarningKind::NativeNotice { category },
+                        message,
+                    })).await?;
+                }
+            }
             "model.tool_execution" => {
                 #[derive(serde::Deserialize)]
                 struct Message<'a> {
@@ -488,6 +695,7 @@ impl CopilotEventDecoder {
                 }
             }
             "assistant.turn_start" => {
+                self.unphased_answer = None;
                 let native_id = fields::<Identity>(&event.data)
                     .turn_id
                     .map(str::to_owned)
@@ -595,9 +803,11 @@ impl CopilotEventDecoder {
                 struct Requests {
                     tool_requests: Option<Vec<Row<ToolRequest>>>,
                 }
-                if event.event_type == "assistant.message"
-                    && let Some(requests) = fields::<Requests>(&event.data).tool_requests
-                {
+                if event.event_type == "assistant.message" {
+                    let requests = fields::<Requests>(&event.data).tool_requests.unwrap_or_default();
+                    if !requests.is_empty() {
+                        self.unphased_answer = None;
+                    }
                     for request in requests {
                         self.request_tool(&thread, request.0.unwrap_or_default(), sink)
                             .await?;
@@ -638,6 +848,9 @@ impl CopilotEventDecoder {
             | "tool.execution_progress"
             | "tool.execution_complete"
             | "tool.shell_output" => {
+                if event.event_type == "tool.execution_start" {
+                    self.unphased_answer = None;
+                }
                 self.tool(event, &thread, output, sink).await?;
             }
             // Native progress and root idle are consumed by the retained prompt owner.
@@ -796,6 +1009,10 @@ impl CopilotEventDecoder {
             _ => MessageClassification::Unclassified,
         };
         let was_completed = message.completed;
+        if !was_completed && event.event_type == "assistant.message" {
+            self.unphased_answer = (message.phase == CopilotPhaseMetadata::Missing
+                && !text.trim().is_empty()).then(|| address.clone());
+        }
         if event.event_type == "assistant.message_delta" {
             CopilotMessageStore::append(message, text)
                 .map_err(|error| Self::protocol(error.to_string()))?;
@@ -1340,7 +1557,13 @@ impl CopilotEventDecoder {
             .root_thread
             .clone()
             .ok_or_else(|| Self::protocol("Copilot completed without a root conversation"))?;
-        if let Some((_id, text)) = self.message.fallback(&thread) {
+        // Non-phased models can finish with ordinary message text. Classify the original
+        // item only after successful idle so a tool preamble never becomes the answer.
+        if let Some(address) = self.unphased_answer.take() {
+            sink.send_wait(address.activity(ItemEvent::Message {
+                event: MessageItemEvent::Classified(MessageClassification::Known(AgentMessageRole::Response)),
+            })).await?;
+        } else if let Some((_id, text)) = self.message.fallback(&thread) {
             let address = ItemAddress {
                 turn: self.address(&thread)?,
                 item_id: allocated_item_id(),
@@ -1368,8 +1591,7 @@ impl CopilotEventDecoder {
         Ok(())
     }
 
-    /// Interrupt unfinished content without inventing a native turn outcome.
-    pub(crate) async fn interrupt_content(
+    async fn interrupt_messages(
         &mut self,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
@@ -1382,6 +1604,15 @@ impl CopilotEventDecoder {
             sink.send_wait(address.completion(text, MessageOutcome::Interrupted))
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Interrupt unfinished content without inventing a native turn outcome.
+    pub(crate) async fn interrupt_content(
+        &mut self,
+        sink: &AdapterActivityWriter,
+    ) -> Result<(), ProviderError> {
+        self.interrupt_messages(sink).await?;
         for (key, text) in self.reasoning.interrupt_open(self.root_thread.as_deref()) {
             let address = self
                 .reasoning_address
@@ -1464,6 +1695,122 @@ impl CopilotEventDecoder {
     }
 }
 
+/// Retain the native lease and independent content reducer through terminal evidence.
+struct NativeChild {
+    launch: String,
+    interaction: Option<String>,
+    role: String,
+    configured: Option<copilot_sdk::session_events::SubagentConfiguredData>,
+    call: String,
+    agent: forge_provider_runtime::agent::ObservedAgent,
+    decoder: CopilotEventDecoder,
+    output: forge_provider_api::completion::ProviderCompletion,
+}
+
+impl NativeChild {
+    async fn recover_messages<F>(
+        &mut self,
+        actor: &str,
+        terminal: &str,
+        read: impl FnMut(copilot_sdk::rpc::EventLogReadRequest) -> F,
+    ) -> Result<(), ProviderError>
+    where
+        F: Future<Output = Option<copilot_sdk::types::EventsReadResultWithMetadata>> + Send,
+    {
+        if let Some(snapshot) = self.reply_snapshot(actor, terminal, read).await {
+            self.decoder.message(&snapshot, actor, self.agent.writer()).await?;
+        }
+        Ok(())
+    }
+
+    /// Read only the current launch's durable snapshots. SDK pages are chronological
+    /// even in reverse reads. Do not publish anything before proving both boundaries.
+    async fn reply_snapshot<F>(
+        &self,
+        actor: &str,
+        terminal: &str,
+        mut read: impl FnMut(copilot_sdk::rpc::EventLogReadRequest) -> F,
+    ) -> Option<SessionEvent>
+    where
+        F: Future<Output = Option<copilot_sdk::types::EventsReadResultWithMetadata>> + Send,
+    {
+        use copilot_sdk::rpc::{EventLogReadRequest, EventsCursorStatus, EventsReadDirection};
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply<'a> {
+            message_id: &'a str,
+            content: &'a str,
+            phase: Option<&'a str>,
+            // A tool request means the text is a preamble. Never replay its arguments.
+            tool_requests: Option<Vec<serde::de::IgnoredAny>>,
+        }
+        let mut cursor = None;
+        let mut seen = HashSet::new();
+        let mut snapshot: Option<SessionEvent> = None;
+        let mut ended = false;
+        loop {
+            let page = read(EventLogReadRequest {
+                agent_ids: Some(vec![actor.to_owned()]),
+                direction: Some(EventsReadDirection::Backward),
+                include_ephemeral: Some(false),
+                wait_ms: Some(0),
+                cursor,
+                ..Default::default()
+            }).await?;
+            if page.cursor_status != EventsCursorStatus::Ok {
+                return None;
+            }
+            for entry in page.events.into_iter().rev() {
+                let event = entry.event;
+                if event.agent_id.as_deref() != Some(actor) || entry.checkpoint == Some(true)
+                    || event.ephemeral == Some(true) || event.id.trim().is_empty()
+                {
+                    continue;
+                }
+                let identity: Identity = fields(&event.data);
+                match event.event_type.as_str() {
+                    "subagent.completed" if event.id == terminal
+                        && identity.tool_call_id == Some(self.call.as_str()) && !ended => ended = true,
+                    "subagent.started" if event.id == self.launch
+                        && identity.tool_call_id == Some(self.call.as_str()) && ended => {
+                        return snapshot;
+                    }
+                    "subagent.started" | "subagent.completed" | "subagent.failed" => return None,
+                    "assistant.message" if ended => {
+                        let reply: Reply<'_> = serde::Deserialize::deserialize(&event.data).ok()?;
+                        if let Some(previous) = &snapshot {
+                            if fields::<Identity>(&previous.data).message_id == Some(reply.message_id) {
+                                return None;
+                            }
+                            continue;
+                        }
+                        if reply.content.trim().is_empty()
+                            || reply.tool_requests.is_some_and(|tools| !tools.is_empty())
+                            || !self.decoder.message.can_recover(
+                                actor, reply.message_id, CopilotPhaseMetadata::parse(reply.phase),
+                            )
+                        {
+                            return None;
+                        }
+                        snapshot = Some(event);
+                    }
+                    _ => {}
+                }
+            }
+            if !page.has_more || !seen.insert(page.cursor.clone()) {
+                return None;
+            }
+            cursor = Some(page.cursor);
+        }
+    }
+}
+
+/// Keep actor-scoped idles and parent-linked events out of root settlement.
+pub(crate) fn child_event(event: &SessionEvent) -> bool {
+    event.agent_id.is_some() || event.event_type.starts_with("subagent.")
+        || fields::<Identity>(&event.data).parent_tool_call_id.is_some()
+}
+
 /// Allocate an opaque normalized item identity independently of reused native IDs.
 fn allocated_item_id() -> ItemId {
     ItemId::new(uuid::Uuid::new_v4().to_string()).expect("UUID always names a nonempty item")
@@ -1520,7 +1867,7 @@ enum UnmappedDisposition {
 /// The prompt driver owns idle, abort, todo changes, and turn-boundary evidence; the terminal
 /// observer owns background inventory; the SDK handle and turn evidence own input ancestry; the
 /// retraction request owns history truncation; and the permission callback owns permission
-/// requests. Unknown and interaction-bearing types such as `session.warning`,
+/// requests. Unknown and interaction-bearing types such as
 /// `model.call_failure`, or `elicitation.requested` remain `Unsupported`.
 fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
     match event_type {
@@ -1629,10 +1976,35 @@ mod native_agent_replay_tests {
     const CALL: &str = "call_search";
 
     /// Accept native call binding without a host callback.
-    struct AcceptingCallbacks;
+    struct AcceptingCallbacks(Option<forge_provider_api::ProviderEventSink>);
 
     #[async_trait::async_trait]
     impl crate::provider::callbacks::NativeCallbackRouter for AcceptingCallbacks {
+        async fn start_child(
+            &self,
+            scope: &InvocationScope,
+            actor: &str,
+            data: &copilot_sdk::session_events::SubagentStartedData,
+            at: i64,
+        ) -> Result<Option<forge_provider_runtime::agent::ObservedAgent>, ProviderError> {
+            let Some(sink) = &self.0 else { return Ok(None) };
+            forge_provider_runtime::agent::ObservedAgent::start(
+                sink,
+                scope,
+                forge_provider_api::AgentId::new(actor).unwrap(),
+                forge_provider_api::AgentDescription {
+                    model: None,
+                    reasoning_effort: None,
+                    definition: Some(data.agent_name.clone()),
+                    nickname: None,
+                    parent_agent_id: None,
+                    delegation: None,
+                    thread_id: None,
+                    task: None,
+                },
+                at,
+            ).await.map(Some)
+        }
         async fn call_native(
             &self,
             _: &str,
@@ -1833,10 +2205,61 @@ mod native_agent_replay_tests {
         Ok(())
     }
 
+    /// Preserve provider warning text and classify the final non-phased message in place.
+    #[tokio::test]
+    async fn warning_does_not_hide_unphased_answer() -> crate::failure::Result<()> {
+        let scope = InvocationScope::new(forge_provider_api::testing::root_thread("loaf"), "order");
+        let (owner, mut stream) =
+            forge_provider_api::events::channel(BindingId::new("counter")?, scope.clone());
+        let writer = owner.activity_writer();
+        let mut decoder = CopilotEventDecoder::new(scope, ".".into());
+        let mut output = forge_provider_api::completion::ProviderCompletion {
+            provider_session_id: Some("bakery".try_into()?),
+            ..Default::default()
+        };
+        for event in [
+            native("open", "input", "assistant.turn_start", None, crate::test_peer::turn("0")),
+            native("notice", "open", "session.warning", None,
+                copilot_sdk::session_events::SessionWarningData {
+                    message: "Ovens warming".into(), warning_type: "fixture".into(),
+                    ..Default::default()
+                }),
+            native("answer", "notice", "assistant.message", None,
+                crate::fixture::assistant("reply", "Bread is ready", &[])),
+            native("done", "answer", "assistant.turn_end", None, crate::test_peer::turn("0")),
+        ] {
+            decoder.decode(&event, &mut output, &writer).await?;
+        }
+        decoder.finish_success(&writer).await?;
+        let mut warnings = Vec::new();
+        let mut messages = Vec::new();
+        let mut answers = Vec::new();
+        while let Some(envelope) = stream.try_next()? {
+            match envelope.event {
+                forge_provider_api::ProviderEvent::Provider {
+                    event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
+                } => warnings.push(warning.message.as_str().to_owned()),
+                forge_provider_api::ProviderEvent::Item {
+                    item_id, event: ItemEvent::Started(ItemStart::AgentMessage(_)), ..
+                } => messages.push(item_id),
+                forge_provider_api::ProviderEvent::Item {
+                    item_id, event: ItemEvent::Message {
+                        event: MessageItemEvent::Classified(MessageClassification::Known(AgentMessageRole::Response)),
+                    }, ..
+                } => answers.push(item_id),
+                _ => {}
+            }
+        }
+        assert_eq!(warnings, ["Ovens warming"]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(answers, messages);
+        Ok(())
+    }
+
     /// Interleave a parent tool with a search agent's own turn and context event.
     fn search_subagent() -> Vec<SessionEvent> {
         use crate::{fixture, test_peer::turn};
-        use github_copilot_sdk::session_events::{SessionUsageInfoData, SubagentCompletedData};
+        use copilot_sdk::session_events::{SessionUsageInfoData, SubagentCompletedData};
         let child = Some(CALL);
         vec![
             native(
@@ -1983,7 +2406,7 @@ mod native_agent_replay_tests {
             forge_provider_api::events::channel(BindingId::new("binding").unwrap(), scope.clone());
         let writer = owner.activity_writer();
         let mut decoder = CopilotEventDecoder::new(scope, ".".into())
-            .with_callbacks(std::sync::Arc::new(AcceptingCallbacks));
+            .with_callbacks(std::sync::Arc::new(AcceptingCallbacks(None)));
         let mut output = forge_provider_api::completion::ProviderCompletion {
             provider_session_id: Some("native".try_into().unwrap()),
             ..Default::default()
@@ -2004,6 +2427,119 @@ mod native_agent_replay_tests {
             published.push(envelope.event);
         }
         Ok(published)
+    }
+
+    /// A public foreground turn cannot observe which retired decoder claims an SDK event.
+    /// Replaying the launch after collection must not open a second child transcript.
+    #[tokio::test]
+    async fn retained_child_recovers_task_linked_events_once() -> crate::failure::Result<()> {
+        use copilot_sdk::session_events::{
+            AssistantTurnStartData, SubagentCompletedData, SubagentStartedData,
+        };
+        let scope = InvocationScope::new(forge_provider_api::testing::root_thread("pier"), "survey");
+        let child = scope.thread_id.child(&forge_provider_api::AgentId::new("gauge").unwrap()).unwrap();
+        let (owner, mut stream) =
+            forge_provider_api::events::channel(BindingId::new("harbour")?, scope.clone());
+        let writer = owner.activity_writer();
+        let mut decoder = CopilotEventDecoder::new(scope, ".".into())
+            .with_callbacks(Arc::new(AcceptingCallbacks(Some(owner))));
+        let mut output = forge_provider_api::completion::ProviderCompletion {
+            provider_session_id: Some("buoy".try_into()?),
+            ..Default::default()
+        };
+        let launch = native("launch", "request", "subagent.started", Some("gauge"),
+            SubagentStartedData {
+                tool_call_id: CALL.into(),
+                agent_name: "tides".into(),
+                interaction_id: Some("reading".into()),
+                ..Default::default()
+            });
+        for event in [
+            native("open", "input", "assistant.turn_start", None, crate::test_peer::turn("0")),
+            native("request", "open", "tool.execution_start", None,
+                crate::fixture::started(CALL, "task", None::<()>)),
+            launch.clone(),
+        ] {
+            decoder.decode(&event, &mut output, &writer).await?;
+        }
+        let turn = |actor, call: &str| native("measure", "launch", "assistant.turn_start", actor,
+            AssistantTurnStartData {
+                parent_tool_call_id: Some(call.into()),
+                turn_id: "0".into(),
+                ..Default::default()
+            });
+        let terminal = |interaction: &str| native("done", "reply", "subagent.completed", None,
+            SubagentCompletedData {
+                tool_call_id: CALL.into(),
+                interaction_id: Some(interaction.into()),
+                agent_name: "tides".into(),
+                ..Default::default()
+            });
+        assert!(!decoder.owns_event(&turn(Some("gauge"), "unrelated")));
+        assert!(!decoder.owns_event(&turn(Some("other"), CALL)));
+        assert!(!decoder.owns_event(&terminal("unrelated")));
+        for event in [
+            turn(None, CALL),
+            native("fragment", "measure", "assistant.message_delta", Some("gauge"),
+                copilot_sdk::session_events::AssistantMessageDeltaData {
+                    message_id: "reading".into(),
+                    delta_content: "High".into(),
+                    ..Default::default()
+                }),
+        ] {
+            assert!(decoder.owns_event(&event));
+            decoder.decode(&event, &mut output, &writer).await?;
+        }
+        let page = |events: Vec<SessionEvent>, more| copilot_sdk::types::EventsReadResultWithMetadata {
+            cursor: "older".into(),
+            cursor_status: copilot_sdk::rpc::EventsCursorStatus::Ok,
+            events: events.into_iter().map(|event| copilot_sdk::types::SessionEventWithMetadata {
+                event, checkpoint: None,
+            }).collect(),
+            has_more: more,
+        };
+        let mut end = terminal("reading");
+        end.agent_id = Some("gauge".into());
+        let reply = |actor, text: &str| native("reply", "measure", "assistant.message", Some(actor),
+            crate::fixture::assistant("reading", text, &[]));
+        let retained = decoder.children.get_mut("gauge").unwrap();
+        // Without the launch boundary even an identical message ID is insufficient.
+        retained.recover_messages("gauge", "done", |_| async {
+            Some(page(vec![reply("gauge", "Unrelated"), end.clone()], false))
+        }).await?;
+        let (launch_ref, end_ref) = (&launch, &end);
+        retained.recover_messages("gauge", "done", |request: copilot_sdk::rpc::EventLogReadRequest| async move {
+            assert_eq!(request.agent_ids.unwrap(), ["gauge"]);
+            assert_eq!(request.direction, Some(copilot_sdk::rpc::EventsReadDirection::Backward));
+            assert_eq!(request.include_ephemeral, Some(false));
+            Some(if request.cursor.is_none() {
+                page(vec![reply("other", "Wrong tide"), reply("gauge", "High tide"), end_ref.clone()], true)
+            } else {
+                assert_eq!(request.cursor.as_deref(), Some("older"));
+                page(vec![launch_ref.clone()], false)
+            })
+        }).await?;
+        for event in [terminal("reading"), launch, terminal("reading")] {
+            assert!(decoder.owns_event(&event));
+            decoder.decode(&event, &mut output, &writer).await?;
+        }
+        let mut replies = Vec::new();
+        let mut lifecycle = 0;
+        while let Some(envelope) = stream.try_next()? {
+            match envelope.event {
+                forge_provider_api::ProviderEvent::Item {
+                    thread_id, event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)), ..
+                } => {
+                    assert_eq!(thread_id, child);
+                    replies.push(message.text.to_string());
+                }
+                forge_provider_api::ProviderEvent::Agent { .. } => lifecycle += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(replies, ["High tide"]);
+        assert_eq!(lifecycle, 2);
+        Ok(())
     }
 
     #[tokio::test]

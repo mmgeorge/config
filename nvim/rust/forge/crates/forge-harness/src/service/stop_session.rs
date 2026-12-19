@@ -77,7 +77,6 @@ async fn stop(
     // A timeout drops the waiter. The registry retains the same controller and its joins for a retry.
     tokio::time::timeout(Duration::from_secs(60), async {
         if terminate {
-            let _hold = controller.agent_coordinator.begin_quiescence();
             if closing {
                 // The first close can be stuck in native collection. Its owner
                 // may already have closed the command inbox.
@@ -91,12 +90,7 @@ async fn stop(
                     .session_terminate_native(&owner)
                     .await?;
             }
-            let (children, root) = tokio::join!(
-                biased;
-                terminate_children(&controller),
-                collect(registry, &controller, session_id),
-            );
-            crate::HarnessError::collect_failures([children, root])
+            collect(registry, &controller, session_id).await
         } else {
             tokio::select! {
                 result = collect(registry, &controller, session_id) => result,
@@ -114,40 +108,6 @@ async fn stop(
     controller.coordinator.control.close();
     registry.controller_by_id.write().await.remove(session_id);
     Ok(runtime_epoch)
-}
-
-/// Revoke child launches and cancel the selected session's existing child work.
-async fn terminate_children(controller: &SessionController) -> Result<()> {
-    let targets = {
-        let mut broker = controller.broker.lock().await;
-        let targets = broker.owner_stop_child_targets()?;
-        broker.owner_stop_children()?;
-        targets
-    };
-    let results = futures_util::future::join_all(
-        targets
-            .iter()
-            .map(|child| child.terminate(&controller.permission)),
-    )
-    .await;
-    let mut failure = None;
-    for (target, (native, approvals)) in targets.into_iter().zip(results) {
-        if let Err(error) = native {
-            retain_failure(&mut failure, error);
-        } else if let Some(task) = target.retry_task
-            && let Err(error) = controller
-                .broker
-                .lock()
-                .await
-                .owner_release_stopped_child(&target.owner, &task)
-        {
-            retain_failure(&mut failure, error);
-        }
-        if let Err(error) = approvals {
-            retain_failure(&mut failure, error);
-        }
-    }
-    failure.map_or(Ok(()), Err)
 }
 
 /// Settle all controller work and retire the provider and document state.

@@ -287,7 +287,6 @@ impl SessionUpdate {
                 HostEvent::DirectoryAccessGranted(_)
                 | HostEvent::CapabilitiesNegotiated { .. }
                 | HostEvent::RetryUpdated { .. }
-                | HostEvent::ChildWait { .. }
                 | HostEvent::SkillRead { .. } => None,
             },
         }

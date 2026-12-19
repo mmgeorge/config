@@ -101,13 +101,6 @@ struct PendingApproval {
     expiry_trigger: Arc<tokio::sync::Notify>,
 }
 
-/// Preserve the cancelled request and the exact terminal observation produced for it.
-pub(crate) struct CancelledApproval {
-    pub(crate) view: ApprovalRequestView,
-    pub(crate) scope: Option<crate::provider::EventScope>,
-    pub(crate) event: PermissionApprovalEvent,
-}
-
 impl PendingApproval {
     fn cancellation(&self, reason: ApprovalCancellationReason) -> Result<PermissionApprovalEvent> {
         Ok(PermissionApprovalEvent::Cancelled(
@@ -118,18 +111,6 @@ impl PendingApproval {
                 cancelled_at_ms: now_ms()?,
             },
         ))
-    }
-
-    fn cancellation_receipt(
-        &self,
-        sink: Option<&HarnessEventSink>,
-        reason: ApprovalCancellationReason,
-    ) -> Result<CancelledApproval> {
-        Ok(CancelledApproval {
-            view: self.view.clone(),
-            scope: sink.map(|sink| sink.scope().clone()),
-            event: self.cancellation(reason)?,
-        })
     }
 }
 
@@ -718,10 +699,15 @@ impl PermissionCoordinator {
         {
             return Ok(ApprovalResolution::DenyPolicy);
         }
-        let directory_policy = address
-            .as_ref()
-            .map(|address| &address.scope)
-            .or_else(|| event_sink.and_then(|sink| sink.scope().invocation()))
+        // The child's address identifies the prompt. Directory authority stays with
+        // the original invocation that owns the callback and opened the workspace.
+        let policy_scope = match execution_kind {
+            ApprovalExecutionKind::NativeObserved => event_sink.and_then(HarnessEventSink::policy_scope)
+                .or_else(|| address.as_ref().map(|address| &address.scope)),
+            ApprovalExecutionKind::Managed => address.as_ref().map(|address| &address.scope)
+                .or_else(|| event_sink.and_then(|sink| sink.scope().invocation())),
+        };
+        let directory_policy = policy_scope
             .map(|scope| {
                 self.directory_by_scope
                     .lock()
@@ -1547,7 +1533,6 @@ impl PermissionCoordinator {
             ApprovalCancellationReason::ThreadClosed,
         )
         .await
-        .map(|_| ())
     }
 
     /// Cancel only approvals owned by the interrupted execution.
@@ -1556,21 +1541,6 @@ impl PermissionCoordinator {
         owner: &crate::provider::ThreadOwner,
         event_sink: Option<&HarnessEventSink>,
     ) -> Result<()> {
-        self.cancel_owner_approvals(owner, event_sink)
-            .await
-            .map(|_| ())
-    }
-
-    /// Cancel one owner's approvals and return exactly the requests this call removed.
-    ///
-    /// A caller that publishes its own terminal events must use this list rather than an
-    /// earlier `pending_list` snapshot: a request registered after the snapshot would otherwise
-    /// receive no terminal event, and one resolved after it would receive a false cancellation.
-    pub(crate) async fn cancel_owner_approvals(
-        &self,
-        owner: &crate::provider::ThreadOwner,
-        event_sink: Option<&HarnessEventSink>,
-    ) -> Result<Vec<CancelledApproval>> {
         let pending_list = self.take_owner_approvals(owner)?;
         Self::cancel_pending(
             pending_list,
@@ -1585,63 +1555,28 @@ impl PermissionCoordinator {
         pending_list: Vec<PendingApproval>,
         event_sink: Option<&HarnessEventSink>,
         reason: ApprovalCancellationReason,
-    ) -> Result<Vec<CancelledApproval>> {
-        let mut cancelled = Vec::with_capacity(pending_list.len());
+    ) -> Result<()> {
         let mut first_error = None;
         for pending in pending_list {
             let sink = pending.resolution_sink.as_ref().or(event_sink);
             let result = async {
-                let receipt = pending.cancellation_receipt(sink, reason.clone())?;
+                let event = pending.cancellation(reason.clone())?;
                 if let Some(sink) = sink {
                     sink.send_host(HostEvent::PermissionApproval {
                         execution_kind: pending.execution_kind,
-                        event: receipt.event.clone(),
+                        event,
                     })
                     .await?;
                 }
-                Ok(receipt)
+                Ok(())
             }
             .await;
             let _ = pending.response.send(ApprovalResolution::Cancel);
-            match result {
-                Ok(receipt) => cancelled.push(receipt),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(cancelled),
-        }
-    }
-
-    /// Begin cancellation synchronously after callback authority is checked, returning exactly the
-    /// requests this call removed so the caller publishes terminal events for those alone.
-    pub(crate) fn cancel_owner_immediate(
-        &self,
-        owner: &crate::provider::ThreadOwner,
-    ) -> Result<Vec<CancelledApproval>> {
-        let pending_list = self.take_owner_approvals(owner)?;
-        let mut cancelled = Vec::with_capacity(pending_list.len());
-        let mut first_error = None;
-        for pending in pending_list {
-            let receipt = pending.cancellation_receipt(
-                pending.resolution_sink.as_ref(),
-                ApprovalCancellationReason::TurnInterrupted,
-            );
-            let _ = pending.response.send(ApprovalResolution::Cancel);
-            match receipt {
-                Ok(receipt) => cancelled.push(receipt),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(cancelled),
-        }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn take_owner_approvals(
@@ -2182,8 +2117,7 @@ pub use super::approval_view::{
 /// Address an approval to the narrowest owner it can name.
 ///
 /// A request that names its tool item addresses that item within its turn, taken from the
-/// explicit turn address or, for a provider callback, from the requesting invocation. The tool
-/// watchdog relies on this scope to suspend the item's deadline while the approval is pending.
+/// explicit turn address or, for a provider callback, from the requesting invocation.
 /// Every other request keeps its turn scope, or its thread scope when no turn is known.
 fn approval_scope(
     subject: &PermissionSubject,
@@ -2552,7 +2486,6 @@ mod test {
             pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
-            child_agent: None,
         };
         let address = TurnAddress {
             scope: InvocationScope {

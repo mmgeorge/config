@@ -58,6 +58,8 @@ pub(super) async fn run_native_subagent(
         scope: child_scope,
     };
     let agent = Arc::new(AgentDescription {
+        model: Some("atlas".into()),
+        reasoning_effort: Some("high".into()),
         parent_agent_id: None,
         delegation: Some(AgentDelegation {
             parent_thread_id: turn.thread_id.clone(),

@@ -9,7 +9,7 @@ use super::turn::{
 use super::usage::turn_usage;
 use super::{AcpBinding, AcpProvider, wrong_invocation};
 use crate::input::prompt_content;
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::{BindingId, InputAcceptance, PromptRequest};
 use forge_provider_api::{

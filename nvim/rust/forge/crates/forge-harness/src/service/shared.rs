@@ -919,36 +919,8 @@ async fn commit_resource_settings<T>(
     commit()
 }
 
-/// A reported role may lack a file or an enablement signal. Its presence does
-/// not establish that it can run as a managed assignment.
-fn reported_profiles(
-    definitions: Option<Vec<forge_provider_api::catalog::AgentDefinition>>,
-) -> Value {
-    let discovery = definitions.is_some();
-    let sources = definitions
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-        .map(|(index, role)| {
-            serde_json::json!({
-                "id": format!("reported:{index}:{}", role.name),
-                "scope": "provider",
-                "name": role.name,
-                "description": role.description,
-                "path": role.path,
-                "enabled": role.enabled,
-                "defaults": { "model": role.model },
-            })
-        })
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "capabilities": { "discovery": discovery },
-        "sources": sources,
-    })
-}
-
 /// Keep workspace probes disposable and reject replies from a replaced binding.
-async fn query_catalog<T, F>(
+pub(super) async fn query_catalog<T, F>(
     registry: &SessionControllerRegistry,
     controller: Option<&SessionController>,
     provider: &str,
@@ -998,57 +970,57 @@ async fn profiles(
     message_sink: &MessageSender,
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
-    if method == RuntimeMethod::AgentProfileGet
-        && request.params.get("reported").and_then(Value::as_bool) == Some(true)
-    {
-        let controller = match &session_id {
-            Some(id) => Some(registry.owner(id).await?),
-            None => None,
-        };
-        let provider = controller.as_ref()
-            .map(|owner| owner.provider_handle().descriptor().kind.clone())
-            .unwrap_or_else(|| registry.initialize.provider.kind.clone());
-        let catalog = query_catalog(
-            &registry,
-            controller.as_deref(),
-            provider.as_str(),
-            &registry.initialize.workspace,
-            |adapter, query| async move {
-                Ok(reported_profiles(adapter.agent_definition_list(query).await?))
-            },
-        ).await?;
-        message_sink.send_response(Response::success(request.id, catalog)?).await?;
-        return Ok(());
+    let controller = match &session_id {
+        Some(id) => Some(registry.owner(id).await?),
+        None => None,
+    };
+    let provider = controller.as_ref()
+        .map(|owner| owner.provider_handle().descriptor().kind.clone())
+        .unwrap_or_else(|| registry.initialize.provider.kind.clone());
+    let workspace = match &controller {
+        Some(owner) => owner.catalog_request.read().await.workspace.clone(),
+        None => registry.initialize.workspace.clone(),
+    };
+    let change = (method == RuntimeMethod::AgentProfileSave)
+        .then(|| request.decode_params::<crate::agent::preferences::Change>())
+        .transpose()?;
+    let needs_models = change.as_ref().is_some_and(|edit| edit.needs_models());
+    let (mut roles, models) = query_catalog(
+        &registry,
+        controller.as_deref(),
+        provider.as_str(),
+        &workspace,
+        |adapter, query| async move {
+            let roles = adapter.agent_definition_list(query.clone()).await?;
+            let models = if needs_models {
+                adapter.model_list(query).await?
+            } else {
+                Vec::new()
+            };
+            Ok((roles, models))
+        },
+    ).await?;
+    if !registry.runtime.providers.resolve(&provider)?.capability.integration.native_delegation {
+        for role in roles.iter_mut().flatten() {
+            role.controls = Default::default();
+        }
     }
-    let data_root = PathBuf::from(&registry.initialize.data_root);
-    let (workspace, provider) = if let Some(id) = session_id {
-        let session = crate::storage::HistoryReader::current(&data_root)?
-            .load_session(&id)?
-            .context("session context does not exist")?;
-        (
-            PathBuf::from(session.workspace),
-            registry.runtime.providers.select(&session.provider)?,
-        )
+    let parent_model = if needs_models && let Some(owner) = &controller {
+        let session = owner.observer.client_snapshot()?.session;
+        Some(session.resolved_model.unwrap_or(session.model))
     } else {
-        (
-            PathBuf::from(&registry.initialize.workspace),
-            registry.initialize.provider.kind.clone(),
-        )
+        None
     };
-    let profiles = crate::agent::AgentProfileStore::new(
-        registry.runtime.providers,
-        data_root,
-        workspace,
-        provider,
-    );
-    let snapshot = if method == RuntimeMethod::AgentProfileSave {
-        profiles.save(request.decode_params()?)?
-    } else {
-        profiles.snapshot()?
-    };
-    message_sink
-        .send_response(Response::success(request.id, snapshot)?)
-        .await?;
+    let catalog = crate::agent::preferences::catalog(
+        Path::new(&registry.initialize.data_root),
+        &workspace,
+        provider.as_str(),
+        roles,
+        change,
+        &models,
+        parent_model.as_deref(),
+    )?;
+    message_sink.send_response(Response::success(request.id, catalog)?).await?;
     Ok(())
 }
 
@@ -1244,9 +1216,9 @@ async fn list_sessions(
 /// Refuse to fork a source chat that is doing anything, and hold its idle permit.
 ///
 /// A resident source must have no running turn (its execution permit is free), no queued or
-/// suspended input, no pending or running check, and no active child agent. A source no editor
-/// has open has none of those live, and the storage transaction checks its saved exchanges and
-/// checks. The returned permit keeps a turn from starting until creation commits.
+/// suspended input, and no pending or running check. For a closed source, the storage
+/// transaction checks its saved exchanges and checks. The returned permit keeps a turn
+/// from starting until creation commits.
 async fn require_idle_source(
     registry: &SessionControllerRegistry,
     source_id: &str,
@@ -1270,10 +1242,6 @@ async fn require_idle_source(
     ensure!(
         controller.checks.active()?.is_none(),
         "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
-    );
-    ensure!(
-        controller.agent_coordinator.active_count() == 0,
-        "cannot fork to another provider while child agents are running; wait for them to finish or interrupt them"
     );
     Ok(Some(permit))
 }

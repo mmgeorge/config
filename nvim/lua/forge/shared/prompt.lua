@@ -25,8 +25,6 @@ local M = {}
 ---@field kind "profile"
 ---@field workspace string
 ---@field provider? string
----@field profile? string
----@field session? ForgeHarnessPresentationState
 ---@field selection? ForgePromptModelSelection
 ---@field selection_changed? boolean
 
@@ -38,7 +36,6 @@ local M = {}
 ---@field question_id? string
 ---@field revision? integer
 ---@field session? ForgeHarnessPresentationState
----@field child_id? string
 ---@field provider? string
 ---@field selection? ForgePromptModelSelection
 ---@field selection_changed? boolean
@@ -117,7 +114,7 @@ function M.current(editor)
   local active = state and state.session
   return owner_by_buffer[editor.buffer] == editor and vim.api.nvim_buf_is_valid(editor.buffer)
     and (not target.is_current or target.is_current())
-    and ((target.composer and not target.child_id) or (editor.session_id == (active and active.id)
+    and (target.composer or (editor.session_id == (active and active.id)
       and editor.provider == (active and active.provider)))
 end
 
@@ -149,11 +146,6 @@ function M.selection(editor)
   if target.kind == "profile" then
     return vim.tbl_extend("force", { service_tier = "default" },
       target.selection or {})
-  end
-  if target.kind == "turn" and target.child_id then
-    local pending = target.session and target.session.child_prompt_selection
-    if pending and pending[target.child_id] then return pending[target.child_id] end
-    return target.selection or {}
   end
   local state = target.session
   if not (state and state.session) then return {} end
@@ -219,7 +211,7 @@ end
 ---@param callback fun(list?: table[], failure?: string)
 function M.models(editor, callback)
   local target = editor.target
-  if target.kind ~= "profile" and not target.child_id and target.session then
+  if target.session then
     require("forge.views.harness.provider_catalog").models(false, callback, target.session)
     return
   end
@@ -272,12 +264,8 @@ function M.models(editor, callback)
     editor.model_catalog = catalog
     complete(catalog.models)
   end
-  if (target.profile or target.child_id) and target.session and target.session.session and target.provider then
-    rpc.active.agent_model_list(target.session.session.id, { provider = target.provider }, receive)
-  else
-    rpc.settings_get(nil, { workspace = M.workspace(editor),
-      provider = target.provider, include_models = true }, receive)
-  end
+  rpc.settings_get(nil, { workspace = M.workspace(editor),
+    provider = target.provider, include_models = true }, receive)
 end
 
 local function settled(editor, failed)
@@ -310,15 +298,9 @@ function M.configure(editor, selection)
   local previous = M.selection(editor)
   local selected = vim.tbl_extend("force", previous, selection)
   if selection.model and selection.model ~= previous.model then selected.effort = selection.effort end
-  if target.kind == "profile" or target.kind == "discussion" or (target.kind == "turn" and target.child_id) then
-    if target.child_id and target.session then
-      local state = target.session
-      state.child_prompt_selection = state.child_prompt_selection or {}
-      state.child_prompt_selection[target.child_id] = selected
-    else
-      target.selection = selected
-      target.selection_changed = true
-    end
+  if target.kind == "profile" or target.kind == "discussion" then
+    target.selection = selected
+    target.selection_changed = true
     if target.on_settings_changed then target.on_settings_changed() end
     return
   end
@@ -384,7 +366,7 @@ end
 
 local function select_model(editor)
   local target = editor.target
-  if target.kind ~= "profile" and target.kind ~= "discussion" and not target.child_id
+  if target.kind ~= "profile" and target.kind ~= "discussion"
     and M.capability(editor).model_selection ~= true then return end
   local current = M.capture_owner(editor)
   M.models(editor, function(models, failure)
@@ -505,7 +487,7 @@ local function register_controls(editor)
       end)
     end)
   end
-  if target.kind == "profile" or target.child_id or target.kind == "discussion" then
+  if target.kind == "profile" or target.kind == "discussion" then
     commands.register(set, "skills", function() open_profile_skills(editor) end)
   end
   if not (target.session and target.session.session) or target.composer then return end
@@ -579,7 +561,6 @@ end
 ---@param editor ForgePrompt
 ---@param label string
 function M.supports_command(editor, label)
-  if editor.target.child_id and (label == "/report" or label:match("^/report%s")) then return false end
   if editor.target.composer then return true end
   label = label:match("^(/model)%s") or label:match("^(/effort)%s") or label
   for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
@@ -592,7 +573,7 @@ end
 ---@param parsed? ForgeHarnessSlashCommand
 ---@return boolean
 function M.dispatch_command(editor, parsed)
-  if not M.current(editor) or (editor.target.composer and not editor.target.child_id) then return false end
+  if not M.current(editor) or editor.target.composer then return false end
   local composer = parsed ~= nil
   parsed = parsed or require("forge.views.harness.slash_command").parse(vim.api.nvim_get_current_line())
   if parsed.kind ~= "command" then return false end

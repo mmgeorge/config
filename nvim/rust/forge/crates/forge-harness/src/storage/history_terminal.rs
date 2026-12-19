@@ -236,7 +236,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("1");
         let address = crate::storage::test::indexed_turn_address(&exchange, "1");
 
@@ -425,7 +424,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("1");
         let address = crate::storage::test::indexed_turn_address(&exchange, "1");
         start_fixture_turn(&mut store, &mut exchange, &address)?;
@@ -569,7 +567,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
         let mut exchange = super::super::test::running_exchange("1");
         let address = crate::storage::test::indexed_turn_address(&exchange, "1");
 

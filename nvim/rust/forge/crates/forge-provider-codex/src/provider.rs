@@ -2,7 +2,8 @@
 
 mod background;
 mod callback;
-mod catalog;
+mod children;
+pub(crate) mod catalog;
 mod cleanup;
 mod close;
 mod compact;
@@ -127,6 +128,30 @@ impl CodexProvider {
 
 #[async_trait]
 impl Provider for CodexProvider {
+    async fn capabilities(
+        &self,
+        binding: Option<&BindingId>,
+    ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
+        let mut native_agents = false;
+        let manifest = match binding {
+            Some(id) => {
+                let session = self.binding(id).await?;
+                if session.is_fenced() {
+                    return Err(failure(
+                        ProviderOperation::Inspect,
+                        ProviderFailureKind::BindingClosed,
+                    ));
+                }
+                native_agents = session.native_agents.load(Ordering::Acquire);
+                session.capabilities.clone()
+            }
+            None => forge_provider_api::CapabilityManifest::from_descriptor(
+                crate::REGISTRATION.registration().descriptor(),
+            ),
+        };
+        Ok(forge_provider_codex_definition::capability_report(manifest, binding, native_agents))
+    }
+
     fn thread_rename(&self, binding: &BindingId, name: &str) {
         let session = self.bindings.lock_unpoisoned().get(binding).cloned();
         if let Some(session) = session
@@ -660,23 +685,41 @@ impl Provider for CodexProvider {
         query: QueryContext,
     ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
         context.check_admission(ProviderOperation::Inspect)?;
-        let workspace = match query {
-            QueryContext::Workspace(target) => target.workspace,
+        let (workspace, binding) = match query {
+            QueryContext::Workspace(target) => (target.workspace, None),
             QueryContext::Binding(id) => {
                 let session = self.binding(&id).await?;
                 if session.is_fenced() {
                     return Err(failure(ProviderOperation::Inspect, ProviderFailureKind::SessionMissing));
                 }
-                session.workspace.clone()
+                (session.workspace.clone(), Some(session))
             }
         };
         let read_failure = || failure(ProviderOperation::Inspect, ProviderFailureKind::Rejected);
-        let roles = tokio::task::spawn_blocking(move || catalog::agent_files(&workspace))
+        let interactive = binding.as_ref().is_some_and(|session| session.native_agents.load(Ordering::Acquire));
+        let mut roles = tokio::task::spawn_blocking(move || catalog::agent_files(&workspace))
             .await
             .map_err(|error| read_failure().with_source(error))?
             .map_err(|error| read_failure().with_source(error))?;
+        if let Some(session) = binding {
+            children::recover_roles(&session).await;
+            let resources = session.resources.lock().await;
+            if session.is_fenced() || session.native_agents.load(Ordering::Acquire) != interactive {
+                return Err(failure(ProviderOperation::Inspect, ProviderFailureKind::BindingClosed));
+            }
+            for (role, scope) in &mut roles {
+                resources.describe_role(role, *scope);
+            }
+        } else {
+            let defaults = crate::catalog::ServerConfig::default();
+            for (role, scope) in &mut roles {
+                if !defaults.accepts_role(role, *scope) {
+                    role.controls = Default::default();
+                }
+            }
+        }
         context.check_admission(ProviderOperation::Inspect)?;
-        Ok(Some(roles))
+        Ok(Some(roles.into_iter().map(|(role, _)| role).collect()))
     }
 
     async fn skill_list(

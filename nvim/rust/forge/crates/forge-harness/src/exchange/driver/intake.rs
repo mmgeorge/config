@@ -250,8 +250,7 @@ impl ExchangeDriver {
                     else {
                         return Ok(false);
                     };
-                    if let crate::input::InputPurpose::CheckResult { exchange_id, .. }
-                    | crate::input::InputPurpose::ChildResults { exchange_id } = &message.purpose
+                    if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &message.purpose
                         && parent
                             .exchange()
                             .is_none_or(|owner| owner.as_str() != exchange_id)
@@ -354,8 +353,7 @@ impl ExchangeDriver {
                         let open = view.selection.is_some();
                         let result_delivery = matches!(
                             selected.purpose,
-                            crate::input::InputPurpose::ChildResults { .. }
-                                | crate::input::InputPurpose::CheckResult { .. }
+                            crate::input::InputPurpose::CheckResult { .. }
                         );
                         publish_input_events(
                             view.events,
@@ -378,8 +376,7 @@ impl ExchangeDriver {
                         }
                         let snapshot = services.input.snapshot().map_err(InputOfferError::Queue)?;
                         let current = match &selected.purpose {
-                            crate::input::InputPurpose::CheckResult { exchange_id, .. }
-                            | crate::input::InputPurpose::ChildResults { exchange_id } => {
+                            crate::input::InputPurpose::CheckResult { exchange_id, .. } => {
                                 if broker.waiting_exchange_id() != Some(exchange_id.as_str()) {
                                     return Ok(false);
                                 }
@@ -627,7 +624,6 @@ impl ExchangeDriver {
             }
             OwnerEvent::Command {
                 request,
-                task_admission,
                 messages: output,
                 reply,
             } => {
@@ -647,7 +643,6 @@ impl ExchangeDriver {
                         stop_target,
                         request,
                         reply,
-                        task_admission,
                     },
                     observed,
                     session,

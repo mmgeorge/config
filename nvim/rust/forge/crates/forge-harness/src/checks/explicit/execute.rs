@@ -36,7 +36,6 @@ impl CheckCommandExecutor for LocalCheckCommands {
 /// Bind check execution to Forge-owned processes and progress delivery.
 pub(in crate::checks) struct ExecutionContext<'a> {
     pub ticket: Option<&'a crate::checks::serial_group::Ticket>,
-    pub deadline: tokio::time::Instant,
     pub executor: &'a dyn CheckCommandExecutor,
     pub adapter: AdapterContext<'a>,
     pub progress: &'a tokio::sync::watch::Sender<Option<AdapterProgress>>,
@@ -330,8 +329,7 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                                         ticket.release();
                                         tokio::select! {
                                             biased;
-                                            () = context.adapter.processes.cancelled() => Err(AdapterError::Cancelled),
-                                            () = tokio::time::sleep_until(context.deadline) => Err(AdapterError::Timeout),
+                                            error = context.adapter.processes.interrupted() => Err(error),
                                             permit = workers.acquire(cases) => Ok(permit),
                                         }
                                     },

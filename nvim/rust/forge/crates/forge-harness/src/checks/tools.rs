@@ -168,7 +168,6 @@ pub(crate) struct CheckToolScope {
     scope: crate::provider::InvocationScope,
     editing: Arc<AtomicBool>,
     operations: CheckToolOperations,
-    agent: Arc<crate::agent::AgentCoordinator>,
     cancelled: tokio::sync::watch::Receiver<bool>,
     authorization: HarnessEventSink,
     delivery: Arc<Mutex<Option<CheckDelivery>>>,
@@ -192,7 +191,6 @@ pub(crate) struct CheckAuthority {
     pub authorization_sink: HarnessEventSink,
     pub editing: Arc<AtomicBool>,
     pub operations: CheckToolOperations,
-    pub agent: Arc<crate::agent::AgentCoordinator>,
     pub cancelled: tokio::sync::watch::Receiver<bool>,
     pub sink: Option<crate::broker::publication::SessionUpdateSink>,
 }
@@ -281,7 +279,6 @@ impl CheckToolScope {
             scope,
             editing: Arc::clone(&self.editing),
             operations: self.operations,
-            agent: Arc::clone(&self.agent),
             cancelled: self.cancelled.clone(),
             authorization,
             delivery: Arc::clone(&self.delivery),
@@ -328,7 +325,6 @@ impl CheckToolScope {
             authorization_sink,
             editing,
             operations,
-            agent,
             cancelled,
             sink,
         } = authority;
@@ -342,7 +338,6 @@ impl CheckToolScope {
             scope,
             editing,
             operations,
-            agent,
             cancelled,
             authorization: authorization_sink,
             delivery: Arc::new(Mutex::new(Some(CheckDelivery { lifecycle: sink }))),
@@ -446,10 +441,6 @@ impl CheckToolScope {
                     "{}",
                     crate::tools::unavailable_tool_reason(crate::tools::CHECK_DEFINITION_EDIT)
                 );
-                ensure!(
-                    self.agent.active_count() == 0,
-                    "check setup cannot race active agents"
-                );
                 let request = ConfigureChecks::deserialize(arguments)?;
                 let workspace = &self.runner.workspace;
                 let ignored = self.runner.ignored_checks()?;
@@ -523,10 +514,6 @@ impl CheckToolScope {
                             .is_some(),
                     "check configuration was interrupted during review"
                 );
-                ensure!(
-                    self.agent.active_count() == 0,
-                    "an agent started during check configuration authorization"
-                );
                 let published = self
                     .runner
                     .configure_with_authority(
@@ -594,7 +581,6 @@ impl CheckToolScope {
                     )
                     .await?;
                 }
-                let launch_hold = self.agent.hold_launches()?;
                 let retained_request = request.clone();
                 let run = self.runner.prepare_request_at(
                     self.runner
@@ -617,10 +603,6 @@ impl CheckToolScope {
                 if let Some(workspace) = &workspace {
                     self.review_external_run(workspace, &run).await?;
                 }
-                ensure!(
-                    self.agent.active_count() == 0,
-                    "an agent started during check resolution"
-                );
                 return self.respond(ToolResult::Started {
                     admission: self
                         .runner
@@ -633,7 +615,6 @@ impl CheckToolScope {
                             run,
                             delivery.lifecycle,
                             self.cancelled.clone(),
-                            launch_hold,
                         )
                         .await?,
                     workspace: workspace.as_deref(),

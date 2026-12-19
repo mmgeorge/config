@@ -713,7 +713,6 @@ impl HarnessInspectionScope {
         settings.check_editing.get_or_insert(false);
         settings.lsp_tools.get_or_insert(false);
         settings.subagent_tools.get_or_insert(false);
-        settings.subagent_limit.get_or_insert_default();
         let input_timeouts = InputTimeouts {
             approval_timeout: session.approval_timeout,
             tool_timeout: settings.tool_timeout.unwrap_or(session.tool_timeout),

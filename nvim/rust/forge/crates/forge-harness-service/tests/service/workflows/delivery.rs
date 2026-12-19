@@ -1,13 +1,12 @@
 use super::*;
 use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::configuration::{ConfigureSession, PermissionChange, SetPermission};
+use forge_harness::protocol::configuration::{PermissionChange, SetPermission};
 use forge_harness::protocol::input::InputSnapshot;
 use forge_harness::protocol::input::{
     ApplyInput, GetInput, InputAction, InputDelivery, InputMessage,
 };
 use forge_protocol::message::Message;
 use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
-use forge_test::provider::step;
 use serde::Deserialize;
 
 use forge_harness::protocol::input::{ActiveState, SessionStatus as Status, WorkflowActivity};
@@ -168,84 +167,6 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
     assert_eq!(test.store.opening_prompt_id(&delivered.id)?, Some(authored));
     assert!(deliveries.next().is_none(), "retry delivered twice");
     assert_eq!(test.store.latest_prompt_id(&test.session)?, Some(authored));
-    test.shutdown().await
-}
-
-#[tokio::test]
-async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Result<()> {
-    let mut test = Test::new().await?;
-    test.client
-        .rpc(
-            Some(&test.session),
-            ConfigureSession::default().subagent_tools(true),
-        )
-        .await?;
-    test.provider()
-        .turn([
-            step::barrier("before-delegation"),
-            step::tool(
-                "agent_spawn",
-                forge_harness::agent::SpawnAgentRequest {
-                    profile: Some("worker".into()),
-                    text: "Inspect the sources".into(),
-                    access: None,
-                },
-            ),
-            step::response("Waiting for the child"),
-        ])
-        .await?;
-    test.submit("Delegate an inspection").await?;
-    test.client.wait(&test.session, "before-delegation").await?;
-    let hold = test.client.hold(&test.session).await?;
-    test.client
-        .release(&test.session, "before-delegation")
-        .await?;
-    let report = test.client.wait(&test.session, &hold).await?;
-    assert!(report.contains("final_answer"), "{report}");
-    let pending = test.store.list_exchange(&test.session)?;
-    assert_eq!(pending.len(), 1);
-    assert!(
-        pending[0].response().is_none(),
-        "a parent waiting for its child exposed an interim answer"
-    );
-    let instructions = ["Name the exported types", "Include source paths"];
-    for text in instructions {
-        test.submit(text).await?;
-    }
-    loop {
-        let queue = test.client.rpc(Some(&test.session), GetInput {}).await?;
-        if queue
-            .messages
-            .iter()
-            .all(|m| m.delivery() == InputDelivery::Accepted)
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    test.client.release(&test.session, &hold).await?;
-    let exchanges = settled(&test.store, &test.session, 1).await?;
-    assert_eq!(exchanges[0].state(), ExchangeState::Complete);
-    let interim = exchanges[0]
-        .turn
-        .iter()
-        .flat_map(|turn| turn.messages())
-        .find(|message| message.text() == "Waiting for the child")
-        .context("missing interim message in saved history")?;
-    assert_eq!(
-        interim.role(),
-        Some(forge_provider_api::AgentMessageRole::Commentary)
-    );
-    let (_, answer) = exchanges[0].response().context("missing final response")?;
-    assert_ne!(answer.text(), interim.text());
-    for expected in instructions {
-        assert!(
-            exchanges[0]
-                .input_nodes()
-                .any(|input| input.text.contains(expected)),
-            "missing steer {expected}"
-        );
-    }
     test.shutdown().await
 }
 

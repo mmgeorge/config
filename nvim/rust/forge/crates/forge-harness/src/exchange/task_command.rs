@@ -15,7 +15,7 @@ use super::{
     queue::QueuedCommand,
     services::OwnerServices,
     transition::{
-        ChildCollectionPolicy, ExchangeStop, RetainedTransition, StopIntent, TransitionEvent,
+        CheckCollectionPolicy, ExchangeStop, RetainedTransition, StopIntent, TransitionEvent,
         TransitionFailure, TransitionOutcome, TransitionProgress, TurnStatus,
     },
 };
@@ -1693,7 +1693,7 @@ impl TaskCommandRun {
         self.transition = Some(ExchangeStop::start(
             self.command.record.request.id.clone(),
             StopIntent::Reconfigure {
-                children: ChildCollectionPolicy::Collect,
+                checks: CheckCollectionPolicy::Collect,
             },
             services,
             None,

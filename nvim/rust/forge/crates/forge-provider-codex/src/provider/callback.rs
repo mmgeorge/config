@@ -15,18 +15,17 @@ use std::sync::Arc;
 
 /// Name the host tool item a native callback gates.
 async fn callback_subject(
-    session: &CodexBinding,
-    request: &PromptRequest,
+    normalization: &tokio::sync::Mutex<crate::events::normalization::CodexNormalization>,
+    scope: &forge_provider_api::InvocationScope,
     native_item_id: Option<&str>,
 ) -> Result<PermissionSubject, ProviderError> {
     let Some(native_item_id) = native_item_id else {
         return Ok(PermissionSubject::Unattached);
     };
-    let turn_id = request.scope.turn_id().map_err(|source| {
+    let turn_id = scope.turn_id().map_err(|source| {
         failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
     })?;
-    Ok(session
-        .normalization
+    Ok(normalization
         .lock()
         .await
         .tool_item_id(&turn_id, native_item_id)
@@ -37,6 +36,7 @@ pub(super) async fn handle_native_request(
     session: &CodexBinding,
     request: &Arc<PromptRequest>,
     message: NativeMessage,
+    child: Option<&super::children::Child>,
 ) -> Result<(), ProviderError> {
     let id = message.id.clone().ok_or_else(|| {
         failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(
@@ -52,11 +52,13 @@ pub(super) async fn handle_native_request(
     if session.is_fenced() || session.isolated {
         return session.rpc.lock().await.reject_request(&id).await;
     }
-    if session
-        .normalization
+    let normalization = child.map_or(&session.normalization, |child| &child.normalization);
+    let child = child.map(|child| child.agent.address());
+    let scope = child.map_or(&request.scope, |address| &address.scope);
+    if normalization
         .lock()
         .await
-        .validate_callback(&address, &request.scope)
+        .validate_callback(&address, scope)
         .is_err()
     {
         return session.rpc.lock().await.reject_request(&id).await;
@@ -77,6 +79,28 @@ pub(super) async fn handle_native_request(
                     request.provider_tools.unavailable_reason(name),
                     false,
                 )
+            } else if let Some(child) = child {
+                // The child endpoint enforces its own tool catalog and approval scope.
+                if let PermissionSubject::Tool(item) =
+                    callback_subject(normalization, scope, Some(call.id.as_str())).await?
+                {
+                    call.item_id = Some(item);
+                }
+                session.normalization.lock().await.replay_sensitive = true;
+                match request
+                    .provider_tools
+                    .call_observed_child_reply(&request.scope, child, call)
+                    .await
+                {
+                    Ok(reply) => {
+                        let success = !reply.is_failure();
+                        crate::events::decode::dynamic_tool_response(reply.text, success)
+                    }
+                    Err(_) => crate::events::decode::dynamic_tool_response(
+                        "The requested tool is unavailable to this child.".into(),
+                        false,
+                    ),
+                }
             } else {
                 let admission = request.permissions.before_tool(&request.scope).await;
                 // A stop revokes the host callback before the native turn can report its terminal.
@@ -87,7 +111,7 @@ pub(super) async fn handle_native_request(
                 let permission = PermissionRequest {
                     id: uuid::Uuid::new_v4().to_string(),
                     provider: crate::REGISTRATION.identity(),
-                    subject: callback_subject(session, request, Some(call.id.as_str())).await?,
+                    subject: callback_subject(normalization, scope, Some(call.id.as_str())).await?,
                     reason: None,
                     target_list: vec![PermissionTarget::HostTool {
                         name: name.to_owned(),
@@ -165,7 +189,7 @@ pub(super) async fn handle_native_request(
                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                     .with_source(source)
             })?;
-            let subject = callback_subject(session, request, params.item_id).await?;
+            let subject = callback_subject(normalization, scope, params.item_id).await?;
             let prepared = session
                 .approval_context
                 .prepare(&message, subject)
@@ -173,10 +197,13 @@ pub(super) async fn handle_native_request(
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
                         .with_source(source)
                 })?;
-            let decision = request
-                .permissions
-                .authorize(&request.scope, prepared.request.clone())
-                .await;
+            let decision = match child {
+                Some(child) => request
+                    .permissions
+                    .authorize_observed_child(&request.scope, child, prepared.request.clone())
+                    .await,
+                None => request.permissions.authorize(scope, prepared.request.clone()).await,
+            };
             if session.is_fenced() {
                 return session.rpc.lock().await.reject_request(&id).await;
             }
@@ -196,9 +223,9 @@ pub(super) async fn handle_native_request(
             };
             if let Some(refusal) = refusal
                 && let Some(native_item_id) = params.item_id
-                && let Some(turn_id) = request.scope.turn_id().ok()
+                && let Ok(turn_id) = scope.turn_id()
             {
-                session.normalization.lock().await.approval_refusal_record(
+                normalization.lock().await.approval_refusal_record(
                     &turn_id,
                     native_item_id,
                     refusal,
@@ -223,6 +250,7 @@ pub(super) async fn handle_native_request(
             if let PermissionResponse::Deny {
                 reason: Some(reason),
             } = &decision
+                && child.is_none()
                 && let Some(thread) = params
                     .thread_id
                     .and_then(|thread| forge_provider_api::ProviderSessionId::try_from(thread).ok())

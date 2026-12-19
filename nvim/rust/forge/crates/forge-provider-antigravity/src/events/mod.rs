@@ -1,5 +1,5 @@
 //! Antigravity extensions and the subset of native discovery data used by Forge.
-use agent_client_protocol::schema::v1::McpServer;
+use agent_client_protocol::v1::schema::McpServer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -393,6 +393,8 @@ fn update_kind<'de, D: serde::Deserializer<'de>>(input: D) -> Result<UpdateKind,
 
 /// An admitted update. Incomplete compactions still produce a warning at the owning thread.
 pub(super) enum SessionUpdate<'a> {
+    Spawned(ChildSession<'a>),
+    ChildState(ChildSession<'a>),
     AvailableCommands,
     Configuration(Catalog),
     Message { thought: bool, chunk: Chunk<'a> },
@@ -430,16 +432,24 @@ impl UpdateKind {
             }
             Self::UsageUpdate => SessionUpdate::Usage(body(parameter).unwrap_or_default()),
             Self::Notice => SessionUpdate::Notice(body(parameter).unwrap_or_default()),
+            Self::SubagentSpawned => SessionUpdate::Spawned(body(parameter).unwrap_or_default()),
+            Self::SubagentStateUpdate => SessionUpdate::ChildState(body(parameter).unwrap_or_default()),
             // The host tracks steers itself. A live user chunk cannot identify a submission.
             Self::Plan
             | Self::CurrentModeUpdate
             | Self::SessionInfoUpdate
-            | Self::UserMessageChunk
-            | Self::SubagentSpawned
-            | Self::SubagentStateUpdate => SessionUpdate::Ignored,
+            | Self::UserMessageChunk => SessionUpdate::Ignored,
             Self::Other(kind) => SessionUpdate::Unsupported(kind),
         })
     }
+}
+
+/// Link a child only through its parent's explicit ACP announcement.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ChildSession<'a> {
+    pub(super) subagent_session_id: &'a str,
+    pub(super) state: Option<&'a str>,
 }
 
 /// Read a piece of model output or a compaction summary.

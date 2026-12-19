@@ -3,7 +3,7 @@
 mod features;
 
 use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
-use forge_provider_api::discovery::{AgentFormat, NativeSources};
+use forge_provider_api::discovery::NativeSources;
 use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
@@ -13,6 +13,90 @@ use forge_provider_api::{
     registration::{ProviderDefinition, ProviderFactory},
     session::{McpLaunch, McpTransport},
 };
+
+/// Describe this transport's observable limits without starting a provider.
+pub fn capability_report(
+    manifest: forge_provider_api::CapabilityManifest,
+    binding: Option<&forge_provider_api::BindingId>,
+    native_agents: bool,
+    reports_children: bool,
+) -> forge_provider_api::CapabilityManifest {
+    use forge_provider_api::capability::{
+        Capability, CapabilityId as Id, CapabilityMethod as Method,
+        CapabilityRestriction as Restriction, UnavailableReason as Reason,
+    };
+    let mut spawn = if native_agents {
+        Capability::limited(
+            Id::NativeSpawn,
+            Method::Native,
+            Restriction::SettledOnly,
+            "The interactive profile permits delegation, but the selected model may omit the tools. Shared MCP calls use session authority, so children may call tools reserved for Main.",
+        )
+    } else {
+        Capability::unavailable(
+            Id::NativeSpawn,
+            Reason::Disabled,
+            "Enable agents in a durable interactive session to include delegation tools in the next ACP profile.",
+        )
+    };
+    spawn.application = forge_provider_api::capability::CapabilityApplication::Restart;
+    manifest.report(
+        binding,
+        "ACP",
+        [
+            Capability::unavailable(
+                Id::MainToolIsolation,
+                Reason::Disabled,
+                "The shared MCP endpoint cannot distinguish Main from a child. Children can invoke Main-only tools with the session's authority.",
+            ),
+            spawn,
+            Capability::unavailable(
+                Id::AgentCatalog,
+                Reason::Unsupported,
+                "Antigravity manages its own roles. Forge does not discover or edit their definitions.",
+            ),
+            Capability::unavailable(
+                Id::ChildCallerIdentity,
+                Reason::Unverified,
+                "A request on the shared MCP endpoint does not establish which agent called the tool.",
+            ),
+            Capability::unavailable(
+                Id::ChildApproval,
+                Reason::Unverified,
+                "Forge handles forwarded permission requests for the session. ACP may omit the requesting agent.",
+            ),
+            Capability::unavailable(
+                Id::ChildToolInheritance,
+                Reason::Unverified,
+                "Native roles control MCP inheritance. Forge cannot verify the tools available to each child.",
+            ),
+            if native_agents && reports_children {
+                Capability::limited(
+                    Id::ChildActivity,
+                    Method::Native,
+                    Restriction::AttributedCallsOnly,
+                    "Forge records messages and tools for sessions announced by the parent. ACP may omit the announcement or final state, leaving only partial activity.",
+                )
+            } else {
+                Capability::unavailable(
+                    Id::ChildActivity,
+                    if native_agents { Reason::Unverified } else { Reason::Disabled },
+                    "Child activity requires enabled delegation and negotiated ACP subagent notifications.",
+                )
+            },
+            Capability::unavailable(
+                Id::ChildReplay,
+                Reason::Unverified,
+                "Forge can recover a missing final reply from a fresh log linked by ACP. It cannot reopen an arbitrary child or reconstruct unreported tools from a descriptor.",
+            ),
+            Capability::unavailable(
+                Id::McpTimeout,
+                Reason::Unverified,
+                "The native timeout also affects connection and discovery. Forge leaves it unchanged.",
+            ),
+        ],
+    )
+}
 
 /// Bind this adapter's declaration to the factory supplied by the caller.
 pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
@@ -35,7 +119,6 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
 /// Locate native definitions without constructing the provider.
 pub fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
     let mut sources = NativeSources {
-        agent_format: Some(AgentFormat::Markdown),
         workspace_mcp_read_only: true,
         ..NativeSources::default()
     };
@@ -70,6 +153,7 @@ fn capability() -> ProviderCapability {
     };
     ProviderCapability {
         integration: ProviderIntegration {
+            native_delegation: true,
             host_tool_endpoint: true,
             compact_tool_definitions: true,
             isolated_generation: true,

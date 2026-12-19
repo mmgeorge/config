@@ -8,6 +8,12 @@ The [registry](../../../rust/forge/crates/forge-providers/src/registry.rs) suppl
 
 The adapter owns native requests and interprets their replies. The shared turn runner collects the worker and its resources before publishing a terminal result. The scripted mock uses the same contract in process.
 
+### Capability reports
+
+The [capability manifest](../../../rust/forge/crates/forge-provider-api/src/capability.rs) distinguishes the registration baseline from a report for one binding. The adapter describes the transport, support, restrictions, implementation method and timing of changes. A reported method can explain why file discovery or event correlation has different limits from a direct native query.
+
+The [menu projection](../../../rust/forge/crates/forge-harness/src/provider/capability_menu.rs) combines the provider report with Forge-owned workflows and their effective settings. The read-only Capabilities tab and the standalone picker share that projection. A registration report does not establish which operations a particular session negotiated. Support for an operation also leaves per-role restrictions and user settings in force.
+
 ## Transport ownership
 
 Codex speaks to an app-server, Copilot uses SDK sessions, Claude Code streams JSON through its CLI, and Antigravity uses ACP. The adapter owns the conversation on that transport. A caller that supplies an external peer retains responsibility for the peer's lifetime.
@@ -20,7 +26,7 @@ An interrupted open may already have created a native conversation. The bridge r
 
 ## Turn context
 
-[Provider configuration](provider-configuration.md) establishes the model, resources and base instructions. Harness supplies current permissions, task state and child identity with the relevant turn. Adapters deliver those sections through native instructions or prompt content according to the protocol. Acknowledgement of one prompt cannot establish what survives a later context compaction.
+[Provider configuration](provider-configuration.md) establishes the model, resources and base instructions. Harness supplies current permissions and task state with the relevant turn. Adapters deliver those sections through native instructions or prompt content according to the protocol. The provider owns agent instructions. Forge keeps child identity in execution and history records and omits it from standing instructions. Acknowledgement of one prompt cannot establish what survives a later context compaction.
 
 ## Messages
 
@@ -30,7 +36,7 @@ That distinction matters when the user steers an active turn. A completion event
 
 ## Tools and approvals
 
-Adapters identify the native tool invocation behind each request. Harness applies [permissions](permissions.md) and returns a decision to that invocation. Tool output and execution evidence stay attached to the originating item. Background commands can outlive the model's foreground response, so their lifecycle remains independently observable.
+Adapters route each forwarded request to [Harness permissions](permissions.md) and return the decision to the original invocation. Approvals need no child label. [Main-only tool isolation](child-agents.md#provider-boundaries) uses tool registration or tool-call identity independently of the approval flow. Background commands can outlive the model's foreground response, so their lifecycle remains independently observable.
 
 Adapters separate move destinations from content patches so [checkpoint replay](checkpoints.md) can carry the original contents to the new path. Codex can report a lone line ending for a move without edits. Its adapter converts that separator to an empty patch and preserves any actual hunks.
 
@@ -38,7 +44,7 @@ Adapters separate move destinations from content patches so [checkpoint replay](
 
 Stop targets the exact binding and invocation. The adapter fences further input, interrupts native work and accounts for outstanding sends. The editor can acknowledge cancellation before resource collection finishes. A late interrupt cannot target a successor turn.
 
-When a root interrupt cannot reach active children, Harness terminates their bindings. Closing a Codex binding this way disconnects the active turn. The adapter retains that disconnect as context for cancellation. A separate shutdown failure keeps the child's execution slot reserved and blocks task resume until cleanup succeeds.
+A root interruption can end the parent's response while a [native child](child-agents.md#provider-boundaries) still owns execution resources. The adapter must account for outstanding work separately. A child activity record, a tool result containing a handle or the disappearance of a status row cannot release the workspace. If collection fails, the original binding remains responsible for cleanup.
 
 ### Failure messages and recovery
 

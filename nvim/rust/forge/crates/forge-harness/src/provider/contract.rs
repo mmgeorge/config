@@ -14,7 +14,7 @@ pub struct ProviderRequest {
     /// Observe this live attempt's handoff; restoring saved requests starts a fresh tracker.
     #[serde(skip, default)]
     pub dispatch: super::DispatchTracker,
-    /// Separates the agent runtime from its visible root session and settings scope.
+    /// Identifies the runtime owner independently of the session settings scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_owner: Option<ThreadOwner>,
     pub harness_session_id: String,
@@ -44,10 +44,6 @@ pub struct ProviderRequest {
     pub(crate) pending_message_ids: Vec<String>,
     #[serde(skip, default)]
     pub control_context: Option<crate::tools::ControlTurnContext>,
-    /// The child agent this request runs as, delivered as the standing `<agent>` section; root
-    /// requests carry none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub child_agent: Option<forge_provider_api::forge::ChildAgent>,
 }
 
 impl ProviderRequest {
@@ -88,7 +84,6 @@ impl ProviderRequest {
             pending_inputs,
             pending_message_ids,
             control_context: _,
-            child_agent,
         } = self;
         Self {
             dispatch: Default::default(),
@@ -109,7 +104,6 @@ impl ProviderRequest {
             pending_inputs: pending_inputs.clone(),
             pending_message_ids: pending_message_ids.clone(),
             control_context: None,
-            child_agent: child_agent.clone(),
         }
     }
 
@@ -137,7 +131,6 @@ impl ProviderRequest {
             approval_mode: self.approval_mode,
             provider_session_id: self.provider_session_id.clone(),
             pending_message_ids: self.pending_message_ids.clone(),
-            child_agent: self.child_agent.clone(),
         }
     }
 }
@@ -157,7 +150,6 @@ pub(crate) struct SubmissionInvocation {
     approval_mode: ApprovalMode,
     provider_session_id: Option<forge_provider_api::ProviderSessionId>,
     pending_message_ids: Vec<String>,
-    child_agent: Option<forge_provider_api::forge::ChildAgent>,
 }
 
 impl SubmissionInvocation {
@@ -187,7 +179,6 @@ impl SubmissionInvocation {
             approval_mode,
             provider_session_id,
             pending_message_ids,
-            child_agent,
         } = self;
         request.execution_owner = execution_owner;
         request.mode = mode;
@@ -199,7 +190,6 @@ impl SubmissionInvocation {
         request.approval_mode = approval_mode;
         request.provider_session_id = provider_session_id;
         request.pending_message_ids = pending_message_ids;
-        request.child_agent = child_agent;
     }
 }
 
@@ -331,7 +321,7 @@ pub struct PlanSubmitRequest {
     pub(crate) resolution_remaining: Option<std::time::Duration>,
 }
 
-/// Describes a provider fork after the Harness child identity is allocated.
+/// Describes a provider fork after the target session identity is allocated.
 #[derive(Clone, Debug)]
 pub struct ProviderForkRequest {
     pub source: ProviderRequest,

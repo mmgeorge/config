@@ -25,6 +25,7 @@ pub(crate) enum ConfigurationEffect {
 /// Remember the portable selections sampled for the existing binding.
 #[derive(PartialEq)]
 pub(super) struct ResourceSelection {
+    native_agents: bool,
     skill: std::collections::BTreeMap<String, bool>,
     mcp: std::collections::BTreeMap<String, bool>,
 }
@@ -32,6 +33,7 @@ pub(super) struct ResourceSelection {
 impl From<&crate::settings::PortableSettings> for ResourceSelection {
     fn from(settings: &crate::settings::PortableSettings) -> Self {
         Self {
+            native_agents: settings.subagent_tools.unwrap_or(false),
             skill: settings.skill.clone(),
             mcp: settings.mcp.clone(),
         }
@@ -228,7 +230,6 @@ pub(crate) struct ConfigurationCandidate {
     check_timing: Option<crate::checks::CheckTiming>,
     automatic_checks: Option<bool>,
     subagent_tools: Option<bool>,
-    subagent_limit: Option<crate::agent::SubagentLimit>,
     lsp_tools: Option<bool>,
     session_tools: Option<bool>,
     status_thoughts: Option<bool>,
@@ -284,6 +285,9 @@ impl ConfigurationCandidate {
         }
         if self.resource_selection.is_some() {
             changed.extend([CapabilityId::SkillMutation, CapabilityId::McpMutation]);
+            if self.subagent_tools.is_some() {
+                changed.push(CapabilityId::NativeSpawn);
+            }
         }
         let mut previous_access = previous.access.clone();
         previous_access.write_access = selected.access.write_access;
@@ -693,10 +697,6 @@ impl HarnessBroker {
                 &self.session.id,
                 &self.session.provider,
             )?;
-            self.agent_coordinator
-                .set_enabled(snapshot.desired.subagent_tools.unwrap_or(false));
-            self.agent_coordinator
-                .set_subagent_limit(snapshot.desired.subagent_limit.unwrap_or_default());
             self.lsp.set_enabled(
                 &self.session.id,
                 snapshot.desired.lsp_tools.unwrap_or(false),
@@ -830,6 +830,21 @@ impl HarnessBroker {
             "session configuration requires durable recovery"
         );
         let mut resource_selection = None;
+        let native_delegation = self.capability.integration.native_delegation;
+        if params.settings_revision.is_none() && params.subagent_tools.is_some()
+        {
+            crate::error::ensure!(
+                native_delegation || params.subagent_tools == Some(false),
+                "Native delegation is unavailable for this provider. See /capabilities."
+            );
+            if native_delegation {
+                let mut desired = crate::settings::SettingsStore::open(&self.data_root)?
+                    .get(&self.session.workspace, &self.session.id, &self.session.provider)?
+                    .desired;
+                desired.subagent_tools = params.subagent_tools;
+                resource_selection = Some(desired);
+            }
+        }
         if params.settings_revision.is_some() {
             let store = crate::settings::SettingsStore::open(&self.data_root)?;
             let settings = store.get(
@@ -1090,7 +1105,6 @@ impl HarnessBroker {
             }
         }
         let subagent_tools = params.subagent_tools;
-        let subagent_limit = params.subagent_limit;
         let lsp_tools = params.lsp_tools;
         let session_tools = params.session_tools;
         let status_thoughts = params.status_thoughts;
@@ -1120,7 +1134,6 @@ impl HarnessBroker {
             check_timing,
             automatic_checks,
             subagent_tools,
-            subagent_limit,
             lsp_tools,
             session_tools,
             status_thoughts,
@@ -1187,7 +1200,6 @@ impl HarnessBroker {
             pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
             control_context: None,
-            child_agent: None,
         };
         let mut job = self.prepare_configuration_reconcile(request, selection)?;
         job.completed = Some(Arc::clone(&candidate.reconciled));
@@ -1307,7 +1319,6 @@ impl HarnessBroker {
             || candidate.params.show_transcript_guides.is_some()
             || candidate.params.show_exchange_timestamps.is_some()
             || candidate.params.show_sticky_prompt.is_some()
-            || candidate.subagent_limit.is_some()
         {
             crate::settings::SettingScope::Session
         } else {
@@ -1350,10 +1361,6 @@ impl HarnessBroker {
             }
             if let Some(enabled) = candidate.subagent_tools {
                 portable.subagent_tools = Some(enabled);
-                changed = true;
-            }
-            if let Some(limit) = candidate.subagent_limit {
-                portable.subagent_limit = Some(limit);
                 changed = true;
             }
             if let Some(enabled) = candidate.lsp_tools {
@@ -1450,8 +1457,6 @@ impl HarnessBroker {
                 || {
                     let ConfigurationCandidate {
                         configured,
-                        subagent_tools,
-                        subagent_limit,
                         lsp_tools,
                         status_thoughts,
                         update_model_preference,
@@ -1512,12 +1517,6 @@ impl HarnessBroker {
                             &crate::provider::ThreadOwner::root(&self.session.id),
                             self.session.approval_mode,
                         )?;
-                    }
-                    if let Some(enabled) = subagent_tools {
-                        self.agent_coordinator.set_enabled(enabled);
-                    }
-                    if let Some(limit) = subagent_limit {
-                        self.agent_coordinator.set_subagent_limit(limit);
                     }
                     if let Some(enabled) = lsp_tools {
                         self.lsp.set_enabled(&self.session.id, enabled);

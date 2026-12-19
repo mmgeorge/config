@@ -4,11 +4,26 @@ use serde::{Deserialize, Serialize};
 /// whether a listed role is currently invocable.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AgentDefinition {
+    /// Only expose settings the adapter can apply to this exact source.
+    pub controls: AgentControls,
+    pub effort: Option<String>,
+    /// Explicit settings confirmed on the binding, excluding native defaults.
+    pub applied: Option<crate::session::AgentOverride>,
     pub name: String,
     pub description: Option<String>,
     pub model: Option<String>,
     pub path: Option<std::path::PathBuf>,
     pub enabled: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct AgentControls {
+    /// Narrow the session catalog when delegation accepts only specific model selectors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_ids: Option<&'static [&'static str]>,
+    pub enablement: bool,
+    pub model: bool,
+    pub effort: bool,
 }
 
 /// One discovered instruction and its saved workspace exclusion.

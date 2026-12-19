@@ -301,7 +301,7 @@ enum QuestionPayload {
     Batch(crate::question::QuestionBatch),
 }
 
-/// Retain admission through publication of a committed child or rollback command.
+/// Retain admission through publication of a committed rollback command.
 #[must_use = "publish the command response before releasing admission"]
 pub struct PendingCommandReply<'runtime> {
     _activity: RwLockReadGuard<'runtime, ()>,
@@ -1036,8 +1036,8 @@ impl SessionRuntime {
                         task.await.context("input worker shutdown failed")?;
                         input.take();
                     }
-                    for subscription in [&controller.timeout_task, &controller.agent_task] {
-                        let mut subscription = subscription.lock().await;
+                    {
+                        let mut subscription = controller.timeout_task.lock().await;
                         if let Some(task) = subscription.as_mut() {
                             task.abort();
                             if let Err(error) = task.await
@@ -1328,10 +1328,7 @@ struct SessionController {
     data_root: PathBuf,
     observer: Arc<crate::broker::BrokerObserver>,
     timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    agent_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    agent_coordinator: Arc<crate::agent::AgentCoordinator>,
     checks: Arc<crate::checks::CheckSupervisor>,
-    agent_provider_factory: crate::agent::AgentProviderFactory,
     parent_input: crate::provider::SteeringLane,
     session_event_task: Mutex<Option<provider_lifecycle::SessionObservationTask>>,
     plan_review: Arc<crate::plan::review_document::PlanReviewStore>,
@@ -1496,10 +1493,7 @@ impl SessionController {
             data_root: broker.data_root.clone(),
             observer,
             timeout_task: Mutex::new(None),
-            agent_task: Mutex::new(None),
-            agent_coordinator: broker.agent_coordinator(),
             checks: broker.checks(),
-            agent_provider_factory: broker.agent_provider_factory.clone(),
             parent_input: broker.parent_input.clone(),
             session_event_task: Mutex::new(None),
             plan_review: Arc::clone(&broker.plan_review),
@@ -1539,7 +1533,6 @@ impl SessionController {
                 control: controller.coordinator.control.clone(),
                 cancellation: controller.cancellation.clone(),
                 permissions: controller.permission.clone(),
-                children: controller.agent_coordinator.clone(),
                 checks: controller.checks.clone(),
                 goal_max_turns: controller.goal_max_turns,
             },
@@ -1722,8 +1715,8 @@ impl SessionController {
                 input.take();
             }
         }
-        for subscription in [&self.timeout_task, &self.agent_task] {
-            let mut slot = subscription.lock().await;
+        {
+            let mut slot = self.timeout_task.lock().await;
             if let Some(task) = slot.as_mut() {
                 task.abort();
                 if let Err(error) = task.await
@@ -1890,44 +1883,6 @@ impl SessionController {
         Ok(())
     }
 
-    async fn attach_agents(self: &Arc<Self>, message_sink: &MessageSender) -> Result<()> {
-        let mut task = self.agent_task.lock().await;
-        if task.is_some() {
-            return Ok(());
-        }
-        let mut revision = self.agent_coordinator.subscribe();
-        let controller = Arc::downgrade(self);
-        let message_sink = message_sink.clone();
-        *task = Some(tokio::spawn(async move {
-            loop {
-                let Some(controller) = controller.upgrade() else {
-                    return;
-                };
-                // Take the broker for one command at a time, so session requests and root event
-                // intake can run between commands instead of waiting for the whole queue.
-                let mut event = Vec::new();
-                let drained = controller
-                    .broker
-                    .lock()
-                    .await
-                    .drain_next_agent_command(None, &mut event)
-                    .await;
-                drop(controller);
-                for event in event {
-                    if message_sink.send_event(event).await.is_err() {
-                        return;
-                    }
-                }
-                if drained {
-                    continue;
-                }
-                if revision.changed().await.is_err() {
-                    return;
-                }
-            }
-        }));
-        Ok(())
-    }
 }
 
 fn retain_shutdown_failure(
@@ -1949,9 +1904,6 @@ impl Drop for SessionController {
         self.input_stopping.store(true, Ordering::Release);
         self.coordinator.submissions.changed.notify_one();
         if let Some(task) = self.timeout_task.get_mut().take() {
-            task.abort();
-        }
-        if let Some(task) = self.agent_task.get_mut().take() {
             task.abort();
         }
         if let Some(task) = self.session_event_task.get_mut().take() {
@@ -3046,7 +2998,6 @@ async fn dispatch_session(
     }
     if owner_commands::handles(method, &request) {
         drop(admission.take());
-        controller.attach_agents(message_sink).await?;
         return owner_commands::apply(&controller, &request, method, message_sink)
             .await
             .map(Some);
@@ -3180,14 +3131,21 @@ async fn dispatch_attached(
         return Ok(());
     }
     if method == RuntimeMethod::SessionProviderCapabilitiesGet {
+        drop(admission.take());
         let provider = controller.provider_handle();
         let owner = controller.catalog_request.read().await.inspection_owner()?;
-        let manifest = tokio::time::timeout(Duration::from_secs(30), provider.capabilities(&owner))
-            .await
-            .context("capability discovery exceeded 30 seconds")?;
+        let manifest =
+            tokio::time::timeout(Duration::from_secs(30), provider.capability_report(&owner))
+                .await
+                .context("capability discovery exceeded 30 seconds")??;
+        ensure!(
+            Arc::ptr_eq(&provider, &controller.provider_handle()),
+            "Provider changed while reading capabilities"
+        );
         let menu = crate::provider::capability_menu::CapabilityMenu::compose(
             provider.descriptor().label.clone(),
             manifest,
+            &controller.observer.client_snapshot()?,
         );
         message_sink
             .send_response(Response::success(request.id, menu)?)
@@ -3231,40 +3189,30 @@ async fn dispatch_attached(
         return Ok(());
     }
     if method == RuntimeMethod::SessionAgentModelList {
+        #[derive(serde::Serialize)]
+        struct BackgroundCatalog {
+            models: Vec<crate::provider::ProviderModel>,
+            capability: forge_provider_api::ProviderCapability,
+        }
+
         let ProviderSelection { provider } = request
             .decode_params::<ProviderSelection>()
-            .context("child model catalog requires provider")?;
-        let provider = controller.observer.providers.select(provider)?;
-        let catalog = controller.catalog_request.read().await.clone();
-        let models = tokio::time::timeout(
-            Duration::from_secs(30),
-            controller.agent_provider_factory.catalog(
-                provider,
-                crate::provider::ProviderRequest {
-                    dispatch: forge_provider_api::submission::DispatchTracker::default(),
-                    execution_owner: catalog.execution_owner,
-                    harness_session_id: catalog.harness_session_id,
-                    workspace: catalog.workspace,
-                    input: crate::provider::ProviderInput::from_user_text(String::new()),
-                    mode: crate::provider::PromptMode::Chat,
-                    model: "default".into(),
-                    effort: "default".into(),
-                    context_window: None,
-                    service_tier: Default::default(),
-                    access: catalog.access,
-                    approval_mode: catalog.approval_mode,
-                    provider_session_id: None,
-                    submission: None,
-                    pending_inputs: Default::default(),
-                    pending_message_ids: Vec::new(),
-                    recovered_input: Default::default(),
-                    control_context: None,
-                    child_agent: None,
-                },
-            ),
+            .context("background model catalog requires provider")?;
+        let workspace = controller.catalog_request.read().await.workspace.clone();
+        // The background provider can differ from the active conversation.
+        let models = shared::query_catalog(
+            &registry,
+            None,
+            provider,
+            &workspace,
+            |adapter, query| async move {
+                Ok(BackgroundCatalog {
+                    capability: adapter.descriptor().capability.clone(),
+                    models: adapter.model_list(query).await?,
+                })
+            },
         )
-        .await
-        .context("child model catalog exceeded 30 seconds")??;
+        .await?;
         message_sink
             .send_response(Response::success(request.id, models)?)
             .await?;
@@ -3845,7 +3793,7 @@ async fn delete_stopping_session(
     Ok(())
 }
 
-/// Reject deletion while any local execution, input, child, or check still owns session work.
+/// Reject deletion while any local execution, input, or check still owns session work.
 fn require_idle_deletion(controller: &SessionController) -> Result<()> {
     // A closed semaphore means a failed collection fenced the session, not that work is running.
     let blocked = |error: tokio::sync::TryAcquireError, work: &str| {
@@ -3876,10 +3824,6 @@ fn require_idle_deletion(controller: &SessionController) -> Result<()> {
             .messages
             .is_empty(),
         "cannot delete a session with queued input"
-    );
-    ensure!(
-        controller.agent_coordinator.active_count() == 0,
-        "cannot delete a session with active agents"
     );
     ensure!(
         controller.checks.active()?.is_none(),

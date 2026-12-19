@@ -479,6 +479,7 @@ async fn generate(
                 &mut events,
                 scope,
                 api::InvocationConfiguration {
+                    agent_overrides: Default::default(),
                     model,
                     access,
                     approval: api::approval::ApprovalMode::Deny,

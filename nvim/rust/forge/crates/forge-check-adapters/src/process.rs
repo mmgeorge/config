@@ -22,13 +22,14 @@ pub struct AdapterProcesses {
 }
 
 impl AdapterProcesses {
-    /// Wait for the supervisor to stop work, including cancellation before execution starts.
-    pub async fn cancelled(&self) {
-        let _ = self
-            .cancelled
-            .clone()
-            .wait_for(|cancelled| *cancelled)
-            .await;
+    /// Wait for cancellation or the captured execution deadline while outside a child process.
+    pub async fn interrupted(&self) -> AdapterError {
+        let mut cancelled = self.cancelled.clone();
+        tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|requested| *requested) => AdapterError::Cancelled,
+            () = tokio::time::sleep_until(self.deadline) => AdapterError::Timeout,
+        }
     }
 
     /// Create a launcher from the supervisor's execution resources.

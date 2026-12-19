@@ -1279,8 +1279,7 @@ impl HarnessBroker {
                 )
             })
             .cloned();
-        if let crate::input::InputPurpose::CheckResult { exchange_id, .. }
-        | crate::input::InputPurpose::ChildResults { exchange_id } = &admission.purpose
+        if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &admission.purpose
         {
             let target = crate::provider::ExchangeId::from(exchange_id.clone());
             let turn = admission
@@ -2219,21 +2218,6 @@ impl HarnessBroker {
         if let Some(context) = &mut request.control_context {
             context.bind_task_authority_progress();
         }
-        // Acquire all fallible tool scopes before transferring the exchange runtime or dispatching.
-        let (agent_scope, agent_lease) = crate::agent::AgentToolScope::new(
-            scope.owner().clone(),
-            staged.exchange.id.clone(),
-            self.agent_coordinator.clone(),
-        )?;
-        agent_scope.bind_task_authority(
-            request
-                .control_context
-                .as_ref()
-                .and_then(crate::tools::TaskAuthority::capture),
-        )?;
-        if let Some(context) = &mut request.control_context {
-            context.agent = Some(agent_scope);
-        }
         let task_authority = request
             .control_context
             .as_ref()
@@ -2242,24 +2226,14 @@ impl HarnessBroker {
         inspection_lease.bind_authority(task_authority.clone())?;
         lsp_lease.bind_authority(task_authority.clone())?;
         let (events, stream) = crate::provider::events::channel(scope.clone());
-        // The session's own value, which its edits update; a change to the defaults reaches
-        // only sessions created afterwards.
-        let tool_timeout = self.session.tool_timeout;
-        let watchdog = Arc::new(
-            crate::provider::tool_timeout::ToolWatchdog::new(tool_timeout)?
-                .for_turn_mode(staged.mode),
-        );
+        let tool_admission = Arc::new(crate::provider::tool_admission::ToolAdmission::default());
         if let Some(context) = request.control_context.as_mut() {
-            context.tool_watchdog = Some(watchdog.clone());
+            context.tool_admission = Some(tool_admission.clone());
         }
         let session_events = self.observer.session_events();
         let inbox_claim = Some(session_events.claim_for_foreground());
-        session_events.watch_tools(&scope, &watchdog)?;
-        session_events.start_tool_monitor(
-            scope.clone(),
-            watchdog.clone(),
-            self.provider.clone(),
-        )?;
+        session_events.watch_tools(&scope, &tool_admission)?;
+
         let provider_event_sink = events.with_observer(session_events.clone());
         let (execution_sender, execution_receiver) = tokio::sync::mpsc::channel(1);
         let execution = self
@@ -2307,7 +2281,6 @@ impl HarnessBroker {
                 operations: crate::checks::model_check_operations(
                     staged.exchange.check_setup.is_some(),
                 ),
-                agent: self.agent_coordinator.clone(),
                 cancelled: self.turn_cancellation.subscribe(),
                 sink: self.event_sink.clone(),
             },
@@ -2348,8 +2321,8 @@ impl HarnessBroker {
             }
             .run(),
             self.turn_cancellation.capture(),
-            watchdog,
-        )?;
+            tool_admission,
+        );
         let mut state = self.begin_owned_foreground(
             staged_interaction,
             scope,
@@ -2367,8 +2340,6 @@ impl HarnessBroker {
             std::time::Duration::from_secs(5),
         );
         scan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut agent_revision = self.agent_coordinator.subscribe();
-        agent_revision.mark_changed();
         Ok(ForegroundTransaction {
             todos: None,
             live_host_receiver,
@@ -2394,15 +2365,10 @@ impl HarnessBroker {
                 pending_deliveries: Arc::new(SteeringDeliveries::default()),
                 refresh_readiness: false,
             },
-            agent_revision,
-            agent_foreground_claim: Some(self.agent_coordinator.claim_foreground()),
             question_changes: self.questions.changed.subscribe(),
             execution_receiver,
             pending_execution_phase: None,
             task_authority,
-            agent_command_active: false,
-            pending_agent_launch: std::collections::VecDeque::new(),
-            pending_agent_reply: None,
             user_publication: None,
             session_events,
             delivery_sink: self.event_sink.clone(),
@@ -2412,14 +2378,10 @@ impl HarnessBroker {
             question_stop_pending: false,
             question_override: None,
             pending_native_ready: None,
-            native_ready_parked: false,
-            native_ready_awaits_children: false,
-            collection_met_parked_result: false,
             retraction_boundary: None,
             withdrawn_input: None,
             scan_enabled: execution.is_some(),
             execution_open: true,
-            _agent_lease: agent_lease,
             _check_lease: check_lease,
             pending_session_observations: std::collections::VecDeque::new(),
             inbox_claim,
@@ -2427,7 +2389,6 @@ impl HarnessBroker {
             finalization: None,
             failure_cleanup_active: false,
             failure_inbox_open: false,
-            failure_child_collection: false,
             failure: None,
             failure_secondary: Vec::new(),
         })

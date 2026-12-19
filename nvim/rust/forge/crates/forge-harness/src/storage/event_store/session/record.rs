@@ -9,7 +9,7 @@ pub(in crate::storage) use forge_harness_storage::session::SessionParent;
 
 use super::SessionSettings;
 pub(in crate::storage::event_store) use forge_harness_storage::session::record::{
-    release_automatic_name, session_parent, subagent_root,
+    release_automatic_name, session_parent,
 };
 
 /// Resolve the inherited runtime context separately from the session's creation type.
@@ -19,9 +19,7 @@ pub(in crate::storage::event_store) struct InheritedContext {
     pub(super) background: bool,
 }
 
-pub(in crate::storage::event_store) use forge_harness_storage::session::subagent::{
-    SubagentSelection, create_subagent, decode_subagent, subagent,
-};
+pub(in crate::storage::event_store) use forge_harness_storage::session::subagent::decode_subagent;
 
 /// Describe a saved Background conversation using only its session row.
 #[derive(Clone, serde::Serialize)]

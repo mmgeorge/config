@@ -11,7 +11,7 @@ pub(crate) const FEATURES: &[ProviderFeature] = &[
     ProviderFeature {
         id: "workflow",
         label: "Native workflow tools",
-        description: "Forge handles planning, questions and delegated work through its own tools so the session has one workflow.",
+        description: "Forge handles planning and questions. Copilot owns delegation when agents are enabled.",
         enabled: false,
         configure: None,
     },

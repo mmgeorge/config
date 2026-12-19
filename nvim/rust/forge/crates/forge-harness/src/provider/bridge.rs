@@ -560,6 +560,9 @@ impl ProviderBridge {
                 error,
             )
         })?;
+        if !owner.is_root() {
+            return Err(failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected));
+        }
         let session = self.session(owner.clone()).await;
         if session.closing.load(std::sync::atomic::Ordering::Acquire) {
             return Err(failure(
@@ -643,8 +646,6 @@ impl ProviderBridge {
                     thread_id: (owner.clone()).thread_id(),
                     mode: if request.mode == super::PromptMode::Background {
                         SessionMode::Background
-                    } else if request.child_agent.is_some() || !owner.is_root() {
-                        SessionMode::Child
                     } else {
                         SessionMode::Interactive
                     },
@@ -1037,7 +1038,7 @@ impl ProviderBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prepare(scope.clone())?;
         let (sink, events) = super::events::channel(scope.clone());
-        let skills = if self.descriptor().capability.integration.native_resources {
+        let (skills, agent_overrides) = if self.descriptor().capability.integration.native_resources {
             let resource_error =
                 |_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected);
             let resources = if let Some(resources) = &bound.resources {
@@ -1050,18 +1051,32 @@ impl ProviderBridge {
                         self.providers,
                         &self.root,
                         (&request).into(),
-                        self.descriptor().kind.as_str(),
+                        self.descriptor(),
                     )
                     .map_err(resource_error)?,
                 )
             };
-            Some(
-                self.permissions
-                    .skills(&request, &resources.selected_skill)
-                    .map_err(resource_error)?,
-            )
+            let skills = self.permissions
+                .skills(&request, &resources.selected_skill)
+                .map_err(resource_error)?;
+            // Retained skill and server catalogs need not freeze per-turn role choices.
+            let overrides = if !scope.owner().is_root()
+                || request.mode == super::PromptMode::Background
+                || !resources.native_agents
+            {
+                Default::default()
+            } else if bound.resources.is_none() {
+                resources.agent_overrides.clone()
+            } else {
+                crate::agent::preferences::load(
+                    &self.root,
+                    &request.workspace,
+                    self.descriptor().kind.as_str(),
+                ).map_err(resource_error)?
+            };
+            (Some(skills), overrides)
         } else {
-            None
+            (None, Default::default())
         };
         let mut context = request
             .control_context
@@ -1128,8 +1143,9 @@ impl ProviderBridge {
         };
         let permissions = Arc::new(
             crate::permissions::provider::ProviderPermissionContext::new(self.permissions.clone())
+                .with_ownership(self.binding_collection.registry(&binding.id)?)
                 .with_host_tools(&tools)
-                .track_tool_work(context.tool_watchdog.clone()),
+                .track_tool_work(context.tool_admission.clone()),
         );
         permissions
             .bind_provider_fence(self.closed.clone())
@@ -1201,6 +1217,7 @@ impl ProviderBridge {
             .await
             .insert(scope.turn_id.clone(), effects.clone());
         let configuration = forge_provider_api::InvocationConfiguration {
+            agent_overrides,
             model: model_selection(&request),
             access: request.provider_access(),
             approval: request.approval_mode,
@@ -1346,59 +1363,47 @@ impl ProviderBridge {
             .cloned()
             .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected))?;
         let invocation = invocation.submission_invocation(&scope)?;
-        let (delivery, normalized, attachments) = match input.submission() {
-            Some(receipt) => {
-                let invocation = invocation.clone();
-                receipt
-                    .persist(move |receipt| receipt.seal_request(invocation).map_err(Into::into))
-                    .await
-                    .map_err(super::submission::journal_failure)?;
-                let record = receipt.record().map_err(|error| {
-                    failure_with_source(
-                        ProviderOperation::TurnSteer,
-                        ProviderFailureKind::Persistence,
-                        error,
-                    )
-                })?;
-                let normalized = record.request.input.normalized();
-                let attachments = prepare_attachments(
-                    record.request.input.clone(),
-                    self.binding_collection
-                        .adapter()
-                        .image_attachment_delivery(),
-                    ProviderOperation::TurnSteer,
-                )
-                .await?;
-                let delivery_receipt = receipt.receipt_for_attempt()?;
-                crate::storage::SqliteStore::persist_provider_steering_claim(
-                    &self.root,
-                    scope.clone(),
-                    receipt,
-                    delivery_receipt.attempt_id()?,
-                )
+        let receipt = input.submission().ok_or_else(|| {
+            failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected)
+        })?;
+        let (delivery, normalized, attachments) = {
+            let invocation = invocation.clone();
+            receipt
+                .persist(move |receipt| receipt.seal_request(invocation).map_err(Into::into))
                 .await
                 .map_err(super::submission::journal_failure)?;
-                (
-                    forge_provider_api::SteeringDelivery::Tracked {
-                        receipt: delivery_receipt,
-                    },
-                    normalized,
-                    attachments,
+            let record = receipt.record().map_err(|error| {
+                failure_with_source(
+                    ProviderOperation::TurnSteer,
+                    ProviderFailureKind::Persistence,
+                    error,
                 )
-            }
-            None => match input.agent_context() {
-                Some(context) => (
-                    forge_provider_api::SteeringDelivery::Context,
-                    context,
-                    Arc::from([]),
-                ),
-                None => {
-                    return Err(failure(
-                        ProviderOperation::TurnSteer,
-                        ProviderFailureKind::Rejected,
-                    ));
-                }
-            },
+            })?;
+            let normalized = record.request.input.normalized();
+            let attachments = prepare_attachments(
+                record.request.input.clone(),
+                self.binding_collection
+                    .adapter()
+                    .image_attachment_delivery(),
+                ProviderOperation::TurnSteer,
+            )
+            .await?;
+            let delivery_receipt = receipt.receipt_for_attempt()?;
+            crate::storage::SqliteStore::persist_provider_steering_claim(
+                &self.root,
+                scope.clone(),
+                receipt,
+                delivery_receipt.attempt_id()?,
+            )
+            .await
+            .map_err(super::submission::journal_failure)?;
+            (
+                forge_provider_api::SteeringDelivery::Tracked {
+                    receipt: delivery_receipt,
+                },
+                normalized,
+                attachments,
+            )
         };
         Ok((
             native.binding.id.clone(),
@@ -1464,6 +1469,62 @@ impl ProviderBridge {
         request: ProviderRequest,
     ) -> Result<Option<forge_provider_api::ProviderSessionId>, ProviderError> {
         Ok(self.binding_for(&request).await?.provider_session_id)
+    }
+
+    /// Read the adapter's report for this owner without opening or replacing a binding.
+    pub async fn capability_report(
+        &self,
+        owner: &ThreadOwner,
+    ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
+        use forge_provider_api::capability::CapabilitySource;
+        use std::sync::atomic::Ordering;
+
+        self.ensure_admission(ProviderOperation::Inspect)?;
+        let closed = || failure(ProviderOperation::Inspect, ProviderFailureKind::BindingClosed);
+        let host = self.sessions.lock().await.get(owner).cloned();
+        let binding = host.as_ref().and_then(|host| host.initialized.get());
+        if host.as_ref().is_some_and(|host| host.closing.load(Ordering::Acquire))
+            || binding.is_some_and(|bound| bound.retiring.load(Ordering::Acquire))
+        {
+            return Err(closed());
+        }
+        let mut report = self
+            .binding_collection
+            .adapter()
+            .capabilities(binding.map(|bound| &bound.binding.id))
+            .await?;
+
+        // A delayed adapter read must never retarget a replacement session.
+        self.ensure_admission(ProviderOperation::Inspect)?;
+        let sessions = self.sessions.lock().await;
+        let current = sessions.get(owner);
+        if report.provider != self.descriptor().kind
+            || current.is_some_and(|host| host.closing.load(Ordering::Acquire))
+        {
+            return Err(closed());
+        }
+        match (binding, current.and_then(|host| host.initialized.get())) {
+            (None, None) if report.source == CapabilitySource::Registration => Ok(report),
+            (Some(original), Some(active))
+                if std::ptr::eq(original, active)
+                    && !active.retiring.load(Ordering::Acquire)
+                    && report.source == CapabilitySource::Binding =>
+            {
+                // The UI observes only metadata already consumed by the same owner as admission.
+                let observation = current
+                    .ok_or_else(closed)?
+                    .observation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if observation.is_closed() {
+                    return Err(closed());
+                }
+                let snapshot = observation.capabilities().ok_or_else(closed)?;
+                report.apply_observation(snapshot)?;
+                Ok(report)
+            }
+            _ => Err(closed()),
+        }
     }
 
     /// Read negotiated owner state, using registry baseline before a binding exists.
@@ -1584,7 +1645,7 @@ impl ProviderBridge {
                     self.providers,
                     &self.root,
                     scope,
-                    self.descriptor().kind.as_str(),
+                    self.descriptor(),
                 )
                 .map(Arc::new)
             })
@@ -1737,7 +1798,7 @@ impl ProviderBridge {
                     self.providers,
                     &self.root,
                     (&desired).into(),
-                    descriptor.kind.as_str(),
+                    descriptor,
                     Some(selection),
                 )
                 .map_err(|error| {
@@ -2253,14 +2314,6 @@ impl ProviderBridge {
         })?
     }
 
-    /// Fork native history using the first complete request retained for this attempt.
-    pub async fn thread_fork(
-        &self,
-        request: super::ProviderForkRequest,
-    ) -> Result<super::ProviderForkResult, ProviderError> {
-        self.thread_fork_with_cancellation(request, None).await
-    }
-
     /// Cancel the fork's native operation when its target session closes.
     pub(crate) async fn thread_fork_with_cancellation(
         &self,
@@ -2581,7 +2634,7 @@ impl ProviderBridge {
     }
 
     /// Collect an exact invocation from a retained host worker without a second response deadline.
-    /// The exchange owner or tool watchdog retains this future through native and host settlement.
+    /// The exchange owner retains this future through native and host settlement.
     pub(crate) async fn collect_invocation(
         &self,
         scope: forge_provider_api::InvocationScope,
@@ -3485,7 +3538,7 @@ impl ProviderBridge {
                 self.providers,
                 &self.root,
                 scope,
-                descriptor.kind.as_str(),
+                descriptor,
             )
             .map_err(|error| {
                 failure_with_source(
@@ -3744,16 +3797,7 @@ async fn relay_events(
                 return Ok(());
             }
             Ok(Some(observation)) if observation.binding_id == binding => {
-                if is_native_child_observation(&owner, &observation.event) {
-                    let mut state = host
-                        .observation
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.discard_child(observation.sequence);
-                    drop(state);
-                    host.changed.notify_waiters();
-                    continue;
-                }
+                let child = is_native_child_observation(&owner, &observation.event);
                 let registration = match &observation.event {
                     ProviderEvent::Turn { turn_id, .. }
                     | ProviderEvent::Item { turn_id, .. }
@@ -3874,6 +3918,19 @@ async fn relay_events(
                 })();
                 let scope = match resolved {
                     Ok(scope) => scope,
+                    // Unlinked child traffic cannot acquire the active parent's scope.
+                    // Account for its sequence so a later close can still drain.
+                    Err(_) if child => {
+                        let mut state = host.observation.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if observation.sequence <= state.published() {
+                            return Err(EventDeliveryError::InvalidTransportData.into());
+                        }
+                        state.discard_child(observation.sequence);
+                        drop(state);
+                        host.changed.notify_waiters();
+                        continue;
+                    }
                     Err(error) => {
                         let _ = sender.send(Err(error.clone()));
                         return retire_failed_observer(

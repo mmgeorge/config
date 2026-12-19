@@ -9,7 +9,7 @@ use tokio::time::Instant;
 /// Distinguish invalid timeout configuration from runtime provider failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum InputTimeoutError {
-    #[error("tool and shell timeout must be greater than zero")]
+    #[error("execution timeout must be greater than zero")]
     ExpiryRequired,
     #[error("input timeout exceeds the timer range")]
     TimerRange,
@@ -42,7 +42,7 @@ pub struct InputTimeout {
 }
 
 impl InputTimeout {
-    /// Reject disabled expiry for tool and shell execution.
+    /// Require a finite deadline for supervised execution.
     pub fn require_expiry(self) -> Result<Self, InputTimeoutError> {
         self.validate()?;
         if self.amount == 0 {

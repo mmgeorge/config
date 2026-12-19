@@ -24,6 +24,28 @@ fn selectable() -> ProviderCapability {
     }
 }
 
+/// A delayed report must reflect a later consumed revocation and retain discovery limits.
+#[test]
+fn consumed_revocation_supersedes_report_without_losing_discovery_limits() {
+    let binding = forge_provider_api::BindingId::new("plot").unwrap();
+    let catalog = Capability::limited(
+        CapabilityId::AgentCatalog,
+        CapabilityMethod::FileScan,
+        CapabilityRestriction::CustomRoleFiles,
+        "Only local files are visible.",
+    );
+    let mut report = manifest(selectable()).report(Some(&binding), "fixture", [catalog]);
+    let mut observed = manifest(selectable());
+    observed.effective_revision = 2;
+    observed.set_support(CapabilityId::EffortSelection, Support::Unsupported);
+    report.apply_observation(&observed).unwrap();
+    assert!(!report.supports(CapabilityId::EffortSelection));
+    assert!(report.supports(CapabilityId::AgentCatalog));
+    assert!(report.apply_observation(&manifest(selectable())).is_err());
+    assert_eq!(report.effective_revision, 2);
+    assert!(!report.supports(CapabilityId::EffortSelection));
+}
+
 #[test]
 fn baseline_selection_and_resource_changes_settle() {
     let manifest = manifest(selectable());

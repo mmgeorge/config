@@ -1,7 +1,7 @@
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 
 /// Extract the SDK message without the CLI's outer request label or response data.
-pub(super) fn sdk_message(error: &github_copilot_sdk::Error) -> Option<&str> {
+pub(super) fn sdk_message(error: &copilot_sdk::Error) -> Option<&str> {
     let message = error.message()?;
     Some(
         message
@@ -16,7 +16,7 @@ pub(super) fn sdk_message(error: &github_copilot_sdk::Error) -> Option<&str> {
 pub(super) fn sdk_failure(
     operation: ProviderOperation,
     kind: ProviderFailureKind,
-    error: github_copilot_sdk::Error,
+    error: copilot_sdk::Error,
 ) -> ProviderError {
     let message = sdk_message(&error).map(str::to_owned);
     ProviderError::from_failure(ProviderFailure::new(operation, kind), message).with_source(error)
@@ -61,7 +61,7 @@ pub(super) fn contextual_failure(
 }
 
 /// Preserve the first SDK shutdown failure and subsequent cleanup errors in order.
-pub(super) fn shutdown_failure(errors: github_copilot_sdk::StopErrors) -> ProviderError {
+pub(super) fn shutdown_failure(errors: copilot_sdk::StopErrors) -> ProviderError {
     let messages = errors
         .errors()
         .iter()
@@ -300,8 +300,8 @@ mod tests {
                 Some("Request nested failed with message: why"),
             ),
         ] {
-            let error = github_copilot_sdk::Error::with_message(
-                github_copilot_sdk::ErrorKind::Rpc { code: -32603 },
+            let error = copilot_sdk::Error::with_message(
+                copilot_sdk::ErrorKind::Rpc { code: -32603 },
                 message,
             );
             let cause = sdk_failure(
@@ -312,7 +312,7 @@ mod tests {
             let retained = after_input_dispatch(cause, ProviderOperation::TurnSteer);
             assert_eq!(retained.message(), expected);
             assert!(std::error::Error::source(&retained).is_some_and(|source| {
-                source.downcast_ref::<github_copilot_sdk::Error>().is_some()
+                source.downcast_ref::<copilot_sdk::Error>().is_some()
             }));
             let facts = retained.primary_failure().unwrap();
             assert_eq!(facts.operation(), ProviderOperation::TurnSteer);

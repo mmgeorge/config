@@ -200,31 +200,6 @@ impl TurnTransaction {
             .map(|submission| submission.receipt_id().clone())
     }
 
-    /// Name the opening user input whose acceptance a terminating Stop cannot rely on.
-    ///
-    /// An adapter confirms an input when it hands it to the provider, which can be a moment
-    /// before the provider begins the turn. A Stop that ends the provider process in that
-    /// moment loses the input although its receipt says `Accepted`: Copilot, stopped 80 ms
-    /// after a queued prompt started, restarted without it. The input is unproven until the
-    /// provider reports the turn's start or any output for it.
-    pub(crate) fn stop_unproven_prompt(&self) -> Result<Option<String>> {
-        let (Self::Running { transaction, .. } | Self::Finalizing { transaction, .. }) = self
-        else {
-            return Ok(None);
-        };
-        if !self.output_free() || self.dispatch_stage() != DispatchStage::InFlight {
-            return Ok(None);
-        }
-        let Some(submission) = transaction.request.submission.as_ref() else {
-            return Ok(None);
-        };
-        let record = submission.record()?;
-        Ok(record
-            .input_message_id
-            .clone()
-            .filter(|_| record.belongs_to_queue() && record.task_receipt.is_none()))
-    }
-
     /// Get how far this turn's provider send has progressed.
     pub(crate) fn dispatch_stage(&self) -> DispatchStage {
         match self {
@@ -437,18 +412,12 @@ pub(crate) struct ForegroundTransaction {
     pub(crate) provider_event_sink: HarnessEventSink,
     pub(crate) engine: Arc<crate::provider::session_execution::SessionExecution>,
     pub(crate) steering: ProviderSteering,
-    pub(crate) agent_revision: tokio::sync::watch::Receiver<u64>,
-    pub(crate) agent_foreground_claim: Option<crate::agent::AgentForegroundClaim>,
     pub(crate) question_changes: tokio::sync::watch::Receiver<u64>,
     pub(crate) execution_receiver:
         tokio::sync::mpsc::Receiver<crate::plan::execution::ExecutionControl>,
     pub(in crate::broker) pending_execution_phase:
         Option<Box<plan_execution::PendingExecutionPhase>>,
     pub(crate) task_authority: Option<crate::tools::TaskAuthority>,
-    pub(crate) agent_command_active: bool,
-    pub(crate) pending_agent_launch: std::collections::VecDeque<PendingAgentLaunch>,
-    pub(crate) pending_agent_reply:
-        Option<(tokio::sync::oneshot::Sender<Result<AgentReply>>, AgentReply)>,
     pub(in crate::broker) user_publication: Option<Arc<tokio::sync::Notify>>,
     pub(crate) session_events: Arc<crate::provider::session_execution::SessionObservationInbox>,
     pub(crate) delivery_sink: Option<publication::SessionUpdateSink>,
@@ -458,16 +427,6 @@ pub(crate) struct ForegroundTransaction {
     pub(crate) question_stop_pending: bool,
     pub(crate) question_override: Option<ProviderCompletion>,
     pub(crate) pending_native_ready: Option<Result<ProviderCompletion, ProviderError>>,
-    /// Holds a deferred root result while unsettled children own the exchange. Only child
-    /// activity, user input, or collection re-exposes it; immediate re-exposure spun the owner.
-    pub(crate) native_ready_parked: bool,
-    /// Holds a deferred root result while a cancellation collects this exchange's children.
-    /// Only child activity re-exposes it, because the collection itself is already under way.
-    pub(crate) native_ready_awaits_children: bool,
-    /// Records that a collection began while this turn's result was parked for its children.
-    /// The parked flag and the wait projection both clear as the collection settles those
-    /// children, so neither still says what the collection met when the result wakes.
-    pub(crate) collection_met_parked_result: bool,
     pub(crate) withdrawn_input: Option<forge_provider_api::CoveredInput>,
     pub(crate) retraction_boundary: Option<(
         crate::provider::InvocationScope,
@@ -475,7 +434,6 @@ pub(crate) struct ForegroundTransaction {
     )>,
     pub(crate) scan_enabled: bool,
     pub(crate) execution_open: bool,
-    pub(crate) _agent_lease: crate::agent::AgentToolLease,
     pub(crate) _check_lease: crate::checks::CheckToolLease,
     pub(crate) pending_session_observations: std::collections::VecDeque<OwnerObservation>,
     /// Keeps the session-wide intake off `session_events` while this foreground consumes it,
@@ -485,9 +443,6 @@ pub(crate) struct ForegroundTransaction {
     pub(crate) finalization: Option<Box<execution::settlement::ForegroundFinalization>>,
     pub(crate) failure_cleanup_active: bool,
     pub(crate) failure_inbox_open: bool,
-    /// Whether failure settlement is collecting this exchange's children, so child commands
-    /// must keep waking the owner after its ordinary signal sources closed.
-    pub(crate) failure_child_collection: bool,
     pub(crate) failure: Option<execution::failure::ForegroundFailure>,
     pub(crate) failure_secondary: Vec<crate::HarnessError>,
 }
@@ -558,10 +513,6 @@ impl ForegroundTransaction {
                         Ok(()) => return Ok(ForegroundSignal::SessionObservationsReady),
                         Err(_) => { self.failure_inbox_open = false; self.inbox_claim = None; continue; }
                     },
-                    changed = self.agent_revision.changed(), if self.failure_child_collection && !self.agent_command_active => {
-                        changed.context("agent coordinator closed during failure settlement")?;
-                        return Ok(ForegroundSignal::AgentChanged);
-                    }
                     else => std::future::pending::<()>().await,
                 }
                 continue;
@@ -575,8 +526,6 @@ impl ForegroundTransaction {
                 && !self.question_stop_pending
                 && self.steering.pending_deliveries.is_empty()
                 && self.pending_native_ready.is_some()
-                && !(self.native_ready_parked && self.collection.is_none())
-                && !self.native_ready_awaits_children
             {
                 // A bounded staging window is not the entire accepted observation prefix.
                 // Recheck both upstream owners before exposing a deferred native result.
@@ -595,7 +544,6 @@ impl ForegroundTransaction {
                 ));
             }
             let cancellation = self.native.cancellation.clone();
-            let watchdog = self.native.watchdog.clone();
             tokio::select! {
                 biased;
                 request = self.live_host_receiver.recv(), if self.live_host.is_none() && !self.live_host_receiver.is_closed() => {
@@ -603,9 +551,6 @@ impl ForegroundTransaction {
                 }
                 () = self.steering.pending_deliveries.changed.notified(), if self.pending_native_ready.is_some() => continue,
                 () = cancellation.cancelled(), if self.collection.is_none() => return Ok(ForegroundSignal::Native(NativeForegroundSignal::Cancelled)),
-                expired = watchdog.expired(), if self.collection.is_none() => {
-                    return Ok(ForegroundSignal::Native(NativeForegroundSignal::ToolExpired(expired?.context("tool watchdog ended during foreground execution")?)));
-                }
                 changed = self.question_changes.changed(), if self.question_enabled => {
                     changed.context("question controller closed during execution")?;
                     return Ok(ForegroundSignal::QuestionChanged);
@@ -624,21 +569,9 @@ impl ForegroundTransaction {
                     self.user_publication = None;
                     continue;
                 }
-                input = self.steering.active.receive(), if self.user_publication.is_none() && self.steering.deferred.is_empty() && (self.pending_native_ready.is_none() || self.native_ready_parked) => {
+                input = self.steering.active.receive(), if self.user_publication.is_none() && self.steering.deferred.is_empty() && self.pending_native_ready.is_none() => {
                     let input = input.context("parent input receiver closed")?;
-                    if self.native_ready_parked {
-                        // New user input resumes a parent that waits for its children.
-                        self.steering.deferred.push_back(input);
-                        self.native_ready_parked = false;
-                        continue;
-                    }
                     return Ok(ForegroundSignal::UserInput(input));
-                }
-                changed = self.agent_revision.changed(), if !self.agent_command_active => {
-                    changed.context("agent coordinator closed during root execution")?;
-                    self.native_ready_parked = false;
-                    self.native_ready_awaits_children = false;
-                    return Ok(ForegroundSignal::AgentChanged);
                 }
                 control = self.execution_receiver.recv(), if self.execution_open => match control {
                     Some(control) => return Ok(ForegroundSignal::ExecutionControl(control)),

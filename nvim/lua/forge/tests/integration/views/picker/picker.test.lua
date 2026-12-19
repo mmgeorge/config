@@ -1330,7 +1330,7 @@ end
 T["settings_header_shows_each_category_and_highlights_the_current_one"] = function()
   local picker = open_settings()
   local instance = picker._state_for_test()
-  local title = "Settings · Models · Workflow · Permissions · Tools · Providers · System · Worktree"
+  local title = "Settings · Models · Workflow · Permissions · Tools · Providers · System · Worktree · Capabilities"
   eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { title, "Models" })
   keymap.invoke("<Tab>", { buffer = instance.buf })
   eq({ tab_header(vim.api.nvim_win_get_config(instance.win).title) }, { title, "Workflow" })
