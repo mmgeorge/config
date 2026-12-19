@@ -683,14 +683,11 @@ fn fork_history_page(request: &test_peer::Request) -> github_copilot_sdk::rpc::E
     replies::history(request.params::<Page>().cursor)
 }
 
-/// An acknowledged abort without terminal evidence must fence the runtime rather than hang
-/// collection, and closing its binding must collect the force-stopped client so the same
-/// thread opens again on a replacement client.
-#[tokio::test(start_paused = true)]
-async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
-    let (provider, opened, root, _peer) = opened_fixture(HelperBehavior::StalledTurn).await;
-    let binding = opened.binding.id;
-    let mut events = opened.events;
+async fn start_stalled_turn(
+    provider: &CopilotProvider,
+    opened: &mut OpenedSession,
+) -> forge_provider_api::InvocationScope {
+    let binding = &opened.binding.id;
     let scope =
         forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), "stalled-root");
     let receipt = Arc::new(AcceptedReceipt {
@@ -698,13 +695,13 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
         attempt: forge_provider_api::DeliveryAttemptId::new("stalled-attempt").unwrap(),
         accepted: AtomicU64::new(0),
     });
-    let request = queued_request(&binding, scope.clone(), configuration(), receipt);
+    let request = queued_request(binding, scope.clone(), configuration(), receipt);
     provider
-        .turn_start(context("stalled-submit"), &binding, request)
+        .turn_start(context("stalled-submit"), binding, request)
         .await
         .unwrap();
     loop {
-        let event = events.recv().await.unwrap().unwrap();
+        let event = opened.events.recv().await.unwrap().unwrap();
         if matches!(
             &event.event,
             ProviderEvent::Turn {
@@ -715,6 +712,29 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
             break;
         }
     }
+    scope
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminating_an_active_turn_allows_adapter_shutdown() {
+    let (provider, mut opened, _root, _peer) = opened_fixture(HelperBehavior::StalledTurn).await;
+    start_stalled_turn(&provider, &mut opened).await;
+    provider
+        .thread_terminate(context("terminate"), &opened.binding.id)
+        .await
+        .unwrap();
+    provider.shutdown(context("shutdown")).await.unwrap();
+}
+
+/// An acknowledged abort without terminal evidence must fence the runtime rather than hang
+/// collection, and closing its binding must collect the force-stopped client so the same
+/// thread opens again on a replacement client.
+#[tokio::test(start_paused = true)]
+async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
+    let (provider, mut opened, root, _peer) = opened_fixture(HelperBehavior::StalledTurn).await;
+    let scope = start_stalled_turn(&provider, &mut opened).await;
+    let binding = opened.binding.id;
+    let mut events = opened.events;
     let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
     let operation = OperationContext::unbounded(
         forge_provider_api::OperationId::new("stalled-interrupt").unwrap(),

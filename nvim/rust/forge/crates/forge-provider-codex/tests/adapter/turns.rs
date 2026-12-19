@@ -1,6 +1,19 @@
 //! Exercise turn dispatch, cancellation and settlement.
 use super::*;
 
+#[tokio::test]
+async fn terminating_an_active_turn_allows_adapter_shutdown() {
+    let (provider, session, _events, mut socket) = open_durable().await;
+    start(&provider, &session, &mut socket, request(&session), "active").await;
+    provider
+        .thread_terminate(context(), &session.binding.id)
+        .await
+        .unwrap();
+    // The fixture owns the peer that would exit with the terminated process.
+    drop(socket);
+    provider.shutdown(context()).await.unwrap();
+}
+
 /// Request interruption after dispatch, before allowing the peer to acknowledge the start.
 /// Codex can reject an interrupt before and immediately after its start notification.
 #[tokio::test]

@@ -72,6 +72,69 @@ async fn stopping_a_parent_waiting_for_its_child_releases_the_conversation() -> 
 }
 
 #[tokio::test(start_paused = true)]
+async fn stopped_goal_with_running_child_can_resume() -> Result<()> {
+    use forge_harness::protocol::{CommandCompletionState, SessionCommand};
+    use forge_test::provider::step::barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut test = open(Test::new(), 2).await?;
+    let (native, mut arrivals) = forge_test::provider::held_provider(crate::descriptor());
+    let ready = Arc::new(AtomicBool::new(false));
+    let may_close = ready.clone();
+    test.providers.child(native.with_shutdown(move || {
+        let collected = may_close.load(Ordering::SeqCst);
+        async move {
+            if !collected {
+                return Err(forge_provider_api::ProviderError::failure(
+                    forge_provider_api::ProviderOperation::Shutdown,
+                    forge_provider_api::ProviderFailureKind::Transport,
+                ));
+            }
+            Ok(())
+        }
+    }));
+    test.provider()
+        .turn([
+            tool("agent_spawn", worker("Review the index")),
+            barrier("parent"),
+        ])
+        .await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            SessionCommand::goal("start", "Update the catalog"),
+        )
+        .await?;
+    let _child = arrivals.recv().await.context("child never started")?;
+    test.client.wait(&test.session, "parent").await?;
+    test.client.cancel_turn(&test.session).await?;
+    let tasks = wait_for_children(&test.store, &test.session, 1).await?;
+    assert_eq!(tasks[0].state, ExchangeState::Cancelled);
+
+    // A real shutdown failure must keep the goal paused until cleanup succeeds.
+    let blocked = test
+        .client
+        .rpc_response(Some(&test.session), SessionCommand::resume("blocked"))
+        .await?;
+    assert_eq!(
+        blocked.error().context("resumed before shutdown")?.code,
+        "execution_collection_uncertain"
+    );
+    ready.store(true, Ordering::SeqCst);
+    let resumed = test
+        .client
+        .rpc(Some(&test.session), SessionCommand::resume("resume"))
+        .await?;
+    assert_eq!(resumed.state, CommandCompletionState::Completed);
+    let history = test.store.list_exchange(&test.session)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].state(), ExchangeState::Cancelled);
+    assert!(!history[1].turn.is_empty());
+    test.client.cancel_turn(&test.session).await?;
+    test.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
 async fn editor_exit_during_child_work_reopens_a_cancelled_parent() -> Result<()> {
     let mut test = open(Test::new(), 2).await?;
     let _child = delegate(&mut test).await?;

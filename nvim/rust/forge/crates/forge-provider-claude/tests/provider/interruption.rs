@@ -1,5 +1,18 @@
 use super::*;
 
+#[tokio::test]
+async fn terminating_an_active_turn_allows_adapter_shutdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let (provider, mut opened) = open(scripted_peer(vec![first_reply]), directory.path()).await;
+    start_prompt(&provider, &opened.binding.id, "active").await;
+    until_message(&mut opened.events).await;
+    provider
+        .thread_terminate(operation_context(), &opened.binding.id)
+        .await
+        .unwrap();
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 fn follow_up(
     binding: &forge_provider_api::BindingId,
     turn: &str,

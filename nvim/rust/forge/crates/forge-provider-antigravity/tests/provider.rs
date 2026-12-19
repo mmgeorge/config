@@ -419,6 +419,24 @@ async fn agent_activity_accepts_a_running_prompt_before_its_reply() {
         .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn terminating_an_active_turn_allows_adapter_shutdown() {
+    use forge_provider_api::provider::Provider;
+
+    let (_fixture, provider, opened) = provider_fixture("held", "").await;
+    let binding = &opened.binding.id;
+    let receipt = FixtureReceipt::named("active");
+    let request = fixture_prompt_with_receipt(&opened, "Check the forecast", receipt.clone());
+    let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
+    accepted_while_running(&receipt, &mut prompt).await;
+    provider
+        .thread_terminate(operation_context(), binding)
+        .await
+        .unwrap();
+    assert!(prompt.await.is_err());
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// Keep a prompt uncertain when the agent is reaped before it reports any activity.
 ///
 /// Publishing the request proves nothing about delivery, so the receipt must stay `Sending`

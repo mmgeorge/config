@@ -787,10 +787,9 @@ async fn lose_observation(
                 if matches!(failure.kind(), ProviderFailureKind::Transport | ProviderFailureKind::BindingClosed)
         )
     {
-        return ProviderError::Combined {
-            primary: Box::new(ProviderError::Cancelled),
-            secondary: vec![primary],
-        };
+        // Forced termination closes this turn's connection. Retain the disconnect as
+        // context for cancellation so later shutdowns don't replay it as a cleanup failure.
+        return ProviderError::Cancelled.with_source(primary);
     }
     let mut failure_kind = if let ProviderError::Observation(observed) = &primary {
         observed.clone()

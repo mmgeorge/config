@@ -38,6 +38,8 @@ Adapters separate move destinations from content patches so [checkpoint replay](
 
 Stop targets the exact binding and invocation. The adapter fences further input, interrupts native work and accounts for outstanding sends. The editor can acknowledge cancellation before resource collection finishes. A late interrupt cannot target a successor turn.
 
+When a root interrupt cannot reach active children, Harness terminates their bindings. Closing a Codex binding this way disconnects the active turn. The adapter retains that disconnect as context for cancellation. A separate shutdown failure keeps the child's execution slot reserved and blocks task resume until cleanup succeeds.
+
 ### Failure messages and recovery
 
 Adapters classify failures by operation, phase and what may already have changed. Harness uses that evidence to decide whether retrying could duplicate work. Losing a transport alone does not establish that a request failed before execution.
