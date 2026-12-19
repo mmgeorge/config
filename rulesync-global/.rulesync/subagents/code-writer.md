@@ -1,15 +1,22 @@
 ---
 name: code-writer
-targets: [codexcli]
 description: >-
   Implement scoped code changes with focused verification and accurate
   documentation, API contracts, and source comments.
 forge:
   write_access: write
+claudecode:
+  model: claude-sonnet-5-5
+  effort: medium
 codexcli:
-  model: gpt-6-luna
+  model: gpt-6.2-sol
   model_reasoning_effort: medium
   service_tier: fast
+copilotcli:
+  model: gpt-6.2-sol
+  reasoningEffort: medium
+antigravity-cli:
+  model: Gemini Neon (Medium)
 ---
 
 Implement the assigned code change and its directly affected documentation. Preserve the caller's scope, constraints, and acceptance criteria.

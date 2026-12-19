@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn native_start_and_pending_acceptance_rollback_together() -> Result<()> {
-        use super::super::pending_messages::{PendingMessage, load_for_recipient};
+        use super::super::pending_messages::PendingMessage;
 
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
@@ -175,6 +175,7 @@ mod tests {
         super::super::test::seed_event_turn_request(&store, &address.scope, 30)?;
 
         let writer = store.connection.writer(&store.data_root)?.clone();
+        let inbox = writer.attach_pending(&exchange.session_id, Default::default())?;
         let message = PendingMessage::prepare(
             "owed-input".into(),
             exchange.session_id.clone(),
@@ -183,7 +184,7 @@ mod tests {
         writer.commit(|transaction| transaction.enqueue_pending(message))?;
         writer.exclusive(|store| {
             store.connection.execute_batch(
-                "CREATE TEMP TRIGGER reject_acceptance BEFORE DELETE ON pending_messages
+                "CREATE TEMP TRIGGER reject_acceptance BEFORE UPDATE OF started_at_ms ON turn
              BEGIN SELECT RAISE(ABORT, 'pending acceptance refused'); END;",
             )
         })??;
@@ -196,10 +197,7 @@ mod tests {
             crate::storage::distinct_cause_message(&failure).contains("pending acceptance refused")
         );
         assert!(!store.event_native_start_replay(&exchange.session_id, &start.address, 40)?);
-        assert_eq!(
-            load_for_recipient(&store.connection, &exchange.session_id)?.len(),
-            1
-        );
+        assert_eq!(inbox.snapshot().len(), 1);
 
         writer.exclusive(|store| {
             store
@@ -208,7 +206,7 @@ mod tests {
         })??;
         assert!(store.save_native_turn_start(&exchange, &start, &pending)?);
         assert!(store.event_native_start_replay(&exchange.session_id, &start.address, 40)?);
-        assert!(load_for_recipient(&store.connection, &exchange.session_id)?.is_empty());
+        assert!(inbox.is_empty());
         Ok(())
     }
 }

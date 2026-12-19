@@ -732,7 +732,7 @@ mod tests {
     fn input_queue(root: &Path) -> crate::error::Result<SessionInputQueue> {
         super::super::core_log::persist_test_session(root, "session")?;
         let submissions = crate::provider::submission::SubmissionStore::open(root)?;
-        SessionInputQueue::open(root, "session", &submissions, root)
+        SessionInputQueue::open(root, "session", false, &submissions, root)
     }
 
     /// Create caller input without native delivery evidence.

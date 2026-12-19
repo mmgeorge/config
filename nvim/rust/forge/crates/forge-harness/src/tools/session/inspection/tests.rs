@@ -344,7 +344,7 @@ fn admit_indexed_inspection_steer(
     let id = "next";
     let text = "Next parity prompt";
     let submissions = SubmissionStore::open(root)?;
-    let queue = SessionInputQueue::open(root, &source.session_id, &submissions, root)?;
+    let queue = SessionInputQueue::open(root, &source.session_id, false, &submissions, root)?;
     let admitted = queue.apply(InputOperation {
         id: "admit-follow-up".into(),
         control_revision: queue.snapshot()?.control_revision,

@@ -162,7 +162,9 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
-        if self.admission(services, state, closed).retry_deferred_configuration
+        if self
+            .admission(services, state, closed)
+            .retry_deferred_configuration
             && self
                 .deferred_configuration
                 .as_ref()
@@ -625,11 +627,9 @@ impl ExchangeDriver {
                         interrupted.as_ref(),
                     )?
                 } else {
-                    services.input.suspend_for_stop(
-                        id.as_str(),
-                        None,
-                        interrupted.as_ref(),
-                    )?
+                    services
+                        .input
+                        .suspend_for_stop(id.as_str(), None, interrupted.as_ref())?
                 };
                 input.push(update);
             }
@@ -674,7 +674,8 @@ impl ExchangeDriver {
             Ok((outcome, observed, input))
         })();
         let engine = if collect_stop {
-            broker.execution_registry()
+            broker
+                .execution_registry()
                 .existing_owner(&crate::provider::ThreadOwner::root(session_id))
                 .ok()
                 .flatten()
@@ -789,6 +790,7 @@ impl ExchangeDriver {
                     );
                     return;
                 }
+                tracing::error!(session_id, step, error = %format_args!("{error:#}"), "failed to commit Stop");
                 self.stopped_command_finish(
                     env,
                     step,

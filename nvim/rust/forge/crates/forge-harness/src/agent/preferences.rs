@@ -66,8 +66,11 @@ struct Source {
 }
 
 /// Scope provider type names and file identities to the workspace that resolved them.
-fn key(workspace: &str, provider: &str) -> String {
-    format!("agent-overrides:{provider}:{}", hex::encode(Sha256::digest(workspace)))
+pub(crate) fn key(workspace: &str, provider: &str) -> String {
+    format!(
+        "agent-overrides:{provider}:{}",
+        hex::encode(Sha256::digest(workspace))
+    )
 }
 
 pub(crate) fn load(root: &Path, workspace: &str, provider: &str) -> Result<Overrides> {
@@ -105,8 +108,13 @@ pub(crate) fn catalog(
         let identity = serde_json::to_vec(&(&key, &role.name, &role.path))?;
         let id = hex::encode(Sha256::digest(identity));
         let unique = counts[&role.name] == 1;
-        let controls = if unique { role.controls } else { AgentControls::default() };
-        let mut overrides = saved.get(&role.name)
+        let controls = if unique {
+            role.controls
+        } else {
+            AgentControls::default()
+        };
+        let mut overrides = saved
+            .get(&role.name)
             .filter(|entry| unique && entry.source == role.path)
             .cloned()
             .unwrap_or_default();
@@ -114,7 +122,10 @@ pub(crate) fn catalog(
             let change = requested.take().context("missing agent preference")?;
             ensure!(change.reported && unique, "ambiguous agent definition");
             change.apply(&mut overrides, &role, models, parent_model)?;
-            if overrides.enabled.is_none() && overrides.model.is_none() && overrides.effort.is_none() {
+            if overrides.enabled.is_none()
+                && overrides.model.is_none()
+                && overrides.effort.is_none()
+            {
                 saved.remove(&role.name);
                 overrides = AgentOverride::default();
             } else {
@@ -130,19 +141,30 @@ pub(crate) fn catalog(
             description: role.description,
             path: role.path,
             enabled: role.enabled,
-            defaults: AgentOverride { model: role.model, effort: role.effort, enabled: role.enabled, ..Default::default() },
+            defaults: AgentOverride {
+                model: role.model,
+                effort: role.effort,
+                enabled: role.enabled,
+                ..Default::default()
+            },
             overrides,
             applied: role.applied,
             pending,
             capabilities: controls,
         });
     }
-    ensure!(requested.is_none(), "agent definition changed during selection");
+    ensure!(
+        requested.is_none(),
+        "agent definition changed during selection"
+    );
     if changed {
         preferences::host_set_on(&transaction, &key, &saved)?;
     }
     transaction.commit()?;
-    Ok(Catalog { capabilities: Discovery { discovery }, sources })
+    Ok(Catalog {
+        capabilities: Discovery { discovery },
+        sources,
+    })
 }
 
 impl Change {
@@ -159,19 +181,37 @@ impl Change {
     ) -> Result<()> {
         let validate = self.needs_models();
         let text = |value: serde_json::Value| {
-            value.as_str().map(str::to_owned).context("expected an agent setting name")
+            value
+                .as_str()
+                .map(str::to_owned)
+                .context("expected an agent setting name")
         };
         match self.field {
             Field::Enabled => {
-                ensure!(role.controls.enablement, "native agent enablement unavailable");
-                settings.enabled = self.value.map(|value| value.as_bool().context("expected an enablement choice")).transpose()?;
+                ensure!(
+                    role.controls.enablement,
+                    "native agent enablement unavailable"
+                );
+                settings.enabled = self
+                    .value
+                    .map(|value| value.as_bool().context("expected an enablement choice"))
+                    .transpose()?;
                 return Ok(());
             }
             Field::Model | Field::Selection => {
-                ensure!(role.controls.model, "native agent model override unavailable");
+                ensure!(
+                    role.controls.model,
+                    "native agent model override unavailable"
+                );
                 if matches!(self.field, Field::Selection) {
-                    ensure!(role.controls.effort, "native agent effort override unavailable");
-                    let selection = self.value.map(serde_json::from_value::<Selection>).transpose()?;
+                    ensure!(
+                        role.controls.effort,
+                        "native agent effort override unavailable"
+                    );
+                    let selection = self
+                        .value
+                        .map(serde_json::from_value::<Selection>)
+                        .transpose()?;
                     (settings.model, settings.effort) = match selection {
                         Some(selection) => (Some(selection.model), selection.effort),
                         None => (None, None),
@@ -180,23 +220,36 @@ impl Change {
                     settings.model = self.value.map(text).transpose()?;
                 }
                 if let (Some(model), Some(allowed)) = (&settings.model, role.controls.model_ids) {
-                    ensure!(allowed.contains(&model.as_str()), "model unavailable for this agent");
+                    ensure!(
+                        allowed.contains(&model.as_str()),
+                        "model unavailable for this agent"
+                    );
                 }
             }
             Field::Effort => {
-                ensure!(role.controls.effort, "native agent effort override unavailable");
+                ensure!(
+                    role.controls.effort,
+                    "native agent effort override unavailable"
+                );
                 settings.effort = self.value.map(text).transpose()?;
             }
         }
         if validate {
-            let selected = settings.model.as_deref()
+            let selected = settings
+                .model
+                .as_deref()
                 .or_else(|| role.model.as_deref().filter(|id| *id != "inherit"))
                 .or(parent_model)
                 .unwrap_or("default");
             let model = ProviderModel::resolve_model(models, selected)
                 .context("agent model unavailable in the current provider catalog")?;
-            ensure!(settings.effort.as_ref().is_none_or(|effort| model.reasoning.contains(effort)),
-                "the selected model does not support this effort");
+            ensure!(
+                settings
+                    .effort
+                    .as_ref()
+                    .is_none_or(|effort| model.reasoning.contains(effort)),
+                "the selected model does not support this effort"
+            );
         }
         Ok(())
     }
@@ -212,19 +265,33 @@ mod tests {
         let role = AgentDefinition {
             name: "cartographer".into(),
             model: Some("inherit".into()),
-            controls: AgentControls { model: true, effort: true, ..Default::default() },
+            controls: AgentControls {
+                model: true,
+                effort: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let inspect = |change, models: &[ProviderModel]| {
-            catalog(root.path(), "forest", "atlas", Some(vec![role.clone()]), change, models, Some("pine"))
+            catalog(
+                root.path(),
+                "forest",
+                "atlas",
+                Some(vec![role.clone()]),
+                change,
+                models,
+                Some("pine"),
+            )
         };
         let id = inspect(None, &[])?.sources.remove(0).id;
-        let edit = |field, value: Option<&str>| Some(Change {
-            reported: true,
-            id: id.clone(),
-            field,
-            value: value.map(Into::into),
-        });
+        let edit = |field, value: Option<&str>| {
+            Some(Change {
+                reported: true,
+                id: id.clone(),
+                field,
+                value: value.map(Into::into),
+            })
+        };
         let mut cedar = forge_test::model("cedar");
         cedar.is_default = true;
         cedar.reasoning = vec!["low".into()];
@@ -233,12 +300,14 @@ mod tests {
         let models = [cedar, pine];
         inspect(edit(Field::Effort, Some("high")), &models)?;
         assert!(inspect(edit(Field::Model, Some("cedar")), &models).is_err());
-        let select = |effort| Some(Change {
-            reported: true,
-            id: id.clone(),
-            field: Field::Selection,
-            value: Some(serde_json::json!({ "model": "cedar", "effort": effort })),
-        });
+        let select = |effort| {
+            Some(Change {
+                reported: true,
+                id: id.clone(),
+                field: Field::Selection,
+                value: Some(serde_json::json!({ "model": "cedar", "effort": effort })),
+            })
+        };
         assert!(inspect(select("high"), &models).is_err());
         let previous = inspect(None, &[])?.sources.remove(0).overrides;
         assert_eq!(previous.model, None);
@@ -265,17 +334,23 @@ mod tests {
         let mut role = AgentDefinition {
             name: "survey".into(),
             path: Some(directory.join("coast.toml")),
-            controls: AgentControls { enablement: true, ..Default::default() },
+            controls: AgentControls {
+                enablement: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
-        let inspect = |roles, change| catalog(directory, "shore", "atlas", Some(roles), change, &[], None);
+        let inspect =
+            |roles, change| catalog(directory, "shore", "atlas", Some(roles), change, &[], None);
         let first = inspect(vec![role.clone()], None)?;
-        let change = |value| Some(Change {
-            reported: true,
-            id: first.sources[0].id.clone(),
-            field: Field::Enabled,
-            value,
-        });
+        let change = |value| {
+            Some(Change {
+                reported: true,
+                id: first.sources[0].id.clone(),
+                field: Field::Enabled,
+                value,
+            })
+        };
         let disable = || change(Some(false.into()));
         assert!(inspect(vec![role.clone(), role.clone()], disable()).is_err());
         let saved = inspect(vec![role.clone()], disable())?;
@@ -285,7 +360,12 @@ mod tests {
         let mut replacement = role.clone();
         replacement.path = Some(directory.join("inland.toml"));
         assert!(inspect(vec![replacement.clone()], disable()).is_err());
-        assert_eq!(inspect(vec![replacement], None)?.sources[0].overrides.enabled, None);
+        assert_eq!(
+            inspect(vec![replacement], None)?.sources[0]
+                .overrides
+                .enabled,
+            None
+        );
         role.applied = Some(saved.sources[0].overrides.clone());
         assert!(!inspect(vec![role.clone()], None)?.sources[0].pending);
         assert!(inspect(vec![role], change(None))?.sources[0].pending);

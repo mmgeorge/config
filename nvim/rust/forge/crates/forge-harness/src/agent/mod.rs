@@ -1,6 +1,7 @@
 //! Native provider observations and preferences, plus saved agent identities.
 mod identity;
-mod observed;
+mod measurements;
+pub(crate) mod observed;
 pub(crate) mod preferences;
 mod registry;
 pub(crate) mod summary;

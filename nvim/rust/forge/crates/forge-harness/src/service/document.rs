@@ -6,7 +6,7 @@ use crate::buffer::session::{
     PresentationOpen, PresentationReply, PresentationRequest, PresentationSync,
     diff_view::DiffUpdate,
 };
-use crate::provider::{TextGeneration, terminal_status::BackgroundTerminalStatus};
+use crate::provider::terminal_status::BackgroundTerminalStatus;
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
 use forge_plan_review::review_document::WalkthroughDelivery;
 
@@ -166,7 +166,7 @@ impl SessionDocument<'_> {
     /// Name the captured opening or the current conversation using the Utility provider.
     pub async fn generate_session_name(
         self,
-        generation: TextGenerationConfig,
+        mut generation: TextGenerationConfig,
         opening_exchange_id: Option<String>,
     ) -> Result<String> {
         let data_root = self.controller.data_root.clone();
@@ -187,6 +187,10 @@ impl SessionDocument<'_> {
             .await
             .workspace
             .clone();
+        generation.provider = self
+            ._registry
+            .runtime
+            .configured_provider_launch(generation.provider);
         self.runtime
             .generation
             .session_name(&generation, &workspace, &outline)
@@ -195,26 +199,31 @@ impl SessionDocument<'_> {
 
     /// Generate a recap from indexed history with the requested model.
     pub async fn generate_recap(self, model: String) -> Result<String> {
-        let purpose = TextGeneration::Recap;
         let history = {
             let store = crate::storage::HistoryReader::current(&self.controller.data_root)?;
             crate::provider::text_generation::indexed_recap(&store, &self.session_id)?
         };
-        let request = self.controller.catalog_request.read().await.clone();
-        let text = self
+        let workspace = self
             .controller
-            .provider_handle()
-            .generate_text(
-                request,
-                purpose,
-                forge_provider_api::ModelSelection {
-                    model: Some(model),
-                    ..Default::default()
-                },
-                &history,
-            )
-            .await?;
-        purpose.validate(&text)
+            .catalog_request
+            .read()
+            .await
+            .workspace
+            .clone();
+        let provider = self.controller.provider_handle().descriptor().kind.clone();
+        let launch = self._registry.runtime.provider_launch(provider.as_str())?;
+        let generation = TextGenerationConfig {
+            provider: self._registry.runtime.configured_provider_launch(launch),
+            model,
+            reasoning_effort: None,
+            service_tier: Default::default(),
+            auto_compaction: Default::default(),
+            data_root: self.controller.data_root.clone(),
+        };
+        self.runtime
+            .generation
+            .recap(&generation, &workspace, &history)
+            .await
     }
 
     /// Ask the owning provider to terminate only the addressed terminal.
@@ -438,21 +447,11 @@ impl SessionDocument<'_> {
         })?;
         if matches!(
             &request,
-            PresentationRequest::Open { .. } | PresentationRequest::Sync { .. }
+            PresentationRequest::Open { .. }
+                | PresentationRequest::Sync { .. }
+                | PresentationRequest::HistoryBefore { .. }
         ) {
-            // Read under the document lock so overlapping syncs cannot apply an older queue.
-            let admitted = controller.exchange_owner.admitted_prompts()?;
-            let input = controller.coordinator.submissions.snapshot()?;
-            let route = controller.automatic_prompt_status_route()?;
-            let steering = controller
-                .parent_input
-                .capture()
-                .filter(crate::provider::SteeringTarget::is_open);
-            let exchange = steering
-                .as_ref()
-                .and_then(|target| target.exchange())
-                .cloned();
-            presentation.replace_pending_input(admitted, &input, route, exchange)?;
+            controller.project_input(&mut presentation)?;
         }
         if let Some(store) = &indexed
             && let PresentationRequest::Open {
@@ -470,7 +469,10 @@ impl SessionDocument<'_> {
                 Box::new(opened),
             )));
         }
-        let synchronize = matches!(&request, PresentationRequest::Sync { .. });
+        let synchronize = matches!(
+            &request,
+            PresentationRequest::Sync { .. } | PresentationRequest::HistoryBefore { .. }
+        );
         let mut result = presentation.dispatch(request)?;
         if synchronize {
             controller

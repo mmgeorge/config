@@ -2,7 +2,7 @@
 
 use forge_provider_api::{
     ProviderError, ProviderLaunch,
-    registration::{ProviderDefinition, ProviderInstance},
+    registration::{ProviderAllocation, ProviderDefinition, ProviderInstance},
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -14,7 +14,7 @@ pub const REGISTRATION: ProviderDefinition =
 fn create(
     launch: ProviderLaunch,
     runtime_root: PathBuf,
-    _generation_only: bool,
+    _allocation: ProviderAllocation,
 ) -> Result<ProviderInstance, ProviderError> {
     Ok(ProviderInstance {
         test_control: None,

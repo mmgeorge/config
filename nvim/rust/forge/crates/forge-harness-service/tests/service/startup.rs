@@ -267,6 +267,173 @@ async fn missing_native_history_reports_the_cause_and_preserves_the_checkpoint()
     resume(false).await
 }
 
+/// Attach a new interactive owner while its native binding is still opening.
+async fn attach_interactive(
+    client: &mut Client,
+    root: &tempfile::TempDir,
+) -> Result<(String, forge_harness::storage::SqliteStore)> {
+    #[derive(serde::Serialize)]
+    struct Attachment {
+        editor_instance_id: &'static str,
+        request_id: &'static str,
+        document_id: forge_buffer::identity::DocumentId,
+        view_id: forge_buffer::identity::ViewId,
+        width: forge_buffer::width::WidthProfile,
+    }
+    let options = initialize(root)?;
+    let data_root = std::path::PathBuf::from(&options.data_root);
+    let opened = client.service.open_interactive_session(1, options).await?;
+    let snapshot: forge_harness::protocol::session::SessionSnapshot = opened
+        .decode_result()?
+        .context("missing provisional session")?;
+    let session = snapshot.session.id;
+    let attachment = serde_json::to_value(Attachment {
+        editor_instance_id: "garden-editor",
+        request_id: "garden-open",
+        document_id: forge_buffer::identity::DocumentId("garden-doc".into()),
+        view_id: forge_buffer::identity::ViewId("garden-view".into()),
+        width: Default::default(),
+    })?;
+    client
+        .service
+        .sessions
+        .attach_initial(&session, opened, &attachment, &client.sink)
+        .await?;
+    client
+        .response(1)
+        .await?
+        .decode_result::<forge_harness::protocol::session::SessionSnapshot>()?
+        .context("missing attachment reply")?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "observe the provisional session through an independent history reader"
+    )]
+    let store = forge_harness::storage::SqliteStore::read_only(&data_root)?;
+    Ok((session, store))
+}
+
+#[derive(serde::Deserialize)]
+struct Readiness {
+    execution_ready: bool,
+    error: Option<String>,
+}
+
+/// Keep an admitted draft in memory until the binding can be committed.
+async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
+    use forge_harness::protocol::input::{ApplyInput, CancelTurn, GetInput, InputIntent};
+    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = forge_test::provider::recording_provider(crate::descriptor());
+    let release = Arc::new(Notify::new());
+    let entered = Arc::new(Notify::new());
+    native.with_session_open({
+        let release = release.clone();
+        let entered = entered.clone();
+        move |_| {
+            let release = release.clone();
+            let entered = entered.clone();
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                if fail {
+                    Err(startup_failure(
+                        ProviderOperation::ThreadOpen,
+                        ProviderFailureKind::Rejected,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    });
+    providers.session(crate::with_models(native)?);
+    let host = crate::service_with(&providers);
+    let mut client = Client::new(&host);
+    let (session, store) = attach_interactive(&mut client, &root).await?;
+    entered.notified().await;
+    assert!(store.load_session(&session)?.is_none());
+    let receipt = client
+        .rpc(
+            Some(&session),
+            ApplyInput::submit("garden", "Water seedlings", InputIntent::Auto),
+        )
+        .await?;
+    assert!(receipt.error.is_none());
+    assert!(turns.try_recv().is_err());
+    if stop {
+        let stopped = client
+            .rpc(
+                Some(&session),
+                CancelTurn {
+                    operation_id: Some("stop-garden".into()),
+                    restore_prompt_if_no_output: Some(true),
+                },
+            )
+            .await?;
+        assert_eq!(stopped.restored_drafts[0].text, "Water seedlings");
+        assert!(stopped.input_suspended);
+    }
+    release.notify_one();
+    let readiness = client
+        .wait_for_event::<Readiness>(|name, _| name == "session_readiness")
+        .await?;
+    assert_eq!(readiness.execution_ready, !fail, "{:?}", readiness.error);
+    if fail {
+        assert!(store.load_session(&session)?.is_none());
+        assert_eq!(
+            client.rpc(Some(&session), GetInput {}).await?.messages[0].text,
+            "Water seedlings"
+        );
+        assert!(turns.try_recv().is_err());
+    } else if stop {
+        assert!(turns.try_recv().is_err());
+        assert!(store.list_exchange(&session)?.is_empty());
+        let queue = client.rpc(Some(&session), GetInput {}).await?;
+        let mut follow_up = ApplyInput::submit("flowers", "Plant flowers", InputIntent::Auto);
+        follow_up.operation.control_revision = queue.control_revision;
+        follow_up.operation.after_control = queue.control_operation_id;
+        let resumed = client.rpc(Some(&session), follow_up).await?;
+        assert!(resumed.error.is_none());
+        let turn = turns.recv().await.context("new input was not delivered")?;
+        assert_eq!(turn.input.label(), "Plant flowers");
+        assert_eq!(
+            settled(&store, &session, 1).await?[0].prompt,
+            "Plant flowers"
+        );
+    } else {
+        let turn = turns
+            .recv()
+            .await
+            .context("admitted input was not delivered")?;
+        assert_eq!(turn.input.label(), "Water seedlings");
+        let saved = store
+            .load_session(&session)?
+            .context("committed session missing")?;
+        assert!(saved.provider_session_id.is_some());
+        assert_eq!(
+            settled(&store, &session, 1).await?[0].prompt,
+            "Water seedlings"
+        );
+        assert!(turns.try_recv().is_err());
+    }
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn failed_interactive_open_preserves_the_live_draft_without_a_session_row() -> Result<()> {
+    provisional_input(true, false).await
+}
+
+#[tokio::test]
+async fn successful_interactive_open_releases_the_live_draft_after_session_commit() -> Result<()> {
+    provisional_input(false, false).await
+}
+
+#[tokio::test]
+async fn stop_before_interactive_open_restores_the_draft_without_dispatch() -> Result<()> {
+    provisional_input(false, true).await
+}
+
 #[tokio::test]
 async fn provider_mcp_answer_takes_precedence_over_workspace_and_global_files() -> Result<()> {
     let providers = crate::MockProvider::default();
@@ -286,9 +453,7 @@ async fn provider_mcp_answer_takes_precedence_over_workspace_and_global_files() 
     let mut client = Client::new(&host);
     let (native, _turns) = forge_test::provider::held_provider(crate::descriptor());
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    native.with_mcp_answer(|_| async {
-        Ok(vec![super::persistence::reported_server("play-mcp")])
-    });
+    native.with_mcp_answer(|_| async { Ok(vec![super::persistence::reported_server("play-mcp")]) });
     native.with_session_open(move |request| {
         let _ = sent.send(request.configuration.resources);
         async { Ok(()) }

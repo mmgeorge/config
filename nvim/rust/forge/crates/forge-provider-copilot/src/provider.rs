@@ -405,9 +405,8 @@ impl BindingState {
 /// Own Copilot SDK sessions, callback routers, and normalized event streams.
 #[derive(Clone)]
 pub struct CopilotProvider {
-    /// Read-only discovery and dedicated temporary generation share this runtime.
+    /// Own read-only discovery and supply configuration for dedicated binding runtimes.
     runtime: Arc<CopilotRuntime>,
-    generation_only: bool,
     binding_runtimes: Arc<Mutex<HashMap<forge_provider_api::ThreadId, Arc<CopilotRuntime>>>>,
     sessions: Arc<CopilotSessions>,
     bindings: Arc<Mutex<HashMap<BindingId, Arc<BindingState>>>>,
@@ -426,7 +425,6 @@ impl CopilotProvider {
     pub fn new(command: Vec<String>, _runtime_root: PathBuf) -> Result<Self, ProviderError> {
         Ok(Self {
             runtime: Arc::new(CopilotRuntime::new(command)),
-            generation_only: false,
             binding_runtimes: Default::default(),
             sessions: Arc::new(CopilotSessions::new()),
             bindings: Arc::new(Mutex::new(HashMap::new())),
@@ -475,11 +473,6 @@ impl CopilotProvider {
             .await
     }
 
-    pub(crate) fn generation_only(mut self, enabled: bool) -> Self {
-        self.generation_only = enabled;
-        self
-    }
-
     async fn binding(
         &self,
         id: &BindingId,
@@ -523,13 +516,7 @@ impl CopilotProvider {
         }
         runtimes
             .entry(owner.clone())
-            .or_insert_with(|| {
-                if self.generation_only {
-                    self.runtime.clone()
-                } else {
-                    Arc::new(self.runtime.cleanup_runtime())
-                }
-            })
+            .or_insert_with(|| Arc::new(self.runtime.cleanup_runtime()))
             .clone()
     }
 
@@ -621,7 +608,11 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             }
         }
         let manifest = forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor());
-        Ok(forge_provider_copilot_definition::capability_report(manifest, binding, native_agents))
+        Ok(forge_provider_copilot_definition::capability_report(
+            manifest,
+            binding,
+            native_agents,
+        ))
     }
 
     fn thread_rename(&self, binding: &BindingId, name: &str) {
@@ -775,9 +766,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
     ) -> Result<bool, ProviderError> {
         context.check_admission(ProviderOperation::ThreadClose)?;
         let runtime = self.binding_runtimes.lock().await.get(thread).cloned();
-        if let Some(runtime) = &runtime
-            && !self.generation_only
-        {
+        if let Some(runtime) = &runtime {
             runtime.terminate_opening().await?;
         }
         self.operations.open.join_operation(opening).await?;

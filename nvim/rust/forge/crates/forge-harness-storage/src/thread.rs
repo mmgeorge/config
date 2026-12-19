@@ -1,9 +1,10 @@
+use super::pending_messages::PendingPayload;
 use super::session::SessionParent;
 use super::state_code::StateCode;
 use crate::preferences::SessionListPreference;
 use crate::{Context, Result, ensure};
 use forge_exchange::ExchangeState;
-use forge_provider_api::forge::{StatusDiffSnapshot, StatusDiffSource};
+use forge_provider_api::forge::{StatusDiffSnapshot, StatusDiffSource, TurnKind};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -352,19 +353,18 @@ pub fn validate_thread_archive(
     connection: &Connection,
     session_id: &str,
     change_input_id: Option<&str>,
+    live: &[(String, PendingPayload)],
 ) -> Result<()> {
     if let Some(input_id) = change_input_id {
+        let queued = live.iter().any(|(owner, payload)| {
+            owner == session_id && matches!(payload, PendingPayload::StatusChange(input)
+                if input.message.id == input_id && matches!(input.message.turn().map(|turn| turn.kind()),
+                    Some(TurnKind::StatusDiff { context, .. }) if context.source.is_some()))
+        });
         let linked: bool = connection.query_row(
             "SELECT EXISTS (
                 SELECT 1 FROM session WHERE id = ?1 AND deleted = 0 AND (
-                    EXISTS (
-                        SELECT 1 FROM pending_messages
-                        WHERE recipient_session_id = ?1 AND id = ?2
-                          AND CASE WHEN json_valid(CAST(payload AS TEXT))
-                              THEN json_extract(CAST(payload AS TEXT), '$.status_change.message.turn.kind.kind')
-                              END = 'status_diff'
-                          AND json_type(CAST(payload AS TEXT), '$.status_change.message.turn.kind.context.source') = 'object'
-                    ) OR EXISTS (
+                    ?3 OR EXISTS (
                         SELECT 1 FROM exchange
                         WHERE session_id = ?1 AND opening_input_id = ?2
                           AND history_disposition = 0 AND retracted_at_ms IS NULL
@@ -375,7 +375,7 @@ pub fn validate_thread_archive(
                     )
                 )
             )",
-            params![session_id, input_id],
+            params![session_id, input_id, queued],
             |row| row.get(0),
         )?;
         ensure!(linked, "Status change does not belong to this session");
@@ -401,7 +401,7 @@ pub fn validate_thread_archive(
         "walkthrough discussions cannot be archived from a card"
     );
     ensure!(
-        thread_has_opening(connection, session_id)?,
+        thread_has_opening(connection, session_id, live)?,
         "inline discussion has no confirmed opening"
     );
     Ok(())
@@ -412,6 +412,7 @@ pub fn status_change_list(
     connection: &Connection,
     root: &std::path::Path,
     scope: SourceScope,
+    live: &[(String, PendingPayload)],
 ) -> Result<Vec<StatusChangeLink>> {
     let SourceScope::Status {
         workspace,
@@ -449,31 +450,44 @@ pub fn status_change_list(
             location: row.get(6)?,
         });
     }
-    let mut statement = connection.prepare_cached(
-            "SELECT queued.recipient_session_id, queued.id,
-                    json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.text'),
-                    json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.turn.kind.context.source'),
-                    json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.turn.kind.context.location')
-             FROM pending_messages AS queued JOIN session ON session.id = queued.recipient_session_id
-             WHERE CASE WHEN json_valid(CAST(queued.payload AS TEXT))
-                 THEN json_type(CAST(queued.payload AS TEXT), '$.status_change') END = 'object'
-               AND json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.turn.kind.context.source.workspace') = ?1
-               AND json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.turn.kind.context.source.base') = ?2
-               AND json_extract(CAST(queued.payload AS TEXT), '$.status_change.message.turn.kind.context.source.checkout') IS ?3
-               AND session.deleted = 0
-             ORDER BY queued.rowid",
+    for (session_id, payload) in live {
+        let PendingPayload::StatusChange(input) = payload else {
+            continue;
+        };
+        // The reservation snapshot can precede the admission SELECT.
+        if links
+            .iter()
+            .any(|link| link.session_id == *session_id && link.input_id == input.message.id)
+        {
+            continue;
+        }
+        let Some(TurnKind::StatusDiff { context, .. }) =
+            input.message.turn().map(|turn| turn.kind())
+        else {
+            continue;
+        };
+        let Some(source) = context.source.as_ref() else {
+            continue;
+        };
+        if source.workspace != workspace || source.base != base || source.checkout != checkout {
+            continue;
+        }
+        let visible: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session WHERE id = ?1 AND deleted = 0)",
+            [session_id],
+            |row| row.get(0),
         )?;
-    let mut rows = statement.query(params![workspace, base, checkout])?;
-    while let Some(row) = rows.next()? {
-        links.push(StatusChangeLink {
-            session_id: row.get(0)?,
-            exchange_id: None,
-            input_id: row.get(1)?,
-            stream_id: None,
-            prompt: row.get(2)?,
-            source: serde_json::from_str(&row.get::<_, String>(3)?)?,
-            location: row.get(4)?,
-        });
+        if visible {
+            links.push(StatusChangeLink {
+                session_id: session_id.clone(),
+                exchange_id: None,
+                input_id: input.message.id.clone(),
+                stream_id: None,
+                prompt: input.message.text.clone(),
+                source: source.clone(),
+                location: context.location.clone(),
+            });
+        }
     }
     let archives = SessionListPreference::Archived.load(root)?;
     // A request linked to a hidden discussion would otherwise become a standalone card.
@@ -489,9 +503,24 @@ pub fn status_change_list(
 }
 
 /// Check whether the fork has a confirmed opening queued or in visible history.
-pub fn thread_has_opening(connection: &Connection, fork_session_id: &str) -> Result<bool> {
+pub fn thread_has_opening(
+    connection: &Connection,
+    fork_session_id: &str,
+    live: &[(String, PendingPayload)],
+) -> Result<bool> {
+    let queued = serde_json::to_string(
+        &live
+            .iter()
+            .filter_map(|(owner, payload)| {
+                let PendingPayload::DiscussionInput(input) = payload else {
+                    return None;
+                };
+                (owner == fork_session_id).then_some(&input.message.id)
+            })
+            .collect::<Vec<_>>(),
+    )?;
     Ok(connection.query_row(
-            "SELECT EXISTS (
+        "SELECT EXISTS (
                 SELECT 1 FROM thread
                 WHERE thread.fork_session_id = ?1
                   AND (EXISTS (
@@ -499,15 +528,11 @@ pub fn thread_has_opening(connection: &Connection, fork_session_id: &str) -> Res
                       WHERE exchange.session_id = thread.fork_session_id
                         AND exchange.opening_input_id = thread.opening_input_id
                         AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL
-                  ) OR EXISTS (
-                      SELECT 1 FROM pending_messages
-                      WHERE id = thread.opening_input_id AND recipient_session_id = thread.fork_session_id
-                        AND json_type(CAST(payload AS TEXT), '$.discussion_input') = 'object'
-                  ))
+                  ) OR thread.opening_input_id IN (SELECT value FROM json_each(?2)))
              )",
-            [fork_session_id],
-            |row| row.get(0),
-        )?)
+        params![fork_session_id, queued],
+        |row| row.get(0),
+    )?)
 }
 
 /// Check that a retried opening addresses the original fork reservation.
@@ -544,7 +569,19 @@ pub fn thread_list(
     connection: &Connection,
     root: &std::path::Path,
     scope: SourceScope,
+    live: &[(String, PendingPayload)],
 ) -> Result<Vec<ThreadLink>> {
+    let queued = serde_json::to_string(
+        &live
+            .iter()
+            .filter_map(|(owner, payload)| {
+                let PendingPayload::DiscussionInput(input) = payload else {
+                    return None;
+                };
+                Some((owner, &input.message.id))
+            })
+            .collect::<Vec<_>>(),
+    )?;
     let archives = SessionListPreference::Archived.load(root)?;
     let mut statement = connection.prepare_cached(
             "SELECT thread.fork_session_id, child.parent_id, thread.opening_input_id, thread.source_anchor,
@@ -562,13 +599,13 @@ pub fn thread_list(
                AND (EXISTS (SELECT 1 FROM exchange AS opening
                            WHERE opening.session_id = child.id AND opening.opening_input_id = thread.opening_input_id
                              AND opening.history_disposition = 0 AND opening.retracted_at_ms IS NULL)
-                    OR EXISTS (SELECT 1 FROM pending_messages AS queued
-                               WHERE queued.id = thread.opening_input_id AND queued.recipient_session_id = child.id
-                                 AND json_type(CAST(queued.payload AS TEXT), '$.discussion_input') = 'object'))
+                    OR EXISTS (SELECT 1 FROM json_each(?3) AS queued
+                               WHERE queued.value ->> 0 = child.id
+                                 AND queued.value ->> 1 = thread.opening_input_id))
              ORDER BY child.created_at_ms, child.id",
         )?;
     let key = scope.storage_key()?;
-    let mut rows = statement.query(params![scope.kind(), key])?;
+    let mut rows = statement.query(params![scope.kind(), key, queued])?;
     let mut links = Vec::new();
     while let Some(row) = rows.next()? {
         let fork_session_id: String = row.get(0)?;
@@ -663,8 +700,8 @@ pub fn thread_exchange_select(
              )
              SELECT entry.id, entry.opening_input_id, entry.opening_stream_id,
                     coalesce(authored.authored_text, entry.opening_text),
-                    summary.response_stream_id, response.body, entry.close_diagnostic,
-                    summary.exchange_id IS NULL,
+                    summary.response_stream_id, summary.response_text, entry.close_diagnostic,
+                    entry.closed_at_ms IS NULL,
                     CASE WHEN ?3 AND entry.id = boundary.id THEN
                         CASE WHEN {change_context} THEN json_extract(entry.opening_generated_input_json, '$.context.excerpt')
                              ELSE entry.opening_text END
@@ -676,11 +713,8 @@ pub fn thread_exchange_select(
              LEFT JOIN exchange_summary AS summary ON summary.exchange_id = entry.id
              LEFT JOIN prompt AS authored ON authored.id = entry.opening_prompt_id
                 AND authored.session_id = entry.session_id
-             LEFT JOIN exchange_text AS response ON response.exchange_id = entry.id
-                AND response.stream_id = summary.response_stream_id AND response.body IS NOT NULL
              WHERE entry.history_disposition = 0 AND entry.retracted_at_ms IS NULL
-               AND (summary.exchange_id IS NOT NULL OR entry.id = ?2
-                    OR (?4 AND entry.closed_at_ms IS NULL))
+               AND (entry.closed_at_ms IS NOT NULL OR entry.id = ?2 OR ?4)
              ORDER BY entry.opened_at_ms, entry.id",
     );
 
@@ -771,7 +805,14 @@ mod tests {
     #[test]
     fn thread_handoff_orders_steers_around_the_selected_response() -> Result<()> {
         let (connection, _) = reserved_threads()?;
-        let handoff = thread_exchange_select(&connection, "first", None, true, true, ExchangeSelection::Discussion)?;
+        let handoff = thread_exchange_select(
+            &connection,
+            "first",
+            None,
+            true,
+            true,
+            ExchangeSelection::Discussion,
+        )?;
         assert_eq!(handoff[0].steers.len(), 2);
         assert_eq!(handoff[0].steers[0].text, "Clarification");
         assert!(!handoff[0].steers[0].after_response);
@@ -788,7 +829,7 @@ mod tests {
         let _lease = crate::state::StateLease::open(directory.path())?;
         let (connection, scope) = reserved_threads()?;
         save_header_range(directory.path(), "first", [15, 17])?;
-        let links = thread_list(&connection, directory.path(), scope.clone())?;
+        let links = thread_list(&connection, directory.path(), scope.clone(), &[])?;
         let mut reservation = Reservation {
             scope,
             anchor: links[0].source_anchor.clone(),
@@ -823,11 +864,18 @@ mod tests {
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }))?;
-        let links = thread_list(&connection, directory.path(), scope)?;
+        let links = thread_list(&connection, directory.path(), scope, &[])?;
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].fork_session_id, "first");
         assert_eq!(links[0].origin_session_id.as_deref(), Some("origin"));
-        let exchanges = thread_exchange_select(&connection, "first", None, false, true, ExchangeSelection::Discussion)?;
+        let exchanges = thread_exchange_select(
+            &connection,
+            "first",
+            None,
+            false,
+            true,
+            ExchangeSelection::Discussion,
+        )?;
         assert_eq!(exchanges.len(), 3);
         assert_eq!(exchanges[0].prompt.as_deref(), Some("Question"));
         assert_eq!(exchanges[0].response_stream_id.as_deref(), Some("selected"));
@@ -851,14 +899,24 @@ mod tests {
             active[2].active_state,
             Some(forge_exchange::ExchangeState::Running)
         );
-        assert!(thread_exchange_select(&connection, "pending", None, false, true, ExchangeSelection::Discussion)?.is_empty());
+        assert!(
+            thread_exchange_select(
+                &connection,
+                "pending",
+                None,
+                false,
+                true,
+                ExchangeSelection::Discussion
+            )?
+            .is_empty()
+        );
         Ok(())
     }
 
     #[test]
     fn a_pending_prompt_counts_as_an_opening_before_the_exchange_starts() -> Result<()> {
         let (connection, _) = reserved_threads()?;
-        assert!(!thread_has_opening(&connection, "pending")?);
+        assert!(!thread_has_opening(&connection, "pending", &[])?);
         let input =
             forge_exchange::input::InputMessage::queued(forge_exchange::input::InputDraft {
                 id: "pending-opening".into(),
@@ -868,18 +926,22 @@ mod tests {
                 config: None,
                 intent: forge_exchange::input::InputIntent::Auto,
             });
-        super::super::pending_messages::save_view_input(
+        let owners = crate::pending_messages::PendingInboxes::default();
+        let inbox = owners.attach("pending", std::sync::Arc::new(tokio::sync::Notify::new()));
+        inbox.publish_view(crate::pending_messages::PendingMessage::view(
+            "pending", &input, None, true,
+        )?);
+        assert!(thread_has_opening(
             &connection,
             "pending",
-            &input,
-            None,
-            true,
-        )?;
-        assert!(thread_has_opening(&connection, "pending")?);
-        assert_eq!(
-            crate::pending_messages::load_view_inputs(&connection, "pending")?[0].text,
-            "Pending question"
-        );
+            &owners.view_inputs()
+        )?);
+        owners.retire("pending", &inbox);
+        assert!(!thread_has_opening(
+            &connection,
+            "pending",
+            &owners.view_inputs()
+        )?);
         Ok(())
     }
 
@@ -893,17 +955,16 @@ mod tests {
                      json_object('applied', json_object('access', json_object('write_access', 'off'))), 0, 2, 2),
                     ('pending', 'repo', 'Pending', 6, 'origin', 'mock',
                      json_object('applied', json_object('access', json_object('write_access', 'off'))), 0, 3, 3);
-             INSERT INTO fork (session_id, state) VALUES ('first', 0), ('pending', 0);
+             SAVEPOINT fixture_exchange;
              INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
-                 opening_input_id, opening_stream_id, opening_text)
-             VALUES (1, 'first', 3, 1, 2, 0, 'prelude', 'prelude-body', 'Before opening'),
-                    (2, 'first', 3, 3, 4, 0, 'opening', 'opening-body', 'Question'),
-                    (3, 'first', 3, 5, 6, 0, 'follow-up', 'follow-up-body', 'Follow-up'),
-                    (4, 'first', 1, 7, NULL, 0, 'running', 'running-body', 'In progress');
-             INSERT INTO exchange_summary (exchange_id, thinking_has_detail, tool_count, tool_success_count,
-                 tool_failure_count, tool_denial_count, check_has_detail, check_run_count, check_definition_count,
-                 check_definition_passed_count, check_case_count, check_case_passed_count, timeline_has_notices)
-             SELECT id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 FROM exchange WHERE id < 4;
+                 opening_input_id, opening_stream_id, opening_text, workspace_path)
+             VALUES (1, 'first', 3, 1, 2, 0, 'prelude', 'prelude-body', 'Before opening', '/workspace'),
+                    (2, 'first', 3, 3, 4, 0, 'opening', 'opening-body', 'Question', '/workspace'),
+                    (3, 'first', 3, 5, 6, 0, 'follow-up', 'follow-up-body', 'Follow-up', '/workspace'),
+                    (4, 'first', 1, 7, NULL, 0, 'running', 'running-body', 'In progress', '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2), (3), (4);
+             RELEASE fixture_exchange;
+
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
              VALUES (1, 2, 'mock', 2, 3, 4);
              INSERT INTO prompt (id, recall_eligible, session_id, authored_text)
@@ -913,9 +974,9 @@ mod tests {
              INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id, display_at_ms, kind,
                  stream_id, content_json, pending_check_ids_json, state, finished_at_ms, text_end_byte, body)
              VALUES (2, 1, 'draft', 'draft', 3, 1, 'draft', 'null', '[]', 1, 3, 5, 'Draft'),
-                    (2, 1, 'answer', 'answer', 4, 1, 'selected', 'null', '[]', 1, 4, 6, 'Answer');
+                    (2, 1, 'answer', 'answer', 4, 1, 'selected', 'null', '[]', 1, 4, 6, NULL);
              UPDATE exchange_summary SET response_stream_id = 'selected', response_text_end_byte = 6,
-                 response_at_ms = 4 WHERE exchange_id = 2;",
+                 response_text = 'Answer', response_at_ms = 4 WHERE exchange_id = 2;",
         )?;
         let scope = SourceScope::Status {
             checkout: None,

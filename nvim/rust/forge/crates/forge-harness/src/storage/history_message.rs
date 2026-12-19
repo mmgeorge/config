@@ -6,7 +6,7 @@ use crate::turn::{MessageKind, MessageState};
 use super::SqliteStore;
 use std::collections::BTreeMap;
 
-use forge_harness_storage::identity::row_id;
+use forge_harness_storage::{identity::row_id, state_code::StateCode};
 use rusqlite::{OptionalExtension, params};
 
 impl SqliteStore {
@@ -20,12 +20,18 @@ impl SqliteStore {
         let (exchange, stream) = response_address(exchange, block)?;
         let revisions = serde_json::to_string(&revisions)?;
         super::writer::HistoryWriter::for_root(root)?.commit(move |connection| {
-            connection.execute(
+            let recorded = connection.execute(
                 "UPDATE exchange_text
                  SET content_json = json_insert(content_json, '$.diff_revisions', json(?3))
-                 WHERE exchange_id = ?1 AND stream_id = ?2 AND body IS NOT NULL",
-                params![exchange, stream, revisions],
+                 WHERE exchange_id = ?1 AND stream_id = ?2 AND state = ?4",
+                params![
+                    exchange,
+                    stream,
+                    revisions,
+                    StateCode(MessageState::Completed)
+                ],
             )?;
+            forge_harness_storage::ensure!(recorded == 1, "linked diff has no completed response");
             Ok(())
         })?;
         Ok(())
@@ -42,8 +48,8 @@ impl SqliteStore {
             .connection
             .query_row(
                 "SELECT json_extract(content_json, '$.diff_revisions') FROM exchange_text
-             WHERE exchange_id = ?1 AND stream_id = ?2 AND body IS NOT NULL",
-                params![exchange, stream],
+             WHERE exchange_id = ?1 AND stream_id = ?2 AND state = ?3",
+                params![exchange, stream, StateCode(MessageState::Completed)],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()?

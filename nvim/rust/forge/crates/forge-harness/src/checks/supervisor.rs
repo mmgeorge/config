@@ -89,7 +89,7 @@ pub struct CheckSupervisor {
     pub(crate) root: PathBuf,
     presentation: Arc<Mutex<SessionPresentation>>,
     state: Mutex<CheckStateStore>,
-    history_writer: OnceLock<crate::storage::writer::HistoryWriter>,
+    delivery_inbox: OnceLock<Arc<crate::storage::pending_messages::PendingInbox>>,
 
     notification: OnceLock<CheckNotification>,
     owner: OnceLock<CheckOwner>,
@@ -404,7 +404,7 @@ impl CheckSupervisor {
             root,
             presentation,
             state: Mutex::new(state),
-            history_writer: OnceLock::new(),
+            delivery_inbox: OnceLock::new(),
             notification: OnceLock::new(),
             owner: OnceLock::new(),
             changed: Default::default(),
@@ -730,12 +730,6 @@ impl CheckSupervisor {
             owed_checks,
             ..
         } = &mut *state;
-        let writer = if let Some(writer) = self.history_writer.get() {
-            writer
-        } else {
-            let writer = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?;
-            self.history_writer.get_or_init(|| writer)
-        };
         let mut result = Vec::new();
         if let Some(run_ids) = owed_checks.get_mut(exchange_id) {
             run_ids.retain(|id| active.contains_key(id));
@@ -753,7 +747,7 @@ impl CheckSupervisor {
                 owed_checks.remove(exchange_id);
             }
         }
-        if let Some(inbox) = writer.pending(&self.session_id) {
+        if let Some(inbox) = self.delivery_inbox.get() {
             let active_ids: BTreeSet<_> = result.iter().cloned().collect();
             result.extend(
                 inbox
@@ -1250,7 +1244,12 @@ impl CheckSupervisor {
         if resident {
             crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?
                 .admit_live_check(&pending, Some(receipt))?;
-        } else if !persist_event_record(&self.data_root, &pending, Some(receipt))? {
+        } else if !persist_event_record(
+            &self.data_root,
+            &pending,
+            Some(receipt),
+            self.delivery_inbox.get().map(AsRef::as_ref),
+        )? {
             write_record(&path, &pending)?;
         }
         if let Some(exchange_id) = pending.owner.exchange_id() {
@@ -1476,7 +1475,12 @@ impl CheckSupervisor {
                 store.admit_live_check(&initial, None)?;
             }
         } else {
-            persist_event_record(&self.data_root, &initial, None)?;
+            persist_event_record(
+                &self.data_root,
+                &initial,
+                None,
+                self.delivery_inbox.get().map(AsRef::as_ref),
+            )?;
         }
         state.record(Arc::clone(&initial));
         state.active.insert(
@@ -1633,6 +1637,14 @@ impl CheckSupervisor {
         Ok(terminal.as_ref().clone())
     }
 
+    /// Bind check delivery to the inbox of the admitting session owner.
+    pub(crate) fn attach_delivery(
+        &self,
+        inbox: Arc<crate::storage::pending_messages::PendingInbox>,
+    ) {
+        let _ = self.delivery_inbox.set(inbox);
+    }
+
     fn persist_collected_run(
         &self,
         path: &Path,
@@ -1665,8 +1677,10 @@ impl CheckSupervisor {
                     .event_check_write(run, None)?
                     .context("check has no saved exchange owner")?
             };
-            for message in pending {
-                writer.publish_pending(message);
+            if let Some(inbox) = self.delivery_inbox.get() {
+                for message in pending {
+                    inbox.publish(message);
+                }
             }
             Ok(())
         })?
@@ -1686,8 +1700,8 @@ impl CheckSupervisor {
         writer.exclusive(|store| {
             let pending =
                 store.save_live_check_finding(ordinal, run, !cancellation.is_retired())?;
-            if let Some(message) = pending {
-                writer.publish_pending(message);
+            if let (Some(message), Some(inbox)) = (pending, self.delivery_inbox.get()) {
+                inbox.publish(message);
             }
             Ok(())
         })?
@@ -2231,8 +2245,8 @@ impl CheckSupervisor {
         external_cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<()> {
         use super::adapter::{
-            AdapterContext, AdapterError, AdapterProcesses, AdapterResult, CategoryAdapter, RustNextestAdapter,
-            RustNextestOptions, VitestAdapter,
+            AdapterContext, AdapterError, AdapterProcesses, AdapterResult, CategoryAdapter,
+            RustNextestAdapter, RustNextestOptions, VitestAdapter,
         };
         use super::explicit::Builtin;
         use super::explicit::execute::{
@@ -2270,12 +2284,21 @@ impl CheckSupervisor {
                     definition,
                     BuiltinRunner::Vitest(VitestAdapter),
                 )),
-                Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustFormat => {
+                Builtin::RustBuild
+                | Builtin::RustCheck
+                | Builtin::RustClippy
+                | Builtin::RustFormat => {
                     let config = definition.cargo_config(&invocation.select)?;
                     match forge_check_adapters::build(&config, command.category)? {
-                        CategoryAdapter::Diagnostics(adapter) => Box::new(DiagnosticCheck(definition, adapter)),
-                        CategoryAdapter::Format(adapter) => Box::new(FormatCheck(definition, adapter)),
-                        CategoryAdapter::Test(_) => crate::error::bail!("unexpected test adapter for {}", definition.name()),
+                        CategoryAdapter::Diagnostics(adapter) => {
+                            Box::new(DiagnosticCheck(definition, adapter))
+                        }
+                        CategoryAdapter::Format(adapter) => {
+                            Box::new(FormatCheck(definition, adapter))
+                        }
+                        CategoryAdapter::Test(_) => {
+                            crate::error::bail!("unexpected test adapter for {}", definition.name())
+                        }
                     }
                 }
             },
@@ -2392,7 +2415,10 @@ impl CheckSupervisor {
                 }
                 if let Some(AdapterResult::Format(report)) = &result.report {
                     check.state = report.state();
-                    check.error = report.protocol_error.clone().or_else(|| report.error.clone());
+                    check.error = report
+                        .protocol_error
+                        .clone()
+                        .or_else(|| report.error.clone());
                 }
                 if let Some(AdapterResult::Tests(report)) = &result.report {
                     check.state = report.state();
@@ -2775,9 +2801,12 @@ impl CheckSupervisor {
         let record = Arc::new(run.clone());
         let pending = Arc::clone(&record);
         let root = self.data_root.clone();
-        tokio::task::spawn_blocking(move || persist_record(&root, &path, &pending))
-            .await
-            .context("check persistence worker failed")??;
+        let delivery = self.delivery_inbox.get().cloned();
+        tokio::task::spawn_blocking(move || {
+            persist_record(&root, &path, &pending, delivery.as_deref())
+        })
+        .await
+        .context("check persistence worker failed")??;
         self.update(&record, sink)
     }
 
@@ -2800,7 +2829,12 @@ impl CheckSupervisor {
                 ensure!(previous.owner == run.owner, "check ownership cannot change");
             }
             let path = self.root.join(&run.id).join("record.json");
-            persist_record(&self.data_root, &path, run)?;
+            persist_record(
+                &self.data_root,
+                &path,
+                run,
+                self.delivery_inbox.get().map(AsRef::as_ref),
+            )?;
             self.update(&Arc::new(run.clone()), sink)
         })
     }
@@ -3092,7 +3126,12 @@ pub(super) fn write_record(path: &Path, run: &CheckRun) -> Result<()> {
     Ok(())
 }
 
-fn persist_event_record(root: &Path, run: &CheckRun, tool_receipt: Option<&[u8]>) -> Result<bool> {
+fn persist_event_record(
+    root: &Path,
+    run: &CheckRun,
+    tool_receipt: Option<&[u8]>,
+    delivery: Option<&crate::storage::pending_messages::PendingInbox>,
+) -> Result<bool> {
     if run.owner.exchange_id().is_none() {
         return Ok(false);
     }
@@ -3101,15 +3140,22 @@ fn persist_event_record(root: &Path, run: &CheckRun, tool_receipt: Option<&[u8]>
         let Some(pending) = store.event_check_write(run, tool_receipt)? else {
             return Ok(false);
         };
-        for message in pending {
-            writer.publish_pending(message);
+        if let Some(inbox) = delivery {
+            for message in pending {
+                inbox.publish(message);
+            }
         }
         Ok(true)
     })?
 }
 
-fn persist_record(root: &Path, path: &Path, run: &CheckRun) -> Result<()> {
-    if !persist_event_record(root, run, None)? {
+fn persist_record(
+    root: &Path,
+    path: &Path,
+    run: &CheckRun,
+    delivery: Option<&crate::storage::pending_messages::PendingInbox>,
+) -> Result<()> {
+    if !persist_event_record(root, run, None, delivery)? {
         write_record(path, run)?;
     }
     Ok(())

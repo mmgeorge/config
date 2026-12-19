@@ -3,7 +3,6 @@ use super::{ExchangeOwner, OpeningInput, lifecycle::ExchangeCloseIntent, read, r
 use crate::{Context, Result};
 use crate::{
     compaction, content,
-    delegation::history as delegation,
     identity::{read_id, row_id},
     message,
     state_code::StateCode,
@@ -50,7 +49,6 @@ enum SavedNode {
     },
     Compaction(compaction::ExchangeCompaction),
     Report(ExchangeNode),
-    Assignment(delegation::ParentReference),
 }
 
 /// List local exchanges in recorded order, including prior dispositions.
@@ -180,8 +178,8 @@ pub fn load(
         super::host_effect::restore(connection, root, &mut exchange)?;
     }
     exchange.metrics = usage::ledger(connection, &exchange.session_id, id)?;
-    if closed_at.is_some() {
-        if let Some((model_active_ms, response_stream)) = connection
+    if closed_at.is_some()
+        && let Some((model_active_ms, response_stream)) = connection
             .query_row(
                 "SELECT estimated_model_active_ms, response_stream_id
                  FROM exchange_summary WHERE exchange_id = ?1",
@@ -189,15 +187,14 @@ pub fn load(
                 |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .optional()?
+    {
+        exchange.metrics.saved_model_active_ms = model_active_ms;
+        if read_messages
+            && let Some((turn_id, message_id)) = response_stream
+                .as_deref()
+                .and_then(message::display_address)
         {
-            exchange.metrics.saved_model_active_ms = model_active_ms;
-            if read_messages
-                && let Some((turn_id, message_id)) = response_stream
-                    .as_deref()
-                    .and_then(message::display_address)
-            {
-                exchange.restore_selected_response(turn_id, message_id)?;
-            }
+            exchange.restore_selected_response(turn_id, message_id)?;
         }
     }
     exchange.metrics.observed_elapsed_ms = elapsed;
@@ -240,7 +237,7 @@ fn restore_turns(
     let mut statement = connection.prepare_cached(
         "SELECT id, started_at_ms, access_label, resolved_model_json, diagnostics_json,
                 estimated_model_active_ms
-         FROM turn WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL ORDER BY id",
+         FROM turn WHERE agent_id IS NULL AND exchange_id = ?1 AND started_at_ms IS NOT NULL ORDER BY id",
     )?;
     let rows = statement.query_map([exchange_id], |row| {
         Ok((
@@ -350,16 +347,6 @@ fn restore_nodes(
     if let Some((timestamp, report)) = super::report::visible(connection, owner)? {
         nodes.push(((timestamp, 6, 0), SavedNode::Report(report)));
     }
-    nodes.extend(
-        delegation::parent_references(connection, owner, read_messages)?
-            .into_iter()
-            .map(|row| {
-                (
-                    (row.display_at_ms, 7, row.row_id),
-                    SavedNode::Assignment(row),
-                )
-            }),
-    );
     nodes.sort_by_key(|(position, _)| *position);
     let replaced = nodes
         .iter()
@@ -428,7 +415,6 @@ fn restore_nodes(
                 exchange.observe_compaction(compaction, row.occurred_at_ms);
             }
             SavedNode::Report(report) => exchange.append_content_node(report),
-            SavedNode::Assignment(assignment) => assignment.restore(connection, exchange)?,
         }
     }
     Ok(())

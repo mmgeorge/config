@@ -35,20 +35,28 @@ pub(crate) enum ProviderInitialization {
     /// This session purpose has no persistent interactive native conversation.
     NotRequired { provider: Arc<Provider> },
     /// Observation is attached and the native conversation opened or resumed.
-    Ready { provider: Arc<Provider> },
+    Ready {
+        provider: Arc<Provider>,
+        identity: Option<forge_provider_api::ProviderSessionId>,
+    },
 }
 
 impl ProviderInitialization {
     /// Accept the prepared generation only while it remains the broker's current provider.
     pub(crate) fn commit(
         self,
-        broker: &crate::broker::HarnessBroker,
+        broker: &mut crate::broker::HarnessBroker,
     ) -> Result<(), ProviderLifecycleFailure> {
-        let (Self::NotRequired { provider } | Self::Ready { provider }) = &self;
+        let (provider, identity) = match &self {
+            Self::NotRequired { provider } => (provider, None),
+            Self::Ready { provider, identity } => (provider, identity.as_ref()),
+        };
         if !Arc::ptr_eq(provider, &broker.provider_handle()) {
             return Err(ProviderLifecycleFailure::GenerationChanged);
         }
-        Ok(())
+        broker
+            .commit_creation(identity)
+            .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))
     }
 }
 

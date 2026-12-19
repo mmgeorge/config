@@ -8,6 +8,10 @@ A **session** is a saved conversation with its own settings, input queue and his
 
 The owner publishes snapshots and changes to the editor. A replacement owner starts a new publication epoch. The editor uses that identity to discard late updates and refresh the [timeline](timeline.md) from the current owner.
 
+An interactive open reserves the document and view identities in Neovim. The host starts the provider and prepares the transcript concurrently. The reply includes the document, input queue and publication position, so the editor can attach without fetching them again. Readiness can arrive in that reply or in a later event. Neovim checks both the opening request and the owner epoch before applying it.
+
+For a new interactive conversation the broker keeps the reserved session in memory until the exchange owner accepts the provider binding. The owner inserts the conversation with its native identity before releasing queued input. A failed launch leaves the draft with the live owner and creates no empty conversation in the catalog.
+
 Worktree, Repo and All filter the session catalog. A preview never changes ownership. An explicit resume acquires the session lease before changing the saved workspace. Implicit lookups, including messages from another session, cannot move a conversation. An unfinished file restore must be recovered in its original checkout first.
 
 The new owner uses the destination's settings, check definitions and language services. It keeps the conversation and native provider identity. The first foreground turn tells the provider that the workspace changed. A move outside the recorded repository detaches the active task so that earlier instructions cannot authorize work in an unrelated project.
@@ -38,7 +42,7 @@ An aside has its own conversation and access policy. It can inspect permitted hi
 
 An **exchange** groups the initial request with the provider turns, tool activity and follow-up work it causes. A **turn** is one provider invocation. A **task** can span several exchanges and retains its workflow phase independently of the current turn.
 
-Queued input waits for an exchange boundary. Steering targets the current exchange and can reach a running turn or start a continuation. Harness tracks submission and provider acceptance separately. This distinction lets it recover unaccepted input without resending an operation the provider already received.
+Queued input waits for an exchange boundary. Steering targets the current exchange and can reach a running turn or start a continuation. Harness separates live queue acceptance from committed provider acceptance. Unsent work and Status and discussion reservations live on the session owner. A view can detach and reconnect without replacing that owner. Closing Neovim retires the owner’s inbox and drops queued work. Authored prompts remain available for recall, and accepted exchanges and their receipts remain in history. Late results publish only to their original owner after the source transaction commits. Pruning requires an idle state lease, so it cannot collect artifacts while a live queue can still use them.
 
 [Provider adapters](providers.md) declare how configuration changes affect a binding. Local settings can take effect immediately. Other changes need an idle binding or a restart. The owner coordinates that transition with ongoing work so a replacement cannot take over an unfinished invocation.
 

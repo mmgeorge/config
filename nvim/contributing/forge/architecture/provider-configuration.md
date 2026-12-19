@@ -10,7 +10,9 @@ For a new conversation, a confirmed workspace choice wins when its revision equa
 
 Configuration changes can span both databases. Writers lock history first to avoid deadlock. The session records pending settings work alongside the applied configuration. Recovery can finish that work after interruption because operation receipts distinguish a retry from a new write. Revision checks protect whole-layer replacements from stale edits.
 
-Some native features are fixed at host startup. The editor distinguishes their saved values from the running host's snapshot so a restart requirement remains visible.
+On session admission, Forge reads the selected workspace and provider's defaults, workspace choice, imported resources and launch overrides in one settings snapshot. A saved session supplies its own overrides from the row read with its lease. The host retains the decoded workspace snapshot and checks SQLite's settings change counter before reuse. A commit from another connection invalidates the cache, including changes to role preferences and exclusions that bypass the settings revision.
+
+Forge samples native launch switches when the host starts. The editor distinguishes saved switches from the running host's selection so a restart requirement remains visible.
 
 ## Workspace instructions
 

@@ -16,7 +16,10 @@ fn admitted_exchange_keeps_its_origin_after_a_session_move() -> Result<()> {
     let exchange = allocate_exchange(
         &transaction,
         ExchangeAdmission {
-            origin: &forge_harness_storage::admission::ExchangeOrigin::load(&transaction, "session")?,
+            origin: &forge_harness_storage::admission::ExchangeOrigin::load(
+                &transaction,
+                "session",
+            )?,
             session_id: "session",
             opened_at_ms: 10,
             opening: &Opening {
@@ -30,7 +33,6 @@ fn admitted_exchange_keeps_its_origin_after_a_session_move() -> Result<()> {
             text: None,
             input_id: None,
             question_id: None,
-            assigning_exchange_id: None,
         },
     )?;
     transaction.commit()?;

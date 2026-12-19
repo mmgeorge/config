@@ -9,24 +9,40 @@ pub(crate) use forge_harness_storage::thread::{
 };
 
 impl SqliteStore {
+    fn live_view_inputs(&self) -> Vec<(String, super::pending_messages::PendingPayload)> {
+        super::writer::HistoryWriter::started(&self.data_root)
+            .map(|writer| writer.pending_view_inputs())
+            .unwrap_or_default()
+    }
+
     /// Verify that the addressed inline card belongs to the session to archive.
     pub(crate) fn validate_thread_archive(
         &self,
         session_id: &str,
         change_input_id: Option<&str>,
     ) -> Result<()> {
-        thread::validate_thread_archive(&self.connection, session_id, change_input_id)
-            .map_err(crate::HarnessError::from)
+        thread::validate_thread_archive(
+            &self.connection,
+            session_id,
+            change_input_id,
+            &self.live_view_inputs(),
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Find requests admitted from this Status comparison without reading the event journal.
     pub(crate) fn status_change_list(&self, scope: SourceScope) -> Result<Vec<StatusChangeLink>> {
-        thread::status_change_list(&self.connection, &self.data_root, scope)
-            .map_err(crate::HarnessError::from)
+        thread::status_change_list(
+            &self.connection,
+            &self.data_root,
+            scope,
+            &self.live_view_inputs(),
+        )
+        .map_err(crate::HarnessError::from)
     }
     /// Check whether the fork has a confirmed opening queued or in visible history.
     pub(crate) fn thread_has_opening(&self, fork_session_id: &str) -> Result<bool> {
-        thread::thread_has_opening(&self.connection, fork_session_id)
+        thread::thread_has_opening(&self.connection, fork_session_id, &self.live_view_inputs())
             .map_err(crate::HarnessError::from)
     }
     /// Check that a retried opening addresses the original fork reservation.
@@ -46,8 +62,13 @@ impl SqliteStore {
     }
     /// List admitted discussion openings in one comparison across originating sessions.
     pub(crate) fn thread_list(&self, scope: SourceScope) -> Result<Vec<ThreadLink>> {
-        thread::thread_list(&self.connection, &self.data_root, scope)
-            .map_err(crate::HarnessError::from)
+        thread::thread_list(
+            &self.connection,
+            &self.data_root,
+            scope,
+            &self.live_view_inputs(),
+        )
+        .map_err(crate::HarnessError::from)
     }
     /// Read opening prompts and selected responses in one statement snapshot.
     pub(crate) fn thread_exchange_list(

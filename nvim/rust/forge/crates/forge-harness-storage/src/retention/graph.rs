@@ -6,7 +6,7 @@ use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, types::FromSql};
 
-use super::super::{artifact::record::ArtifactId, fork_lineage, pending_messages};
+use super::super::{artifact::record::ArtifactId, fork_lineage};
 
 /// Identify the history to keep after applying a set of eligible session tombstones.
 #[derive(Default)]
@@ -73,9 +73,6 @@ pub fn retained_history(
                 "SELECT id FROM prompt WHERE session_id = ?1",
                 [&id],
             )?);
-            pending
-                .prompts
-                .extend(pending_messages::authored_prompt_ids(connection, &id)?);
             pending.plans.extend(values::<String>(
                 connection,
                 "SELECT id FROM plan WHERE session_id = ?1",
@@ -191,8 +188,8 @@ fn retain_session(
     pending.sessions.extend(parent);
     pending.exchanges.extend(values::<i64>(
         connection,
-        "SELECT turn.exchange_id FROM fork JOIN turn ON turn.id = fork.source_turn_id
-         WHERE fork.session_id = ?1",
+        "SELECT turn.exchange_id FROM session JOIN turn ON turn.id = session.source_turn_id
+         WHERE session.id = ?1",
         [id],
     )?);
     pending
@@ -211,22 +208,20 @@ fn retain_exchange(
     pending: &mut PendingHistory,
     id: i64,
 ) -> Result<()> {
-    let (session, parent, prompt): (String, Option<i64>, Option<i64>) = connection
+    let (session, prompt): (String, Option<i64>) = connection
         .query_row(
-            "SELECT session_id, assigning_exchange_id, opening_prompt_id
+            "SELECT session_id, opening_prompt_id
              FROM exchange WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .with_context(|| format!("retained exchange {id} is missing"))?;
     pending.sessions.push_back(session);
-    pending.exchanges.extend(parent);
     pending.prompts.extend(prompt);
 
     pending.exchanges.extend(values::<i64>(
         connection,
-        "SELECT id FROM exchange WHERE assigning_exchange_id = ?1
-         UNION SELECT question.exchange_id FROM exchange JOIN question
+        "SELECT question.exchange_id FROM exchange JOIN question
                ON question.id = exchange.opening_question_id WHERE exchange.id = ?1
          UNION SELECT question_message.exchange_id FROM question JOIN question_message
                ON question_message.question_id = question.id
@@ -363,26 +358,20 @@ mod tests {
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '.', 'Deleted source', 0, NULL, 'mock', '{}', 1, 1, 1),
                     ('fork', '.', 'Live fork', 5, 'source', 'mock', '{}', 0, 3, 3);
+             SAVEPOINT fixture_exchange;
              INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms,
-                                   history_disposition, rolled_back_at_ms)
-             VALUES (1, 'source', 3, 1, 0, 2, 0, NULL),
-                    (2, 'source', 3, 2, 0, 3, 1, 10),
-                    (3, 'source', 3, 4, 0, 5, 0, NULL),
-                    (4, 'source', 3, 1, 0, 2, 1, 2);
+                                   history_disposition, rolled_back_at_ms, workspace_path)
+             VALUES (1, 'source', 3, 1, 0, 2, 0, NULL, '/workspace'),
+                    (2, 'source', 3, 2, 0, 3, 1, 10, '/workspace'),
+                    (3, 'source', 3, 4, 0, 5, 0, NULL, '/workspace'),
+                    (4, 'source', 3, 1, 0, 2, 1, 2, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2), (3), (4);
+             RELEASE fixture_exchange;
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
              VALUES (1, 2, 'mock', 2, 2, 3);
-             INSERT INTO fork (session_id, state, source_turn_id)
-             VALUES ('fork', 1, 1);",
+             UPDATE session SET source_turn_id = 1 WHERE id = 'fork';",
         )?;
         let deleting = ["source".into()].into();
-        let waiting = retained_history(&transaction, &deleting)?;
-        // Retains exchange 1 and post-fork rolled-back exchange 2, but not pre-fork rolled-back 4
-        // or post-fork exchange 3.
-        assert_eq!(waiting.exchanges, [1, 2].into());
-        assert_eq!(waiting.turns, [1].into());
-        assert!(waiting.artifacts.is_empty());
-
-        transaction.execute("UPDATE fork SET state = 5 WHERE session_id = 'fork'", [])?;
         let copied = retained_history(&transaction, &deleting)?;
         assert_eq!(copied.exchanges, [1, 2].into());
         assert_eq!(copied.turns, [1].into());
@@ -415,8 +404,11 @@ mod tests {
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                                   deleted, created_at_ms, updated_at_ms)
              VALUES ('live', '.', 'Live', 0, 'mock', '{}', 0, 1, 1);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closing_checkpoint_id)
-             VALUES (1, 'live', 3, 1, 0, 'checkpoint');
+             SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closing_checkpoint_id, workspace_path)
+             VALUES (1, 'live', 3, 1, 0, 'checkpoint', '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1);
+             RELEASE fixture_exchange;
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms,
                                admitted_input_id)
              VALUES (1, 1, 'mock', 2, 1, 2, 'i');",
@@ -430,40 +422,6 @@ mod tests {
             ["i"]
         );
         assert!(artifact_get(&connection, manifest.id)?.is_some());
-        Ok(())
-    }
-
-    #[test]
-    fn a_pending_input_pins_its_authored_prompt_until_acceptance() -> Result<()> {
-        use crate::pending_messages::PendingMessage;
-        use forge_exchange::input::{PromptId, ProviderInput};
-
-        let mut connection = crate::database::in_memory()?;
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
-                                  deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '.', 'Source', 0, 'mock', '{}', 1, 1, 1),
-                    ('recipient', '.', 'Recipient', 0, 'mock', '{}', 0, 1, 1);
-             INSERT INTO prompt (id, recall_eligible, session_id, authored_stream_id, authored_text_end_byte, authored_text)
-             VALUES (1, 0, 'source', 'authored', 1, 'a');",
-        )?;
-        let input =
-            ProviderInput::from_user_text("a").with_authored_prompt_id(Some(PromptId::new(1)?));
-        let pending = PendingMessage::prepare("pending".into(), "recipient".into(), &input)?;
-        pending_messages::enqueue(&transaction, &pending)?;
-
-        let deleting = ["source".into()].into();
-        let retained = retained_history(&transaction, &deleting)?;
-        assert!(retained.sessions.contains("source"));
-        assert!(retained.prompts.contains(&1));
-        prune_reachable(&transaction, &retained)?;
-
-        pending_messages::remove(&transaction, "recipient", "pending")?;
-        let retained = retained_history(&transaction, &deleting)?;
-        prune_reachable(&transaction, &retained)?;
-        transaction.commit()?;
-        assert!(values::<i64>(&connection, "SELECT id FROM prompt", [])?.is_empty());
         Ok(())
     }
 }

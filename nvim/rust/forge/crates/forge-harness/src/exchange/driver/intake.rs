@@ -250,7 +250,8 @@ impl ExchangeDriver {
                     else {
                         return Ok(false);
                     };
-                    if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &message.purpose
+                    if let crate::input::InputPurpose::CheckResult { exchange_id, .. } =
+                        &message.purpose
                         && parent
                             .exchange()
                             .is_none_or(|owner| owner.as_str() != exchange_id)
@@ -684,8 +685,8 @@ impl ExchangeDriver {
                 let mut result = if self.commands.storage_unavailable() {
                     Err(crate::exchange::provider_lifecycle::ProviderLifecycleFailure::StateUnavailable)
                 } else {
-                    let broker = broker.lock().await;
-                    initialized.and_then(|initialized| initialized.commit(&broker))
+                    let mut broker = broker.lock().await;
+                    initialized.and_then(|initialized| initialized.commit(&mut broker))
                 };
                 if result.is_ok() {
                     let catalog = { broker.lock().await.provider_catalog_request() };

@@ -248,19 +248,6 @@ pub fn is_root_exchange(
     )?)
 }
 
-/// Return the assigned exchanges for a managed child in admission order.
-pub fn assigned_ids(connection: &Connection, run_id: &str) -> Result<Vec<String>> {
-    let mut query = connection.prepare_cached(
-        "SELECT id FROM exchange WHERE session_id = ?1
-                     AND assigning_exchange_id IS NOT NULL AND retracted_at_ms IS NULL
-                     ORDER BY opened_at_ms, id",
-    )?;
-    let ids = query
-        .query_map([run_id], |row| crate::identity::read_id(row, 0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(ids)
-}
-
 /// Check the committed lifecycle without reading or hydrating the full exchange.
 pub fn active(connection: &Connection, session_id: &str, id: &str) -> Result<bool> {
     let active: bool = connection.query_row(

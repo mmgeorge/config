@@ -51,6 +51,6 @@ pub fn incomplete_history(root: &tempfile::TempDir) -> Result<()> {
         reason = "create a disposable incomplete schema before service initialization"
     )]
     let database = forge_harness_storage::database::HistoryConnection::open(&data)?;
-    database.execute_batch("DROP TABLE pending_messages")?;
+    database.execute_batch("DROP TABLE command_receipt")?;
     Ok(())
 }

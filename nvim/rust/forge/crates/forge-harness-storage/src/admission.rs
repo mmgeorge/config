@@ -29,11 +29,13 @@ impl ExchangeOrigin {
             "SELECT workspace_path, repository_id, json_extract(settings, '$.previous_workspace')
              FROM session WHERE id = ?1",
             [session],
-            |row| Ok(Self {
-                workspace: row.get(0)?,
-                repository: row.get(1)?,
-                previous_workspace: row.get(2)?,
-            }),
+            |row| {
+                Ok(Self {
+                    workspace: row.get(0)?,
+                    repository: row.get(1)?,
+                    previous_workspace: row.get(2)?,
+                })
+            },
         )?;
         if origin.repository.is_none() {
             origin.repository = crate::session::row::repository_id(&origin.workspace)?;
@@ -57,8 +59,6 @@ pub struct ExchangeAdmission<'opening> {
     pub input_id: Option<&'opening InputId>,
     /// Stored question key qualified by the question's owning session.
     pub question_id: Option<&'opening str>,
-    /// The assigning exchange of a managed child.
-    pub assigning_exchange_id: Option<&'opening ExchangeId>,
 }
 
 /// Allocate an exchange and persist its opening facts, text, and worktree provenance.
@@ -82,7 +82,6 @@ pub fn allocate_exchange(
         text,
         input_id,
         question_id,
-        assigning_exchange_id,
     } = admission;
     ensure!(
         matches!(
@@ -91,13 +90,7 @@ pub fn allocate_exchange(
         ),
         "exchange admission requires an open state"
     );
-    let assigning_exchange_id = assigning_exchange_id
-        .map(|id| row_id(id.as_str()))
-        .transpose()?;
     let (opening_kind, task_kind, task_title) = match &opening.input {
-        OpeningInput::UserText if assigning_exchange_id.is_some() => {
-            (OpeningKind::Delegated, None, None)
-        }
         OpeningInput::UserText | OpeningInput::Generated { .. } => (OpeningKind::User, None, None),
         OpeningInput::TaskStarted { start } => (
             OpeningKind::TaskStarted,
@@ -108,10 +101,6 @@ pub fn allocate_exchange(
             (OpeningKind::TaskContinuation, None, Some(reason.as_str()))
         }
     };
-    ensure!(
-        assigning_exchange_id.is_none() || opening_kind == OpeningKind::Delegated,
-        "only delegated openings have an assigning exchange"
-    );
     let prompt_id = opening.prompt_id.as_deref().map(row_id).transpose()?;
     let (generated_input, task) = match &opening.input {
         OpeningInput::Generated { content } => (Some(serde_json::to_string(content)?), None),
@@ -132,10 +121,10 @@ pub fn allocate_exchange(
     let exchange_id: i64 = transaction.query_row(
         "INSERT INTO exchange (
              session_id, opened_at_ms, state, opening_kind, opening_prompt_id,
-             opening_input_id, opening_task_kind, opening_task_title, assigning_exchange_id,
+             opening_input_id, opening_task_kind, opening_task_title,
              opening_question_id, opening_access_label, opening_approval_mode,
              opening_generated_input_json, opening_task_json, workspace_path, repository_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          RETURNING id",
         params![
             session_id,
@@ -146,7 +135,6 @@ pub fn allocate_exchange(
             input_id.map(InputId::as_str),
             task_kind,
             task_title,
-            assigning_exchange_id,
             question_id,
             opening.access_label,
             approval_mode,
@@ -164,9 +152,10 @@ pub fn allocate_exchange(
             params![exchange_id, stream_id, i64::try_from(text.len())?, text],
         )?;
     }
-    if let Some(input_id) = input_id {
-        super::pending_messages::admit_view_input(transaction, session_id, input_id.as_str())?;
-    }
+    transaction.execute(
+        "INSERT INTO exchange_summary (exchange_id) VALUES (?1)",
+        [exchange_id],
+    )?;
     Ok(ExchangeId::from(exchange_id.to_string()))
 }
 
@@ -333,7 +322,6 @@ mod tests {
                 text: None,
                 input_id: None,
                 question_id: None,
-                assigning_exchange_id: None,
             },
         )?;
         transaction.commit()?;
@@ -404,7 +392,6 @@ mod tests {
                 text: Some("hello"),
                 input_id: None,
                 question_id: None,
-                assigning_exchange_id: None,
             },
         )
     }

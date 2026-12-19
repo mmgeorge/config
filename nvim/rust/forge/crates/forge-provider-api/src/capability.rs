@@ -61,6 +61,12 @@ pub enum CapabilityId {
     Tools,
     /// Separate native retained-history fork.
     NativeFork,
+    /// Multiple isolated conversation bindings use one native instance.
+    ProviderMultiplexing,
+    /// Force collection of one binding without damaging sibling ownership.
+    IndependentTermination,
+    /// Retain a copied history as a configured binding with its own reader.
+    LiveForkAdoption,
     /// Explicit correlated native history compaction.
     NativeCompact,
     /// Exact active-invocation input delivery.
@@ -563,25 +569,116 @@ impl CapabilityManifest {
         };
         self.transport = Some(transport.to_owned());
         let defaults = [
-            (InstructionCatalog, Unsupported, "Forge cannot list native instruction sources on this transport."),
-            (InstructionSelection, Unsupported, "The provider loads its own instructions. Forge cannot change individual sources."),
-            (AgentCatalog, Unsupported, "The adapter cannot enumerate native roles."),
-            (NativeSpawn, Disabled, "Forge has not enabled native spawning on this path."),
-            (AgentEnablement, Unverified, "Named suppression must cover both automatic and explicit invocation."),
-            (AgentModel, Unverified, "Model overrides require a verified native launch with the original role restrictions."),
-            (AgentEffort, Unverified, "Child reasoning defaults have not been verified through this adapter."),
-            (AgentServiceTier, Unsupported, "The provider controls child service tier."),
-            (ChildToolInheritance, Unverified, "Inheritance of registered tools has not been verified on this binding."),
-            (ChildToolExclusion, Unverified, "Role restrictions alone cannot exclude a tool from every child."),
-            (MainToolIsolation, Disabled, "This adapter cannot prevent children from calling tools reserved for Main."),
-            (ChildCallerIdentity, Unverified, "A tool call ID alone cannot identify its caller."),
-            (ChildApproval, Unverified, "Only requests forwarded by the provider can prompt in Forge."),
-            (ChildInterrupt, Unverified, "Stopping one child must preserve parent and sibling progress."),
-            (ChildActivity, Unverified, "The adapter has not verified live child event attribution."),
-            (ChildReplay, Unverified, "Recovering an individual child's events requires a verified history link."),
-            (ChildEditAttribution, Unverified, "Workspace changes alone cannot identify the child that made an edit."),
-            (ShellTimeout, Unverified, "Model-initiated commands retain provider deadlines."),
-            (McpTimeout, Unverified, "Inherited MCP calls retain server and provider deadlines."),
+            (
+                ProviderMultiplexing,
+                Unverified,
+                "Forge uses a dedicated instance until the adapter establishes independent binding isolation.",
+            ),
+            (
+                IndependentTermination,
+                Unverified,
+                "Collection after failed cancellation can affect the native instance.",
+            ),
+            (
+                LiveForkAdoption,
+                Unverified,
+                "Forge resumes the copied history after releasing its temporary writer.",
+            ),
+            (
+                InstructionCatalog,
+                Unsupported,
+                "Forge cannot list native instruction sources on this transport.",
+            ),
+            (
+                InstructionSelection,
+                Unsupported,
+                "The provider loads its own instructions. Forge cannot change individual sources.",
+            ),
+            (
+                AgentCatalog,
+                Unsupported,
+                "The adapter cannot enumerate native roles.",
+            ),
+            (
+                NativeSpawn,
+                Disabled,
+                "Forge has not enabled native spawning on this path.",
+            ),
+            (
+                AgentEnablement,
+                Unverified,
+                "Named suppression must cover both automatic and explicit invocation.",
+            ),
+            (
+                AgentModel,
+                Unverified,
+                "Model overrides require a verified native launch with the original role restrictions.",
+            ),
+            (
+                AgentEffort,
+                Unverified,
+                "Child reasoning defaults have not been verified through this adapter.",
+            ),
+            (
+                AgentServiceTier,
+                Unsupported,
+                "The provider controls child service tier.",
+            ),
+            (
+                ChildToolInheritance,
+                Unverified,
+                "Inheritance of registered tools has not been verified on this binding.",
+            ),
+            (
+                ChildToolExclusion,
+                Unverified,
+                "Role restrictions alone cannot exclude a tool from every child.",
+            ),
+            (
+                MainToolIsolation,
+                Disabled,
+                "This adapter cannot prevent children from calling tools reserved for Main.",
+            ),
+            (
+                ChildCallerIdentity,
+                Unverified,
+                "A tool call ID alone cannot identify its caller.",
+            ),
+            (
+                ChildApproval,
+                Unverified,
+                "Only requests forwarded by the provider can prompt in Forge.",
+            ),
+            (
+                ChildInterrupt,
+                Unverified,
+                "Stopping one child must preserve parent and sibling progress.",
+            ),
+            (
+                ChildActivity,
+                Unverified,
+                "The adapter has not verified live child event attribution.",
+            ),
+            (
+                ChildReplay,
+                Unverified,
+                "Recovering an individual child's events requires a verified history link.",
+            ),
+            (
+                ChildEditAttribution,
+                Unverified,
+                "Workspace changes alone cannot identify the child that made an edit.",
+            ),
+            (
+                ShellTimeout,
+                Unverified,
+                "Model-initiated commands retain provider deadlines.",
+            ),
+            (
+                McpTimeout,
+                Unverified,
+                "Inherited MCP calls retain server and provider deadlines.",
+            ),
         ];
         let mut declared = declarations
             .into_iter()

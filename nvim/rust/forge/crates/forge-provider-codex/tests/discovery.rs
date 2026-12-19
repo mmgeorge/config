@@ -20,9 +20,13 @@ async fn catalog_launch_permission_denied_retains_cause() {
         kind: REGISTRATION.identity(),
         command: vec![program.to_str().unwrap().into()],
     };
-    let provider = (REGISTRATION.create)(launch, directory.path().join("runtime"), false)
-        .unwrap()
-        .adapter;
+    let provider = (REGISTRATION.create)(
+        launch,
+        directory.path().join("runtime"),
+        forge_provider_api::registration::ProviderAllocation::Dedicated,
+    )
+    .unwrap()
+    .adapter;
     let query = QueryContext::Workspace(WorkspaceContext {
         workspace: directory.path().to_str().unwrap().into(),
     });

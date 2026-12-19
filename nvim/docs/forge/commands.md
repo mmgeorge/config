@@ -128,14 +128,19 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-The v116 host opens only `state/v116/`. History no longer stores provider
-checklists or links them to tool calls. Older sessions, transcripts, and plans
-remain in their original directories and are unavailable for listing, preview,
-inspection, fork, or resume in this host. Running v115 hosts can keep using
-their own state. `:ForgeHistoryClear` skips versions with active owners.
-Persistent preferences and permissions stay outside the versioned store.
+Forge opens `state/v117/` with history schema 122. Older sessions, transcripts,
+plans and checkpoints remain in their original directories. This host cannot
+list, preview, resume or fork them. Older hosts can finish their work there.
+`:ForgeHistoryClear` skips versions with active owners. Preferences and
+permissions remain outside the versioned history directory.
 
-The first writable open upgrades revision 118 of v116 history in place. Close other hosts using that directory before upgrading. Existing sessions and IDs stay intact. Older builds cannot open the upgraded database.
+You can type while a session opens. Once the composer connects to the host,
+you can submit a prompt while the provider is still starting. If startup
+fails, keep the tab open to recover your draft.
+
+Queued messages stay in memory until delivery. Closing Neovim discards
+unsent messages, even when the host remains running. Stopping a turn keeps
+the session's queue available.
 
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
 
@@ -1833,9 +1838,13 @@ before sending a prompt or stopping the turn. A draft stays in the composer.
 
 The **Agents** fold lists each child once per exchange. Expand it to compare
 outcomes, timing, tool calls and token usage. Open a row to inspect the child.
-The **Thought** entry also links to the child. Its heading shows the child's
-model and thinking level when reported. A missing child transcript can limit
+During a live exchange, **Thought** also links to the child. The child row shows
+its model and thinking level when reported. A missing child transcript can limit
 the view to the invocation and its result.
+
+In a saved exchange, expand **Questions** to see the sets introduced there.
+Open a set to review its choices and discussion. An answer submitted in a later
+exchange also appears in that exchange's opening.
 
 If a provider reports conflicting child identities, Forge can warn and skip
 the affected activity while Main continues. The child timeline may have gaps.
@@ -1979,21 +1988,16 @@ from the source conversation through the selected checkpoint. The child starts
 with its own task, question, and agent state. `/fork` and `/btw` require native
 fork support, which Antigravity lacks.
 
-`/fork` forks at the source's last completed turn, so it never waits for a turn that
-is still running: the source keeps running, and the child's conversation ends
-before that turn. You can fork a new fork immediately, even while its copy is
-preparing or its first turn is running. Forge reuses the original checkpoint
-until the new fork has a checkpoint of its own. Later work in the original
-chat stays out of the copy. If the original checkpoint is unavailable, Forge
-can still copy an idle fork that has finished preparing. A new chat with no
-history starts a fresh provider conversation. Claude refuses when its
-context was compacted after the last completed turn. Running child agents never
-block a fork. A refusal appears in the tab where you typed `/fork` and the command
-remains in the composer. An accepted fork opens in the foreground while you are
-still in the issuing tab, or in the background if you moved elsewhere. Messages
-sent to a preparing child wait until it is ready. If native fork preparation
-fails, the child keeps its tab. Sending or retrying a message there attempts
-preparation again.
+Forge selects the last finished checkpoint while a later turn can keep
+running. If a fork has no turns of its own, a new fork inherits its pinned
+checkpoint and keeps the selected fork as its parent. An empty chat has no
+checkpoint to copy. Use `/new` instead. Claude can refuse a checkpoint that
+compaction has made unreachable.
+
+The new tab accepts typing while Forge asks the provider to copy history.
+Forge saves the child once the copy succeeds. A failed copy leaves no
+saved child. The provider opens the copied conversation before receiving
+the first queued message.
 
 `/fork-at` lists finished exchanges in transcript order, including inherited
 exchanges through each branch point. It starts on the newest one that can be
@@ -2661,8 +2665,10 @@ return to the composer with the reason; when the composer already holds newer te
 they remain visible in red with the reason instead. `Alt-R` retries the first
 failed message without changing the composer draft, and resumes a paused queue so
 the message is sent. A message Harness marked unsent, such as one interrupted before
-the model replied or before provider dispatch, is retried this way, including after a
-host restart. With no failed message, `Alt-R` resumes a paused queue. A failed
+the model replied or before provider dispatch, can be retried while the queue is live.
+Closing Neovim drops queued and failed messages. Switching Harness buffers or
+reconnecting to the same live owner keeps them. With no failed message, `Alt-R`
+resumes a paused queue. A failed
 message pauses the queue, and a prompt you send after it runs as the next exchange
 while the failed message stays, unsent, for `Alt-R`. Follow-ups queued behind a failed
 message wait for it, and the heading then reads

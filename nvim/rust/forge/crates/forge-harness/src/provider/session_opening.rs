@@ -130,7 +130,7 @@ impl SessionOpening {
             collected
         };
         let result = self
-            .resolve_observation(provider, core, &operation, result, &collection)
+            .resolve_observation(provider, core, &operation, result, &collection, None)
             .await;
         match result {
             Ok(opened) => Ok(Some(opened)),
@@ -173,10 +173,31 @@ impl SessionOpening {
         )
         .await;
         let result = self
-            .resolve_observation(provider, core, &operation, result, &collection)
+            .resolve_observation(provider, core, &operation, result, &collection, None)
             .await;
         self.complete(&operation, result.as_ref().err());
         result.map(|opened| (opened, resources))
+    }
+
+    /// Adopt a live fork through the same exact-generation registration and cleanup as open.
+    pub(super) async fn adopt_fork(
+        &self,
+        provider: &dyn forge_provider_api::provider::Provider,
+        core: &crate::exchange::core_log::CoreEventLog,
+        operation: &OperationContext,
+        opened: OpenedSession,
+        collection: &super::bridge::BindingCollection,
+        history: &forge_provider_api::ProviderSessionId,
+    ) -> Result<OpenedSession, ProviderError> {
+        self.resolve_observation(
+            provider,
+            core,
+            operation,
+            Ok(opened),
+            collection,
+            Some(history),
+        )
+        .await
     }
 
     /// Retain and collect an opened binding if the operation registry cannot bind its identity.
@@ -187,6 +208,7 @@ impl SessionOpening {
         operation: &OperationContext,
         observed: Result<OpenedSession, ProviderError>,
         collection: &super::bridge::BindingCollection,
+        fork_history: Option<&forge_provider_api::ProviderSessionId>,
     ) -> Result<OpenedSession, ProviderError> {
         let opened = match observed {
             Ok(opened) => opened,
@@ -206,10 +228,18 @@ impl SessionOpening {
             );
             return Err(conflict);
         }
-        if let Err(primary) = core
-            .operations()
-            .bind_open(operation.id(), opened.binding.id.clone())
-        {
+        let registered = match fork_history {
+            Some(history) if opened.binding.provider_session_id.as_ref() == Some(history) => core
+                .operations()
+                .bind_fork_open(operation.id(), &opened.binding),
+            Some(_) => Err(ProviderError::Observation(
+                forge_provider_api::ObservationFailure::ownership_conflict(),
+            )),
+            None => core
+                .operations()
+                .bind_open(operation.id(), opened.binding.id.clone()),
+        };
+        if let Err(primary) = registered {
             let OpenedSession {
                 binding,
                 capabilities: _,

@@ -12,13 +12,38 @@ pub(super) use forge_harness_storage::exchange_summary::{
 };
 
 /// Save summary and display references from the resident exchange in its close transaction.
-pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Result<()> {
+pub(super) fn write_resident(
+    connection: &Connection,
+    root: &std::path::Path,
+    exchange: &Exchange,
+) -> Result<()> {
     use forge_exchange::checks::facts::CheckRunFacts;
 
     let id = super::admission::row_id(&exchange.id)?;
     let outcome = ExchangeOutcome::try_from(exchange.state())?;
+    super::context_growth::write_resident(connection, exchange)?;
+    if outcome == ExchangeOutcome::Interrupted {
+        return Ok(());
+    }
     let mut summary = record::CompletedExchangeSummary::new(id, outcome);
     measure(&mut summary, exchange)?;
+    let questions = match (
+        exchange.metrics.question_counts,
+        crate::question::workflow_summary_counts(root, &exchange.session_id, &exchange.id)?,
+    ) {
+        (Some(mut decisions), Some(workflow)) => {
+            decisions.pending += workflow.pending;
+            decisions.answered += workflow.answered;
+            decisions.withdrawn += workflow.withdrawn;
+            decisions.moved += workflow.moved;
+            decisions
+        }
+        _ => forge_harness_storage::question::display::counts(connection, id)?,
+    };
+    summary.question_pending_count = questions.pending;
+    summary.question_answered_count = questions.answered;
+    summary.question_withdrawn_count = questions.withdrawn;
+    summary.question_moved_count = questions.moved;
     if let Some(edits) = exchange.metrics.edit_view() {
         use forge_exchange::change::replay::EditComparison;
 
@@ -36,7 +61,9 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
     if let Some(totals) = &exchange.metrics.agent_totals {
         summary.agent_totals.clone_from(totals);
     }
-    super::context_growth::write_resident(connection, exchange)?;
+    summary.agent_closed_count = exchange.metrics.agent_closed_count;
+    summary.agent_incomplete_count = exchange.metrics.agent_incomplete_count;
+    summary.agent_revision = exchange.metrics.agent_revision;
     let context = &exchange.metrics.context;
     (summary.context_before, summary.context_after) = exchange.context_endpoints();
     summary.context_compacted = context
@@ -47,15 +74,18 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
     summary.estimated_model_active_ms = duration;
     summary.native_model_active_ms = exchange.native_model_active_ms();
     summary.opening_access_label = exchange.opening_access_label.clone();
-    if !exchange.prompt.is_empty() {
-        summary.opening_text_end_byte = Some(exchange.prompt.len().try_into()?);
-    }
+    summary.opening_text_end_byte = Some(exchange.prompt.len().try_into()?);
     if let Some((body, displayed_at)) = super::message::entity::resident_response(exchange) {
         summary.response_stream_id = Some(body.stream_id);
         summary.response_text_end_byte = Some(body.end_byte.try_into()?);
         summary.response_at_ms = Some(displayed_at);
     }
-    let response_id = exchange.response().map(|(node, _)| node.id());
+    let response_id = exchange.response().map(|(node, message)| {
+        if summary.response_stream_id.is_some() {
+            summary.response_text = Some(message.text().to_owned());
+        }
+        node.id()
+    });
     summary.thinking_has_detail = exchange.tools().next().is_some()
         || exchange.node_list.iter().any(|node| {
             matches!(
@@ -70,32 +100,8 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
                     message.kind().is_assistant_prose() && message.has_visible_text
                 }))
         });
-    summary.timeline_has_notices = exchange.node_list.iter().any(|node| {
-        matches!(
-            node,
-            ExchangeNode::TimelineEvent { .. }
-                | ExchangeNode::PlanEvent { .. }
-                | ExchangeNode::ArtifactChange { .. }
-        )
-    }) || !exchange.tool_timeout.is_empty()
-        || exchange.turn.iter().any(|turn| {
-            !turn.errors().is_empty()
-                || matches!(turn.state(), crate::turn::TurnState::Finished {
-                    outcome: crate::turn::TurnOutcome::Completed { stop_reason },
-                } if stop_reason != forge_provider_api::turn::TurnCompletionReason::Normal)
-        })
-        || exchange.approval_resolution.iter().any(|approval| {
-            if let crate::provider::PermissionApprovalEvent::Resolved(resolution) = approval {
-                resolution.targets.iter().any(|target| {
-                    matches!(
-                        target.decision,
-                        crate::provider::PermissionDecision::TimedOut
-                    )
-                })
-            } else {
-                false
-            }
-        });
+    summary.has_plan_edits = exchange.metrics.agent_has_plan_edits
+        || forge_exchange::change::has_authoring_changes(exchange);
     if let Some(patch) = exchange.checkpoint_diff_text.as_deref() {
         use super::checkpoint::EditsSummary;
 
@@ -132,9 +138,8 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
         ) = group.definitions;
         (summary.check_case_passed_count, summary.check_case_count) = group.cases;
     }
-    summary
-        .write_row(connection)
-        .map_err(crate::HarnessError::from)
+    summary.write_row(connection)?;
+    Ok(())
 }
 
 impl SqliteStore {
@@ -172,25 +177,11 @@ fn refresh_local(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()
     let exchange = super::exchange::hydrate::load(connection, owner.exchange_id, None, false)?
         .context("cannot read measurements for a settled exchange")?;
     measure(&mut summary, &exchange)?;
-    measure_assigned_files(connection, owner, &mut summary)?;
+    summary.has_plan_edits |= forge_exchange::change::has_authoring_changes(&exchange);
     apply_sections(connection, &mut summary)?;
     summary.write(connection).map_err(crate::HarnessError::from)
 }
 
-fn measure_assigned_files(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    summary: &mut record::CompletedExchangeSummary,
-) -> Result<()> {
-    let assigned = persisted::assigned(connection, owner.session_id, summary.exchange_id)?;
-    if assigned {
-        summary.file_provider_changed_count =
-            forge_harness_storage::file_paths::count(connection, owner)?
-                .map(u64::try_from)
-                .transpose()?;
-    }
-    Ok(())
-}
 /// Save the same measurements used by the live heading after settlement or late usage.
 fn measure(summary: &mut record::CompletedExchangeSummary, exchange: &Exchange) -> Result<()> {
     ensure!(

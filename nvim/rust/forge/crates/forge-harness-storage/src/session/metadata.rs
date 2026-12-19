@@ -36,12 +36,10 @@ pub fn provider_binding(connection: &Connection, id: &str) -> Result<Option<(Str
 
 pub fn inherited_history(connection: &Connection, id: &str) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session JOIN fork ON fork.session_id = session.id
-                WHERE session.id = ?1 AND session.deleted = 0 AND fork.state = ?2)",
-        rusqlite::params![
-            id,
-            super::super::state_code::StateCode(super::ForkState::ReadyCopied)
-        ],
+        "SELECT EXISTS(SELECT 1 FROM session AS child JOIN session AS parent ON parent.id = child.parent_id
+                WHERE child.id = ?1 AND child.deleted = 0 AND child.source_turn_id IS NOT NULL
+                  AND child.provider = parent.provider AND child.provider_thread_id IS NOT NULL)",
+        [id],
         |row| row.get(0),
     )?)
 }
@@ -147,16 +145,4 @@ pub fn fork_names(
     Ok(statement
         .query_map([workspace], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
-}
-
-pub fn has_managed_work(transaction: &Connection, source_id: &str) -> Result<bool> {
-    Ok(transaction.query_row(
-        "SELECT EXISTS (
-                     SELECT 1 FROM exchange AS parent
-                     JOIN exchange AS child ON child.assigning_exchange_id = parent.id
-                     WHERE parent.session_id = ?1 AND child.state IN (0, 1, 2)
-                 )",
-        [source_id],
-        |row| row.get(0),
-    )?)
 }

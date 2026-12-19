@@ -15,8 +15,11 @@ fn close_preserves_the_original_owner_and_committed_outcome() -> Result<()> {
         exchange_id: "1",
     };
     connection.execute_batch(
-        "INSERT INTO exchange (id,session_id,state,opened_at_ms,opening_kind)
-         VALUES (1,'source',1,1,0),(2,'source',0,2,0);",
+        "BEGIN;
+         INSERT INTO exchange (id,session_id,state,opened_at_ms,opening_kind, workspace_path)
+         VALUES (1,'source',1,1,0, '.'),(2,'source',0,2,0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
+         COMMIT;",
     )?;
 
     super::deny_selects(&connection)?;
@@ -132,7 +135,7 @@ use forge_exchange::{ExchangeMetrics, ExchangeOutcome, ExchangeState, HistoryDis
 use forge_harness_storage::{
     authored_prompt::PromptId,
     check::{CheckRunState, runtime::*},
-    objects, pending_messages,
+    objects,
     state_code::*,
     steering::retain_row,
     turn::{InterruptionCause, TurnFinish, TurnOwner, record},
@@ -144,18 +147,20 @@ use forge_provider_api::{
     turn::TurnOutcome, usage::TokenUsage,
 };
 use forge_thread_identity::ThreadOwner;
-use rusqlite::{
-    Connection,
-    hooks::{AuthAction, AuthContext, Authorization},
-    params,
-};
+use rusqlite::{Connection, params};
 
 #[test]
 fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let objects = objects::open(directory.path())?;
     let mut connection = super::database(&["session"])?;
-    connection.execute("INSERT INTO exchange (id,session_id,state,opened_at_ms,opening_kind) VALUES (1,'session',1,1,0)", [])?;
+    connection.execute_batch(
+        "BEGIN;
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'session', 1, 1, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
+         COMMIT;",
+    )?;
     let mut run = forge_exchange::test_support::check_run("collected-check", "session", "1", 30);
     run.commands
         .push(forge_exchange::test_support::command_check("lint"));
@@ -169,20 +174,6 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
     finding.commands[0].state = CheckState::Failed;
     finding.commands[0].completed_at_ms = Some(40);
     finding.commands[0].exit_code = Some(1);
-    connection.authorizer(Some(|context: AuthContext<'_>| {
-        if matches!(
-            context.action,
-            AuthAction::Select
-                | AuthAction::Insert {
-                    table_name: "pending_messages"
-                }
-        ) {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
-        }
-    }))?;
-    assert!(save_live_check_finding(&mut connection, &objects, 0, &finding, true).is_err());
     super::deny_selects(&connection)?;
     let early = save_live_check_finding(&mut connection, &objects, 0, &finding, true)?
         .context("missing early failure")?;
@@ -198,10 +189,7 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
         run.id
     );
     assert!(history_since(&connection, &objects, "session", 31)?.is_empty());
-    assert_eq!(
-        pending_messages::load_for_recipient(&connection, "session")?,
-        std::iter::once(early).chain(pending).collect::<Vec<_>>()
-    );
+    assert_ne!(pending[0].id, early.id);
     Ok(())
 }
 
@@ -331,14 +319,17 @@ fn assert_codes<T: StoredState + Eq + std::fmt::Debug>(
 fn accepted_steering_writes_original_prompt_and_turn_without_selects() -> Result<()> {
     let mut connection = super::database(&[])?;
     connection.execute_batch(
-        "PRAGMA foreign_keys = ON;
+        "BEGIN;
+         PRAGMA foreign_keys = ON;
          INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('source', '/workspace', 'Source', 0, 'mock', '{}', 0, 1, 1),
                 ('other', '/workspace', 'Other', 0, 'mock', '{}', 0, 1, 1);
          INSERT INTO prompt (id, session_id, recall_eligible) VALUES (1, 'source', 1), (2, 'other', 1);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind) VALUES (1, 'source', 1, 1, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path) VALUES (1, 'source', 1, 1, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-         VALUES (1, 1, 'mock', 1, 3), (2, 1, 'mock', 0, 4);",
+         VALUES (1, 1, 'mock', 1, 3), (2, 1, 'mock', 0, 4);
+         COMMIT;",
     )?;
     let scope = TurnOwner {
         session_id: "source",
@@ -413,8 +404,9 @@ fn turn_evidence_remains_on_its_admitted_owner() -> Result<()> {
         "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1),
                 ('other', '/workspace', 'Other', 0, 'codex', '{}', 0, 1, 1);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'source', 1, 1, 0), (2, 'other', 1, 1, 0);",
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 1, 1, 0, '.'), (2, 'other', 1, 1, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);",
     )?;
     let owner = TurnOwner {
         session_id: "source",
@@ -482,16 +474,19 @@ fn turn_evidence_remains_on_its_admitted_owner() -> Result<()> {
 fn resident_usage_correction_writes_only_changed_totals() -> Result<()> {
     let mut connection = super::database(&[])?;
     connection.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+        "BEGIN;
+         INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
                               deleted, created_at_ms, updated_at_ms)
          VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'source', 1, 1, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 1, 1, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
          VALUES (1, 1, 'codex', 1, 1), (2, 1, 'codex', 1, 2), (3, 1, 'codex', 1, 3);
          CREATE TEMP TABLE amended_usage (turn_id INTEGER NOT NULL);
          CREATE TEMP TRIGGER record_usage_write AFTER UPDATE OF input_tokens ON turn
-         BEGIN INSERT INTO amended_usage VALUES (NEW.id); END;",
+         BEGIN INSERT INTO amended_usage VALUES (NEW.id); END;
+         COMMIT;",
     )?;
     let mut metrics = ExchangeMetrics::default();
     let snapshot = |id, time, amount| -> Result<_> {
@@ -563,8 +558,9 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
     let mut connection = super::database(&["source"])?;
     let transaction = connection.transaction()?;
     transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'source', 1, 0, 0);
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 1, 0, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, completion_reason)
          VALUES (1, 1, 'codex', 2, 1, 2, '\"normal\"'), (2, 1, 'codex', 2, 3, 4, '\"normal\"');",
     )?;
@@ -742,8 +738,9 @@ fn completed_patch_tool(
     };
     use forge_provider_api::{InspectableArguments, ItemId, ToolDescriptor, ToolOutcome};
     transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'source', 1, 0, 0);
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 1, 0, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
          VALUES (1, 1, 'codex', 1, 0);",
     )?;

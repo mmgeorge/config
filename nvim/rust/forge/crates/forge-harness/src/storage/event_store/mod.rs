@@ -14,7 +14,6 @@ pub(super) mod configuration;
 use forge_harness_storage::context_growth;
 /// Read a continued chat's source lineage into a `<handoff>` and decide whether it is still owed.
 mod continuation;
-mod delegation;
 mod execution;
 pub(super) use execution::{
     commit_message, commit_native_start, commit_resident_retained_terminal, commit_terminal,
@@ -26,6 +25,7 @@ pub(super) use exchange::report::record as record_implementation_report;
 mod fork;
 use forge_harness_storage::fork_lineage;
 use forge_harness_storage::message;
+pub(crate) use fork::PreparedSessionFork;
 pub(crate) mod pending_messages;
 mod plan;
 mod projection;
@@ -47,7 +47,7 @@ pub(super) use steering::{
     confirm_resumed_steering_at_start, retain_accepted as retain_accepted_steering,
     retain_carried_steering, retain_pending_steering,
 };
-mod tool;
+pub(super) mod tool;
 use forge_harness_storage::admitted_input;
 pub use tool::changes::IndexedFileChanges;
 mod performance;

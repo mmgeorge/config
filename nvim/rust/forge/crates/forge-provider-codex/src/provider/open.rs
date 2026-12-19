@@ -2,7 +2,6 @@
 
 use super::CodexProvider;
 use super::background::start_background_reader;
-use super::close::release_temporary_thread;
 use super::configure::{resolve_model, validate_model_selection};
 use super::history::{NativeHistory, lacks_saved_conversation};
 use super::session::{CodexBinding, ThreadReply, native_model_confirmation};
@@ -50,12 +49,6 @@ impl CodexProvider {
             &request.history,
             forge_provider_api::session::SessionHistory::Temporary
         );
-        if self.generation_only && !isolated {
-            return Err(failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Policy,
-            ));
-        }
         if isolated
             && (!request.tools.is_empty()
                 || request.tool_endpoint.is_some()
@@ -88,18 +81,14 @@ impl CodexProvider {
         let mut selection = request.configuration.resources.clone();
         selection.native_agents &= interactive;
         let mut resources = CodexResources::new(selection);
-        let runtime = if self.generation_only {
-            self.runtime.clone()
-        } else {
-            Arc::new(
-                self.runtime.conversation().owner_bind(
-                    request
-                        .resource_lease
-                        .as_ref()
-                        .and_then(|lease| lease.process_owner()),
-                ),
-            )
-        };
+        let runtime = Arc::new(
+            self.runtime.conversation().owner_bind(
+                request
+                    .resource_lease
+                    .as_ref()
+                    .and_then(|lease| lease.process_owner()),
+            ),
+        );
         let pending = Arc::new(PendingOpen {
             operation_id,
             runtime: runtime.clone(),
@@ -359,21 +348,13 @@ impl CodexProvider {
         let mut errors = Vec::new();
         for (id, pending) in pending {
             let mut failed = false;
-            if self.generation_only
-                && let Some(history) = pending.history.lock().await.as_ref()
-                && let Some(rpc) = pending.rpc.lock().await.as_ref()
-                && let Err(error) = release_temporary_thread(&self.runtime, rpc, history).await
-            {
-                errors.push(error);
-                continue;
-            }
             if let Some(rpc) = pending.rpc.lock().await.as_ref()
                 && let Err(error) = rpc.close().await
             {
                 errors.push(error);
                 failed = true;
             }
-            if !self.generation_only && pending.runtime.shutdown().await.is_err() {
+            if pending.runtime.shutdown().await.is_err() {
                 errors.push(failure(
                     ProviderOperation::Shutdown,
                     ProviderFailureKind::Transport,

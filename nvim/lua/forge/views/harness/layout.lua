@@ -152,9 +152,11 @@ end
 ---@param document table
 ---@param window integer
 ---@param scrolloff? integer
+---@param view_id? string
 ---@return ForgeInputView
-function M.open_transcript_view(document, window, scrolloff)
+function M.open_transcript_view(document, window, scrolloff, view_id)
   return require("forge.input").open(document, window, {
+    view_id = view_id,
     margin = 0,
     scrolloff = scrolloff or 3,
     fold_markers = true,

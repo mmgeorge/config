@@ -53,7 +53,7 @@ pub fn latest_exchange_frontier(
                  ORDER BY opened_at_ms DESC, id DESC LIMIT 1
              ), started AS (
                  SELECT turn.id FROM latest JOIN turn ON turn.exchange_id = latest.id
-                 WHERE turn.started_at_ms IS NOT NULL
+                 WHERE turn.agent_id IS NULL AND turn.started_at_ms IS NOT NULL
              )
              SELECT latest.id, (SELECT count(*) FROM started),
                  (SELECT id FROM started ORDER BY id DESC LIMIT 1)

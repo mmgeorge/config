@@ -630,6 +630,20 @@ pub struct SettingsSnapshot {
 }
 
 impl SettingsSnapshot {
+    /// Resolve model defaults against the workspace choice from the same read.
+    pub(crate) fn initial_model(
+        &self,
+        saved: Option<&crate::session::HarnessPreference>,
+        model: String,
+        effort: String,
+    ) -> Result<InitialModel> {
+        let mut selection = InitialModel::inherit(model, effort, saved);
+        if let Some(defaults) = self.applicable_defaults(saved) {
+            selection.apply(defaults)?;
+        }
+        Ok(selection)
+    }
+
     /// Get whether the workspace's last confirmed model choice is newer than the global
     /// provider defaults, so a new session in that workspace starts from the workspace choice.
     ///
@@ -759,6 +773,7 @@ impl SettingsApplication {
 }
 
 /// Keeps catalog bindings and enablement intent in the same committed database snapshot.
+#[derive(Clone)]
 pub(crate) struct CatalogSnapshot {
     /// Contains the preference revision governing this catalog.
     pub(crate) settings: SettingsSnapshot,
@@ -766,6 +781,179 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) skill: Vec<super::SkillResource>,
     /// Contains only explicitly imported MCP definitions without resolved credentials.
     pub(crate) server: Vec<super::catalog::ServerResource>,
+}
+
+/// Retain decoded settings from one compatibility-checked preference snapshot.
+pub(crate) struct WorkspaceSettings {
+    pub(crate) catalog: CatalogSnapshot,
+    pub(crate) layers: crate::protocol::settings::Layers,
+    pub(crate) choice: Option<crate::session::HarnessPreference>,
+    pub(crate) config_root: Option<PathBuf>,
+    pub(crate) agent_overrides: BTreeMap<String, forge_provider_api::session::AgentOverride>,
+    pub(crate) copilot_instruction_exclusions: std::collections::BTreeSet<String>,
+    /// Exact settings and resource rows used at startup, excluding the optional
+    /// workspace choice which the owner may seed after opening.
+    seed_identity: [u8; 32],
+}
+
+/// Keep a validated read handle and reuse decoded workspace preferences while SQLite reports
+/// no commit. Every writer, including settings outside the revision counter, crosses this fence.
+#[derive(Clone)]
+pub(crate) struct SettingsCache {
+    state: std::sync::Arc<std::sync::Mutex<CachedSettings>>,
+}
+
+struct CachedSettings {
+    store: SettingsStore,
+    version: i64,
+    workspaces: BTreeMap<(String, String), std::sync::Arc<WorkspaceSettings>>,
+}
+
+impl SettingsCache {
+    /// Keep the bootstrap connection and its directory lease for the life of the host.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "initialize history once and retain the read-only preferences attachment"
+    )]
+    pub(crate) fn new(root: &Path) -> Result<Self> {
+        let connection = crate::storage::database::HistoryConnection::open(root)?;
+        let cached = CachedSettings {
+            store: SettingsStore { connection },
+            version: -1,
+            workspaces: BTreeMap::new(),
+        };
+        Ok(Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(cached)),
+        })
+    }
+
+    /// Read the host's initial process switches from the retained bootstrap connection.
+    pub(crate) fn provider_features(&self) -> Result<super::ProviderFeatures> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("settings cache poisoned"))?;
+        Ok(state.store.provider_features()?.1)
+    }
+
+    /// Read one workspace's committed preferences. A new commit invalidates decoded snapshots.
+    pub(crate) fn workspace(
+        &self,
+        workspace: &str,
+        provider: &str,
+    ) -> Result<std::sync::Arc<WorkspaceSettings>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("settings cache poisoned"))?;
+        let cached = &mut *state;
+        let key = (workspace.to_owned(), provider.to_owned());
+        loop {
+            let version = cached.data_version()?;
+            if cached.version != version {
+                cached.version = version;
+                cached.workspaces.clear();
+            }
+            if let Some(snapshot) = cached.workspaces.get(&key) {
+                return Ok(snapshot.clone());
+            }
+            let snapshot =
+                std::sync::Arc::new(cached.store.workspace_settings(workspace, provider, None)?);
+            // The read and decoding can overlap an external writer. Only publish a
+            // snapshot whose preferences version survived the entire cache miss.
+            if cached.data_version()? == version {
+                cached.workspaces.insert(key, snapshot.clone());
+                return Ok(snapshot);
+            }
+        }
+    }
+
+    /// Check a captured snapshot before it can authorize opening a binding.
+    pub(crate) fn current(
+        &self,
+        workspace: &str,
+        provider: &str,
+        snapshot: &std::sync::Arc<WorkspaceSettings>,
+    ) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("settings cache poisoned"))?;
+        let cached = &*state;
+        Ok(cached.version == cached.data_version()?
+            && cached
+                .workspaces
+                .get(&(workspace.to_owned(), provider.to_owned()))
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, snapshot)))
+    }
+
+    /// Seed a missing workspace choice and adopt the resulting version only if
+    /// every other startup record remains identical.
+    pub(crate) fn seed_preference(
+        &self,
+        root: &Path,
+        workspace: &str,
+        provider: &str,
+        snapshot: &std::sync::Arc<WorkspaceSettings>,
+        choice: &crate::session::HarnessPreference,
+    ) -> Result<std::sync::Arc<WorkspaceSettings>> {
+        ensure!(
+            self.current(workspace, provider, snapshot)? && snapshot.choice.is_none(),
+            "startup settings changed before seeding the workspace preference"
+        );
+        crate::storage::preferences::seed_preference(root, workspace, provider, choice)?;
+        let refreshed = self.workspace(workspace, provider)?;
+        ensure!(
+            refreshed.seed_identity == snapshot.seed_identity
+                && refreshed.choice.as_ref() == Some(choice),
+            "startup settings changed while seeding the workspace preference"
+        );
+        Ok(refreshed)
+    }
+}
+
+impl CachedSettings {
+    fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .store
+            .connection
+            .query_row("PRAGMA preferences.data_version", [], |row| row.get(0))?)
+    }
+}
+
+#[cfg(test)]
+mod startup_settings_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn startup_settings_cache_observes_host_preference_commits() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let _writer = SettingsStore::open(root)?;
+        let cache = SettingsCache::new(root)?;
+        let workspace = root.to_string_lossy();
+        let first = cache.workspace(&workspace, "copilot")?;
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.workspace(&workspace, "copilot")?
+        ));
+
+        let exclusions = crate::storage::preferences::WorkspaceExclusion::CopilotInstruction;
+        exclusions.set(root, root, "orchard/instructions.md", true)?;
+        assert!(!cache.current(&workspace, "copilot", &first)?);
+        let refreshed = cache.workspace(&workspace, "copilot")?;
+        assert_eq!(
+            first.catalog.settings.revision,
+            refreshed.catalog.settings.revision
+        );
+        assert!(
+            refreshed
+                .copilot_instruction_exclusions
+                .contains("orchard/instructions.md")
+        );
+        Ok(())
+    }
 }
 
 /// Owns Forge preference persistence separately from provider configuration files.
@@ -799,6 +987,76 @@ struct SettingsReceipt<Request> {
     mutation: SettingsMutation,
 }
 
+fn decode_settings(
+    revision: i64,
+    global: Option<String>,
+    workspace: Option<String>,
+    session: Option<String>,
+    provider: Option<String>,
+) -> Result<(SettingsSnapshot, crate::protocol::settings::Layers)> {
+    let decode_layer = |payload: Option<String>| -> Result<PortableSettings> {
+        Ok(payload
+            .as_deref()
+            .map(SettingsRecord::decode)
+            .transpose()?
+            .flatten()
+            .unwrap_or_default())
+    };
+    let layers = crate::protocol::settings::Layers {
+        global: decode_layer(global)?,
+        workspace: decode_layer(workspace)?,
+        session: session
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .context("decode session settings overrides")?
+            .unwrap_or_default(),
+    };
+    let mut desired = layers.global.clone();
+    desired.inherit(layers.workspace.clone());
+    desired.inherit(layers.session.clone());
+    let mut provider = provider
+        .as_deref()
+        .map(serde_json::from_str::<Option<ProviderPreferences>>)
+        .transpose()?
+        .flatten();
+    let provider_revision = provider
+        .as_mut()
+        .and_then(|defaults| defaults.confirmed_revision.take());
+    Ok((
+        SettingsSnapshot {
+            revision: u64::try_from(revision)?,
+            desired,
+            provider,
+            provider_revision,
+        },
+        layers,
+    ))
+}
+
+fn decode_resource(
+    scope: &str,
+    payload: &str,
+) -> Result<(crate::provider::ResourceScope, super::ImportedResource)> {
+    let scope = match scope {
+        "global" => crate::provider::ResourceScope::Global,
+        "workspace" => crate::provider::ResourceScope::Workspace,
+        _ => crate::error::bail!("unsupported resource scope {scope}"),
+    };
+    Ok((scope, serde_json::from_str(payload)?))
+}
+
+fn decode_host_preference<T: Default + serde::de::DeserializeOwned>(
+    payload: Option<String>,
+) -> Result<T> {
+    Ok(payload
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("decode launch resource preference")?
+        .unwrap_or_default())
+}
+
 impl SettingsStore {
     #[cfg(test)]
     pub(crate) fn execute_test_sql(&self, sql: &str) -> Result<()> {
@@ -812,9 +1070,9 @@ impl SettingsStore {
     )]
     pub(crate) fn read_only(data_root: &Path) -> Result<Self> {
         crate::storage::layout::prepare(data_root)?;
-        Self::with_layer_view(crate::storage::database::HistoryConnection::read_only(
-            data_root,
-        )?)
+        Ok(Self {
+            connection: crate::storage::database::HistoryConnection::read_only(data_root)?,
+        })
     }
 
     /// Open persistent settings writable beside their disposable application state.
@@ -844,22 +1102,13 @@ impl SettingsStore {
 
     /// Read switches and their edit revision together without resolving a session or catalog.
     pub(crate) fn provider_features(&self) -> Result<(u64, super::ProviderFeatures)> {
-        let (revision, payload) = self.connection.query_row(
-            "SELECT revision,
-                (SELECT json_group_object(identity, json_extract(payload, '$.features'))
-                 FROM setting_layer WHERE scope='provider' AND json_type(payload, '$.features') IS NOT NULL)
-             FROM setting_revision WHERE id=1",
-            [],
-            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        let features = serde_json::from_str(&payload).context("decode provider features")?;
-        Ok((revision, features))
+        super::ProviderFeatures::read(&self.connection)
     }
 
-    /// Register the physical dotfiles root without importing native preference state.
+    /// Register the physical dotfiles root if its canonical value has changed.
     pub fn configure_catalog(&self, config_dir: &Path) -> Result<()> {
         let root = dunce::canonicalize(config_dir).context("config_dir does not exist")?;
-        self.connection.execute("INSERT INTO setting_catalog VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET root=excluded.root",
+        self.connection.execute("INSERT INTO setting_catalog VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET root=excluded.root WHERE setting_catalog.root IS NOT excluded.root",
             [root.to_string_lossy().as_ref()])?;
         Ok(())
     }
@@ -873,23 +1122,97 @@ impl SettingsStore {
     /// Read catalog additions and disabled-by-default selections from one SQLite snapshot.
     pub(crate) fn catalog(
         &self,
-        providers: forge_provider_api::registry::ProviderCatalog,
+        _providers: forge_provider_api::registry::ProviderCatalog,
         workspace: &str,
         session: &str,
         provider: &str,
     ) -> Result<CatalogSnapshot> {
-        let transaction = rusqlite::Transaction::new_unchecked(
-            &self.connection,
-            rusqlite::TransactionBehavior::Deferred,
-        )?;
-        let settings = self.get(workspace, session, provider)?;
-        let skill = self.skills(providers, workspace, provider)?;
-        let server = self.servers(providers, workspace, provider)?;
-        transaction.commit()?;
-        Ok(CatalogSnapshot {
+        Ok(self
+            .workspace_settings(workspace, provider, Some(session))?
+            .catalog)
+    }
+
+    /// Read all launch-relevant rows in one statement. Decode portable settings and each resource once.
+    pub(crate) fn workspace_settings(
+        &self,
+        workspace: &str,
+        provider: &str,
+        session: Option<&str>,
+    ) -> Result<WorkspaceSettings> {
+        let agent_key = crate::agent::preferences::key(workspace, provider);
+        let exclusion_key = (provider == "copilot").then(|| {
+            crate::storage::preferences::WorkspaceExclusion::CopilotInstruction
+                .key(Path::new(workspace))
+        });
+        let (revision, global, layer, session, defaults, choice, resources, agents, exclusions, config_root) =
+            self.connection.prepare_cached(
+                "SELECT revision,
+                    (SELECT payload FROM preferences.persistent_setting_layer WHERE scope='global' AND identity=''),
+                    (SELECT payload FROM preferences.persistent_setting_layer WHERE scope='workspace' AND identity=?1),
+                    (SELECT json_extract(settings, '$.overrides') FROM main.session WHERE id=?3 AND deleted=0),
+                    (SELECT payload FROM preferences.persistent_setting_layer WHERE scope='provider' AND identity=?2),
+                    (SELECT payload FROM preferences.preference_record WHERE workspace=?1 AND backend=?2),
+                    (SELECT json_group_array(json_object('scope',scope,'payload',payload)) FROM
+                        (SELECT scope,payload FROM preferences.setting_resource
+                         WHERE scope='global' OR (scope='workspace' AND identity=?1) ORDER BY id)),
+                    (SELECT payload FROM preferences.host_preference WHERE name=?4),
+                    (SELECT payload FROM preferences.host_preference WHERE name=?5),
+                    (SELECT root FROM preferences.setting_catalog WHERE id=1)
+                 FROM preferences.setting_revision WHERE id=1"
+            )?.query_row(params![workspace, provider, session, agent_key, exclusion_key], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?, row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?, row.get::<_, Option<String>>(9)?))
+            })?;
+        use sha2::{Digest, Sha256};
+        let seed_identity = Sha256::digest(serde_json::to_vec(&(
+            revision,
+            &global,
+            &layer,
+            &session,
+            &defaults,
+            &resources,
+            &agents,
+            &exclusions,
+            &config_root,
+        ))?)
+        .into();
+        #[derive(Deserialize)]
+        struct Resource {
+            scope: String,
+            payload: String,
+        }
+        let (settings, layers) = decode_settings(revision, global, layer, session, defaults)?;
+        let mut catalog = CatalogSnapshot {
             settings,
-            skill,
-            server,
+            skill: Vec::new(),
+            server: Vec::new(),
+        };
+        for Resource { scope, payload } in serde_json::from_str::<Vec<Resource>>(&resources)? {
+            let (scope, resource) = decode_resource(&scope, &payload)?;
+            match resource {
+                super::ImportedResource::Skill { mut resource } => {
+                    resource.scope = Some(scope);
+                    catalog.skill.push(resource);
+                }
+                resource => {
+                    if let Some(mut resource) = resource.server()? {
+                        resource.scope = Some(scope);
+                        catalog.server.push(resource);
+                    }
+                }
+            }
+        }
+        Ok(WorkspaceSettings {
+            catalog,
+            layers,
+            choice: crate::storage::preferences::decode_preference(choice.as_deref())?,
+            config_root: config_root.map(PathBuf::from),
+            agent_overrides: decode_host_preference(agents)?,
+            copilot_instruction_exclusions: decode_host_preference(exclusions)?,
+            seed_identity,
         })
     }
 
@@ -941,12 +1264,7 @@ impl SettingsStore {
             })?
             .map(|entry| {
                 let (scope, payload) = entry?;
-                let scope = match scope.as_str() {
-                    "global" => crate::provider::ResourceScope::Global,
-                    "workspace" => crate::provider::ResourceScope::Workspace,
-                    _ => crate::error::bail!("unsupported resource scope {scope}"),
-                };
-                Ok((scope, serde_json::from_str(&payload)?))
+                decode_resource(&scope, &payload)
             })
             .collect()
     }
@@ -1005,19 +1323,16 @@ impl SettingsStore {
     /// Resolve current portable layers and provider-local tuning without implicit imports.
     /// Reject unsupported or malformed saved settings without replacing user choices.
     pub fn get(&self, workspace: &str, session: &str, provider: &str) -> Result<SettingsSnapshot> {
-        let session_layer = {
-            "SELECT json_extract(settings, '$.overrides') FROM session WHERE id=?2 AND deleted=0"
-        };
         let (revision, global, workspace, session, provider) = self
             .connection
-            .prepare_cached(&format!(
+            .prepare_cached(
                 "SELECT revision,
-                (SELECT payload FROM setting_layer WHERE scope='global' AND identity=''),
-                (SELECT payload FROM setting_layer WHERE scope='workspace' AND identity=?1),
-                ({session_layer}),
-                (SELECT payload FROM setting_layer WHERE scope='provider' AND identity=?3)
-             FROM setting_revision WHERE id=1"
-            ))?
+                (SELECT payload FROM preferences.persistent_setting_layer WHERE scope='global' AND identity=''),
+                (SELECT payload FROM preferences.persistent_setting_layer WHERE scope='workspace' AND identity=?1),
+                (SELECT json_extract(settings, '$.overrides') FROM session WHERE id=?2 AND deleted=0),
+                (SELECT payload FROM preferences.persistent_setting_layer WHERE scope='provider' AND identity=?3)
+             FROM preferences.setting_revision WHERE id=1",
+            )?
             .query_row(params![workspace, session, provider], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -1027,54 +1342,7 @@ impl SettingsStore {
                     row.get::<_, Option<String>>(4)?,
                 ))
             })?;
-        let mut desired = PortableSettings::default();
-        for payload in [global, workspace].into_iter().flatten() {
-            if let Some(settings) = SettingsRecord::decode(&payload)? {
-                desired.inherit(settings);
-            }
-        }
-        if let Some(payload) = session {
-            let settings = {
-                Some(serde_json::from_str(&payload).context("decode session settings overrides")?)
-            };
-            if let Some(settings) = settings {
-                desired.inherit(settings);
-            }
-        }
-        let mut defaults = provider
-            .as_deref()
-            .map(serde_json::from_str::<Option<ProviderPreferences>>)
-            .transpose()?
-            .flatten();
-        // The save revision orders the defaults against workspace choices. Keep it private.
-        let provider_revision = defaults
-            .as_mut()
-            .and_then(|defaults| defaults.confirmed_revision.take());
-        let provider = defaults;
-        Ok(SettingsSnapshot {
-            revision: u64::try_from(revision)?,
-            desired,
-            provider,
-            provider_revision,
-        })
-    }
-
-    /// Resolve the same inherited controls as startup without reserving a session.
-    pub(crate) fn initial_model(
-        &self,
-        workspace: &str,
-        provider: &str,
-        settings: &SettingsSnapshot,
-        model: String,
-        effort: String,
-    ) -> Result<InitialModel> {
-        let saved =
-            crate::storage::preferences::load_preference(&self.connection, workspace, provider)?;
-        let mut selection = InitialModel::inherit(model, effort, saved.as_ref());
-        if let Some(defaults) = settings.applicable_defaults(saved.as_ref()) {
-            selection.apply(defaults)?;
-        }
-        Ok(selection)
+        Ok(decode_settings(revision, global, workspace, session, provider)?.0)
     }
 
     /// Replace one complete layer atomically, rejecting stale revisions without effects.
@@ -1671,7 +1939,7 @@ impl SettingsStore {
         Ok(self
             .connection
             .query_row(
-                "SELECT payload FROM setting_layer WHERE scope=?1 AND identity=?2",
+                "SELECT payload FROM preferences.persistent_setting_layer WHERE scope=?1 AND identity=?2",
                 params![scope, identity],
                 |row| row.get(0),
             )

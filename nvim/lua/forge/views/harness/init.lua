@@ -419,6 +419,14 @@ function M.new_session(name, options)
     and valid_window(source_state.transcript_win) and valid_window(source_state.composer_win)
   local pending = not replace_current
     and session_navigation.begin_new(name, options and options.open_mode, options and options.reuse_empty_tab) or nil
+  local target_state = pending and pending.state or source_state
+  if pending then target_state.startup_trace = startup end
+  target_state.new_session_attempt = startup
+  local target_buffer, target_composer = target_state.transcript_buf, target_state.composer_buf
+  local target_tab, target_epoch = target_state.timeline_tab, target_state.runtime_epoch
+  local target_session_id = target_state.session and target_state.session.id
+  local generation = client.host_is_accepting() and client.host_get_generation() or nil
+  local requested = valid_window(target_state.transcript_win) and session_open.attachment(target_state.transcript_win) or nil
   -- `/new` focuses its new tab's composer, whose entry leaves Insert mode. `/clear` keeps the
   -- focused composer, so it leaves Insert mode here, when submitted; the host's later reply keeps
   -- whatever mode the user has entered since.
@@ -429,7 +437,24 @@ function M.new_session(name, options)
   client.session_create({
     source_session_id = source_session_id, workspace = expected, name = name, provider = selection and selection.provider,
     model = selection and selection.model, reasoning_effort = selection and selection.reasoning_effort,
+    attachment = requested,
   }, function(result, request_error)
+    local current_host = generation == nil or generation == client.host_get_generation()
+    local current_attempt = target_state.new_session_attempt == startup
+    if current_attempt then target_state.new_session_attempt = nil end
+    if not current_host or not current_attempt or target_state.transcript_buf ~= target_buffer
+      or target_state.composer_buf ~= target_composer or target_state.timeline_tab ~= target_tab
+      or target_state.runtime_epoch ~= target_epoch or (target_state.session and target_state.session.id) ~= target_session_id
+      or not target_buffer or not vim.api.nvim_buf_is_valid(target_buffer)
+      or not target_tab or not vim.api.nvim_tabpage_is_valid(target_tab) then
+      if current_host then session_open.release_attachment(result, requested) end
+      startup.finish("abandoned")
+      rejected("Harness destination changed before the new session was ready")
+      return
+    end
+    if not request_error and (not result or not session_open.bind_attachment(result, requested)) then
+      request_error = "Harness returned a document for a different opening"
+    end
     startup.mark("session.new.received", { session_id = result and result.session and result.session.id,
       success = request_error == nil })
     if request_error then
@@ -440,15 +465,8 @@ function M.new_session(name, options)
       rejected(request_error)
       return
     end
-    local target_state = pending and pending.state or source_state
-    local target_buffer = target_state.transcript_buf
-    if not target_buffer or not vim.api.nvim_buf_is_valid(target_buffer)
-      or not target_state.timeline_tab or not vim.api.nvim_tabpage_is_valid(target_state.timeline_tab) then
-      startup.finish("closed_before_ready")
-      rejected("Harness closed before the new session was ready")
-      return
-    end
     startup.mark("snapshot.apply.begin")
+    target_state.startup_trace = startup
     if pending then
       session_navigation.complete_pending(pending, result)
     elseif source_state.timeline_tab and vim.api.nvim_tabpage_is_valid(source_state.timeline_tab) then
@@ -457,20 +475,21 @@ function M.new_session(name, options)
       })
     end
     startup.mark("snapshot.apply.end")
-    startup.watch(target_state.transcript_buf)
     local initial_prompt = options and options.initial_prompt
     local opened_id = result and result.session and result.session.id
-    local presentation = target_state.presentation
-    if initial_prompt and opened_id and presentation
-      and target_state.session and target_state.session.id == opened_id then
-      presentation.when_rendered(function(rendered)
-        local current = rendered and target_state.presentation == presentation
+    if initial_prompt and opened_id and target_state.session and target_state.session.id == opened_id then
+      local presentation = target_state.presentation
+      local function submit(ready)
+        if ready and target_state.presentation == presentation
           and target_state.session and target_state.session.id == opened_id
           and target_state.timeline_tab and vim.api.nvim_tabpage_is_valid(target_state.timeline_tab)
-        if current and (not expected or session_navigation.same_workspace(target_state.session.workspace, expected))
+          and (not expected or session_navigation.same_workspace(target_state.session.workspace, expected))
           and controller.submit_initial_prompt(target_state, initial_prompt, completed) then return end
         rejected("Could not submit the prompt in the requested worktree")
-      end)
+      end
+      if result.attachment and result.attachment.input then submit(true)
+      elseif presentation then presentation.when_rendered(submit)
+      else submit(false) end
     elseif restore_draft or completed then
       rejected("Harness did not open the new session")
     end

@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::error::{Context, Result, ensure};
@@ -20,7 +23,7 @@ pub(crate) struct InputClaim {
     pub(crate) update: Option<InputUpdate>,
 }
 
-/// The durable queue predecessor and selected rows for an ownership transfer.
+/// The live queue predecessor and selected rows for an ownership transfer.
 pub(crate) struct SteeringTransfer<'queue> {
     pub(crate) removed: &'queue [(usize, InputMessage)],
     pub(crate) source_start: usize,
@@ -32,6 +35,7 @@ pub(crate) struct SessionInputQueue {
     workspace: std::path::PathBuf,
     state: Mutex<InputState>,
     journal: Option<Mutex<journal::InputJournal>>,
+    provisional: AtomicBool,
     /// Provider journal whose records an explicit discard of uncertain input retires.
     submissions: Option<Arc<crate::provider::submission::SubmissionStore>>,
     pub changed: Arc<tokio::sync::Notify>,
@@ -42,24 +46,29 @@ impl SessionInputQueue {
     pub(crate) fn open(
         root: &std::path::Path,
         session_id: &str,
+        inline_discussion: bool,
         submissions: &Arc<crate::provider::submission::SubmissionStore>,
         workspace: &std::path::Path,
     ) -> Result<Self> {
-        let journal = journal::InputJournal::open(root, session_id)?;
-        let snapshot = journal.restore_snapshot()?;
+        let journal = journal::InputJournal::open(root, session_id, inline_discussion)?;
+        let bytes = uuid::Uuid::new_v4();
+        let revision = (u64::from_le_bytes(bytes.as_bytes()[..8].try_into()?) >> 16) + 1;
+        let snapshot = InputSnapshot {
+            revision,
+            ..Default::default()
+        };
         let state = InputState {
-            submitted: snapshot
-                .messages
-                .iter()
-                .map(|message| message.id.clone())
-                .collect(),
+            submitted: Default::default(),
             snapshot,
             operation: HashMap::new(),
+            provisional_stops: HashMap::new(),
+            retired: false,
         };
         Ok(Self {
             workspace: workspace.to_owned(),
             state: Mutex::new(state),
             journal: Some(Mutex::new(journal)),
+            provisional: AtomicBool::new(false),
             submissions: Some(submissions.clone()),
             changed: Arc::default(),
         })
@@ -70,6 +79,150 @@ impl SessionInputQueue {
         &self.workspace
     }
 
+    /// Reserve an in-memory admission path before the session row exists.
+    pub(crate) fn begin_provisional(&self) {
+        self.provisional.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_provisional(&self) -> bool {
+        self.provisional.load(Ordering::Acquire)
+    }
+
+    /// Materialize the retained authored inputs after the session itself commits.
+    pub(crate) fn commit_provisional(&self, validate: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        if !self.is_provisional() {
+            return Ok(());
+        }
+        ensure!(!state.retired, "input recipient is offline");
+        let mut snapshot = state.snapshot.clone();
+        // Recover the original composer draft from the live operation, even if the
+        // user edited the queued copy while the provider opened.
+        for (request, outcome) in state.operation.values() {
+            if outcome.error.is_some() {
+                continue;
+            }
+            let operation: InputOperation = serde_json::from_str(request)?;
+            if let InputAction::Submit { message } = operation.action
+                && let Some(retained) = snapshot
+                    .messages
+                    .iter_mut()
+                    .find(|item| item.id == message.id)
+            {
+                *retained = retained.clone().with_authored_draft(Some(
+                    message.authored_draft().cloned().unwrap_or_else(|| {
+                        crate::attachment::PromptDraft {
+                            text: message.text.clone(),
+                            attachments: message.attachments.clone(),
+                        }
+                    }),
+                ));
+            }
+        }
+        if let Some(journal) = &self.journal {
+            let prompts = journal
+                .lock()
+                .map_err(|_| crate::error::HarnessError::Poisoned("input journal lock poisoned"))?
+                .save(
+                    &self.workspace,
+                    &snapshot,
+                    None,
+                    snapshot.messages.iter().map(|message| message.id.as_str()),
+                    &HashMap::new(),
+                )?;
+            let mut mutation = QueueMutation::new(&mut state.snapshot);
+            mutation.bind_authored(prompts);
+            mutation.commit();
+        }
+        validate()?;
+        self.provisional.store(false, Ordering::Release);
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Stop queued work while the recipient has never admitted a native turn.
+    /// Keep the receipt in this owner so an uncertain reply cannot stop a successor.
+    pub(crate) fn stop_provisional(
+        &self,
+        operation_id: &str,
+        request: &crate::exchange::command::CancelExchangeRequest,
+        admits: impl FnOnce() -> bool,
+    ) -> Result<Option<(bool, InputSnapshot)>> {
+        use crate::exchange::command::CancelledInputPolicy;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        if let Some((original, stopped)) = state.provisional_stops.get(operation_id) {
+            ensure!(original == request, "Stop operation identity was reused");
+            return Ok(Some((*stopped, state.snapshot.clone())));
+        }
+        if !self.is_provisional() {
+            return Ok(None);
+        }
+        ensure!(!state.retired, "input recipient is offline");
+        let admits = admits();
+        let restore = request.input == CancelledInputPolicy::RestoreIfUnconsumed;
+        let active = admits && !state.snapshot.suspended && !state.snapshot.messages.is_empty();
+        let mut stopped = false;
+        if admits {
+            let retracted = restore
+                && if let Some(index) = Self::unclaimed_submission(&state.snapshot) {
+                    self.retract_at(&mut state, index, Some(operation_id), true)?;
+                    true
+                } else {
+                    false
+                };
+            let mut mutation = QueueMutation::new(&mut state.snapshot);
+            let mut update = InputUpdate::default();
+            if restore {
+                Self::discard_queued_stop_inputs(&mut mutation, &mut update, retracted);
+            }
+            stopped = retracted || !update.removed.is_empty() || (!restore && active);
+            if stopped {
+                if retracted || !restore {
+                    mutation.set_suspended(true);
+                }
+                mutation.set_control(Some(operation_id.to_owned()));
+                mutation.advance(&mut update);
+                self.commit(mutation, None, None)?;
+            }
+        }
+        state
+            .provisional_stops
+            .insert(operation_id.to_owned(), (request.clone(), stopped));
+        let snapshot = state.snapshot.clone();
+        drop(state);
+        self.changed.notify_one();
+        Ok(Some((stopped, snapshot)))
+    }
+
+    /// Prevent new admission while the owner collects work it already admitted.
+    pub(crate) fn close_admission(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired = true;
+        self.changed.notify_one();
+    }
+
+    /// Discard unsent drafts after collecting the provider work this owner admitted.
+    pub(crate) fn retire(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.retired = true;
+        state.snapshot.messages.clear();
+        state.submitted.clear();
+        state.operation.clear();
+        state.provisional_stops.clear();
+        self.changed.notify_one();
+    }
+
     /// Commit the ordered state and its new admission evidence before releasing the queue lock.
     fn commit<'input>(
         &self,
@@ -77,7 +230,9 @@ impl SessionInputQueue {
         receipt: Option<(&str, &str, &InputUpdate)>,
         submitted: impl IntoIterator<Item = &'input str>,
     ) -> Result<()> {
-        if let Some(journal) = &self.journal {
+        if !self.is_provisional()
+            && let Some(journal) = &self.journal
+        {
             let prompts = journal
                 .lock()
                 .map_err(|_| crate::error::HarnessError::Poisoned("input journal lock poisoned"))?
@@ -207,6 +362,7 @@ impl SessionInputQueue {
             .state
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        ensure!(!state.retired, "input recipient is offline");
         let operation = request.input_operation(&state.snapshot);
         let serialized = serde_json::to_string(&operation)?;
         let revision = state.snapshot.revision;
@@ -225,14 +381,38 @@ impl SessionInputQueue {
 
     /// Apply one editing or retry operation against the current live queue.
     pub fn apply(&self, operation: InputOperation) -> Result<InputUpdate> {
+        let retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
+        self.apply_locked(operation, retained)
+    }
+
+    /// Admit before the session row commits. The queue lock also serializes this
+    /// with promotion, so a racing command can use the normal owner path instead.
+    pub(crate) fn apply_provisional(
+        &self,
+        operation: InputOperation,
+    ) -> Result<Option<InputUpdate>> {
+        let retained = self.state.lock().map_err(|_| {
+            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
+        })?;
+        if !self.is_provisional() {
+            return Ok(None);
+        }
+        self.apply_locked(operation, retained).map(Some)
+    }
+
+    fn apply_locked(
+        &self,
+        operation: InputOperation,
+        mut retained: std::sync::MutexGuard<'_, InputState>,
+    ) -> Result<InputUpdate> {
         ensure!(
             !operation.id.is_empty(),
             "input operation identity is required"
         );
         let request = serde_json::to_string(&operation)?;
-        let mut retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        ensure!(!retained.retired, "input recipient is offline");
         if let Some((original, receipt)) = retained.operation.get(&operation.id) {
             ensure!(original == &request, "input operation identity was reused");
             return Ok(receipt.replay(&retained.snapshot));
@@ -955,16 +1135,7 @@ impl SessionInputQueue {
         let mut retained = self.state.lock().map_err(|_| {
             crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
         })?;
-        if retained.snapshot.suspended {
-            return Ok(None);
-        }
-        let Some(index) = retained.snapshot.messages.iter().rposition(|message| {
-            matches!(message.purpose, InputPurpose::User)
-                && message.intent == InputIntent::Auto
-                && message.delivery() == InputDelivery::Queued
-                && message.reservation().is_none()
-                && message.submission_id().is_none()
-        }) else {
+        let Some(index) = Self::unclaimed_submission(&retained.snapshot) else {
             return Ok(None);
         };
         let update = self.retract_at(&mut retained, index, Some(operation_id), true)?;
@@ -973,12 +1144,22 @@ impl SessionInputQueue {
         Ok(Some(update))
     }
 
+    fn unclaimed_submission(snapshot: &InputSnapshot) -> Option<usize> {
+        if snapshot.suspended {
+            return None;
+        }
+        snapshot.messages.iter().rposition(|message| {
+            matches!(message.purpose, InputPurpose::User)
+                && message.intent == InputIntent::Auto
+                && message.delivery() == InputDelivery::Queued
+                && message.reservation().is_none()
+                && message.submission_id().is_none()
+        })
+    }
+
     /// Retire a retracted input while its original authority still matches.
     ///
-    /// Restoring a retracted prompt is the editor's work, and the editor can exit before it
-    /// hears of the retraction. The same commit that retires the input therefore keeps a user
-    /// prompt as an unsent entry, which an editor removes once its composer holds the text and
-    /// which a restart otherwise restores.
+    /// Keep an unsent user prompt in this editor's queue until its composer adopts the draft.
     pub(crate) fn retract(
         &self,
         id: &str,
@@ -1121,6 +1302,9 @@ impl SessionInputQueue {
             crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
         })?;
         let snapshot = &retained.snapshot;
+        if retained.retired || self.is_provisional() {
+            return Ok(None);
+        }
         let Some(index) = snapshot
             .messages
             .iter()
@@ -1335,6 +1519,8 @@ struct InputState {
     snapshot: InputSnapshot,
     submitted: std::collections::HashSet<String>,
     operation: HashMap<String, (String, InputUpdate)>,
+    provisional_stops: HashMap<String, (crate::exchange::command::CancelExchangeRequest, bool)>,
+    retired: bool,
 }
 
 #[cfg(test)]

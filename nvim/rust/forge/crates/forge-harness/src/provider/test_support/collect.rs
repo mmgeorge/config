@@ -34,7 +34,7 @@ impl ProviderTestSession {
         registration: forge_provider_api::registry::RegisteredProvider,
         directory: Arc<tempfile::TempDir>,
     ) -> crate::error::Result<Self> {
-        harness::storage::layout::prepare(directory.path())?;
+        let _history = harness::settings::SettingsStore::open(directory.path())?;
         let permission_store = Arc::new(std::sync::RwLock::new(
             harness::permissions::store::PermissionStore::load(
                 directory.path().join("permissions.json"),

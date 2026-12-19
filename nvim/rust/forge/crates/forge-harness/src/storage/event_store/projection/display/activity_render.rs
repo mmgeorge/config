@@ -5,7 +5,6 @@ use std::path::Path;
 use crate::error::{Context, Result};
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
-use forge_harness_storage::delegation::history::ParentReference;
 use rusqlite::Connection;
 
 use crate::buffer::projection::{
@@ -16,10 +15,7 @@ use crate::storage::event_store::activity::{
 };
 use crate::turn::ToolState;
 use forge_transcript::{
-    agent::{AgentModel, agent_reference_label},
-    compaction::compaction_heading_label,
-    identity::DisplayId,
-    transcript::TranscriptRenderer,
+    compaction::compaction_heading_label, identity::DisplayId, transcript::TranscriptRenderer,
 };
 
 use super::super::{Body, DocumentTextRole, retain_indexed_summary, retained_text};
@@ -111,44 +107,6 @@ pub(super) fn render(
             )
         }
     }
-}
-
-pub(super) fn render_agent_reference(
-    width: &WidthProfile,
-    exchange_id: &str,
-    reference: &ParentReference,
-    resumed: bool,
-) -> Result<ProjectedEntry> {
-    let name = if reference.name.is_empty() {
-        &reference.profile
-    } else {
-        &reference.name
-    };
-    let label = agent_reference_label(
-        name,
-        Some(AgentModel::Saved {
-            model: &reference.model_id,
-            tier: reference.service_tier,
-        }),
-        resumed,
-    );
-    let delegation = reference.display(exchange_id);
-    let id = BlockId(format!(
-        "{exchange_id}:saved-agent-reference:{}",
-        reference.row_id
-    ));
-    let renderer = TranscriptRenderer::new(width)?;
-    let mut block = activity_literal(&renderer, id.clone(), &label)?;
-    block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-    let mut entry = ProjectedEntry::retained_block(block, width, false)?;
-    retained_row_action(
-        &mut entry,
-        TranscriptAction::AgentExchange {
-            session_id: delegation.child_agent_id,
-            exchange_id: delegation.child_exchange_id,
-        },
-    );
-    Ok(entry)
 }
 
 /// Project a settled compaction at its saved standalone or Thought position.

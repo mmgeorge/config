@@ -247,7 +247,7 @@ pub fn admit_indexed_late_exchange_compaction(
     let native_started_at_ms = transaction
         .query_row(
             "SELECT turn.started_at_ms FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-             WHERE turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3",
+             WHERE turn.agent_id IS NULL AND turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3",
             params![row_id(turn.turn_id)?, row_id(turn.exchange_id)?, session_id],
             |row| row.get::<_, Option<i64>>(0),
         )
@@ -452,7 +452,7 @@ pub fn indexed_automatic_compaction_source(
                 SELECT id FROM exchange WHERE session_id = ?1 AND
                     history_disposition = 0 AND retracted_at_ms IS NULL
                 ORDER BY opened_at_ms DESC, id DESC LIMIT 1
-             ) AND turn.started_at_ms IS NOT NULL
+             ) AND turn.agent_id IS NULL AND turn.started_at_ms IS NOT NULL
              ORDER BY turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
             params![
                 session_id,
@@ -634,12 +634,6 @@ fn retain_exchange_observation(
         )?;
         CompactionPredecessor::DetachedOpening
     };
-    if updated.state == CompactionState::Running || updated.state == CompactionState::Completed {
-        connection.execute(
-            "UPDATE exchange_summary SET timeline_has_notices = 1 WHERE exchange_id = ?1",
-            [row_id(exchange_id)?],
-        )?;
-    }
     Ok(RetainedCompaction {
         exchange_id: exchange_id.to_owned(),
         node: ExchangeNode::observed_compaction(exchange_id, updated, now_ms),
@@ -700,7 +694,7 @@ fn saved_turn_restarted(
         return Ok(false);
     }
     Ok(connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM turn WHERE exchange_id = ?1 AND started_at_ms >= ?2)",
+        "SELECT EXISTS (SELECT 1 FROM turn WHERE exchange_id = ?1 AND agent_id IS NULL AND started_at_ms >= ?2)",
         params![row_id(exchange)?, started],
         |row| row.get(0),
     )?)
@@ -828,11 +822,13 @@ mod tests {
         let mut store = crate::tests::history_database()?;
         let session_id = "session";
         crate::tests::seed_session(&store, session_id)?;
-        store.execute(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-             VALUES (1, 'session', 1, 1, 0)",
-            [],
-        )?;
+        store.execute_batch(
+            "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'session', 1, 1, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1);
+             RELEASE fixture_exchange;",
+            )?;
         let scope = Scope {
             capture: |_| DisplayFacts {
                 context_tokens: None,
@@ -886,8 +882,11 @@ mod tests {
         let session = "session";
         crate::tests::seed_session(&store, session)?;
         store.execute_batch(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-             VALUES (1, 'session', 3, 1, 0);
+            "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'session', 3, 1, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1);
+             RELEASE fixture_exchange;
              INSERT INTO turn (id, exchange_id, state, provider, requested_at_ms, started_at_ms)
              VALUES (1, 1, 1, 'mock', 2, 3), (2, 1, 0, 'mock', 4, NULL);",
         )?;

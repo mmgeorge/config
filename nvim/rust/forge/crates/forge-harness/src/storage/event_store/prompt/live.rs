@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use crate::error::{Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId};
 
 use crate::attachment::PromptDraft;
@@ -56,27 +56,22 @@ impl SqliteStore {
             &record.request.input,
             scope.exchange_id.as_str(),
         )?;
-        let root = root.to_owned();
+        let writer = HistoryWriter::for_root(root)?;
+        let inbox = writer
+            .pending(&session_id)
+            .context("steering recipient is offline")?;
         tokio::task::spawn_blocking(move || {
-            HistoryWriter::for_root(&root)?.commit_scoped(
-                WriteScope::Session(session_id),
-                move |transaction| {
-                    let current = submission.record()?;
-                    forge_harness_storage::ensure!(
-                        current.attempt_id == attempt_id
-                            && current.delivery == SendAttemptState::Prepared
-                            && current.steering_target()
-                                == Some((&scope, AcceptedInputDelivery::Steering)),
-                        "steering claim lost its prepared attempt before commit"
-                    );
-                    pending_messages::admit_view_input(
-                        transaction,
-                        &message.recipient_session_id,
-                        &message.id,
-                    )?;
-                    transaction.ensure_pending(message)
-                },
-            )
+            writer.commit_scoped(WriteScope::Session(session_id), move |transaction| {
+                let current = submission.record()?;
+                forge_harness_storage::ensure!(
+                    current.attempt_id == attempt_id
+                        && current.delivery == SendAttemptState::Prepared
+                        && current.steering_target()
+                            == Some((&scope, AcceptedInputDelivery::Steering)),
+                    "steering claim lost its prepared attempt before commit"
+                );
+                transaction.ensure_pending_for(&inbox, message)
+            })
         })
         .await?
         .map_err(crate::HarnessError::from)

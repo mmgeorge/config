@@ -29,8 +29,10 @@ fn retain_completed_check_fixture(
         .event_check_write(&run, Some(&crate::codec::to_vec(&receipt)?))?
         .context("check fixture has no exchange owner")?;
     let writer = crate::storage::writer::HistoryWriter::for_root(data_root)?;
-    for message in pending {
-        writer.publish_pending(message);
+    if let Some(inbox) = writer.pending(run.owner.session_id()) {
+        for message in pending {
+            inbox.publish(message);
+        }
     }
     Ok(())
 }
@@ -534,17 +536,14 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
         recovered.turn[0].provider().scope.turn_id.as_str(),
         turn.to_string()
     );
-    assert_eq!(
-        recovered.turn[0].state(),
-        crate::turn::TurnState::Running
-    );
+    assert_eq!(recovered.turn[0].state(), crate::turn::TurnState::Running);
     reopened.finish_exchange_owner().await?;
     Ok(())
 }
 
 /// An unobserved steer acceptance cannot create a display row after owner loss.
 #[tokio::test]
-async fn owner_loss_keeps_a_steer_whose_acceptance_did_not_commit() -> Result<()> {
+async fn owner_loss_drops_a_steer_whose_acceptance_did_not_commit() -> Result<()> {
     let root = tempfile::tempdir()?;
     let controller = receipt_test_controller(root.path()).await?;
     let session = controller.broker.lock().await.snapshot()?.session;
@@ -576,11 +575,7 @@ async fn owner_loss_keeps_a_steer_whose_acceptance_did_not_commit() -> Result<()
             .load_exchange(&exchange.id)?
             .context("original steering exchange")?;
         assert!(retained.input_node(input.as_str()).is_none());
-        let history = crate::storage::test::raw_connection(&controller.data_root)?;
-        assert!(
-            crate::storage::pending_messages::load(&history, &session.id, input.as_str())?
-                .is_some()
-        );
+        assert!(controller.observer.pending.get(input.as_str()).is_none());
     }
     drop(submission);
     drop(controller);
@@ -601,16 +596,7 @@ async fn owner_loss_keeps_a_steer_whose_acceptance_did_not_commit() -> Result<()
         assert_eq!(turn.provider().scope, scope);
         assert_eq!(turn.state(), crate::turn::TurnState::Running);
         assert!(history[0].input_node(input.as_str()).is_none());
-        let queued = reopened
-            .observer
-            .pending
-            .get(input.as_str())
-            .context("saved steer on reopen")?;
-        let (prepared, source) = queued.decode()?.into_input_and_source()?;
-        assert_eq!(prepared.text(), "Owned receipt");
-        assert!(
-            matches!(source, crate::storage::pending_messages::PendingSource::Steering { exchange_id } if exchange_id == exchange.id)
-        );
+        assert!(reopened.observer.pending.get(input.as_str()).is_none());
         assert!(
             reopened
                 .coordinator
@@ -967,22 +953,8 @@ fn enqueue_check_result(
         session_id.to_owned(),
         &crate::provider::ProviderInput::kind(TurnKind::CheckResult { result }),
     )?;
-    let writer = crate::storage::writer::HistoryWriter::for_root(&controller.data_root)?;
-    writer.exclusive(|_| {
-        let mut connection = crate::storage::test::raw_connection(&controller.data_root)?;
-        let transaction = connection.transaction()?;
-        let already_queued = pending_messages::load_for_recipient(&transaction, session_id)?
-            .into_iter()
-            .any(|queued| queued.id == message.id);
-        if !already_queued {
-            pending_messages::enqueue(&transaction, &message)?;
-        }
-        transaction.commit()?;
-        if !already_queued {
-            writer.publish_pending(message);
-        }
-        Ok(())
-    })?
+    controller.observer.pending.publish(message);
+    Ok(())
 }
 
 /// Keep the exact pending result when the owner's Stop transaction rolls back.

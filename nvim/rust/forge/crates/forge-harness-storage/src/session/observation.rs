@@ -25,8 +25,24 @@ pub fn load(
         [id],
         |row| Ok((row.get::<_, Option<String>>(0)?, read_optional_id(row, 1)?)),
     )?;
+    resolve(
+        connection,
+        id,
+        lease_owner,
+        resume.as_deref(),
+        last_compaction_turn,
+    )
+}
+
+/// Resolve the latest completed checkpoint using resume metadata already read with the session.
+pub fn resolve(
+    connection: &Connection,
+    id: &str,
+    lease_owner: Option<String>,
+    resume: Option<&str>,
+    last_compaction_turn: Option<String>,
+) -> Result<SessionObservations> {
     let resume: Option<ResumeOverride> = resume
-        .as_deref()
         .map(serde_json::from_str)
         .transpose()
         .context("decode explicit session resume override")?;
@@ -34,7 +50,7 @@ pub fn load(
     let later: Option<Option<String>> = connection
         .query_row(
             "SELECT turn.provider_boundary_id FROM exchange JOIN turn ON turn.exchange_id = exchange.id
-             WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
+             WHERE exchange.session_id = ?1 AND turn.agent_id IS NULL AND exchange.history_disposition = 0
                AND exchange.retracted_at_ms IS NULL AND turn.finished_at_ms IS NOT NULL
                AND turn.id > ?2
              ORDER BY turn.id DESC LIMIT 1",
@@ -64,7 +80,7 @@ pub fn set_checkpoint(
     );
     let through_turn_id = connection.query_row(
         "SELECT coalesce(max(turn.id), 0) FROM exchange JOIN turn ON turn.exchange_id = exchange.id
-         WHERE exchange.session_id = ?1",
+         WHERE exchange.session_id = ?1 AND turn.agent_id IS NULL",
         [id],
         |row| row.get(0),
     )?;

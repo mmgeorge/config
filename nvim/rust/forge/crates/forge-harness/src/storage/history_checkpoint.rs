@@ -11,6 +11,7 @@ impl SqliteStore {
     /// Write the closing checkpoint and exchange through the caller's transaction.
     pub(super) fn write_indexed_foreground_close(
         connection: &Connection,
+        root: &std::path::Path,
         objects: &super::objects::ObjectStore,
         exchange: &Exchange,
         checkpoint: Option<&ForegroundCloseCheckpoint<'_>>,
@@ -30,7 +31,7 @@ impl SqliteStore {
         {
             return Ok(());
         }
-        Self::write_event_exchange_close(connection, exchange)
+        Self::write_event_exchange_close(connection, root, exchange)
     }
 
     /// Commit the closing workspace boundary and exchange in one transaction.
@@ -51,6 +52,7 @@ impl SqliteStore {
                 |transaction| {
                     Self::write_indexed_foreground_close(
                         transaction,
+                        &self.data_root,
                         &self.objects,
                         exchange,
                         Some(&ForegroundCloseCheckpoint {
@@ -109,7 +111,7 @@ mod tests {
         let after_id = store.checkpoint_identity(&after)?;
         exchange.checkpoint_after = Some(after_id.clone());
         store.connection().execute_batch(
-            "CREATE TRIGGER reject_summary BEFORE INSERT ON exchange_summary
+            "CREATE TRIGGER reject_summary BEFORE UPDATE ON exchange_summary
              BEGIN SELECT RAISE(ABORT, 'summary refused'); END;",
         )?;
         let error = exchange

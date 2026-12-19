@@ -73,6 +73,13 @@ M.empty_diff_rows = {}
 ---@field runtime_epoch? string Host session owner that produced the current view.
 ---@field publication_cursor? integer Last received publication page durably confirmed by the owner.
 ---@field presentation? HarnessPresentation
+---@field startup_attachment? table
+---@field input_baseline? ForgeInputSnapshot
+---@field startup_publication? {epoch: string, sequence: integer}
+---@field attachment_request_id? string
+---@field new_session_attempt? ForgeHarnessStartupTrace
+---@field execution_ready? boolean
+---@field startup_failure? string
 ---@field client table?
 ---@field ready boolean
 ---@field unsubscribe? fun()

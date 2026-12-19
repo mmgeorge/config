@@ -44,7 +44,7 @@ pub fn presentation_id(connection: &Connection, owner: TurnOwner<'_>) -> Result<
     let ordinal: Option<i64> = connection
         .query_row(
             "SELECT (SELECT count(*) FROM turn AS admitted
-                 WHERE admitted.exchange_id = turn.exchange_id
+                 WHERE admitted.exchange_id = turn.exchange_id AND admitted.agent_id IS turn.agent_id
                    AND admitted.id <= turn.id AND admitted.started_at_ms IS NOT NULL)
          FROM turn JOIN exchange ON exchange.id = turn.exchange_id
          WHERE turn.exchange_id = ?1 AND turn.id = ?2 AND exchange.session_id = ?3

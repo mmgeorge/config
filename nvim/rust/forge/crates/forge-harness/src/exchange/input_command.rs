@@ -28,53 +28,68 @@ impl InputCommandRun {
                 unreachable!("input stages only own input commands")
             }
         };
-        let stage = match input {
-            InputCommand::Submit(input)
-                if !input.attachments.is_empty()
-                    || input
-                        .authored
-                        .as_ref()
-                        .is_some_and(|draft| !draft.attachments.is_empty()) =>
-            {
-                let mut drafts = vec![input.attachments.clone()];
-                if let Some(authored) = &input.authored
-                    && authored.attachments != input.attachments
-                {
-                    drafts.push(authored.attachments.clone());
-                }
-                prepare_attachments(services.input.workspace().to_owned(), drafts)
-            }
-            InputCommand::CommitEdit(edits)
-                if edits.edits.iter().any(|edit| !edit.attachments.is_empty()) =>
-            {
-                prepare_attachments(
-                    services.input.workspace().to_owned(),
-                    edits
-                        .edits
-                        .iter()
-                        .map(|edit| edit.attachments.clone())
-                        .collect(),
-                )
-            }
-            InputCommand::Retry(_)
-            | InputCommand::Submit(_)
-            | InputCommand::Compact(_)
-            | InputCommand::ResumeDelivery
-            | InputCommand::BeginEdit(_)
-            | InputCommand::CommitEdit(_)
-            | InputCommand::CancelEdit(_)
-            | InputCommand::ReleaseInput(_)
-            | InputCommand::Remove(_) => InputStage::Ready(Ok(PreparedInput::default())),
-        };
+        let stage = prepare_input(input, services.input.workspace());
         Self { command, stage }
     }
 
     /// Await preparation while the owner continues reading commands and provider facts.
     pub(super) async fn next(&mut self) -> Result<PreparedInput, CommandFailure> {
-        let result = match &mut self.stage {
+        self.stage.next().await
+    }
+}
+
+fn prepare_input(input: &InputCommand, workspace: &std::path::Path) -> InputStage {
+    match input {
+        InputCommand::Submit(input)
+            if !input.attachments.is_empty()
+                || input
+                    .authored
+                    .as_ref()
+                    .is_some_and(|draft| !draft.attachments.is_empty()) =>
+        {
+            let mut drafts = vec![input.attachments.clone()];
+            if let Some(authored) = &input.authored
+                && authored.attachments != input.attachments
+            {
+                drafts.push(authored.attachments.clone());
+            }
+            prepare_attachments(workspace.to_owned(), drafts)
+        }
+        InputCommand::CommitEdit(edits)
+            if edits.edits.iter().any(|edit| !edit.attachments.is_empty()) =>
+        {
+            prepare_attachments(
+                workspace.to_owned(),
+                edits
+                    .edits
+                    .iter()
+                    .map(|edit| edit.attachments.clone())
+                    .collect(),
+            )
+        }
+        InputCommand::Retry(_)
+        | InputCommand::Submit(_)
+        | InputCommand::Compact(_)
+        | InputCommand::ResumeDelivery
+        | InputCommand::BeginEdit(_)
+        | InputCommand::CommitEdit(_)
+        | InputCommand::CancelEdit(_)
+        | InputCommand::ReleaseInput(_)
+        | InputCommand::Remove(_) => InputStage::Ready(Ok(PreparedInput::default())),
+    }
+}
+
+enum InputStage {
+    Ready(Result<PreparedInput, CommandFailure>),
+    Waiting(tokio::task::JoinHandle<Result<PreparedInput, CommandFailure>>),
+    Consumed,
+}
+
+impl InputStage {
+    async fn next(&mut self) -> Result<PreparedInput, CommandFailure> {
+        let result = match self {
             InputStage::Ready(_) => {
-                let InputStage::Ready(result) =
-                    std::mem::replace(&mut self.stage, InputStage::Consumed)
+                let InputStage::Ready(result) = std::mem::replace(self, InputStage::Consumed)
                 else {
                     unreachable!("ready input stage was selected synchronously")
                 };
@@ -91,15 +106,9 @@ impl InputCommandRun {
             }),
             InputStage::Consumed => std::future::pending().await,
         };
-        self.stage = InputStage::Consumed;
+        *self = InputStage::Consumed;
         result
     }
-}
-
-enum InputStage {
-    Ready(Result<PreparedInput, CommandFailure>),
-    Waiting(tokio::task::JoinHandle<Result<PreparedInput, CommandFailure>>),
-    Consumed,
 }
 
 /// Carry preparation evidence without giving a worker input/exchange mutation authority.
@@ -118,6 +127,59 @@ impl PreparedInput {
             attachments.retain(|path| !self.unavailable.contains(path));
         }
     }
+
+    fn apply_to(&self, request: &mut super::command::CommandRequest) {
+        match &mut request.command {
+            Command::Input(InputCommand::Submit(input)) => {
+                self.retain_available(&mut input.attachments);
+                if let Some(authored) = &mut input.authored {
+                    self.retain_available(&mut authored.attachments);
+                }
+            }
+            Command::Input(InputCommand::CommitEdit(edit)) => {
+                for draft in &mut edit.edits {
+                    self.retain_available(&mut draft.attachments);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Prepare the same validated input before a provisional session has a command journal.
+pub(crate) async fn prepare_provisional_input(
+    request: &super::command::CommandRequest,
+    workspace: &std::path::Path,
+    session: &str,
+) -> crate::error::Result<(
+    super::command::CommandRequest,
+    Vec<forge_protocol::message::SessionEvent>,
+)> {
+    let Command::Input(input) = &request.command else {
+        unreachable!("provisional input accepts input commands");
+    };
+    let prepared = prepare_input(input, workspace)
+        .next()
+        .await
+        .map_err(|error| crate::error::HarnessError::Rejected(error.to_string()))?;
+    let mut request = request.clone();
+    prepared.apply_to(&mut request);
+    let events = prepared
+        .warnings
+        .iter()
+        .map(|warning| {
+            Ok(forge_protocol::message::SessionEvent::new(
+                session.to_owned(),
+                forge_protocol::contract::SessionEventName::ProviderEvent,
+                super::notification::ProviderDiagnostic {
+                    code: None,
+                    text: warning,
+                    data: Some(super::notification::Severity::Warning),
+                },
+            )?)
+        })
+        .collect::<crate::error::Result<Vec<_>>>()?;
+    Ok((request, events))
 }
 
 /// Validate the retained attachment sources without applying input or lifecycle changes.
@@ -162,20 +224,7 @@ pub(super) fn apply_input(
         .snapshot()
         .map_err(InputCommandFailure::Domain)?;
     let mut request = run.command.record.request.clone();
-    match &mut request.command {
-        Command::Input(InputCommand::Submit(input)) => {
-            prepared.retain_available(&mut input.attachments);
-            if let Some(authored) = &mut input.authored {
-                prepared.retain_available(&mut authored.attachments);
-            }
-        }
-        Command::Input(InputCommand::CommitEdit(edit)) => {
-            for draft in &mut edit.edits {
-                prepared.retain_available(&mut draft.attachments);
-            }
-        }
-        _ => {}
-    }
+    prepared.apply_to(&mut request);
     let mut operation = request.input_operation(&policy);
     let target = match &run.command.record.request.command {
         Command::Input(InputCommand::Submit(input)) => Some(&input.target),

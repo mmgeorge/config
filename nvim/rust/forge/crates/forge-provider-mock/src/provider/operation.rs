@@ -149,6 +149,7 @@ pub(super) struct MockOperations {
     pub(super) thread_open: Store<SessionRequestIdentity, OpenedSession>,
     pub(super) thread_configure: Store<(BindingId, SessionConfiguration), ConfiguredSession>,
     pub(super) thread_fork: Store<SessionForkRequest, ProviderForkResult>,
+    pub(super) thread_fork_open: Store<(ForkSource, SessionRequestIdentity), ForkOutcome>,
     pub(super) thread_compact:
         Store<(BindingId, CompactionRequest), forge_provider_api::CompactionResult>,
     pub(super) thread_close: Store<BindingId, ()>,
@@ -173,6 +174,7 @@ impl MockOperations {
             thread_open: Store::registered(identities.clone()),
             thread_configure: Store::registered(identities.clone()),
             thread_fork: Store::registered(identities.clone()),
+            thread_fork_open: Store::registered(identities.clone()),
             thread_compact: Store::registered(identities.clone()),
             thread_close: Store::registered(identities.clone()),
             cancel: Store::registered(identities.clone()),
@@ -203,6 +205,9 @@ impl MockOperations {
             failures.push(error);
         }
         if let Err(error) = self.thread_fork.join_all_except(excluded).await {
+            failures.push(error);
+        }
+        if let Err(error) = self.thread_fork_open.join_all_except(excluded).await {
             failures.push(error);
         }
         if let Err(error) = self.thread_compact.join_all_except(excluded).await {

@@ -65,9 +65,18 @@ pub struct ProviderFeature {
     pub configure: Option<fn(&mut Vec<String>, &str, bool)>,
 }
 
-/// Construct an adapter after the host resolves a launch, runtime root and generation mode.
+/// Describe the adapter's verified process isolation before acquisition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderAllocation {
+    /// Allocate a native owner exclusively for the operation or conversation.
+    Dedicated,
+    /// Share a native owner across compatible launches with independently collectable bindings.
+    Shared,
+}
+
+/// Construct a lazy adapter for the selected allocation without starting native work.
 pub type ProviderFactory =
-    fn(ProviderLaunch, PathBuf, bool) -> Result<ProviderInstance, ProviderError>;
+    fn(ProviderLaunch, PathBuf, ProviderAllocation) -> Result<ProviderInstance, ProviderError>;
 
 /// Static adapter declaration. Reading metadata never opens a native connection.
 pub struct ProviderDefinition {
@@ -93,7 +102,9 @@ pub struct ProviderDefinition {
     pub native_sources: fn(&Path, Option<&Path>) -> NativeSources,
     /// Explain any unsupported MCP launch settings.
     pub mcp_launch_incompatibility: fn(&McpLaunch) -> Option<&'static str>,
-    /// Construct the adapter for an ordinary or generation-only owner.
+    /// Declare whether sibling bindings can survive failure and forced collection independently.
+    pub allocation: ProviderAllocation,
+    /// Construct the adapter without establishing a live transport.
     pub create: ProviderFactory,
 }
 

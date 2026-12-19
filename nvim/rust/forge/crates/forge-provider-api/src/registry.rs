@@ -1,13 +1,14 @@
 //! Resolve immutable adapter definitions supplied by the host.
 use crate::{
-    ProviderDescriptor, ProviderId,
+    OperationContext, ProviderDescriptor, ProviderError, ProviderFailureKind, ProviderId,
+    ProviderLaunch, ProviderOperation,
     discovery::NativeSources,
-    registration::{ProviderDefinition, ProviderFeature, ProviderRegistration},
+    registration::{ProviderAllocation, ProviderDefinition, ProviderFeature, ProviderRegistration},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 use thiserror::Error;
 
@@ -68,7 +69,7 @@ pub struct ProviderCatalog {
 pub enum ProviderPurpose {
     /// A session's primary adapter.
     Session,
-    /// An isolated generation runtime.
+    /// A generation request with its own temporary history binding.
     Generation,
     /// An adapter opened solely for settings discovery.
     Discovery,
@@ -87,6 +88,295 @@ type Constructor = dyn Fn(
 pub struct ProviderSource {
     catalog: ProviderCatalog,
     constructor: Option<Arc<Constructor>>,
+}
+
+/// Own lazily acquired adapter generations for a single host.
+///
+/// A catalog may be shared globally. A registry belongs to the host that drains its
+/// bindings before calling shutdown. Clone it to give consumers that same owner.
+#[derive(Clone)]
+pub struct ProviderInstanceRegistry {
+    source: ProviderSource,
+    state: Arc<Mutex<Instances>>,
+    shutdown: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Retain the adapter until its caller collects every binding it established.
+#[derive(Clone)]
+pub struct ProviderLease {
+    registered: RegisteredProvider,
+    instance: Arc<Instance>,
+    shared: bool,
+}
+
+#[derive(Default)]
+struct Instances {
+    closed: bool,
+    shared: HashMap<LaunchKey, Arc<Instance>>,
+    dedicated: Vec<Arc<Instance>>,
+    retired: Vec<Arc<Instance>>,
+}
+
+#[derive(Default)]
+struct Instance {
+    started: OnceLock<Result<RegisteredProvider, ProviderError>>,
+    collected: std::sync::atomic::AtomicBool,
+}
+
+// Keep launch arguments out of logs. Roots distinguish process-wide workspace configuration.
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct LaunchKey {
+    provider: ProviderId,
+    command: Vec<String>,
+    runtime_root: PathBuf,
+    workspace: PathBuf,
+}
+
+impl ProviderLease {
+    /// Get metadata and fixture controls for the acquired generation.
+    pub fn registered(&self) -> &RegisteredProvider {
+        &self.registered
+    }
+
+    /// Get the adapter while keeping its instance registered with the owning host.
+    pub fn adapter(&self) -> &Arc<dyn crate::provider::Provider> {
+        self.registered.adapter()
+    }
+
+    /// Whether the host registry owns final shutdown of this adapter.
+    pub fn shared(&self) -> bool {
+        self.shared
+    }
+
+    /// Whether this exact instance still admits new work.
+    pub fn healthy(&self) -> bool {
+        !self
+            .instance
+            .collected
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.registered.adapter().instance_healthy()
+    }
+
+    /// Record successful shutdown of a dedicated instance by its exclusive owner.
+    pub fn confirm_dedicated_collection(&self) {
+        if !self.shared {
+            self.instance
+                .collected
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl ProviderInstanceRegistry {
+    /// Create a host registry without starting any adapters.
+    pub fn new(source: ProviderSource) -> Self {
+        Self {
+            source,
+            state: Arc::new(Mutex::new(Instances::default())),
+            shutdown: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Read adapter declarations without acquiring native state.
+    pub fn catalog(&self) -> ProviderCatalog {
+        self.source.catalog()
+    }
+
+    /// Report the allocation that compatible interactive requests use for this provider.
+    pub fn shares_sessions(&self, provider: &ProviderId) -> bool {
+        self.source
+            .catalog()
+            .lookup(provider.as_str())
+            .is_some_and(|definition| definition.allocation == ProviderAllocation::Shared)
+    }
+
+    /// Lease a compatible shared owner or create a dedicated owner.
+    ///
+    /// The caller supplies resolved launch arguments and canonical host roots. An adapter
+    /// with unverified isolation uses dedicated allocation. A constructor failure evicts
+    /// that exact generation so a later acquisition can retry.
+    pub fn acquire(
+        &self,
+        launch: ProviderLaunch,
+        runtime_root: PathBuf,
+        workspace: &Path,
+        purpose: ProviderPurpose,
+    ) -> Result<ProviderLease, ProviderError> {
+        let definition = self
+            .source
+            .catalog
+            .lookup(launch.kind.as_str())
+            .ok_or_else(|| {
+                ProviderError::failure(
+                    ProviderOperation::ThreadOpen,
+                    ProviderFailureKind::Initialization,
+                )
+            })?;
+        let key = (definition.allocation == ProviderAllocation::Shared).then(|| LaunchKey {
+            provider: launch.kind.clone(),
+            command: launch.command.clone(),
+            runtime_root: runtime_root.clone(),
+            workspace: workspace.to_owned(),
+        });
+        let instance = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(registry_closed());
+            }
+            if let Some(key) = &key {
+                if state
+                    .shared
+                    .get(key)
+                    .and_then(|instance| instance.started.get())
+                    .is_some_and(|started| {
+                        started
+                            .as_ref()
+                            .is_ok_and(|registered| !registered.adapter().instance_healthy())
+                    })
+                    && let Some(retired) = state.shared.remove(key)
+                {
+                    // Existing leases keep their exact instance and callback identities. The
+                    // registry retains any unfinished native collection until shutdown.
+                    state.retired.push(retired);
+                }
+                state.shared.entry(key.clone()).or_default().clone()
+            } else {
+                let instance = Arc::new(Instance::default());
+                state.dedicated.retain(|retained| {
+                    !retained
+                        .collected
+                        .load(std::sync::atomic::Ordering::Acquire)
+                });
+                state.dedicated.push(instance.clone());
+                instance
+            }
+        };
+
+        // Local construction may fail or block. Waiters on other keys remain independent.
+        let start = instance
+            .started
+            .get_or_init(|| self.source.create(launch, runtime_root, purpose));
+        let registered = start
+            .as_ref()
+            .map_err(|error| {
+                if let Some(key) = &key {
+                    let mut state = self.state.lock().unwrap();
+                    if state
+                        .shared
+                        .get(key)
+                        .is_some_and(|retained| Arc::ptr_eq(retained, &instance))
+                    {
+                        state.shared.remove(key);
+                    }
+                } else {
+                    instance
+                        .collected
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                error.clone()
+            })?
+            .clone();
+        if self.state.lock().unwrap().closed {
+            return Err(registry_closed());
+        }
+        Ok(ProviderLease {
+            registered,
+            instance,
+            shared: key.is_some(),
+        })
+    }
+
+    /// Reject acquisitions and collect open instance generations after the host drains bindings.
+    ///
+    /// Keep a successful generation collected across later calls. A caller that drops an
+    /// observation future can reuse its context to observe the retained native shutdown.
+    pub async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {
+        let _shutdown = self.shutdown.lock().await;
+        let instances = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state
+                .shared
+                .values()
+                .cloned()
+                .chain(state.dedicated.iter().cloned())
+                .chain(state.retired.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        let mut failures = Vec::new();
+        for instance in instances {
+            // An unstarted reservation loses to shutdown.
+            let Ok(registered) = instance.started.get_or_init(|| Err(registry_closed())) else {
+                instance
+                    .collected
+                    .store(true, std::sync::atomic::Ordering::Release);
+                continue;
+            };
+            if instance
+                .collected
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                continue;
+            }
+            match registered.adapter().shutdown(context.clone()).await {
+                Ok(()) => instance
+                    .collected
+                    .store(true, std::sync::atomic::Ordering::Release),
+                Err(error) => failures.push(error),
+            }
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            state.shared.retain(|_, instance| {
+                !instance
+                    .collected
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            state.dedicated.retain(|instance| {
+                !instance
+                    .collected
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+            state.retired.retain(|instance| {
+                !instance
+                    .collected
+                    .load(std::sync::atomic::Ordering::Acquire)
+            });
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let mut failures = failures.into_iter();
+        let primary = failures.next().expect("at least one shutdown failed");
+        let secondary: Vec<_> = failures.collect();
+        if secondary.is_empty() {
+            Err(primary)
+        } else {
+            Err(ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary,
+            })
+        }
+    }
+}
+
+impl From<ProviderSource> for ProviderInstanceRegistry {
+    fn from(source: ProviderSource) -> Self {
+        Self::new(source)
+    }
+}
+
+impl From<ProviderCatalog> for ProviderInstanceRegistry {
+    fn from(catalog: ProviderCatalog) -> Self {
+        Self::new(catalog.into())
+    }
+}
+
+fn registry_closed() -> ProviderError {
+    ProviderError::failure(
+        ProviderOperation::ThreadOpen,
+        ProviderFailureKind::BindingClosed,
+    )
 }
 
 impl From<ProviderCatalog> for ProviderSource {
@@ -171,15 +461,6 @@ impl ProviderCatalog {
         self.create_provider(launch, runtime_root, ProviderPurpose::Session, None)
     }
 
-    /// Build a dedicated owner that may share a CLI across temporary conversations.
-    pub fn create_for_generation(
-        self,
-        launch: crate::ProviderLaunch,
-        runtime_root: PathBuf,
-    ) -> Result<RegisteredProvider, crate::ProviderError> {
-        self.create_provider(launch, runtime_root, ProviderPurpose::Generation, None)
-    }
-
     fn create_provider(
         self,
         launch: crate::ProviderLaunch,
@@ -195,7 +476,7 @@ impl ProviderCatalog {
         })?;
         let instance = match constructor {
             Some(create) => create(launch, runtime_root, purpose)?,
-            None => (entry.create)(launch, runtime_root, purpose == ProviderPurpose::Generation)?,
+            None => (entry.create)(launch, runtime_root, entry.allocation)?,
         };
         Ok(RegisteredProvider::new(
             entry.registration().descriptor(),

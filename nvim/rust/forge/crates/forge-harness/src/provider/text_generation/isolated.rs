@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 type Collection = Shared<BoxFuture<'static, Result<(), ProviderError>>>;
 
@@ -43,7 +43,6 @@ pub(crate) struct TextGenerationJobs {
 pub(crate) struct PreparedGeneration {
     input: Option<oneshot::Sender<GenerationInput>>,
     result: Option<oneshot::Receiver<Result<String, ProviderError>>>,
-    ready: watch::Receiver<bool>,
     cancellation: api::OperationCancellationSource,
 }
 
@@ -53,16 +52,6 @@ struct GenerationInput {
 }
 
 impl PreparedGeneration {
-    /// Check whether this worker is still available for a draft.
-    pub(crate) fn available(&self) -> bool {
-        self.input.as_ref().is_some_and(|input| !input.is_closed())
-    }
-
-    /// Observe native open and validation independently of draft delivery.
-    pub(crate) fn readiness(&self) -> watch::Receiver<bool> {
-        self.ready.clone()
-    }
-
     /// Transfer the sole input and await its result.
     pub(crate) async fn submit(
         mut self,
@@ -145,7 +134,6 @@ impl TextGenerationJobs {
     ) -> Result<PreparedGeneration, ProviderError> {
         let (send, result) = oneshot::channel();
         let (input, turn) = oneshot::channel();
-        let (ready, readiness) = watch::channel(false);
         let (cancellation, observer) = api::OperationCancellation::channel();
         let mut state = self
             .state
@@ -169,7 +157,7 @@ impl TextGenerationJobs {
                 request,
                 observer,
                 &mut operations,
-                (turn, ready),
+                turn,
                 |text| {
                     if early_delivery && let Some(send) = send.take() {
                         let _ = send.send(Ok(text.to_owned()));
@@ -196,7 +184,6 @@ impl TextGenerationJobs {
         Ok(PreparedGeneration {
             input: Some(input),
             result: Some(result),
-            ready: readiness,
             cancellation,
         })
     }
@@ -377,7 +364,7 @@ async fn generate(
     request: api::TextGenerationRequest,
     cancellation: api::OperationCancellation,
     operations: &mut api::provider::TemporaryGenerationOperations,
-    turn: (oneshot::Receiver<GenerationInput>, watch::Sender<bool>),
+    input: oneshot::Receiver<GenerationInput>,
     deliver: impl FnOnce(&str) + Send,
 ) -> Result<String, ProviderError> {
     if cancellation.is_cancelled() {
@@ -462,8 +449,6 @@ async fn generate(
             model,
         )
         .await?;
-        let (input, ready) = turn;
-        ready.send_replace(true);
         let input = wait_for_input(input, &cancellation, &binding, &mut events).await?;
         let submit_operation = OperationControl::fresh(ProviderOperation::TurnStart)?;
         operations.submit = Some(submit_operation.context().id().clone());
@@ -666,11 +651,9 @@ async fn resolve_model(
         ),
     )
     .await?;
-    let selected = api::ProviderModel::resolve_model(
-        &models,
-        requested.model.as_deref().unwrap_or("default"),
-    )
-    .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
+    let selected =
+        api::ProviderModel::resolve_model(&models, requested.model.as_deref().unwrap_or("default"))
+            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
     requested
         .service_tier
         .validate_model(selected)
@@ -680,10 +663,11 @@ async fn resolve_model(
             )
         })?;
     let reasoning = match requested.reasoning {
-        api::ReasoningSelection::Default => selected.default_effort().map_or(
-            api::ReasoningSelection::Default,
-            |level| api::ReasoningSelection::Level(level.to_owned()),
-        ),
+        api::ReasoningSelection::Default => selected
+            .default_effort()
+            .map_or(api::ReasoningSelection::Default, |level| {
+                api::ReasoningSelection::Level(level.to_owned())
+            }),
         api::ReasoningSelection::Lowest => api::generation::lowest_effort(selected)?.map_or(
             api::ReasoningSelection::Default,
             api::ReasoningSelection::Level,

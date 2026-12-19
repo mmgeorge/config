@@ -15,7 +15,8 @@ use crate::storage::SqliteStore;
 pub(crate) use display::render_resident_compaction;
 use forge_transcript::transcript::TranscriptRenderer;
 
-use super::fork_lineage;
+use super::{activity, fork_lineage};
+use forge_harness_storage::activity::{DisplayKind, DisplayOrder};
 use forge_harness_storage::projection::{self as persisted, Body};
 
 pub(super) mod display;
@@ -30,6 +31,8 @@ pub(crate) struct DocumentPage {
     #[cfg(test)]
     pub(crate) next: Option<usize>,
     pub(crate) history_root: std::path::PathBuf,
+    /// Exclusive stable position for fetching the next older window.
+    pub(crate) before: Option<DisplayOrder>,
 }
 
 /// Byte window for an explicitly expanded indexed transcript block.
@@ -39,6 +42,7 @@ pub(crate) struct DocumentBodyPage {
 }
 
 /// A visible authored body selected in the page's lineage snapshot.
+#[derive(Clone)]
 pub(crate) struct DocumentTextBody {
     stream_id: String,
     byte_end: usize,
@@ -173,10 +177,8 @@ impl SqliteStore {
         width: &WidthProfile,
         heading_display: HeadingDisplay,
     ) -> Result<Option<DocumentPage>> {
-        self.read_snapshot(|| {
-            self.collapsed_document(session_id, width, heading_display)
-                .map(Some)
-        })
+        self.collapsed_document(session_id, width, heading_display, false)
+            .map(Some)
     }
 
     /// Project a standalone compaction under the same identity as in the collapsed transcript.
@@ -359,12 +361,187 @@ impl SqliteStore {
         session_id: &str,
         width: &WidthProfile,
         heading_display: HeadingDisplay,
+        known_root: bool,
     ) -> Result<DocumentPage> {
-        let inherited_ids = fork_lineage::inherited_exchange_ids(&self.connection, session_id)?;
+        self.collapsed_document_window(session_id, width, heading_display, known_root, None, None)
+    }
+
+    /// Read a merged page with separately bounded exchange, standalone notice, and compaction streams.
+    pub(crate) fn collapsed_document_window(
+        &self,
+        session_id: &str,
+        width: &WidthProfile,
+        heading_display: HeadingDisplay,
+        known_root: bool,
+        before: Option<DisplayOrder>,
+        limit: Option<usize>,
+    ) -> Result<DocumentPage> {
+        self.collapsed_document_window_with_lineage(
+            session_id,
+            width,
+            heading_display,
+            known_root,
+            before,
+            limit,
+            None,
+        )
+    }
+
+    /// Resolve a provisional fork against its selected parent pin before its session row exists.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "same page cursor and display contract with a provisional lineage"
+    )]
+    pub(crate) fn collapsed_document_window_with_lineage(
+        &self,
+        session_id: &str,
+        width: &WidthProfile,
+        heading_display: HeadingDisplay,
+        known_root: bool,
+        before: Option<DisplayOrder>,
+        limit: Option<usize>,
+        lineage: Option<&fork_lineage::PreparedLineage>,
+    ) -> Result<DocumentPage> {
+        let (mut records, mut notices, mut compactions) = self.read_snapshot(|| {
+            let inherited_ids = if let Some(lineage) = lineage {
+                lineage.exchange_window(
+                    &self.connection,
+                    before,
+                    limit.map(|limit| limit.saturating_add(1)),
+                )?
+            } else if known_root {
+                Vec::new()
+            } else if let Some(limit) = limit {
+                fork_lineage::inherited_exchange_window(
+                    &self.connection,
+                    session_id,
+                    before,
+                    limit.saturating_add(1),
+                )?
+            } else {
+                fork_lineage::inherited_exchange_ids(&self.connection, session_id)?
+            };
+            let (records, notices, compactions) = if let Some(limit) = limit {
+                let sample = limit.saturating_add(1);
+                let started = std::time::Instant::now();
+                let records = persisted::exchange::collapsed_exchange_window(
+                    &self.connection,
+                    session_id,
+                    &inherited_ids,
+                    crate::buffer::sections::PAGE_BYTES,
+                    before,
+                    Some(sample),
+                )?;
+                tracing::info!(
+                    event_name = "startup.sql",
+                    session_id,
+                    phase = "T1",
+                    duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    rows = records.len()
+                );
+                let ids = records
+                    .iter()
+                    .map(|exchange| exchange.id)
+                    .collect::<Vec<_>>();
+                let started = std::time::Instant::now();
+                let notices = forge_harness_storage::notice::current_timeline_window(
+                    &self.connection,
+                    session_id,
+                    &ids,
+                    before,
+                    sample,
+                )?;
+                tracing::info!(
+                    event_name = "startup.sql",
+                    session_id,
+                    phase = "T2",
+                    duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    rows = notices.len()
+                );
+                let started = std::time::Instant::now();
+                let compactions = activity::standalone_compaction_window(
+                    &self.connection,
+                    session_id,
+                    before,
+                    sample,
+                )?;
+                tracing::info!(
+                    event_name = "startup.sql",
+                    session_id,
+                    phase = "T3",
+                    duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    rows = compactions.len()
+                );
+                (records, notices, compactions)
+            } else {
+                let (records, notices) =
+                    display::read_collapsed(&self.connection, session_id, &inherited_ids)?;
+                let started = std::time::Instant::now();
+                let compactions = activity::standalone_compactions(&self.connection, session_id)?;
+                tracing::info!(
+                    event_name = "startup.sql",
+                    session_id,
+                    phase = "T3",
+                    duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    rows = compactions.len()
+                );
+                (records, notices, compactions)
+            };
+            Ok((records, notices, compactions))
+        })?;
+        let mut next_before = None;
+        if let Some(limit) = limit {
+            ensure!(limit > 0, "timeline window must contain at least one entry");
+            let exchange_order = |row: &persisted::exchange::TimelineExchange| {
+                DisplayOrder(row.opening.opened_at_ms, DisplayKind::Exchange, row.id)
+            };
+            let notice_order = |row: &forge_harness_storage::notice::Notice| {
+                DisplayOrder(row.display_at_ms, DisplayKind::Notice, row.id)
+            };
+            let mut positions = records
+                .iter()
+                .map(exchange_order)
+                .chain(
+                    notices
+                        .iter()
+                        .filter(|row| row.exchange_id.is_none())
+                        .map(notice_order),
+                )
+                .chain(compactions.iter().map(activity::ActivityRow::display_order))
+                .collect::<Vec<_>>();
+            positions.sort_unstable();
+            if positions.len() > limit {
+                let boundary = positions[positions.len() - limit];
+                next_before = Some(boundary);
+                records.retain(|row| exchange_order(row) >= boundary);
+                let retained = records.iter().map(|row| row.id).collect::<HashSet<_>>();
+                notices.retain(|row| {
+                    row.exchange_id.map_or_else(
+                        || notice_order(row) >= boundary,
+                        |id| retained.contains(&id),
+                    )
+                });
+                compactions.retain(|row| row.display_order() >= boundary);
+            }
+        }
+        let render_started = std::time::Instant::now();
+        let mut standalone_notices = Vec::new();
+        let mut exchange_notices = std::collections::HashMap::<i64, Vec<_>>::new();
+        for notice in notices {
+            if let Some(exchange_id) = notice.exchange_id {
+                exchange_notices
+                    .entry(exchange_id)
+                    .or_default()
+                    .push(notice);
+            } else {
+                standalone_notices.push(notice);
+            }
+        }
         let exchanges = display::collapsed_exchanges(
             &self.connection,
             session_id,
-            &inherited_ids,
+            records,
+            exchange_notices,
             width,
             heading_display,
         )?;
@@ -373,12 +550,12 @@ impl SqliteStore {
             .map(|(position, entry)| (position, entry, true))
             .collect::<Vec<_>>();
         rows.extend(
-            display::standalone_notices(&self.connection, session_id, width)?
+            display::standalone_notices(standalone_notices, session_id, width)?
                 .into_iter()
                 .map(|(position, entry)| (position, entry, false)),
         );
         rows.extend(
-            display::standalone_compactions(&self.connection, session_id, width)?
+            display::standalone_compactions(compactions, width)?
                 .into_iter()
                 .map(|(position, entry)| (position, entry, false)),
         );
@@ -386,16 +563,23 @@ impl SqliteStore {
         let mut entries = Vec::with_capacity(rows.len());
         for (position, mut entry, exchange) in rows {
             entry.order = Some(position);
-            if exchange && !entries.is_empty() {
+            if exchange && (!entries.is_empty() || next_before.is_some()) {
                 prepend_exchange_separator(width, &mut entry)?;
             }
             entries.push(entry);
         }
+        tracing::info!(
+            event_name = "startup.render",
+            session_id,
+            duration_ms = render_started.elapsed().as_secs_f64() * 1000.0,
+            rows = entries.len()
+        );
         Ok(DocumentPage {
             entries,
             #[cfg(test)]
             next: None,
             history_root: self.data_root.clone(),
+            before: next_before,
         })
     }
 
@@ -415,7 +599,7 @@ impl SqliteStore {
         width: &WidthProfile,
         heading_display: HeadingDisplay,
     ) -> Result<DocumentPage> {
-        self.read_snapshot(|| self.collapsed_document(session_id, width, heading_display))
+        self.collapsed_document(session_id, width, heading_display, false)
     }
 
     /// Read a visible document body's bytes on demand.

@@ -5,7 +5,6 @@ use super::background::stop_background_reader;
 use super::catalog::CatalogConnection;
 use super::turn::collect_retired;
 use crate::error::{combine_errors, failure};
-use crate::runtime::CodexRuntime;
 use crate::transport::requests;
 use crate::transport::rpc::NativeRpc;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
@@ -24,15 +23,6 @@ impl CodexProvider {
         crate::operation::mark_changed();
         let _shutdown = self.shutdown_lock.lock().await;
         let mut errors = Vec::new();
-        if self.generation_only
-            && let Err(error) = self.runtime.shutdown().await
-        {
-            errors.push(crate::error::shutdown_runtime_failure(
-                error,
-                ProviderOperation::Shutdown,
-                ProviderFailureKind::Transport,
-            ));
-        }
         if let Err(error) = self.collect_fork_targets().await {
             errors.push(error);
         }
@@ -211,22 +201,11 @@ impl CodexProvider {
         if let Err(error) = collect_retired(&session).await {
             errors.push(error);
         }
-        if self.generation_only {
-            let rpc = session.rpc.lock().await;
-            if let Err(error) =
-                release_temporary_thread(&self.runtime, &rpc, &session.history_id()).await
-            {
-                errors.push(error);
-                return combine_errors(errors);
-            }
-        }
         if let Err(error) = session.rpc.lock().await.close().await {
             errors.push(error);
         }
         *session.observations.write().await = true;
-        if !self.generation_only
-            && let Err(error) = session.runtime.lock().await.shutdown().await
-        {
+        if let Err(error) = session.runtime.lock().await.shutdown().await {
             errors.push(crate::error::shutdown_runtime_failure(
                 error,
                 ProviderOperation::Shutdown,
@@ -273,9 +252,6 @@ impl CodexProvider {
     /// `thread_open` starts one app-server per binding, and that binding's subagent threads run
     /// inside it, so ending the process ends every native thread and tool the binding owns.
     pub(super) async fn terminate_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        if self.generation_only {
-            return self.close_binding(binding).await;
-        }
         let session = match self.bindings.lock_unpoisoned().get(binding).cloned() {
             Some(session) => session,
             None => return Ok(()),
@@ -306,25 +282,7 @@ impl CodexProvider {
     }
 }
 
-/// Unsubscribe the exact native writer and prove it finished before another runtime resumes its history.
-/// The source's ordered notification reader remains untouched throughout this read-only verification.
-pub(super) async fn release_temporary_thread(
-    runtime: &CodexRuntime,
-    rpc: &NativeRpc,
-    thread: &forge_provider_api::ProviderSessionId,
-) -> Result<(), ProviderError> {
-    if runtime.owns_connection(rpc).await.map_err(|source| {
-        failure(
-            ProviderOperation::ThreadClose,
-            ProviderFailureKind::Transport,
-        )
-        .with_source(source)
-    })? {
-        release_native_thread_writer(rpc, thread, ProviderOperation::ThreadClose).await?;
-    }
-    Ok(())
-}
-
+/// Unsubscribe the exact native writer and verify it no longer owns the target history.
 pub(super) async fn release_native_thread_writer(
     rpc: &NativeRpc,
     target: &forge_provider_api::ProviderSessionId,

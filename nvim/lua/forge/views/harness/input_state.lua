@@ -223,11 +223,14 @@ end
 
 ---@param state table
 ---@param changed fun()
-function M.attach(state, changed)
+---@param baseline? ForgeInputSnapshot
+function M.attach(state, changed, baseline)
   if not state.session then return end
-  if state.input and state.input.session_id == state.session.id then
+  local previous = state.input
+  if previous and owns_input(state, previous) then
     state.input.changed = changed
-    M.refresh(state)
+    if baseline then M.receive(state, { revision = baseline.revision, snapshot = baseline })
+    else M.refresh(state) end
     return
   end
   state.input = {
@@ -236,7 +239,20 @@ function M.attach(state, changed)
     confirmed = {}, drafts = {}, entry_by_id = {}, suspended = false, changed = changed,
     committing = {}, removing = {}, commit_waiters = {}, saved_edit = {},
   }
-  M.refresh(state)
+  if previous and previous.session_id == state.session.id then
+    for _, draft in ipairs(previous.drafts) do
+      draft.draft_state = "unknown"
+      draft.error = "The session owner changed. Confirm the original command before resending."
+      state.input.drafts[#state.input.drafts + 1] = draft
+    end
+    if state.queue_edit then
+      state.failed_queue_edit = state.queue_edit
+      state.failed_queue_edit.failure = "The session owner changed. Unqueue this draft to retain it separately."
+      state.queue_edit = nil
+    end
+  end
+  if baseline then M.receive(state, { revision = baseline.revision, snapshot = baseline })
+  else M.refresh(state) end
 end
 
 ---Read a baseline for initial attachment, reconnect, or an observed stream gap.
@@ -245,21 +261,7 @@ function M.refresh(state)
   local input = state.input
   if not input or state.switching_provider or state.host_error then return end
   if input.runtime_epoch ~= state.runtime_epoch or input.host_generation ~= client.host_get_generation() then
-    -- Keep editor content across host replacement, but never replay it automatically.
-    local drafts = input.drafts
-    for _, draft in ipairs(drafts) do
-      draft.draft_state = "unknown"
-      draft.error = "Host restarted. Confirm the original command before resending."
-    end
-    if state.queue_edit then
-      state.failed_queue_edit = state.queue_edit
-      state.failed_queue_edit.failure = "The host restarted. Unqueue this draft to retain it separately."
-      state.queue_edit = nil
-    end
-    state.input = nil
     M.attach(state, input.changed)
-    for _, draft in ipairs(drafts) do state.input.drafts[#state.input.drafts + 1] = draft end
-    render(state)
     return
   end
   if input.refreshing then return end

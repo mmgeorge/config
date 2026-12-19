@@ -2,10 +2,7 @@ use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::{
-    objects::ObjectStore,
-    pending_messages::{self, PendingMessage},
-};
+use crate::{objects::ObjectStore, pending_messages::PendingMessage};
 use forge_checks::CheckState;
 use forge_exchange::{
     checks::{CheckRun, completion::result_message_id},
@@ -157,7 +154,6 @@ pub fn finish_live_check(
     persist_finished_run(&transaction, objects, owner, run, completed_at_ms)?;
     let pending = if owes_result {
         let message = prepare_result(run, owner.exchange.exchange_id, result_message_id(&run.id))?;
-        pending_messages::enqueue(&transaction, &message)?;
         vec![message]
     } else {
         Vec::new()
@@ -204,9 +200,6 @@ pub fn save_live_check_finding(
     let pending = owes_result
         .then(|| prepare_partial_result(partial, exchange_id, ordinal))
         .transpose()?;
-    if let Some(message) = &pending {
-        pending_messages::enqueue(&transaction, message)?;
-    }
     transaction.commit()?;
     Ok(pending)
 }
@@ -301,7 +294,7 @@ pub(super) fn write(
             return Ok(Vec::new());
         }
         persist_finished_run(connection, objects, owner, run, completed_at)?;
-        return enqueue_result(connection, run, exchange_id, result_message_id(&run.id));
+        return prepare_owed_result(connection, run, exchange_id, result_message_id(&run.id));
     }
     Ok(Vec::new())
 }
@@ -408,7 +401,7 @@ fn persist_finished_run(
     Ok(())
 }
 
-fn enqueue_result(
+fn prepare_owed_result(
     connection: &Connection,
     run: &CheckRun,
     exchange_id: &str,
@@ -430,7 +423,6 @@ fn enqueue_result(
         return Ok(Vec::new());
     }
     let message = prepare_result(run, exchange_id, message_id)?;
-    pending_messages::enqueue(connection, &message)?;
     Ok(vec![message])
 }
 

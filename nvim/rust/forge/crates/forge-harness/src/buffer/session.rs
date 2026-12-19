@@ -80,6 +80,12 @@ pub struct SessionPresentation {
     timeline: TimelineStream,
     retracted_exchange: Option<Box<Exchange>>,
     open: Option<OpenSession>,
+    known_root_history: bool,
+    /// Changes to saved history that a prepared page cannot reconcile from live entries.
+    history_revision: u64,
+    empty_history: Option<std::path::PathBuf>,
+    fork_prefix: Option<ForkPresentationPrefix>,
+    provisional_fork_lineage: Option<forge_harness_storage::fork_lineage::PreparedLineage>,
     check_runs: crate::checks::ResidentCheckRuns,
     batch_section_refresh: bool,
     pending_input: Option<staging::PendingInputRows>,
@@ -91,6 +97,83 @@ pub struct SessionPresentation {
     /// The instant at which a running elapsed label next shows a new value, measured at each
     /// synchronization; `None` while no label clock runs.
     activity_due_ms: Option<i64>,
+}
+
+/// Committed rows captured before provider I/O, with independent child metadata.
+pub(crate) struct ForkPresentationPrefix {
+    width: WidthProfile,
+    heading_display: HeadingDisplay,
+    page: DocumentPage,
+}
+
+/// Capture only the immutable window parameters before releasing the presentation lock.
+pub(crate) struct AttachmentHistory {
+    session_id: String,
+    width: WidthProfile,
+    heading_display: HeadingDisplay,
+    known_root: bool,
+    provisional_fork_lineage: Option<forge_harness_storage::fork_lineage::PreparedLineage>,
+    viewport_rows: Option<usize>,
+    revision: u64,
+}
+
+pub(crate) struct PreparedAttachmentHistory {
+    capture: AttachmentHistory,
+    page: DocumentPage,
+}
+
+impl AttachmentHistory {
+    /// Read and render the captured saved rows without the resident presentation lock.
+    pub(crate) fn read(self, store: &SqliteStore) -> Result<PreparedAttachmentHistory> {
+        let page = if let Some(rows) = self.viewport_rows {
+            let mut page = store.collapsed_document_window_with_lineage(
+                &self.session_id,
+                &self.width,
+                self.heading_display,
+                self.known_root,
+                None,
+                Some(rows),
+                self.provisional_fork_lineage.as_ref(),
+            )?;
+            while let Some(before) = page.before {
+                let visible_rows: usize = page
+                    .entries
+                    .iter()
+                    .flat_map(|entry| &entry.entry.block)
+                    .map(|block| block.text.row_count())
+                    .sum();
+                if visible_rows >= rows {
+                    break;
+                }
+                let mut older = store.collapsed_document_window_with_lineage(
+                    &self.session_id,
+                    &self.width,
+                    self.heading_display,
+                    self.known_root,
+                    Some(before),
+                    Some(rows),
+                    self.provisional_fork_lineage.as_ref(),
+                )?;
+                older.entries.append(&mut page.entries);
+                page = older;
+            }
+            page
+        } else {
+            store.collapsed_document_window_with_lineage(
+                &self.session_id,
+                &self.width,
+                self.heading_display,
+                self.known_root,
+                None,
+                None,
+                self.provisional_fork_lineage.as_ref(),
+            )?
+        };
+        Ok(PreparedAttachmentHistory {
+            capture: self,
+            page,
+        })
+    }
 }
 
 struct SteeringAvailability {
@@ -128,8 +211,10 @@ struct OpenSession {
     syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
     agent_scope: Option<String>,
     observed_scope: Option<crate::agent::ObservedAgent>,
-    saved_agent_scope: bool,
     history: Option<IndexedHistory>,
+    history_before: Option<forge_exchange::timeline::order::DisplayOrder>,
+    history_page_rows: usize,
+    saved_exchanges: HashMap<String, (String, bool)>,
     staging: staging::Staging,
     action: HashMap<TargetId, TranscriptAction>,
     check_runs: crate::checks::ResidentCheckRuns,
@@ -169,6 +254,8 @@ pub struct PresentationOpen {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suggestion_paths: Vec<String>,
     pub syntax_pending: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_pending: bool,
     pub transcript: BufferSnapshot,
     pub startup_timing: PresentationStartupTiming,
     /// Milliseconds until the next label or steering refresh, as in `PresentationSync`.
@@ -187,6 +274,8 @@ pub struct PresentationSync<Patch> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suggestion_paths: Vec<String>,
     pub syntax_pending: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_pending: bool,
     pub patch: Vec<Patch>,
     pub snapshot: Option<BufferSnapshot>,
     /// Milliseconds until the next elapsed label changes or a pending steer becomes visible.
@@ -202,6 +291,7 @@ impl PresentationSync<&BufferPatch> {
             status: self.status,
             suggestion_paths: self.suggestion_paths,
             syntax_pending: self.syntax_pending,
+            history_pending: self.history_pending,
             patch: self.patch.into_iter().cloned().collect(),
             snapshot: self.snapshot,
             activity_due_in_ms: self.activity_due_in_ms,
@@ -298,6 +388,10 @@ pub enum PresentationRequest {
         document: DocumentId,
         revision: DocumentRevision,
     },
+    HistoryBefore {
+        document: DocumentId,
+        revision: DocumentRevision,
+    },
     Snapshot {
         document: DocumentId,
     },
@@ -346,16 +440,8 @@ pub enum PresentationRequest {
 }
 
 impl OpenSession {
-    fn saved_agent_session(&self) -> Option<&str> {
-        self.agent_scope
-            .as_deref()
-            .filter(|_| self.saved_agent_scope)
-    }
-
     fn scoped_saved_history(&self) -> Option<&IndexedHistory> {
-        self.history
-            .as_ref()
-            .filter(|_| self.agent_scope.is_none() || self.saved_agent_scope)
+        self.history.as_ref().filter(|_| self.agent_scope.is_none())
     }
 
     fn materialize_indexed_fold(
@@ -367,10 +453,9 @@ impl OpenSession {
     ) -> Result<bool> {
         use forge_buffer::node::NodeKind;
 
-        if self.agent_scope.is_some() && !self.saved_agent_scope {
+        if self.agent_scope.is_some() {
             return Ok(false);
         }
-        let indexed_session = self.saved_agent_session().unwrap_or(session_id).to_owned();
         let Some(owner) = self.view.sections.entry_owner(node) else {
             return Ok(false);
         };
@@ -380,6 +465,7 @@ impl OpenSession {
             Some(NodeKind::Exchange | NodeKind::Thought | NodeKind::ToolGroup)
         ) && !(fold_kind == Some(NodeKind::Group)
             && (node.strip_suffix(":agents") == Some(owner)
+                || node.strip_suffix(":questions") == Some(owner)
                 || node.ends_with(":results:checks")
                 || node
                     .strip_prefix(owner)
@@ -415,7 +501,7 @@ impl OpenSession {
             .profile()
             .unwrap_or(&self.view.last_width);
         let Some(mut projected) = store.indexed_transcript_expansion_with_checks(
-            &indexed_session,
+            session_id,
             &owner,
             width,
             &choices,
@@ -609,6 +695,9 @@ impl OpenSession {
         if settling {
             self.view.display.retire_owner(&id);
         }
+        if let Some(position) = projected.saved_exchange {
+            self.saved_exchanges.insert(id.clone(), position);
+        }
         history.entries.insert(id);
         history.text_body.extend(projected.text_body);
         for (call, limit) in expanded_tools {
@@ -719,6 +808,7 @@ impl OpenSession {
         self.staging.retire_summary_inputs(id);
         history.entries.remove(id);
         history.expanded.remove(id);
+        self.saved_exchanges.remove(id);
         self.view.sections.retire_entry(id);
         if let Some(previous) = self.view.entry.remove(id) {
             for target in previous.target.into_iter().chain(previous.syntax) {
@@ -761,47 +851,6 @@ impl OpenSession {
         self.install_indexed_scope(&store, session_id, page, &width, heading_display)
     }
 
-    fn open_saved_agent_scope(
-        &mut self,
-        session_id: &str,
-        exchange_id: &str,
-        heading_display: HeadingDisplay,
-    ) -> Result<()> {
-        let already_selected = self.saved_agent_session() == Some(session_id)
-            && self
-                .history
-                .as_ref()
-                .is_some_and(|history| history.entries.contains(exchange_id));
-        let exact_action = self.action.values().any(|action| {
-            matches!(action, TranscriptAction::AgentExchange {
-                session_id: child, exchange_id: exchange,
-            } if child == session_id && exchange == exchange_id)
-        });
-        ensure!(
-            already_selected || exact_action,
-            "the saved child exchange is outside the transcript"
-        );
-        let history = self.history.as_ref().context("saved history is not open")?;
-        let store = crate::storage::HistoryReader::current(&history.root)?;
-        let width = self
-            .view
-            .transcript
-            .views
-            .profile()
-            .unwrap_or(&self.view.last_width)
-            .clone();
-        let page = store
-            .indexed_transcript_summaries_with_usage(session_id, &width, heading_display)?
-            .context("saved child history is unavailable")?;
-        ensure!(
-            page.entries
-                .iter()
-                .any(|entry| entry.entry.id == exchange_id),
-            "the selected child exchange is unavailable"
-        );
-        self.install_indexed_scope(&store, session_id, page, &width, heading_display)
-    }
-
     fn install_indexed_scope(
         &mut self,
         store: &SqliteStore,
@@ -831,7 +880,9 @@ impl OpenSession {
             }
         }
         let history = self.history.as_mut().context("saved history is not open")?;
+        self.history_before = page.before;
         history.entries.clear();
+        self.saved_exchanges.clear();
         history.body.clear();
         history.text_body.clear();
         for projected in page.entries {
@@ -892,6 +943,7 @@ impl OpenSession {
         }
         self.unsettled_exchange =
             settle_indexed_responses(&mut entries, timeline.recent_response_exchanges(None));
+        self.history_before = None;
         for entry in entries {
             self.replace_indexed_entry(entry)?;
         }
@@ -1065,11 +1117,18 @@ impl SessionPresentation {
         }
         let now_ms = self.clock.now_ms();
         match request {
-            PresentationRequest::SuggestionRefresh { document, path, source, applied } => {
+            PresentationRequest::SuggestionRefresh {
+                document,
+                path,
+                source,
+                applied,
+            } => {
                 let open = OpenSession::document_mut(&mut self.open, &document)?;
                 let buffer = source.map(Arc::<str>::from);
                 for job in open.syntax.values_mut() {
-                    if let Some(proposal) = &job.suggestion && proposal.edit.path == path {
+                    if let Some(proposal) = &job.suggestion
+                        && proposal.edit.path == path
+                    {
                         job.refresh += 1;
                         job.buffer = buffer.clone();
                         job.applied = applied.as_ref() == Some(&proposal.target);
@@ -1226,21 +1285,25 @@ impl SessionPresentation {
                 }
                 let mut observed = None;
                 match (run_id.as_deref(), exchange_id.as_deref()) {
-                    (Some(key), Some(exchange)) if key.starts_with("native-agent:") => {
+                    (Some(key), Some(exchange)) => {
                         // The picker can select a resident child even while its
                         // parent fold is closed. Storage validates the viewer and
                         // original exchange for a saved picker destination.
-                        observed = Some(if let Some(agent) = self.timeline.entry_list().iter()
-                            .find_map(|entry| entry.observed_child(key, exchange)) {
-                            agent.clone()
-                        } else {
-                            let history = open.history.as_ref().context("saved history is not open")?;
-                            let store = crate::storage::HistoryReader::current(&history.root)?;
-                            store.read_snapshot(|| store.observed_child(&self.session_id, key, exchange))?
-                        });
-                    }
-                    (Some(run_id), Some(exchange_id)) => {
-                        open.open_saved_agent_scope(run_id, exchange_id, self.heading_display)?;
+                        observed = Some(
+                            if let Some(agent) = self
+                                .timeline
+                                .entry_list()
+                                .iter()
+                                .find_map(|entry| entry.observed_child(key, exchange))
+                            {
+                                agent.clone()
+                            } else {
+                                let history =
+                                    open.history.as_ref().context("saved history is not open")?;
+                                let store = crate::storage::HistoryReader::current(&history.root)?;
+                                store.observed_child(&self.session_id, key, exchange)?
+                            },
+                        );
                     }
                     (Some(run_id), None) => {
                         ensure!(!run_id.is_empty(), "invalid agent identity");
@@ -1259,8 +1322,6 @@ impl SessionPresentation {
                     )?,
                     (None, None) => {}
                 }
-                let previous_saved =
-                    std::mem::replace(&mut open.saved_agent_scope, exchange_id.is_some() && observed.is_none());
                 let previous_observed = std::mem::replace(&mut open.observed_scope, observed);
                 let previous = std::mem::replace(&mut open.agent_scope, run_id);
                 if let Err(failure) = reflow(
@@ -1271,7 +1332,6 @@ impl SessionPresentation {
                     self.heading_display,
                 ) {
                     open.agent_scope = previous;
-                    open.saved_agent_scope = previous_saved;
                     open.observed_scope = previous_observed;
                     return Err(failure);
                 }
@@ -1345,6 +1405,12 @@ impl SessionPresentation {
             PresentationRequest::Sync { document, revision } => Ok(PresentationReply::Sync(
                 Box::new(self.sync(&document, revision)?.into_owned()),
             )),
+            PresentationRequest::HistoryBefore { document, revision } => {
+                self.refill_history(&document)?;
+                Ok(PresentationReply::Sync(Box::new(
+                    self.sync(&document, revision)?.into_owned(),
+                )))
+            }
             PresentationRequest::Snapshot { document } => {
                 let snapshot = Box::new(self.snapshot(&document)?);
                 let diff_view = self
@@ -1413,6 +1479,11 @@ impl SessionPresentation {
             retracted_exchange: None,
             session_id,
             open: None,
+            known_root_history: false,
+            history_revision: 0,
+            empty_history: None,
+            fork_prefix: None,
+            provisional_fork_lineage: None,
             check_runs: Default::default(),
             batch_section_refresh: false,
             pending_input: None,
@@ -1438,6 +1509,7 @@ impl SessionPresentation {
     }
 
     pub fn initialize(&mut self, entry: Vec<TimelineEntry>) -> Result<()> {
+        self.history_revision += 1;
         self.timeline.initialize(entry)
     }
 
@@ -1591,7 +1663,10 @@ impl SessionPresentation {
     }
 
     /// Publish a native child without replacing the root exchange or its presentation state.
-    pub(crate) fn publish_observed_child(&mut self, record: &crate::agent::ObservedAgent) -> Result<TimelinePatch> {
+    pub(crate) fn publish_observed_child(
+        &mut self,
+        record: &crate::agent::ObservedAgent,
+    ) -> Result<TimelinePatch> {
         let patch = self.timeline.publish_observed_child(record)?;
         self.project_patch(&patch);
         Ok(patch)
@@ -1716,6 +1791,9 @@ impl SessionPresentation {
     }
 
     fn retire_indexed_task_notices(&mut self, retired: Vec<String>) -> Result<bool> {
+        if !retired.is_empty() {
+            self.history_revision += 1;
+        }
         let Some(open) = self
             .open
             .as_mut()
@@ -1769,12 +1847,8 @@ impl SessionPresentation {
         if self.heading_display != enabled {
             if let Some(open) = self.open.as_mut() {
                 if let Some(history) = open.scoped_saved_history() {
-                    let session_id = open
-                        .saved_agent_session()
-                        .unwrap_or(&self.session_id)
-                        .to_owned();
                     let store = crate::storage::HistoryReader::current(&history.root)?;
-                    open.refresh_saved_history(&store, &session_id, &self.timeline, enabled)?;
+                    open.refresh_saved_history(&store, &self.session_id, &self.timeline, enabled)?;
                 }
                 reflow(
                     open,
@@ -1810,6 +1884,7 @@ impl SessionPresentation {
         store: &SqliteStore,
         id: &str,
     ) -> Result<TimelinePatch> {
+        self.history_revision += 1;
         if !store.has_exchange_summary(&self.session_id, id)? {
             self.timeline.discard_completed_exchange(id);
         }
@@ -1833,6 +1908,7 @@ impl SessionPresentation {
         thread_id: &str,
         operation_id: &str,
     ) -> Result<TimelinePatch> {
+        self.history_revision += 1;
         let mut changed = false;
         if let Some(open) = self.open.as_mut().filter(|open| {
             open.history.is_some() && open.agent_scope.is_none() && open.view.failure.is_none()
@@ -1876,6 +1952,7 @@ impl SessionPresentation {
         status: SessionPhase,
         status_thoughts: bool,
     ) -> Result<TimelinePatch> {
+        self.history_revision += 1;
         let mut changed = false;
         if let Some(open) = self.open.as_mut().filter(|open| {
             open.history.is_some() && open.agent_scope.is_none() && open.view.failure.is_none()
@@ -1949,6 +2026,9 @@ impl SessionPresentation {
         store: &SqliteStore,
         exchange_ids: &[String],
     ) -> Result<TimelinePatch> {
+        if !exchange_ids.is_empty() {
+            self.history_revision += 1;
+        }
         let mut indexed_changed = false;
         let mut resident = Vec::new();
         store.read_snapshot(|| {
@@ -1993,6 +2073,9 @@ impl SessionPresentation {
         store: &SqliteStore,
         ids: &[String],
     ) -> Result<TimelinePatch> {
+        if !ids.is_empty() {
+            self.history_revision += 1;
+        }
         let mut changed = false;
         for id in ids {
             self.timeline.discard_completed_exchange(id);
@@ -2037,6 +2120,8 @@ impl SessionPresentation {
         status: &SessionPhase,
         status_thoughts: bool,
     ) -> Result<Option<TimelinePatch>> {
+        self.empty_history = None;
+        self.fork_prefix = None;
         let patch = self
             .timeline
             .admit_root_exchange(exchange, status, status_thoughts)?;
@@ -2250,17 +2335,15 @@ impl SessionPresentation {
         edits: Arc<forge_exchange::change::replay::ReportedEdits>,
         plan_revision: Option<usize>,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(patch) = self.timeline.update_reported_edits(
-            exchange_id,
-            Arc::clone(&edits),
-            plan_revision,
-        )? else {
+        let Some(patch) =
+            self.timeline
+                .update_reported_edits(exchange_id, Arc::clone(&edits), plan_revision)?
+        else {
             return Ok(None);
         };
         if plan_revision.is_none()
             && let Some(open) = self.open.as_mut()
             && open.agent_scope.is_none()
-            && !open.saved_agent_scope
             && open.view.failure.is_none()
             && refresh_reported_edits(open, &patch, exchange_id, &edits)?
         {
@@ -2598,7 +2681,150 @@ impl SessionPresentation {
         view: ViewId,
         width: WidthProfile,
     ) -> Result<PresentationOpen> {
-        self.open_projected(document, view, width, None)
+        self.open_projected(document, view, width, None, 0)
+    }
+
+    /// Skip lineage lookup after startup validates that this conversation has no parent.
+    pub(crate) fn mark_root_history(&mut self) {
+        self.known_root_history = true;
+    }
+
+    /// A newly created session has no indexed predecessors. Live entries arrive via the owner.
+    pub(crate) fn stage_empty_history(&mut self, root: std::path::PathBuf) {
+        self.empty_history = Some(root);
+    }
+
+    /// Capture a complete collapsed prefix through an already validated exchange.
+    ///
+    /// Set `keep_inherited_prefix` only when the selected turn is this session's exact
+    /// durable pin. A different inherited pin requires the lineage reader.
+    pub(crate) fn capture_fork_prefix(
+        &self,
+        boundary_exchange_id: &str,
+        keep_inherited_prefix: bool,
+    ) -> Option<ForkPresentationPrefix> {
+        let open = self.open.as_ref().filter(|open| {
+            open.agent_scope.is_none()
+                && open.view.failure.is_none()
+                && open.history_before.is_none()
+        })?;
+        let history = open.history.as_ref()?;
+        let (source, closed) = open.saved_exchanges.get(boundary_exchange_id)?;
+        let inherited_pin = source != &self.session_id;
+        if !closed || (inherited_pin && !keep_inherited_prefix) {
+            return None;
+        }
+        let boundary_order = open.view.entry.get(boundary_exchange_id)?.order?;
+        let width = open
+            .view
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&open.view.last_width);
+        let mut entries = Vec::new();
+        let mut saw_boundary = false;
+        for id in open
+            .view
+            .transcript
+            .entry_ids()
+            .filter(|id| history.entries.contains(*id))
+        {
+            let Some((owner, true)) = open.saved_exchanges.get(id) else {
+                continue;
+            };
+            let presentation = open.view.entry.get(id)?;
+            let order = presentation.order?;
+            if owner == &self.session_id && (inherited_pin || order > boundary_order) {
+                continue;
+            }
+            // Expanded detail can carry local actions and loaded body pages.
+            if history
+                .expanded
+                .get(id)
+                .is_some_and(|folds| !folds.is_empty())
+            {
+                return None;
+            }
+            let source = open.view.transcript.source_entry(id).ok()?;
+            let separator = format!("{id}:separator");
+            let mut blocks = source.block.into_iter().cloned().collect::<Vec<_>>();
+            if entries.is_empty() {
+                blocks.retain(|block| block.id.0 != separator);
+            } else if blocks.first().is_some_and(|block| block.id.0 != separator) {
+                return None;
+            }
+            let text_body = blocks
+                .iter()
+                .filter_map(|block| {
+                    history
+                        .text_body
+                        .get(&block.id)
+                        .cloned()
+                        .map(|body| (block.id.clone(), body))
+                })
+                .collect();
+            let action = presentation
+                .target
+                .iter()
+                .filter_map(|id| {
+                    open.action
+                        .get(id)
+                        .cloned()
+                        .map(|action| (id.clone(), action))
+                })
+                .collect();
+            let syntax = presentation
+                .syntax
+                .iter()
+                .filter_map(|id| {
+                    open.syntax
+                        .get(id)
+                        .cloned()
+                        .map(|syntax| (id.clone(), syntax))
+                })
+                .collect();
+            entries.push(ProjectedEntry::fork_copy(
+                TranscriptEntry {
+                    id: id.to_owned(),
+                    block: blocks,
+                },
+                Some(order),
+                owner.clone(),
+                action,
+                syntax,
+                text_body,
+            ));
+            saw_boundary |= id == boundary_exchange_id;
+        }
+        saw_boundary.then(|| ForkPresentationPrefix {
+            width: width.clone(),
+            heading_display: self.heading_display,
+            page: DocumentPage {
+                entries,
+                #[cfg(test)]
+                next: None,
+                history_root: history.root.clone(),
+                before: None,
+            },
+        })
+    }
+
+    /// Stage a captured prefix after the child commits and before its first document opens.
+    pub(crate) fn stage_fork_prefix(&mut self, prefix: ForkPresentationPrefix) {
+        if self.open.is_none() {
+            self.fork_prefix = Some(prefix);
+        }
+    }
+
+    pub(crate) fn stage_fork_lineage(
+        &mut self,
+        lineage: forge_harness_storage::fork_lineage::PreparedLineage,
+    ) {
+        self.provisional_fork_lineage = Some(lineage);
+    }
+
+    pub(crate) fn commit_fork_lineage(&mut self) {
+        self.provisional_fork_lineage = None;
     }
 
     /// Open the local collapsed transcript when the supplied store owns indexed history.
@@ -2609,16 +2835,119 @@ impl SessionPresentation {
         view: ViewId,
         width: WidthProfile,
     ) -> Result<PresentationOpen> {
-        let indexed = if self.open.is_none() {
-            store.indexed_transcript_summaries_with_usage(
-                &self.session_id,
-                &width,
-                self.heading_display,
-            )?
-        } else {
+        // A separate document request can follow arbitrary committed work.
+        self.empty_history = None;
+        self.open_attachment(store, document, view, width)
+    }
+
+    /// Only the initial bundled reply can rely on the creation-time empty history.
+    pub(crate) fn open_attachment(
+        &mut self,
+        store: &SqliteStore,
+        document: DocumentId,
+        view: ViewId,
+        width: WidthProfile,
+    ) -> Result<PresentationOpen> {
+        self.open_attachment_window(store, document, view, width, None)
+    }
+
+    /// Attach the newest bounded saved window, preserving its older-page cursor.
+    pub(crate) fn open_attachment_window(
+        &mut self,
+        store: &SqliteStore,
+        document: DocumentId,
+        view: ViewId,
+        width: WidthProfile,
+        viewport_rows: Option<usize>,
+    ) -> Result<PresentationOpen> {
+        let prepared = self
+            .capture_attachment_history(&width, viewport_rows)
+            .map(|capture| capture.read(store))
+            .transpose()?;
+        self.open_prepared_attachment(document, view, width, viewport_rows, prepared)
+    }
+
+    /// Capture a cold history read only when no cached or empty presentation can satisfy the attachment.
+    pub(crate) fn capture_attachment_history(
+        &self,
+        width: &WidthProfile,
+        viewport_rows: Option<usize>,
+    ) -> Option<AttachmentHistory> {
+        if self.open.is_some()
+            || self.empty_history.is_some()
+            || self.fork_prefix.as_ref().is_some_and(|prefix| {
+                prefix.width == *width && prefix.heading_display == self.heading_display
+            })
+        {
+            return None;
+        }
+        Some(AttachmentHistory {
+            session_id: self.session_id.clone(),
+            width: width.clone(),
+            heading_display: self.heading_display,
+            known_root: self.known_root_history,
+            provisional_fork_lineage: self.provisional_fork_lineage.clone(),
+            viewport_rows: viewport_rows.map(|rows| rows.max(3)),
+            revision: self.history_revision,
+        })
+    }
+
+    /// Refresh a captured page only when its saved-history boundary or display settings changed.
+    pub(crate) fn recapture_attachment_history(
+        &self,
+        width: &WidthProfile,
+        viewport_rows: Option<usize>,
+        prepared: Option<&PreparedAttachmentHistory>,
+    ) -> Option<AttachmentHistory> {
+        self.capture_attachment_history(width, viewport_rows)
+            .filter(|current| {
+                prepared.is_none_or(|prepared| {
+                    let capture = &prepared.capture;
+                    current.session_id != capture.session_id
+                        || current.width != capture.width
+                        || current.heading_display != capture.heading_display
+                        || current.known_root != capture.known_root
+                        || current.provisional_fork_lineage != capture.provisional_fork_lineage
+                        || current.viewport_rows != capture.viewport_rows
+                        || current.revision != capture.revision
+                })
+            })
+    }
+
+    pub(crate) fn open_prepared_attachment(
+        &mut self,
+        document: DocumentId,
+        view: ViewId,
+        width: WidthProfile,
+        viewport_rows: Option<usize>,
+        prepared: Option<PreparedAttachmentHistory>,
+    ) -> Result<PresentationOpen> {
+        ensure!(
+            self.recapture_attachment_history(&width, viewport_rows, prepared.as_ref())
+                .is_none(),
+            "saved history changed during attachment"
+        );
+        let page_rows = viewport_rows.map(|rows| rows.max(3));
+        let indexed = if self.open.is_some() {
             None
+        } else if let Some(prefix) = self.fork_prefix.take().filter(|prefix| {
+            prefix.width == width && prefix.heading_display == self.heading_display
+        }) {
+            Some(prefix.page)
+        } else if let Some(root) = self.empty_history.take() {
+            Some(DocumentPage {
+                entries: Vec::new(),
+                #[cfg(test)]
+                next: None,
+                history_root: root,
+                before: None,
+            })
+        } else if let Some(prepared) = prepared {
+            Some(prepared.page)
+        } else {
+            crate::error::bail!("saved history was not prepared")
         };
-        self.open_projected(document, view, width, indexed)
+        self.open_projected(document, view, width, indexed, page_rows.unwrap_or(0))
     }
 
     fn open_projected(
@@ -2627,6 +2956,7 @@ impl SessionPresentation {
         view: ViewId,
         width: WidthProfile,
         indexed: Option<DocumentPage>,
+        history_page_rows: usize,
     ) -> Result<PresentationOpen> {
         self.flush_document()?;
         let now_ms = self.clock.now_ms();
@@ -2659,6 +2989,7 @@ impl SessionPresentation {
                 status: open.status.snapshot(),
                 suggestion_paths: suggestion_paths(open),
                 syntax_pending: syntax_pending(open, &self.timeline),
+                history_pending: open.history_before.is_some() && open.agent_scope.is_none(),
                 transcript: open.view.sections.document.snapshot()?,
                 startup_timing: PresentationStartupTiming::Reused {
                     reuse_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -2666,6 +2997,7 @@ impl SessionPresentation {
                 activity_due_in_ms: open.refresh_due_in_ms(self.activity_due_ms, now_ms),
             });
         }
+        let history_before = indexed.as_ref().and_then(|page| page.before);
         let (mut history, mut projected) = match indexed {
             Some(mut page) => {
                 exclude_live_exchanges(&self.timeline, &mut page);
@@ -2749,7 +3081,11 @@ impl SessionPresentation {
         let mut tool = HashMap::new();
         let mut block = Vec::new();
         let mut staging = staging::Staging::new(&self.timeline);
+        let mut saved_exchanges = HashMap::new();
         for mut projected in projected {
+            if let Some(position) = projected.saved_exchange.take() {
+                saved_exchanges.insert(projected.entry.id.clone(), position);
+            }
             for tool in projected.tool.values_mut() {
                 tool.own(&projected.entry.id);
             }
@@ -2815,8 +3151,10 @@ impl SessionPresentation {
             syntax,
             agent_scope: None,
             observed_scope: None,
-            saved_agent_scope: false,
             history,
+            history_before,
+            history_page_rows,
+            saved_exchanges,
             staging,
             action,
             check_runs: self.check_runs.clone(),
@@ -2844,6 +3182,7 @@ impl SessionPresentation {
             status: open.status.snapshot(),
             suggestion_paths: suggestion_paths(&open),
             syntax_pending,
+            history_pending: open.history_before.is_some(),
             transcript: snapshot,
             startup_timing: PresentationStartupTiming::Created {
                 entries_projected_ms,
@@ -2874,24 +3213,48 @@ impl SessionPresentation {
         self.sync(document, revision)
     }
 
-    /// Publish inherited rows to an already open fork after its source turn is pinned.
-    pub(crate) fn refresh_fork_history(&mut self, store: &SqliteStore) -> Result<TimelinePatch> {
-        let mut changed = false;
-        if let Some(open) = self.open.as_mut().filter(|open| {
-            open.history.is_some() && open.agent_scope.is_none() && open.view.failure.is_none()
-        }) {
-            let previous = open.view.transcript.document.revision();
-            open.refresh_saved_history(
-                store,
-                &self.session_id,
-                &self.timeline,
-                self.heading_display,
-            )?;
-            changed = previous != open.view.transcript.document.revision();
+    /// Prepend the next older saved window without replacing resident rows or their fold state.
+    fn refill_history(&mut self, document: &DocumentId) -> Result<()> {
+        let open = OpenSession::document_mut(&mut self.open, document)?;
+        let Some(before) = open.history_before.filter(|_| open.agent_scope.is_none()) else {
+            return Ok(());
+        };
+        let history = open.history.as_ref().context("saved history is not open")?;
+        let store = crate::storage::HistoryReader::current(&history.root)?;
+        let width = open
+            .view
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&open.view.last_width)
+            .clone();
+        let mut page = store.collapsed_document_window_with_lineage(
+            &self.session_id,
+            &width,
+            self.heading_display,
+            self.known_root_history,
+            Some(before),
+            Some(open.history_page_rows),
+            self.provisional_fork_lineage.as_ref(),
+        )?;
+        exclude_live_exchanges(&self.timeline, &mut page);
+        // Recent answers may lie behind many notices or detached exchanges. As the older
+        // window becomes visible, extend the expansion window using its actual saved answers.
+        open.unsettled_exchange = indexed_response_window(
+            open.recent_response_window(&self.timeline),
+            page.entries.iter().rev().filter_map(|entry| {
+                response_exchange(entry).map(|response| (entry.entry.id.as_str(), response))
+            }),
+        );
+        for mut projected in page.entries {
+            if !open.unsettled_exchange.contains(&projected.entry.id) {
+                settle_responses(&mut projected);
+            }
+            open.replace_indexed_entry(projected)?;
         }
-        let patch = self.timeline.indexed_document_change(changed)?;
-        self.project_patch(&patch);
-        Ok(patch)
+        open.view.apply_projection()?;
+        open.history_before = page.before;
+        Ok(())
     }
 
     /// Get the retained patch chain or a replacement transcript when its revision is missing.
@@ -2936,6 +3299,7 @@ impl SessionPresentation {
             status: open.status.snapshot(),
             suggestion_paths: suggestion_paths(open),
             syntax_pending: syntax_pending(open, &self.timeline),
+            history_pending: open.history_before.is_some() && open.agent_scope.is_none(),
             patch,
             snapshot,
             activity_due_in_ms: open.refresh_due_in_ms(self.activity_due_ms, now_ms),
@@ -3044,8 +3408,11 @@ impl SessionPresentation {
             let indent = current.indent;
             let exact = current == job;
             let mut matched = false;
-            if exact && let (Some(proposal), Some(preview)) = (&job.suggestion, highlighted.suggestion) {
-                open.excerpts.preview_set(job.block.clone(), proposal.clone(), preview);
+            if exact
+                && let (Some(proposal), Some(preview)) = (&job.suggestion, highlighted.suggestion)
+            {
+                open.excerpts
+                    .preview_set(job.block.clone(), proposal.clone(), preview);
                 matched = true;
             }
             if exact && !highlighted.linked_diff.is_empty() {
@@ -3421,6 +3788,24 @@ impl SessionPresentation {
         if patch.is_empty() {
             return;
         }
+        if !settled.is_empty()
+            || patch.operation.iter().any(|operation| match operation {
+                TimelineOperation::Remove { .. } => true,
+                TimelineOperation::Insert { entry, .. }
+                | TimelineOperation::Replace { entry, .. } => {
+                    matches!(
+                        entry.detail,
+                        crate::timeline::stream::EntryDetail::Exchange { finished: true, .. }
+                    ) || matches!(
+                        self.timeline.entry(&entry.id),
+                        Some(TimelineEntry::SessionEvent { .. } | TimelineEntry::Inherited { .. })
+                    )
+                }
+                _ => false,
+            })
+        {
+            self.history_revision += 1;
+        }
         let now_ms = self.clock.now_ms();
         let Some(open) = self.open.as_mut() else {
             return;
@@ -3451,15 +3836,7 @@ impl SessionPresentation {
         let unsettled = (response_layout_changed
             || (open.history.is_some() && patch.operation.is_empty()))
         .then(|| open.recent_response_window(&self.timeline));
-        let applied = if open.saved_agent_scope {
-            reflow(
-                open,
-                &self.timeline,
-                &self.todos,
-                now_ms,
-                self.heading_display,
-            )
-        } else if open.agent_scope.is_some() {
+        let applied = if open.agent_scope.is_some() {
             if patch.operation.iter().all(|operation| {
                 matches!(
                     operation,
@@ -3574,8 +3951,11 @@ fn syntax_pending(open: &OpenSession, timeline: &TimelineStream) -> bool {
 }
 
 fn suggestion_paths(open: &OpenSession) -> Vec<String> {
-    open.syntax.values().filter_map(|job| job.suggestion.as_ref())
-        .map(|suggestion| suggestion.edit.path.clone()).collect()
+    open.syntax
+        .values()
+        .filter_map(|job| job.suggestion.as_ref())
+        .map(|suggestion| suggestion.edit.path.clone())
+        .collect()
 }
 
 fn markdown_syntax_ready(
@@ -4184,7 +4564,6 @@ fn render_indexed_summary(
     identity: &str,
     more: bool,
 ) -> Result<bool> {
-    let session_id = open.saved_agent_session().unwrap_or(session_id);
     let Some(history) = open.history.as_ref().filter(|_| {
         identity.starts_with("notice:")
             || identity.starts_with("compaction:")
@@ -4445,7 +4824,9 @@ fn reflow(
 ) -> Result<()> {
     if let Some(agent) = &open.observed_scope
         && let Some(key) = open.agent_scope.as_deref()
-        && let Some(live) = timeline.entry_list().iter()
+        && let Some(live) = timeline
+            .entry_list()
+            .iter()
             .find_map(|entry| entry.observed_child(key, agent.parent_scope().exchange_id.as_str()))
     {
         open.observed_scope = Some(live.clone());
@@ -4453,10 +4834,12 @@ fn reflow(
     let observed = open.observed_scope.clone();
     // Keep the observation heading and frozen clock for an incomplete run.
     // That entry already renders any child exchanges beneath the heading.
-    let partial = observed.as_ref().filter(|agent| {
-        agent.exchanges().is_empty()
-            || agent.availability() == crate::agent::ObservedAgentAvailability::Unavailable
-    })
+    let partial = observed
+        .as_ref()
+        .filter(|agent| {
+            agent.exchanges().is_empty()
+                || agent.availability() == crate::agent::ObservedAgentAvailability::Unavailable
+        })
         .map(|agent| TimelineEntry::ObservedAgent {
             id: agent.storage_id(),
             created_at_ms: agent.created_at_ms(),
@@ -4481,20 +4864,15 @@ fn reflow(
             .map(ProjectionSource::Entry)
             .collect::<Vec<_>>(),
         Some(_) if partial.is_some() => partial.iter().map(ProjectionSource::Entry).collect(),
-        Some(_) if observed.is_some() => observed.iter()
-            .flat_map(|agent| agent.exchanges()).map(ProjectionSource::Exchange)
+        Some(_) if observed.is_some() => observed
+            .iter()
+            .flat_map(|agent| agent.exchanges().iter().map(std::sync::Arc::as_ref))
+            .map(ProjectionSource::Exchange)
             .collect(),
         Some(run_id) => timeline
             .agent_exchanges(run_id)
             .into_iter()
             .flatten()
-            .filter(|exchange| {
-                !open.saved_agent_scope
-                    || open
-                        .history
-                        .as_ref()
-                        .is_none_or(|history| !history.entries.contains(&exchange.id))
-            })
             .map(ProjectionSource::Exchange)
             .collect::<Vec<_>>(),
     };
@@ -5492,7 +5870,7 @@ fn apply_projection<'operation>(
     Ok(())
 }
 
-/// Keep top-level managed runs available for selection while Main displays their assigning rows.
+/// Keep child activity in its selected transcript scope.
 fn indexed_root_projects(timeline: &TimelineStream, operation: &TimelineOperation) -> bool {
     let id = match operation {
         TimelineOperation::Insert { entry, .. }
@@ -6037,12 +6415,28 @@ fn refresh_reported_edits(
     if !open.action.contains_key(&target) {
         return Ok(false);
     }
-    let Some(previous) = open.view.transcript.document.block(&BlockId(target.0.clone())) else {
+    let Some(previous) = open
+        .view
+        .transcript
+        .document
+        .block(&BlockId(target.0.clone()))
+    else {
         return Ok(false);
     };
-    let width = open.view.transcript.views.profile().unwrap_or(&open.view.last_width);
+    let width = open
+        .view
+        .transcript
+        .views
+        .profile()
+        .unwrap_or(&open.view.last_width);
     let renderer = TranscriptRenderer::new(width)?;
-    let Some(row) = workspace::rows(&renderer, exchange_id, Some(Edits::resident(edits)), Checkpoint::Absent)?.pop() else {
+    let Some(row) = workspace::rows(
+        &renderer,
+        exchange_id,
+        Some(Edits::resident(edits)),
+        Checkpoint::Absent,
+    )?
+    .pop() else {
         return Ok(false);
     };
     let mut result = workspace::retained(row, width, exchange_id)?;
@@ -6056,7 +6450,9 @@ fn refresh_reported_edits(
         &patch.session_id,
         patch.base_revision,
         patch.revision,
-        vec![TranscriptChange::Block { block: Box::new(block) }],
+        vec![TranscriptChange::Block {
+            block: Box::new(block),
+        }],
     )?;
     open.action.extend(result.action);
     open.view.apply_projection()?;
@@ -7394,8 +7790,18 @@ mod tests {
                 let mut owner = SessionPresentation::new("session".into());
                 owner.initialize(vec![initial])?;
                 owner.open(document.clone(), view.clone(), WidthProfile::default())?;
-                let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
-                let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
+                let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+                    forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+                        workers: 2,
+                        jobs: 2,
+                    }),
+                ));
+                let diff = forge_diff::engine::DiffEngine::new(
+                    std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+                    syntax.clone(),
+                    syntax.pool(),
+                    2,
+                );
                 Ok(Self {
                     data,
                     workspace,

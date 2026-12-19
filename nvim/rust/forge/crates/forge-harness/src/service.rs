@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::error::{Context, Result, ensure};
 use forge_diff::engine::DiffEngine;
@@ -13,20 +13,16 @@ use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use serde::Deserialize;
 use serde_json::Value;
 
-use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, RwLockReadGuard};
-use tokio::task::JoinSet;
+use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 #[cfg(test)]
 use crate::broker::prepare_new_session;
-use crate::broker::{
-    BrokerRuntime, HarnessBroker, InitializeRequest, TurnCancellation,
-    prepare_new_session_with_model,
-};
+use crate::broker::{BrokerRuntime, HarnessBroker, InitializeRequest, TurnCancellation};
 use crate::command::{CommandAdmission, CommandIdentity, ExecutionPermit, SessionCoordinator};
 use crate::generation::TextGenerationConfig;
 use crate::plan::analysis::PlanCacheCounts;
 use crate::protocol::{RuntimeMethod, validate_root_control};
-use crate::session::{ProviderForkState, SessionOwnerUnavailable, SessionStore};
+use crate::session::{SessionOwnerUnavailable, SessionStore};
 #[cfg(test)]
 use crate::storage::SqliteStore;
 use crate::task::command as session_command;
@@ -170,6 +166,8 @@ struct StartupTiming {
 pub struct StartedSession {
     #[serde(flatten)]
     snapshot: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening_publication: Option<crate::exchange::publication::LivePublication>,
     startup_timing: StartupTiming,
     #[serde(skip_serializing_if = "Option::is_none")]
     storage_notice: Option<String>,
@@ -225,12 +223,12 @@ mod check_completion;
 mod command;
 mod compaction;
 
+mod attachment;
 /// Own the read-only context inspection for an open Harness session.
 mod context;
 mod document;
 pub use document::{DocumentReply, SessionDocument};
 pub use forge_plan_review::review_document::{OpenedReview, ReviewDelivery};
-mod fork_boundary;
 mod generation;
 mod inherited_model_settings;
 mod input_delivery;
@@ -251,10 +249,10 @@ mod question_wait_test;
 mod reconnect;
 mod saved_transcript;
 pub use saved_transcript::SessionHistory;
+mod review_thread;
 #[cfg(test)]
 mod session_observation_test;
 mod settings_defaults;
-mod review_thread;
 mod shared;
 mod stop_session;
 mod task_state;
@@ -274,6 +272,8 @@ pub enum InitializationMode {
     Services,
     /// Acquire the requested conversation and its controller.
     Session,
+    /// Attach a view that can accept input before native creation commits.
+    Interactive,
 }
 
 impl CheckOperation {
@@ -405,7 +405,8 @@ pub struct SessionRuntime {
     check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
     /// Adapter declarations supplied by the executable.
     pub providers: forge_provider_api::registry::ProviderCatalog,
-    source: forge_provider_api::registry::ProviderSource,
+    pub default_log_level: std::sync::OnceLock<forge_trace::LogLevel>,
+    provider_instances: forge_provider_api::registry::ProviderInstanceRegistry,
     repositories: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
     syntax: Arc<SourceAnalysis>,
@@ -454,26 +455,10 @@ impl SessionRuntime {
         counts
     }
 
-    /// Prepare a repository generation spare while the caller collects its evidence.
-    pub async fn prepare_generation(
-        &self,
-        config: &TextGenerationConfig,
-        workspace: &str,
-        purpose: crate::provider::TextGeneration,
-        request_id: Option<u64>,
-    ) {
-        if let Ok(_activity) = self.admit().await {
-            let _ = self
-                .generation
-                .prepare(config, workspace, purpose, request_id)
-                .await;
-        }
-    }
-
     /// Generate isolated text from provider settings without resolving a conversation controller.
     pub async fn generate_text(
         &self,
-        config: TextGenerationConfig,
+        mut config: TextGenerationConfig,
         workspace: &str,
         purpose: crate::provider::TextGeneration,
         input: &str,
@@ -481,6 +466,21 @@ impl SessionRuntime {
         request_id: Option<u64>,
     ) -> Result<String> {
         let _activity = self.admit().await?;
+        let registry = self.registry.lock().await.clone();
+        if let Some(registry) = registry.filter(|registry| {
+            let root = Path::new(&registry.initialize.data_root);
+            root == config.data_root
+                || dunce::canonicalize(root)
+                    .ok()
+                    .zip(dunce::canonicalize(&config.data_root).ok())
+                    .is_some_and(|(left, right)| left == right)
+        }) {
+            config.provider = registry.runtime.configured_provider_launch(config.provider);
+        } else {
+            let preferences = forge_harness_storage::preferences::open(&config.data_root)?;
+            let (_, features) = crate::settings::ProviderFeatures::read(&preferences)?;
+            features.apply(self.providers, &mut config.provider);
+        }
         self.generation
             .generate(&config, workspace, purpose, input, cancellation, request_id)
             .await
@@ -589,12 +589,15 @@ impl SessionRuntime {
         syntax: Arc<SourceAnalysis>,
     ) -> Self {
         let source = source.into();
+        let provider_instances =
+            forge_provider_api::registry::ProviderInstanceRegistry::new(source);
         Self {
-            providers: source.catalog(),
-            source: source.clone(),
+            providers: provider_instances.catalog(),
+            default_log_level: Default::default(),
+            provider_instances: provider_instances.clone(),
             check_commands: Arc::new(crate::checks::LocalCheckCommands),
             background: crate::generation::BackgroundManager::new(
-                source.clone(),
+                provider_instances.clone(),
                 Arc::clone(&repositories),
                 Arc::clone(&diff),
                 Arc::clone(&syntax),
@@ -604,7 +607,7 @@ impl SessionRuntime {
             syntax,
             markdown_math: None,
             registry: Mutex::new(None),
-            generation: generation::GenerationRuntimes::new(source),
+            generation: generation::GenerationRuntimes::new(provider_instances),
             accepting: AtomicBool::new(true),
             activity: RwLock::new(()),
         }
@@ -650,7 +653,6 @@ impl SessionRuntime {
     ) -> Result<()> {
         let registry = self.registry().await?;
         let controller = registry.owner(session_id).await?;
-        fork_boundary::resume_waiting(&registry, &controller, sink).await?;
         controller.start_provider(sink).await;
         Ok(())
     }
@@ -964,6 +966,7 @@ impl SessionRuntime {
     /// session owners, provider runtimes, and leases.
     pub async fn shutdown(&self, deadline: Duration) -> Result<()> {
         self.accepting.store(false, Ordering::Release);
+        let collect_by = tokio::time::Instant::now() + deadline;
         let (background, sessions, generation) = tokio::join!(
             async {
                 tokio::time::timeout(deadline, self.background.shutdown())
@@ -990,7 +993,16 @@ impl SessionRuntime {
             (Err(error), Err(generation)) => Err(error.context(format!(
                 "Repository generation shutdown also failed: {generation:#}"
             ))),
-        }
+        }?;
+        let context = crate::provider::operation::OperationControl::fresh(
+            forge_provider_api::ProviderOperation::Shutdown,
+        )?
+        .context()
+        .bounded_by(collect_by);
+        tokio::time::timeout_at(collect_by, self.provider_instances.shutdown(context))
+            .await
+            .context("Provider instance shutdown timed out")??;
+        Ok(())
     }
 
     /// Quiesce every session owner, then release provider runtimes, presentations, and leases.
@@ -1007,9 +1019,11 @@ impl SessionRuntime {
                     .values()
                     .cloned()
                     .collect();
+                // Fence unpublished delivery before collecting in-flight work.
                 for controller in &controllers {
                     controller.input_stopping.store(true, Ordering::Release);
-                    controller.coordinator.submissions.changed.notify_one();
+                    controller.coordinator.submissions.close_admission();
+                    controller.observer.pending.retire();
                     controller.stop_inherited_model_resolution();
                     controller.plan_review.close_all()?;
                     controller.exchange_owner.close().await;
@@ -1036,6 +1050,7 @@ impl SessionRuntime {
                         task.await.context("input worker shutdown failed")?;
                         input.take();
                     }
+                    controller.coordinator.submissions.retire();
                     {
                         let mut subscription = controller.timeout_task.lock().await;
                         if let Some(task) = subscription.as_mut() {
@@ -1055,10 +1070,6 @@ impl SessionRuntime {
             if let Some(registry) = owner.as_ref() {
                 // Every admitted request has finished, so none can retain the connection again.
                 registry.release_client_sink();
-                let mut forks = registry.fork_task.lock().await;
-                while let Some(result) = forks.join_next().await {
-                    result.context("Harness provider fork task failed")?;
-                }
                 let controllers: Vec<_> = registry
                     .controller_by_id
                     .read()
@@ -1068,7 +1079,7 @@ impl SessionRuntime {
                     .collect();
                 for controller in &controllers {
                     controller.input_stopping.store(true, Ordering::Release);
-                    controller.coordinator.submissions.changed.notify_one();
+                    controller.coordinator.submissions.close_admission();
                     controller.finish_exchange_owner().await?;
                     controller.finish_prompt_workers().await?;
                 }
@@ -1166,7 +1177,7 @@ impl SessionRuntime {
             registry.runtime.clone()
         } else {
             let request = initialize.clone();
-            let providers = self.source.clone();
+            let providers = self.provider_instances.clone();
             let repositories = Arc::clone(&self.repositories);
             let diff = Arc::clone(&self.diff);
             let syntax = Arc::clone(&self.syntax);
@@ -1185,10 +1196,26 @@ impl SessionRuntime {
             .await
             .context("Harness runtime initialization worker failed")??
         };
+        if harness.is_none()
+            && let Some(level) = self.default_log_level.get()
+        {
+            runtime.trace().configure_default(*level)?;
+        }
         startup_timing.runtime_ready_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         if let Some(root) = &initialize.config_dir {
-            crate::settings::SettingsStore::open(PathBuf::from(&initialize.data_root).as_path())?
-                .configure_catalog(PathBuf::from(root).as_path())?;
+            let root = dunce::canonicalize(root).context("config_dir does not exist")?;
+            let workspace = match runtime.workspace_kind() {
+                crate::workspace::WorkspaceKind::Git(path)
+                | crate::workspace::WorkspaceKind::Untracked(path) => path,
+            };
+            let settings = runtime.settings_cache.workspace(
+                &workspace.to_string_lossy(),
+                initialize.provider.kind.as_str(),
+            )?;
+            if settings.config_root.as_ref() != Some(&root) {
+                crate::settings::SettingsStore::open(Path::new(&initialize.data_root))?
+                    .configure_catalog(&root)?;
+            }
         }
         startup_timing.settings_catalog_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         if mode == InitializationMode::Services {
@@ -1220,7 +1247,11 @@ impl SessionRuntime {
             let startup_request = initialize.clone();
             let startup_runtime = runtime.clone();
             let broker = tokio::task::spawn_blocking(move || {
-                HarnessBroker::initialize_with_runtime(startup_request, startup_runtime)
+                if mode == InitializationMode::Interactive {
+                    HarnessBroker::initialize_interactive(startup_request, startup_runtime)
+                } else {
+                    HarnessBroker::initialize_with_runtime(startup_request, startup_runtime)
+                }
             })
             .await
             .context("Harness session startup worker failed")?;
@@ -1249,7 +1280,9 @@ impl SessionRuntime {
         }
         let controller = adopted.expect("session selection produced a controller");
         startup_timing.broker_ready_ms = Some(startup_started.elapsed().as_secs_f64() * 1000.0);
-        let snapshot = controller.observer.client_snapshot()?;
+        let opening_publication = (mode == InitializationMode::Interactive)
+            .then(|| controller.publications.live_boundary());
+        let snapshot = controller.attachment_snapshot()?;
         // Detect serialization failures before registering the owner or consuming the reset
         // notice. Reuse these fields so snapshot_serialized_ms measures the actual response.
         let serialized_snapshot = serde_json::to_value(&snapshot)?;
@@ -1289,6 +1322,7 @@ impl SessionRuntime {
             crate::storage::layout::take_reset_notice(&data_root).unwrap_or_default();
         Ok(InitializationReply::Session(StartedSession {
             snapshot: serialized_snapshot,
+            opening_publication,
             startup_timing: StartupTiming {
                 phases: startup_timing,
                 broker: Some(broker_timing),
@@ -1320,8 +1354,6 @@ struct SessionController {
     termination: tokio_util::sync::CancellationToken,
     /// Notify the caller when collection stops making progress and needs an explicit retry.
     shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
-    /// Ready is terminal for this session's native fork. Ordinary input reads it without the broker.
-    provider_fork_ready: AtomicBool,
     /// Name the automatic plan acceptance whose stop was last reported, so input admission
     /// reports a journaled acceptance it will not resubmit once rather than on every pass.
     stopped_plan_acceptance: std::sync::Mutex<Option<String>>,
@@ -1421,6 +1453,14 @@ impl SessionController {
         Ok(crate::provider::terminal_status::BackgroundTerminalStatus::from_inventory(result??))
     }
 
+    /// Reuse the state prepared by the live owner without waiting behind an active turn.
+    fn attachment_snapshot(&self) -> Result<crate::broker::BrokerSnapshot> {
+        match self.broker.try_lock() {
+            Ok(broker) => self.observer.publish_resident(&broker),
+            Err(_) => self.observer.client_snapshot(),
+        }
+    }
+
     /// Build one independently serialized controller from a durable broker session.
     fn new(broker: HarnessBroker) -> impl std::future::Future<Output = Result<Arc<Self>>> {
         Box::pin(Self::start(broker))
@@ -1432,11 +1472,9 @@ impl SessionController {
         let observer = broker.observer();
         // The inherited model settings are checked against the catalog after the open, in
         // `resolve_inherited_model_settings`, because a slow model list must not hold the open.
-        observer.publish_client_snapshot(&broker)?;
         let catalog_request = broker.provider_catalog_request()?;
-        let store = crate::storage::HistoryReader::current(&broker.data_root)?;
-        for plan in store.list_plan(observer.session_id())? {
-            observer.plan_file.reconcile_plan_artifacts(&plan)?;
+        if let Some(plan) = observer.admission.runtime()?.active_plan.as_deref() {
+            observer.plan_file.reconcile_plan_artifacts(plan)?;
             if matches!(
                 plan.state,
                 crate::plan::PlanState::Generating
@@ -1451,6 +1489,9 @@ impl SessionController {
         }
 
         let input = observer.input.clone();
+        if broker.is_provisional() {
+            input.begin_provisional();
+        }
         broker.input_wakeup = Some(input.changed.clone());
         let history = broker.history_writer.clone();
         let pending = broker.pending.clone();
@@ -1486,10 +1527,6 @@ impl SessionController {
             stop_request: Mutex::new(()),
             termination: tokio_util::sync::CancellationToken::new(),
             shutdown_failure: tokio::sync::watch::Sender::new(None),
-            provider_fork_ready: AtomicBool::new(matches!(
-                broker.provider_fork_state(),
-                ProviderForkState::Ready
-            )),
             data_root: broker.data_root.clone(),
             observer,
             timeout_task: Mutex::new(None),
@@ -1599,7 +1636,8 @@ impl SessionController {
         }
         self.stop_inherited_model_resolution();
         self.input_stopping.store(true, Ordering::Release);
-        self.coordinator.submissions.changed.notify_one();
+        self.coordinator.submissions.close_admission();
+        self.observer.pending.retire();
         if let Err(error) = self.plan_review.close_all() {
             retain_shutdown_failure(&mut failure, error);
         }
@@ -1702,6 +1740,7 @@ impl SessionController {
     /// worker ends by itself. The listeners have no work to finish and are aborted. `stage`
     /// names the caller's purpose in each failure, such as "before deletion".
     async fn stop_session_tasks(&self, stage: &str) -> Result<()> {
+        self.observer.pending.retire();
         let mut failure = None;
         {
             let mut input = self.input_task.lock().await;
@@ -1732,6 +1771,7 @@ impl SessionController {
             }
         }
         let mut observation = self.session_event_task.lock().await;
+        self.coordinator.submissions.retire();
         if let Some(task) = observation.as_mut() {
             task.abort();
             match task.await {
@@ -1786,9 +1826,8 @@ impl SessionController {
 
     /// Request owner-controlled recovery for an input the owner will queue, without waiting.
     ///
-    /// The input reaches the owner's durable queue while the provider recovers, so a prompt
-    /// sent during a stop's cleanup or a restart is never held outside the owner, where an
-    /// editor exit would lose it and where it would block the requests behind it. The owner
+    /// The input reaches the owner's live queue during provider recovery without
+    /// blocking later requests. The owner
     /// starts no delivery until the recovery ends, and a failed recovery leaves the input
     /// queued beside the reported cause.
     async fn recover_session_events_for_queued_input(
@@ -1882,7 +1921,6 @@ impl SessionController {
         }));
         Ok(())
     }
-
 }
 
 fn retain_shutdown_failure(
@@ -1902,7 +1940,8 @@ impl Drop for SessionController {
             task.task.abort();
         }
         self.input_stopping.store(true, Ordering::Release);
-        self.coordinator.submissions.changed.notify_one();
+        self.coordinator.submissions.retire();
+        self.observer.pending.retire();
         if let Some(task) = self.timeout_task.get_mut().take() {
             task.abort();
         }
@@ -1921,8 +1960,6 @@ struct SessionControllerRegistry {
     reopen: Mutex<()>,
     /// Serialize lookup and creation of a discussion reservation.
     thread_open: Mutex<()>,
-    provider_fork_by_id: RwLock<HashMap<String, Arc<ProviderForkGate>>>,
-    fork_task: Mutex<JoinSet<()>>,
     /// Release source-turn waits before shutdown waits for request activity.
     fork_wait_shutdown: tokio::sync::watch::Sender<bool>,
     /// The editor connection, retained from requests so work no request started, such as a
@@ -1951,49 +1988,6 @@ impl crate::broker::session_message::SessionMessageRoute for RegistryMessageRout
     }
 }
 
-/// Coordinates queued child work with one asynchronous provider fork.
-struct ProviderForkGate {
-    outcome: Mutex<Option<std::result::Result<(), Arc<crate::error::HarnessError>>>>,
-    notify: Notify,
-    cancellation: tokio_util::sync::CancellationToken,
-}
-
-impl ProviderForkGate {
-    /// Build a pending gate before the child snapshot reaches the client.
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            outcome: Mutex::new(None),
-            notify: Notify::new(),
-            cancellation: tokio_util::sync::CancellationToken::new(),
-        })
-    }
-
-    /// Publish provider preparation once durable child state reflects the outcome.
-    async fn complete(&self, outcome: Result<()>) {
-        self.complete_shared(outcome.map_err(Arc::new)).await;
-    }
-
-    /// Publish a shared failure so the gate and its initiating caller retain the same cause.
-    async fn complete_shared(
-        &self,
-        outcome: std::result::Result<(), Arc<crate::error::HarnessError>>,
-    ) {
-        *self.outcome.lock().await = Some(outcome);
-        self.notify.notify_waiters();
-    }
-
-    /// Wait for provider preparation without blocking unrelated session controllers.
-    async fn wait(&self) -> Result<()> {
-        loop {
-            let notified = self.notify.notified();
-            if let Some(outcome) = self.outcome.lock().await.clone() {
-                return outcome.map_err(shared_fork_failure);
-            }
-            notified.await;
-        }
-    }
-}
-
 impl SessionControllerRegistry {
     /// Build the registry with the session selected by broker initialization.
     fn new(
@@ -2010,8 +2004,6 @@ impl SessionControllerRegistry {
             stopped_epoch_by_id: std::sync::Mutex::default(),
             reopen: Mutex::new(()),
             thread_open: Mutex::new(()),
-            provider_fork_by_id: RwLock::new(HashMap::new()),
-            fork_task: Mutex::new(JoinSet::new()),
             fork_wait_shutdown: tokio::sync::watch::channel(false).0,
             client_sink: std::sync::Mutex::new(None),
             runtime,
@@ -2049,8 +2041,7 @@ impl SessionControllerRegistry {
 
     /// Queue one message in its target session, as that session's editor queues user input.
     ///
-    /// The target is resolved, waits for its own fork, and attaches its publishers first, so a
-    /// target that no tab has opened in this process still runs the message and reports it.
+    /// The addressed owner must already be live so a successful message has a recipient.
     async fn deliver_session_message(
         self: &Arc<Self>,
         message: crate::broker::session_message::SessionMessage,
@@ -2064,15 +2055,16 @@ impl SessionControllerRegistry {
             .context("no editor connection can show the message")?;
         let target_session_id = message.target_session_id;
         let controller = self
-            .resolve(&target_session_id)
+            .controller_by_id
+            .read()
             .await
-            .with_context(|| format!("open target session {target_session_id}"))?;
+            .get(&target_session_id)
+            .cloned()
+            .with_context(|| format!("target session {target_session_id} is offline"))?;
         ensure!(
             !controller.input_stopping.load(Ordering::Acquire),
             "target session {target_session_id} is closing"
         );
-        self.await_provider_fork(&target_session_id, &controller, &client_sink)
-            .await?;
         controller.recover_session_events(&client_sink).await?;
         controller.attach_session_events(&client_sink).await?;
         controller.attach_input(&client_sink).await?;
@@ -2152,7 +2144,8 @@ impl SessionControllerRegistry {
     }
 
     async fn resolve(&self, session_id: &str) -> Result<Arc<SessionController>> {
-        self.resolve_with(session_id, HarnessBroker::initialize_local).await
+        self.resolve_with(session_id, HarnessBroker::initialize_local)
+            .await
     }
 
     /// Keep implicit owner lookups local. Only a user resume can change workspaces.
@@ -2162,7 +2155,14 @@ impl SessionControllerRegistry {
         open: fn(InitializeRequest, Arc<BrokerRuntime>) -> Result<HarnessBroker>,
     ) -> Result<Arc<SessionController>> {
         {
+            let lock_started = Instant::now();
             let controllers = self.controller_by_id.read().await;
+            tracing::info!(
+                event_name = "startup.resolve",
+                session_id,
+                phase = "controller_read_wait",
+                duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
+            );
             ensure!(
                 self.stopped_epoch(session_id)?.is_none(),
                 "Harness session is stopped. Resume it before using it."
@@ -2171,7 +2171,15 @@ impl SessionControllerRegistry {
                 return Ok(controller.clone());
             }
         }
+        let lock_started = Instant::now();
         let mut controllers = self.controller_by_id.write().await;
+        tracing::info!(
+            event_name = "startup.resolve",
+            session_id,
+            phase = "controller_write_wait",
+            duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
+        );
+        let load_started = Instant::now();
         ensure!(
             self.stopped_epoch(session_id)?.is_none(),
             "Harness session is stopped. Resume it before using it."
@@ -2181,6 +2189,13 @@ impl SessionControllerRegistry {
         }
         let controller = self.load_controller(session_id, open).await?;
         controllers.insert(session_id.to_owned(), controller.clone());
+        drop(controllers);
+        tracing::info!(
+            event_name = "startup.resolve",
+            session_id,
+            phase = "controller_write_hold",
+            duration_ms = load_started.elapsed().as_secs_f64() * 1000.0
+        );
         Ok(controller)
     }
 
@@ -2203,19 +2218,14 @@ impl SessionControllerRegistry {
         initialize.session_id = Some(session_id.to_owned());
         initialize.new_session_name = None;
         let runtime = self.runtime.clone();
-        let broker = tokio::task::spawn_blocking(move || {
-            open(initialize, runtime)
-        })
-        .await
-        .context("Harness session resume worker failed")??;
+        let broker = tokio::task::spawn_blocking(move || open(initialize, runtime))
+            .await
+            .context("Harness session resume worker failed")??;
         crate::error::ensure!(
             broker.observer().session_id() == session_id,
             "resolved Harness controller does not own requested session {session_id}"
         );
-        let controller = SessionController::new(broker).await?;
-        self.fail_interrupted_provider_fork(session_id, &controller)
-            .await?;
-        Ok(controller)
+        SessionController::new(broker).await
     }
 
     /// Read a source session without waiting on its execution owner.
@@ -2244,10 +2254,19 @@ impl SessionControllerRegistry {
     /// An owner whose provider stopped and could not be restarted never executes again, and the
     /// cached controller would keep answering every prompt with that failure. Resuming such a
     /// session stops its controller, retires its binding, and resolves a fresh controller from
-    /// storage, which keeps the transcript and the saved input queue. A healthy owner is returned
+    /// storage with its committed transcript and an empty inbox. A healthy owner is returned
     /// unchanged. Only this session's binding is rebuilt: a provider runtime that the host shares
     /// between sessions and that cannot start again stays failed until the host restarts.
-    async fn resolve_reopening(&self, session_id: &str) -> Result<Arc<SessionController>> {
+    async fn resolve_reopening(
+        &self,
+        session_id: &str,
+        attached: bool,
+    ) -> Result<Arc<SessionController>> {
+        let open = if attached {
+            HarnessBroker::initialize_interactive
+        } else {
+            HarnessBroker::initialize_with_runtime
+        };
         let _reopen = self.reopen.lock().await;
         let stopped = {
             let _controllers = self.controller_by_id.read().await;
@@ -2259,7 +2278,7 @@ impl SessionControllerRegistry {
                 !controllers.contains_key(session_id),
                 "Harness session stop has not completed"
             );
-            let controller = self.load_controller(session_id, HarnessBroker::initialize_with_runtime).await?;
+            let controller = self.load_controller(session_id, open).await?;
             controllers.insert(session_id.to_owned(), controller.clone());
             self.stopped_epoch_by_id
                 .lock()
@@ -2267,7 +2286,7 @@ impl SessionControllerRegistry {
                 .remove(session_id);
             return Ok(controller);
         }
-        let controller = self.resolve_with(session_id, HarnessBroker::initialize_with_runtime).await?;
+        let controller = self.resolve_with(session_id, open).await?;
         if !controller.execution_failed() {
             return Ok(controller);
         }
@@ -2288,430 +2307,6 @@ impl SessionControllerRegistry {
         drop(controller);
         self.resolve(session_id).await
     }
-
-    /// Record a `Preparing` fork that has no live gate as failed.
-    ///
-    /// Only `start_session_fork` creates a gate, before it resolves the child, and the gate lives
-    /// until the fork task records its outcome. A gateless `Preparing` child therefore belongs to a
-    /// fork that a previous host quit or that failed before its task started, and nothing else
-    /// will ever complete it.
-    async fn fail_interrupted_provider_fork(
-        &self,
-        session_id: &str,
-        controller: &SessionController,
-    ) -> Result<()> {
-        let mut broker = controller.broker.lock().await;
-        if !matches!(
-            broker.provider_fork_state(),
-            ProviderForkState::Preparing { .. }
-        ) || self
-            .provider_fork_by_id
-            .read()
-            .await
-            .contains_key(session_id)
-        {
-            return Ok(());
-        }
-        broker.complete_provider_fork(Err(
-            "provider fork preparation was interrupted before this broker resumed".into(),
-        ))?;
-        // The controller's status was drawn while the fork still read as preparing; no editor
-        // has attached to it yet, so redrawing it is enough.
-        broker.provider_fork_status_events().map(drop)
-    }
-
-    /// Queue provider-bound child work until its native fork reaches durable readiness.
-    ///
-    /// A request that finds the fork failed starts a new native attempt instead of reporting the
-    /// stored failure, so a child whose fork failed recovers on its next input. A request that
-    /// waited on an attempt reports that attempt's failure and leaves the retry to the next one.
-    async fn await_provider_fork(
-        self: &Arc<Self>,
-        session_id: &str,
-        controller: &Arc<SessionController>,
-        message_sink: &MessageSender,
-    ) -> Result<()> {
-        if controller.provider_fork_ready.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let provider_fork_state = controller.broker.lock().await.provider_fork_state();
-        match provider_fork_state {
-            ProviderForkState::Ready => return Ok(()),
-            ProviderForkState::Failed { .. } => {}
-            ProviderForkState::BoundaryUnavailable { message, .. } => {
-                crate::error::bail!("{message}")
-            }
-            ProviderForkState::WaitingForTurn { turn_id, .. } => {
-                let gate = fork_boundary::resume_waiting(self, controller, message_sink).await?;
-                if let Some(gate) = gate {
-                    return gate.wait().await;
-                }
-                match controller.broker.lock().await.provider_fork_state() {
-                    ProviderForkState::Ready => return Ok(()),
-                    ProviderForkState::BoundaryUnavailable { message, .. } => {
-                        crate::error::bail!("{message}")
-                    }
-                    ProviderForkState::WaitingForTurn { .. } => {
-                        crate::error::bail!("fork is waiting for source turn {turn_id}")
-                    }
-                    ProviderForkState::Preparing { .. } | ProviderForkState::Failed { .. } => {}
-                }
-            }
-            ProviderForkState::Preparing { .. } => {
-                let gate = self
-                    .provider_fork_by_id
-                    .read()
-                    .await
-                    .get(session_id)
-                    .cloned();
-                if let Some(gate) = gate {
-                    return gate.wait().await;
-                }
-                // The initial session is opened without `resolve`, so its interrupted fork is
-                // recorded here instead. A fork that finished since the state read has already
-                // removed its gate, so the retry below reads the state again.
-                self.fail_interrupted_provider_fork(session_id, controller)
-                    .await?;
-            }
-        }
-        self.retry_provider_fork(session_id, controller, message_sink)
-            .await
-    }
-
-    /// Start a new native attempt for a child whose fork failed, or join the one already running.
-    async fn retry_provider_fork(
-        self: &Arc<Self>,
-        session_id: &str,
-        controller: &Arc<SessionController>,
-        message_sink: &MessageSender,
-    ) -> Result<()> {
-        controller
-            .exchange_owner
-            .attach_publications(message_sink.clone())
-            .await?;
-        let gate = {
-            // The fork task lock serializes retries, so concurrent requests share one attempt.
-            let mut fork_task = self.fork_task.lock().await;
-            ensure!(
-                !controller.input_stopping.load(Ordering::Acquire),
-                "Harness session is closing"
-            );
-            let running = self
-                .provider_fork_by_id
-                .read()
-                .await
-                .get(session_id)
-                .cloned();
-            match running {
-                Some(gate) => gate,
-                None => {
-                    // The gate exists before the state leaves `Failed`, so no other request
-                    // mistakes this attempt for one interrupted by a previous host.
-                    let gate = ProviderForkGate::new();
-                    self.provider_fork_by_id
-                        .write()
-                        .await
-                        .insert(session_id.to_owned(), Arc::clone(&gate));
-                    // The retry reopens the fork, so the status names the preparation the input
-                    // now waits on before the attempt starts.
-                    let provider_request = {
-                        let mut broker = controller.broker.lock().await;
-                        broker.retry_provider_fork().and_then(|provider_request| {
-                            let status_events = match provider_request {
-                                Some(_) => broker.provider_fork_status_events()?,
-                                None => Vec::new(),
-                            };
-                            Ok(provider_request.map(|request| (request, status_events)))
-                        })
-                    };
-                    match provider_request {
-                        Ok(Some((provider_request, status_events))) => {
-                            let mut publication_failures = Vec::new();
-                            for event in status_events {
-                                // A closed editor connection leaves nothing to show the row to;
-                                // the attempt still runs for the input that waits on it.
-                                if let Err(error) =
-                                    controller.publish_request_event(event, message_sink).await
-                                {
-                                    publication_failures
-                                        .push(error.context("publish provider fork retry status"));
-                                }
-                            }
-                            fork_task.spawn(run_provider_fork(
-                                Arc::clone(self),
-                                Arc::clone(controller),
-                                Arc::clone(&gate),
-                                provider_request,
-                                Ok(None),
-                                ProviderForkPublication {
-                                    announcement: None,
-                                    failures: publication_failures,
-                                    message_sink: message_sink.clone(),
-                                },
-                            ));
-                        }
-                        Ok(None) => {
-                            self.provider_fork_by_id.write().await.remove(session_id);
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            self.provider_fork_by_id.write().await.remove(session_id);
-                            return Err(error);
-                        }
-                    }
-                    gate
-                }
-            }
-        };
-        gate.wait().await
-    }
-}
-
-/// Report whether a native fork failed only because its source conversation is executing.
-fn fork_source_is_executing(error: &crate::error::HarnessError) -> bool {
-    match error.kind() {
-        crate::error::HarnessError::ProviderError(error) => {
-            provider_fork_source_is_executing(error)
-        }
-        _ => false,
-    }
-}
-
-fn provider_fork_source_is_executing(error: &crate::provider::ProviderError) -> bool {
-    match error {
-        crate::provider::ProviderError::Failure { failure, .. } => {
-            failure.operation() == forge_provider_api::ProviderOperation::ThreadFork
-                && failure.kind() == forge_provider_api::ProviderFailureKind::ExecutionActive
-                && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
-        }
-        crate::provider::ProviderError::PreparationFailed(source) => {
-            provider_fork_source_is_executing(source)
-        }
-        _ => false,
-    }
-}
-
-fn shared_fork_failure(error: Arc<crate::error::HarnessError>) -> crate::error::HarnessError {
-    if let crate::error::HarnessError::ProviderError(provider) = error.kind() {
-        return crate::error::HarnessError::from(provider.as_ref().clone());
-    }
-    let kind = if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) {
-        forge_provider_api::ProviderFailureKind::Cancelled
-    } else {
-        forge_provider_api::ProviderFailureKind::Unknown
-    };
-    crate::provider::ProviderError::failure(forge_provider_api::ProviderOperation::ThreadFork, kind)
-        .with_source(error)
-        .into()
-}
-
-/// Keep the fork response and session creation ahead of the provider outcome.
-struct ProviderForkPublication {
-    /// A dropped sender also releases the outcome after a failed announcement.
-    announcement: Option<tokio::sync::oneshot::Receiver<()>>,
-    failures: Vec<crate::HarnessError>,
-    message_sink: MessageSender,
-}
-
-/// Run one native fork attempt for a durable child and publish its outcome through the gate.
-async fn run_provider_fork(
-    registry: Arc<SessionControllerRegistry>,
-    child_controller: Arc<SessionController>,
-    gate: Arc<ProviderForkGate>,
-    provider_request: crate::provider::ProviderForkRequest,
-    source_reservation: Result<Option<ExecutionPermit>>,
-    publication: ProviderForkPublication,
-) {
-    let provider = child_controller.provider_handle();
-    let provider_started = Instant::now();
-    let copies_live_conversation = provider_request.checkpoint_id.is_none();
-    let (mut result, reservation) = match source_reservation {
-        Ok(reservation) => (
-            provider
-                .thread_fork_with_cancellation(provider_request, Some(&gate.cancellation))
-                .await
-                .map_err(|error| Arc::new(error.into())),
-            reservation,
-        ),
-        Err(message) => {
-            return publish_provider_fork(
-                registry,
-                child_controller,
-                gate,
-                Err(Arc::new(message)),
-                publication,
-            )
-            .await;
-        }
-    };
-    // The source started a turn after the fork selected its live conversation. The recorded
-    // checkpoint names the same history the child inherited, and stays readable meanwhile.
-    if copies_live_conversation
-        && result
-            .as_ref()
-            .is_err_and(|error| fork_source_is_executing(error))
-    {
-        let checkpoint_request = child_controller
-            .broker
-            .lock()
-            .await
-            .provider_fork_checkpoint_request();
-        match checkpoint_request {
-            Ok(Some(checkpoint_request)) => {
-                result = provider
-                    .thread_fork_with_cancellation(checkpoint_request, Some(&gate.cancellation))
-                    .await
-                    .map_err(|error| Arc::new(error.into()));
-            }
-            Ok(None) => {
-                let primary = Arc::clone(
-                    result
-                        .as_ref()
-                        .expect_err("fallback is requested after a failed fork"),
-                );
-                result = Err(Arc::new(shared_fork_failure(primary).context(
-                    "the source session is running and recorded no checkpoint to fork from",
-                )));
-            }
-            Err(secondary) => {
-                let primary = Arc::clone(
-                    result
-                        .as_ref()
-                        .expect_err("fallback is requested after a failed fork"),
-                );
-                result = Err(Arc::new(
-                    shared_fork_failure(primary).with_secondary(secondary),
-                ));
-            }
-        }
-    }
-    drop(reservation);
-    let mut result = result;
-    if let Ok(result) = &mut result {
-        result.timing.push(crate::provider::ProviderTimingRecord {
-            phase: "broker.provider_total".into(),
-            duration_ms: provider_started.elapsed().as_secs_f64() * 1000.0,
-        });
-    }
-    publish_provider_fork(registry, child_controller, gate, result, publication).await;
-}
-
-async fn publish_provider_fork(
-    registry: Arc<SessionControllerRegistry>,
-    child_controller: Arc<SessionController>,
-    gate: Arc<ProviderForkGate>,
-    result: std::result::Result<
-        crate::provider::ProviderForkResult,
-        Arc<crate::error::HarnessError>,
-    >,
-    publication: ProviderForkPublication,
-) {
-    let ProviderForkPublication {
-        announcement,
-        failures: publication_failures,
-        message_sink,
-    } = publication;
-    let child_session_id = child_controller.observer.session_id().to_owned();
-    if let Some(announcement) = announcement {
-        let _ = announcement.await;
-    }
-    let mut readiness = result.as_ref().map(|_| ()).map_err(Arc::clone);
-    for error in publication_failures {
-        readiness = merge_fork_failure(readiness, error);
-    }
-    let transport = child_controller
-        .exchange_owner
-        .attach_publications(message_sink.clone())
-        .await;
-    // The status that no longer names the preparation follows the outcome under the same
-    // lock, so no turn's publication falls between them. A status that cannot be redrawn
-    // leaves the committed outcome standing and is recorded instead.
-    let completion = {
-        let mut broker = child_controller.broker.lock().await;
-        match broker.complete_provider_fork(
-            result.map_err(|error| crate::storage::error_message(error.as_ref())),
-        ) {
-            Ok(event) => Ok((event, broker.provider_fork_status_events())),
-            Err(error) => Err(error),
-        }
-    };
-    if let Err(error) = transport {
-        readiness =
-            merge_fork_failure(readiness, error.context("attach provider fork publication"));
-    }
-    match completion {
-        Ok((event, status_events)) => {
-            if matches!(
-                child_controller.broker.lock().await.provider_fork_state(),
-                ProviderForkState::Ready
-            ) {
-                child_controller
-                    .provider_fork_ready
-                    .store(true, Ordering::Release);
-            }
-            let status_events = match status_events {
-                Ok(events) => events,
-                Err(error) => {
-                    readiness = merge_fork_failure(
-                        readiness,
-                        error.context("read provider fork status after settlement"),
-                    );
-                    Vec::new()
-                }
-            };
-            for event in std::iter::once(event).chain(status_events) {
-                if let Err(error) = child_controller
-                    .publish_request_event(event, &message_sink)
-                    .await
-                {
-                    readiness = merge_fork_failure(
-                        readiness,
-                        error.context("deliver provider fork outcome"),
-                    );
-                }
-            }
-        }
-        Err(error) => {
-            readiness =
-                merge_fork_failure(readiness, error.context("persist provider fork outcome"));
-        }
-    }
-    if readiness.is_ok() {
-        child_controller.start_provider(&message_sink).await;
-    }
-    complete_fork_gate(
-        &registry,
-        &child_session_id,
-        &gate,
-        readiness.map_err(shared_fork_failure),
-    )
-    .await;
-}
-
-async fn complete_fork_gate(
-    registry: &SessionControllerRegistry,
-    child_session_id: &str,
-    gate: &Arc<ProviderForkGate>,
-    readiness: Result<()>,
-) {
-    let mut provider_fork_by_id = registry.provider_fork_by_id.write().await;
-    gate.complete(readiness).await;
-    if provider_fork_by_id
-        .get(child_session_id)
-        .is_some_and(|registered| Arc::ptr_eq(registered, gate))
-    {
-        provider_fork_by_id.remove(child_session_id);
-    }
-}
-
-fn merge_fork_failure(
-    readiness: std::result::Result<(), Arc<crate::error::HarnessError>>,
-    secondary: crate::error::HarnessError,
-) -> std::result::Result<(), Arc<crate::error::HarnessError>> {
-    Err(Arc::new(match readiness {
-        Ok(()) => secondary,
-        Err(primary) => shared_fork_failure(primary).with_secondary(secondary),
-    }))
 }
 
 async fn analyze_plan_source(
@@ -2893,6 +2488,7 @@ async fn dispatch_session(
                 .decode_params::<Option<crate::protocol::session::ForkSession>>()?
                 .unwrap_or_default(),
             Some(request.id),
+            request.params.get("attachment"),
             crate::broker::ForkTarget::Conversation,
             message_sink,
         )
@@ -2949,12 +2545,31 @@ async fn dispatch_session(
             .await
             .map(|_| None);
     }
+    if controller.coordinator.submissions.is_provisional() && cancellation::handles(&request) {
+        drop(admission.take());
+        cancellation::apply(&controller, &request, message_sink).await?;
+        return Ok(None);
+    }
+    if controller.coordinator.submissions.is_provisional()
+        && matches!(
+            method,
+            RuntimeMethod::SessionInputApply
+                | RuntimeMethod::SessionInputGet
+                | RuntimeMethod::SessionInputOperationGet
+        )
+    {
+        drop(admission.take());
+        controller.attach_input(message_sink).await?;
+        return controller
+            .input_request(request, method, message_sink)
+            .await
+            .map(|_| None);
+    }
     // A submission, retry, or queue resume can start delivery, so it recovers a closed or
     // uncertain provider generation first, as a prompt does. A resumed queue in a session
     // loaded with an uncertain configuration otherwise waits for a later submission.
     let starts_delivery = if method == RuntimeMethod::SessionInputApply
-        && (!controller.provider_fork_ready.load(Ordering::Acquire)
-            || controller.observer.session_events().is_closed()
+        && (controller.observer.session_events().is_closed()
             || controller.task_controller.configuration_is_uncertain())
     {
         let operation: crate::input::InputOperation = request.decode_params()?;
@@ -2972,12 +2587,6 @@ async fn dispatch_session(
     } else {
         false
     };
-    // Provider-bound child work waits for its native fork, or it would open fresh history.
-    if method.requires_provider_fork() || starts_delivery {
-        registry
-            .await_provider_fork(&session_id, &controller, message_sink)
-            .await?;
-    }
     if starts_delivery {
         controller
             .recover_session_events_for_queued_input(message_sink)
@@ -3434,75 +3043,19 @@ async fn publish_execution_completion(
     Ok(())
 }
 
-async fn route_new_session(
-    registry: Arc<SessionControllerRegistry>,
-    session_id: String,
-    provider: &str,
-    model: Option<crate::broker::NewSessionModel>,
-    request_id: u64,
-    params: crate::protocol::session::NewSessionRequest,
-    message_sink: &MessageSender,
-) -> Result<()> {
-    let model_verified = model.is_some();
-    let child = prepare_new_session_with_model(
-        registry.runtime.providers,
-        PathBuf::from(&registry.initialize.data_root).as_path(),
-        &registry.initialize.client_id,
-        provider,
-        registry
-            .runtime
-            .provider_handle(provider)?
-            .descriptor()
-            .capability
-            .native_compact,
-        &session_id,
-        params.name.as_deref(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64,
-        model,
-    )?;
-    let child_controller = registry.resolve(&child.id).await?;
-    if model_verified {
-        child_controller
-            .broker
-            .lock()
-            .await
-            .mark_new_session_model_verified();
-    }
-    if params.wait_for_provider {
-        child_controller.wait_for_provider(message_sink).await?;
-    }
-    let snapshot = child_controller.broker.lock().await.snapshot()?;
-    message_sink
-        .send_response(Response::success(request_id, snapshot)?)
-        .await?;
-    message_sink
-        .send_event(SessionEvent::new(
-            child.id.clone(),
-            forge_protocol::contract::SessionEventName::SessionCreated,
-            child,
-        )?)
-        .await?;
-    child_controller.start_provider(message_sink).await;
-    Ok(())
-}
-
+/// Copy the selected checkpoint before making the child discoverable.
 async fn start_session_fork(
     registry: Arc<SessionControllerRegistry>,
     session_id: String,
     params: crate::protocol::session::ForkSession,
     response_id: Option<u64>,
+    attachment: Option<&Value>,
     target: crate::broker::ForkTarget,
     message_sink: &MessageSender,
-) -> Result<(Arc<SessionController>, Arc<ProviderForkGate>)> {
-    let mut task = registry.fork_task.lock().await;
-    while let Some(result) = task.try_join_next() {
-        result.context("Harness provider fork task failed")?;
-    }
-    drop(task);
+) -> Result<()> {
+    let started = Instant::now();
     let source_session_id = params.session_id.as_deref().unwrap_or(&session_id);
+    let mut timing = Vec::new();
     let source = registry
         .controller_by_id
         .read()
@@ -3511,177 +3064,284 @@ async fn start_session_fork(
         .cloned();
     let provider = match &source {
         Some(controller) => controller.provider_handle(),
-        None => registry
-            .runtime
-            .provider_handle(&registry.saved_root(source_session_id)?.provider)?,
+        None => registry.runtime.session_provider_handle(
+            &registry.saved_root(source_session_id)?.provider,
+            source_session_id,
+        )?,
     };
+    record_fork_timing(&mut timing, source_session_id, "service.source", started);
     let descriptor = provider.descriptor();
-    let data_root = std::path::Path::new(&registry.initialize.data_root);
-    let (preparation, mut idle_reservation) = {
+    let data_root = Path::new(&registry.initialize.data_root);
+    let resident_source = source
+        .as_ref()
+        .and_then(|source| source.broker.try_lock().ok()?.resident_fork_source());
+    let preparation = {
+        let lease_started = Instant::now();
         let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
-        let source_execution = source
-            .as_ref()
-            .map(|source| source.coordinator.execution.as_ref());
-        HarnessBroker::prepare_event_fork(
+        record_fork_timing(
+            &mut timing,
+            source_session_id,
+            "storage.select_lease_wait",
+            lease_started,
+        );
+        let select_started = Instant::now();
+        let prepared = HarnessBroker::prepare_event_fork(
             &mut store,
             descriptor.kind.as_str(),
             &descriptor.capability,
             &session_id,
             &params,
             target,
-            source_execution,
-        )?
+            resident_source,
+        )?;
+        record_fork_timing(
+            &mut timing,
+            source_session_id,
+            "storage.select_fork_boundary",
+            select_started,
+        );
+        prepared
     };
-    let child_session_id = preparation.child.id.clone();
-    // The gate exists before the child controller, so resolution never mistakes this live fork for
-    // one interrupted by a previous host and fails it.
-    let gate = ProviderForkGate::new();
-    registry
-        .provider_fork_by_id
-        .write()
+    // Capture the immutable rendering before native work. A cache miss leaves the normal read path.
+    let fork_prefix = source
+        .as_ref()
+        .zip(preparation.storage.rendered_boundary())
+        .and_then(|(source, (exchange_id, keep_inherited_prefix))| {
+            let lock_started = Instant::now();
+            let presentation = source.presentation.lock().ok()?;
+            record_fork_timing(
+                &mut timing,
+                source_session_id,
+                "presentation.source_lock_wait",
+                lock_started,
+            );
+            let capture_started = Instant::now();
+            let prefix =
+                presentation.capture_fork_prefix(&exchange_id.to_string(), keep_inherited_prefix);
+            drop(presentation);
+            record_fork_timing(
+                &mut timing,
+                source_session_id,
+                "presentation.capture_prefix",
+                capture_started,
+            );
+            prefix
+        });
+
+    // The editor can attach the selected lineage while the native copy runs. Reuse compatible
+    // rendered entries or read the bounded page from the uncommitted pin.
+    if attachment.is_some() && preparation.provider_request.is_some() {
+        let child_started = Instant::now();
+        let initialize = registry.initialize.clone();
+        let runtime = registry.runtime.clone();
+        let broker = tokio::task::spawn_blocking(move || {
+            HarnessBroker::initialize_native_fork(initialize, runtime, preparation, provider)
+        })
         .await
-        .insert(child_session_id.clone(), Arc::clone(&gate));
-    let child_started = std::time::Instant::now();
-    let child_controller = match registry.resolve(&child_session_id).await {
+        .context("fork reservation worker failed")??;
+        let controller = SessionController::new(broker).await?;
+        let child_id = controller.observer.session_id().to_owned();
+        if let Some(prefix) = fork_prefix {
+            controller
+                .presentation
+                .lock()
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                .stage_fork_prefix(prefix);
+        }
+        registry
+            .controller_by_id
+            .write()
+            .await
+            .insert(child_id.clone(), controller.clone());
+        record_fork_timing(
+            &mut timing,
+            &child_id,
+            "service.reserve_child",
+            child_started,
+        );
+        let publication = controller.publications.live_boundary();
+        let snapshot = controller.attachment_snapshot()?;
+        let child = snapshot.session.clone();
+        if let Some(response_id) = response_id {
+            controller
+                .send_attached(
+                    response_id,
+                    publication,
+                    crate::protocol::session::ForkSnapshot {
+                        snapshot,
+                        fork_performance: crate::protocol::session::ForkPerformance {
+                            total_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            timing,
+                            provider_pending: true,
+                        },
+                    },
+                    attachment,
+                    message_sink,
+                )
+                .await?;
+        }
+        message_sink
+            .send_event(SessionEvent::new(
+                child_id,
+                forge_protocol::contract::SessionEventName::SessionCreated,
+                child,
+            )?)
+            .await?;
+        return Ok(());
+    }
+
+    // Leave both the SQLite writer and the source controller free during the native call.
+    let native = match preparation.provider_request {
+        Some(request) => {
+            let native_started = Instant::now();
+            let owner = request.target.clone();
+            let result = match provider.thread_fork_open(request).await {
+                Ok(result) => result,
+                Err(error) => {
+                    let error = crate::HarnessError::from(error)
+                        .context("copy the selected native checkpoint");
+                    return Err(close_failed_live_fork(&provider, &owner, error).await);
+                }
+            };
+            record_fork_timing(
+                &mut timing,
+                source_session_id,
+                "provider.copy_checkpoint",
+                native_started,
+            );
+            timing.extend(result.timing);
+            Some((owner, result.provider_session_id))
+        }
+        None => None,
+    };
+
+    let committed = (|| {
+        let lease_started = Instant::now();
+        let mut store = crate::storage::writer::HistoryWriter::lease_for(data_root)?;
+        record_fork_timing(
+            &mut timing,
+            source_session_id,
+            "storage.commit_lease_wait",
+            lease_started,
+        );
+        let commit_started = Instant::now();
+        let committed = store.commit_session_fork(
+            preparation.storage,
+            preparation.creation,
+            native.as_ref().map(|(_, id)| id.as_str()),
+        );
+        record_fork_timing(
+            &mut timing,
+            source_session_id,
+            "storage.commit_child",
+            commit_started,
+        );
+        committed
+    })();
+    let child_id = match (committed, native.as_ref()) {
+        (Ok(child), _) => child,
+        (Err(error), Some((owner, _))) => {
+            return Err(close_failed_live_fork(&provider, owner, error).await);
+        }
+        (Err(error), None) => return Err(error),
+    };
+    let child_started = Instant::now();
+    let controller = match registry
+        .resolve(&child_id)
+        .await
+        .context("open forked session")
+    {
         Ok(controller) => controller,
         Err(error) => {
-            // The persisted child stays `Preparing` without a gate, and its next resolution
-            // records the interrupted fork as failed.
-            let error = Arc::new(error.context("open forked session"));
-            gate.complete_shared(Err(Arc::clone(&error))).await;
-            registry
-                .provider_fork_by_id
-                .write()
-                .await
-                .remove(&child_session_id);
-            return Err(shared_fork_failure(error));
+            return Err(match &native {
+                Some((owner, _)) => close_failed_live_fork(&provider, owner, error).await,
+                None => error,
+            });
         }
     };
-    let child_start_ms = child_started.elapsed().as_secs_f64() * 1000.0;
-
-    // Spawn the fork before any fallible delivery, so a failed response or event cannot leave the
-    // gate pending forever. The task holds its outcome until the child is announced.
-    let (announced, announcement) = tokio::sync::oneshot::channel::<()>();
-    let child_result = Arc::clone(&child_controller);
-    let gate_result = Arc::clone(&gate);
-    let provider_pending = !matches!(
-        &preparation.child.provider_fork_state,
-        ProviderForkState::Ready
+    record_fork_timing(
+        &mut timing,
+        &child_id,
+        "service.resolve_child",
+        child_started,
     );
-    let mut task = registry.fork_task.lock().await;
-    match (
-        preparation.provider_request,
-        &preparation.child.provider_fork_state,
-    ) {
-        (Some(provider_request), _) => {
-            let reservation = if provider_request.checkpoint_id.is_none() {
-                idle_reservation.take().map(Some).ok_or_else(|| {
-                    "source advanced before the inherited fork head could be reserved".into()
-                })
-            } else {
-                Ok(None)
-            };
-            drop(idle_reservation.take());
-            task.spawn(run_provider_fork(
-                Arc::clone(&registry),
-                child_controller,
-                gate,
-                provider_request,
-                reservation,
-                ProviderForkPublication {
-                    announcement: Some(announcement),
-                    failures: Vec::new(),
-                    message_sink: message_sink.clone(),
-                },
-            ));
-        }
-        (
-            None,
-            ProviderForkState::WaitingForTurn {
-                source_session_id,
-                turn_id,
-            },
-        ) => {
-            match fork_boundary::waiting(
-                &registry,
-                Arc::clone(&child_controller),
-                source_session_id.clone(),
-                turn_id.clone(),
-            ) {
-                Ok(waiting) => fork_boundary::spawn_waiting(
-                    &registry,
-                    &mut task,
-                    child_controller,
-                    gate,
-                    waiting,
-                    Some(announcement),
-                    message_sink.clone(),
-                ),
-                Err(error) => {
-                    complete_fork_gate(&registry, &child_session_id, &gate, Err(error)).await
-                }
-            }
-        }
-        // The source held no native history, so the child is ready without provider work.
-        (None, ProviderForkState::Ready) => {
-            gate.complete(Ok(())).await;
-            registry
-                .provider_fork_by_id
-                .write()
-                .await
-                .remove(&child_session_id);
-        }
-        (None, _) => {
-            complete_fork_gate(
-                &registry,
-                &child_session_id,
-                &gate,
-                Err(crate::error::HarnessError::Rejected(
-                    "fork admission produced no runnable boundary".into(),
-                )),
-            )
-            .await;
-        }
+    if let Some(prefix) = fork_prefix {
+        let lock_started = Instant::now();
+        let mut presentation = controller
+            .presentation
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+        record_fork_timing(
+            &mut timing,
+            &child_id,
+            "presentation.child_lock_wait",
+            lock_started,
+        );
+        let stage_started = Instant::now();
+        presentation.stage_fork_prefix(prefix);
+        drop(presentation);
+        record_fork_timing(
+            &mut timing,
+            &child_id,
+            "presentation.stage_prefix",
+            stage_started,
+        );
     }
-    drop(idle_reservation);
-    drop(task);
-
+    let snapshot_started = Instant::now();
+    let publication = controller.publications.live_boundary();
+    let snapshot = controller.observer.client_snapshot()?;
+    let child = snapshot.session.clone();
     if let Some(response_id) = response_id {
-        let snapshot_started = std::time::Instant::now();
-        let snapshot = child_result.broker.lock().await.snapshot()?;
-        let mut timing = preparation.timing;
-        timing.push(crate::provider::ProviderTimingRecord {
-            phase: "service.resolve_child".into(),
-            duration_ms: child_start_ms,
-        });
-        timing.push(crate::provider::ProviderTimingRecord {
-            phase: "service.snapshot".into(),
-            duration_ms: snapshot_started.elapsed().as_secs_f64() * 1000.0,
-        });
-        let snapshot = crate::protocol::session::ForkSnapshot {
+        record_fork_timing(&mut timing, &child_id, "service.snapshot", snapshot_started);
+        let result = crate::protocol::session::ForkSnapshot {
             snapshot,
             fork_performance: crate::protocol::session::ForkPerformance {
-                total_ms: preparation.total_duration_ms,
+                total_ms: started.elapsed().as_secs_f64() * 1000.0,
                 timing,
-                provider_pending,
+                provider_pending: false,
             },
         };
-        message_sink
-            .send_response(Response::success(response_id, snapshot)?)
+        controller
+            .send_attached(response_id, publication, result, attachment, message_sink)
             .await?;
     }
     message_sink
         .send_event(SessionEvent::new(
-            child_result.observer.session_id().to_owned(),
+            child_id,
             forge_protocol::contract::SessionEventName::SessionCreated,
-            &preparation.child,
+            child,
         )?)
         .await?;
-    let _ = announced.send(());
-    if !provider_pending {
-        child_result.start_provider(message_sink).await;
+    if attachment.is_none() {
+        controller.start_provider(message_sink).await;
     }
-    Ok((child_result, gate_result))
+    Ok(())
+}
+
+/// Record individual stages as they finish, including lock wait apart from their owned work.
+fn record_fork_timing(
+    records: &mut Vec<crate::provider::ProviderTimingRecord>,
+    session_id: &str,
+    phase: &'static str,
+    started: Instant,
+) {
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    tracing::info!(event_name = "startup.fork", session_id, phase, duration_ms);
+    records.push(crate::provider::ProviderTimingRecord {
+        phase: phase.into(),
+        duration_ms,
+    });
+}
+
+async fn close_failed_live_fork(
+    provider: &crate::provider::Provider,
+    owner: &crate::provider::ThreadOwner,
+    primary: crate::HarnessError,
+) -> crate::HarnessError {
+    match provider.session_close_owner(owner).await {
+        Ok(_) => primary,
+        Err(cleanup) => primary.with_secondary(cleanup),
+    }
 }
 
 /// Close the selected idle owner before deleting its durable session records.
@@ -3722,7 +3382,7 @@ async fn delete_session(
             }
         }
         controller.input_stopping.store(true, Ordering::Release);
-        controller.coordinator.submissions.changed.notify_one();
+        controller.coordinator.submissions.close_admission();
     }
     let deleted = delete_stopping_session(&registry, &target, selected.as_ref()).await;
     if let Err(error) = deleted {
@@ -3840,10 +3500,22 @@ async fn resume_session(
     let params: crate::protocol::session::ResumeSession = request
         .decode_params()
         .context("session.resume requires session_id")?;
-    let controller = registry.resolve_reopening(&params.session_id).await?;
-    let snapshot = controller.observer.client_snapshot()?;
-    message_sink
-        .send_response(Response::success(request.id, snapshot)?)
+    let controller = registry
+        .resolve_reopening(
+            &params.session_id,
+            request.params.get("attachment").is_some(),
+        )
+        .await?;
+    let publication = controller.publications.live_boundary();
+    let snapshot = controller.attachment_snapshot()?;
+    controller
+        .send_attached(
+            request.id,
+            publication,
+            snapshot,
+            request.params.get("attachment"),
+            message_sink,
+        )
         .await?;
     Ok(())
 }
@@ -4016,13 +3688,8 @@ async fn route_control_request(
             let params: crate::protocol::settings::ListMcp = request.take_params()?;
             let provider = controller.provider_handle();
             let context = provider.query_context(&catalog_request).await?;
-            let server_list = crate::provider::mcp::snapshot(
-                &provider,
-                context,
-                None,
-                params.details,
-            )
-            .await?;
+            let server_list =
+                crate::provider::mcp::snapshot(&provider, context, None, params.details).await?;
             Some(Response::success(request.id, server_list)?)
         }
         _ => None,

@@ -565,10 +565,14 @@ mod tests {
             [],
         )?;
         let id: i64 = transaction.query_row(
-            "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
-             VALUES ('source', 1, 1, 0) RETURNING id",
+            "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES ('source', 1, 1, 0, '/workspace') RETURNING id",
             [],
             |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO exchange_summary(exchange_id) VALUES (?1)",
+            [id],
         )?;
         Ok(id.to_string())
     }

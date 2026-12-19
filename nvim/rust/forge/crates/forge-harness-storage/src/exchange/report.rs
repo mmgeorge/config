@@ -149,10 +149,6 @@ pub fn record(
              WHERE exchange_id = ?2 AND id != ?3 AND kind = 15 AND retired_at_ms IS NULL",
             params![now, exchange_id, written],
         )?;
-        connection.execute(
-            "UPDATE exchange_summary SET timeline_has_notices = 1 WHERE exchange_id = ?1",
-            [exchange_id],
-        )?;
     } else {
         connection.execute("DELETE FROM artifact WHERE id = ?1", [retained.id])?;
     }

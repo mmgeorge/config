@@ -1,7 +1,7 @@
 use super::*;
 use crate::exchange::command::{ConfigurationRejection, SelectionChange, SettingsFields};
-use crate::session::ShellCommand;
 use crate::provider::ProviderModel;
+use crate::session::ShellCommand;
 
 /// Select affected execution from the effective candidate, never request labels or provider names.
 ///
@@ -156,7 +156,10 @@ impl InheritedModelCatalog {
             Err(crate::provider::ProviderError::Unsupported(_)) => None,
             Err(error) => return Err(error.into()),
         };
-        Ok(ModelCatalogResult { inherited: self.inherited, models })
+        Ok(ModelCatalogResult {
+            inherited: self.inherited,
+            models,
+        })
     }
 }
 
@@ -588,7 +591,9 @@ impl HarnessBroker {
         inherited: &InheritedModelSettings,
         models: Option<&[ProviderModel]>,
     ) -> Result<Option<SessionEvent>> {
-        if self.new_session_model_verified || InheritedModelSettings::of(&self.session) != *inherited {
+        if self.new_session_model_verified
+            || InheritedModelSettings::of(&self.session) != *inherited
+        {
             return Ok(None);
         }
         let Some(models) = models else {
@@ -647,23 +652,30 @@ impl HarnessBroker {
         if !selected.background
             && selected.purpose == crate::session::SessionPurpose::Conversation
             && (selected.model != inherited.model || selected.effort != inherited.effort)
-            && let Some(mut preference) = self.store.load_preference(&selected.workspace, &selected.provider)?
+            && let Some(mut preference) = self
+                .store
+                .load_preference(&selected.workspace, &selected.provider)?
             && preference.model == inherited.model
             && preference.effort == inherited.effort
         {
             preference.model.clone_from(&selected.model);
             preference.effort.clone_from(&selected.effort);
-            let setting = preference.model_setting.entry(selected.model.clone()).or_default();
+            let setting = preference
+                .model_setting
+                .entry(selected.model.clone())
+                .or_default();
             setting.reasoning = (selected.effort != "default").then(|| selected.effort.clone());
             setting.label.clone_from(&selected.model_label);
-            self.store.save_preference(&selected.workspace, &selected.provider, &preference)?;
+            self.store
+                .save_preference(&selected.workspace, &selected.provider, &preference)?;
         }
         self.store.save_owned_session(&selected, &self.client_id)?;
         self.new_session_model_verified = true;
         self.session = selected;
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
-        self.configuration_event(self.observer.publish_resident(self)?).map(Some)
+        self.configuration_event(self.observer.publish_resident(self)?)
+            .map(Some)
     }
 
     /// Encode the committed snapshot through the same contract as owner configuration.
@@ -673,7 +685,10 @@ impl HarnessBroker {
             operation_id: None,
             catalog: Box::new(self.provider_catalog_request()?),
         };
-        Ok(publication::encode_session_event(&self.session.id, &update)?)
+        Ok(publication::encode_session_event(
+            &self.session.id,
+            &update,
+        )?)
     }
 
     /// Complete a durable configuration before replacing a fenced provider generation.
@@ -760,8 +775,18 @@ impl HarnessBroker {
                 .filter_map(|entry| Some((entry.resource_id.clone()?, entry.enabled)))
                 .collect();
             let key = |name: &str| format!("native:{}:{name}", self.session.provider);
-            effective.skill.extend(resources.native_skills.iter().map(|(name, enabled)| (key(name), *enabled)));
-            effective.mcp.extend(resources.native_servers.iter().map(|(name, enabled)| (key(name), *enabled)));
+            effective.skill.extend(
+                resources
+                    .native_skills
+                    .iter()
+                    .map(|(name, enabled)| (key(name), *enabled)),
+            );
+            effective.mcp.extend(
+                resources
+                    .native_servers
+                    .iter()
+                    .map(|(name, enabled)| (key(name), *enabled)),
+            );
         }
         effective.access = Some(self.session.access.clone());
         effective.shell = Some(self.session.shell);
@@ -831,15 +856,18 @@ impl HarnessBroker {
         );
         let mut resource_selection = None;
         let native_delegation = self.capability.integration.native_delegation;
-        if params.settings_revision.is_none() && params.subagent_tools.is_some()
-        {
+        if params.settings_revision.is_none() && params.subagent_tools.is_some() {
             crate::error::ensure!(
                 native_delegation || params.subagent_tools == Some(false),
                 "Native delegation is unavailable for this provider. See /capabilities."
             );
             if native_delegation {
                 let mut desired = crate::settings::SettingsStore::open(&self.data_root)?
-                    .get(&self.session.workspace, &self.session.id, &self.session.provider)?
+                    .get(
+                        &self.session.workspace,
+                        &self.session.id,
+                        &self.session.provider,
+                    )?
                     .desired;
                 desired.subagent_tools = params.subagent_tools;
                 resource_selection = Some(desired);
@@ -1022,11 +1050,16 @@ impl HarnessBroker {
             if model.id != configured.model {
                 configured.select_model(model.id.clone(), model.label.clone());
                 if requested_effort.is_none() {
-                    let preference = self.store.load_preference(&self.session.workspace, &self.session.provider)?;
-                    configured.effort = preference.as_ref()
+                    let preference = self
+                        .store
+                        .load_preference(&self.session.workspace, &self.session.provider)?;
+                    configured.effort = preference
+                        .as_ref()
                         .and_then(|saved| saved.model_setting.get(&model.id))
                         .and_then(|setting| setting.reasoning.as_ref())
-                        .filter(|level| level.as_str() != "default" && model.reasoning.contains(level))
+                        .filter(|level| {
+                            level.as_str() != "default" && model.reasoning.contains(level)
+                        })
                         .cloned()
                         .unwrap_or_else(|| model.default_effort().unwrap_or("default").to_owned());
                 }
@@ -1046,7 +1079,8 @@ impl HarnessBroker {
             }
             if let Some(effort) = requested_effort {
                 crate::error::ensure!(
-                    effort == "default" || model.reasoning.iter().any(|candidate| candidate == effort),
+                    effort == "default"
+                        || model.reasoning.iter().any(|candidate| candidate == effort),
                     ConfigurationRejection::EffortUnavailable
                 );
                 configured.effort = if effort == "default" {
@@ -1618,7 +1652,11 @@ impl HarnessBroker {
         let selected = ProviderModel::resolve_model(model_list, model)
             .context(ConfigurationRejection::PlanExecutorUnavailable)?;
         crate::error::ensure!(
-            effort == "default" || selected.reasoning.iter().any(|candidate| candidate == effort),
+            effort == "default"
+                || selected
+                    .reasoning
+                    .iter()
+                    .any(|candidate| candidate == effort),
             ConfigurationRejection::PlanExecutorUnavailable
         );
         if effort == "default" {
@@ -1805,6 +1843,10 @@ impl HarnessBroker {
                 Err(_) => self.configuration_identity = None,
             }
         }
+        if self.is_provisional() {
+            self.session.provider_session_id = Some(identity.as_str().to_owned());
+            return Ok(());
+        }
         let previous = self.session.provider_session_id.as_deref();
         if previous == Some(identity.as_str()) {
             return Ok(());
@@ -1817,10 +1859,6 @@ impl HarnessBroker {
             updated.updated_at_ms = now_ms;
             self.store.save_owned_session(&updated, &self.client_id)?;
         } else {
-            crate::error::ensure!(
-                self.session.provider_fork_state == crate::session::ProviderForkState::Ready,
-                "fork preparation still owns the native conversation"
-            );
             self.store.bind_initial_native_session(
                 &self.session.id,
                 &self.client_id,

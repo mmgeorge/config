@@ -14,36 +14,6 @@ pub mod continuation;
 pub mod state_machine;
 use std::collections::BTreeMap;
 
-pub use forge_harness_storage::session::row::ProviderForkPoint;
-
-/// Tracks whether one Harness session can accept provider-bound work.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ProviderForkState {
-    #[default]
-    Ready,
-    /// The child is pinned to a local turn whose finish has yet to commit.
-    WaitingForTurn {
-        source_session_id: String,
-        turn_id: String,
-    },
-    /// The selected turn settled without a usable native history boundary.
-    BoundaryUnavailable {
-        source_session_id: String,
-        turn_id: String,
-        message: String,
-    },
-    Preparing {
-        source_session_id: String,
-        point: ProviderForkPoint,
-    },
-    Failed {
-        source_session_id: String,
-        point: ProviderForkPoint,
-        message: String,
-    },
-}
-
 use std::fmt;
 
 /// Refuse work addressed to a missing or closing local session owner.
@@ -87,6 +57,7 @@ pub enum SessionPurpose {
     clippy::large_enum_variant,
     reason = "Fork creation passes one reservation directly into the transaction without a separate allocation."
 )]
+#[derive(Clone)]
 pub(crate) enum ForkCreation {
     /// Fork at the source's last completed turn. `stops_at_compaction` refuses a turn the
     /// provider's later compaction made unreachable.
@@ -149,7 +120,6 @@ pub struct HarnessSession {
     #[serde(alias = "backend_session_id")]
     pub provider_session_id: Option<String>,
     pub provider_checkpoint_id: Option<String>,
-    pub provider_fork_state: ProviderForkState,
     pub model: String,
     /// Names `model` by the provider catalog's display label known when it was selected, so the
     /// editor can show it before the catalog loads. Only `model` selects what the provider runs.

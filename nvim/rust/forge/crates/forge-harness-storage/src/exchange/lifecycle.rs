@@ -2,11 +2,7 @@
 use super::ExchangeOwner;
 use crate::ensure;
 use crate::{Context, Result};
-use crate::{
-    identity::row_id,
-    state_code::StateCode,
-    turn::InterruptionCause,
-};
+use crate::{identity::row_id, state_code::StateCode, turn::InterruptionCause};
 use forge_exchange::{Exchange, ExchangeOutcome, ExchangeState};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -234,7 +230,7 @@ pub fn retain_observed_elapsed(
     Ok(())
 }
 
-/// Retract an exchange and remove its saved summary in the caller’s transaction.
+/// Hide an exchange while preserving the summary and body it owns.
 pub fn retract_rows(connection: &Connection, exchange: &Exchange, now_ms: i64) -> Result<()> {
     use forge_exchange::HistoryDisposition;
 
@@ -260,6 +256,5 @@ pub fn retract_rows(connection: &Connection, exchange: &Exchange, now_ms: i64) -
         updated == 1,
         "the resident exchange is no longer retractable"
     );
-    connection.execute("DELETE FROM exchange_summary WHERE exchange_id = ?1", [id])?;
     Ok(())
 }

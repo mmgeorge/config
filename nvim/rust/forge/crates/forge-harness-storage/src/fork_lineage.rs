@@ -6,43 +6,36 @@ use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{
-    session::{ForkState, SessionParent},
-    state_code::StateCode,
-};
+use super::session::SessionParent;
+use crate::activity::{DisplayKind, DisplayOrder};
 
 /// One step in a fork or aside's lineage.
 pub struct LineageStep {
     pub parent_id: String,
     pub source_turn_id: Option<i64>,
-    inherited_cut: Option<i64>,
+    inherited_cut: Option<(String, i64, i64)>,
     pub created_at_ms: i64,
     pub changes_provider: bool,
-    pub state: ForkState,
-    pub has_native_head: bool,
 }
 
 impl LineageStep {
     /// Report whether this fork carries its parent's inherited lineage forward.
     pub fn inherits_ancestors(&self) -> bool {
-        self.source_turn_id.is_some()
-            || self.changes_provider
-            || matches!(self.state, ForkState::ReadyCopied)
-            || self.has_native_head
+        self.source_turn_id.is_some() || self.changes_provider
     }
 }
 
 /// Read the direct fork or aside parent step for `session_id`, if any.
 pub fn direct_parent(connection: &Connection, session_id: &str) -> Result<Option<LineageStep>> {
     let mut statement = connection.prepare_cached(
-        "SELECT child.session_type, child.parent_id, fork.source_turn_id, child.created_at_ms,
-                child.provider <> parent.provider, fork.state,
-                fork.provider_session_id IS NOT NULL AND fork.provider_checkpoint_id IS NULL,
-                CASE WHEN owner.session_id <> parent.id THEN owner.id END
+        "SELECT child.session_type, child.parent_id, child.source_turn_id, child.created_at_ms,
+                child.provider <> parent.provider,
+                CASE WHEN owner.session_id <> parent.id
+                     AND child.source_turn_id IS NOT parent.source_turn_id THEN owner.id END,
+                owner.session_id, owner.opened_at_ms
          FROM session AS child
-         JOIN fork ON fork.session_id = child.id
          JOIN session AS parent ON parent.id = child.parent_id
-         LEFT JOIN turn ON turn.id = fork.source_turn_id
+         LEFT JOIN turn ON turn.id = child.source_turn_id AND turn.agent_id IS NULL
          LEFT JOIN exchange AS owner ON owner.id = turn.exchange_id
          WHERE child.id = ?1",
     )?;
@@ -53,14 +46,16 @@ pub fn direct_parent(connection: &Connection, session_id: &str) -> Result<Option
                 SessionParent::Fork(parent) | SessionParent::Aside(parent) => parent,
                 _ => return Ok(None),
             };
+            let inherited_cut = row
+                .get::<_, Option<i64>>(5)?
+                .map(|id| -> rusqlite::Result<_> { Ok((row.get(6)?, row.get(7)?, id)) })
+                .transpose()?;
             Ok(Some(LineageStep {
                 parent_id,
                 source_turn_id: row.get(2)?,
                 created_at_ms: row.get(3)?,
                 changes_provider: row.get(4)?,
-                state: row.get::<_, StateCode<ForkState>>(5)?.0,
-                has_native_head: row.get(6)?,
-                inherited_cut: row.get(7)?,
+                inherited_cut,
             }))
         })
         .optional()?;
@@ -78,7 +73,7 @@ pub fn checkpoint_source<'a>(
     while current != owner {
         let step = direct_parent(connection, &current)?.context("missing fork ancestor")?;
         ensure!(seen.insert(current), "fork lineage has a cycle");
-        if step.changes_provider || !matches!(step.state, ForkState::ReadyCopied) {
+        if step.changes_provider || step.source_turn_id.is_none() {
             return Ok(owner);
         }
         current = step.parent_id;
@@ -95,38 +90,137 @@ pub fn inherited_exchanges(
     connection: &Connection,
     session_id: &str,
 ) -> Result<Vec<(String, i64)>> {
+    let mut inherited = Vec::new();
+    for segment in segments(connection, session_id)? {
+        let mut rows = completed_prefix(connection, &segment, None, -1)?;
+        rows.reverse();
+        inherited.extend(
+            rows.into_iter()
+                .map(|order| (segment.step.parent_id.clone(), order.2)),
+        );
+    }
+    Ok(inherited)
+}
+
+/// Read at most `limit` inherited exchange IDs before a timeline cursor.
+/// Each ancestor supplies only its bounded suffix and lineage cuts apply before paging.
+pub fn inherited_exchange_window(
+    connection: &Connection,
+    session_id: &str,
+    before: Option<DisplayOrder>,
+    limit: usize,
+) -> Result<Vec<i64>> {
+    window_from_segments(
+        connection,
+        segments(connection, session_id)?,
+        before,
+        Some(limit),
+    )
+}
+
+/// The immediate parent and durable pin selected for an uncommitted native fork.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedLineage {
+    pub parent_id: String,
+    pub source_turn_id: i64,
+    pub created_at_ms: i64,
+}
+
+impl PreparedLineage {
+    /// Read the same bounded projection the child will inherit after its row commits.
+    pub fn exchange_window(
+        &self,
+        connection: &Connection,
+        before: Option<DisplayOrder>,
+        limit: Option<usize>,
+    ) -> Result<Vec<i64>> {
+        let mut segments = segments(connection, &self.parent_id)?;
+        let inherited_cut = connection.query_row(
+            "SELECT CASE WHEN owner.session_id <> parent.id AND turn.id IS NOT parent.source_turn_id THEN owner.id END,
+                    owner.session_id, owner.opened_at_ms
+             FROM session AS parent JOIN turn ON turn.id = ?2 AND turn.agent_id IS NULL
+             JOIN exchange AS owner ON owner.id = turn.exchange_id WHERE parent.id = ?1",
+            params![self.parent_id, self.source_turn_id],
+            |row| row.get::<_, Option<i64>>(0)?.map(|id| -> rusqlite::Result<_> {
+                Ok((row.get(1)?, row.get(2)?, id))
+            }).transpose(),
+        )?;
+        apply_step(
+            &mut segments,
+            LineageStep {
+                parent_id: self.parent_id.clone(),
+                source_turn_id: Some(self.source_turn_id),
+                created_at_ms: self.created_at_ms,
+                changes_provider: false,
+                inherited_cut,
+            },
+        )?;
+        window_from_segments(connection, segments, before, limit)
+    }
+}
+
+fn window_from_segments(
+    connection: &Connection,
+    segments: Vec<Segment>,
+    before: Option<DisplayOrder>,
+    limit: Option<usize>,
+) -> Result<Vec<i64>> {
+    let mut window = Vec::new();
+    let sql_limit = limit.map(i64::try_from).transpose()?.unwrap_or(-1);
+    for segment in segments {
+        window.extend(completed_prefix(connection, &segment, before, sql_limit)?);
+        window.sort_unstable();
+        if let Some(limit) = limit
+            && window.len() > limit
+        {
+            window.drain(..window.len() - limit);
+        }
+    }
+    Ok(window.into_iter().map(|order| order.2).collect())
+}
+
+struct Segment {
+    step: LineageStep,
+    cut: Option<(i64, i64)>,
+}
+
+fn segments(connection: &Connection, session_id: &str) -> Result<Vec<Segment>> {
     let mut current = session_id.to_owned();
     let mut seen = HashSet::new();
-    let mut segments = Vec::new();
+    let mut steps = Vec::new();
     while let Some(step) = direct_parent(connection, &current)? {
         ensure!(seen.insert(current), "fork lineage has a cycle");
         if !step.inherits_ancestors() {
             break;
         }
-        if let Some(cut) = step.inherited_cut {
-            segments.push((step.parent_id.clone(), Vec::new(), Some(cut)));
-        } else if step.source_turn_id.is_some() || step.changes_provider {
-            let ids = completed_prefix(connection, &step)?;
-            if !ids.is_empty() {
-                segments.push((step.parent_id.clone(), ids, None));
-            }
-        }
-        current = step.parent_id;
+        current = step.parent_id.clone();
+        steps.push(step);
     }
-    let mut inherited = Vec::new();
-    for (owner, ids, cut) in segments.into_iter().rev() {
-        if let Some(cut) = cut {
-            let index = inherited
-                .iter()
-                .position(|(_, id)| *id == cut)
-                .context("fork checkpoint is outside the inherited transcript")?;
-            inherited.truncate(index + 1);
-        }
-        for id in ids {
-            inherited.push((owner.clone(), id));
-        }
+    let mut result: Vec<Segment> = Vec::new();
+    for step in steps.into_iter().rev() {
+        apply_step(&mut result, step)?;
     }
-    Ok(inherited)
+    Ok(result)
+}
+
+fn apply_step(result: &mut Vec<Segment>, step: LineageStep) -> Result<()> {
+    if let Some((owner, time, id)) = &step.inherited_cut {
+        let index = result
+            .iter()
+            .position(|segment| &segment.step.parent_id == owner)
+            .context("fork checkpoint is outside the inherited transcript")?;
+        result.truncate(index + 1);
+        let bound = (*time, *id);
+        let cut = &mut result[index].cut;
+        ensure!(
+            cut.is_none_or(|cut| bound <= cut),
+            "fork checkpoint is outside the inherited transcript"
+        );
+        *cut = Some(bound);
+    } else {
+        result.push(Segment { step, cut: None });
+    }
+    Ok(())
 }
 
 /// List only the inherited exchange IDs for `session_id`, oldest first.
@@ -138,33 +232,64 @@ pub fn inherited_exchange_ids(connection: &Connection, session_id: &str) -> Resu
 }
 
 /// List a parent's own visible completed root exchanges up to `step`'s boundary, oldest first.
-fn completed_prefix(connection: &Connection, step: &LineageStep) -> Result<Vec<i64>> {
+fn completed_prefix(
+    connection: &Connection,
+    segment: &Segment,
+    before: Option<DisplayOrder>,
+    limit: i64,
+) -> Result<Vec<DisplayOrder>> {
+    let step = &segment.step;
+    let (cut_time, cut_id) = segment
+        .cut
+        .map_or((None, None), |(time, id)| (Some(time), Some(id)));
+    let before_time = before.map(|order| order.0);
+    let before_id = before
+        .filter(|order| order.1 == DisplayKind::Exchange)
+        .map(|order| order.2);
     let mut statement = connection.prepare_cached(
         "WITH boundary AS (
              SELECT owner.id AS exchange_id, owner.opened_at_ms, turn.requested_at_ms, turn.id
              FROM turn JOIN exchange AS owner ON owner.id = turn.exchange_id
-             WHERE turn.id = ?3 AND owner.session_id = ?1
+             WHERE turn.id = ?3 AND turn.agent_id IS NULL AND owner.session_id = ?1
          )
-         SELECT owner.id FROM exchange AS owner
+         SELECT owner.opened_at_ms, owner.id FROM exchange AS owner
          LEFT JOIN boundary ON 1
-         WHERE owner.session_id = ?1 AND owner.assigning_exchange_id IS NULL
+         WHERE owner.session_id = ?1
            AND (owner.history_disposition = 0 OR owner.rolled_back_at_ms > ?2)
            AND owner.retracted_at_ms IS NULL
-           AND owner.closed_at_ms IS NOT NULL
+           AND owner.closed_at_ms <= ?2
+           AND (?4 IS NULL OR (owner.opened_at_ms, owner.id) <= (?4, ?5))
+           AND (?6 IS NULL OR (?7 IS NULL AND owner.opened_at_ms <= ?6)
+                OR (owner.opened_at_ms, owner.id) < (?6, ?7))
            AND (
                (?3 IS NULL AND owner.opened_at_ms < ?2 AND owner.closed_at_ms <= ?2)
                OR (owner.opened_at_ms, owner.id) < (boundary.opened_at_ms, boundary.exchange_id)
                OR (owner.id = boundary.exchange_id AND NOT EXISTS (
-                   SELECT 1 FROM turn AS later WHERE later.exchange_id = owner.id
+                   SELECT 1 FROM turn AS later WHERE later.exchange_id = owner.id AND later.agent_id IS NULL
                      AND (later.requested_at_ms, later.id) > (boundary.requested_at_ms, boundary.id)
                ))
            )
-         ORDER BY owner.opened_at_ms, owner.id",
+         ORDER BY owner.opened_at_ms DESC, owner.id DESC LIMIT ?8",
     )?;
     let ids = statement
         .query_map(
-            params![step.parent_id, step.created_at_ms, step.source_turn_id],
-            |row| row.get(0),
+            params![
+                step.parent_id,
+                step.created_at_ms,
+                step.source_turn_id,
+                cut_time,
+                cut_id,
+                before_time,
+                before_id,
+                limit
+            ],
+            |row| {
+                Ok(DisplayOrder(
+                    row.get(0)?,
+                    DisplayKind::Exchange,
+                    row.get(1)?,
+                ))
+            },
         )?
         .collect::<rusqlite::Result<_>>()?;
     Ok(ids)

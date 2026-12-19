@@ -39,6 +39,9 @@ type SendingHandler = dyn Fn(PromptRequest, watch::Receiver<bool>) -> BoxFuture<
     + Sync;
 type OpenHandler =
     dyn Fn(SessionRequest) -> BoxFuture<'static, Result<(), ProviderError>> + Send + Sync;
+type ForkHandler = dyn Fn(SessionForkRequest) -> BoxFuture<'static, Result<ProviderForkResult, ProviderError>>
+    + Send
+    + Sync;
 type ConfigureHandler = dyn Fn(BindingId, SessionConfiguration) -> BoxFuture<'static, Result<(), ProviderError>>
     + Send
     + Sync;
@@ -112,7 +115,7 @@ impl FixtureOperations {
     }
 
     /// Join retained work without waiting for the shutdown operation which performs this collection.
-    async fn join_all(&self, shutdown: &OperationId) -> Result<(), ProviderError> {
+    async fn join_all(&self) -> Result<(), ProviderError> {
         let results = [
             self.open.join_all().await,
             self.configure.join_all().await,
@@ -128,7 +131,6 @@ impl FixtureOperations {
             self.mcp.join_all().await,
             self.terminals.join_all().await,
             self.terminal_terminate.join_all().await,
-            self.shutdown.join_all_except(shutdown).await,
         ];
         let mut errors = results.into_iter().filter_map(Result::err);
         match errors.next() {
@@ -298,11 +300,13 @@ pub struct EventFixtureProvider {
     thread_open: std::sync::RwLock<Option<Arc<OpenHandler>>>,
     names: std::sync::Mutex<Vec<(BindingId, String)>>,
     forks: std::sync::Mutex<Vec<SessionForkRequest>>,
+    fork: std::sync::RwLock<Option<Arc<ForkHandler>>>,
     thread_configure: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
     configure_guard: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
     cleanup: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
     interrupt_settlement: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
     shutdown: std::sync::RwLock<Option<Arc<ShutdownHandler>>>,
+    shutdown_collected: Mutex<bool>,
     thread_close: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
     mcp: std::sync::RwLock<Option<Arc<McpHandler>>>,
     skills: std::sync::RwLock<Option<Vec<catalog::SkillDefinition>>>,
@@ -338,11 +342,13 @@ impl EventFixtureProvider {
             thread_open: Default::default(),
             names: Default::default(),
             forks: Default::default(),
+            fork: Default::default(),
             thread_configure: Default::default(),
             configure_guard: Default::default(),
             cleanup: Default::default(),
             interrupt_settlement: Default::default(),
             shutdown: Default::default(),
+            shutdown_collected: Default::default(),
             thread_close: Default::default(),
             mcp: Default::default(),
             skills: Default::default(),
@@ -361,6 +367,20 @@ impl EventFixtureProvider {
     /// Drain native fork requests even when the adapter refused to copy the history.
     pub fn take_forks(&self) -> Vec<SessionForkRequest> {
         std::mem::take(&mut *self.forks.lock().unwrap())
+    }
+
+    /// Supply terminal copy evidence at the retained native fork operation boundary.
+    pub fn with_fork<F, Fut>(self: &Arc<Self>, handler: F) -> Arc<Self>
+    where
+        F: Fn(SessionForkRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ProviderForkResult, ProviderError>> + Send + 'static,
+    {
+        *self
+            .fork
+            .write()
+            .expect("fixture fork lock is not poisoned") =
+            Some(Arc::new(move |request| Box::pin(handler(request))));
+        self.clone()
     }
 
     /// Create the cohesive production registration while preserving fixture capability overrides.
@@ -418,7 +438,10 @@ impl EventFixtureProvider {
 
     /// Advertise a skill list independent of the host's requested resources.
     pub fn with_skills(self: &Arc<Self>, skills: Vec<catalog::SkillDefinition>) -> Arc<Self> {
-        *self.skills.write().expect("fixture skill lock is not poisoned") = Some(skills);
+        *self
+            .skills
+            .write()
+            .expect("fixture skill lock is not poisoned") = Some(skills);
         self.clone()
     }
 
@@ -1285,6 +1308,12 @@ impl EventFixtureProvider {
     }
 
     async fn shutdown_inner(&self, context: OperationContext) -> Result<(), ProviderError> {
+        // An injected fixture may be observed through multiple bridges. One collection
+        // owns all bindings and must never join the competing shutdown operations.
+        let mut collected = self.shutdown_collected.lock().await;
+        if *collected {
+            return Ok(());
+        }
         self.closed.store(true, Ordering::Release);
         self.operations.close_admission();
         let hook = self
@@ -1303,12 +1332,15 @@ impl EventFixtureProvider {
                 failure.get_or_insert(error);
             }
         }
-        if let Err(error) = self.operations.join_all(context.id()).await {
+        if let Err(error) = self.operations.join_all().await {
             failure.get_or_insert(error);
         }
         match failure {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => {
+                *collected = true;
+                Ok(())
+            }
         }
     }
 
@@ -1450,13 +1482,20 @@ impl Provider for EventFixtureProvider {
         request: SessionForkRequest,
     ) -> Result<ProviderForkResult, ProviderError> {
         self.forks.lock().unwrap().push(request.clone());
+        let handler = self.fork.read().unwrap().clone();
+        let work_request = request.clone();
         self.operations
             .fork
             .observe(
                 context,
                 ProviderOperation::ThreadFork,
                 request,
-                async { Err(UnsupportedCapability(ProviderFeature::NativeFork).into()) },
+                async move {
+                    match handler {
+                        Some(handler) => handler(work_request).await,
+                        None => Err(UnsupportedCapability(ProviderFeature::NativeFork).into()),
+                    }
+                },
                 without_cleanup(
                     ProviderOperation::ThreadFork,
                     ProviderPhase::Admission,
@@ -1759,14 +1798,21 @@ impl Provider for EventFixtureProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Vec<catalog::SkillDefinition>, ProviderError> {
-        let skills = self.skills.read().expect("fixture skill lock is not poisoned").clone();
+        let skills = self
+            .skills
+            .read()
+            .expect("fixture skill lock is not poisoned")
+            .clone();
         self.operations
             .skills
             .observe(
                 context,
                 ProviderOperation::SkillList,
                 query,
-                async move { skills.ok_or_else(|| UnsupportedCapability(ProviderFeature::SkillCatalog).into()) },
+                async move {
+                    skills
+                        .ok_or_else(|| UnsupportedCapability(ProviderFeature::SkillCatalog).into())
+                },
                 without_cleanup(
                     ProviderOperation::SkillList,
                     ProviderPhase::Admission,

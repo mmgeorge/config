@@ -20,6 +20,7 @@ use super::{
     ProviderInput, ProviderRequest, approval::PermissionCoordinator, operation::OperationControl,
 };
 
+mod fork_open;
 mod history_operation;
 
 #[cfg(test)]
@@ -36,8 +37,11 @@ use forge_provider_bridge::{
 /// Prepare host resources and consume normalized provider observations for each owner.
 pub struct ProviderBridge {
     providers: forge_provider_api::registry::ProviderCatalog,
+    instance: Option<forge_provider_api::registry::ProviderLease>,
+    startup_settings: std::sync::Mutex<HashMap<String, StartupResourceSettings>>,
     utility: super::text_generation::TextGenerationJobs,
     history_operations: history_operation::HistoryOperations,
+    fork_routes: fork_open::ForkRoutes,
     permissions: Arc<PermissionCoordinator>,
     core_events: crate::exchange::core_log::CoreEventLog,
     root: std::path::PathBuf,
@@ -49,6 +53,14 @@ pub struct ProviderBridge {
     admission: tokio::sync::RwLock<()>,
     resource_admission: tokio::sync::RwLock<()>,
     closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone)]
+struct StartupResourceSettings {
+    workspace: String,
+    cache: crate::settings::SettingsCache,
+    snapshot: Arc<crate::settings::WorkspaceSettings>,
+    selection: crate::settings::PortableSettings,
 }
 
 struct HostSession {
@@ -415,6 +427,13 @@ impl HostEventStream {
 }
 
 impl ProviderBridge {
+    /// Existing owners keep their binding, but new work needs a healthy generation.
+    pub(crate) fn accepts_new_bindings(&self) -> bool {
+        self.instance
+            .as_ref()
+            .is_none_or(|instance| instance.healthy())
+    }
+
     /// Retain host policy independently of native construction and session lifetime.
     pub fn new(
         providers: forge_provider_api::registry::ProviderCatalog,
@@ -431,8 +450,11 @@ impl ProviderBridge {
         ));
         Self {
             providers,
+            instance: None,
+            startup_settings: Default::default(),
             utility: Default::default(),
             history_operations: Default::default(),
+            fork_routes: Default::default(),
             permissions,
             core_events: crate::exchange::core_log::CoreEventLog::new(),
             root,
@@ -442,6 +464,116 @@ impl ProviderBridge {
             resource_admission: tokio::sync::RwLock::new(()),
             closed,
         }
+    }
+
+    /// Acquire a native instance while keeping callbacks and session routing scoped to this bridge.
+    pub(crate) fn acquire(
+        instances: &forge_provider_api::registry::ProviderInstanceRegistry,
+        purpose: forge_provider_api::registry::ProviderPurpose,
+        launch: forge_provider_api::ProviderLaunch,
+        permissions: Arc<PermissionCoordinator>,
+        root: std::path::PathBuf,
+        workspace: &Path,
+    ) -> Result<Arc<Self>, ProviderError> {
+        let canonical_root = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let canonical_workspace =
+            dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_owned());
+        let instance = instances.acquire(
+            launch,
+            crate::storage::state::directory(&canonical_root),
+            &canonical_workspace,
+            purpose,
+        )?;
+        let mut provider = Self::new(
+            instances.catalog(),
+            instance.registered().clone(),
+            permissions,
+            root,
+        );
+        provider.instance = Some(instance);
+        Ok(Arc::new(provider))
+    }
+
+    /// Reuse the configuration already read during session admission on its first binding open.
+    pub(crate) fn seed_startup_resources(
+        &self,
+        session: &crate::session::HarnessSession,
+        cache: crate::settings::SettingsCache,
+        snapshot: Arc<crate::settings::WorkspaceSettings>,
+        selection: crate::settings::PortableSettings,
+    ) {
+        self.startup_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                session.id.clone(),
+                StartupResourceSettings {
+                    workspace: session.workspace.clone(),
+                    cache,
+                    snapshot,
+                    selection,
+                },
+            );
+    }
+
+    pub(crate) fn clear_startup_resources(&self, owner: &ThreadOwner) {
+        if owner.is_root() {
+            self.startup_settings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(owner.session_id().as_str());
+        }
+    }
+
+    /// The broker's resolved settings and the native resource open share this
+    /// captured version through the final startup admission boundary.
+    pub(crate) fn check_startup_resources(&self, owner: &ThreadOwner) -> crate::error::Result<()> {
+        let startup = self
+            .startup_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(owner.session_id().as_str())
+            .cloned();
+        if let Some(startup) = startup {
+            crate::error::ensure!(
+                startup.cache.current(
+                    &startup.workspace,
+                    self.descriptor().kind.as_str(),
+                    &startup.snapshot,
+                )?,
+                "startup settings changed; reopen this session to apply the current settings"
+            );
+        }
+        Ok(())
+    }
+
+    /// Advance the captured version only across the owner's expected default seed.
+    pub(crate) fn seed_startup_preference(
+        &self,
+        session: &crate::session::HarnessSession,
+        choice: &crate::session::HarnessPreference,
+    ) -> crate::error::Result<()> {
+        let mut startup = self
+            .startup_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(startup) = startup.get_mut(&session.id) {
+            startup.snapshot = startup.cache.seed_preference(
+                &self.root,
+                &session.workspace,
+                &session.provider,
+                &startup.snapshot,
+                choice,
+            )?;
+        } else {
+            crate::storage::preferences::seed_preference(
+                &self.root,
+                &session.workspace,
+                &session.provider,
+                choice,
+            )?;
+        }
+        Ok(())
     }
 
     /// Enter the provider gate shared, which only shutdown excludes.
@@ -561,8 +693,18 @@ impl ProviderBridge {
             )
         })?;
         if !owner.is_root() {
-            return Err(failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected));
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Rejected,
+            ));
         }
+        self.check_startup_resources(&owner).map_err(|error| {
+            failure_with_source(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Persistence,
+                error,
+            )
+        })?;
         let session = self.session(owner.clone()).await;
         if session.closing.load(std::sync::atomic::Ordering::Acquire) {
             return Err(failure(
@@ -585,94 +727,9 @@ impl ProviderBridge {
                     session.changed.notify_waiters();
                     session.open_operation.cancel();
                 }
-                let descriptor = self.descriptor();
-                // Background generation is tool-free, so it selects no skills or MCP servers; an
-                // empty selection excludes inherited resources rather than restoring defaults.
-                let resources = match session.open_operation.pending_resources() {
-                    Some(resources) => resources,
-                    None if request.mode == super::PromptMode::Background => Arc::default(),
-                    None => self
-                        .desired_resources(request.into())
-                        .map_err(|error| match error.into_kind() {
-                            crate::error::HarnessError::ProviderError(error) => *error,
-                            _ => failure(
-                                ProviderOperation::ThreadOpen,
-                                ProviderFailureKind::Rejected,
-                            ),
-                        })?
-                        .unwrap_or_default(),
-                };
-                let tools = crate::tools::ControlToolRegistry
-                    .registration_definitions(&owner, request.mode);
-                let tool_endpoint = if descriptor.capability.integration.host_tool_endpoint
-                    && request.mode != super::PromptMode::Background
-                {
-                    let endpoint = session
-                        .endpoint
-                        .get_or_try_init(|| async {
-                            let control = Arc::new(BindingControl::new(
-                                tools.clone(),
-                                descriptor.capability.integration.compact_tool_definitions,
-                            ));
-                            let server = ControlServer::start(control.clone()).await.map_err(
-                                |error| {
-                                    ProviderError::from_failure(
-                                        ProviderFailure::new(
-                                            ProviderOperation::ThreadOpen,
-                                            ProviderFailureKind::Runtime,
-                                        ),
-                                        Some(format!(
-                                            "Could not open the local Forge tool endpoint. {error}"
-                                        )),
-                                    )
-                                },
-                            )?;
-                            Ok::<_, ProviderError>(BindingEndpoint { server, control })
-                        })
-                        .await?;
-                    Some(HostToolEndpoint {
-                        url: endpoint.server.url.clone(),
-                        headers: Default::default(),
-                    })
-                } else {
-                    None
-                };
-                // Adapters retain open-time instructions for every later turn, so they hold only
-                // static text. Each turn's purpose, task contract, and settings travel as tracked
-                // context sections that the binding selects for each prompt.
-                let system_instructions =
-                    request.open_instructions(descriptor.capability.integration.context_channel);
-                let opening_request = SessionRequest {
-                    thread_id: (owner.clone()).thread_id(),
-                    mode: if request.mode == super::PromptMode::Background {
-                        SessionMode::Background
-                    } else {
-                        SessionMode::Interactive
-                    },
-                    workspace: request.workspace.clone(),
-                    history: forge_provider_api::SessionHistory::Durable {
-                        resume: request.provider_session_id.clone(),
-                    },
-                    configuration: forge_provider_api::SessionConfiguration {
-                        model: model_selection(request),
-                        access: request.provider_access(),
-                        approval: request.approval_mode,
-                        resources: resources.selection(),
-                    },
-                    resource_lease: request
-                        .control_context
-                        .as_ref()
-                        .and_then(|context| context.repository_process.clone())
-                        .or_else(|| {
-                            session.process_scope.as_ref().map(|scope| {
-                                scope.clone() as Arc<dyn forge_process::process::ProcessOwner>
-                            })
-                        })
-                        .map(|owner| Arc::new(NativeProcessLease(owner)) as Arc<dyn ResourceLease>),
-                    tools,
-                    tool_endpoint,
-                    system_instructions,
-                };
+                let (opening_request, resources) = self
+                    .prepare_binding_open(&owner, &session, request, None)
+                    .await?;
                 let (opened, resources) = session
                     .open_operation
                     .open(
@@ -697,10 +754,14 @@ impl ProviderBridge {
             ));
         }
         let moved = request.input.turn().notices().iter().any(|notice| {
-            matches!(notice, forge_provider_api::forge::Notice::WorkspaceChanged { .. })
+            matches!(
+                notice,
+                forge_provider_api::forge::Notice::WorkspaceChanged { .. }
+            )
         });
         if initialized.binding.thread_id != owner.thread_id()
-            || (moved && request.provider_session_id.is_some()
+            || (moved
+                && request.provider_session_id.is_some()
                 && initialized.binding.provider_session_id != request.provider_session_id)
         {
             initialized
@@ -732,6 +793,106 @@ impl ProviderBridge {
             ));
         }
         Ok(initialized.binding.clone())
+    }
+
+    /// Prepare the same tools, permissions and process ownership for opened and forked bindings.
+    async fn prepare_binding_open(
+        &self,
+        owner: &ThreadOwner,
+        session: &Arc<HostSession>,
+        request: &ProviderRequest,
+        inherit_resources_from: Option<&str>,
+    ) -> Result<(SessionRequest, Arc<crate::settings::SessionResources>), ProviderError> {
+        let descriptor = self.descriptor();
+        let mut scope: super::ResourceCatalogScope<'_> = request.into();
+        if let Some(source) = inherit_resources_from {
+            scope.session_id = source;
+        }
+        // Background generation is tool-free, so it selects no skills or MCP servers; an
+        // empty selection excludes inherited resources rather than restoring defaults.
+        let resources = match session.open_operation.pending_resources() {
+            Some(resources) => resources,
+            None if request.mode == super::PromptMode::Background => Arc::default(),
+            None => self
+                .initial_resources(scope)
+                .map_err(|error| match error.into_kind() {
+                    crate::error::HarnessError::ProviderError(error) => *error,
+                    _ => failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected),
+                })?
+                .unwrap_or_default(),
+        };
+        let tools = crate::tools::ControlToolRegistry.registration_definitions(owner, request.mode);
+        let tool_endpoint = if descriptor.capability.integration.host_tool_endpoint
+            && request.mode != super::PromptMode::Background
+        {
+            let endpoint = session
+                .endpoint
+                .get_or_try_init(|| async {
+                    let control = Arc::new(BindingControl::new(
+                        tools.clone(),
+                        descriptor.capability.integration.compact_tool_definitions,
+                    ));
+                    let server = ControlServer::start(control.clone())
+                        .await
+                        .map_err(|error| {
+                            ProviderError::from_failure(
+                                ProviderFailure::new(
+                                    ProviderOperation::ThreadOpen,
+                                    ProviderFailureKind::Runtime,
+                                ),
+                                Some(format!(
+                                    "Could not open the local Forge tool endpoint. {error}"
+                                )),
+                            )
+                        })?;
+                    Ok::<_, ProviderError>(BindingEndpoint { server, control })
+                })
+                .await?;
+            Some(HostToolEndpoint {
+                url: endpoint.server.url.clone(),
+                headers: Default::default(),
+            })
+        } else {
+            None
+        };
+        // Adapters retain open-time instructions for every later turn, so they hold only
+        // static text. Each turn's purpose, task contract, and settings travel as tracked
+        // context sections that the binding selects for each prompt.
+        let system_instructions =
+            request.open_instructions(descriptor.capability.integration.context_channel);
+        let opening_request = SessionRequest {
+            thread_id: owner.thread_id(),
+            mode: if request.mode == super::PromptMode::Background {
+                SessionMode::Background
+            } else {
+                SessionMode::Interactive
+            },
+            workspace: request.workspace.clone(),
+            history: forge_provider_api::SessionHistory::Durable {
+                resume: request.provider_session_id.clone(),
+            },
+            configuration: forge_provider_api::SessionConfiguration {
+                model: model_selection(request),
+                access: request.provider_access(),
+                approval: request.approval_mode,
+                resources: resources.selection(),
+            },
+            resource_lease: request
+                .control_context
+                .as_ref()
+                .and_then(|context| context.repository_process.clone())
+                .or_else(|| {
+                    session
+                        .process_scope
+                        .as_ref()
+                        .map(|scope| scope.clone() as Arc<dyn forge_process::process::ProcessOwner>)
+                })
+                .map(|owner| Arc::new(NativeProcessLease(owner)) as Arc<dyn ResourceLease>),
+            tools,
+            tool_endpoint,
+            system_instructions,
+        };
+        Ok((opening_request, resources))
     }
 
     /// Install the sole stream and binding from either ordinary opening or late opening collection.
@@ -1038,7 +1199,8 @@ impl ProviderBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prepare(scope.clone())?;
         let (sink, events) = super::events::channel(scope.clone());
-        let (skills, agent_overrides) = if self.descriptor().capability.integration.native_resources {
+        let (skills, agent_overrides) = if self.descriptor().capability.integration.native_resources
+        {
             let resource_error =
                 |_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected);
             let resources = if let Some(resources) = &bound.resources {
@@ -1056,7 +1218,8 @@ impl ProviderBridge {
                     .map_err(resource_error)?,
                 )
             };
-            let skills = self.permissions
+            let skills = self
+                .permissions
                 .skills(&request, &resources.selected_skill)
                 .map_err(resource_error)?;
             // Retained skill and server catalogs need not freeze per-turn role choices.
@@ -1072,7 +1235,8 @@ impl ProviderBridge {
                     &self.root,
                     &request.workspace,
                     self.descriptor().kind.as_str(),
-                ).map_err(resource_error)?
+                )
+                .map_err(resource_error)?
             };
             (Some(skills), overrides)
         } else {
@@ -1363,9 +1527,9 @@ impl ProviderBridge {
             .cloned()
             .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected))?;
         let invocation = invocation.submission_invocation(&scope)?;
-        let receipt = input.submission().ok_or_else(|| {
-            failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected)
-        })?;
+        let receipt = input
+            .submission()
+            .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Rejected))?;
         let (delivery, normalized, attachments) = {
             let invocation = invocation.clone();
             receipt
@@ -1480,10 +1644,17 @@ impl ProviderBridge {
         use std::sync::atomic::Ordering;
 
         self.ensure_admission(ProviderOperation::Inspect)?;
-        let closed = || failure(ProviderOperation::Inspect, ProviderFailureKind::BindingClosed);
+        let closed = || {
+            failure(
+                ProviderOperation::Inspect,
+                ProviderFailureKind::BindingClosed,
+            )
+        };
         let host = self.sessions.lock().await.get(owner).cloned();
         let binding = host.as_ref().and_then(|host| host.initialized.get());
-        if host.as_ref().is_some_and(|host| host.closing.load(Ordering::Acquire))
+        if host
+            .as_ref()
+            .is_some_and(|host| host.closing.load(Ordering::Acquire))
             || binding.is_some_and(|bound| bound.retiring.load(Ordering::Acquire))
         {
             return Err(closed());
@@ -1652,6 +1823,43 @@ impl ProviderBridge {
             .transpose()
     }
 
+    fn initial_resources(
+        &self,
+        scope: super::ResourceCatalogScope<'_>,
+    ) -> crate::error::Result<Option<Arc<crate::settings::SessionResources>>> {
+        let descriptor = self.descriptor();
+        if !descriptor.capability.integration.native_resources {
+            return Ok(None);
+        }
+        let startup = self
+            .startup_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(scope.session_id)
+            .cloned()
+            .filter(|settings| settings.workspace == scope.workspace);
+        if let Some(startup) = startup {
+            crate::error::ensure!(
+                startup.cache.current(
+                    scope.workspace,
+                    descriptor.kind.as_str(),
+                    &startup.snapshot,
+                )?,
+                "startup settings changed before native resource preparation"
+            );
+            return Ok(Some(Arc::new(
+                crate::settings::SessionResources::from_workspace(
+                    self.providers,
+                    scope.workspace,
+                    descriptor,
+                    &startup.snapshot,
+                    &startup.selection,
+                )?,
+            )));
+        }
+        self.desired_resources(scope)
+    }
+
     /// Commit a resource setting against the same binding admission that samples it on open.
     pub(crate) async fn commit_resource_settings<T>(
         &self,
@@ -1703,10 +1911,7 @@ impl ProviderBridge {
         use forge_provider_api::capability::CapabilityId;
         let manifest =
             forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor().clone());
-        self.descriptor()
-            .capability
-            .integration
-            .native_resources
+        self.descriptor().capability.integration.native_resources
             && [CapabilityId::SkillMutation, CapabilityId::McpMutation]
                 .into_iter()
                 .all(|id| !manifest.supports(id))
@@ -2020,16 +2225,18 @@ impl ProviderBridge {
         &self,
         context: forge_provider_api::QueryContext,
     ) -> crate::error::Result<Vec<super::SkillDefinition>> {
-        let mut skills = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            self.skill_list(context),
-        )
-        .await
-        .map_err(|_| crate::error::HarnessError::Rejected("skill discovery exceeded 30 seconds".into()))??;
+        let mut skills =
+            tokio::time::timeout(std::time::Duration::from_secs(30), self.skill_list(context))
+                .await
+                .map_err(|_| {
+                    crate::error::HarnessError::Rejected(
+                        "skill discovery exceeded 30 seconds".into(),
+                    )
+                })??;
         for skill in &mut skills {
-            skill.resource_id.get_or_insert_with(|| {
-                format!("native:{}:{}", self.descriptor().kind, skill.name)
-            });
+            skill
+                .resource_id
+                .get_or_insert_with(|| format!("native:{}:{}", self.descriptor().kind, skill.name));
         }
         Ok(skills)
     }
@@ -2329,11 +2536,7 @@ impl ProviderBridge {
         })?;
         let _admission = self.provider_shared().await;
         self.ensure_admission(ProviderOperation::ThreadFork)?;
-        let id = forge_provider_api::OperationId::new(format!(
-            "fork/{}/{}",
-            request.target.thread_id(),
-            request.attempt_id
-        ))?;
+        let id = fork_operation_id(&request)?;
         self.history_operations
             .fork(
                 self.binding_collection.adapter().as_ref(),
@@ -2346,31 +2549,20 @@ impl ProviderBridge {
     }
 
     /// Run bounded isolated generation through the shared retained utility lifecycle.
-    pub async fn generate_text(
+    pub(crate) async fn generate_text(
         &self,
-        request: super::ProviderCatalogRequest,
+        workspace: String,
         purpose: super::TextGeneration,
         selection: forge_provider_api::ModelSelection,
         history: &str,
-    ) -> Result<String, ProviderError> {
-        self.generate_text_with_cancellation(request, purpose, selection, history, None)
-            .await
-    }
-
-    /// Publish a repository draft before collection and scope cancellation to its utility job.
-    pub(crate) async fn generate_text_with_cancellation(
-        &self,
-        request: super::ProviderCatalogRequest,
-        purpose: super::TextGeneration,
-        selection: forge_provider_api::ModelSelection,
-        history: &str,
-        cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<String, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadOpen)?;
-        let manifest = self.capabilities(&request.inspection_owner()?).await;
+        let manifest = forge_provider_api::capability::CapabilityManifest::from_descriptor(
+            self.descriptor().clone(),
+        );
         let request = Self::generation_request(
             &manifest,
-            request.workspace,
+            workspace,
             purpose,
             selection,
             purpose.input(history),
@@ -2380,7 +2572,7 @@ impl ProviderBridge {
                 self.binding_collection.adapter().clone(),
                 self.generation_access(),
                 request,
-                cancellation,
+                None,
             )
             .await
     }
@@ -2847,6 +3039,7 @@ impl ProviderBridge {
         &self,
         owner: &ThreadOwner,
     ) -> Result<Option<BindingId>, ProviderError> {
+        self.fork_routes.cancel(Some(owner));
         if let Some(host) = self.sessions.lock().await.get(owner).cloned() {
             host.observation
                 .lock()
@@ -3051,6 +3244,7 @@ impl ProviderBridge {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
         self.history_operations.close();
+        self.fork_routes.cancel(None);
         let mut errors = Vec::new();
         // Revoke pending opens before waiting for their shared admission guards.
         let pending = self
@@ -3122,6 +3316,31 @@ impl ProviderBridge {
         if let Err(error) = self.utility.shutdown().await {
             errors.push(error);
         }
+        if self
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance.shared())
+        {
+            // A shared adapter remains available after collecting this bridge's bindings.
+            let remaining = self
+                .sessions
+                .lock()
+                .await
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            for owner in remaining {
+                match self.session_terminate_native(&owner).await {
+                    Ok(_) => {
+                        if let Err(error) = self.retire_owner(&owner).await {
+                            errors.push(error);
+                        }
+                    }
+                    Err(error) => errors.push(error),
+                }
+            }
+            return combined(errors);
+        }
         let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
         let shutdown = self
             .binding_collection
@@ -3138,6 +3357,9 @@ impl ProviderBridge {
         );
         match shutdown {
             Ok(()) => {
+                if let Some(instance) = &self.instance {
+                    instance.confirm_dedicated_collection();
+                }
                 self.binding_collection.confirm_collection();
                 let remaining = self
                     .sessions
@@ -3172,6 +3394,7 @@ impl ProviderBridge {
 
     /// Collect the exact retained reader before allowing another channel for this owner.
     async fn retire_owner(&self, owner: &ThreadOwner) -> Result<Option<BindingId>, ProviderError> {
+        self.clear_startup_resources(owner);
         let session = self.sessions.lock().await.get(owner).cloned();
         let Some(session) = session else {
             return Ok(self.binding_collection.retired_binding(owner));
@@ -3645,6 +3868,17 @@ fn process_scope_failure(error: std::io::Error) -> ProviderError {
 }
 
 /// Keep open catalog identifiers together with typed reasoning and service choices.
+/// Both fork routes use the identity of the same original host reservation.
+fn fork_operation_id(
+    request: &super::ProviderForkRequest,
+) -> Result<forge_provider_api::OperationId, ProviderError> {
+    Ok(forge_provider_api::OperationId::new(format!(
+        "fork/{}/{}",
+        request.target.thread_id(),
+        request.attempt_id
+    ))?)
+}
+
 fn model_selection(request: &ProviderRequest) -> forge_provider_api::ModelSelection {
     forge_provider_api::ModelSelection {
         model: (request.model != "default").then(|| request.model.clone()),
@@ -3921,7 +4155,9 @@ async fn relay_events(
                     // Unlinked child traffic cannot acquire the active parent's scope.
                     // Account for its sequence so a later close can still drain.
                     Err(_) if child => {
-                        let mut state = host.observation.lock()
+                        let mut state = host
+                            .observation
+                            .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if observation.sequence <= state.published() {
                             return Err(EventDeliveryError::InvalidTransportData.into());

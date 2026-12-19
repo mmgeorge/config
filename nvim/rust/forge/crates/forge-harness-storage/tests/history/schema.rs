@@ -4,14 +4,6 @@ use forge_harness_storage::{preferences, state};
 use rusqlite::Connection;
 use std::path::Path;
 
-#[derive(Clone, Copy)]
-enum PriorLayout {
-    Original,
-    FreshAgentSummary,
-    MigratedAgentSummary,
-    FreshEditSummary,
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "test the public admission boundary on a disposable history database"
@@ -27,378 +19,48 @@ fn markers(connection: &HistoryConnection) -> Result<(u32, u32)> {
     ))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "create an exact prior-revision schema in disposable history"
-)]
-fn prior_revision(root: &Path, layout: PriorLayout) -> Result<Connection> {
-    forge_harness_storage::layout::prepare(root)?;
-    std::fs::create_dir_all(state::directory(root))?;
-    let mut schema = String::new();
-    let mut agent_columns = Vec::new();
-    let mut removed_edits = 0;
-    for line in include_str!("../../src/schema.sql").split_inclusive('\n') {
-        let definition = line.trim();
-        if matches!(definition, "workspace_path TEXT," | "repository_id TEXT,") {
-            continue;
-        }
-        if definition.starts_with("edit_") {
-            removed_edits += 1;
-            if !matches!(layout, PriorLayout::FreshEditSummary) {
-                continue;
-            }
-        }
-        if definition.starts_with("agent_") && definition.ends_with(" INTEGER,") {
-            agent_columns.push(definition.trim_end_matches(','));
-            if !matches!(
-                layout,
-                PriorLayout::FreshAgentSummary | PriorLayout::FreshEditSummary
-            ) {
-                continue;
-            }
-        }
-        schema.push_str(line);
-    }
-    assert_eq!(removed_edits, 5);
-    assert_eq!(agent_columns.len(), 13);
-    let connection = Connection::open(state::database(root))?;
-    let transaction = connection.unchecked_transaction()?;
-    transaction.execute_batch(&schema)?;
-    if matches!(layout, PriorLayout::MigratedAgentSummary) {
-        for column in agent_columns {
-            transaction.execute_batch(&format!("ALTER TABLE exchange_summary ADD COLUMN {column}"))?;
-        }
-    }
-    transaction.commit()?;
-    connection.pragma_update(None, "application_id", 0x464f5247_i64)?;
-    let revision = match layout {
-        PriorLayout::Original => 118,
-        PriorLayout::FreshAgentSummary | PriorLayout::MigratedAgentSummary => 119,
-        PriorLayout::FreshEditSummary => 120,
-    };
-    connection.pragma_update(None, "user_version", revision)?;
-    Ok(connection)
-}
-
-fn insert_migration_facts(connection: &Connection) -> Result<()> {
-    connection.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
-                              deleted, created_at_ms, updated_at_ms)
-         VALUES ('migration-session', '.', 'migration', 0, 'mock', '{}', 0, 0, 0);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (420, 'migration-session', 0, 10, 0);
-         INSERT INTO exchange_summary (
-             exchange_id, thinking_has_detail, tool_count, tool_success_count,
-             tool_failure_count, tool_denial_count, check_has_detail, check_run_count,
-             check_definition_count, check_definition_passed_count, check_case_count,
-             check_case_passed_count, timeline_has_notices, exchange_elapsed_ms
-         ) VALUES (420, 1, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 9876);",
-    )?;
-    Ok(())
-}
-
 #[test]
-fn writable_open_migrates_agent_summary_columns_in_place() -> Result<()> {
+fn current_build_rejects_a_retired_schema_in_its_state_directory() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let current = prior_revision(root, PriorLayout::Original)?;
-    insert_migration_facts(&current)?;
-    drop(current);
-
-    let migrated = open(root)?;
-    assert_eq!(
-        migrated.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-        REVISION
-    );
-    assert_eq!(
-        migrated.query_row(
-            "SELECT id FROM exchange WHERE session_id = 'migration-session'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )?,
-        420
-    );
-    assert_eq!(
-        migrated.query_row(
-            "SELECT exchange_elapsed_ms FROM exchange_summary WHERE exchange_id = 420",
-            [],
-            |row| row.get::<_, i64>(0),
-        )?,
-        9876
-    );
-    let table_count: u32 = migrated.query_row(
-        "SELECT count(*) FROM sqlite_schema
-         WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(table_count, 28);
-    let agent_columns: Vec<(String, String, u32, Option<String>)> = {
-        let mut statement = migrated.prepare("PRAGMA table_info(exchange_summary)")?;
-        statement
-            .query_map([], |row| {
-                Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    let agent_columns = agent_columns
-        .into_iter()
-        .filter(|(name, _, _, _)| name.starts_with("agent_"))
-        .collect::<Vec<_>>();
-    assert_eq!(agent_columns.len(), 13);
-    assert!(
-        agent_columns
-            .iter()
-            .all(|(_, kind, not_null, default)| kind == "INTEGER"
-                && *not_null == 0
-                && default.is_none())
-    );
-    assert_eq!(
-        migrated.query_row(
-            "SELECT count(*) FROM exchange_summary
-             WHERE exchange_id = 420 AND agent_completed_count IS NULL
-               AND agent_file_changed_count IS NULL AND edit_file_count IS NULL
-               AND edit_comparison IS NULL",
-            [],
-            |row| row.get::<_, u32>(0),
-        )?,
-        1
-    );
-    Ok(())
-}
-
-#[test]
-fn edit_summary_migration_preserves_both_agent_layouts() -> Result<()> {
-    for layout in [PriorLayout::FreshAgentSummary, PriorLayout::MigratedAgentSummary] {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let prior = prior_revision(root, layout)?;
-        insert_migration_facts(&prior)?;
-        prior.execute_batch(
-            "UPDATE exchange SET state = 3, closed_at_ms = 20 WHERE id = 420;
-             UPDATE exchange_summary SET file_changed_count = 2, file_added_line_count = 6,
-             file_deleted_line_count = 4, file_provider_changed_count = 1,
-             agent_completed_count = 3 WHERE exchange_id = 420",
-        )?;
-        drop(prior);
-        let migrated = open(root)?;
-        assert_eq!(markers(&migrated)?.0, REVISION);
-        let summary = forge_harness_storage::exchange_summary::saved(&migrated, "migration-session", 420)?
-            .context("migration lost the exchange summary")?;
-        assert_eq!(summary.file_changed_count, Some(2));
-        assert_eq!(summary.file_added_line_count, Some(6));
-        assert_eq!(summary.file_deleted_line_count, Some(4));
-        assert_eq!(summary.file_provider_changed_count, Some(1));
-        assert_eq!(summary.agent_totals.agent_completed_count, Some(3));
-        assert_eq!(summary.edit_file_count, None);
-        assert_eq!(summary.edit_added_line_count, None);
-        assert_eq!(summary.edit_deleted_line_count, None);
-        assert_eq!(summary.edit_object_id, None);
-        assert_eq!(summary.edit_comparison, None);
-        let columns: u32 = migrated.query_row(
-            "SELECT count(*) FROM pragma_table_info('exchange_summary')
-             WHERE name GLOB 'edit_*' AND \"notnull\" = 0 AND dflt_value IS NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(columns, 5);
-        let before = markers(&migrated)?;
-        drop(migrated);
-        assert_eq!(markers(&open(root)?)?, before);
-    }
-    Ok(())
-}
-
-#[test]
-fn workspace_provenance_migration_keeps_legacy_origins_unknown() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let prior = prior_revision(root, PriorLayout::FreshEditSummary)?;
-    insert_migration_facts(&prior)?;
-    drop(prior);
-
-    let migrated = open(root)?;
-    assert_eq!(
-        migrated.query_row(
-            "SELECT session.workspace_path, session.repository_id, exchange.workspace_path,
-                    exchange.repository_id
-             FROM exchange JOIN session ON session.id = exchange.session_id
-             WHERE exchange.id = 420 AND session.id = 'migration-session'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )?,
-        (".".to_owned(), None, None, None)
-    );
-    Ok(())
-}
-
-#[test]
-fn failed_migration_rolls_back_schema_and_revision() -> Result<()> {
-    for (layout, revision) in [
-        (PriorLayout::Original, 118),
-        (PriorLayout::FreshAgentSummary, 119),
-        (PriorLayout::MigratedAgentSummary, 119),
-        (PriorLayout::FreshEditSummary, 120),
-    ] {
-        assert_failed_upgrade_preserves_layout(layout, revision)?;
-    }
-    Ok(())
-}
-
-fn assert_failed_upgrade_preserves_layout(layout: PriorLayout, revision: u32) -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let current = prior_revision(root, layout)?;
-    current.pragma_update(None, "foreign_keys", false)?;
-    current.execute_batch(
-        "INSERT INTO exchange_summary (
-             exchange_id, thinking_has_detail, tool_count, tool_success_count,
-             tool_failure_count, tool_denial_count, check_has_detail, check_run_count,
-             check_definition_count, check_definition_passed_count, check_case_count,
-             check_case_passed_count, timeline_has_notices
-         ) VALUES (420, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
-    )?;
-    drop(current);
-    let database_path = state::database(root);
-
-    let error = open(root)
-        .err()
-        .context("migration admitted invalid foreign key data")?;
-    assert!(
-        error.to_string().contains("foreign key violations"),
-        "{error}"
-    );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "inspect the rolled-back schema without triggering another migration"
-    )]
-    let after = Connection::open(database_path)?;
-    assert_eq!(
-        after.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-        revision
-    );
-    assert_eq!(
-        after.query_row(
-            "SELECT count(*) FROM pragma_table_info('exchange_summary')
-             WHERE name GLOB 'agent_*' OR name GLOB 'edit_*'",
-            [],
-            |row| row.get::<_, u32>(0),
-        )?,
-        match revision {
-            118 => 0,
-            119 => 13,
-            _ => 18,
-        }
-    );
-    assert_eq!(
-        after.query_row(
-            "SELECT count(*) FROM pragma_table_info('exchange') WHERE name = 'repository_id'",
-            [],
-            |row| row.get::<_, u32>(0),
-        )?,
-        0
-    );
-    assert_eq!(
-        after.query_row(
-            "SELECT count(*) FROM exchange_summary WHERE exchange_id = 420",
-            [],
-            |row| row.get::<_, u32>(0),
-        )?,
-        1
-    );
-    Ok(())
-}
-
-#[test]
-fn migration_refuses_invalid_history_and_live_owners_without_writes() -> Result<()> {
-    for invalid_schema in [false, true] {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let current = prior_revision(root, PriorLayout::FreshEditSummary)?;
-        insert_migration_facts(&current)?;
-        if invalid_schema {
-            current.execute_batch("DROP TABLE thread")?;
-        }
-        drop(current);
-
-        let database_path = state::database(root);
-        let before = std::fs::read(&database_path)?;
-        if invalid_schema {
-            let error = open(root)
-                .err()
-                .context("invalid revision 120 history was admitted")?;
-            assert!(
-                error.to_string().contains("Required table thread"),
-                "{error}"
-            );
-        } else {
-            let owner = state::StateLease::open(root)?;
-            let error = open(root)
-                .err()
-                .context("migration proceeded while another state owner held its lease")?;
-            assert!(
-                error
-                    .to_string()
-                    .contains("another host uses this state version"),
-                "{error}"
-            );
-            drop(owner);
-        }
-        assert_eq!(std::fs::read(&database_path)?, before);
-    }
-    Ok(())
-}
-
-#[test]
-fn partial_or_unsupported_edit_migration_is_rejected_without_writes() -> Result<()> {
-    for (statement, diagnostic) in [
-        (
-            "ALTER TABLE exchange_summary ADD COLUMN edit_file_count INTEGER",
-            "Required table exchange_summary",
-        ),
-        ("PRAGMA user_version = 117", "schema version"),
-        ("PRAGMA application_id = 42", "application ID"),
-    ] {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        let prior = prior_revision(root, PriorLayout::FreshAgentSummary)?;
-        prior.execute_batch(statement)?;
-        drop(prior);
-        let path = state::database(root);
-        let before = std::fs::read(&path)?;
-        let error = open(root).err().context("invalid migration input was admitted")?;
-        assert!(error.to_string().contains(diagnostic), "{error}");
-        assert_eq!(std::fs::read(path)?, before);
-    }
-    Ok(())
-}
-
-#[test]
-fn read_only_open_rejects_supported_migration_input_without_writes() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let current = prior_revision(root, PriorLayout::FreshEditSummary)?;
-    insert_migration_facts(&current)?;
+    let current = open(root)?;
+    current.pragma_update(None, "user_version", REVISION - 1)?;
     drop(current);
 
     let database_path = state::database(root);
     let before = std::fs::read(&database_path)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "exercise read-only admission against disposable prior-revision history"
-    )]
-    let error = HistoryConnection::read_only(root)
-        .err()
-        .context("read-only open accepted an older schema")?;
-    assert!(error.to_string().contains("schema version"), "{error}");
+    assert_rejects_both_open_modes(root, "schema version")?;
     assert_eq!(std::fs::read(&database_path)?, before);
+    Ok(())
+}
+
+#[test]
+fn exchange_and_summary_require_each_other_at_commit() -> Result<()> {
+    let mut connection = super::database(&["source"])?;
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 0, 1, 0, '.')",
+        [],
+    )?;
+    assert!(transaction.commit().is_err());
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 0, 1, 0, '.')",
+        [],
+    )?;
+    transaction.execute("INSERT INTO exchange_summary (exchange_id) VALUES (1)", [])?;
+    assert!(
+        transaction
+            .execute("INSERT INTO exchange_summary (exchange_id) VALUES (1)", [])
+            .is_err()
+    );
+    transaction.commit()?;
+
+    let transaction = connection.transaction()?;
+    transaction.execute("DELETE FROM exchange_summary WHERE exchange_id = 1", [])?;
+    assert!(transaction.commit().is_err());
     Ok(())
 }
 
@@ -432,10 +94,6 @@ fn matching_revision_rejects_missing_and_incompatible_objects_without_repair() -
         (
             "ALTER TABLE turn DROP COLUMN provider_boundary_id",
             "Required table turn",
-        ),
-        (
-            "DROP INDEX pending_messages_recipient",
-            "Required index pending_messages_recipient",
         ),
     ] {
         let directory = tempfile::tempdir()?;
@@ -496,6 +154,18 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
     let current = open(root)?;
     let version: u32 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
     assert_eq!(version, REVISION);
+    let history_tables: u32 = current.query_row(
+        "SELECT count(*) FROM main.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(history_tables, 26);
+    let retired_tables: u32 = current.query_row(
+        "SELECT count(*) FROM main.sqlite_schema WHERE name IN ('fork', 'pending_messages', 'subagent')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(retired_tables, 0);
     let session_count: i64 =
         current.query_row("SELECT count(*) FROM session", [], |row| row.get(0))?;
     assert_eq!(session_count, 0);
@@ -530,14 +200,18 @@ fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result
 fn entity_rows_enforce_ownership_and_accept_future_enum_codes() -> Result<()> {
     let connection = super::database(&[])?;
     connection.execute_batch(
-        "INSERT INTO session (
+        "BEGIN;
+         INSERT INTO session (
             id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms
          ) VALUES ('source', '/workspace', 'Source', 256, 'mock', '{}', 0, 0, 0),
                   ('another', '/workspace', 'Another owner', 0, 'mock', '{}', 0, 0, 0);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'source', 0, 0, 0), (2, 'another', 0, 1, 0), (3, 'source', 0, 1, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 0, 0, 0, '/workspace'), (2, 'another', 0, 1, 0, '/workspace'),
+                (3, 'source', 0, 1, 0, '/workspace');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1), (2), (3);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-         VALUES (1, 1, 'mock', 0, 0);",
+         VALUES (1, 1, 'mock', 0, 0);
+         COMMIT;",
     )?;
     let stored_code: i64 = connection.query_row(
         "SELECT session_type FROM session WHERE id = 'source'",
@@ -549,15 +223,14 @@ fn entity_rows_enforce_ownership_and_accept_future_enum_codes() -> Result<()> {
         "UPDATE session SET session_type = -1",
         "UPDATE session SET session_type = 1.5",
         "UPDATE session SET session_type = 4",
-        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
-         VALUES ('source', 0, 0, 3)",
+        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES ('source', 0, 0, 3, '/workspace')",
         "INSERT INTO notice (session_id, exchange_id, turn_id, display_at_ms, kind, heading)
          VALUES ('source', 3, 1, 0, 1, 'wrong exchange for turn')",
         "INSERT INTO notice (session_id, exchange_id, display_at_ms, kind, heading)
          VALUES ('source', 2, 0, 1, 'wrong session for exchange')",
         "INSERT INTO notice (session_id, turn_id, display_at_ms, kind, heading)
          VALUES ('source', 1, 0, 1, 'missing exchange')",
-        "INSERT INTO pending_messages VALUES ('pending', 'missing', X'12')",
     ] {
         let error = connection.execute_batch(statement).unwrap_err();
         assert_eq!(
@@ -578,9 +251,8 @@ fn history_queries_seek_by_owner_and_display_order() -> Result<()> {
             "exchange_session_state",
         ),
         (
-            "SELECT id FROM exchange WHERE assigning_exchange_id = 5 AND state = 1
-             ORDER BY opened_at_ms, id",
-            "exchange_assigning",
+            "SELECT id FROM session WHERE source_turn_id = 5",
+            "session_source_turn",
         ),
         (
             "SELECT id FROM turn WHERE exchange_id = 1 AND state = 1 ORDER BY id",
@@ -597,11 +269,6 @@ fn history_queries_seek_by_owner_and_display_order() -> Result<()> {
         (
             "SELECT id FROM question WHERE exchange_id = 1 AND state = 0 ORDER BY id",
             "question_exchange_state",
-        ),
-        (
-            "SELECT id, recipient_session_id, payload FROM pending_messages
-             WHERE recipient_session_id = 'source' ORDER BY rowid",
-            "pending_messages_recipient",
         ),
         (
             "SELECT command_id FROM command_receipt

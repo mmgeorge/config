@@ -918,12 +918,10 @@ fn steering_input_eligible(
     }
     Ok(match &message.purpose {
         InputPurpose::User => true,
-        InputPurpose::CheckResult { .. } => {
-            services
-                    .observer
-                    .native_steer_supported()
-                    .map_err(InputOfferError::Queue)?
-        }
+        InputPurpose::CheckResult { .. } => services
+            .observer
+            .native_steer_supported()
+            .map_err(InputOfferError::Queue)?,
         InputPurpose::Question { task_id, .. } => {
             let task = services.tasks.current().map_err(InputOfferError::Queue)?;
             outbox_reply && task_id.is_none()
@@ -1865,6 +1863,9 @@ impl ActiveTurn {
                     forge_provider_api::submission::DispatchTarget::Input(_) => "input",
                 };
                 tracing::debug!(session, step, target, "native dispatch confirmed");
+                tracing::info!(event_name = "startup.input", session_id = session,
+                    phase = "native_dispatch", exchange_id = %scope.exchange_id,
+                    turn_id = %scope.turn_id);
                 self.handoff = TurnDispatch::Dispatched(Box::new(confirmation));
             }
             Ok(_) => {

@@ -134,13 +134,23 @@ pub fn saved_for_exchange(
     exchange_id: i64,
     read_details: bool,
 ) -> Result<Vec<SavedTool>> {
+    saved_for_scope(connection, exchange_id, read_details, None)
+}
+
+/// Address retained tools by their own turn owner.
+pub fn saved_for_scope(
+    connection: &Connection,
+    exchange_id: i64,
+    read_details: bool,
+    agent: Option<&str>,
+) -> Result<Vec<SavedTool>> {
     let mut statement = connection.prepare_cached(
         "SELECT turn_id, item_id, display_at_ms, execution_json, native_outcome_json,
            completed_at_ms, completed_active_ms, CASE WHEN ?2 THEN input_text END, id,
            CASE WHEN ?2 THEN file_changes_json END, outcome_diagnostic
-         FROM tool_call WHERE exchange_id = ?1 ORDER BY display_at_ms, id",
+         FROM tool_call WHERE exchange_id = ?1 AND turn_id IN (SELECT id FROM turn WHERE exchange_id = ?1 AND agent_id IS ?3) ORDER BY display_at_ms, id",
     )?;
-    let mut rows = statement.query(params![exchange_id, read_details])?;
+    let mut rows = statement.query(params![exchange_id, read_details, agent])?;
     let mut tools = Vec::new();
     while let Some(row) = rows.next()? {
         let id = row.get(8)?;
@@ -247,7 +257,9 @@ pub fn retain_late_outcome(
     transaction.execute(
         "UPDATE exchange_summary SET tool_success_count = tool_success_count + ?2,
            tool_failure_count = tool_failure_count + ?3, tool_denial_count = tool_denial_count + ?4
-         WHERE exchange_id = ?1",
+         WHERE exchange_id = ?1 AND EXISTS (
+             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5)
+         )",
         params![exchange_id, success_delta, failure_delta, denial_delta],
     )?;
     Ok(())

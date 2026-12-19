@@ -4,7 +4,6 @@ mod features;
 
 use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
 use forge_provider_api::discovery::{AgentFormat, NativeSources};
-use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
@@ -12,6 +11,7 @@ use forge_provider_api::{
     compaction::CompactionCapability,
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
 };
+use std::path::Path;
 
 /// Describe this transport's observable limits without starting a provider.
 pub fn capability_report(
@@ -20,13 +20,17 @@ pub fn capability_report(
     native_agents: bool,
 ) -> forge_provider_api::CapabilityManifest {
     use forge_provider_api::capability::{
-        Capability, CapabilityApplication as Application, CapabilityId as Id, CapabilityMethod as Method,
-        CapabilityRestriction as Restriction, UnavailableReason as Reason,
+        Capability, CapabilityApplication as Application, CapabilityId as Id,
+        CapabilityMethod as Method, CapabilityRestriction as Restriction,
+        UnavailableReason as Reason,
     };
     manifest.report(
         binding,
         "Copilot SDK",
         [
+            Capability::unavailable(Id::ProviderMultiplexing, Reason::Unverified, "Forge uses a dedicated SDK runtime because failed binding cleanup can invalidate its generation."),
+            Capability::unavailable(Id::IndependentTermination, Reason::Unverified, "The adapter can retire the native generation during failed binding cleanup."),
+            Capability::unavailable(Id::LiveForkAdoption, Reason::Unverified, "Forge resumes the copied history with the target's policy after collecting its temporary writer."),
             Capability::limited(
                 Id::MainToolIsolation,
                 Method::Forge,
@@ -102,6 +106,7 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         }),
         capability,
         native_sources,
+        allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
         create,
         mcp_launch_incompatibility: |_| None,
     }
@@ -116,7 +121,9 @@ fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
     let home = std::env::home_dir();
     let personal = home.as_ref().map(|root| root.join(".copilot"));
     let configured = NativeSources::configured_directory("COPILOT_HOME");
-    if (configured.is_none() || configured == personal) && let Some(home) = home {
+    if (configured.is_none() || configured == personal)
+        && let Some(home) = home
+    {
         sources.skills.push((home.join(".agents/skills"), Global));
     }
     if let Some(directory) = configured.or(personal) {

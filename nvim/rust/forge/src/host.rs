@@ -311,6 +311,7 @@ impl ConnectionHost {
                 initialize_id,
                 Initialized {
                     protocol_version: crate::WIRE_VERSION,
+                    provider_registry: self.router.provider_registry()?,
                     git_config_cache: Some(cache),
                 },
             )?;
@@ -895,6 +896,7 @@ fn handshake_response(
         id,
         Initialized {
             protocol_version: crate::WIRE_VERSION,
+            provider_registry: router.provider_registry()?,
             git_config_cache: None,
         },
     )?;

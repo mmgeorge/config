@@ -6,7 +6,7 @@ use tokio::time::Instant;
 use super::services::OwnerServices;
 use crate::{
     input::{InputIntent, InputMessage, InputPurpose},
-    storage::pending_messages::{PendingPayload, PendingSource, QuestionSource},
+    storage::pending_messages::{PendingSource, QuestionSource},
 };
 
 /// Report which question revision the owner reconciled.
@@ -160,9 +160,6 @@ pub(super) fn pending_reply(
             continue;
         }
         let payload = message.decode()?;
-        if matches!(&payload, PendingPayload::ManagedMessage(_)) {
-            continue;
-        }
         let (input, source) = payload.into_input_and_source()?;
         let PendingSource::Question(QuestionSource {
             exchange_ids: _,
@@ -280,9 +277,6 @@ pub(super) fn pending_clarification(
 ) -> crate::error::Result<Option<InputMessage>> {
     for pending in services.pending.snapshot() {
         let payload = pending.decode()?;
-        if matches!(&payload, PendingPayload::ManagedMessage(_)) {
-            continue;
-        }
         let (input, source) = payload.into_input_and_source()?;
         let PendingSource::Clarification { target, text, .. } = source else {
             continue;

@@ -1,8 +1,30 @@
 use super::*;
+use tokio::task::JoinSet;
 
 use crate::input::{InputDelivery, InputRoute, InputUpdate};
 
 impl SessionController {
+    /// Release admitted drafts only after the complete native session row commits.
+    pub(super) fn commit_provisional_input(
+        &self,
+        provider: &crate::provider::Provider,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let owner = crate::provider::ThreadOwner::root(self.observer.session_id());
+        let result = self
+            .coordinator
+            .submissions
+            .commit_provisional(|| provider.check_startup_resources(&owner));
+        tracing::info!(
+            event_name = "startup.input",
+            session_id = self.observer.session_id(),
+            phase = "commit_provisional",
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+            success = result.is_ok()
+        );
+        result
+    }
+
     /// Classify a submit that has no applied delivery claim using the owner's published state.
     pub(super) fn automatic_prompt_status_route(&self) -> Result<Option<InputRoute>> {
         let activity = self
@@ -64,6 +86,8 @@ impl SessionController {
                 }
             }
             RuntimeMethod::SessionInputApply => {
+                use crate::exchange::command::{Command, InputCommand, InputSubmissionTarget};
+                let started = Instant::now();
                 let crate::protocol::input::ApplyInput { operation, target } =
                     request.decode_params()?;
                 let command = match target {
@@ -72,6 +96,54 @@ impl SessionController {
                     )?,
                     None => crate::exchange::command::CommandRequest::from_input(operation)?,
                 };
+                let submitting =
+                    matches!(&command.command, Command::Input(InputCommand::Submit(_)));
+                let queue = &self.coordinator.submissions;
+                if queue.is_provisional() {
+                    ensure!(
+                        !matches!(&command.command, Command::Input(InputCommand::Submit(input))
+                            if !matches!(&input.target, InputSubmissionTarget::Conversation)),
+                        "targeted input requires an established session"
+                    );
+                    let (prepared, warnings) = crate::exchange::prepare_provisional_input(
+                        &command,
+                        queue.workspace(),
+                        self.observer.session_id(),
+                    )
+                    .await?;
+                    let operation = prepared.input_operation(&queue.snapshot()?);
+                    if let Some(update) = queue.apply_provisional(operation)? {
+                        if submitting {
+                            tracing::info!(
+                                event_name = "startup.input",
+                                session_id = self.observer.session_id(),
+                                request_id = request.id,
+                                phase = "accept_provisional",
+                                duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                                success = update.error.is_none()
+                            );
+                        }
+                        if update.error.is_none()
+                            || update.error_code
+                                == Some(crate::input::InputRejection::MissingContent)
+                        {
+                            for event in warnings {
+                                self.publications.publish(event, Some(sink))?;
+                            }
+                        }
+                        self.publications.publish(
+                            SessionEvent::new(
+                                self.observer.session_id().into(),
+                                forge_protocol::contract::SessionEventName::InputChanged,
+                                &update,
+                            )?,
+                            Some(sink),
+                        )?;
+                        sink.send_response(Response::success(request.id, update)?)
+                            .await?;
+                        return Ok(());
+                    }
+                }
                 let id = command.id.clone();
                 let outcome = self.execute_command(command, sink).await;
                 match outcome {
@@ -93,11 +165,21 @@ impl SessionController {
                         return Ok(());
                     }
                 }
-                Response::success(
-                    request.id,
-                    self.input_operation_receipt(id.as_str())?
-                        .context("committed input command has no domain receipt")?,
-                )?
+                let update = self
+                    .input_operation_receipt(id.as_str())?
+                    .context("committed input command has no domain receipt")?;
+                if submitting {
+                    tracing::info!(
+                        event_name = "startup.input",
+                        session_id = self.observer.session_id(),
+                        request_id = request.id,
+                        operation_id = id.as_str(),
+                        phase = "accept_committed",
+                        duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                        success = update.error.is_none()
+                    );
+                }
+                Response::success(request.id, update)?
             }
             RuntimeMethod::SessionInputOperationGet => {
                 #[derive(Deserialize)]
@@ -222,6 +304,9 @@ impl SessionController {
         sink: &MessageSender,
         jobs: &mut JoinSet<()>,
     ) -> Result<InputProgress> {
+        if self.coordinator.submissions.is_provisional() {
+            return Ok(InputProgress::Waiting);
+        }
         if !self.observer.pending.is_empty() {
             // Supply the current transport to the owner of already committed input.
             self.exchange_owner.input_ready(sink.clone()).await?;

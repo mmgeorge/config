@@ -1361,6 +1361,135 @@ T["controller_native"] = function()
   assert(vim.wo[state.composer_win].winbar == "", "composer still displays key hints")
 end
 
+T["attachment_adopts_document_and_input_without_startup_reads"] = function()
+  local rpc = require("forge.rpc")
+  local client = require("forge.client")
+  local state, controller, mock = harness_controller.attach()
+  local session_open = require("forge.views.harness.session_open")
+  local requested = session_open.attachment(state.transcript_win)
+  eq(requested.viewport_rows, vim.api.nvim_win_get_height(state.transcript_win))
+  local result = { session = state.session, attachment = {
+    request_id = requested.request_id, execution_ready = false,
+    input = { revision = 19, messages = {}, suspended = true },
+    document = {
+      transcript = mock.snapshot(requested.document_id, "Attached transcript"),
+      status = mock.snapshot(requested.document_id .. ":status", "Idle"),
+    },
+  }, runtime_epoch = "opened-owner" }
+  assert(session_open.bind_attachment(result, requested))
+  mock.host.requests = {}
+  controller.activate_snapshot(result)
+  controller.attach()
+  wait_until(function() return buffer.find_row(state.transcript_buf, "Attached transcript") end, "bundled transcript did not render")
+  mock.host:expect_no_request(rpc.active.state_get)
+  mock.host:expect_no_request(rpc.active.input_get)
+  mock.host:expect_no_request(rpc.active.provider_model_list)
+  eq(#mock.initial, 0)
+  eq(mock.sync_count, 0)
+  eq(state.input.revision, 19)
+  eq(state.execution_ready, false)
+  mock.host:publish("session_readiness", { runtime_epoch = "older-owner", request_id = requested.request_id,
+    execution_ready = true }, state.session.id)
+  eq(state.execution_ready, false)
+  mock.host:publish("session_readiness", { runtime_epoch = state.runtime_epoch, request_id = requested.request_id,
+    execution_ready = true }, state.session.id)
+  eq(state.execution_ready, true)
+  eq(client.host_get_generation(), mock.host.generation)
+end
+
+T["attached_document_recovers_from_a_revision_gap_with_a_fresh_open"] = function()
+  local state, controller, mock = harness_controller.attach()
+  local rpc = require("forge.rpc")
+  local session_open = require("forge.views.harness.session_open")
+  local requested = session_open.attachment(state.transcript_win)
+  local result = { session = state.session, runtime_epoch = "opened-owner", attachment = {
+    request_id = requested.request_id, execution_ready = true,
+    input = { revision = 0, messages = {}, suspended = false },
+    document = { transcript = mock.snapshot(requested.document_id, "Initial passage"),
+      status = mock.snapshot(requested.document_id .. ":status", "Idle") },
+  } }
+  assert(session_open.bind_attachment(result, requested))
+  controller.activate_snapshot(result)
+  controller.attach()
+  wait_until(function() return state.presentation.ready end, "bundled transcript did not render")
+  local gap = true
+  mock.host:handle(rpc.active.document, function(request)
+    local params = request.spec.params
+    local status = mock.snapshot(params.document .. ":status", "Idle")
+    if params.operation == "open" then
+      local transcript = mock.snapshot(params.document, "Recovered passage")
+      transcript.revision = 4
+      request:reply({ transcript = transcript, status = status })
+    elseif params.operation == "sync" and gap then
+      gap = false
+      request:reply({ patch = { { document = params.document, base = 3, next = 4 } }, status = status })
+    elseif params.operation == "sync" then
+      request:reply({ patch = {}, status = status })
+    else
+      request:reply({})
+    end
+  end)
+  state.presentation.sync()
+  wait_until(function() return buffer.find_row(state.transcript_buf, "Recovered passage") end,
+    "revision gap reused the initial attachment")
+  eq(state.presentation.transcript.revision, 4)
+end
+
+T["previous_prompt_refills_the_transcript_and_retries_from_the_same_block"] = function()
+  local state, controller, mock = harness_controller.attach()
+  local rpc = require("forge.rpc")
+  local loaded = false
+  mock.host:handle(rpc.active.document, function(request)
+    local params = request.spec.params
+    local result = {}
+    if params.operation == "open" then
+      result.transcript = mock.snapshot(params.document, "Current passage")
+      result.status = mock.snapshot(params.document .. ":status", "Idle")
+      result.history_pending = true
+    elseif params.operation == "navigate_prompt" then
+      if loaded then result.anchor = { block = "earlier", position = { row = 0, column = 0 } } end
+    elseif params.operation == "history_before" then
+      assert(not loaded)
+      loaded = true
+      result.snapshot = mock.snapshot(params.document, "Current passage")
+      result.snapshot.revision = 1
+      local older = mock.snapshot(params.document, "Earlier passage").block[1]
+      older.id = "earlier"
+      table.insert(result.snapshot.block, 1, older)
+      result.status = mock.snapshot(params.document .. ":status", "Idle")
+    elseif params.operation == "sync" then
+      result.patch = {}
+      result.status = mock.snapshot(params.document .. ":status", "Idle")
+      result.history_pending = not loaded
+    end
+    vim.schedule(function() request:reply(result) end)
+  end)
+  harness_controller.activate(state, controller)
+  controller.jump_prompt(-1)
+  wait_until(function()
+    return loaded and vim.api.nvim_get_current_line() == "Earlier passage"
+  end, "previous prompt did not cross the loaded history boundary")
+  assert(buffer.find_row(state.transcript_buf, "Current passage"))
+end
+
+T["failed_fork_preserves_the_provisional_and_parent_drafts"] = function()
+  local parent, controller, mock = harness_controller.open()
+  local fork = require("forge.rpc").session.fork
+  mock.host:defer(fork)
+  parent.capability.native_fork = true
+  buffer.set(parent.composer_buf, { "Parent draft" })
+  controller.fork_session()
+  local child = require("forge.session").harness
+  assert(child ~= parent and child.session == nil, "fork did not reserve a provisional composer")
+  buffer.set(child.composer_buf, { "Provisional draft" })
+  local request = mock.host:take(fork)
+  assert(request.spec.params.attachment.document_id)
+  request:fail("Native checkpoint unavailable")
+  eq(buffer.lines(parent.composer_buf), { "Parent draft" })
+  eq(buffer.lines(child.composer_buf), { "Provisional draft" })
+  eq(child.start_failure, "Native checkpoint unavailable")
+end
+
 T["child_timeline_navigation_restores_parent_cursor"] = function()
   local state, _, mock = harness_controller.open()
   local function timeline(document, child)
@@ -2342,6 +2471,7 @@ T["inspecting a child preserves drafts and routes native approval cancellation"]
   controller.steer_submit()
   eq(buffer.text(state.composer_buf), "unsent draft")
   eq(#child_request, 0)
+  mock.host:respond(rpc.active.agent_history_list, { observed = {} })
   state.agent.run[1].task_name = "parser-review"
   state.agent.run[1].created_at_ms = os.time() * 1000
   state.agent.summary.child = { state = "running", elapsed_ms = 0, tool_label = "1/1 tools" }
@@ -3997,7 +4127,7 @@ local function session_broker()
     vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(state.timeline_tab))
   end
   function broker.open()
-    local expected = "session-" .. (session_sequence == 0 and 2 or session_sequence + 1)
+    local expected = "session-" .. (session_sequence + 1)
     forge.new_harness_session()
     wait_until(function() return session.harness.session and session.harness.session.id == expected end,
       "session.new did not open " .. expected)
@@ -4012,15 +4142,14 @@ T["new"] = function()
   eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 1,
     { fail_reason = "cold ForgeHarnessNew should open a new tab" })
   eq(broker.initialize_count, 1, { fail_reason = "cold ForgeHarnessNew should initialize one broker" })
-  eq(broker.session_new_count, 1, { fail_reason = "cold ForgeHarnessNew should create its fresh session through session.new" })
-  eq(broker.initialize_request.params.new_session_name, nil,
-    { fail_reason = "cold startup should restore the broker without naming a session. session.new owns creation" })
+  eq(broker.session_new_count, 0, { fail_reason = "cold ForgeHarnessNew should create the session during initialization" })
+  eq(broker.initialize_request.params.new_session_name, "")
   eq(first.timeline_tab ~= broker.original_tab, true)
   local second = broker.open()
   eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 2,
     { fail_reason = "warm ForgeHarnessNew should open another tab" })
   eq(broker.initialize_count, 1, { fail_reason = "warm ForgeHarnessNew should reuse the running broker" })
-  eq(broker.session_new_count, 2, { fail_reason = "warm ForgeHarnessNew should create one broker session" })
+  eq(broker.session_new_count, 1, { fail_reason = "warm ForgeHarnessNew should create one broker session" })
   eq(second.timeline_tab ~= first.timeline_tab, true)
 end
 
@@ -4042,7 +4171,8 @@ T["interactive_empty_startup_opens_status_before_harness"] = function()
   vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgeHarnessStartup" })
   vim.api.nvim_exec_autocmds("UIEnter", { group = "ForgeHarnessStartup" })
   wait_until(function() return session.harness.session ~= nil end, "Startup did not create a session")
-  eq(broker.session_new_count, 1)
+  eq(broker.session_new_count, 0)
+  eq(broker.initialize_request.params.new_session_name, "")
   eq(vim.api.nvim_list_tabpages(), { assert(status_tab), broker.original_tab })
   eq(vim.api.nvim_buf_get_name(session.harness.transcript_buf), "Harness://" .. session.harness.session.id)
   eq(vim.api.nvim_get_current_tabpage(), status_tab)
@@ -4118,7 +4248,7 @@ T["composer_completes_and_activates_current_session"] = function()
   assert(vim.tbl_contains(completion, "/activate") and vim.tbl_contains(completion, "/deactivate"))
   buffer.set(first.composer_buf, { "/activate" })
   keymap.invoke("<C-s>", { mode = "i", window = first.composer_win })
-  wait_until(function() return session.active_session_id() == "session-2" end, "composer did not activate its session")
+  wait_until(function() return session.active_session_id() == first.session.id end, "composer did not activate its session")
 end
 
 T["switching_active_session_updates_both_winbars"] = function()
@@ -4126,14 +4256,14 @@ T["switching_active_session_updates_both_winbars"] = function()
   local first = broker.open()
   keymap.invoke("<leader>a", { window = first.transcript_win })
   local second = broker.open()
-  eq(session.active_session_id(), "session-2")
+  eq(session.active_session_id(), first.session.id)
   local function winbar_text(state)
     return vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
       { use_winbar = true, winid = state.transcript_win, maxwidth = 300 }).str
   end
   local function marked_active(state) return winbar_text(state):match("%f[%a]active%f[%A]") ~= nil end
   keymap.invoke("<leader>a", { window = second.composer_win })
-  eq(session.active_session_id(), "session-3")
+  eq(session.active_session_id(), second.session.id)
   eq(vim.api.nvim_get_current_win(), second.composer_win)
   eq({ marked_active(first), marked_active(second) }, { false, true },
     { fail_reason = vim.inspect({ winbar_text(first), winbar_text(second) }) })
@@ -4180,13 +4310,13 @@ T["active_session_reopens_after_its_tab_closes"] = function()
   local first = broker.open()
   keymap.invoke("<leader>a", { window = first.transcript_win })
   broker.close_panes()
-  eq(session.active_session_id(), "session-2")
+  eq(session.active_session_id(), first.session.id)
   assert(session.active_session_status())
   eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count, { fail_reason = "closing Harness timelines should restore the baseline" })
   require("forge.views.harness").open_active()
   wait_until(function() return vim.api.nvim_get_current_win() == first.composer_win
     and not first.initial_snapshot_pending end, "Harness did not reopen the active session")
-  eq(first.session.id, "session-2")
+  eq(first.session.id, "session-1")
   keymap.invoke("<Tab>", { window = first.composer_win })
   eq(vim.api.nvim_get_current_win(), first.transcript_win)
   keymap.invoke("<leader>a", { window = first.composer_win })
@@ -4206,11 +4336,11 @@ T["oa_creates_a_fresh_session_from_the_active_timeline"] = function()
   local tabs = vim.api.nvim_list_tabpages()
   vim.api.nvim_set_current_tabpage(first.timeline_tab)
   keymap.feed("oa")
-  wait_until(function() return session.harness.session and session.harness.session.id == "session-3" end,
+  wait_until(function() return session.harness.session and session.harness.session.id == "session-2" end,
     "oa did not open the fresh session")
   tabs[#tabs + 1] = session.harness.timeline_tab
   eq(vim.api.nvim_list_tabpages(), tabs)
-  eq(broker.session_new_count, 2)
+  eq(broker.session_new_count, 1)
   eq(session.active_session_id(), first.session.id)
 end
 
@@ -4226,7 +4356,7 @@ T["oa_reuses_an_empty_unnamed_tab"] = function()
   local tab_count = #vim.api.nvim_list_tabpages()
   vim.bo.modified = true
   keymap.feed("oa")
-  wait_until(function() return session.harness.session and session.harness.session.id == "session-2" end,
+  wait_until(function() return session.harness.session and session.harness.session.id == "session-1" end,
     "oa did not open a fresh session")
   eq(#vim.api.nvim_list_tabpages(), tab_count)
   eq(session.harness.timeline_tab, tab)
@@ -4274,7 +4404,7 @@ T["broker_creates_new_session_after_last_timeline_closes"] = function()
   broker.open()
   eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 1,
     { fail_reason = "ForgeHarnessNew after closing every timeline should open a new tab" })
-  eq(broker.session_new_count, 2, { fail_reason = "ForgeHarnessNew after tab closure should reuse the running broker" })
+  eq(broker.session_new_count, 1, { fail_reason = "ForgeHarnessNew after tab closure should reuse the running broker" })
 end
 
 T["failed_session_replacement_keeps_current_tab"] = function()
@@ -4288,7 +4418,7 @@ T["failed_session_replacement_keeps_current_tab"] = function()
   wait_until(function()
     return vim.tbl_contains(errors:messages(), "mock new-session failure")
   end, "a failed ForgeHarnessNew should report its failure")
-  eq(session.harness.session.id, "session-2",
+  eq(session.harness.session.id, "session-1",
     { fail_reason = "a failed ForgeHarnessNew should preserve the current session" })
   eq(session.harness.timeline_tab, successful_tab)
   assert(vim.api.nvim_tabpage_is_valid(successful_tab),
@@ -5243,6 +5373,33 @@ T["shift_enter_reopens_the_original_transcript_after_clear"] = function()
   eq(buffer.line(reopened.transcript_buf, 1), "original transcript")
   eq(vim.api.nvim_get_current_tabpage(), reopened.timeline_tab)
   assert(reopened.timeline_tab ~= tab and tabs.registry.fresh.timeline_tab == tab)
+end
+
+T["late_clear_reply_cannot_replace_the_newer_session_or_draft"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local source = tabs.create("orchard")
+  local harness = require("forge.views.harness")
+  tabs.host:defer(rpc.session.new)
+  harness.new_session("apples", { open_mode = "current" })
+  local older = tabs.host:take(rpc.session.new)
+  harness.new_session("pears", { open_mode = "current" })
+  tabs.host:take(rpc.session.new):reply(tabs.snapshot("pears"))
+  wait_until(function() return tabs.registry.pears and tabs.registry.pears.presentation.ready end,
+    "newer session did not open")
+  local latest = tabs.registry.pears
+  buffer.set(latest.composer_buf, { "Count ripe pears" })
+  local stale = tabs.snapshot("apples")
+  local requested = older.spec.params.attachment
+  stale.attachment = { request_id = requested.request_id }
+  older:reply(stale)
+  eq(tabs.session.selected_harness(), latest)
+  eq(buffer.text(latest.composer_buf), "Count ripe pears")
+  eq(tabs.registry.apples, nil)
+  eq(latest.timeline_tab, source.timeline_tab)
+  assert(vim.iter(tabs.host.requests):any(function(request)
+    return request.spec.method == rpc.method_name(rpc.active.document) and request.spec.session_id == "apples"
+      and request.spec.params.operation == "close" and request.spec.params.document == requested.document_id
+  end), "abandoned attachment was not released")
 end
 
 T["session_hidden_by_tabclose_reopens_in_place"] = function()

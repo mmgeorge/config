@@ -721,7 +721,7 @@ impl CommandRequest {
     }
 }
 
-/// Reject malformed caller intent before durable queue admission.
+/// Reject malformed caller intent before queue admission.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CommandDecodeError {
     /// A legacy steering request supplied no user content.

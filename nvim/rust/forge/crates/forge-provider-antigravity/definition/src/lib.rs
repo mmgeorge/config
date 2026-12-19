@@ -4,7 +4,6 @@ mod features;
 
 use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
 use forge_provider_api::discovery::NativeSources;
-use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
@@ -13,6 +12,7 @@ use forge_provider_api::{
     registration::{ProviderDefinition, ProviderFactory},
     session::{McpLaunch, McpTransport},
 };
+use std::path::Path;
 
 /// Describe this transport's observable limits without starting a provider.
 pub fn capability_report(
@@ -44,6 +44,9 @@ pub fn capability_report(
         binding,
         "ACP",
         [
+            Capability::unavailable(Id::ProviderMultiplexing, Reason::Unverified, "Forge uses a dedicated ACP client until concurrent sessions and independent cleanup are verified."),
+            Capability::unavailable(Id::IndependentTermination, Reason::Unverified, "The adapter has no verified way to force collection of one ACP session on a shared client."),
+            Capability::unavailable(Id::LiveForkAdoption, Reason::Unsupported, "The ACP adapter does not transfer an open fork target."),
             Capability::unavailable(
                 Id::MainToolIsolation,
                 Reason::Disabled,
@@ -111,6 +114,7 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         background_generation: None,
         capability,
         native_sources,
+        allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
         create,
         mcp_launch_incompatibility,
     }
@@ -124,7 +128,9 @@ pub fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources
     };
     let home = std::env::home_dir();
     if let Some(directory) = &home {
-        sources.skills.push((directory.join(".agents/skills"), Global));
+        sources
+            .skills
+            .push((directory.join(".agents/skills"), Global));
     }
     let configured = NativeSources::configured_directory("ANTIGRAVITY_GEMINI_DIR")
         .unwrap_or_else(|| ".gemini".into());
@@ -136,7 +142,9 @@ pub fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources
     if let Some(directory) = personal {
         sources.include(&directory.join("config"), Global, "mcp_config.json");
         sources.skills.push((directory.join("skills"), Global));
-        sources.skills.push((directory.join("antigravity-cli/skills"), Global));
+        sources
+            .skills
+            .push((directory.join("antigravity-cli/skills"), Global));
     }
     for directory in NativeSources::workspace_layers(workspace) {
         sources.include(&directory.join(".agents"), Workspace, "mcp_config.json");

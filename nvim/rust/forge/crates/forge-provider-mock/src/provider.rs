@@ -118,6 +118,12 @@ impl MockProvider {
 
 #[async_trait]
 impl Provider for MockProvider {
+    fn instance_healthy(&self) -> bool {
+        !self
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     async fn capabilities(
         &self,
         binding: Option<&BindingId>,
@@ -152,6 +158,14 @@ impl Provider for MockProvider {
         request: SessionForkRequest,
     ) -> Result<ProviderForkResult, ProviderError> {
         self.fork(context, request).await
+    }
+
+    async fn thread_fork_open(
+        &self,
+        context: OperationContext,
+        request: ForkOpenRequest,
+    ) -> Result<ForkOutcome, ProviderError> {
+        self.fork_open(context, request).await
     }
 
     async fn thread_contains_checkpoint(
@@ -367,5 +381,16 @@ async fn wait_settlement(
 
 /// Get the deterministic fixture's normalized baseline capability snapshot.
 fn mock_capabilities() -> capability::CapabilityManifest {
-    capability::CapabilityManifest::from_descriptor(REGISTRATION.registration().descriptor())
+    use capability::{Capability, CapabilityApplication, CapabilityId};
+    let mut manifest =
+        capability::CapabilityManifest::from_descriptor(REGISTRATION.registration().descriptor());
+    manifest.capability.extend(
+        [
+            CapabilityId::ProviderMultiplexing,
+            CapabilityId::IndependentTermination,
+            CapabilityId::LiveForkAdoption,
+        ]
+        .map(|id| Capability::native(id, CapabilityApplication::Immediate)),
+    );
+    manifest
 }

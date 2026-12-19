@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::error::{Context, Result, ensure};
+use crate::storage::pending_messages::PendingInbox;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -223,6 +224,32 @@ fn question_owner(root: &Path, session: &str) -> Result<Option<QuestionOwner>> {
         .and_then(Weak::upgrade))
 }
 
+/// Read workflow counts while the caller holds the history writer's close transaction.
+pub(crate) fn workflow_summary_counts(
+    root: &Path,
+    session: &str,
+    exchange: &str,
+) -> Result<Option<forge_exchange::question::QuestionCounts>> {
+    let Some(owner) = question_owner(root, session)? else {
+        return Ok(None);
+    };
+    let resident = owner
+        .committed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut counts = forge_exchange::question::QuestionCounts::default();
+    for &position in resident.by_exchange.get(exchange).into_iter().flatten() {
+        match resident.snapshot.questions[position].resolution {
+            QuestionResolution::Pending => counts.pending += 1,
+            QuestionResolution::Answered { .. } => counts.answered += 1,
+            QuestionResolution::Dismissed
+            | QuestionResolution::Withdrawn { .. }
+            | QuestionResolution::Retired { .. } => counts.withdrawn += 1,
+        };
+    }
+    Ok(Some(counts))
+}
+
 /// Resolve a prepared answer against the committed question owned by this session.
 pub(crate) fn answer_opening_source(
     root: &Path,
@@ -398,16 +425,18 @@ fn load_interaction_questions(
     )?;
     statement
         .query_map([session], |row| {
-            Ok((row.get(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+            Ok((
+                row.get(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })?
         .filter_map(|row| match row {
-            Ok((id, encoded, closed)) if closed || current.contains_key(&id) => {
-                Some(
-                    serde_json::from_str(&encoded)
-                        .map(|elicitation| (id, elicitation))
-                        .map_err(Into::into),
-                )
-            }
+            Ok((id, encoded, closed)) if closed || current.contains_key(&id) => Some(
+                serde_json::from_str(&encoded)
+                    .map(|elicitation| (id, elicitation))
+                    .map_err(Into::into),
+            ),
             Ok(_) => None,
             Err(error) => Some(Err(error.into())),
         })
@@ -415,23 +444,24 @@ fn load_interaction_questions(
 }
 
 fn exclude_detached_questions(snapshot: &mut QuestionSnapshot, detached: &BTreeSet<String>) {
-    snapshot.questions.retain(|question| {
-        !question.pending() || !detached.contains(&question.exchange_id)
-    });
+    snapshot
+        .questions
+        .retain(|question| !question.pending() || !detached.contains(&question.exchange_id));
 }
 
 /// Carry a retired task's queue deletions to the owner commit boundary.
 pub(crate) struct PreparedTaskQuestionRetirement {
-    writer: crate::storage::writer::HistoryWriter,
-    session_id: String,
+    inbox: Option<Arc<crate::storage::pending_messages::PendingInbox>>,
     removed: Vec<String>,
 }
 
 impl PreparedTaskQuestionRetirement {
     /// Install the inbox changes after the task retirement commits.
     pub(crate) fn publish(self) {
-        for id in self.removed {
-            self.writer.publish_pending_removed(&self.session_id, &id);
+        if let Some(inbox) = self.inbox {
+            for id in self.removed {
+                inbox.remove(&id);
+            }
         }
     }
 }
@@ -441,18 +471,15 @@ pub(crate) fn prepare_task_question_retirement(
     writer: crate::storage::writer::HistoryWriter,
     session: &str,
     task_id: &str,
-    connection: &Connection,
+    _connection: &Connection,
 ) -> Result<PreparedTaskQuestionRetirement> {
-    use crate::storage::pending_messages::{self, PendingPayload, PendingSource};
+    use crate::storage::pending_messages::{PendingPayload, PendingSource};
 
-    let messages = if let Some(inbox) = writer.pending(session) {
-        inbox.snapshot()
-    } else {
-        pending_messages::load_for_recipient(connection, session)?
-            .into_iter()
-            .map(Arc::new)
-            .collect()
-    };
+    let inbox = writer.pending(session);
+    let messages = inbox
+        .as_ref()
+        .map(|inbox| inbox.snapshot())
+        .unwrap_or_default();
     let mut removed = Vec::new();
     for message in messages {
         let payload = message.decode()?;
@@ -462,15 +489,10 @@ pub(crate) fn prepare_task_question_retirement(
         let (_, source) = payload.into_input_and_source()?;
         if matches!(source, PendingSource::Question(source) if source.task_id.as_deref() == Some(task_id))
         {
-            pending_messages::remove(connection, session, &message.id)?;
             removed.push(message.id.clone());
         }
     }
-    Ok(PreparedTaskQuestionRetirement {
-        writer,
-        session_id: session.to_owned(),
-        removed,
-    })
+    Ok(PreparedTaskQuestionRetirement { inbox, removed })
 }
 
 /// Retain one automatic continuation for an interrupted chat request.
@@ -517,6 +539,8 @@ pub(crate) enum QuestionCreationReplayError {
 
 /// Serialize question changes in their own transaction, without an execution lock.
 pub(crate) struct QuestionController {
+    delivery: OnceLock<Arc<PendingInbox>>,
+    clarification_operations: Mutex<BTreeSet<String>>,
     providers: forge_provider_api::registry::ProviderCatalog,
     /// The state root's history writer; every question statement runs on its connection.
     writer: crate::storage::writer::HistoryWriter,
@@ -534,21 +558,51 @@ impl QuestionController {
     /// Create a controller using the session database's durable SQLite policy.
     #[cfg(test)]
     pub(crate) fn open(root: &Path, session_id: &str) -> Result<Self> {
-        Self::open_for_workspace(forge_test::provider::catalog(), root, session_id, root)
+        let controller = Self::open_session(
+            forge_test::provider::catalog(),
+            root,
+            session_id,
+            root,
+            false,
+            None,
+        )?;
+        let inbox = controller
+            .writer
+            .attach_pending(session_id, Default::default())?;
+        controller.attach_delivery(inbox);
+        Ok(controller)
+    }
+
+    /// Bind question delivery to the admitting session owner's inbox.
+    pub(crate) fn attach_delivery(&self, inbox: Arc<PendingInbox>) {
+        let _ = self.delivery.set(inbox);
     }
 
     /// Create a controller bound to the question owner's workspace.
-    pub(crate) fn open_for_workspace(
+    pub(crate) fn open_session(
         providers: forge_provider_api::registry::ProviderCatalog,
         root: &Path,
         session_id: &str,
         workspace: &Path,
+        fresh: bool,
+        revision: Option<u64>,
     ) -> Result<Self> {
         let writer = crate::storage::writer::HistoryWriter::for_root(root)?;
         let mut runtime = QuestionRuntime::default();
         let committed = {
             let connection = writer.connection()?;
-            let mut snapshot = journal::snapshot(&connection, session_id)?;
+            let mut snapshot = match revision {
+                Some(0) => QuestionSnapshot::default(),
+                Some(revision) => QuestionSnapshot {
+                    revision,
+                    questions: crate::storage::event_questions::records(
+                        &connection,
+                        session_id,
+                        None,
+                    )?,
+                },
+                None => journal::snapshot(&connection, session_id)?,
+            };
             if !snapshot.questions.is_empty() {
                 runtime.cancelled_exchanges =
                     crate::storage::event_questions::stopped_sources(&connection, session_id)?;
@@ -580,8 +634,11 @@ impl QuestionController {
                         BTreeSet::new()
                     };
                 exclude_detached_questions(&mut snapshot, &detached_sources);
-                let interactions =
-                    load_interaction_questions(&connection, session_id, &BTreeMap::new())?;
+                let interactions = if fresh {
+                    BTreeMap::new()
+                } else {
+                    load_interaction_questions(&connection, session_id, &BTreeMap::new())?
+                };
                 let owner = Arc::new(QuestionOwnerState {
                     changed: tokio::sync::watch::channel(snapshot.revision).0,
                     committed: Mutex::new(ResidentQuestions::new(snapshot)),
@@ -595,6 +652,8 @@ impl QuestionController {
         Ok(Self {
             providers,
             writer,
+            delivery: OnceLock::new(),
+            clarification_operations: Mutex::new(BTreeSet::new()),
             waiting: Mutex::new(Vec::new()),
             runtime: Mutex::new(runtime),
             changed: committed.changed.clone(),
@@ -614,6 +673,22 @@ impl QuestionController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot
             .clone())
+    }
+
+    /// Count plan and interaction questions from the owner's accepted decisions.
+    pub(crate) fn decision_counts(
+        &self,
+        exchange: &crate::exchange::Exchange,
+        plan: Option<&crate::plan::PlanRecord>,
+    ) -> forge_exchange::question::QuestionCounts {
+        let mut counts = forge_exchange::question::QuestionCounts::default();
+        count_decision_sets(
+            &mut counts,
+            exchange,
+            self.interaction(&exchange.id).as_ref(),
+            plan,
+        );
+        counts
     }
 
     /// Get the current interaction decision set by its exchange identity.
@@ -682,7 +757,7 @@ impl QuestionController {
         if detached.peek().is_none() {
             return Ok(false);
         }
-        let replies = journal::pending_replies(&self.writer, &self.session_id)?;
+        let replies = journal::pending_replies(self.delivery.get().map(AsRef::as_ref))?;
         Ok(!self.runtime().cancelled_exchanges.contains(exchange_id)
             && detached.any(|question| {
                 replies.iter().any(|message| {
@@ -699,8 +774,8 @@ impl QuestionController {
 
     /// Get committed question replies available for provider delivery.
     pub(crate) fn outbox(&self) -> Result<Vec<QuestionOutbox>> {
-        let mut replies = journal::pending_replies(&self.writer, &self.session_id)?;
-        let inbox = self.writer.pending(&self.session_id);
+        let mut replies = journal::pending_replies(self.delivery.get().map(AsRef::as_ref))?;
+        let inbox = self.delivery.get();
         replies.retain(|reply| {
             !self.has_live_wait(&reply.question_id)
                 && !inbox.as_ref().is_some_and(|inbox| {
@@ -721,13 +796,16 @@ impl QuestionController {
             .contains(id)
     }
 
-    /// Read the durable result of a clarification submitted through targeted input intake.
+    /// Confirm acceptance by this live owner's clarification queue.
     pub(crate) fn has_clarification_operation(&self, id: &str) -> Result<bool> {
-        let connection = self.writer.connection()?;
-        let Some(receipt) = journal::operation(&connection, &self.session_id, id)? else {
-            return Ok(false);
-        };
-        Ok(receipt.is_clarification())
+        Ok(self.delivery.get().is_some_and(|inbox| inbox.is_live())
+            && self
+                .clarification_operations
+                .lock()
+                .map_err(|_| {
+                    crate::error::HarnessError::Poisoned("clarification operations lock poisoned")
+                })?
+                .contains(id))
     }
 
     /// Commit a plan or exchange clarification and its retry receipt in the question ledger.
@@ -741,10 +819,19 @@ impl QuestionController {
         })?;
         let mut connection = self.writer.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inbox = self
+            .delivery
+            .get()
+            .filter(|inbox| inbox.is_live())
+            .context("clarification recipient is offline")?;
         if let Some(receipt) = journal::operation(&transaction, &self.session_id, operation_id)? {
             ensure!(
                 receipt.matches(&request),
                 "clarification operation was reused with different input"
+            );
+            ensure!(
+                self.has_clarification_operation(operation_id)?,
+                "clarification was committed by a previous recipient",
             );
             return Ok(());
         }
@@ -753,7 +840,6 @@ impl QuestionController {
             self.session_id.clone(),
             message,
         )?;
-        crate::storage::pending_messages::enqueue(&transaction, &pending)?;
         let revision = transaction.query_row(
             "UPDATE session SET question_revision = question_revision + 1
              WHERE id = ?1 AND deleted = 0 RETURNING question_revision",
@@ -774,9 +860,17 @@ impl QuestionController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot
             .revision = revision;
-        self.writer.publish_pending(pending);
+        inbox.publish(pending);
+        self.remember_clarification(operation_id);
         self.changed.send_replace(revision);
         Ok(())
+    }
+
+    fn remember_clarification(&self, operation_id: &str) {
+        self.clarification_operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(operation_id.to_owned());
     }
 
     /// Decide whether a reply batch can run or accompany another turn.
@@ -961,7 +1055,7 @@ impl QuestionController {
                 .retain(|_, tool| !cancelled.contains(&tool.exchange_id));
             Ok((unanswered, released))
         })?;
-        if let Some(inbox) = self.writer.pending(&self.session_id) {
+        if let Some(inbox) = self.delivery.get() {
             for tool in released {
                 inbox.release_tool_confirmation(&tool.turn_id, &tool.item_id);
             }
@@ -1142,7 +1236,7 @@ impl QuestionController {
                 "question task changed before persistence"
             );
         }
-        let mut state = self.load_state(&transaction)?;
+        let mut state = self.load_state()?;
         ensure!(
             !state.runtime.cancelled_exchanges.contains(exchange_id),
             "question execution was cancelled"
@@ -1340,7 +1434,7 @@ impl QuestionController {
             }
         }
         transaction.commit()?;
-        if let Some(inbox) = self.writer.pending(&self.session_id) {
+        if let Some(inbox) = self.delivery.get() {
             for (tool, ids) in confirmations {
                 inbox.hold_for_tool_confirmation(&tool.turn_id, &tool.item_id, ids);
             }
@@ -1389,6 +1483,13 @@ impl QuestionController {
         commands: Vec<QuestionCommand>,
         grouping: ReplyGrouping,
     ) -> Result<QuestionSnapshot> {
+        let clarification = matches!(
+            commands.as_slice(),
+            [QuestionCommand {
+                action: QuestionAction::Clarify { .. },
+                ..
+            }]
+        );
         let mut connection = self.writer.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(receipt) = journal::operation(&transaction, &self.session_id, &operation_id)? {
@@ -1398,7 +1499,7 @@ impl QuestionController {
             );
             return journal::replay_current(&transaction, &self.session_id, &receipt);
         }
-        let mut state = self.load_state(&transaction)?;
+        let mut state = self.load_state()?;
         let outbox_start = state.outbox.len();
         let positions: HashMap<_, _> = state
             .snapshot
@@ -1476,6 +1577,9 @@ impl QuestionController {
         )?;
         transaction.commit()?;
         self.publish_state(state.runtime, &state.snapshot, pending);
+        if clarification {
+            self.remember_clarification(&operation_id);
+        }
         Ok(state.snapshot)
     }
 
@@ -1669,11 +1773,9 @@ impl QuestionController {
             .clone()
     }
 
-    fn load_state(&self, connection: &Connection) -> Result<QuestionState> {
+    fn load_state(&self) -> Result<QuestionState> {
         journal::load_state(
-            connection,
-            &self.writer,
-            &self.session_id,
+            self.delivery.get().map(AsRef::as_ref),
             self.runtime(),
             self.snapshot()?,
         )
@@ -1695,7 +1797,7 @@ impl QuestionController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             ResidentQuestions::new(snapshot.clone());
-        pending.publish(&self.writer, &self.session_id);
+        pending.publish(self.delivery.get().map(AsRef::as_ref));
         self.changed.send_replace(snapshot.revision);
     }
 
@@ -1705,13 +1807,148 @@ impl QuestionController {
     ) -> Result<Output> {
         let mut connection = self.writer.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = self.load_state(&transaction)?;
+        let mut state = self.load_state()?;
         let result = change(&mut state)?;
         advance_revision(&mut state)?;
         let pending = journal::save(&transaction, &self.session_id, &state)?;
         transaction.commit()?;
         self.publish_state(state.runtime, &state.snapshot, pending);
         Ok(result)
+    }
+}
+
+fn count_decision_sets(
+    counts: &mut forge_exchange::question::QuestionCounts,
+    exchange: &crate::exchange::Exchange,
+    interaction: Option<&crate::plan::PlanElicitation>,
+    plan: Option<&crate::plan::PlanRecord>,
+) {
+    use crate::exchange::ExchangeNode;
+    use crate::plan::{
+        PlanEventContent, PlanLifecycleKind, PlanQuestionResolutionKind, PlanQuestionResponse,
+    };
+    let mut sets = HashMap::new();
+    let mut withdrawn = BTreeSet::new();
+    let mut confirmed = BTreeSet::new();
+    let mut decisions = HashMap::new();
+    for node in exchange.node_list.iter() {
+        // The question controller already counted the records behind these display rows.
+        if node.is_projected_question() {
+            continue;
+        }
+        match node {
+            ExchangeNode::QuestionPresented {
+                question, answer, ..
+            } => {
+                sets.insert(question.id.as_str(), question.as_ref());
+                if answer.is_some() {
+                    confirmed.insert(question.id.as_str());
+                }
+            }
+            ExchangeNode::QuestionWithdrawn {
+                question, answer, ..
+            } => {
+                sets.insert(question.id.as_str(), question);
+                withdrawn.insert(question.id.as_str());
+                for decision in answer {
+                    decisions.insert(
+                        (question.id.as_str(), decision.question_id.as_str()),
+                        &decision.response,
+                    );
+                }
+            }
+            ExchangeNode::PlanEvent { event } => {
+                if let PlanEventContent::Lifecycle { lifecycle, .. } = &event.content
+                    && let Some(set) = &lifecycle.question
+                {
+                    match lifecycle.kind {
+                        PlanLifecycleKind::QuestionAsked => {
+                            sets.insert(set.id.as_str(), set);
+                        }
+                        PlanLifecycleKind::QuestionWithdrawn => {
+                            withdrawn.insert(set.id.as_str());
+                        }
+                        PlanLifecycleKind::QuestionAnswered => {
+                            confirmed.insert(set.id.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ExchangeNode::ExchangeInput { prompt } => {
+                if let Some(input) = &prompt.question {
+                    for answer in &input.answer {
+                        decisions.insert(
+                            (input.set_id.as_str(), answer.question_id.as_str()),
+                            &answer.response,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(interaction) = interaction.or_else(|| exchange.elicitation()) {
+        sets.insert(
+            interaction.question_set.id.as_str(),
+            &interaction.question_set,
+        );
+        for answer in &interaction.answer {
+            decisions.insert(
+                (
+                    interaction.question_set.id.as_str(),
+                    answer.question_id.as_str(),
+                ),
+                &answer.response,
+            );
+        }
+    }
+    if let Some(elicitation) = plan.and_then(|plan| plan.elicitation.as_ref())
+        && sets.contains_key(elicitation.question_set.id.as_str())
+    {
+        sets.insert(
+            elicitation.question_set.id.as_str(),
+            &elicitation.question_set,
+        );
+        for answer in &elicitation.answer {
+            decisions.insert(
+                (
+                    elicitation.question_set.id.as_str(),
+                    answer.question_id.as_str(),
+                ),
+                &answer.response,
+            );
+        }
+    }
+    for (set_id, set) in sets {
+        for question in &set.questions {
+            let ledger = plan.and_then(|plan| {
+                plan.question_ledger.resolution.iter().find(|item| {
+                    item.question_id == question.id
+                        || item.content_digest == question.content_digest()
+                })
+            });
+            if let Some(answer) = decisions.get(&(set_id, question.id.as_str())) {
+                if matches!(answer, PlanQuestionResponse::Skipped) {
+                    counts.withdrawn += 1;
+                } else {
+                    counts.answered += 1;
+                }
+            } else if let Some(item) = ledger {
+                match item.kind {
+                    PlanQuestionResolutionKind::Answered => counts.answered += 1,
+                    PlanQuestionResolutionKind::Skipped | PlanQuestionResolutionKind::Withdrawn => {
+                        counts.withdrawn += 1
+                    }
+                }
+            } else if withdrawn.contains(set_id) {
+                counts.withdrawn += 1;
+            } else if confirmed.contains(set_id) {
+                counts.answered += 1;
+            } else {
+                counts.pending += 1;
+            }
+        }
     }
 }
 
@@ -2462,6 +2699,35 @@ mod tests {
         Ok(root)
     }
 
+    /// The saved clarification is still readable, but the pending delivery receipt
+    /// belongs to the original recipient and cannot prove acceptance after replacement.
+    #[test]
+    fn clarification_receipt_expires_with_its_recipient() -> Result<()> {
+        let root = question_fixture(&["1"])?;
+        let original = QuestionController::open(root.path(), "session")?;
+        let questions = original.ask(
+            "planting-questions",
+            "1",
+            QuestionOrigin::Chat,
+            vec![draft(QuestionRequirement::Required)],
+        )?;
+        let clarification = command(
+            &questions[0],
+            "clarify-spacing",
+            QuestionAction::Clarify {
+                text: "How far apart?".into(),
+            },
+        );
+        original.apply(clarification.clone())?;
+        assert!(original.has_clarification_operation("clarify-spacing")?);
+        let replacement = QuestionController::open(root.path(), "session")?;
+        assert!(!replacement.has_clarification_operation("clarify-spacing")?);
+        assert!(!original.has_clarification_operation("clarify-spacing")?);
+        assert!(replacement.replay_mutation(&clarification)?.is_some());
+        assert!(replacement.outbox()?.is_empty());
+        Ok(())
+    }
+
     /// A partial batch stays with its tool until the final decision and falls back on rollback.
     #[tokio::test]
     async fn partial_wait_answers_survive_rollback_and_owner_close() -> Result<()> {
@@ -2512,7 +2778,7 @@ mod tests {
             drop(wait);
             assert_eq!(controller.outbox()?.len(), 2);
             let restored = QuestionController::open(root.path(), "session")?;
-            assert_eq!(restored.outbox()?.len(), 2);
+            assert!(restored.outbox()?.is_empty());
         }
         Ok(())
     }
@@ -2566,20 +2832,11 @@ mod tests {
         assert!(controller.outbox()?.is_empty());
         assert!(controller.replay_mutation(&answer)?.is_none());
 
-        connection.execute_batch(
-            "DROP TRIGGER fail_question_receipt;
-             CREATE TRIGGER fail_question_delivery BEFORE INSERT ON pending_messages
-             BEGIN SELECT RAISE(ABORT, 'test pending input write failed'); END;",
-        )?;
-        let failure = controller
-            .apply(answer.clone())
-            .expect_err("answer and send must commit together");
-        assert!(format!("{failure:#}").contains("test pending input write failed"));
+        connection.execute_batch("DROP TRIGGER fail_question_receipt")?;
         assert_eq!(journal::snapshot(&connection, "session")?, before);
         assert!(controller.outbox()?.is_empty());
         assert!(controller.replay_mutation(&answer)?.is_none());
 
-        connection.execute_batch("DROP TRIGGER fail_question_delivery")?;
         let accepted = controller.apply(answer.clone())?;
         assert_eq!(
             accepted

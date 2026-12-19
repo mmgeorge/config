@@ -1,6 +1,72 @@
 use super::*;
 
 impl MockProvider {
+    pub(super) async fn fork_open(
+        &self,
+        context: OperationContext,
+        request: ForkOpenRequest,
+    ) -> Result<ForkOutcome, ProviderError> {
+        let fork = request.history_request()?;
+        let payload = (request.source, request.target.identity());
+        let mut target = request.target;
+        let binding = BindingId::new(uuid::Uuid::new_v4().to_string()).expect("UUID is nonempty");
+        let cleanup_binding = binding.clone();
+        let operation = MockOperation::new(context.clone());
+        let native_operation = operation.clone();
+        let native = self.clone();
+        let cleanup = self.clone();
+        self.operations
+            .thread_fork_open
+            .take(
+                context,
+                ProviderOperation::ThreadFork,
+                payload,
+                async move {
+                    let _admission = native.admission.lock().await;
+                    native
+                        .validate_open(&native_operation, &target, ProviderOperation::ThreadFork)
+                        .await?;
+                    let history = native
+                        .session_fork_native(native_operation.clone(), fork)
+                        .await?;
+                    target.history = SessionHistory::Durable {
+                        resume: Some(history.provider_session_id.clone()),
+                    };
+                    let opened = native
+                        .install_session(
+                            native_operation.clone(),
+                            target,
+                            binding,
+                            ProviderOperation::ThreadFork,
+                        )
+                        .await;
+                    native_operation.complete();
+                    Ok(ForkOutcome::Live {
+                        history,
+                        opened: Box::new(opened?),
+                    })
+                },
+                move |reason| {
+                    let (observation, dispatched) =
+                        operation.interrupt(reason, ProviderOperation::ThreadFork);
+                    Interruption::new(observation, async move {
+                        if matches!(dispatched, NativeDispatch::Dispatched) {
+                            // Wait for admission to settle before looking for this result's binding.
+                            let admission = cleanup.admission.lock().await;
+                            let installed =
+                                cleanup.bindings.lock().await.contains_key(&cleanup_binding);
+                            drop(admission);
+                            if installed {
+                                cleanup.close_binding(&cleanup_binding).await?;
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .await
+    }
+
     pub(super) async fn fork(
         &self,
         context: OperationContext,

@@ -150,6 +150,8 @@ pub struct SavedCheckpoint {
 
 pub struct ProjectedEntry {
     pub(crate) order: Option<crate::timeline::order::DisplayOrder>,
+    /// Source conversation and whether this exchange has a durable close boundary.
+    pub(crate) saved_exchange: Option<(String, bool)>,
     /// Identify a saved Agents fold without loading child rows to issue its expansion target.
     pub(crate) agent_summary_version: Option<String>,
     pub(crate) workspace_error: Option<String>,
@@ -171,6 +173,57 @@ pub struct ProjectedEntry {
 
 pub(super) use forge_session_view::entry::{ActivityTail, RenderedTail, ResponseTail};
 impl ProjectedEntry {
+    /// Reuse immutable rendered rows and text while giving the child independent navigation.
+    pub(super) fn fork_copy(
+        entry: TranscriptEntry,
+        order: Option<crate::timeline::order::DisplayOrder>,
+        source: String,
+        action: HashMap<TargetId, TranscriptAction>,
+        syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
+        text_body: HashMap<BlockId, crate::storage::DocumentTextBody>,
+    ) -> Self {
+        let mut fork = Self {
+            order,
+            saved_exchange: Some((source, true)),
+            agent_summary_version: None,
+            workspace_error: None,
+            entry,
+            prompt: Vec::new(),
+            action,
+            syntax,
+            text_body,
+            tool: HashMap::new(),
+            tool_groups: HashMap::new(),
+            exchange_headings: HashMap::new(),
+            message_tail: HashMap::new(),
+            response_tail: None,
+            activity_tail: None,
+            suggestion: HashMap::new(),
+        };
+        fork.restrict_fork_navigation();
+        fork
+    }
+
+    /// Retain read-only links through the child's pinned prefix.
+    pub(crate) fn restrict_fork_navigation(&mut self) {
+        self.action.retain(|_, action| {
+            matches!(
+                action,
+                TranscriptAction::File { .. }
+                    | TranscriptAction::Url { .. }
+                    | TranscriptAction::SourceLine { .. }
+                    | TranscriptAction::AgentExchange { .. }
+            )
+        });
+        for block in &mut self.entry.block {
+            block.metadata.prompt_input_id = None;
+            block
+                .metadata
+                .target
+                .retain(|target| self.action.contains_key(&target.id));
+        }
+    }
+
     /// Project durable prose through the same Markdown links and source-decoration pipeline as live prose.
     pub(crate) fn retained_prose(
         id: BlockId,
@@ -210,7 +263,6 @@ impl ProjectedEntry {
             TranscriptAction::IndexedPlanPatch { source },
         )
     }
-
 
     /// Retain the native file-change summary and defer its reported operations.
     pub(crate) fn retained_file_changes(
@@ -457,6 +509,7 @@ impl ProjectedEntry {
         Ok(Self {
             order: None,
             agent_summary_version: None,
+            saved_exchange: None,
             workspace_error: None,
             entry: TranscriptEntry {
                 id: block.id.0.clone(),
@@ -478,7 +531,9 @@ impl ProjectedEntry {
 
     pub(super) fn require_workspace_preview(&self) -> Result<()> {
         if let Some(error) = &self.workspace_error {
-            crate::error::bail!("Checkpoint preview failed, retaining the previous document: {error}");
+            crate::error::bail!(
+                "Checkpoint preview failed, retaining the previous document: {error}"
+            );
         }
         Ok(())
     }
@@ -1064,7 +1119,7 @@ fn timing_exchanges<'source>(entry: &'source TimelineEntry, result: &mut Vec<&'s
             agent, children, ..
         } => {
             if agent.availability() == crate::agent::ObservedAgentAvailability::Available {
-                result.extend(agent.exchanges());
+                result.extend(agent.exchanges().iter().map(std::sync::Arc::as_ref));
             }
             for child in children {
                 timing_exchanges(child, result);
@@ -1418,6 +1473,7 @@ pub(super) fn project_with_options(
     }
     Ok(ProjectedEntry {
         agent_summary_version: None,
+        saved_exchange: None,
         order: if let ProjectionSource::Entry(source) = entry {
             source.display_order()
         } else {
@@ -1801,7 +1857,7 @@ impl<'profile> TimelineRenderer<'profile> {
                 },
             ),
             Some(TranscriptAction::AgentExchange {
-                session_id: agent.notice_key(),
+                session_id: agent.history_key(),
                 exchange_id: agent.parent_scope().exchange_id.as_str().to_owned(),
             }),
         )?;
@@ -1813,7 +1869,9 @@ impl<'profile> TimelineRenderer<'profile> {
                 None,
             )?;
         }
-        if agent.exchanges().is_empty() && (unavailable || matches!(agent.state(), ObservedAgentState::Finished(_))) {
+        if agent.exchanges().is_empty()
+            && (unavailable || matches!(agent.state(), ObservedAgentState::Finished(_)))
+        {
             self.literal(
                 &format!("{id}:partial"),
                 "The provider supplied no child turn detail.",
@@ -1859,11 +1917,17 @@ impl<'profile> TimelineRenderer<'profile> {
         agents: &HashMap<&str, &TimelineEntry>,
     ) -> Result<()> {
         let exchange = section.exchange;
-        if agents.values().any(|entry| matches!(entry, TimelineEntry::ObservedAgent { .. })) {
+        if agents
+            .values()
+            .any(|entry| matches!(entry, TimelineEntry::ObservedAgent { .. }))
+        {
             let mut pending = agents.values().copied().collect::<Vec<_>>();
             let mut summaries = Vec::new();
             while let Some(entry) = pending.pop() {
-                if let TimelineEntry::ObservedAgent { agent, children, .. } = entry {
+                if let TimelineEntry::ObservedAgent {
+                    agent, children, ..
+                } = entry
+                {
                     summaries.push(crate::agent::summary::ChildSummary::observed(agent));
                     pending.extend(children);
                 }
@@ -1873,7 +1937,8 @@ impl<'profile> TimelineRenderer<'profile> {
             let heading = crate::agent::summary::heading(&summaries, self.heading_display);
             self.literal(&identity, &heading, None)?;
             let group = self.begin_section(2);
-            let labels = crate::agent::summary::labels(&summaries, self.heading_display, self.width)?;
+            let labels =
+                crate::agent::summary::labels(&summaries, self.heading_display, self.width)?;
             for (child, label) in summaries.into_iter().zip(labels) {
                 self.literal(
                     &format!("{identity}:{}", child.key),
@@ -3447,13 +3512,17 @@ impl<'profile> TimelineRenderer<'profile> {
         let previous;
         let checkpoint = match section.change_result() {
             ExchangeChangeResult::Delegated => return Ok(()),
-            ExchangeChangeResult::NotStarted
-            | ExchangeChangeResult::Pending { previous: None } => Checkpoint::Absent,
-            ExchangeChangeResult::Captured(comparison) => self.workspace_comparison(comparison, ""),
-            ExchangeChangeResult::Pending { previous: Some(comparison) } => {
-                self.workspace_comparison(comparison, " · previous capture · pending")
+            ExchangeChangeResult::NotStarted | ExchangeChangeResult::Pending { previous: None } => {
+                Checkpoint::Absent
             }
-            ExchangeChangeResult::Unavailable { previous: Some(comparison), reason } => {
+            ExchangeChangeResult::Captured(comparison) => self.workspace_comparison(comparison, ""),
+            ExchangeChangeResult::Pending {
+                previous: Some(comparison),
+            } => self.workspace_comparison(comparison, " · previous capture · pending"),
+            ExchangeChangeResult::Unavailable {
+                previous: Some(comparison),
+                reason,
+            } => {
                 previous = format!(" · previous capture · unavailable: {reason}");
                 self.workspace_comparison(comparison, &previous)
             }
@@ -3464,9 +3533,10 @@ impl<'profile> TimelineRenderer<'profile> {
             {
                 Checkpoint::Absent
             }
-            ExchangeChangeResult::Unavailable { previous: None, reason } => {
-                Checkpoint::Unavailable(reason)
-            }
+            ExchangeChangeResult::Unavailable {
+                previous: None,
+                reason,
+            } => Checkpoint::Unavailable(reason),
         };
         let id = section.id();
         let plan_revision = section
@@ -4142,7 +4212,6 @@ impl ExchangeHeading {
     pub(super) fn settle_current_activity(&mut self) {
         self.clock_sensitive_fold = false;
     }
-
 
     /// Change the activity label while retaining the presentation's heading facts.
     pub(super) fn refresh_activity(

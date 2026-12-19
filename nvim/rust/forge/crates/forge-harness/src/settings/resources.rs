@@ -63,22 +63,30 @@ impl SessionResources {
         selection: Option<&super::PortableSettings>,
     ) -> Result<Self> {
         let provider = descriptor.kind.as_str();
-        let store = SettingsStore::open(root)?;
-        let copilot_instruction_exclusions = if provider == "copilot" {
-            crate::storage::preferences::WorkspaceExclusion::CopilotInstruction
-                .load(root, Path::new(scope.workspace))?
-        } else {
-            Default::default()
-        };
-        let catalog = store.catalog(providers, scope.workspace, scope.session_id, provider)?;
-        let settings = selection.unwrap_or(&catalog.settings.desired);
-        let skills = select_skills(catalog.skill, settings)?;
+        let store = SettingsStore::read_only(root)?;
+        let snapshot =
+            store.workspace_settings(scope.workspace, provider, Some(scope.session_id))?;
+        let settings = selection.unwrap_or(&snapshot.catalog.settings.desired);
+        Self::from_workspace(providers, scope.workspace, descriptor, &snapshot, settings)
+    }
+
+    /// Apply a decoded workspace snapshot to one session's effective resource choices.
+    pub(crate) fn from_workspace(
+        providers: ProviderCatalog,
+        workspace: &str,
+        descriptor: &forge_provider_api::ProviderDescriptor,
+        snapshot: &super::WorkspaceSettings,
+        settings: &super::PortableSettings,
+    ) -> Result<Self> {
+        let provider = descriptor.kind.as_str();
+        let skills = select_skills(snapshot.catalog.skill.clone(), settings)?;
         let prefix = format!("native:{provider}:");
         let choices = |settings: &BTreeMap<String, bool>| {
             settings
                 .iter()
                 .filter_map(|(key, enabled)| {
-                    key.strip_prefix(&prefix).map(|name| (name.to_owned(), *enabled))
+                    key.strip_prefix(&prefix)
+                        .map(|name| (name.to_owned(), *enabled))
                 })
                 .collect()
         };
@@ -86,8 +94,10 @@ impl SessionResources {
         let mut launch = Vec::new();
         let mut launch_notice = std::collections::HashMap::new();
         let mut selected_name = HashMap::new();
-        for definition in catalog.server {
-            let enabled = settings.mcp.get(&definition.id)
+        for definition in snapshot.catalog.server.iter().cloned() {
+            let enabled = settings
+                .mcp
+                .get(&definition.id)
                 .copied()
                 .unwrap_or(definition.enabled);
             let (status, status_detail) = if enabled {
@@ -107,7 +117,7 @@ impl SessionResources {
                         let skipped = providers.mcp_launch_incompatibility(provider, &payload)
                             .map(|reason| format!("MCP server {} was not started. {reason}.", definition.name))
                             .or_else(|| {
-                                unavailable_command(&payload, Path::new(scope.workspace)).map(|command| {
+                                unavailable_command(&payload, Path::new(workspace)).map(|command| {
                                     let retry = if provider == "antigravity" {
                                         "Install it and open a new binding."
                                     } else {
@@ -168,14 +178,14 @@ impl SessionResources {
         Ok(Self {
             native_agents,
             agent_overrides: if native_agents {
-                crate::agent::preferences::load(root, scope.workspace, provider)?
+                snapshot.agent_overrides.clone()
             } else {
                 BTreeMap::new()
             },
             mcp,
             launch,
             launch_notice,
-            copilot_instruction_exclusions,
+            copilot_instruction_exclusions: snapshot.copilot_instruction_exclusions.clone(),
             native_skills: choices(&settings.skill),
             native_servers: choices(&settings.mcp),
             ..skills

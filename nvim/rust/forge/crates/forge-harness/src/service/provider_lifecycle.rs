@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-type StartupOutcome = Option<std::result::Result<(), ProviderLifecycleFailure>>;
+pub(super) type StartupOutcome = Option<std::result::Result<(), ProviderLifecycleFailure>>;
 
 /// Keep the startup worker joinable while multiple requests observe its outcome.
 pub(super) struct ProviderStartupTask {
@@ -96,27 +96,51 @@ impl SessionController {
             return Err(ProviderLifecycleFailure::ControllerClosed);
         }
         let revision = self.mcp_revision.load(Ordering::Acquire);
-        let (request, registry) = {
+        let session_id = self.observer.session_id();
+        let owner = crate::provider::ThreadOwner::root(session_id);
+        provider
+            .check_startup_resources(&owner)
+            .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))?;
+        let (request, registry, pending_fork) = {
+            let lock_started = Instant::now();
             let mut broker = self.broker.lock().await;
+            tracing::info!(
+                event_name = "startup.provider",
+                session_id,
+                phase = "broker_lock_wait",
+                duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
+            );
             if !Arc::ptr_eq(&provider, &broker.provider_handle()) {
                 return Err(ProviderLifecycleFailure::GenerationChanged);
             }
-            (
-                broker.interactive_open_request().map_err(|error| {
-                    lifecycle_failure(
-                        forge_provider_api::ProviderOperation::ThreadOpen,
-                        forge_provider_api::ProviderFailureKind::Persistence,
-                        forge_provider_api::ProviderPhase::Preparation,
-                        forge_provider_api::FailureDisposition::Unchanged,
-                        error,
-                    )
-                })?,
-                broker.execution_registry(),
-            )
+            let prepare_started = Instant::now();
+            let request = broker.interactive_open_request().map_err(|error| {
+                lifecycle_failure(
+                    forge_provider_api::ProviderOperation::ThreadOpen,
+                    forge_provider_api::ProviderFailureKind::Persistence,
+                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::FailureDisposition::Unchanged,
+                    error,
+                )
+            })?;
+            let pending_fork = request
+                .as_ref()
+                .and_then(|target| broker.pending_native_fork(target));
+            let registry = broker.execution_registry();
+            let prepared = (request, registry, pending_fork);
+            drop(broker);
+            tracing::info!(
+                event_name = "startup.provider",
+                session_id,
+                phase = "prepare_request",
+                duration_ms = prepare_started.elapsed().as_secs_f64() * 1000.0
+            );
+            prepared
         };
-        let Some(request) = request else {
+        let Some(mut request) = request else {
             return Ok(ProviderInitialization::NotRequired { provider });
         };
+        let attach_started = Instant::now();
         self.attach_provider_events(&provider, sink).await?;
         registry
             .owner(request.owner().map_err(|error| {
@@ -138,7 +162,58 @@ impl SessionController {
                     error,
                 )
             })?;
-        provider.thread_open(request).await?;
+        tracing::info!(
+            event_name = "startup.provider",
+            session_id,
+            phase = "attach_events",
+            duration_ms = attach_started.elapsed().as_secs_f64() * 1000.0
+        );
+        if let Some((source, fork)) = pending_fork {
+            let started = Instant::now();
+            let owner = fork.target.clone();
+            let copied = match source.thread_fork_open(fork).await {
+                Ok(copied) => copied,
+                Err(error) => {
+                    let cleanup = source.session_close_owner(&owner).await;
+                    return Err(ProviderLifecycleFailure::Provider(match cleanup {
+                        Ok(_) => error,
+                        Err(secondary) => crate::provider::ProviderError::Combined {
+                            primary: Box::new(error),
+                            secondary: vec![secondary],
+                        },
+                    }));
+                }
+            };
+            tracing::info!(
+                event_name = "startup.fork",
+                session_id,
+                phase = "provider.copy_checkpoint",
+                duration_ms = started.elapsed().as_secs_f64() * 1000.0
+            );
+            for record in copied.timing {
+                tracing::info!(event_name = "startup.fork", session_id, phase = %record.phase,
+                    duration_ms = record.duration_ms);
+            }
+            request.provider_session_id = Some(copied.provider_session_id.clone());
+            self.broker
+                .lock()
+                .await
+                .retain_native_fork_identity(copied.provider_session_id)
+                .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))?;
+        }
+        let open_started = Instant::now();
+        let identity = provider.thread_open(request).await;
+        tracing::info!(
+            event_name = "startup.provider",
+            session_id,
+            phase = "thread_open",
+            duration_ms = open_started.elapsed().as_secs_f64() * 1000.0,
+            success = identity.is_ok()
+        );
+        let identity = identity?;
+        provider
+            .check_startup_resources(&owner)
+            .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))?;
         if self.input_stopping.load(Ordering::Acquire) {
             return Err(ProviderLifecycleFailure::ControllerClosed);
         }
@@ -147,7 +222,7 @@ impl SessionController {
         {
             return Err(ProviderLifecycleFailure::GenerationChanged);
         }
-        Ok(ProviderInitialization::Ready { provider })
+        Ok(ProviderInitialization::Ready { provider, identity })
     }
 
     /// Retain startup work while the owner alone commits its initialized native identity.
@@ -170,14 +245,10 @@ impl SessionController {
             .map_err(crate::error::HarnessError::from)
     }
 
-    async fn provider_startup_outcome(
+    pub(super) async fn provider_startup_outcome(
         self: &Arc<Self>,
         sink: &MessageSender,
     ) -> Option<watch::Receiver<StartupOutcome>> {
-        // A pending fork must obtain its copied history before opening the child binding.
-        if !self.provider_fork_ready.load(Ordering::Acquire) {
-            return None;
-        }
         let mut startup = self.provider_startup.lock().await;
         if self.input_stopping.load(Ordering::Acquire) {
             return None;
@@ -203,23 +274,58 @@ impl SessionController {
         let provider = self.provider_handle();
         let sink = sink.clone();
         let (complete, outcome) = watch::channel(None);
+        let started = Instant::now();
         let task = tokio::spawn(async move {
             let Some(controller) = controller.upgrade() else {
                 return;
             };
+            let session_id = controller.observer.session_id();
+            let catalog_started = Instant::now();
             let inherited_model_catalog = controller
                 .broker
                 .lock()
                 .await
                 .inherited_model_catalog()
                 .transpose();
+            tracing::info!(
+                event_name = "startup.provider",
+                session_id,
+                phase = "inherited_model_settings",
+                duration_ms = catalog_started.elapsed().as_secs_f64() * 1000.0
+            );
             let initialized = controller
-                .prepare_provider_initialization(provider, Some(sink.clone()))
+                .prepare_provider_initialization(provider.clone(), Some(sink.clone()))
                 .await;
-            let result = controller
+            let commit_started = Instant::now();
+            let mut result = controller
                 .exchange_owner
                 .initialize_provider(initialized, Some(sink.clone()))
                 .await;
+            let owner = crate::provider::ThreadOwner::root(session_id);
+            if result.is_ok() {
+                result = provider.check_startup_resources(&owner).map_err(|error| {
+                    ProviderLifecycleFailure::SessionUnavailable(error.to_string())
+                });
+            }
+            if result.is_ok() && controller.coordinator.submissions.is_provisional() {
+                result = controller
+                    .attach_session_events(&sink)
+                    .await
+                    .and_then(|()| controller.commit_provisional_input(&provider))
+                    .map_err(|error| {
+                        ProviderLifecycleFailure::SessionUnavailable(error.to_string())
+                    });
+            }
+            if result.is_ok() {
+                provider.clear_startup_resources(&owner);
+            }
+            tracing::info!(
+                event_name = "startup.provider",
+                session_id,
+                phase = "commit_identity",
+                duration_ms = commit_started.elapsed().as_secs_f64() * 1000.0,
+                success = result.is_ok()
+            );
             // Prefer the opened conversation's catalog. A failed open can still use
             // workspace discovery to correct inherited settings for a later attempt.
             if let Some(catalog) = inherited_model_catalog
@@ -231,6 +337,13 @@ impl SessionController {
             {
                 controller.resolve_inherited_model_settings(&sink, catalog);
             }
+            tracing::info!(
+                event_name = "startup.provider",
+                session_id,
+                phase = "ready",
+                duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                success = result.is_ok()
+            );
             if let Err(error) = result {
                 let error = previous_failure.clone().map_or(error.clone(), |previous| {
                     combine_lifecycle_failures(previous, error.into())

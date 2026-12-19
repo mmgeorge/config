@@ -10,15 +10,15 @@ pub const AUTHORING_ROOT: &str = "plan-workspaces";
 
 /// Get the normalized path segment that identifies the current plan authoring tree.
 pub fn authoring_marker() -> &'static str {
-    static MARKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!("/state/v{}/{AUTHORING_ROOT}/", crate::state::VERSION)
-    });
+    static MARKER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("/state/v{}/{AUTHORING_ROOT}/", crate::state::VERSION));
     MARKER.as_str()
 }
 
 /// Locate a plan authoring path after the caller normalizes its separators.
 pub fn authoring_suffix(path: &str) -> Option<&str> {
-    path.split_once(authoring_marker()).map(|(_, suffix)| suffix)
+    path.split_once(authoring_marker())
+        .map(|(_, suffix)| suffix)
 }
 
 /// Select reported operations that touch a plan authoring file.
@@ -95,6 +95,11 @@ impl ProviderChangeIndex {
     }
 }
 
+/// Whether the exchange owns a successful reported or committed host plan edit.
+pub fn has_authoring_changes(exchange: &Exchange) -> bool {
+    reported_changes(exchange).any(authoring_change)
+}
+
 fn reported_changes(interaction: &Exchange) -> impl Iterator<Item = &ProviderFileChange> {
     interaction
         .tools()
@@ -142,7 +147,12 @@ impl ProviderDiffBuilder {
 
     /// Render the plan operations in this report using the standard provider diff format.
     pub fn build_authoring_changes(changes: &ProviderChangeSet) -> Option<String> {
-        Self::from_changes(changes.files().iter().filter(|change| authoring_change(change)))
+        Self::from_changes(
+            changes
+                .files()
+                .iter()
+                .filter(|change| authoring_change(change)),
+        )
     }
 
     /// Include successful edits from each provider turn in an exchange.

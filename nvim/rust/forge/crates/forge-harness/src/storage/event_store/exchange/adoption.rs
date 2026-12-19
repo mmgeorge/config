@@ -3,16 +3,12 @@
 use std::collections::HashMap;
 
 use crate::error::{Context, Result, ensure};
-use rusqlite::TransactionBehavior;
 
 use crate::{
     exchange::{Exchange, ExchangeNode, HistoryDisposition},
     input::SteeringTransfer,
     provider::ProviderInput,
-    storage::{
-        SqliteStore,
-        pending_messages::{self, PendingMessage},
-    },
+    storage::{SqliteStore, pending_messages::PendingMessage},
 };
 
 impl SqliteStore {
@@ -82,21 +78,13 @@ impl SqliteStore {
             );
         }
 
-        let writer = self.connection.writer(&self.data_root)?.clone();
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for message in &messages {
-            pending_messages::admit_view_input(
-                &transaction,
-                &message.recipient_session_id,
-                &message.id,
-            )?;
-            pending_messages::ensure_pending(&transaction, message)?;
-        }
-        transaction.commit()?;
+        let writer = self.connection.writer(&self.data_root)?;
+        let inbox = writer
+            .pending(&exchange.session_id)
+            .context("steering recipient is offline")?;
         for message in messages {
-            writer.publish_pending(message);
+            inbox.remove_view(&message.id);
+            inbox.publish(message);
         }
         Ok(())
     }

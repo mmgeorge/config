@@ -59,6 +59,19 @@ pub struct ExchangeMetrics {
     /// Direct child measurements prepared by the owner for the terminal summary.
     #[serde(skip)]
     pub agent_totals: Option<Box<crate::agent::AgentTotals>>,
+    /// Native children closed without a completion result.
+    pub agent_closed_count: Option<u64>,
+    /// Native children whose outcome could not be confirmed.
+    pub agent_incomplete_count: Option<u64>,
+    /// Revision of this exchange's observed child list.
+    pub agent_revision: u64,
+    /// Whether the observed children contributed plan-authoring edits.
+    #[serde(skip)]
+    pub agent_has_plan_edits: bool,
+    /// Plan and interaction question counts captured before settlement.
+    /// The workflow controller contributes its own counts under the closing writer lease.
+    #[serde(skip)]
+    pub question_counts: Option<crate::question::QuestionCounts>,
     /// Final comparison published atomically with the closing checkpoint.
     #[serde(skip)]
     pub reported_edits: Option<std::sync::Arc<crate::change::replay::ReportedEdits>>,
@@ -105,6 +118,11 @@ impl PartialEq for ExchangeMetrics {
             user_wait_resume: _,
             saved_model_active_ms: _,
             agent_totals: _,
+            agent_closed_count: _,
+            agent_incomplete_count: _,
+            agent_revision: _,
+            agent_has_plan_edits: _,
+            question_counts: _,
             reported_edits: _,
             live_edits: _,
             projected_plan_edit_revision: _,
@@ -374,12 +392,17 @@ impl LiveEdits {
 
     /// Record that the addressed plan edit has committed.
     pub fn note_plan_edit(&self, revision: usize) {
-        self.0.plan_revision.store(revision, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .plan_revision
+            .store(revision, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Get the latest committed plan edit revision, if any.
     pub fn plan_revision(&self) -> Option<usize> {
-        let revision = self.0.plan_revision.load(std::sync::atomic::Ordering::Relaxed);
+        let revision = self
+            .0
+            .plan_revision
+            .load(std::sync::atomic::Ordering::Relaxed);
         (revision != 0).then_some(revision)
     }
 }
@@ -388,7 +411,13 @@ impl ExchangeMetrics {
     /// Use the committed comparison once the exchange has settled.
     pub fn edit_view(&self) -> Option<std::sync::Arc<crate::change::replay::ReportedEdits>> {
         self.reported_edits.clone().or_else(|| {
-            self.live_edits.as_ref()?.0.workspace.lock().expect("resident edit snapshot").clone()
+            self.live_edits
+                .as_ref()?
+                .0
+                .workspace
+                .lock()
+                .expect("resident edit snapshot")
+                .clone()
         })
     }
 
@@ -689,6 +718,11 @@ impl Default for ExchangeMetrics {
             user_wait_resume: false,
             saved_model_active_ms: 0,
             agent_totals: None,
+            agent_closed_count: None,
+            agent_incomplete_count: None,
+            agent_revision: 0,
+            agent_has_plan_edits: false,
+            question_counts: None,
             reported_edits: None,
             live_edits: None,
             projected_plan_edit_revision: None,

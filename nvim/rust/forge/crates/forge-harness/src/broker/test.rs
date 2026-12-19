@@ -433,14 +433,13 @@ fn corrupt_indexed_fixture_message(
     exchange_id: &str,
 ) -> Result<(i64, String)> {
     let body: (i64, String) = database.query_row(
-        "SELECT id, body FROM exchange_text
-         WHERE exchange_id = ?1 AND body IS NOT NULL ORDER BY id LIMIT 1",
+        "SELECT id, content_json FROM exchange_text WHERE exchange_id = ?1 ORDER BY id LIMIT 1",
         [exchange_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert!(body.1.len() > 1);
     let changed = database.execute(
-        "UPDATE exchange_text SET body = CAST(x'ff' AS TEXT) WHERE id = ?1",
+        "UPDATE exchange_text SET content_json = CAST(x'ff' AS TEXT) WHERE id = ?1",
         [body.0],
     )?;
     assert_eq!(changed, 1);
@@ -452,12 +451,12 @@ fn restore_indexed_fixture_message(
     body: (i64, String),
 ) -> Result<()> {
     let changed = database.execute(
-        "UPDATE exchange_text SET body = ?2 WHERE id = ?1 AND hex(body) = 'FF'",
+        "UPDATE exchange_text SET content_json = ?2 WHERE id = ?1 AND hex(content_json) = 'FF'",
         rusqlite::params![body.0, body.1],
     )?;
     assert_eq!(
         changed, 1,
-        "historical callback must leave the independent damaged text untouched"
+        "historical callback must leave the independent damaged message untouched"
     );
     Ok(())
 }

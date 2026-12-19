@@ -89,47 +89,108 @@ pub(super) async fn apply(
     } else {
         StopForeground::Absent
     };
+    let stop = CancelExchangeRequest {
+        input,
+        foreground: foreground.clone(),
+        steering: Vec::new(),
+    };
+    if let Some((stopped, input)) =
+        controller
+            .coordinator
+            .submissions
+            .stop_provisional(id.as_str(), &stop, || {
+                foreground.admits(None, &controller.observer, &controller.checks)
+            })?
+    {
+        let outcome = CommandOutcome::Cancelled(if stopped {
+            CancellationOutcome::Stopped
+        } else {
+            CancellationOutcome::NoWork
+        });
+        // A provisional Stop owns no durable command row. The queue revision and
+        // receipt identity still fence later input in this owner.
+        if stopped {
+            controller.publications.publish(
+                SessionEvent::new(
+                    controller.observer.session_id().to_owned(),
+                    forge_protocol::contract::SessionEventName::InputChanged,
+                    crate::input::InputUpdate {
+                        operation_id: Some(id.as_str().to_owned()),
+                        revision: input.revision,
+                        control_revision: input.control_revision,
+                        suspended: input.suspended,
+                        snapshot: Some(input.clone()),
+                        ..Default::default()
+                    },
+                )?,
+                Some(messages),
+            )?;
+        }
+        messages
+            .send_control_response(Response::success(
+                request.id,
+                cancel_receipt(id.as_str(), outcome, 0, 0, input),
+            )?)
+            .await?;
+        return Ok(());
+    }
     let result = execute_stop(controller, id, input, foreground, messages).await;
     let response = match result {
         Ok(result) => {
             let input = controller.coordinator.submissions.snapshot()?;
-            use crate::protocol::input::{CancelReceipt, RestoredDraft, RestoredDraftId};
-            let (restored_drafts, restored_draft_ids) = input
-                .restored_stop_drafts(result.id.as_str())
-                .map(|draft| {
-                    (
-                        RestoredDraft {
-                            text: draft.text.clone(),
-                            attachments: draft.attachments.clone(),
-                        },
-                        RestoredDraftId {
-                            id: draft.id.clone(),
-                            revision: draft.revision,
-                        },
-                    )
-                })
-                .unzip();
             Response::success(
                 request.id,
-                CancelReceipt {
-                    cancel_requested: true,
-                    command_id: result.id.as_str().to_owned(),
-                    sequence: result.sequence,
-                    revision: result.revision,
-                    outcome: result.outcome,
-                    input_control_revision: input.control_revision,
-                    input_control_operation_id: input.control_operation_id.clone(),
-                    input_suspended: input.suspended,
+                cancel_receipt(
+                    result.id.as_str(),
+                    result.outcome,
+                    result.sequence,
+                    result.revision,
                     input,
-                    restored_drafts,
-                    restored_draft_ids,
-                },
+                ),
             )?
         }
         Err(error) => Response::failure(request.id, error.code(), error.to_string()),
     };
     messages.send_control_response(response).await?;
     Ok(())
+}
+
+fn cancel_receipt(
+    operation_id: &str,
+    outcome: CommandOutcome,
+    sequence: u64,
+    revision: u64,
+    input: crate::input::InputSnapshot,
+) -> crate::protocol::input::CancelReceipt {
+    use crate::protocol::input::{CancelReceipt, RestoredDraft, RestoredDraftId};
+    let (restored_drafts, restored_draft_ids) = input
+        .restored_stop_drafts(operation_id)
+        .map(|draft| {
+            (
+                RestoredDraft {
+                    text: draft.text.clone(),
+                    attachments: draft.attachments.clone(),
+                },
+                RestoredDraftId {
+                    id: draft.id.clone(),
+                    revision: draft.revision,
+                },
+            )
+        })
+        .unzip();
+    CancelReceipt {
+        cancel_requested: true,
+        command_id: operation_id.to_owned(),
+        sequence,
+        revision,
+        outcome,
+        input_control_revision: input.control_revision,
+        input_control_operation_id: input.control_operation_id.clone(),
+        input_suspended: input.suspended,
+        input,
+        restored_drafts,
+        restored_draft_ids,
+    }
 }
 
 /// Capture the foreground before validating the saved card so Stop cannot select a successor.

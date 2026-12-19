@@ -468,7 +468,6 @@ fn primary_text(status: &SessionPhase, now_ms: i64) -> String {
         SessionPhase::Blocked { reason } => {
             format!("Blocked · {reason} · /task resume · /task clear")
         }
-        SessionPhase::PreparingFork => "Preparing fork · copying the source conversation".into(),
         // The reader is not shown the interval a collection takes: a cancelled turn reads as
         // stopped at once, and a turn stopped to run again keeps reading as work.
         SessionPhase::Stopping {

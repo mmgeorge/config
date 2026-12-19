@@ -4,7 +4,6 @@ mod features;
 
 use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
 use forge_provider_api::discovery::{AgentFormat, NativeSources};
-use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
@@ -13,6 +12,7 @@ use forge_provider_api::{
     compaction::CompactionCapability,
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
 };
+use std::path::Path;
 
 /// Describe this transport's observable limits without starting a provider.
 pub fn capability_report(
@@ -38,6 +38,9 @@ pub fn capability_report(
         binding,
         "App Server V2",
         [
+            Capability::unavailable(Id::ProviderMultiplexing, Reason::Unverified, "Forge uses a dedicated app-server until failed cancellation is isolated across bindings."),
+            Capability::unavailable(Id::IndependentTermination, Reason::Unverified, "App-server process collection can terminate work on another loaded conversation."),
+            Capability::unavailable(Id::LiveForkAdoption, Reason::Unverified, "V2 fork restores the source's historical dynamic tools. The fork request cannot set the target's dynamic tool list."),
             role_preference(Id::AgentModel),
             role_preference(Id::AgentEffort),
             Capability::forge(
@@ -89,18 +92,39 @@ pub fn capability_report(
     );
     if native_agents {
         for (id, explanation) in [
-            (Id::NativeSpawn, "Codex owns V2 delegation. Main can run checks while children work."),
-            (Id::ChildToolInheritance, "Codex inherits the entire dynamic tool catalog. Forge rejects root-only calls at dispatch."),
-            (Id::ChildCallerIdentity, "Each callback must match an admitted child thread and turn."),
-            (Id::ChildActivity, "Forge associates child events using native delegation, thread and turn identifiers."),
-            (Id::ChildApproval, "Only native requests routed to Forge require a host decision."),
-            (Id::ChildEditAttribution, "Only structured child file events identify an author. Shell changes may remain unattributed."),
+            (
+                Id::NativeSpawn,
+                "Codex owns V2 delegation. Main can run checks while children work.",
+            ),
+            (
+                Id::ChildToolInheritance,
+                "Codex inherits the entire dynamic tool catalog. Forge rejects root-only calls at dispatch.",
+            ),
+            (
+                Id::ChildCallerIdentity,
+                "Each callback must match an admitted child thread and turn.",
+            ),
+            (
+                Id::ChildActivity,
+                "Forge associates child events using native delegation, thread and turn identifiers.",
+            ),
+            (
+                Id::ChildApproval,
+                "Only native requests routed to Forge require a host decision.",
+            ),
+            (
+                Id::ChildEditAttribution,
+                "Only structured child file events identify an author. Shell changes may remain unattributed.",
+            ),
         ] {
             if let Some(entry) = report.capability.iter_mut().find(|entry| entry.id == id) {
                 entry.support = Support::Supported;
                 entry.unavailable = None;
                 entry.explanation = Some(explanation.to_owned());
-                if matches!(id, Id::ChildActivity | Id::ChildCallerIdentity | Id::ChildEditAttribution) {
+                if matches!(
+                    id,
+                    Id::ChildActivity | Id::ChildCallerIdentity | Id::ChildEditAttribution
+                ) {
                     entry.method = Method::EventCorrelation;
                 }
             }
@@ -125,6 +149,7 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         }),
         capability,
         native_sources,
+        allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
         create,
         mcp_launch_incompatibility: |_| None,
     }
@@ -139,7 +164,9 @@ fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
     };
     let home = std::env::home_dir();
     if let Some(directory) = &home {
-        sources.skills.push((directory.join(".agents/skills"), Global));
+        sources
+            .skills
+            .push((directory.join(".agents/skills"), Global));
     }
     if let Some(directory) = NativeSources::configured_directory("CODEX_HOME")
         .or_else(|| home.map(|root| root.join(".codex")))
@@ -147,9 +174,15 @@ fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
         sources.include(&directory, Global, "config.toml");
     }
     for directory in NativeSources::workspace_layers(workspace) {
-        sources.skills.push((directory.join(".agents/skills"), Workspace));
-        sources.agents.push((directory.join(".codex/agents"), Workspace));
-        sources.mcp.push((directory.join(".codex/config.toml"), Workspace));
+        sources
+            .skills
+            .push((directory.join(".agents/skills"), Workspace));
+        sources
+            .agents
+            .push((directory.join(".codex/agents"), Workspace));
+        sources
+            .mcp
+            .push((directory.join(".codex/config.toml"), Workspace));
     }
     sources
 }

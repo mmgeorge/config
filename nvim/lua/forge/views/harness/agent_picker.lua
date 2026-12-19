@@ -72,6 +72,22 @@ end
 ---@return table
 local function build_spec(instance)
   local state = instance.state_provider()
+  if instance.history then
+    -- Keep live observations authoritative for runs present in both views.
+    local agent = { run = {}, summary = vim.tbl_extend("force", {}, instance.history.summary or {}, (state.agent or {}).summary or {}) }
+    local seen = {}
+    for _, source in ipairs({ state.agent or {}, instance.history }) do
+      for _, runs in ipairs({ source.run or {}, source.observed or {} }) do
+        for _, run in ipairs(runs) do
+          if not seen[run.id] then
+            seen[run.id] = true
+            agent.run[#agent.run + 1] = run
+          end
+        end
+      end
+    end
+    state = setmetatable({ agent = agent }, { __index = state })
+  end
   local entries, initial = option_list(state, state.selected_agent_run_id)
   return {
     owner = "agent",
@@ -89,7 +105,7 @@ local function build_spec(instance)
       stop_timer(instance)
       if active == instance then active = nil end
       local item = result.option.value
-      instance.on_select(item.run and item.run.id or nil)
+      instance.on_select(item.run and item.run.id or nil, item.run)
     end,
     on_close = function()
       stop_timer(instance)
@@ -108,7 +124,7 @@ end
 ---@class ForgeAgentPickerOptions
 ---@field host table
 ---@field state_provider fun(): table
----@field on_select fun(run_id: string?)
+---@field on_select fun(run_id: string?, run: table?)
 ---@field on_close? fun()
 
 ---@param options ForgeAgentPickerOptions
@@ -126,6 +142,23 @@ function AgentPicker.open(options)
   }
   active = instance
   picker.open(build_spec(instance))
+  local state = instance.state_provider()
+  local id = state.session and state.session.id
+  if id then
+    local epoch = state.runtime_epoch
+    local client = require("forge.client")
+    local generation = client.host_get_generation()
+    require("forge.rpc").active.agent_history_list(id, {}, function(history, failure)
+      if active ~= instance or not state.session or state.session.id ~= id
+        or state.runtime_epoch ~= epoch or client.host_get_generation() ~= generation then return end
+      if failure then
+        require("forge.infra.notifications").error(failure, "Harness agents")
+        return
+      end
+      instance.history = history
+      refresh(instance)
+    end)
+  end
   instance.timer:start(1000, 1000, function()
     vim.schedule(function() refresh(instance) end)
   end)

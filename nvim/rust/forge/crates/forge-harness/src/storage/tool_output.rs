@@ -1,4 +1,4 @@
-use crate::error::{Context, Result, ensure};
+use crate::error::{Result, ensure};
 
 use super::SqliteStore;
 use crate::exchange::{CommittedBackgroundTool, Exchange, ToolEdit};
@@ -70,35 +70,6 @@ impl SqliteStore {
         self.event_update_settled_tool(session_id, call, event, now_ms)
     }
 
-    pub(crate) fn list_session_agent_exchange_metadata(
-        &self,
-        session: &str,
-        agents: &[crate::agent::Agent],
-    ) -> Result<Vec<Exchange>> {
-        if agents.is_empty() {
-            return Ok(Vec::new());
-        }
-        {
-            self.read_snapshot(|| {
-                let requested = agents
-                    .iter()
-                    .filter(|agent| agent.session_id == session && !agent.is_primary())
-                    .map(|agent| agent.id.as_str())
-                    .collect::<Vec<_>>();
-                forge_harness_storage::tool_output::delegated_exchanges(
-                    &self.connection,
-                    session,
-                    &requested,
-                )?
-                .into_iter()
-                .map(|id| {
-                    self.load_event_exchange_metadata(&id)?
-                        .context("managed assignment lost its exchange metadata")
-                })
-                .collect()
-            })
-        }
-    }
     /// Load saved display metadata.
     pub(crate) fn list_exchange_metadata(&self, session: &str) -> Result<Vec<Exchange>> {
         self.list_event_exchanges(session)
@@ -121,6 +92,7 @@ impl SqliteStore {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Context;
     use std::collections::BTreeSet;
 
     use super::*;
@@ -334,45 +306,6 @@ mod tests {
                 if thread_id == &address.thread_id && turn_id == &address.turn_id)
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn saved_delegated_exchange_read_leaves_sibling_content_unopened() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        let mut parent = super::super::test::running_exchange("parent");
-        store.save_allocated_exchange_opening(&mut parent, None, None)?;
-        let child = forge_test::storage::seed_archived_child(root.path(), "session")
-            .expect("seed archived child");
-        let target = store.load_exchange(&child)?.context("archived child exchange")?;
-        let mut sibling = super::super::test::running_exchange("sibling");
-        sibling.ordinal = target.ordinal + 1;
-        let sibling_turn = {
-            sibling.session_id.clone_from(&target.session_id);
-            sibling.agent_id.clone_from(&target.agent_id);
-            let turn = open_fixture_turn(&mut store, &mut sibling)?;
-            assert!(
-                store.connection().execute(
-                    "UPDATE exchange SET opening_text = CAST(x'FF' AS TEXT) WHERE id = ?1",
-                    [&sibling.id],
-                )? > 0
-            );
-            assert!(store.list_exchange(&target.session_id).is_err());
-            turn
-        };
-        let frontier = store
-            .latest_exchange_frontier(&target.session_id)?
-            .context("latest root exchange")?;
-        assert_eq!(frontier.id, sibling.id);
-        assert_eq!(frontier.turn_count, 1);
-        assert_eq!(frontier.last_turn.as_ref(), Some(&sibling_turn));
-        let retained = store
-            .load_exchange_metadata(&target.id)?
-            .context("original delegated exchange")?;
-        assert_eq!(retained.id, target.id);
-        assert_eq!(retained.session_id, target.session_id);
         Ok(())
     }
 

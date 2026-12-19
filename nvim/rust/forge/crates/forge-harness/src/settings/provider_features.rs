@@ -4,10 +4,27 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 /// Capture native switches once per host, including for adapters created lazily.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct ProviderFeatures(BTreeMap<String, BTreeMap<String, bool>>);
 
 impl ProviderFeatures {
+    /// Read one committed process-switch snapshot from an attached or standalone preferences handle.
+    pub(crate) fn read(connection: &rusqlite::Connection) -> crate::error::Result<(u64, Self)> {
+        use crate::error::Context;
+        let (revision, payload) = connection.query_row(
+            "SELECT revision,
+                (SELECT json_group_object(identity, json_extract(payload, '$.features'))
+                 FROM persistent_setting_layer WHERE scope='provider' AND json_type(payload, '$.features') IS NOT NULL)
+             FROM setting_revision WHERE id=1",
+            [],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        Ok((
+            revision,
+            serde_json::from_str(&payload).context("decode provider features")?,
+        ))
+    }
+
     fn enabled(&self, provider: &str, feature: &ProviderFeature) -> bool {
         self.0
             .get(provider)

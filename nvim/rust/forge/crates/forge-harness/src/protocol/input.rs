@@ -140,6 +140,14 @@ pub struct RestoredDraftId {
 #[derive(Serialize, Deserialize)]
 pub struct GetState {}
 
+#[derive(Serialize, Deserialize)]
+pub struct AgentHistory {}
+
+impl RpcRequest for AgentHistory {
+    const METHOD: &'static str = "session.active.agent.history.list";
+    type Response = serde_json::Value;
+}
+
 impl RpcRequest for GetState {
     const METHOD: &'static str = "session.active.state.get";
     type Response = ActiveState;

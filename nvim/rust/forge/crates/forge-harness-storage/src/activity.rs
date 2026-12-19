@@ -187,7 +187,9 @@ const COMPACTION_COLUMNS: &str = "provider_thread_id, provider_operation_id, sta
 
 /// Read all persisted Thought activity under one exchange in source order.
 pub fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<ActivityRow>> {
-    const EXCHANGE: &str = "exchange_id = ?1";
+    const EXCHANGE: &str = "exchange_id = ?1 AND (turn_id IS NULL OR turn_id IN (
+        SELECT id FROM turn WHERE exchange_id = ?1 AND agent_id IS NULL
+    ))";
     let mut activity = select(
         connection,
         "tool_call",
@@ -228,6 +230,7 @@ pub fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<Activit
         "exchange_text",
         "item_id, kind, stream_id, text_end_byte",
         "exchange_id = ?1 AND kind IS NOT NULL AND text_end_byte > 0
+         AND turn_id IN (SELECT id FROM turn WHERE exchange_id = ?1 AND agent_id IS NULL)
          AND stream_id IS NOT (SELECT response_stream_id FROM exchange_summary WHERE exchange_id = ?1)",
         &[&exchange_id],
         |row| {
@@ -298,6 +301,37 @@ pub fn standalone_compactions(
         &[&session_id],
         read_compaction,
     )
+}
+
+/// Read the latest standalone compaction headers preceding the timeline cursor.
+pub fn standalone_compaction_window(
+    connection: &Connection,
+    session_id: &str,
+    before: Option<DisplayOrder>,
+    limit: usize,
+) -> Result<Vec<ActivityRow>> {
+    let seek = before.map_or("", |cursor| match DisplayKind::Compaction.cmp(&cursor.1) {
+        std::cmp::Ordering::Less => "AND display_at_ms <= :before_time",
+        std::cmp::Ordering::Equal => "AND (display_at_ms, id) < (:before_time, :before_id)",
+        std::cmp::Ordering::Greater => "AND display_at_ms < :before_time",
+    });
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT id, turn_id, display_at_ms, {COMPACTION_COLUMNS} FROM compaction
+         WHERE session_id = :session AND exchange_id IS NULL AND state <> 0 AND visible = 1 {seek}
+         ORDER BY display_at_ms DESC, id DESC LIMIT :limit"
+    ))?;
+    let session_parameter = statement.parameter_index(":session")?.unwrap();
+    let limit_parameter = statement.parameter_index(":limit")?.unwrap();
+    statement.raw_bind_parameter(session_parameter, session_id)?;
+    statement.raw_bind_parameter(limit_parameter, limit)?;
+    if let Some(before) = before {
+        let time_parameter = statement.parameter_index(":before_time")?.unwrap();
+        statement.raw_bind_parameter(time_parameter, before.0)?;
+        if let Some(index) = statement.parameter_index(":before_id")? {
+            statement.raw_bind_parameter(index, before.2)?;
+        }
+    }
+    decode_activity(statement.raw_query(), read_compaction)
 }
 
 /// Read a standalone compaction by its exact provider scope and operation.
@@ -385,7 +419,13 @@ fn select(
          FROM {table} WHERE {predicate}
          ORDER BY display_at_ms, id"
     ))?;
-    let mut rows = statement.query(parameters)?;
+    decode_activity(statement.query(parameters)?, read_activity)
+}
+
+fn decode_activity(
+    mut rows: rusqlite::Rows<'_>,
+    read_activity: impl Fn(&Row<'_>) -> Result<Activity>,
+) -> Result<Vec<ActivityRow>> {
     let mut activity = Vec::new();
     while let Some(row) = rows.next()? {
         let id = row.get("id")?;

@@ -12,18 +12,16 @@ pub(in crate::storage) struct IndexedRollback {
 }
 
 /// Name a pending provider input removed by a committed rollback.
-#[derive(Debug)]
 pub(in crate::storage) struct RemovedRollbackInput {
-    /// Session whose inbox owns the removed input.
-    pub(in crate::storage) recipient_session_id: String,
-    /// Address of the committed queue row.
+    /// Exact recipient generation captured during the rollback.
+    pub(in crate::storage) inbox: std::sync::Arc<super::pending_messages::PendingInbox>,
+    /// Identity of the queued input.
     pub(in crate::storage) id: String,
 }
 
 /// Collect the resident updates to publish after rollback commits.
-#[derive(Debug)]
 pub(in crate::storage) struct RollbackPublication {
-    /// Inputs removed from durable inboxes.
+    /// Inputs to retire from their original inboxes.
     pub(in crate::storage) removed_inputs: Vec<RemovedRollbackInput>,
     /// Owners whose stored questions may have changed.
     pub(in crate::storage) question_sessions: Vec<String>,
@@ -50,12 +48,15 @@ impl PreparedRollback {
     pub(super) fn apply(
         &self,
         transaction: &rusqlite::Transaction<'_>,
+        writer: Option<&super::writer::HistoryWriter>,
     ) -> Result<RollbackPublication> {
-        SqliteStore::apply_indexed_rollback(transaction, &self.0)
+        SqliteStore::apply_indexed_rollback(transaction, &self.0, writer)
     }
 }
 
-pub(crate) use forge_harness_storage::exchange::rollback::{DescendantObligation, DescendantUnsettled};
+pub(crate) use forge_harness_storage::exchange::rollback::{
+    DescendantObligation, DescendantUnsettled,
+};
 use forge_harness_storage::exchange::rollback::{indexed_checkpoint_owner, indexed_rollback_scope};
 
 impl SqliteStore {
@@ -102,10 +103,11 @@ impl SqliteStore {
     ) -> Result<()> {
         let prepared = self.prepare_rollback(session, roots)?;
         prepared.validate_owner(self, &session.id)?;
+        let writer = super::writer::HistoryWriter::started(&self.data_root);
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let publication = prepared.apply(&transaction)?;
+        let publication = prepared.apply(&transaction, writer.as_ref())?;
         let question_refreshes = publication
             .question_sessions
             .iter()
@@ -123,13 +125,8 @@ impl SqliteStore {
 
     /// Remove the committed rollback inputs from any attached recipient inboxes.
     pub(super) fn publish_rollback_input_removal(&self, removed: Vec<RemovedRollbackInput>) {
-        if removed.is_empty() {
-            return;
-        }
-        if let Some(writer) = super::writer::HistoryWriter::started(&self.data_root) {
-            for input in removed {
-                writer.publish_pending_removed(&input.recipient_session_id, &input.id);
-            }
+        for input in removed {
+            input.inbox.remove(&input.id);
         }
     }
 

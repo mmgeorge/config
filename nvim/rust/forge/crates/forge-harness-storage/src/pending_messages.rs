@@ -1,4 +1,4 @@
-//! Store prepared inputs until their recipient confirms provider acceptance.
+//! Keep prepared inputs for the lifetime of the recipient that can deliver them.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -7,8 +7,7 @@ use std::{
 
 use crate::Result;
 use crate::ensure;
-use forge_provider_api::forge::AgentMessage;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use forge_exchange::input::{
@@ -32,8 +31,6 @@ pub struct PendingMessage {
 pub enum PendingPayload {
     /// Prepared input for foreground turn or root steering.
     Provider(ProviderPayload),
-    /// Informational parent input sent through an active managed child or its next assignment.
-    ManagedMessage(AgentMessage),
     /// An ordered Status request still waiting for its own exchange.
     StatusChange(Box<QueuedViewInput>),
     /// An inline discussion prompt awaiting admission or a steering claim.
@@ -68,11 +65,6 @@ pub enum PendingSource {
         target: InputSubmissionTarget,
         /// User-facing text displayed by the live clarification intake.
         text: String,
-    },
-    /// A child result may continue the exchange that assigned it while that exchange lives.
-    ChildReport {
-        /// Original assigning exchange address.
-        assigning_exchange_id: String,
     },
     /// A steer retains the exchange that first admitted the input.
     Steering {
@@ -137,32 +129,6 @@ impl PendingMessage {
             recipient_session_id,
             &ProviderInput::from_message(message),
             source,
-        )
-    }
-
-    /// Prepare a child report with its original assigning exchange.
-    pub fn prepare_child_report(
-        id: String,
-        recipient_session_id: String,
-        input: &ProviderInput,
-        assigning_exchange_id: &str,
-    ) -> Result<Self> {
-        let source = PendingSource::ChildReport {
-            assigning_exchange_id: assigning_exchange_id.to_owned(),
-        };
-        Self::with_source(id, recipient_session_id, input, source)
-    }
-
-    /// Prepare an agent message using the provider's typed child-message representation.
-    pub fn prepare_managed_message(
-        id: String,
-        recipient_session_id: String,
-        message: &AgentMessage,
-    ) -> Result<Self> {
-        Self::encode(
-            id,
-            recipient_session_id,
-            PendingPayload::ManagedMessage(message.clone()),
         )
     }
 
@@ -239,20 +205,13 @@ impl PendingPayload {
     /// Find the owning exchange of a result delivered to its root agent.
     pub fn deliverable_exchange(&self) -> Option<&str> {
         match self {
-            Self::Provider(ProviderPayload {
-                source:
-                    PendingSource::ChildReport {
-                        assigning_exchange_id,
-                    },
-                ..
-            }) => Some(assigning_exchange_id),
             Self::Provider(ProviderPayload { input, .. }) => match input.turn().kind() {
                 forge_provider_api::forge::TurnKind::CheckResult { result } => {
                     Some(&result.exchange_id)
                 }
                 _ => None,
             },
-            Self::ManagedMessage(_) | Self::StatusChange(_) | Self::DiscussionInput(_) => None,
+            Self::StatusChange(_) | Self::DiscussionInput(_) => None,
         }
     }
 
@@ -272,9 +231,6 @@ impl PendingPayload {
                 forge_provider_api::forge::TurnKind::CheckResult { result }
                     if removed.contains(result.exchange_id.as_str())
             ),
-            PendingSource::ChildReport {
-                assigning_exchange_id,
-            } => removed.contains(assigning_exchange_id.as_str()),
             PendingSource::Steering { exchange_id } => removed.contains(exchange_id.as_str()),
             PendingSource::Question(source) => source
                 .exchange_ids
@@ -318,112 +274,48 @@ impl PendingPayload {
     }
 }
 
-/// Keep a confirmed view input in its recipient's ordered editor queue.
-pub fn save_view_input(
-    connection: &Connection,
-    session_id: &str,
-    message: &InputMessage,
-    prompt_id: Option<PromptId>,
-    discussion: bool,
-) -> Result<()> {
-    let mut queued = InputMessage::queued(forge_exchange::input::InputDraft {
-        id: message.id.clone(),
-        text: message.text.clone(),
-        purpose: InputPurpose::User,
-        attachments: message.attachments.clone(),
-        config: message.config.clone(),
-        intent: forge_exchange::input::InputIntent::Queue,
-    });
-    if let Some(turn) = message.turn() {
-        queued = queued.with_turn(turn.clone());
-    }
-    let queued = Box::new(QueuedViewInput {
-        message: queued,
-        authored_prompt_id: prompt_id.map(PromptId::get),
-    });
-    let payload = if discussion {
-        PendingPayload::DiscussionInput(queued)
-    } else {
-        PendingPayload::StatusChange(queued)
-    };
-    let payload = serde_json::to_vec(&payload)?;
-    let count = connection.execute(
-        "INSERT INTO pending_messages (id, recipient_session_id, payload) VALUES (?1, ?2, ?3)
-         ON CONFLICT (id) DO UPDATE SET payload = excluded.payload
-         WHERE recipient_session_id = excluded.recipient_session_id
-           AND CASE WHEN json_valid(CAST(pending_messages.payload AS TEXT))
-               THEN json_type(CAST(pending_messages.payload AS TEXT), ?4) END = 'object'",
-        params![
-            message.id,
-            session_id,
-            payload,
-            if discussion {
-                "$.discussion_input"
-            } else {
-                "$.status_change"
-            }
-        ],
-    )?;
-    ensure!(
-        count == 1,
-        "view input conflicts with another pending input"
-    );
-    Ok(())
-}
-
-pub fn load_view_inputs(connection: &Connection, session_id: &str) -> Result<Vec<InputMessage>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT payload FROM pending_messages WHERE recipient_session_id = ?1
-           AND CASE WHEN json_valid(CAST(payload AS TEXT))
-               THEN coalesce(json_type(CAST(payload AS TEXT), '$.status_change'),
-                             json_type(CAST(payload AS TEXT), '$.discussion_input')) END = 'object'
-         ORDER BY rowid",
-    )?;
-    let mut rows = statement.query([session_id])?;
-    let mut messages = Vec::new();
-    while let Some(row) = rows.next()? {
-        let payload = serde_json::from_slice::<PendingPayload>(&row.get::<_, Vec<u8>>(0)?)?;
-        let (PendingPayload::StatusChange(change) | PendingPayload::DiscussionInput(change)) =
-            payload
-        else {
-            crate::bail!("pending view input has a different payload kind");
+impl PendingMessage {
+    /// Prepare a view-only reservation for an input whose opening is still queued.
+    pub fn view(
+        session_id: &str,
+        message: &InputMessage,
+        prompt_id: Option<PromptId>,
+        discussion: bool,
+    ) -> Result<Self> {
+        let queued = Box::new(QueuedViewInput {
+            message: message.clone(),
+            authored_prompt_id: prompt_id.map(PromptId::get),
+        });
+        let payload = if discussion {
+            PendingPayload::DiscussionInput(queued)
+        } else {
+            PendingPayload::StatusChange(queued)
         };
-        let mut message = change.message;
-        if let Some(prompt_id) = change.authored_prompt_id {
-            message.bind_prompt(PromptId::new(prompt_id)?);
-        }
-        messages.push(message);
+        Self::encode(message.id.clone(), session_id.to_owned(), payload)
     }
-    Ok(messages)
-}
 
-/// Transfer a confirmed view input from the editor queue to its admitted exchange.
-pub fn admit_view_input(connection: &Connection, session_id: &str, id: &str) -> Result<()> {
-    connection.execute(
-        "DELETE FROM pending_messages WHERE id = ?1 AND recipient_session_id = ?2
-           AND CASE WHEN json_valid(CAST(payload AS TEXT))
-               THEN coalesce(json_type(CAST(payload AS TEXT), '$.status_change'),
-                             json_type(CAST(payload AS TEXT), '$.discussion_input')) END = 'object'",
-        params![id, session_id],
-    )?;
-    Ok(())
-}
+    pub(crate) fn replaces(&self, previous: &Self) -> Result<bool> {
+        Ok(previous == self || self.queued_session_message()?.as_ref() == Some(previous))
+    }
 
-/// Get authored prompts still addressed by a recipient's pending inputs.
-pub fn authored_prompt_ids(
-    connection: &Connection,
-    recipient_session_id: &str,
-) -> Result<Vec<i64>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT coalesce(json_extract(CAST(payload AS TEXT), '$.provider.authored_prompt_id'),
-                         json_extract(CAST(payload AS TEXT), '$.status_change.authored_prompt_id'),
-                         json_extract(CAST(payload AS TEXT), '$.discussion_input.authored_prompt_id'))
-         FROM pending_messages WHERE recipient_session_id = ?1",
-    )?;
-    let prompts = statement
-        .query_map([recipient_session_id], |row| row.get::<_, Option<i64>>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(prompts.into_iter().flatten().collect())
+    fn view_input(&self) -> Option<PendingPayload> {
+        self.decode().ok().filter(|payload| {
+            matches!(
+                payload,
+                PendingPayload::DiscussionInput(_) | PendingPayload::StatusChange(_)
+            )
+        })
+    }
+
+    /// Find the retained authored prompt without loading the exchange.
+    pub fn authored_prompt_id(&self) -> Option<i64> {
+        match self.decode().ok()? {
+            PendingPayload::Provider(payload) => payload.authored_prompt_id,
+            PendingPayload::DiscussionInput(input) | PendingPayload::StatusChange(input) => {
+                input.authored_prompt_id
+            }
+        }
+    }
 }
 
 /// Track the attached recipient owners for one root's serialized history writer.
@@ -432,7 +324,7 @@ pub struct PendingInboxes {
     owners: Mutex<HashMap<String, Weak<PendingInbox>>>,
 }
 
-/// Keep the committed pending inputs available to their active owner.
+/// Keep the pending inputs of a single owner generation.
 pub struct PendingInbox {
     messages: Mutex<PendingQueue>,
     changed: Arc<tokio::sync::Notify>,
@@ -440,6 +332,8 @@ pub struct PendingInbox {
 
 #[derive(Default)]
 struct PendingQueue {
+    retired: bool,
+    view_inputs: BTreeMap<String, PendingMessage>,
     next_order: u64,
     by_id: HashMap<String, u64>,
     by_order: BTreeMap<u64, Arc<PendingMessage>>,
@@ -464,61 +358,136 @@ impl PendingInboxes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
             .and_then(Weak::upgrade)
+            .filter(|inbox| inbox.is_live())
     }
 
-    /// Load the recipient's committed queue and begin receiving live updates.
-    ///
-    /// The caller holds the session lease and the writer lease spanning the load.
-    /// A replacement registers its inbox even while a previous observer retains
-    /// an Arc to its old committed view.
-    pub fn attach(
-        &self,
-        connection: &Connection,
-        session_id: &str,
-        changed: Arc<tokio::sync::Notify>,
-    ) -> Result<Arc<PendingInbox>> {
+    /// Start an empty recipient generation. Detach the prior generation before
+    /// replacing its address so late effects cannot enter the replacement.
+    pub fn attach(&self, session_id: &str, changed: Arc<tokio::sync::Notify>) -> Arc<PendingInbox> {
         let mut owners = self
             .owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut messages = PendingQueue::default();
-        for message in load_for_recipient(connection, session_id)? {
-            messages.insert(message);
+        if let Some(previous) = owners.get(session_id).and_then(Weak::upgrade) {
+            previous.retire();
         }
         let inbox = Arc::new(PendingInbox {
-            messages: Mutex::new(messages),
+            messages: Mutex::new(PendingQueue::default()),
             changed,
         });
         owners.retain(|_, owner| owner.strong_count() > 0);
         owners.insert(session_id.to_owned(), Arc::downgrade(&inbox));
-        Ok(inbox)
+        inbox
     }
 
-    /// Wake an attached owner after the row commits.
-    ///
-    /// A later owner loads the committed row if no owner is attached yet.
-    pub fn publish(&self, message: PendingMessage) {
-        if let Some(owner) = self.owner(&message.recipient_session_id) {
-            let inserted = owner
-                .messages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(message);
-            if inserted {
-                owner.changed.notify_one();
-            }
+    /// Close one recipient generation and discard its unsent input.
+    pub fn retire(&self, session_id: &str, inbox: &Arc<PendingInbox>) {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.retire();
+        if owners
+            .get(session_id)
+            .is_some_and(|owner| owner.ptr_eq(&Arc::downgrade(inbox)))
+        {
+            owners.remove(session_id);
         }
     }
 
-    /// Retire an attached owner's copy after the row deletion commits.
-    pub fn publish_removed(&self, recipient_session_id: &str, id: &str) {
-        if let Some(owner) = self.owner(recipient_session_id) {
-            owner.remove(id);
-        }
+    /// Capture the live view reservations across attached recipients.
+    pub fn view_inputs(&self) -> Vec<(String, PendingPayload)> {
+        let owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owners
+            .iter()
+            .filter_map(|(session, owner)| Some((session, owner.upgrade()?)))
+            .flat_map(|(session, inbox)| {
+                let messages = inbox
+                    .messages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                messages
+                    .view_inputs
+                    .values()
+                    .filter_map(|message| Some((session.clone(), message.view_input()?)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 }
 
 impl PendingInbox {
+    /// Publish a committed input only to the originally captured owner.
+    pub fn publish(&self, message: PendingMessage) {
+        let mut messages = self
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !messages.retired && messages.insert(message) {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Publish a committed view reservation to this owner.
+    pub fn publish_view(&self, message: PendingMessage) {
+        let mut messages = self
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !messages.retired {
+            messages.view_inputs.insert(message.id.clone(), message);
+        }
+    }
+
+    /// Retire only the view reservation when provider admission commits.
+    pub fn remove_view(&self, id: &str) {
+        self.messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .view_inputs
+            .remove(id);
+    }
+
+    /// Close this generation and drop pending delivery and view reservations.
+    pub fn retire(&self) {
+        let mut messages = self
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *messages = PendingQueue {
+            retired: true,
+            ..PendingQueue::default()
+        };
+        self.changed.notify_one();
+    }
+
+    /// Snapshot prompt references while a writer lease prevents new admissions.
+    pub fn authored_prompt_ids(&self) -> Vec<i64> {
+        let messages = self
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        messages
+            .by_order
+            .values()
+            .map(AsRef::as_ref)
+            .chain(messages.view_inputs.values())
+            .filter_map(PendingMessage::authored_prompt_id)
+            .collect()
+    }
+
+    /// Determine whether new input can still be staged for this recipient.
+    pub fn is_live(&self) -> bool {
+        !self
+            .messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired
+    }
+
     /// Check whether the attached recipient still has owed inputs.
     pub fn is_empty(&self) -> bool {
         self.messages
@@ -537,17 +506,6 @@ impl PendingInbox {
             .values()
             .cloned()
             .collect()
-    }
-
-    /// Check the front of the child inbox without copying its queued messages.
-    pub fn first_managed_message_is(&self, id: &str) -> bool {
-        self.messages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .by_order
-            .values()
-            .find(|message| message.id.starts_with("managed-message:"))
-            .is_some_and(|message| message.id == id)
     }
 
     /// Check an input's residency while staging dispatch or receiving acceptance.
@@ -623,6 +581,9 @@ impl PendingInbox {
             .messages
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if messages.retired {
+            return;
+        }
         let new_ids: Vec<_> = ids
             .into_iter()
             .filter(|id| messages.held_ids.insert(id.clone()))
@@ -671,7 +632,8 @@ impl PendingInbox {
             .contains(id)
     }
 
-    fn remove(&self, id: &str) {
+    /// Retire an accepted or cancelled entry in this generation.
+    pub fn remove(&self, id: &str) {
         let mut messages = self
             .messages
             .lock()
@@ -758,114 +720,6 @@ impl PendingQueue {
         self.by_order.insert(order, Arc::new(message));
         true
     }
-}
-
-/// Insert the owed input in the transaction that records its source.
-///
-/// A duplicate ID fails. The caller rolls back the transaction on failure so
-/// the source and its pending message become visible together.
-pub fn enqueue(connection: &Connection, message: &PendingMessage) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "enqueueing a pending message requires a source transaction"
-    );
-    connection.execute(
-        "INSERT INTO pending_messages (id, recipient_session_id, payload) VALUES (?1, ?2, ?3)",
-        params![message.id, message.recipient_session_id, message.payload],
-    )?;
-    Ok(())
-}
-
-/// Retain an earlier submission of these exact bytes when a live admission retries.
-///
-/// An aside can claim its original queued message for steering. Other changes fail.
-pub fn ensure_pending(connection: &Connection, message: &PendingMessage) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "ensuring a pending message requires a source transaction"
-    );
-    let mut changed = connection.execute(
-        "INSERT INTO pending_messages (id, recipient_session_id, payload) VALUES (?1, ?2, ?3)
-         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
-         WHERE pending_messages.recipient_session_id = excluded.recipient_session_id
-           AND pending_messages.payload = excluded.payload",
-        params![message.id, message.recipient_session_id, message.payload],
-    )?;
-    if changed == 0
-        && let Some(queued) = message.queued_session_message()?
-    {
-        changed = connection.execute(
-            "UPDATE pending_messages SET payload = ?1
-             WHERE id = ?2 AND recipient_session_id = ?3 AND payload = ?4",
-            params![
-                message.payload,
-                message.id,
-                message.recipient_session_id,
-                queued.payload
-            ],
-        )?;
-    }
-    ensure!(
-        changed == 1,
-        "pending message ID {:?} has different content",
-        message.id
-    );
-    Ok(())
-}
-
-/// Load one recipient's pending inputs in insertion order at attachment or explicit inspection.
-pub fn load_for_recipient(
-    connection: &Connection,
-    recipient_session_id: &str,
-) -> Result<Vec<PendingMessage>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT id, recipient_session_id, payload FROM pending_messages
-         WHERE recipient_session_id = ?1
-           AND CASE WHEN json_valid(CAST(payload AS TEXT))
-               THEN coalesce(json_type(CAST(payload AS TEXT), '$.status_change'),
-                             json_type(CAST(payload AS TEXT), '$.discussion_input')) END IS NULL ORDER BY rowid",
-    )?;
-    let messages = statement.query_map([recipient_session_id], |row| {
-        Ok(PendingMessage {
-            id: row.get(0)?,
-            recipient_session_id: row.get(1)?,
-            payload: row.get(2)?,
-        })
-    })?;
-    Ok(messages.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Load an evicted pending input by recipient and queue ID for addressed inspection.
-pub fn load(
-    connection: &Connection,
-    recipient_session_id: &str,
-    id: &str,
-) -> Result<Option<PendingMessage>> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT id, recipient_session_id, payload FROM pending_messages
-         WHERE id = ?1 AND recipient_session_id = ?2",
-        )?
-        .query_row(params![id, recipient_session_id], |row| {
-            Ok(PendingMessage {
-                id: row.get(0)?,
-                recipient_session_id: row.get(1)?,
-                payload: row.get(2)?,
-            })
-        })
-        .optional()?)
-}
-
-/// Delete the recipient's row after provider acceptance or explicit cancellation.
-///
-/// An absent row is already settled. The recipient key protects another
-/// session's row even if the caller supplies its ID.
-pub fn remove(connection: &Connection, recipient_session_id: &str, id: &str) -> Result<()> {
-    connection.execute(
-        "DELETE FROM pending_messages WHERE id = ?1 AND recipient_session_id = ?2",
-        params![id, recipient_session_id],
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

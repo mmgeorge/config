@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-use super::super::{notice, pending_messages, question, session::observation};
+use super::super::{notice, question, session::observation};
 use super::ExchangeOwner;
 
 impl SqliteStore {
@@ -50,6 +50,7 @@ impl SqliteStore {
     pub(in crate::storage) fn apply_indexed_rollback(
         connection: &Connection,
         rollback: &IndexedRollback,
+        writer: Option<&crate::storage::writer::HistoryWriter>,
     ) -> Result<RollbackPublication> {
         ensure!(
             !connection.is_autocommit(),
@@ -77,7 +78,7 @@ impl SqliteStore {
             };
             owner.record_rollback(connection, disposition, now)?;
         }
-        let mut publication = retire_pending_work(connection, &scope)?;
+        let mut publication = retire_pending_work(connection, &scope, writer)?;
         if let Some(root) = rollback.roots.first()
             && let Some(first) = scope.iter().find(|entry| entry.id == *root)
         {
@@ -105,6 +106,7 @@ impl SqliteStore {
 fn retire_pending_work(
     connection: &Connection,
     scope: &[RollbackExchange],
+    writer: Option<&crate::storage::writer::HistoryWriter>,
 ) -> Result<RollbackPublication> {
     let mut recipients = BTreeSet::new();
     let mut removed_exchanges = BTreeSet::new();
@@ -122,15 +124,17 @@ fn retire_pending_work(
     }
     let mut removed = Vec::new();
     for &recipient in &recipients {
-        for pending in pending_messages::load_for_recipient(connection, recipient)? {
+        let Some(inbox) = writer.and_then(|writer| writer.pending(recipient)) else {
+            continue;
+        };
+        for pending in inbox.snapshot() {
             if pending
                 .decode()?
                 .invalidated_by(connection, recipient, &removed_exchanges)?
             {
-                pending_messages::remove(connection, recipient, &pending.id)?;
                 removed.push(RemovedRollbackInput {
-                    recipient_session_id: pending.recipient_session_id,
-                    id: pending.id,
+                    inbox: inbox.clone(),
+                    id: pending.id.clone(),
                 });
             }
         }
@@ -145,6 +149,7 @@ fn retire_pending_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Context;
     use crate::provider::ProviderInput;
     use crate::session::SessionStore;
     use crate::storage::test::session;
@@ -157,24 +162,29 @@ mod tests {
         let mut replacement = store.acquire_session_lease("session", "test-owner")?;
         let transaction = store.connection.transaction()?;
         transaction.execute_batch(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
-               VALUES (1, 'session', 3, 1, 3, 0), (2, 'session', 3, 4, 15, 0);
+            "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'session', 3, 1, 3, 0, '/workspace'), (2, 'session', 3, 4, 15, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
+             RELEASE fixture_exchange;
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
                VALUES (1, 2, 'codex', 2, 5, 14);
              INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title,
                                     outcome)
                VALUES ('session', 2, 1, 'tool', 6, 0, 'Command', 0);",
         )?;
+        transaction.commit()?;
+        let writer = crate::storage::writer::HistoryWriter::for_root(directory.path())?;
+        let inbox = writer.attach_pending("session", Default::default())?;
         for (id, owner) in [("kept-report", "1"), ("removed-report", "2")] {
-            let input = pending_messages::PendingMessage::prepare_child_report(
+            let input = crate::storage::pending_messages::PendingMessage::prepare_steering(
                 id.to_owned(),
                 "session".to_owned(),
                 &ProviderInput::from_user_text("Report"),
                 owner,
             )?;
-            pending_messages::enqueue(&transaction, &input)?;
+            inbox.publish(input);
         }
-        transaction.commit()?;
         let roots = ["2".to_owned()];
         replacement.updated_at_ms = 18;
         replacement.provider_checkpoint_id = Some("rewound".into());
@@ -184,7 +194,10 @@ mod tests {
             [],
         )?;
         let transaction = store.connection.transaction()?;
-        let error = prepared.apply(&transaction).unwrap_err();
+        let error = prepared
+            .apply(&transaction, Some(&writer))
+            .err()
+            .context("stale rollback was accepted")?;
         assert!(
             error
                 .to_string()
@@ -199,16 +212,13 @@ mod tests {
             owner.disposition(&store.connection)?,
             HistoryDisposition::Current
         );
-        assert_eq!(
-            pending_messages::load_for_recipient(&store.connection, "session")?.len(),
-            2
-        );
+        assert_eq!(inbox.snapshot().len(), 2);
         store.record_rollback(&replacement, &roots)?;
         assert_eq!(
             owner.disposition(&store.connection)?,
             HistoryDisposition::RolledBack
         );
-        let pending = pending_messages::load_for_recipient(&store.connection, "session")?;
+        let pending = inbox.snapshot();
         assert_eq!(
             pending
                 .iter()

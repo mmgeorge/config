@@ -18,9 +18,13 @@ async fn discovery_explains_unusable_command_overrides() {
             kind: REGISTRATION.identity(),
             command: vec![directory.path().join(program).to_str().unwrap().into()],
         };
-        let provider = (REGISTRATION.create)(launch, directory.path().join("runtime"), false)
-            .unwrap()
-            .adapter;
+        let provider = (REGISTRATION.create)(
+            launch,
+            directory.path().join("runtime"),
+            forge_provider_api::registration::ProviderAllocation::Dedicated,
+        )
+        .unwrap()
+        .adapter;
         let query = QueryContext::Workspace(WorkspaceContext {
             workspace: directory.path().to_str().unwrap().into(),
         });

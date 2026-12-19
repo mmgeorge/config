@@ -73,7 +73,17 @@ async fn usage_and_context_inspection_leave_the_live_prompt_alone() -> Result<()
     let mut test = Test::new().await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let owner = Some(test.session.as_str());
-    let before = test.client.rpc(owner, GetInput {}).await?;
+    // The provider can enter the hold before the owner publishes its acceptance receipt.
+    let before =
+        loop {
+            let input = test.client.rpc(owner, GetInput {}).await?;
+            if input.messages.iter().any(|message| {
+                message.id == "running" && message.delivery() == InputDelivery::Accepted
+            }) {
+                break input;
+            }
+            tokio::task::yield_now().await;
+        };
     let report = test
         .client
         .rpc(owner, forge_harness::protocol::history::InspectContext {})

@@ -678,15 +678,25 @@ impl HostRouter {
     ) -> Result<()> {
         let target = document.clone();
         let delivery = sink.clone();
-        self.host.status.watch_worktree(document, move |failure| {
-            let sink = delivery.clone();
-            let document = target.0.clone();
-            async move {
-                let Ok(event) = DocumentEvent::new(document, DocumentEventName::StatusChanged,
-                    reply::Resync { diagnostic: failure.into_iter().collect() }) else { return false };
-                sink.send_wait(Message::DocumentEvent(event)).await.is_ok()
-            }
-        }).await?;
+        self.host
+            .status
+            .watch_worktree(document, move |failure| {
+                let sink = delivery.clone();
+                let document = target.0.clone();
+                async move {
+                    let Ok(event) = DocumentEvent::new(
+                        document,
+                        DocumentEventName::StatusChanged,
+                        reply::Resync {
+                            diagnostic: failure.into_iter().collect(),
+                        },
+                    ) else {
+                        return false;
+                    };
+                    sink.send_wait(Message::DocumentEvent(event)).await.is_ok()
+                }
+            })
+            .await?;
         Ok(())
     }
 
@@ -819,7 +829,9 @@ impl HostRouter {
                     )?,
                     StatusContextRequest::BranchDelete(delete) => Response::success(
                         request.id,
-                        delete.run(&self.host.repositories, &self.host.writes.writer).await?,
+                        delete
+                            .run(&self.host.repositories, &self.host.writes.writer)
+                            .await?,
                     )?,
                     StatusContextRequest::WorktreeRemove(remove) => Response::success(
                         request.id,
@@ -888,9 +900,16 @@ impl HostRouter {
             RoutedMethod::RepositorySourceDocument => {
                 let params: SourceRequest = request.take_params()?;
                 let response = match params {
-                    SourceRequest::BeforeAfter { document, directory, hide_rename_references } => Response::success(
+                    SourceRequest::BeforeAfter {
+                        document,
+                        directory,
+                        hide_rename_references,
+                    } => Response::success(
                         request.id,
-                        self.host.sources.open_before_after(document, directory, hide_rename_references).await?,
+                        self.host
+                            .sources
+                            .open_before_after(document, directory, hide_rename_references)
+                            .await?,
                     )?,
                     SourceRequest::Open {
                         document,
@@ -1027,20 +1046,21 @@ impl HostRouter {
                                 )
                             })
                             .transpose()?;
-                        let snapshot = self.host
-                                .status
-                                .open_comparison(
-                                    document,
-                                    workspace,
-                                    forge_git::revision::comparison::ComparisonRequest {
-                                        reference,
-                                        head: None,
-                                        worktree,
-                                        path,
-                                    },
-                                    diff_view.unwrap_or_default(),
-                                )
-                                .await?;
+                        let snapshot = self
+                            .host
+                            .status
+                            .open_comparison(
+                                document,
+                                workspace,
+                                forge_git::revision::comparison::ComparisonRequest {
+                                    reference,
+                                    head: None,
+                                    worktree,
+                                    path,
+                                },
+                                diff_view.unwrap_or_default(),
+                            )
+                            .await?;
                         if worktree {
                             self.watch_status(&snapshot.document, sink).await?;
                         }
@@ -1645,15 +1665,45 @@ impl HostRouter {
                     request.params.is_object(),
                     "session.initialize requires an object"
                 );
+                let attachment = request
+                    .params
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("attachment"));
+                let use_saved_provider = request
+                    .params
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("use_saved_provider"))
+                    .map(serde_json::from_value::<bool>)
+                    .transpose()?
+                    .unwrap_or(false);
                 let InitializeSession {
                     services_only,
-                    initialize,
+                    mut initialize,
                 } = request.take_params()?;
-                let reopening = initialize.session_id.is_some();
+                if use_saved_provider
+                    && initialize.session_id.is_none()
+                    && let Some(saved) = self
+                        .host
+                        .harness
+                        .sessions
+                        .provider_preference(std::path::Path::new(&initialize.data_root), None)?
+                    && let Some(launch) = initialize
+                        .provider_launch_by_provider
+                        .iter()
+                        .find(|(id, _)| id.as_str() == saved)
+                        .map(|(_, launch)| launch.clone())
+                {
+                    initialize.provider = launch;
+                }
                 let response = if services_only {
                     self.host
                         .harness
                         .initialize_services(request.id, initialize)
+                        .await?
+                } else if attachment.is_some() {
+                    self.host
+                        .harness
+                        .open_interactive_session(request.id, initialize)
                         .await?
                 } else {
                     self.host
@@ -1676,9 +1726,16 @@ impl HostRouter {
                         .decode_result::<OpenedSession>()?
                         .map(|snapshot| snapshot.session.id)
                 };
+                if let (Some(id), Some(attachment)) = (&opened_session, attachment.as_ref()) {
+                    self.host
+                        .harness
+                        .sessions
+                        .attach_initial(id, response, attachment, sink)
+                        .await?;
+                    return Ok(());
+                }
                 sink.send_response(response).await?;
-                if !reopening
-                    && let Some(session_id) = opened_session
+                if let Some(session_id) = opened_session
                     && let Err(error) = self
                         .host
                         .harness
@@ -1789,6 +1846,13 @@ impl HostRouter {
 }
 
 impl HostRouter {
+    pub(crate) fn provider_registry(&self) -> Result<serde_json::Value> {
+        let providers = self.host.harness.sessions.providers;
+        Ok(
+            serde_json::json!({"default_provider":providers.default_id(),"providers":providers.descriptors()}),
+        )
+    }
+
     /// Validate the handshake and configure host-scoped services before admitting requests.
     pub(crate) fn configure(&self, mut initialize: HostInitialize) -> Result<HostInitialize> {
         ensure!(
@@ -1828,6 +1892,9 @@ impl HostRouter {
         let StatusSubscription::Idle { delivery_timing } = &mut *subscription else {
             crate::error::bail!("Status subscription already started");
         };
+        if let Some(level) = initialize.log_level {
+            let _ = self.host.harness.sessions.default_log_level.set(level);
+        }
         if let Some(command) = initialize.math_converter.take() {
             self.host.markdown_math.configure(command)?;
         }

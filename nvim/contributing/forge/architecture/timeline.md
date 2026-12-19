@@ -10,9 +10,15 @@ Streaming text updates the active fragment under a stable identity. A change in 
 
 ### Saved timeline hydration
 
-At settlement, Harness commits the exchange summary with the closing record. The summary carries ordering, displayed measurements and references to folded content. Reopening a session reads the ordered local summaries, notices and any active exchange. This lets the reader scan past work without replaying the event log.
+Admission reserves one summary per exchange in the same transaction. Settlement fills the summary and moves the selected final response to that row under its original body address. The exchange owns ordering, opening text and closure. A detached exchange without a committed result shows its opening and an interruption label, or a cancellation label if it recorded Stop.
 
-Opening a fold loads its direct children from the owning records. Nested sections and long outputs load independently. Saved measurements stay fixed. A failed exchange can still have a valid workspace comparison because the failure and checkpoint records describe separate outcomes.
+The root history reader captures three queries in one SQLite snapshot. It reads exchanges with their summaries and text previews, notice headers for the visible exchanges and session, and standalone compactions. Forked histories resolve their pinned ancestry first. The renderer formats the captured rows after that snapshot ends.
+
+The first page uses the transcript window height. The reader merges the three streams by time, entry kind and identity, keeping attached headings with their exchange. Scrolling toward the beginning or asking for the previous prompt beyond the first loaded block requests an older page. The host prepends that page through the same document revision sequence as live updates. The editor can then locate the original block and continue navigation without replacing the user's current selection.
+
+An exchange summary carries the totals for its Questions and Agents folds. Opening a fold loads its direct records. Nested sections and long outputs load independently. A question answered in a later exchange updates the original Questions count and the later opening. A failed exchange can still have a workspace comparison because the failure and checkpoints describe separate outcomes.
+
+An open source can supply a warm fork with a committed, collapsed prefix at the same width and heading preferences. The fork shares immutable text pages and gets its own navigation, folds and body paging. A missing prefix, expanded detail or changed render profile selects the indexed history reader.
 
 ## Exchange content
 
@@ -20,7 +26,7 @@ An exchange groups an opening request, steering messages, reasoning, tools, chil
 
 [Native child observations](child-agents.md#execution-and-observation) use a binding-scoped identity. The broker filters full private reasoning before display and retains the last committed child state when a mismatched event arrives. A missing turn link or lost provider connection can leave partial detail. Neither condition implies success.
 
-The [history writer](../../../rust/forge/crates/forge-harness/src/storage/history_observed.rs) updates an exchange notice with child detail at lifecycle and completion boundaries. This lets the saved reader show captured content after the provider exits. Reopening a record cannot resume an assignment or prove that a previously active child is still running. Existing managed transcripts remain readable through their original records.
+The [history writer](../../../rust/forge/crates/forge-harness/src/storage/history_observed.rs) commits native children under the delegating exchange and their observed turns and items under the child's ID. The parent summary retains compact child measurements for the Agents heading. The Agents fold opens captured child activity after the provider exits. Previously active children appear incomplete if the provider stopped reporting before a result.
 
 The transcript keeps interim replies in the Thought fold and places the confirmed final reply outside it. Interrupted assistant messages remain in history but do not appear as completed answers. A suggestion preview uses the captured source and edit coordinates, so a later worktree change cannot silently change the proposal.
 

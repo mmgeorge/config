@@ -227,12 +227,16 @@ async fn edits_without_a_git_baseline_remain_incomplete_after_reopen() -> Result
     let state = test.state.clone();
     let session = test.session.clone();
     let path = state.path().join("notes.txt");
-    test.client.rpc(
-        Some(&session),
-        ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
-    ).await?;
+    test.client
+        .rpc(
+            Some(&session),
+            ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
+        )
+        .await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
-    test.provider().turn([write_file(&path, "updated\n"), response("Done")]).await?;
+    test.provider()
+        .turn([write_file(&path, "updated\n"), response("Done")])
+        .await?;
     let submission = test.submit("Create notes").await?;
     test.settled(&submission).await?;
     test.wait_idle().await?;
@@ -265,25 +269,32 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
 
     let root = forge_test_support::git_repository();
     std::fs::create_dir_all(root.path().join(".git/info"))?;
-    std::fs::write(root.path().join(".git/info/exclude"), "/data/\n/.forge.json\n")?;
+    std::fs::write(
+        root.path().join(".git/info/exclude"),
+        "/data/\n/.forge.json\n",
+    )?;
     let path = root.path().join("notes.txt");
     std::fs::write(&path, "original\n")?;
     forge_git::test_support::stage_and_commit(root.path(), &["notes.txt"], "Original");
     let state = TestState::from(root);
     let mut test = Test::new().state(state.clone()).await?;
-    test.client.rpc(
-        Some(&test.session),
-        ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
-    ).await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
+        )
+        .await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
-    test.provider().turn([
-        commentary("Editing notes"),
-        write_file(&path, "intermediate\nsecond line\n"),
-        barrier("first-edit"),
-        write_file(&path, "reported\n"),
-        barrier("last-edit"),
-        response("Finished"),
-    ]).await?;
+    test.provider()
+        .turn([
+            commentary("Editing notes"),
+            write_file(&path, "intermediate\nsecond line\n"),
+            barrier("first-edit"),
+            write_file(&path, "reported\n"),
+            barrier("last-edit"),
+            response("Finished"),
+        ])
+        .await?;
     let submission = test.submit("Update notes").await?;
     for (barrier, totals) in [
         ("first-edit", "Edits · 1 file +2 -1"),
@@ -293,9 +304,18 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
         loop {
             let visible = text(&transcript.snapshot().await?);
             if let Some(position) = visible.find(totals) {
-                assert!(position < visible.find("Editing notes").context("missing latest commentary")?, "{visible}");
+                assert!(
+                    position
+                        < visible
+                            .find("Editing notes")
+                            .context("missing latest commentary")?,
+                    "{visible}"
+                );
                 assert!(!visible.contains("Checkpoint ·"), "{visible}");
-                let heading = visible.lines().find(|line| line.contains("Thinking")).context("missing thinking heading")?;
+                let heading = visible
+                    .lines()
+                    .find(|line| line.contains("Thinking"))
+                    .context("missing thinking heading")?;
                 assert!(!heading.contains("file"), "{visible}");
                 break;
             }
@@ -308,7 +328,11 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
     }
     test.settled(&submission).await?;
     test.wait_idle().await?;
-    let checkpoint = if external_write { "Checkpoint · 1 file +1 -1" } else { "Checkpoint · matches edits" };
+    let checkpoint = if external_write {
+        "Checkpoint · 1 file +1 -1"
+    } else {
+        "Checkpoint · matches edits"
+    };
     let settled = text(&transcript.snapshot().await?);
     assert!(settled.contains(checkpoint), "{settled}");
     let session = test.session.clone();
@@ -318,13 +342,23 @@ async fn verify_edit_results(external_write: bool) -> Result<()> {
     let transcript = Transcript::open(&resumed, Default::default()).await?;
     let frame = transcript.snapshot().await?;
     let saved = text(&frame);
-    assert!(saved.contains("Edits · 1 file +1 -1") && saved.contains(checkpoint), "{saved}");
+    assert!(
+        saved.contains("Edits · 1 file +1 -1") && saved.contains(checkpoint),
+        "{saved}"
+    );
     assert!(!saved.contains("notes.txt"), "{saved}");
-    transcript.expand(&frame, 1, |node| node.id.0.ends_with(":results:edits")).await?;
+    transcript
+        .expand(&frame, 1, |node| node.id.0.ends_with(":results:edits"))
+        .await?;
     let frame = transcript.snapshot().await?;
     let expanded = text(&frame);
-    assert!(expanded.contains("notes.txt") && expanded.contains(checkpoint), "{expanded}");
-    transcript.expand(&frame, 2, |node| node.id.0.ends_with(":results:changes")).await?;
+    assert!(
+        expanded.contains("notes.txt") && expanded.contains(checkpoint),
+        "{expanded}"
+    );
+    transcript
+        .expand(&frame, 2, |node| node.id.0.ends_with(":results:changes"))
+        .await?;
     let both = text(&transcript.snapshot().await?);
     assert!(both.matches("notes.txt").count() >= 2, "{both}");
     resumed.shutdown().await
@@ -335,64 +369,43 @@ async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> 
     use forge_harness::agent::{ObservedAgentAvailability, ObservedAgentState};
 
     let mut test = Test::new().await?;
-    test.provider().turn([TestPromptStep::NativeSubagent {
-        name: "indexer".into(),
-        text: "Recorded the last shelf.".into(),
-        finishes_after_cancel: true,
-    }]).await?;
+    test.provider()
+        .turn([TestPromptStep::NativeSubagent {
+            name: "indexer".into(),
+            text: "Recorded the last shelf.".into(),
+            finishes_after_cancel: true,
+        }])
+        .await?;
     let submission = test.submit("Locate the missing volume").await?;
     loop {
         let state = test.client.state(&test.session).await?;
-        if state.observed_agents.iter().any(|child| !child.exchanges().is_empty()) {
+        if state
+            .observed_agents
+            .iter()
+            .any(|child| !child.exchanges().is_empty())
+        {
             break;
         }
         tokio::task::yield_now().await;
     }
     test.client.cancel_turn(&test.session).await?;
-    assert_eq!(test.settled(&submission).await?.state(), ExchangeState::Cancelled);
+    assert_eq!(
+        test.settled(&submission).await?.state(),
+        ExchangeState::Cancelled
+    );
     let state = test.client.state(&test.session).await?;
     for child in &state.observed_agents {
-        assert!(child.availability() == ObservedAgentAvailability::Unavailable
-            || matches!(child.state(), ObservedAgentState::Finished(_)));
+        assert!(
+            child.availability() == ObservedAgentAvailability::Unavailable
+                || matches!(child.state(), ObservedAgentState::Finished(_))
+        );
     }
     test.shutdown().await
 }
 
-/// An archived assignment stays navigable without a live managed runtime.
 #[tokio::test]
-async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
-    let mut original = Test::new().await?;
-    let parent = original.chat("Review the orchard").await?;
-    let state = original.state.clone();
-    let session = original.session.clone();
-    original.shutdown().await?;
-    let child = forge_test::storage::seed_archived_child(&state.path().join("data"), &session)?;
-    let mut test = Test::new().state(state).resume(session).await?;
-    test.client
-        .rpc(Some(&test.session), forge_harness::protocol::history::ListExchanges {})
-        .await?;
-    let transcript = Transcript::open(&test, Default::default()).await?;
-    let agents = format!("{}:agents", parent.id);
-    let collapsed = transcript.snapshot().await?;
-    let heading = collapsed.block.iter().filter_map(|block| block.metadata.node.as_ref())
-        .find(|node| node.id.0 == agents)
-        .context("missing saved agent heading")?;
-    assert_eq!(heading.display, NodeDisplay::Heading);
-    assert_eq!(heading.loaded_rows, 0);
-    assert!(text(&collapsed).contains("Agents · 1/1 completed"));
-    transcript.expand(&collapsed, 1, |node| node.id.0 == agents).await?;
-    let main = transcript.snapshot().await?;
-    let action = transcript.activate(&main, &format!("{agents}:{child}"), 1).await?;
-    let prompt = format!("{child}:prompt");
-    let shows_child = |frame: &BufferSnapshot| frame.block.iter().any(|block| block.id.0 == prompt);
-    assert!(!shows_child(&main));
-    assert!(shows_child(&transcript.follow_child(action, 2).await?));
-    assert!(!shows_child(&transcript.select_main(3).await?));
-    test.shutdown().await
-}
-
-#[tokio::test]
-async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_distinct() -> Result<()> {
+async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_distinct() -> Result<()>
+{
     let mut test = Test::new().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let survey = |answer: &str| TestPromptStep::NativeSubagent {
@@ -400,21 +413,31 @@ async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_dis
         text: answer.into(),
         finishes_after_cancel: false,
     };
-    test.provider().turn([
-        survey("North trail clear."),
-        survey("South trail closed."),
-        response("Survey complete."),
-    ]).await?;
+    test.provider()
+        .turn([
+            survey("North trail clear."),
+            survey("South trail closed."),
+            response("Survey complete."),
+        ])
+        .await?;
     let exchange = test.chat("Survey both trails").await?;
     let group = format!("{}:agents", exchange.id);
     let frame = transcript.snapshot().await?;
     let visible = text(&frame);
-    assert_eq!(visible.matches("Agents · 2/2 completed").count(), 1, "{visible}");
+    assert_eq!(
+        visible.matches("Agents · 2/2 completed").count(),
+        1,
+        "{visible}"
+    );
     assert!(!visible.contains("North trail clear."));
-    transcript.expand(&frame, 1, |node| node.id.0 == group).await?;
+    transcript
+        .expand(&frame, 1, |node| node.id.0 == group)
+        .await?;
     let expanded = transcript.snapshot().await?;
-    let prefix = format!("{group}:native-agent:");
-    let rows = expanded.block.iter()
+    let prefix = format!("{group}:");
+    let rows = expanded
+        .block
+        .iter()
         .filter(|block| block.id.0.starts_with(&prefix))
         .collect::<Vec<_>>();
     assert_eq!(rows.len(), 2);
@@ -429,17 +452,18 @@ async fn native_child_summary_counts_siblings_once_and_keeps_duplicate_names_dis
 async fn native_child_detail_survives_reopen_without_a_managed_assignment() -> Result<()> {
     let state = forge_test::TestState::new()?;
     let mut test = Test::new().state(state.clone()).await?;
-    test.provider().turn([
-        TestPromptStep::NativeSubagent {
-            name: "catalog".into(),
-            text: "Located the blue atlas.".into(),
-            finishes_after_cancel: false,
-        },
-        response("Catalog review complete."),
-    ]).await?;
+    test.provider()
+        .turn([
+            TestPromptStep::NativeSubagent {
+                name: "catalog".into(),
+                text: "Located the blue atlas.".into(),
+                finishes_after_cancel: false,
+            },
+            response("Catalog review complete."),
+        ])
+        .await?;
     let exchange = test.chat("Inspect the shelves").await?;
     assert_eq!(exchange.state(), ExchangeState::Complete);
-    assert!(test.store.list_agent_task(&test.session)?.is_empty());
     let session = test.session.clone();
     test.shutdown().await?;
     let resumed = Test::new().state(state).resume(session).await?;
@@ -447,43 +471,51 @@ async fn native_child_detail_survives_reopen_without_a_managed_assignment() -> R
     let frame = transcript.snapshot().await?;
     assert!(text(&frame).contains("Catalog review complete."));
     assert!(!text(&frame).contains("Located the blue atlas."));
-    assert!(text(&frame).contains("Agent catalog · atlas high · completed"));
     assert!(text(&frame).contains("Agents · 1/1 completed"));
-    let heading = frame.block.iter().find(|block| block.id.0.starts_with("notice:"))
-        .context("native child row missing")?;
-    let action = transcript.activate(&frame, &heading.id.0, 1).await?;
-    let selected = text(&transcript.follow_child(action, 2).await?);
-    assert!(selected.contains("Located the blue atlas."), "{selected}");
-    assert!(!selected.contains("Catalog review complete."), "{selected}");
-    let restored = transcript.select_main(3).await?;
-    assert!(text(&restored).contains("Catalog review complete."));
-    transcript.expand(&restored, 4, |node| node.id.0.starts_with("notice:")).await?;
-    let detail = text(&transcript.snapshot().await?);
-    assert_eq!(detail.matches("Located the blue atlas.").count(), 1, "{detail}");
-    assert!(detail.contains("Read README.md"), "{detail}");
     let group = format!("{}:agents", exchange.id);
     let frame = transcript.snapshot().await?;
-    transcript.expand(&frame, 5, |node| node.id.0 == group).await?;
+    transcript
+        .expand(&frame, 1, |node| node.id.0 == group)
+        .await?;
     let expanded = transcript.snapshot().await?;
-    let row = expanded.block.iter()
-        .find(|block| block.id.0.starts_with(&format!("{group}:native-agent:")))
+    let row = expanded
+        .block
+        .iter()
+        .find(|block| block.id.0.starts_with(&format!("{group}:")))
         .context("missing linked child in the saved summary")?;
     assert!(row.text.rows().any(|line| line.contains("atlas high")));
     let action = transcript.activate(&expanded, &row.id.0, 2).await?;
-    let selected = text(&transcript.follow_child(action, 6).await?);
+    let child = transcript.follow_child(action, 3).await?;
+    assert!(text(&child).contains("1/1 tools"));
+    for (sequence, kind) in [
+        (4, NodeKind::Exchange),
+        (5, NodeKind::Thought),
+        (6, NodeKind::ToolGroup),
+    ] {
+        let frame = transcript.snapshot().await?;
+        if frame
+            .block
+            .iter()
+            .filter_map(|block| block.metadata.node.as_ref())
+            .any(|node| node.kind == kind)
+        {
+            transcript
+                .expand(&frame, sequence, |node| node.kind == kind)
+                .await?;
+        }
+    }
+    let selected = text(&transcript.snapshot().await?);
+    assert!(selected.contains("Read README.md"), "{selected}");
+    assert!(!selected.contains("Catalog review complete."));
+    assert!(text(&transcript.select_main(7).await?).contains("Catalog review complete."));
     assert!(selected.contains("Located the blue atlas."), "{selected}");
     resumed.shutdown().await
 }
 
 #[tokio::test]
 async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
-    use forge_harness::protocol::{input::GetState, session::ForkSession};
-    use forge_harness::session::ProviderForkState;
+    use forge_harness::protocol::{input::AgentHistory, session::ForkSession};
 
-    #[derive(serde::Deserialize)]
-    struct Snapshot {
-        agent: Picker,
-    }
     #[derive(serde::Deserialize)]
     struct Picker {
         observed: Vec<Destination>,
@@ -496,46 +528,70 @@ async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
 
     let state = forge_test::TestState::new()?;
     let mut test = Test::new().state(state.clone()).await?;
-    let survey = |name: &str| [
-        TestPromptStep::NativeSubagent {
-            name: name.into(),
-            text: format!("Counted {name}."),
-            finishes_after_cancel: false,
-        },
-        response("Survey finished."),
-    ];
+    let survey = |name: &str| {
+        [
+            TestPromptStep::NativeSubagent {
+                name: name.into(),
+                text: format!("Counted {name}."),
+                finishes_after_cancel: false,
+            },
+            response("Survey finished."),
+        ]
+    };
     test.provider().turn(survey("herons")).await?;
     let first = test.chat("Survey the marsh").await?;
     test.wait_idle().await?;
-    let fork = test.client.rpc(Some(&test.session), ForkSession {
-        session_id: Some(test.session.clone()),
-        ..ForkSession::default()
-    }).await?.snapshot.session.id;
-    loop {
-        match test.store.load_session(&fork)?.context("missing branch")?.provider_fork_state {
-            ProviderForkState::Ready => break,
-            ProviderForkState::Preparing { .. } => tokio::task::yield_now().await,
-            other => forge_harness::bail!("failed to fork: {other:?}"),
-        }
-    }
+    let fork = test
+        .client
+        .rpc(
+            Some(&test.session),
+            ForkSession {
+                session_id: Some(test.session.clone()),
+                ..ForkSession::default()
+            },
+        )
+        .await?
+        .snapshot
+        .session
+        .id;
+    assert!(
+        test.store
+            .load_session(&fork)?
+            .context("missing branch")?
+            .provider_session_id
+            .is_some()
+    );
     test.provider().turn(survey("cranes")).await?;
     test.chat("Survey the lake").await?;
     test.shutdown().await?;
 
     let mut resumed = Test::new().state(state).resume(fork).await?;
-    let snapshot = resumed.client.rpc_response(Some(&resumed.session), GetState {}).await?
-        .decode_result::<Snapshot>()?.context("missing picker snapshot")?;
-    assert_eq!(snapshot.agent.observed.len(), 1);
-    assert_eq!(snapshot.agent.observed[0].parent_exchange, first.id);
-    assert_eq!(snapshot.agent.observed[0].state, "completed");
+    let snapshot = resumed
+        .client
+        .rpc_response(Some(&resumed.session), AgentHistory {})
+        .await?
+        .decode_result::<Picker>()?
+        .context("missing picker snapshot")?;
+    assert_eq!(snapshot.observed.len(), 1);
+    assert_eq!(snapshot.observed[0].parent_exchange, first.id);
+    assert_eq!(snapshot.observed[0].state, "completed");
     let transcript = Transcript::open(&resumed, Default::default()).await?;
     let frame = transcript.snapshot().await?;
-    let heading = frame.block.iter().find(|block| {
-        block.id.0.starts_with("notice:") && block.text.rows().any(|row| row.contains("herons"))
-    })
+    let group = format!("{}:agents", first.id);
+    transcript
+        .expand(&frame, 1, |node| node.id.0 == group)
+        .await?;
+    let frame = transcript.snapshot().await?;
+    let heading = frame
+        .block
+        .iter()
+        .find(|block| {
+            block.id.0.starts_with(&format!("{group}:"))
+                && block.text.rows().any(|row| row.contains("herons"))
+        })
         .context("missing inherited child")?;
-    let action = transcript.activate(&frame, &heading.id.0, 1).await?;
-    let selected = text(&transcript.follow_child(action, 2).await?);
+    let action = transcript.activate(&frame, &heading.id.0, 2).await?;
+    let selected = text(&transcript.follow_child(action, 3).await?);
     assert!(selected.contains("Counted herons."), "{selected}");
     assert!(!selected.contains("Counted cranes."), "{selected}");
     resumed.shutdown().await
@@ -557,8 +613,13 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         if text(&frame).contains("Another progress update") {
             let state = test.client.state(&test.session).await?;
             if state.observed_agents.iter().any(|child| {
-                matches!(child.state(), forge_harness::agent::ObservedAgentState::Finished(_))
-                    && child.exchanges().iter().any(|exchange| exchange.is_finished())
+                matches!(
+                    child.state(),
+                    forge_harness::agent::ObservedAgentState::Finished(_)
+                ) && child
+                    .exchanges()
+                    .iter()
+                    .any(|exchange| exchange.is_finished())
             }) {
                 break (frame, state);
             }
@@ -592,7 +653,7 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         .await?;
     let expanded = transcript.snapshot().await?;
     let visible = text(&expanded);
-    assert!(visible.contains("Agent search · atlas high · completed"), "{visible}");
+    assert!(visible.contains("Agents · 1/1 completed"), "{visible}");
     assert_no_private_thought(&expanded);
     test.client
         .release(&test.session, "after-live-thought")
@@ -611,9 +672,12 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         })
         .await?;
     assert_saved_thought(&transcript, 4).await?;
-    assert!(test.store.list_agent_task(&test.session)?.is_empty());
-    assert!(test.store.list_exchange(&test.session)?.iter()
-        .all(|exchange| exchange.opening != ExchangeOpening::NativeAgent));
+    assert!(
+        test.store
+            .list_exchange(&test.session)?
+            .iter()
+            .all(|exchange| exchange.opening != ExchangeOpening::NativeAgent)
+    );
     test.shutdown().await
 }
 

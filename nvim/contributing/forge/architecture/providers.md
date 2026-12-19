@@ -8,11 +8,15 @@ The [registry](../../../rust/forge/crates/forge-providers/src/registry.rs) suppl
 
 The adapter owns native requests and interprets their replies. The shared turn runner collects the worker and its resources before publishing a terminal result. The scripted mock uses the same contract in process.
 
+The host acquires native instances through one registry for interactive sessions, Background, utility work and workspace discovery. An adapter that supports independent termination can share an instance across compatible launches. Forge matches provider identity, launch arguments, state root and workspace. Each conversation owns a separate binding and event reader. Closing a binding drains that binding's callbacks. Host shutdown collects shared instances after the conversation owners finish.
+
 ### Capability reports
 
 The [capability manifest](../../../rust/forge/crates/forge-provider-api/src/capability.rs) distinguishes the registration baseline from a report for one binding. The adapter describes the transport, support, restrictions, implementation method and timing of changes. A reported method can explain why file discovery or event correlation has different limits from a direct native query.
 
 The [menu projection](../../../rust/forge/crates/forge-harness/src/provider/capability_menu.rs) combines the provider report with Forge-owned workflows and their effective settings. The read-only Capabilities tab and the standalone picker share that projection. A registration report does not establish which operations a particular session negotiated. Support for an operation also leaves per-role restrictions and user settings in force.
+
+The report lists multiplexing, independent termination and live fork adoption individually. The four native adapters use dedicated allocation. A live fork can transfer its target binding and reader with the copied history. The native history-only path releases its temporary writer before the child resumes. Codex V2 fork restores dynamic tools from history and provides no override for the target's tool list.
 
 ## Transport ownership
 

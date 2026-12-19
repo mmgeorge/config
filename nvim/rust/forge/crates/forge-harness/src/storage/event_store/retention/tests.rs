@@ -3,26 +3,24 @@ use rusqlite::{Connection, params};
 
 use super::{graph::retained_history, prune_history};
 use crate::storage::SqliteStore;
+use crate::storage::event_store::notice::{
+    self, NoticeKind, NoticeOwner, NoticeRowWrite, PlanNotice,
+};
 use forge_harness_storage::retention::sweep;
 use forge_harness_storage::session::metadata::tombstones;
-use crate::{
-    provider::ProviderInput,
-    storage::event_store::{
-        notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite, PlanNotice},
-        pending_messages::{self, PendingMessage},
-    },
-};
 
 #[test]
 fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = crate::storage::SqliteStore::open(root.path())?;
     session(&store.connection, "source", None)?;
-    store.connection.execute(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id, opening_text_end_byte, opening_text)
-         VALUES (1, 'source', 1, 0, 0, 'opening', 3, 'abc')",
-        [],
-    )?;
+    store.connection.execute_batch(
+        "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id, opening_text_end_byte, opening_text, workspace_path)
+             VALUES (1, 'source', 1, 0, 0, 'opening', 3, 'abc', '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1);
+             RELEASE fixture_exchange;",
+        )?;
     let transaction = store.connection.transaction()?;
     transaction.execute_batch(
         "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
@@ -30,34 +28,29 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     )?;
     session(&transaction, "child", Some(("source", Some(1))))?;
     session(&transaction, "grandchild", Some(("child", None)))?;
-    for (id, recipient) in [("dead-message", "source"), ("live-message", "grandchild")] {
-        let input = PendingMessage::prepare(
-            id.into(),
-            recipient.into(),
-            &ProviderInput::from_user_text(id),
-        )?;
-        pending_messages::enqueue(&transaction, &input)?;
-    }
     transaction.commit()?;
     store.mark_event_session_deleted("source", 4)?;
     store.mark_event_session_deleted("child", 5)?;
-    sweep_candidates(&mut store, [("source".into(), || {
-        forge_harness_storage::bail!("reachable source must keep its files")
-    })])?;
+    sweep_candidates(
+        &mut store,
+        [("source".into(), || {
+            forge_harness_storage::bail!("reachable source must keep its files")
+        })],
+    )?;
     let transaction = store.connection.transaction()?;
     let retained = retained_history(&transaction, &["source".into()].into())?;
     assert!(retained.exchanges.contains(&1));
-    let pending: String =
-        transaction.query_row("SELECT id FROM pending_messages", [], |row| row.get(0))?;
-    assert_eq!(pending, "live-message");
     transaction.commit()?;
 
     store.mark_event_session_deleted("grandchild", 6)?;
     assert!(
-        sweep_candidates(&mut store, [("grandchild".into(), || {
+        sweep_candidates(
+            &mut store,
+            [("grandchild".into(), || {
                 forge_harness_storage::bail!("interrupted file cleanup")
-            })])
-            .is_err()
+            })]
+        )
+        .is_err()
     );
     drop(store);
 
@@ -68,7 +61,8 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     );
     sweep_candidates(&mut reopened, [("grandchild".into(), || Ok(()))])?;
     assert_eq!(tombstones(&reopened.connection)?, ["child", "source"]);
-    sweep_candidates(&mut reopened,
+    sweep_candidates(
+        &mut reopened,
         ["child", "source"]
             .into_iter()
             .map(|id| (id.to_owned(), || Ok(()))),
@@ -216,8 +210,8 @@ fn session(connection: &Connection, id: &str, fork: Option<(&str, Option<i64>)>)
     )?;
     if let Some((_, turn_id)) = fork {
         connection.execute(
-            "INSERT INTO fork (session_id, state, source_turn_id) VALUES (?1, ?2, ?3)",
-            params![id, if turn_id.is_some() { 1 } else { 5 }, turn_id],
+            "UPDATE session SET source_turn_id = ?2 WHERE id = ?1",
+            params![id, turn_id],
         )?;
     }
     Ok(())

@@ -12,6 +12,16 @@ local function presentation_value(value)
   return projected
 end
 
+---Normalize session fields without copying the bundled native document and input.
+local function session_value(result)
+  assert(type(result) == "table", "Harness snapshot is missing")
+  local projected = {}
+  for key, field in pairs(result) do
+    if key ~= "attachment" then projected[key] = presentation_value(field) end
+  end
+  return projected
+end
+
 ---Retain the receipt for a page the transport delivered, even when its state snapshot is stale.
 ---@param state table
 ---@param result table
@@ -29,7 +39,7 @@ end
 ---@param state table
 ---@param result table
 function HarnessSnapshot.apply(state, result)
-  result = assert(presentation_value(result), "Harness snapshot is missing")
+  result = session_value(result)
   assert(type(result) == "table" and type(result.session) == "table" and type(result.session.id) == "string" and result.session.id ~= "",
     "Harness snapshot is missing its session identity")
   HarnessSnapshot.receive_publication(state, result)

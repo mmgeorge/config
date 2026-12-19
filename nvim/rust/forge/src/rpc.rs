@@ -13,6 +13,8 @@ use std::path::PathBuf;
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostInitialize {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<forge_trace::LogLevel>,
     pub protocol_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub math_converter: Option<Vec<String>>,
@@ -45,6 +47,7 @@ impl RpcRequest for HostInitialize {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Initialized {
+    pub provider_registry: serde_json::Value,
     pub protocol_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_config_cache: Option<CacheStatus>,

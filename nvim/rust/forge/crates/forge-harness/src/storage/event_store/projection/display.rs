@@ -7,10 +7,8 @@ use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
 use forge_buffer::width::WidthProfile;
-use forge_harness_storage::projection::exchange::{self as records, Opening, SavedAgentResult};
+use forge_harness_storage::projection::exchange::{self as records, Opening};
 use forge_provider_api::usage::TokenUsage;
-use forge_transcript::agent::{AgentModel, AgentResult};
-pub(super) use records::saved_agents;
 use rusqlite::Connection;
 
 use crate::buffer::identity::DisplayRegistry;
@@ -45,7 +43,6 @@ use super::{
 
 pub(super) mod activity_render;
 pub(crate) use activity_render::render_resident_compaction;
-mod open;
 mod question_render;
 
 struct TextRange<'stream> {
@@ -91,6 +88,7 @@ impl TextRead<'_> {
 #[derive(Debug)]
 pub(in crate::storage::event_store) struct SavedExchange {
     session_id: String,
+    recorded_close: bool,
     opened_at_ms: i64,
     opening: Opening,
     opening_stream_id: Option<String>,
@@ -99,7 +97,6 @@ pub(in crate::storage::event_store) struct SavedExchange {
     failure: Option<String>,
     summary: DisplaySummary,
     notices: Vec<Notice>,
-    questions: Vec<SavedQuestion>,
 }
 
 #[derive(Debug)]
@@ -130,8 +127,6 @@ struct ExpandedSections {
     thought: Option<Vec<ProjectedEntry>>,
     checks: Option<ProjectedEntry>,
     agents: Option<ProjectedEntry>,
-    agents_expanded: bool,
-    observed_heading: Option<String>,
     questions: Option<Vec<ProjectedEntry>>,
     notice_patches: HashMap<i64, Vec<ProjectedEntry>>,
 }
@@ -155,9 +150,8 @@ pub(super) struct DisplayView<'viewer> {
     pub(super) heading_display: HeadingDisplay,
 }
 
-struct OrderedThoughtRow<'question> {
+struct OrderedThoughtRow {
     position: DisplayOrder,
-    question_id: Option<&'question str>,
     after_tool: bool,
     kind: ThoughtRowKind,
     rows: Vec<ProjectedEntry>,
@@ -175,15 +169,45 @@ enum ThoughtRowKind {
 }
 
 impl SavedExchange {
-    fn closed_record(record: records::ClosedExchange) -> Self {
-        let mut exchange = Self::from_opening(record.opening, DisplaySummary::Closed(record.summary));
-        exchange.has_plan_edits = record.has_plan_edits;
+    fn from_record(record: records::TimelineExchange) -> Self {
+        let mut has_plan_edits = false;
+        let summary = match record.summary {
+            Some(summary) => {
+                has_plan_edits = summary.has_plan_edits;
+                DisplaySummary::Closed(summary)
+            }
+            None => DisplaySummary::Detached(Box::new(DetachedExchangeSummary {
+                exchange_id: record.id,
+                state: record.state,
+                opening_text_end_byte: record.opening_text_end_byte,
+                opening_access_label: record.opening_access_label,
+                thinking_has_detail: false,
+                measurements: HeadingMeasurements {
+                    elapsed_ms: None,
+                    tools: ToolTally {
+                        successful: 0,
+                        denied: 0,
+                        total: 0,
+                    },
+                    tool_duration_ms: None,
+                    usage: TokenUsage::default(),
+                    output_tokens: None,
+                    estimated_model_active_ms: 0,
+                    context_before: None,
+                    context_after: None,
+                },
+            })),
+        };
+        let mut exchange = Self::from_opening(record.opening, summary);
+        exchange.has_plan_edits = has_plan_edits;
+        exchange.recorded_close = record.closed;
         exchange
     }
 
     fn from_opening(record: records::OpeningRecord, summary: DisplaySummary) -> Self {
         Self {
             session_id: record.session_id,
+            recorded_close: false,
             opened_at_ms: record.opened_at_ms,
             opening: record.opening,
             opening_stream_id: record.opening_stream_id,
@@ -192,7 +216,6 @@ impl SavedExchange {
             failure: record.failure,
             summary,
             notices: Vec::new(),
-            questions: Vec::new(),
         }
     }
 
@@ -219,6 +242,11 @@ impl SavedExchange {
             DisplaySummary::Closed(summary) => summary.thinking_has_detail,
             DisplaySummary::Detached(summary) => summary.thinking_has_detail,
         }
+    }
+
+    fn has_questions(&self) -> bool {
+        self.closed()
+            .is_some_and(|summary| question_counts(summary).iter().any(|(count, _)| *count > 0))
     }
 
     fn opening_body(&self) -> Result<Option<TextRange<'_>>> {
@@ -257,42 +285,76 @@ impl SavedExchange {
     }
 }
 
-/// Project all exchanges selected by the session and its fork lineage.
-///
-/// Use the caller's read snapshot for both the heading facts and the pinned text ranges.
-pub(super) fn collapsed_exchanges(
+/// Capture one timeline's exchange previews and notice headers in a read snapshot.
+pub(super) fn read_collapsed(
     connection: &Connection,
     session_id: &str,
     inherited_ids: &[i64],
+) -> Result<(Vec<records::TimelineExchange>, Vec<Notice>)> {
+    let started = std::time::Instant::now();
+    let exchanges = records::collapsed_exchanges(
+        connection,
+        session_id,
+        inherited_ids,
+        crate::buffer::sections::PAGE_BYTES,
+    )?;
+    tracing::info!(
+        event_name = "startup.sql",
+        session_id,
+        phase = "T1",
+        duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+        rows = exchanges.len()
+    );
+    let ids = exchanges
+        .iter()
+        .map(|exchange| exchange.id)
+        .collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    let notices = notice::current_for_timeline(connection, session_id, &ids)?;
+    tracing::info!(
+        event_name = "startup.sql",
+        session_id,
+        phase = "T2",
+        duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+        rows = notices.len()
+    );
+    Ok((exchanges, notices))
+}
+
+/// Format the captured headers and bounded text previews without reading saved detail.
+pub(super) fn collapsed_exchanges(
+    connection: &Connection,
+    session_id: &str,
+    records: Vec<records::TimelineExchange>,
+    mut notices: HashMap<i64, Vec<Notice>>,
     width: &WidthProfile,
     heading_display: HeadingDisplay,
 ) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
-    let mut exchanges = records::collapsed_exchanges(connection, session_id, inherited_ids)?
-        .into_iter()
-        .map(SavedExchange::closed_record)
-        .collect::<Vec<_>>();
-    exchanges.extend(open::unfinished_exchanges(connection, session_id, None)?);
-    let exchange_ids = exchanges.iter().map(SavedExchange::id).collect::<Vec<_>>();
-    // Native child notices commit independently of the root summary. Read only visible headers.
-    let mut notices = exchange_notices(connection, &exchange_ids)?;
-    let mut questions = HashMap::<i64, Vec<SavedQuestion>>::new();
-    for question in saved_question::list(connection, &exchange_ids)? {
-        questions
-            .entry(question.exchange_id)
-            .or_default()
-            .push(question);
-    }
-    for exchange in &mut exchanges {
+    let mut projected = Vec::with_capacity(records.len());
+    for mut record in records {
+        let opening_preview = record.opening_preview.take();
+        let response_preview = record.response_preview.take();
+        let mut exchange = SavedExchange::from_record(record);
         exchange.notices = notices.remove(&exchange.id()).unwrap_or_default();
-        exchange.questions = questions.remove(&exchange.id()).unwrap_or_default();
-    }
-    let prefixes = read_text_prefixes(connection, &exchanges)?;
-    let mut projected = Vec::with_capacity(exchanges.len());
-    for exchange in &exchanges {
+        let mut prefixes = TextPrefixBatch::new();
+        if matches!(exchange.opening, Opening::Prompt { .. })
+            && let Some(range) = exchange.opening_body()?
+        {
+            prefixes.insert(
+                (range.stream_id, range.byte_end),
+                Arc::from(opening_preview.context("saved opening omitted from its batch")?),
+            );
+        }
+        if let Some((range, _)) = exchange.response_body()? {
+            prefixes.insert(
+                (range.stream_id, range.byte_end),
+                Arc::from(response_preview.context("saved response omitted from its batch")?),
+            );
+        }
         let entry = render_exchange_with_sections(
             connection,
             width,
-            exchange,
+            &exchange,
             heading_display,
             ExpandedSections::default(),
             TextRead::Batch(&prefixes),
@@ -301,32 +363,6 @@ pub(super) fn collapsed_exchanges(
         projected.push((exchange.display_order(), entry));
     }
     Ok(projected)
-}
-
-fn read_text_prefixes<'source>(
-    connection: &Connection,
-    exchanges: &'source [SavedExchange],
-) -> Result<TextPrefixBatch<'source>> {
-    let mut seen = HashSet::new();
-    let mut ranges = Vec::new();
-    for exchange in exchanges {
-        let opening = if matches!(exchange.opening, Opening::Prompt { .. }) {
-            exchange.opening_body()?
-        } else {
-            None
-        };
-        let response = exchange.response_body()?.map(|(range, _)| range);
-        for (is_opening, range) in [(true, opening), (false, response)] {
-            if let Some(range) = range {
-                let key = (range.stream_id, range.byte_end);
-                if seen.insert(key) {
-                    ranges.push((range.stream_id, range.byte_end, is_opening));
-                }
-            }
-        }
-    }
-    persisted::text_prefixes(connection, ranges, crate::buffer::sections::PAGE_BYTES)
-        .map_err(crate::HarnessError::from)
 }
 
 /// Project one visible exchange from the same saved fields as the history list.
@@ -364,26 +400,23 @@ pub(in crate::storage::event_store) fn saved_exchange(
     exchange_id: i64,
     inherited_ids: &[i64],
 ) -> Result<Option<SavedExchange>> {
-    let Some(record) = records::saved_exchange(connection, session_id, exchange_id, inherited_ids)? else {
-        return open::unfinished_exchange(connection, session_id, exchange_id);
+    let Some(record) = records::saved_exchange(connection, session_id, exchange_id, inherited_ids)?
+    else {
+        return Ok(None);
     };
-    let mut exchange = SavedExchange::closed_record(record);
+    let mut exchange = SavedExchange::from_record(record);
     exchange.notices = notice::current_for_exchanges(connection, &[exchange_id])?;
-    exchange.questions = saved_question::list(connection, &[exchange_id])?
-        .into_iter()
-        .filter(|question| question.exchange_id == exchange_id)
-        .collect();
     Ok(Some(exchange))
 }
 
 /// Project standalone notices from the same saved records used by fork snapshots.
 pub(in crate::storage::event_store) fn standalone_notices(
-    connection: &Connection,
+    notices: Vec<Notice>,
     session_id: &str,
     width: &WidthProfile,
 ) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
     let renderer = TranscriptRenderer::new(width)?;
-    notice::current_for_session(connection, session_id)?
+    notices
         .into_iter()
         .map(|notice| {
             let entry = render_notice(width, &renderer, session_id, None, &notice)?;
@@ -395,12 +428,11 @@ pub(in crate::storage::event_store) fn standalone_notices(
 
 /// Project completed standalone compactions in the same ordering as local exchanges and notices.
 pub(in crate::storage::event_store) fn standalone_compactions(
-    connection: &Connection,
-    session_id: &str,
+    compactions: Vec<activity::ActivityRow>,
     width: &WidthProfile,
 ) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
     let mut entries = Vec::new();
-    for row in activity::standalone_compactions(connection, session_id)? {
+    for row in compactions {
         if let Activity::Compaction(compaction) = &row.activity
             && let Some(entry) =
                 activity_render::render_compaction(width, None, row.id, compaction)?
@@ -477,7 +509,8 @@ pub(super) fn expanded_saved_exchange(
         heading_display,
     } = view;
     let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
-    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)? else {
+    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)?
+    else {
         return Ok(None);
     };
     // A nested address needs the shape of Thought before it can load its own data.
@@ -554,12 +587,40 @@ fn render_expanded_sections(
             );
         }
     }
-    sections.agents_expanded = folds.contains(&FoldId(format!("{key}:agents")));
-    if exchange.has_agents && sections.agents_expanded {
-        let agents = saved_agents(connection, exchange_id)?;
-        sections.agents = Some(render_agent_results(width, &key, &agents, heading_display)?);
+    if exchange.has_agents && folds.contains(&FoldId(format!("{key}:agents"))) {
+        let children =
+            crate::storage::history_observed::observed_summaries(connection, exchange_id)?;
+        let labels = crate::agent::summary::labels(&children, heading_display, width.into())?;
+        let renderer = TranscriptRenderer::new(width)?;
+        for (child, label) in children.into_iter().zip(labels) {
+            let id = BlockId(format!("{key}:agents:{}", child.key));
+            let mut block = renderer.literal(id, &label, 2)?;
+            block.metadata.transcript_exchange = Some(key.clone());
+            let mut row = ProjectedEntry::retained_block(block, width, false)?;
+            retained_row_action(
+                &mut row,
+                TranscriptAction::AgentExchange {
+                    session_id: child.key,
+                    exchange_id: key.clone(),
+                },
+            );
+            if let Some(group) = &mut sections.agents {
+                group.retain_rows([row]);
+            } else {
+                sections.agents = Some(row);
+            }
+        }
     }
-    let questions = render_question_groups(connection, width, exchange, folds)?;
+    if folds.contains(&FoldId(format!("{key}:questions"))) && exchange.has_questions() {
+        let questions = saved_question::list(connection, &[exchange_id])?;
+        sections.questions = Some(render_question_groups(
+            connection,
+            width,
+            exchange_id,
+            &questions,
+            folds,
+        )?);
+    }
     if folds.contains(&FoldId(format!("{key}:exchange"))) && exchange.has_thought() {
         let rows = activity::exchange(connection, exchange_id)?;
         let tool_positions: HashMap<_, _> = rows
@@ -617,63 +678,14 @@ fn render_expanded_sections(
             };
             entries.push(OrderedThoughtRow {
                 position: owning_tool.unwrap_or_else(|| row.display_order()),
-                question_id: None,
                 after_tool: owning_tool.is_some(),
                 kind,
                 rows: projected,
                 group_notices,
             });
         }
-        if exchange.has_agents {
-            let references = forge_harness_storage::delegation::history::parent_references(
-                connection, owner, false,
-            )?;
-            let mut seen_agents = HashSet::new();
-            for reference in references {
-                let delegation = reference.display(&key);
-                let resumed = !seen_agents.insert(delegation.child_agent_id.clone());
-                let projected =
-                    activity_render::render_agent_reference(width, &key, &reference, resumed)?;
-                entries.push(OrderedThoughtRow {
-                    position: DisplayOrder(
-                        reference.display_at_ms,
-                        DisplayKind::Tool,
-                        reference.row_id,
-                    ),
-                    question_id: None,
-                    after_tool: true,
-                    kind: if resumed {
-                        ThoughtRowKind::Group(ContentGroupKind::ResumedAgents)
-                    } else {
-                        ThoughtRowKind::Group(ContentGroupKind::SpawnedAgents)
-                    },
-                    rows: vec![projected],
-                    group_notices: Vec::new(),
-                });
-            }
-        }
-        for (question, entry) in questions {
-            let tool = question
-                .asking_tool_call_id
-                .and_then(|id| tool_positions.get(&id).copied());
-            let position = tool.unwrap_or(DisplayOrder(
-                question.display_at_ms,
-                DisplayKind::Question,
-                0,
-            ));
-            entries.push(OrderedThoughtRow {
-                position,
-                question_id: Some(question.id.as_str()),
-                after_tool: tool.is_some(),
-                kind: ThoughtRowKind::Boundary,
-                rows: vec![entry],
-                group_notices: Vec::new(),
-            });
-        }
-        entries.sort_by_key(|row| (row.position, row.after_tool, row.question_id));
+        entries.sort_by_key(|row| (row.position, row.after_tool));
         sections.thought = Some(render_activity(width, &key, entries)?);
-    } else {
-        sections.questions = Some(questions.into_iter().map(|(_, entry)| entry).collect());
     }
     if folds.contains(&FoldId(format!("{key}:results:checks")))
         && exchange
@@ -764,7 +776,7 @@ fn render_plan_patches(
 fn render_activity(
     width: &WidthProfile,
     exchange_id: &str,
-    mut ordered: Vec<OrderedThoughtRow<'_>>,
+    mut ordered: Vec<OrderedThoughtRow>,
 ) -> Result<Vec<ProjectedEntry>> {
     if let Some(first) = ordered.iter().position(|row| {
         matches!(
@@ -785,7 +797,6 @@ fn render_activity(
             first,
             OrderedThoughtRow {
                 position: ordered[first].position,
-                question_id: None,
                 after_tool: false,
                 kind: ThoughtRowKind::Commentary,
                 rows: vec![heading],
@@ -826,10 +837,10 @@ fn render_activity(
     Ok(result)
 }
 
-fn group_activity<'a>(
+fn group_activity(
     width: &WidthProfile,
     exchange_id: &str,
-    ordered: impl Iterator<Item = OrderedThoughtRow<'a>>,
+    ordered: impl Iterator<Item = OrderedThoughtRow>,
 ) -> Result<Vec<ProjectedEntry>> {
     let mut output = Vec::new();
     let mut entries = ordered.peekable();
@@ -900,18 +911,18 @@ fn retained_activity_group(
     Ok(group)
 }
 
-fn render_question_groups<'source>(
+fn render_question_groups(
     connection: &Connection,
     width: &WidthProfile,
-    exchange: &'source SavedExchange,
+    exchange_id: i64,
+    questions: &[SavedQuestion],
     folds: &HashSet<FoldId>,
-) -> Result<Vec<(&'source SavedQuestion, ProjectedEntry)>> {
+) -> Result<Vec<ProjectedEntry>> {
     let mut groups = Vec::<Vec<&SavedQuestion>>::new();
     let mut group_index = HashMap::<&str, usize>::new();
-    for question in exchange
-        .questions
+    for question in questions
         .iter()
-        .filter(|question| question.exchange_id == exchange.id())
+        .filter(|question| question.exchange_id == exchange_id)
     {
         let index = *group_index
             .entry(&question.question_set_id)
@@ -921,7 +932,7 @@ fn render_question_groups<'source>(
             });
         groups[index].push(question);
     }
-    let exchange_id = exchange.id().to_string();
+    let exchange_id = exchange_id.to_string();
     groups
         .into_iter()
         .map(|mut group| {
@@ -944,10 +955,7 @@ fn render_question_groups<'source>(
                 .enumerate()
                 .map(|(index, question)| (question, details.get(index)))
                 .collect::<Vec<_>>();
-            Ok((
-                first,
-                question_render::group(connection, width, &exchange_id, &rows)?,
-            ))
+            question_render::group(connection, width, &exchange_id, &rows)
         })
         .collect()
 }
@@ -1047,7 +1055,8 @@ pub(super) fn body_page(
         return Ok(None);
     }
     let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
-    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)? else {
+    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)?
+    else {
         return Ok(None);
     };
     if let Opening::AnsweredQuestions { ref set_id, .. } = exchange.opening {
@@ -1236,17 +1245,6 @@ fn compaction_page(
     })
 }
 
-fn exchange_notices(connection: &Connection, flagged: &[i64]) -> Result<HashMap<i64, Vec<Notice>>> {
-    let mut by_exchange = HashMap::<i64, Vec<Notice>>::new();
-    for notice in notice::current_for_exchanges(connection, flagged)? {
-        let owner = notice
-            .exchange_id
-            .context("batched exchange notice has no owner")?;
-        by_exchange.entry(owner).or_default().push(notice);
-    }
-    Ok(by_exchange)
-}
-
 fn text_range(stream_id: Option<&str>, byte_end: Option<u64>) -> Result<Option<TextRange<'_>>> {
     match (stream_id, byte_end) {
         (Some(stream_id), Some(byte_end)) => Ok(Some(TextRange {
@@ -1256,56 +1254,6 @@ fn text_range(stream_id: Option<&str>, byte_end: Option<u64>) -> Result<Option<T
         (None, None) => Ok(None),
         _ => crate::error::bail!("incomplete saved text range"),
     }
-}
-
-use crate::agent::summary::ChildSummary;
-
-/// Restrict the summary to the same visible notices as the inline child links.
-/// Earlier snapshots contain lifecycle metadata but no compact measurements.
-fn observed_summaries(connection: &Connection, exchange: &SavedExchange) -> Result<Vec<ChildSummary>> {
-    use crate::agent::ObservedAgentState;
-    let ids = exchange.notices.iter()
-        .filter(|notice| notice.body.as_ref().is_some_and(|body| body.stream_id.starts_with("native-agent:")))
-        .map(|notice| notice.id)
-        .collect::<Vec<_>>();
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut statement = connection.prepare_cached(
-        "SELECT item_id, json_extract(detail_json, '$.summary'), display_at_ms,
-                coalesce(json_extract(detail_json, '$.description.nickname'),
-                         json_extract(detail_json, '$.description.definition'),
-                         json_extract(detail_json, '$.key.agent_id'), 'child'),
-                json_extract(detail_json, '$.state')
-         FROM notice WHERE id IN (SELECT value FROM json_each(?1))
-           AND exchange_id = ?2 AND item_id = body_stream_id AND retired_at_ms IS NULL
-         ORDER BY display_at_ms, item_id",
-    )?;
-    let mut rows = statement.query(rusqlite::params![serde_json::to_string(&ids)?, exchange.id()])?;
-    let mut children = Vec::new();
-    while let Some(row) = rows.next()? {
-        let key: String = row.get(0)?;
-        let mut child = if let Some(json) = row.get::<_, Option<String>>(1)? {
-            let summary: ChildSummary = serde_json::from_str(&json)?;
-            ensure!(summary.key == key, "native summary has a different child identity");
-            summary
-        } else {
-            ChildSummary {
-                key,
-                name: row.get(3)?,
-                state: serde_json::from_str(&row.get::<_, String>(4)?)?,
-                started: row.get(2)?,
-                finished: None,
-                model: None,
-                totals: Default::default(),
-            }
-        };
-        if !matches!(child.state, ObservedAgentState::Finished(_)) {
-            child.state = ObservedAgentState::NotObserved;
-        }
-        children.push(child);
-    }
-    Ok(children)
 }
 
 fn render_exchange_with_sections(
@@ -1322,7 +1270,6 @@ fn render_exchange_with_sections(
     let mut entry = render_opening(connection, width, &renderer, exchange, &id, text_read)?;
     entry.entry.block[0].metadata.exchange_opened_at_ms = Some(exchange.opened_at_ms);
     entry.entry.id.clone_from(&id);
-    let thought_expanded = sections.thought.is_some();
     entry.retain_rows([render_thought(
         width,
         exchange,
@@ -1330,14 +1277,21 @@ fn render_exchange_with_sections(
         heading_display,
         sections.thought.take(),
     )?]);
-    if let Some(questions) = sections.questions.take() {
-        entry.retain_rows(questions);
-    } else if !thought_expanded {
-        entry.retain_rows(
-            render_question_groups(connection, width, exchange, &HashSet::new())?
-                .into_iter()
-                .map(|(_, entry)| entry),
-        );
+    if let Some(summary) = exchange.closed().filter(|_| exchange.has_questions()) {
+        let heading = question_heading(summary);
+        let mut group = render_group(
+            width,
+            &renderer,
+            &id,
+            "questions",
+            &heading,
+            sections.questions.is_none(),
+        )?;
+        if let Some(rows) = sections.questions.take() {
+            group.retain_rows(rows);
+            ProjectedEntry::retained_fold(&mut group.entry.block, 0, NodeKind::Group)?;
+        }
+        entry.retain_rows([group]);
     }
     if let Some(diagnostic) = &exchange.failure {
         let mut block =
@@ -1346,33 +1300,17 @@ fn render_exchange_with_sections(
         entry.retain_rows([ProjectedEntry::retained_block(block, width, false)?]);
     }
     if let Some(summary) = exchange.closed() {
-        let observed = observed_summaries(connection, exchange)?;
-        if !observed.is_empty() {
-            entry.agent_summary_version = Some(forge_plan::digest_serialized(&observed)?);
-            sections.observed_heading = Some(crate::agent::summary::heading(&observed, heading_display));
-            if sections.agents_expanded {
-                let rows = crate::agent::summary::labels(&observed, heading_display, width.into())?;
-                for (child, label) in observed.into_iter().zip(rows) {
-                    let block_id = BlockId(format!("{id}:agents:{}", child.key));
-                    let mut block = renderer.literal(block_id, &label, 2)?;
-                    block.metadata.transcript_exchange = Some(id.clone());
-                    let mut row = ProjectedEntry::retained_block(block, width, false)?;
-                    retained_row_action(&mut row, TranscriptAction::AgentExchange {
-                        session_id: child.key,
-                        exchange_id: id.clone(),
-                    });
-                    if let Some(group) = &mut sections.agents {
-                        group.retain_rows([row]);
-                    } else {
-                        sections.agents = Some(row);
-                    }
-                }
-            }
-        } else if summary.agent_totals.agent_completed_count.is_some() {
-            entry.agent_summary_version =
-                Some(forge_plan::digest_serialized(&summary.agent_totals)?);
+        if exchange.has_agents {
+            entry.agent_summary_version = Some(summary.agent_revision.to_string());
         }
-        entry.retain_rows(workspace_results(width, &renderer, exchange, summary, viewing_session_id, &id)?);
+        entry.retain_rows(workspace_results(
+            width,
+            &renderer,
+            exchange,
+            summary,
+            viewing_session_id,
+            &id,
+        )?);
         entry.retain_rows(render_sections(
             width,
             &renderer,
@@ -1431,33 +1369,11 @@ fn render_exchange_with_sections(
         )?]);
     }
     entry.order = Some(exchange.display_order());
+    entry.saved_exchange = Some((exchange.session_id.clone(), exchange.recorded_close));
     if exchange.session_id != viewing_session_id {
-        retain_inherited_navigation(&mut entry);
+        entry.restrict_fork_navigation();
     }
     Ok(entry)
-}
-
-fn retain_inherited_navigation(entry: &mut ProjectedEntry) {
-    // Saved native child links are read-only. Selection checks the original
-    // exchange against the viewer's inherited prefix before loading detail.
-    entry.action.retain(|_, action| {
-        if let TranscriptAction::AgentExchange { session_id, .. } = action {
-            return session_id.starts_with("native-agent:");
-        }
-        matches!(
-            action,
-            TranscriptAction::File { .. }
-                | TranscriptAction::Url { .. }
-                | TranscriptAction::SourceLine { .. }
-        )
-    });
-    for block in &mut entry.entry.block {
-        block.metadata.prompt_input_id = None;
-        block
-            .metadata
-            .target
-            .retain(|target| entry.action.contains_key(&target.id));
-    }
 }
 
 /// Find a notice inside an exchange whose visibility the caller already validated.
@@ -1521,35 +1437,47 @@ fn workspace_results(
     use forge_diff::patch::PatchStats;
     use forge_exchange::change::replay::EditComparison;
 
-    let stats = |files: u64, additions: Option<u64>, deletions: Option<u64>| -> Result<PatchStats> {
-        Ok(PatchStats {
-            file_count: files.try_into()?,
-            additions: additions.context("workspace result has no addition count")?.try_into()?,
-            deletions: deletions.context("workspace result has no deletion count")?.try_into()?,
-        })
-    };
-    let edits = if let Some(files) = summary.edit_file_count {
-        let action = summary.edit_object_id.as_ref().map(|object_id| {
-            TranscriptAction::ProviderChanges {
-                source: crate::storage::IndexedFileChanges::reported(
-                    viewing_session_id, summary.exchange_id, object_id.clone(),
-                ),
-            }
-        });
-        let comparison = match summary.edit_comparison.as_deref() {
-            _ if files > 0 && action.is_none() => EditComparison::Incomplete,
-            Some("matches") => EditComparison::Matches,
-            Some("differs") => EditComparison::Differs,
-            _ => EditComparison::Incomplete,
+    let stats =
+        |files: u64, additions: Option<u64>, deletions: Option<u64>| -> Result<PatchStats> {
+            Ok(PatchStats {
+                file_count: files.try_into()?,
+                additions: additions
+                    .context("workspace result has no addition count")?
+                    .try_into()?,
+                deletions: deletions
+                    .context("workspace result has no deletion count")?
+                    .try_into()?,
+            })
         };
-        Some(Edits {
-            stats: stats(files, summary.edit_added_line_count, summary.edit_deleted_line_count)?,
-            comparison,
-            action,
-        })
-    } else {
-        None
-    };
+    let edits =
+        if let Some(files) = summary.edit_file_count {
+            let action = summary.edit_object_id.as_ref().map(|object_id| {
+                TranscriptAction::ProviderChanges {
+                    source: crate::storage::IndexedFileChanges::reported(
+                        viewing_session_id,
+                        summary.exchange_id,
+                        object_id.clone(),
+                    ),
+                }
+            });
+            let comparison = match summary.edit_comparison.as_deref() {
+                _ if files > 0 && action.is_none() => EditComparison::Incomplete,
+                Some("matches") => EditComparison::Matches,
+                Some("differs") => EditComparison::Differs,
+                _ => EditComparison::Incomplete,
+            };
+            Some(Edits {
+                stats: stats(
+                    files,
+                    summary.edit_added_line_count,
+                    summary.edit_deleted_line_count,
+                )?,
+                comparison,
+                action,
+            })
+        } else {
+            None
+        };
     ensure!(
         summary.file_edits_unavailable_reason.is_some() == summary.file_edits_diagnostic.is_some(),
         "checkpoint summary has incomplete failure details"
@@ -1557,10 +1485,20 @@ fn workspace_results(
     let checkpoint = if let Some(diagnostic) = &summary.file_edits_diagnostic {
         Checkpoint::Unavailable(diagnostic)
     } else if let Some(files) = summary.file_changed_count {
-        let before = summary.file_checkpoint_before_id.clone().context("checkpoint has no baseline")?;
-        let after = summary.file_checkpoint_after_id.clone().context("checkpoint has no closing capture")?;
+        let before = summary
+            .file_checkpoint_before_id
+            .clone()
+            .context("checkpoint has no baseline")?;
+        let after = summary
+            .file_checkpoint_after_id
+            .clone()
+            .context("checkpoint has no closing capture")?;
         Checkpoint::Captured {
-            stats: stats(files, summary.file_added_line_count, summary.file_deleted_line_count)?,
+            stats: stats(
+                files,
+                summary.file_added_line_count,
+                summary.file_deleted_line_count,
+            )?,
             action: TranscriptAction::CheckpointDiff {
                 source: IndexedCheckpointDiff::new(
                     &exchange.session_id,
@@ -1576,11 +1514,8 @@ fn workspace_results(
     };
     let mut rows = workspace::rows(renderer, exchange_id, edits, checkpoint)?;
     if exchange.has_plan_edits && exchange.session_id == viewing_session_id {
-        let source = crate::storage::IndexedFileChanges::plan(
-            viewing_session_id,
-            summary.exchange_id,
-            None,
-        );
+        let source =
+            crate::storage::IndexedFileChanges::plan(viewing_session_id, summary.exchange_id, None);
         rows.insert(0, workspace::plan_edits(renderer, exchange_id, source)?);
     }
     rows.into_iter()
@@ -1621,9 +1556,14 @@ fn render_sections(
             summary.check_has_detail,
         )?);
     }
-    if has_agents || sections.observed_heading.is_some() {
-        let agent_heading = sections.observed_heading.take().unwrap_or_else(||
-            forge_transcript::agent::totals_label(&summary.agent_totals, 0, heading_display));
+    if has_agents {
+        let agent_heading = forge_transcript::agent::summary_label(
+            &summary.agent_totals,
+            0,
+            summary.agent_closed_count.unwrap_or_default(),
+            summary.agent_incomplete_count.unwrap_or_default(),
+            heading_display,
+        );
         let mut group = render_group(
             width,
             renderer,
@@ -1641,72 +1581,23 @@ fn render_sections(
     Ok(rows)
 }
 
-fn render_agent_results(
-    width: &WidthProfile,
-    exchange_id: &str,
-    agents: &[SavedAgentResult],
-    heading_display: HeadingDisplay,
-) -> Result<ProjectedEntry> {
-    let renderer = TranscriptRenderer::new(width)?;
-    let mut result_rows = Vec::new();
-    for (index, agent) in agents.iter().enumerate() {
-        let measurements = HeadingMeasurements {
-            elapsed_ms: agent.elapsed_ms,
-            tools: ToolTally {
-                successful: usize::try_from(agent.tool_success_count)?,
-                denied: usize::try_from(agent.tool_denial_count)?,
-                total: usize::try_from(agent.tool_count)?,
-            },
-            tool_duration_ms: agent.tool_duration_ms,
-            usage: agent.usage.clone(),
-            output_tokens: agent.output_tokens,
-            estimated_model_active_ms: agent.estimated_model_active_ms,
-            context_before: None,
-            context_after: None,
-        };
-        let label = AgentResult {
-            state: agent.state,
-            name: if agent.name.is_empty() {
-                &agent.profile
-            } else {
-                &agent.name
-            },
-            number: index + 1,
-            model: Some(AgentModel::Saved {
-                model: &agent.model_id,
-                tier: agent.service_tier,
-            }),
-            changed_files: agent.provider_changed_file_count,
-            error: agent.diagnostic.as_deref(),
+fn question_counts(summary: &CompletedExchangeSummary) -> [(u64, &str); 4] {
+    [
+        (summary.question_pending_count, "pending"),
+        (summary.question_answered_count, "answered"),
+        (summary.question_withdrawn_count, "withdrawn"),
+        (summary.question_moved_count, "answered later"),
+    ]
+}
+
+fn question_heading(summary: &CompletedExchangeSummary) -> String {
+    let mut heading = String::from("Questions");
+    for (count, label) in question_counts(summary) {
+        if count > 0 {
+            heading.push_str(&format!(" · {count} {label}"));
         }
-        .row(&measurements, heading_display);
-        result_rows.push(label);
     }
-    let labels = forge_transcript::agent::aligned_agent_results(
-        &result_rows,
-        forge_buffer::width::LayoutWidth::from(width),
-    )?;
-    let mut rows = Vec::new();
-    for (agent, label) in agents.iter().zip(labels) {
-        let id = BlockId(format!("{exchange_id}:agents:{}", agent.exchange_id));
-        let mut block = renderer.literal(id, &label, 2)?;
-        block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-        let mut entry = ProjectedEntry::retained_block(block, width, false)?;
-        retained_row_action(
-            &mut entry,
-            TranscriptAction::AgentExchange {
-                session_id: agent.session_id.clone(),
-                exchange_id: agent.exchange_id.to_string(),
-            },
-        );
-        rows.push(entry);
-    }
-    let mut rows = rows.into_iter();
-    let mut first = rows
-        .next()
-        .context("saved Agents heading has no child assignments")?;
-    first.retain_rows(rows);
-    Ok(first)
+    heading
 }
 
 fn render_group(
@@ -1795,12 +1686,6 @@ pub(in crate::storage::event_store) fn render_notice(
         }),
         NoticeKind::ImplementationReport(_) => {
             exchange_id.map(crate::plan::implementation_report::review_action)
-        }
-        NoticeKind::Status(StatusNotice::TurnDiagnostic) if notice.body.as_ref().is_some_and(|body| body.stream_id.starts_with("native-agent:")) => {
-            exchange_id.map(|exchange| TranscriptAction::AgentExchange {
-                session_id: notice.body.as_ref().expect("identified native child").stream_id.clone(),
-                exchange_id: exchange.to_owned(),
-            })
         }
         NoticeKind::Status(_) => None,
     };

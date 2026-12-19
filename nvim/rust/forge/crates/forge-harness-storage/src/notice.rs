@@ -251,14 +251,6 @@ pub fn write_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result<
         |row| row.get(0),
     ).optional()?;
     if let Some(id) = inserted {
-        if let Some(exchange_id) = exchange_id
-            && !matches!(kind.code, 18..=21)
-        {
-            connection.execute(
-                "UPDATE exchange_summary SET timeline_has_notices = 1 WHERE exchange_id = ?1",
-                [exchange_id],
-            )?;
-        }
         return Ok((id, true));
     }
 
@@ -369,6 +361,66 @@ pub fn current_for_exchanges(connection: &Connection, exchange_ids: &[i64]) -> R
     )
 }
 
+/// Read standalone and exchange-owned headers in one history snapshot.
+pub fn current_for_timeline(
+    connection: &Connection,
+    session_id: &str,
+    exchange_ids: &[i64],
+) -> Result<Vec<Notice>> {
+    let ids = serde_json::to_string(exchange_ids)?;
+    read_current(
+        connection,
+        "((session_id = ?1 AND exchange_id IS NULL) OR exchange_id IN (SELECT value FROM json_each(?2)))",
+        params![session_id, ids],
+    )
+}
+
+/// Read bounded standalone headers and all headers belonging to the selected exchanges.
+pub fn current_timeline_window(
+    connection: &Connection,
+    session_id: &str,
+    exchange_ids: &[i64],
+    before: Option<crate::activity::DisplayOrder>,
+    limit: usize,
+) -> Result<Vec<Notice>> {
+    use crate::activity::DisplayKind;
+    let seek = before.map_or("", |cursor| match DisplayKind::Notice.cmp(&cursor.1) {
+        std::cmp::Ordering::Less => "AND display_at_ms <= :before_time",
+        std::cmp::Ordering::Equal => "AND (display_at_ms, id) < (:before_time, :before_id)",
+        std::cmp::Ordering::Greater => "AND display_at_ms < :before_time",
+    });
+    let mut statement = connection.prepare_cached(&format!(
+        "WITH standalone AS (
+            SELECT id FROM notice WHERE session_id = :session AND exchange_id IS NULL
+                AND retired_at_ms IS NULL AND kind NOT BETWEEN 18 AND 21 AND kind NOT IN (0, 1, 2, 17) {seek}
+            ORDER BY display_at_ms DESC, id DESC LIMIT :limit
+         ), visible AS (
+            SELECT id FROM standalone
+            UNION ALL
+            SELECT id FROM notice WHERE exchange_id IN (SELECT value FROM json_each(:ids))
+                AND retired_at_ms IS NULL AND kind NOT BETWEEN 17 AND 21
+         )
+         SELECT n.id, n.exchange_id, n.turn_id, n.display_at_ms, n.kind, n.heading,
+                n.body_stream_id, n.body_end_byte, n.path, n.plan_id, n.plan_revision, n.artifact_id, n.tool_item_id
+         FROM visible JOIN notice AS n ON n.id = visible.id
+         ORDER BY n.exchange_id, n.display_at_ms, n.kind, n.id"
+    ))?;
+    let session_parameter = statement.parameter_index(":session")?.unwrap();
+    let ids_parameter = statement.parameter_index(":ids")?.unwrap();
+    let limit_parameter = statement.parameter_index(":limit")?.unwrap();
+    statement.raw_bind_parameter(session_parameter, session_id)?;
+    statement.raw_bind_parameter(ids_parameter, serde_json::to_string(exchange_ids)?)?;
+    statement.raw_bind_parameter(limit_parameter, limit)?;
+    if let Some(before) = before {
+        let time_parameter = statement.parameter_index(":before_time")?.unwrap();
+        statement.raw_bind_parameter(time_parameter, before.0)?;
+        if let Some(index) = statement.parameter_index(":before_id")? {
+            statement.raw_bind_parameter(index, before.2)?;
+        }
+    }
+    decode_current(statement.raw_query())
+}
+
 /// Read the standalone notices for a session in source order.
 pub fn current_for_session(connection: &Connection, session_id: &str) -> Result<Vec<Notice>> {
     read_current(
@@ -405,10 +457,13 @@ fn read_current(
         "SELECT id, exchange_id, turn_id, display_at_ms, kind, heading, body_stream_id,
                 body_end_byte, path, plan_id, plan_revision, artifact_id, tool_item_id
          FROM notice WHERE {owner} AND retired_at_ms IS NULL
-           AND kind NOT BETWEEN 18 AND 21 AND (exchange_id IS NOT NULL OR kind NOT IN (0, 1, 2))
+           AND kind NOT BETWEEN 18 AND 21 AND (exchange_id IS NOT NULL OR kind NOT IN (0, 1, 2, 17))
          ORDER BY exchange_id, display_at_ms, kind, id"
     ))?;
-    let mut rows = statement.query(parameters)?;
+    decode_current(statement.query(parameters)?)
+}
+
+fn decode_current(mut rows: rusqlite::Rows<'_>) -> Result<Vec<Notice>> {
     let mut notices = Vec::new();
     while let Some(row) = rows.next()? {
         let stream: Option<String> = row.get(6)?;

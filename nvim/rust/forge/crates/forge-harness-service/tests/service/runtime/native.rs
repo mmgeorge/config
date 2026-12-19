@@ -129,8 +129,18 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
     }
     let open = instructions.try_recv()?;
     assert!(open.contains("## Forge context") && !open.contains("Tool approval:"));
-    for obsolete in ["### Delegation", "### Agent tools", "agent_*", "agent_spawn", "<agent", "multi-agent"] {
-        assert!(!open.contains(obsolete), "unexpected agent guidance: {obsolete}");
+    for obsolete in [
+        "### Delegation",
+        "### Agent tools",
+        "agent_*",
+        "agent_spawn",
+        "<agent",
+        "multi-agent",
+    ] {
+        assert!(
+            !open.contains(obsolete),
+            "unexpected agent guidance: {obsolete}"
+        );
     }
     assert!(open.contains("diff:typescript") && open.contains("diff src/file.ts@branch..master"));
     let owner = Some(test.session.as_str());
@@ -431,7 +441,9 @@ async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() 
     let first = test.chat("Review the parser").await?;
     let question = format!("Fix tab labels {}", "界".repeat(1009));
     let answer = format!("Latest response {}", "界".repeat(1008));
-    test.provider().respond(format!("{answer}reply tail")).await?;
+    test.provider()
+        .respond(format!("{answer}reply tail"))
+        .await?;
     test.chat(&format!("{question}prompt tail")).await?;
     for opening_exchange_id in [Some(first.id), None] {
         let rename = opening_exchange_id.is_none();
@@ -532,7 +544,7 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
     })
 }
 
-/// Warming a spare must not send the evidence. The result is usable while native close is held.
+/// Open only on input demand. The result is usable while native close is held.
 #[tokio::test]
 async fn isolated_generation_submits_only_on_demand_and_returns_before_collection() -> Result<()> {
     let providers = crate::MockProvider::default();
@@ -549,10 +561,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
     let config = generation_config(&root, Some("low"));
     let workspace = root.path().to_string_lossy();
     let purpose = TextGeneration::CommitMessage;
-    host.sessions
-        .prepare_generation(&config, &workspace, purpose, None)
-        .await;
-    opens.recv().await.context("generation did not prepare")?;
+    assert!(opens.try_recv().is_err());
     assert!(prompts.try_recv().is_err());
     let text = host
         .sessions
@@ -566,6 +575,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
         )
         .await?;
     assert_eq!(text, "fix: retain edits");
+    opens.recv().await.context("generation did not open")?;
     let (model, empty_tools, no_endpoint) =
         prompts.recv().await.context("generation did not submit")?;
     assert_eq!(model.model.as_deref(), Some("fixture-model"));
@@ -573,19 +583,16 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
         matches!(model.reasoning, forge_provider_api::generation::ReasoningSelection::Level(ref level) if level == "low")
     );
     assert!(empty_tools && no_endpoint);
-    let first = closes
+    closes
         .recv()
         .await
         .context("missing temporary session close")?;
     release.notify_one();
-    opens.recv().await.context("missing spare conversation")?;
-    let (shutdown, spare) = tokio::join!(host.sessions.shutdown(Duration::from_secs(5)), async {
-        let spare = closes.recv().await.context("spare session not collected")?;
-        release.notify_one();
-        Ok::<_, forge_harness::HarnessError>(spare)
-    });
-    shutdown?;
-    assert_ne!(first, spare?);
+    host.sessions.shutdown(Duration::from_secs(5)).await?;
+    assert!(
+        opens.try_recv().is_err(),
+        "opened an unrequested utility conversation"
+    );
     assert!(prompts.try_recv().is_err());
     assert!(closes.try_recv().is_err());
     Ok(())

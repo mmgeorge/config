@@ -365,6 +365,7 @@ impl SqliteStore {
             if let Some(close) = &effects.foreground_close
                 && let Err(error) = Self::write_indexed_foreground_close(
                     &transaction,
+                    &self.data_root,
                     &self.objects,
                     close.exchange,
                     close.checkpoint.as_ref(),
@@ -381,7 +382,10 @@ impl SqliteStore {
             let rollback_publication = effects
                 .rollback
                 .as_ref()
-                .map(|rollback| rollback.apply(&transaction))
+                .map(|rollback| {
+                    let writer = super::writer::HistoryWriter::started(&self.data_root);
+                    rollback.apply(&transaction, writer.as_ref())
+                })
                 .transpose()?;
             for guard in &effects.continuation_guard {
                 Self::event_validate_task_continuation(
@@ -419,7 +423,13 @@ impl SqliteStore {
                 {
                     continue;
                 }
-                Self::write_event_task_exchange(&transaction, session_id, exchange, now_ms)?;
+                Self::write_event_task_exchange(
+                    &transaction,
+                    &self.data_root,
+                    session_id,
+                    exchange,
+                    now_ms,
+                )?;
             }
             for selection in &effects.source_plan {
                 let source =

@@ -42,39 +42,29 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
-/// The first turn has no completed checkpoint. Neither the child nor its unused fork
-/// should ask for a native copy or wait for the source to finish.
 #[tokio::test]
-async fn forks_before_the_first_completed_turn_start_fresh() -> Result<()> {
+async fn forks_before_the_first_completed_turn_leave_no_child() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    let client = &mut test.client;
     let session = test.session.as_str();
-    let store = &test.store;
-    let hold = client.hold_turn(session).await?;
-    let mut source = session.to_owned();
-    for _ in 0..2 {
-        let fork = client
-            .rpc(
-                Some(&source),
-                ForkSession {
-                    session_id: Some(source.clone()),
-                    ..ForkSession::default()
-                },
-            )
-            .await?;
-        assert!(!fork.fork_performance.provider_pending);
-        source = fork.snapshot.session.id;
-        assert!(store.list_exchange(&source)?.is_empty());
-    }
-    client
-        .submit(&source, "nested", "Start the forked work")
-        .await?;
-    assert_eq!(
-        settled(store, &source, 1).await?[0].state(),
-        ExchangeState::Complete
+    let hold = test.client.hold_turn(session).await?;
+    let failure = test
+        .client
+        .rpc(Some(session), ForkSession::default())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("completed native checkpoint"),
+        "{failure:#}"
     );
-    client.release(session, &hold).await?;
-    settled(store, session, 1).await?;
+    assert_eq!(test.store.list_session(None)?.len(), 1);
+
+    test.client.release(session, &hold).await?;
+    settled(&test.store, session, 1).await?;
+    let fork = test
+        .client
+        .rpc(Some(session), ForkSession::default())
+        .await?;
+    assert!(fork.snapshot.session.provider_session_id.is_some());
     test.shutdown().await
 }
 

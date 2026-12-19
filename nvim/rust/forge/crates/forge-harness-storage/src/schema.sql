@@ -16,16 +16,9 @@ CREATE TABLE "session" (
     provider_resume_json TEXT,
     auto_compaction_attempt_turn_id INTEGER REFERENCES turn(id) ON DELETE SET NULL,
     repository_id TEXT,
-    CHECK(session_type NOT IN (1, 4, 5) OR parent_id IS NOT NULL)
-);
-
-CREATE TABLE fork (
-    session_id TEXT NOT NULL PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,
-    state INTEGER NOT NULL CHECK(typeof(state) = 'integer' AND state >= 0),
     source_turn_id INTEGER REFERENCES turn(id),
-    provider_session_id TEXT,
-    provider_checkpoint_id TEXT,
-    error TEXT
+    CHECK(session_type <> 4),
+    CHECK(session_type NOT IN (1, 5) OR parent_id IS NOT NULL)
 );
 
 CREATE TABLE thread (
@@ -65,30 +58,20 @@ CREATE TABLE "exchange" (
     opening_task_title TEXT,
     opening_task_json TEXT,
     usage_baseline_json TEXT NOT NULL DEFAULT '[]',
-    assigning_exchange_id INTEGER REFERENCES exchange(id) DEFERRABLE INITIALLY DEFERRED,
-    assigning_session_id TEXT,
-    assigning_turn_id INTEGER,
-    assignment_operation_id TEXT,
-    assignment_source TEXT,
-    assignment_ordinal INTEGER CHECK(assignment_ordinal IS NULL OR assignment_ordinal >= 0),
-    assignment_selection_json TEXT,
-    assignment_cancelled_by TEXT,
-    assignment_error TEXT,
+    opening_question_set_id TEXT,
+    opening_answer_count INTEGER CHECK(opening_answer_count >= 0),
     opening_question_id TEXT REFERENCES question(id) DEFERRABLE INITIALLY DEFERRED,
     question_elicitation_json TEXT,
     question_elicitation_task_id TEXT,
     history_disposition INTEGER NOT NULL DEFAULT 0 CHECK(typeof(history_disposition) = 'integer' AND history_disposition >= 0),
     rolled_back_at_ms INTEGER,
     retracted_at_ms INTEGER,
-    workspace_path TEXT,
+    workspace_path TEXT NOT NULL,
     repository_id TEXT,
     UNIQUE(session_id, id),
     FOREIGN KEY(session_id, opening_prompt_id) REFERENCES prompt(session_id, id) DEFERRABLE INITIALLY DEFERRED,
-    FOREIGN KEY(assigning_session_id, assigning_exchange_id) REFERENCES exchange(session_id, id)
-        DEFERRABLE INITIALLY DEFERRED,
-    FOREIGN KEY(assigning_exchange_id, assigning_turn_id) REFERENCES turn(exchange_id, id)
-        DEFERRABLE INITIALLY DEFERRED,
-    CHECK(opening_kind <> 1 OR assigning_exchange_id IS NOT NULL),
+    FOREIGN KEY(id) REFERENCES exchange_summary(exchange_id) DEFERRABLE INITIALLY DEFERRED,
+    CHECK(opening_kind <> 1),
     CHECK(opening_kind <> 2 OR (opening_task_kind IS NOT NULL AND opening_task_title IS NOT NULL)),
     CHECK(opening_kind <> 3 OR opening_task_title IS NOT NULL)
 );
@@ -96,6 +79,10 @@ CREATE TABLE "exchange" (
 CREATE TABLE "turn" (
     id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     exchange_id INTEGER NOT NULL REFERENCES exchange(id),
+    agent_id TEXT,
+    agent_address_json TEXT,
+    agent_effects_json TEXT,
+    agent_completion_json TEXT,
     native_turn_id TEXT,
     estimated_model_active_ms INTEGER NOT NULL DEFAULT 0 CHECK(typeof(estimated_model_active_ms) = 'integer' AND estimated_model_active_ms >= 0),
     native_model_active_ms INTEGER CHECK(native_model_active_ms IS NULL OR (typeof(native_model_active_ms) = 'integer' AND native_model_active_ms >= 0)),
@@ -135,6 +122,7 @@ CREATE TABLE "turn" (
     context_after INTEGER CHECK(context_after IS NULL OR (typeof(context_after) = 'integer' AND context_after >= 0)),
     context_compacted INTEGER CHECK(context_compacted IS NULL OR (typeof(context_compacted) = 'integer' AND context_compacted >= 0)),
     UNIQUE(exchange_id, id),
+    FOREIGN KEY(exchange_id, agent_id) REFERENCES agent(exchange_id, id),
     CHECK(state NOT IN (2, 3, 4) OR finished_at_ms IS NOT NULL),
     CHECK((native_completed_at_ms IS NULL) = (native_completion_digest IS NULL))
 );
@@ -146,17 +134,17 @@ CREATE TABLE "exchange_summary" (
     exchange_elapsed_ms INTEGER CHECK(exchange_elapsed_ms IS NULL OR (typeof(exchange_elapsed_ms) = 'integer' AND exchange_elapsed_ms >= 0)),
     opening_text_end_byte INTEGER CHECK(opening_text_end_byte IS NULL OR (typeof(opening_text_end_byte) = 'integer' AND opening_text_end_byte >= 0)),
     opening_access_label TEXT,
-    thinking_has_detail INTEGER NOT NULL CHECK(thinking_has_detail IN (0, 1)),
+    thinking_has_detail INTEGER NOT NULL DEFAULT 0 CHECK(thinking_has_detail IN (0, 1)),
     response_stream_id TEXT,
     response_text_end_byte INTEGER CHECK(response_text_end_byte IS NULL OR (typeof(response_text_end_byte) = 'integer' AND response_text_end_byte >= 0)),
     response_at_ms INTEGER,
     response_token_output_count INTEGER CHECK(response_token_output_count IS NULL OR (typeof(response_token_output_count) = 'integer' AND response_token_output_count >= 0)),
     response_duration_ms INTEGER CHECK(response_duration_ms IS NULL OR (typeof(response_duration_ms) = 'integer' AND response_duration_ms >= 0)),
     response_timing_complete INTEGER CHECK(response_timing_complete IN (0, 1)),
-    tool_count INTEGER NOT NULL CHECK(typeof(tool_count) = 'integer' AND tool_count >= 0),
-    tool_success_count INTEGER NOT NULL CHECK(typeof(tool_success_count) = 'integer' AND tool_success_count >= 0),
-    tool_failure_count INTEGER NOT NULL CHECK(typeof(tool_failure_count) = 'integer' AND tool_failure_count >= 0),
-    tool_denial_count INTEGER NOT NULL CHECK(typeof(tool_denial_count) = 'integer' AND tool_denial_count >= 0),
+    tool_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(tool_count) = 'integer' AND tool_count >= 0),
+    tool_success_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(tool_success_count) = 'integer' AND tool_success_count >= 0),
+    tool_failure_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(tool_failure_count) = 'integer' AND tool_failure_count >= 0),
+    tool_denial_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(tool_denial_count) = 'integer' AND tool_denial_count >= 0),
     tool_duration_ms INTEGER CHECK(tool_duration_ms IS NULL OR (typeof(tool_duration_ms) = 'integer' AND tool_duration_ms >= 0)),
     token_input_count INTEGER CHECK(token_input_count IS NULL OR (typeof(token_input_count) = 'integer' AND token_input_count >= 0)),
     token_cached_input_count INTEGER CHECK(token_cached_input_count IS NULL OR (typeof(token_cached_input_count) = 'integer' AND token_cached_input_count >= 0)),
@@ -170,14 +158,22 @@ CREATE TABLE "exchange_summary" (
     file_edits_diagnostic TEXT,
     check_latest_state INTEGER CHECK(check_latest_state IS NULL OR (typeof(check_latest_state) = 'integer' AND check_latest_state >= 0)),
     check_latest_diagnostic TEXT,
-    check_has_detail INTEGER NOT NULL CHECK(check_has_detail IN (0, 1)),
+    check_has_detail INTEGER NOT NULL DEFAULT 0 CHECK(check_has_detail IN (0, 1)),
     check_duration_ms INTEGER CHECK(check_duration_ms IS NULL OR (typeof(check_duration_ms) = 'integer' AND check_duration_ms >= 0)),
-    check_run_count INTEGER NOT NULL CHECK(typeof(check_run_count) = 'integer' AND check_run_count >= 0),
-    check_definition_count INTEGER NOT NULL CHECK(typeof(check_definition_count) = 'integer' AND check_definition_count >= 0),
-    check_definition_passed_count INTEGER NOT NULL CHECK(typeof(check_definition_passed_count) = 'integer' AND check_definition_passed_count >= 0),
-    check_case_count INTEGER NOT NULL CHECK(typeof(check_case_count) = 'integer' AND check_case_count >= 0),
-    check_case_passed_count INTEGER NOT NULL CHECK(typeof(check_case_passed_count) = 'integer' AND check_case_passed_count >= 0),
-    timeline_has_notices INTEGER NOT NULL CHECK(timeline_has_notices IN (0, 1)),
+    check_run_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(check_run_count) = 'integer' AND check_run_count >= 0),
+    check_definition_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(check_definition_count) = 'integer' AND check_definition_count >= 0),
+    check_definition_passed_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(check_definition_passed_count) = 'integer' AND check_definition_passed_count >= 0),
+    check_case_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(check_case_count) = 'integer' AND check_case_count >= 0),
+    check_case_passed_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(check_case_passed_count) = 'integer' AND check_case_passed_count >= 0),
+    response_text TEXT,
+    has_plan_edits INTEGER NOT NULL DEFAULT 0 CHECK(has_plan_edits IN (0, 1)),
+    question_answered_count INTEGER NOT NULL DEFAULT 0 CHECK(question_answered_count >= 0),
+    question_pending_count INTEGER NOT NULL DEFAULT 0 CHECK(question_pending_count >= 0),
+    question_withdrawn_count INTEGER NOT NULL DEFAULT 0 CHECK(question_withdrawn_count >= 0),
+    question_moved_count INTEGER NOT NULL DEFAULT 0 CHECK(question_moved_count >= 0),
+    agent_closed_count INTEGER CHECK(agent_closed_count >= 0),
+    agent_incomplete_count INTEGER CHECK(agent_incomplete_count >= 0),
+    agent_revision INTEGER NOT NULL DEFAULT 0 CHECK(agent_revision >= 0),
     context_before INTEGER CHECK(context_before IS NULL OR (typeof(context_before) = 'integer' AND context_before >= 0)),
     context_after INTEGER CHECK(context_after IS NULL OR (typeof(context_after) = 'integer' AND context_after >= 0)),
     context_compacted INTEGER CHECK(context_compacted IS NULL OR (typeof(context_compacted) = 'integer' AND context_compacted >= 0)),
@@ -496,33 +492,22 @@ CREATE TABLE question_message (
     FOREIGN KEY(question_id, reply_to_id) REFERENCES question_message(question_id, id)
 );
 
-CREATE TABLE subagent (
-    session_id TEXT NOT NULL PRIMARY KEY REFERENCES session(id),
-    profile TEXT NOT NULL,
-    model_id TEXT NOT NULL,
-    service_tier INTEGER NOT NULL CHECK(typeof(service_tier) = 'integer' AND service_tier >= 0),
-    nickname TEXT,
-    source TEXT NOT NULL,
-    instructions TEXT NOT NULL,
-    builtin_agent_id TEXT,
-    forked INTEGER NOT NULL CHECK(forked IN (0, 1)),
-    reasoning_effort TEXT NOT NULL,
-    context_window TEXT,
-    approval_mode TEXT NOT NULL,
-    write_access TEXT NOT NULL
+CREATE TABLE agent (
+  exchange_id INTEGER NOT NULL REFERENCES exchange(id) ON DELETE CASCADE,
+  id TEXT NOT NULL, parent_id TEXT, origin_turn_id INTEGER NOT NULL,
+  invocation_key TEXT NOT NULL, native_id TEXT NOT NULL, native_thread_id TEXT,
+  identity_json TEXT NOT NULL, ancillary_json TEXT,
+  nickname TEXT, definition TEXT, task TEXT, model_id TEXT, reasoning_effort TEXT, service_tier TEXT,
+  state TEXT NOT NULL CHECK (state IN ('active','completed','failed','cancelled','interrupted','closed','incomplete')),
+  started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, failure_json TEXT,
+  tool_count INTEGER, tool_success_count INTEGER, tool_denial_count INTEGER, tool_duration_ms INTEGER,
+  input_tokens INTEGER, cached_input_tokens INTEGER, output_tokens INTEGER, file_changed_count INTEGER,
+  PRIMARY KEY (exchange_id, id),
+  UNIQUE (exchange_id, invocation_key, native_id),
+  FOREIGN KEY (exchange_id, origin_turn_id) REFERENCES turn(exchange_id, id) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (exchange_id, parent_id) REFERENCES agent(exchange_id, id) DEFERRABLE INITIALLY DEFERRED,
+  CHECK (parent_id IS NULL OR parent_id <> id)
 );
-
-CREATE TABLE pending_messages (
-    id TEXT NOT NULL PRIMARY KEY,
-    recipient_session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
-    payload BLOB NOT NULL
-) STRICT;
-
-CREATE INDEX pending_status_change_source ON pending_messages (
-    json_extract(CAST(payload AS TEXT), '$.status_change.message.turn.kind.context.source.workspace'),
-    json_extract(CAST(payload AS TEXT), '$.status_change.message.turn.kind.context.source.base')
-) WHERE CASE WHEN json_valid(CAST(payload AS TEXT))
-    THEN json_type(CAST(payload AS TEXT), '$.status_change') END = 'object';
 
 CREATE TABLE question_operation (
     session_id TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
@@ -578,11 +563,11 @@ CREATE INDEX exchange_status_change_source ON exchange(
     THEN json_extract(opening_generated_input_json, '$.kind') END = 'status_change';
 CREATE INDEX exchange_opening_prompt ON exchange(session_id, opening_prompt_id, opened_at_ms, id)
     WHERE opening_prompt_id IS NOT NULL;
-CREATE INDEX exchange_assigning ON exchange(assigning_exchange_id, state, opened_at_ms, id)
-    WHERE assigning_exchange_id IS NOT NULL;
-CREATE UNIQUE INDEX exchange_assignment_operation ON exchange(assigning_session_id, assignment_operation_id)
-    WHERE assignment_operation_id IS NOT NULL;
-CREATE INDEX turn_exchange_request ON turn(exchange_id, requested_at_ms, id);
+CREATE INDEX session_source_turn ON session(source_turn_id);
+CREATE INDEX agent_exchange_order ON agent(exchange_id, started_at_ms, id);
+CREATE UNIQUE INDEX native_agent_turn ON turn(exchange_id, agent_id, native_turn_id) WHERE agent_id IS NOT NULL;
+CREATE INDEX turn_agent ON turn(exchange_id, agent_id, id);
+CREATE INDEX turn_exchange_request ON turn(exchange_id, requested_at_ms, id) WHERE agent_id IS NULL;
 CREATE INDEX tool_call_exchange_position ON tool_call(exchange_id, display_at_ms, id);
 CREATE INDEX skill_read_exchange_position ON skill_read(exchange_id, display_at_ms, id);
 CREATE INDEX instruction_read_exchange_position ON instruction_read(exchange_id, display_at_ms, id);
@@ -621,7 +606,6 @@ CREATE INDEX check_exchange_admission ON "check"(exchange_id, admitted_at_ms, id
 CREATE INDEX check_result_artifact ON "check"(result_artifact_id) WHERE result_artifact_id IS NOT NULL;
 CREATE INDEX prompt_recall ON prompt(id) WHERE recall_eligible = 1;
 
-CREATE INDEX pending_messages_recipient ON pending_messages(recipient_session_id);
 CREATE UNIQUE INDEX command_receipt_committed_acceptance ON command_receipt(session_id, acceptance_key)
     WHERE state = 'committed' AND acceptance_key IS NOT NULL;
 CREATE INDEX command_receipt_pending ON command_receipt(session_id, command_id) WHERE state = 'pending';
@@ -633,6 +617,7 @@ CREATE VIEW saved_body AS
     SELECT opening_stream_id AS body_id, opening_text AS body FROM exchange WHERE opening_text IS NOT NULL
     UNION ALL SELECT authored_stream_id, authored_text FROM prompt WHERE authored_text IS NOT NULL
     UNION ALL SELECT stream_id, body FROM exchange_text WHERE body IS NOT NULL
+    UNION ALL SELECT response_stream_id, response_text FROM exchange_summary WHERE response_text IS NOT NULL
     UNION ALL SELECT detail_stream_id, detail_text FROM compaction WHERE detail_text IS NOT NULL
     UNION ALL SELECT summary_stream_id, summary_text FROM compaction WHERE summary_text IS NOT NULL
     UNION ALL SELECT body_stream_id, body_text FROM notice WHERE body_text IS NOT NULL
@@ -640,6 +625,7 @@ CREATE VIEW saved_body AS
     UNION ALL SELECT stream_id, body FROM question_message WHERE body IS NOT NULL;
 CREATE INDEX exchange_opening_body ON exchange(opening_stream_id) WHERE opening_text IS NOT NULL;
 CREATE INDEX prompt_authored_body ON prompt(authored_stream_id) WHERE authored_text IS NOT NULL;
+CREATE INDEX response_body ON exchange_summary(response_stream_id) WHERE response_text IS NOT NULL;
 CREATE INDEX message_body ON exchange_text(stream_id) WHERE body IS NOT NULL;
 CREATE INDEX compaction_detail_body ON compaction(detail_stream_id) WHERE detail_text IS NOT NULL;
 CREATE INDEX compaction_summary_body ON compaction(summary_stream_id) WHERE summary_text IS NOT NULL;

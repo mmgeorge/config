@@ -3,8 +3,6 @@ use crate::ensure;
 use crate::{Context, Result};
 use crate::{
     identity::{read_id, row_id},
-    session::ForkState,
-    state_code::StateCode,
     turn::TurnOwner,
 };
 use forge_exchange::{
@@ -114,35 +112,19 @@ pub fn usage_turns(
     mut add: impl FnMut(UsageTurn<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut statement = connection.prepare_cached(
-                "WITH RECURSIVE member(id) AS (
-                     SELECT id FROM session WHERE id = ?1 AND deleted = 0
-                     UNION
-                     SELECT child.id FROM session AS child JOIN member ON child.parent_id = member.id
-                     WHERE child.session_type = 4
-                 ), owners(id, profile, provider, native_id, forked) AS (
-                     SELECT session.id, subagent.profile, provider, provider_thread_id,
-                            (fork.source_turn_id IS NOT NULL AND fork.state <> ?4)
-                                OR coalesce(fork.state = ?3, 0) OR coalesce(subagent.forked, 0)
-                     FROM member JOIN session USING (id)
-                     LEFT JOIN subagent ON subagent.session_id = session.id
-                     LEFT JOIN fork ON fork.session_id = session.id
-                     WHERE session.deleted = 0
-                 )
-                 SELECT owner.id, owner.profile, owner.provider, owner.native_id, owner.forked,
-                        CASE WHEN ?2 THEN turn.model_id END, turn.usage_breakdown_json
-                 FROM owners AS owner
-                 JOIN exchange ON exchange.session_id = owner.id
-                 JOIN turn ON turn.exchange_id = exchange.id
-                 WHERE turn.started_at_ms IS NOT NULL OR turn.usage_breakdown_json IS NOT NULL
-                 ORDER BY exchange.id, turn.id",
-            )?;
-    let mut rows = statement.query(params![
-        root,
-        include_model,
-        StateCode(ForkState::ReadyCopied),
-        // A continued chat's source turn inherits no native context.
-        StateCode(ForkState::Ready),
-    ])?;
+        "SELECT s.id, CASE WHEN t.agent_id IS NOT NULL THEN coalesce(a.definition, a.native_id) END,
+                t.provider, CASE WHEN t.agent_id IS NULL THEN s.provider_thread_id ELSE a.native_thread_id END,
+                s.source_turn_id IS NOT NULL AND s.provider IS parent.provider,
+                CASE WHEN ?2 THEN t.model_id END, t.usage_breakdown_json
+         FROM session s JOIN exchange e ON e.session_id = s.id
+         JOIN turn t ON t.exchange_id = e.id
+         LEFT JOIN session parent ON parent.id = s.parent_id
+         LEFT JOIN agent a ON a.exchange_id = e.id AND a.id = t.agent_id
+         WHERE s.id = ?1 AND s.deleted = 0
+           AND (t.started_at_ms IS NOT NULL OR t.usage_breakdown_json IS NOT NULL)
+         ORDER BY e.id, t.id",
+    )?;
+    let mut rows = statement.query(params![root, include_model])?;
     while let Some(row) = rows.next()? {
         let breakdown: Option<String> = row.get(6)?;
         add(UsageTurn {
@@ -202,7 +184,7 @@ pub fn save_settled_usage(
         return Ok(SettledUsage::Duplicate);
     };
     let turn_count: i64 = transaction.query_row(
-        "SELECT count(*) FROM turn WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL",
+        "SELECT count(*) FROM turn WHERE agent_id IS NULL AND exchange_id = ?1 AND started_at_ms IS NOT NULL",
         [row_id(owner.exchange_id)?],
         |row| row.get(0),
     )?;
@@ -257,7 +239,7 @@ pub fn ledger(
     let mut metrics = ExchangeMetrics::from_usage_baseline(serde_json::from_str(&baseline)?);
     let mut statement = connection.prepare_cached(
         "SELECT id, usage_reports_json, usage_completion_position, usage_completion_duration_ms
-         FROM turn WHERE exchange_id = ?1
+         FROM turn WHERE agent_id IS NULL AND exchange_id = ?1
             AND (usage_reports_json <> '{}' OR usage_completion_position IS NOT NULL)",
     )?;
     let thread_id = ThreadId::host(
@@ -352,6 +334,41 @@ pub fn commit_resident_usage(connection: &Connection, exchange: &Exchange) -> Re
             complete_total(reasoning)?,
         ])?;
     }
+    Ok(())
+}
+
+/// Persist a native child's measurements against its local row, never its root invocation.
+pub fn commit_child_usage(
+    connection: &Connection,
+    exchange: i64,
+    local: i64,
+    agent: &str,
+    record: &Exchange,
+) -> Result<()> {
+    let address = record.turn[0].provider();
+    let reports = record
+        .metrics
+        .usage_records()
+        .map(|(slot, _, report)| (slot, report))
+        .collect();
+    let breakdown = record.metrics.turn_usage_breakdown(address);
+    let [input, output, cached, reasoning, _, _] = breakdown;
+    connection.execute(
+        "UPDATE turn SET usage_reports_json=?4, usage_breakdown_json=?5,
+        input_tokens=?6,output_tokens=?7,cached_input_tokens=?8,reasoning_tokens=?9
+        WHERE exchange_id=?1 AND id=?2 AND agent_id=?3",
+        params![
+            exchange,
+            local,
+            agent,
+            encode_reports(&reports)?,
+            serde_json::to_string(&breakdown)?,
+            complete_total(input)?,
+            complete_total(output)?,
+            complete_total(cached)?,
+            complete_total(reasoning)?
+        ],
+    )?;
     Ok(())
 }
 
@@ -485,7 +502,9 @@ fn refresh_summary_totals(
     connection.execute(
         "UPDATE exchange_summary SET token_input_count = ?2, token_cached_input_count = ?3,
              token_output_count = ?4, response_duration_ms = ?5
-         WHERE exchange_id = ?1",
+         WHERE exchange_id = ?1 AND EXISTS (
+             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5)
+         )",
         params![
             exchange_id,
             usage.input,
@@ -541,9 +560,11 @@ fn refresh_model_output(connection: &Connection, exchange_id: i64) -> Result<()>
     connection.execute(
         "UPDATE exchange_summary SET response_token_output_count = (
              SELECT CASE WHEN count(*) = count(output_tokens) THEN sum(output_tokens) END
-             FROM turn WHERE exchange_id = ?1 AND estimated_model_active_ms > 0
+             FROM turn WHERE agent_id IS NULL AND exchange_id = ?1 AND estimated_model_active_ms > 0
                 AND completion_reason = ?2
-         ) WHERE exchange_id = ?1 AND estimated_model_active_ms > 0",
+         ) WHERE exchange_id = ?1 AND estimated_model_active_ms > 0 AND EXISTS (
+             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5)
+         )",
         params![exchange_id, normal],
     )?;
     Ok(())

@@ -28,7 +28,7 @@ async fn initialization_reports_incomplete_current_schema() -> Result<()> {
     assert!(
         error
             .message
-            .contains("Required table pending_messages is missing"),
+            .contains("Required table command_receipt is missing"),
         "{}",
         error.message
     );

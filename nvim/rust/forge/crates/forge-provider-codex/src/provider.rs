@@ -2,8 +2,8 @@
 
 mod background;
 mod callback;
-mod children;
 pub(crate) mod catalog;
+mod children;
 mod cleanup;
 mod close;
 mod compact;
@@ -56,7 +56,6 @@ type BindingOperation = (
 pub struct CodexProvider {
     command: Vec<String>,
     runtime: Arc<CodexRuntime>,
-    generation_only: bool,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<CodexBinding>>>>,
     owners: Arc<Mutex<HashMap<forge_provider_api::ThreadId, BindingId>>>,
     catalog: Arc<Mutex<Option<CatalogConnection>>>,
@@ -101,7 +100,6 @@ impl CodexProvider {
     fn from_runtime(command: Vec<String>, runtime: CodexRuntime) -> Self {
         Self {
             runtime: Arc::new(runtime),
-            generation_only: false,
             command,
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
@@ -118,11 +116,6 @@ impl CodexProvider {
             pending_inputs: Arc::new(forge_provider_runtime::pending_input::PendingInputs::new()),
             records: Arc::new(crate::operation::Records::new()),
         }
-    }
-
-    pub(crate) fn generation_only(mut self, enabled: bool) -> Self {
-        self.generation_only = enabled;
-        self
     }
 }
 
@@ -149,7 +142,11 @@ impl Provider for CodexProvider {
                 crate::REGISTRATION.registration().descriptor(),
             ),
         };
-        Ok(forge_provider_codex_definition::capability_report(manifest, binding, native_agents))
+        Ok(forge_provider_codex_definition::capability_report(
+            manifest,
+            binding,
+            native_agents,
+        ))
     }
 
     fn thread_rename(&self, binding: &BindingId, name: &str) {
@@ -690,13 +687,18 @@ impl Provider for CodexProvider {
             QueryContext::Binding(id) => {
                 let session = self.binding(&id).await?;
                 if session.is_fenced() {
-                    return Err(failure(ProviderOperation::Inspect, ProviderFailureKind::SessionMissing));
+                    return Err(failure(
+                        ProviderOperation::Inspect,
+                        ProviderFailureKind::SessionMissing,
+                    ));
                 }
                 (session.workspace.clone(), Some(session))
             }
         };
         let read_failure = || failure(ProviderOperation::Inspect, ProviderFailureKind::Rejected);
-        let interactive = binding.as_ref().is_some_and(|session| session.native_agents.load(Ordering::Acquire));
+        let interactive = binding
+            .as_ref()
+            .is_some_and(|session| session.native_agents.load(Ordering::Acquire));
         let mut roles = tokio::task::spawn_blocking(move || catalog::agent_files(&workspace))
             .await
             .map_err(|error| read_failure().with_source(error))?
@@ -705,7 +707,10 @@ impl Provider for CodexProvider {
             children::recover_roles(&session).await;
             let resources = session.resources.lock().await;
             if session.is_fenced() || session.native_agents.load(Ordering::Acquire) != interactive {
-                return Err(failure(ProviderOperation::Inspect, ProviderFailureKind::BindingClosed));
+                return Err(failure(
+                    ProviderOperation::Inspect,
+                    ProviderFailureKind::BindingClosed,
+                ));
             }
             for (role, scope) in &mut roles {
                 resources.describe_role(role, *scope);

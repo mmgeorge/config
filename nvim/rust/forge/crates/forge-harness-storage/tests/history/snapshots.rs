@@ -6,7 +6,7 @@ use forge_harness_storage::{
     context_growth::write_resident,
     exchange_summary::record::CompletedExchangeSummary,
     inspection,
-    projection::{Body, exchange, text_prefixes},
+    projection::{Body, exchange},
 };
 use rusqlite::params;
 
@@ -19,7 +19,10 @@ fn checkpoint_comparison_follows_the_exchange_after_a_session_move() -> Result<(
     let before;
     let after;
     {
-        #[expect(clippy::disallowed_methods, reason = "exercise a disposable history database")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "exercise a disposable history database"
+        )]
         let mut history = HistoryConnection::open(data.path())?;
         let objects = objects::open(data.path())?;
         let transaction = history.transaction()?;
@@ -36,6 +39,7 @@ fn checkpoint_comparison_follows_the_exchange_after_a_session_move() -> Result<(
              VALUES (1, 'source', 3, 1, 0, 'original checkout', ?1, ?2)",
             params![before, after],
         )?;
+        transaction.execute("INSERT INTO exchange_summary (exchange_id) VALUES (1)", [])?;
         transaction.commit()?;
     }
     let (initial, closing, _) =
@@ -74,10 +78,13 @@ fn checkpoint_at(
 fn resident_measurements_reach_their_turn_rows() -> Result<()> {
     let mut connection = super::database(&["source"])?;
     connection.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'source', 1, 1, 0);
+        "BEGIN;
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 1, 1, 0, 'workspace');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, started_at_ms)
-         VALUES (1, 1, 'mock', 1, 2, 2), (2, 1, 'mock', 1, 4, 4);",
+         VALUES (1, 1, 'mock', 1, 2, 2), (2, 1, 'mock', 1, 4, 4);
+         COMMIT;",
     )?;
     let mut exchange = forge_exchange::test_support::running_exchange("source");
     exchange.id = "1".into();
@@ -105,10 +112,11 @@ fn saved_opening_requires_visibility_and_keeps_its_pinned_extent() -> Result<()>
     let snapshot = connection.transaction()?;
     snapshot.execute(
         "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms,
-                               opening_stream_id, opening_text, opening_text_end_byte)
-         VALUES (1, 'source', 3, 1, 0, 5, 'opening', ?1, ?2)",
+                               opening_stream_id, opening_text, opening_text_end_byte, workspace_path)
+         VALUES (1, 'source', 3, 1, 0, 5, 'opening', ?1, ?2, 'workspace')",
         params!["aébound", "aébound".len()],
     )?;
+    snapshot.execute("INSERT INTO exchange_summary (exchange_id) VALUES (1)", [])?;
     let mut summary = CompletedExchangeSummary::new(1, ExchangeOutcome::Complete);
     summary.opening_text_end_byte = Some(3);
     summary.write_row(&snapshot)?;
@@ -116,13 +124,20 @@ fn saved_opening_requires_visibility_and_keeps_its_pinned_extent() -> Result<()>
     assert!(exchange::saved_exchange(&snapshot, "fork", 1, &[])?.is_none());
     let inherited = exchange::saved_exchange(&snapshot, "fork", 1, &[1])?.unwrap();
     assert_eq!(inherited.opening.session_id, "source");
-    assert_eq!(inherited.summary.as_ref(), &summary);
-    let visible = exchange::collapsed_exchanges(&snapshot, "fork", &[1])?;
+    assert_eq!(inherited.summary.as_deref(), Some(&summary));
+    let visible = exchange::collapsed_exchanges(&snapshot, "fork", &[1], 2)?;
     assert_eq!(visible.len(), 1);
     let stream = visible[0].opening.opening_stream_id.as_deref().unwrap();
-    let end = visible[0].summary.opening_text_end_byte.unwrap();
-    let prefixes = text_prefixes(&snapshot, vec![(stream, end, true)], 2)?;
-    assert_eq!(prefixes[&(stream, end)].as_ref(), &"aé".as_bytes()[..2]);
+    let end = visible[0]
+        .summary
+        .as_ref()
+        .unwrap()
+        .opening_text_end_byte
+        .unwrap();
+    assert_eq!(
+        visible[0].opening_preview.as_deref(),
+        Some(&"aé".as_bytes()[..2])
+    );
     let body = Body {
         stream_id: stream,
         byte_end: Some(end.try_into()?),
@@ -132,26 +147,20 @@ fn saved_opening_requires_visibility_and_keeps_its_pinned_extent() -> Result<()>
     assert_eq!(final_page.next_offset, None);
     assert_eq!(final_page.total, 3);
     assert!(body.read(&snapshot, 4, 1).is_err());
-    assert!(text_prefixes(&snapshot, vec![(stream, 100, true)], 2).is_err());
     Ok(())
 }
 
-/// Keep old agent folds discoverable and render measured headings from the parent alone.
+/// Render a measured native Agents heading without inspecting child rows.
 #[test]
 fn agent_outcomes_distinguish_failed_children_from_missing_measurements() -> Result<()> {
     let mut connection = super::database(&["root", "child"])?;
     let transaction = connection.transaction()?;
     transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
-         VALUES (1, 'root', 3, 1, 4, 0), (2, 'root', 3, 5, 6, 0), (3, 'root', 3, 7, 9, 0);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
-                               assigning_exchange_id, assigning_session_id)
-         VALUES (4, 'child', 3, 2, 3, 1, 1, 'root');",
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'root', 3, 1, 4, 0, 'workspace'), (2, 'root', 3, 5, 6, 0, 'workspace'),
+                (3, 'root', 3, 7, 9, 0, 'workspace');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1), (2), (3);",
     )?;
-    super::deny_selects(&transaction)?;
-    for id in [1, 2] {
-        CompletedExchangeSummary::new(id, ExchangeOutcome::Complete).write_row(&transaction)?;
-    }
     let mut measured = CompletedExchangeSummary::new(3, ExchangeOutcome::Complete);
     measured.agent_totals = AgentTotals {
         agent_completed_count: Some(0),
@@ -171,16 +180,16 @@ fn agent_outcomes_distinguish_failed_children_from_missing_measurements() -> Res
     measured.write_row(&transaction)?;
     super::allow_reads(&transaction)?;
 
-    let mut rows = exchange::collapsed_exchanges(&transaction, "root", &[])?;
-    rows.sort_by_key(|row| row.summary.exchange_id);
+    let mut rows = exchange::collapsed_exchanges(&transaction, "root", &[], 0)?;
+    rows.sort_by_key(|row| row.id);
     assert_eq!(rows.len(), 3);
-    assert!(rows[0].opening.has_agents);
+    assert!(!rows[0].opening.has_agents);
     assert!(!rows[1].opening.has_agents);
     assert!(rows[2].opening.has_agents);
-    assert_eq!(*rows[2].summary, measured);
+    assert_eq!(rows[2].summary.as_deref(), Some(&measured));
     let addressed = exchange::saved_exchange(&transaction, "root", 3, &[])?.unwrap();
     assert!(addressed.opening.has_agents);
-    assert_eq!(*addressed.summary, measured);
+    assert_eq!(addressed.summary.as_deref(), Some(&measured));
     Ok(())
 }
 
@@ -189,8 +198,9 @@ fn prepared_summary_writes_preserve_nullable_credits() -> Result<()> {
     let mut connection = super::database(&["source"])?;
     let transaction = connection.transaction()?;
     transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms)
-         VALUES (1, 'source', 3, 1, 0, 5);",
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms, workspace_path)
+         VALUES (1, 'source', 3, 1, 0, 5, 'workspace');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);",
     )?;
     let mut summary = CompletedExchangeSummary::new(1, ExchangeOutcome::Complete);
     for credits in [None, Some(0)] {
@@ -216,19 +226,22 @@ fn saved_inspection_uses_local_entities_without_event_reads() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let connection = super::database(&[])?;
     connection.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, session_type, provider,
+        "BEGIN;
+         INSERT INTO session (id, workspace_path, name, session_type, provider,
                               settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('source', '.', '', 0, 'codex', '{}', 0, 0, 0);
          INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
                               settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('fork', '.', '', 5, 'source', 'codex', '{}', 0, 0, 0);
          INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms,
-                               observed_elapsed_ms, opening_kind)
-         VALUES (1, 'source', 3, 1, 9, 6, 0);
+                               observed_elapsed_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 3, 1, 9, 6, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, started_at_ms,
                            finished_at_ms, provider_boundary_id, completion_reason)
          VALUES (1, 1, 'codex', 2, 2, 3, 9, 'native-boundary', '\"normal\"');
-         INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork', 0, 1);",
+         UPDATE session SET source_turn_id = 1 WHERE id = 'fork';
+         COMMIT;",
     )?;
     super::deny_event_reads(&connection)?;
 
@@ -248,8 +261,10 @@ fn saved_inspection_uses_local_entities_without_event_reads() -> Result<()> {
 fn saved_thought_breaks_equal_timestamps_by_row_kind_and_id() -> Result<()> {
     let connection = super::database(&["source"])?;
     connection.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'source', 1, 1, 0);
+        "BEGIN;
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'source', 1, 1, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
          VALUES (1, 1, 'mock', 1, 1);
          INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title)
@@ -258,7 +273,8 @@ fn saved_thought_breaks_equal_timestamps_by_row_kind_and_id() -> Result<()> {
          INSERT INTO skill_read (id, exchange_id, turn_id, display_at_ms, tool_call_id, resource_id,
              name, path) VALUES (1, 1, 1, 10, 3, 'catalog:skill', 'Review', 'Review.md');
          INSERT INTO instruction_read (id, exchange_id, turn_id, display_at_ms, path, file_name)
-         VALUES (1, 1, 1, 9, 'AGENTS.md', 'AGENTS.md');",
+         VALUES (1, 1, 1, 9, 'AGENTS.md', 'AGENTS.md');
+         COMMIT;",
     )?;
     super::deny_event_reads(&connection)?;
     let rows = activity::exchange(&connection, 1)?;

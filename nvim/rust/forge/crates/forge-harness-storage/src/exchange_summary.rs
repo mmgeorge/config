@@ -5,7 +5,7 @@ use forge_exchange::{Exchange, TerminalTurn, ToolCounter, tool_duration::ToolInt
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub mod record;
-const TERMINAL: &str = "owner.state IN (3, 4, 5, 6)";
+const TERMINAL: &str = "owner.closed_at_ms IS NOT NULL AND owner.state IN (3, 4, 5)";
 
 /// Test if the addressed session owns a terminal summary.
 pub fn has_exchange_summary(
@@ -33,12 +33,6 @@ pub fn apply_sections(
         summary.exchange_id,
         summary.response_stream_id.as_deref(),
     )?;
-    summary.timeline_has_notices = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM notice WHERE exchange_id = ?1 AND retired_at_ms IS NULL
-                       AND kind NOT BETWEEN 18 AND 21)",
-        [summary.exchange_id],
-        |row| row.get(0),
-    )?;
 
     Ok(())
 }
@@ -50,13 +44,15 @@ pub fn has_thought_detail(
     selected_response: Option<&str>,
 ) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tool_call WHERE exchange_id = ?1)
-              OR EXISTS(SELECT 1 FROM skill_read WHERE exchange_id = ?1)
-              OR EXISTS(SELECT 1 FROM instruction_read WHERE exchange_id = ?1)
+        "WITH root_turns AS (SELECT id FROM turn WHERE exchange_id = ?1 AND agent_id IS NULL)
+         SELECT EXISTS(SELECT 1 FROM tool_call WHERE exchange_id = ?1 AND turn_id IN root_turns)
+              OR EXISTS(SELECT 1 FROM skill_read WHERE exchange_id = ?1 AND turn_id IN root_turns)
+              OR EXISTS(SELECT 1 FROM instruction_read WHERE exchange_id = ?1 AND turn_id IN root_turns)
               OR EXISTS(SELECT 1 FROM exchange_text WHERE exchange_id = ?1 AND kind IS NOT NULL
-                        AND text_end_byte > 0 AND stream_id IS NOT ?2)
-              OR EXISTS(SELECT 1 FROM steer WHERE exchange_id = ?1)
-              OR EXISTS(SELECT 1 FROM compaction WHERE exchange_id = ?1 AND visible = 1 AND state <> 0)",
+                        AND turn_id IN root_turns AND text_end_byte > 0 AND stream_id IS NOT ?2)
+              OR EXISTS(SELECT 1 FROM steer WHERE exchange_id = ?1 AND turn_id IN root_turns)
+              OR EXISTS(SELECT 1 FROM compaction WHERE exchange_id = ?1 AND visible = 1 AND state <> 0
+                        AND (turn_id IS NULL OR turn_id IN root_turns))",
         params![exchange_id, selected_response],
         |row| row.get(0),
     )?)
@@ -68,6 +64,14 @@ pub fn update_resident_terminal(
     exchange: &Exchange,
     terminal: &TerminalTurn,
 ) -> Result<()> {
+    if !matches!(
+        exchange.state(),
+        forge_exchange::ExchangeState::Complete
+            | forge_exchange::ExchangeState::Failed
+            | forge_exchange::ExchangeState::Cancelled
+    ) {
+        return Ok(());
+    }
     let usage = exchange.metrics.completion_measurements(&terminal.usage);
     let mut measured_turn = exchange
         .turn
@@ -158,22 +162,12 @@ pub fn saved(
                 owner.closing_checkpoint_id AS file_checkpoint_after_id
          FROM exchange_summary AS saved
              JOIN exchange AS owner ON owner.id = saved.exchange_id
-             WHERE owner.session_id = ?1 AND owner.id = ?2",
+             WHERE owner.session_id = ?1 AND owner.id = ?2 AND owner.closed_at_ms IS NOT NULL
+               AND owner.state IN (3, 4, 5)",
             params![session_id, id],
             record::CompletedExchangeSummary::read,
         )
         .optional()?;
 
     Ok(saved)
-}
-
-/// Check assignment ownership before counting provider paths.
-pub fn assigned(connection: &Connection, session_id: &str, exchange_id: i64) -> Result<bool> {
-    let assigned: bool = connection.query_row(
-        "SELECT assigning_exchange_id IS NOT NULL FROM exchange WHERE id = ?1 AND session_id = ?2",
-        params![exchange_id, session_id],
-        |row| row.get(0),
-    )?;
-
-    Ok(assigned)
 }

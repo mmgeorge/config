@@ -95,7 +95,7 @@ impl SqliteStore {
         focus: Option<(&str, &str)>,
     ) -> Result<(BufferSnapshot, Vec<SavedTranscriptTarget>, Option<BlockId>)> {
         self.read_snapshot(|| {
-            let page = self.collapsed_document(session_id, width, heading_display)?;
+            let page = self.collapsed_document(session_id, width, heading_display, false)?;
             let mut target = Vec::new();
             for entry in &page.entries {
                 target.extend(entry_targets(&self.connection, session_id, entry, None)?);
@@ -626,43 +626,6 @@ fn section_version(
                 .collect();
             return fingerprint(&rows).map(Some);
         }
-        if matches!(kind, "spawned-agents" | "resumed-agents") {
-            let ids = members
-                .iter()
-                .filter_map(|member| {
-                    member
-                        .id
-                        .0
-                        .strip_prefix(&format!("{exchange}:saved-agent-reference:"))
-                        .and_then(|id| id.parse::<i64>().ok())
-                })
-                .collect::<HashSet<_>>();
-            let source_session = persisted::source_session(connection, exchange_id)?;
-            let references = forge_harness_storage::delegation::history::parent_references(
-                connection,
-                ExchangeOwner {
-                    session_id: &source_session,
-                    exchange_id: exchange,
-                },
-                false,
-            )?;
-            let rows: Vec<_> = references
-                .into_iter()
-                .filter(|reference| ids.contains(&reference.row_id))
-                .map(|reference| {
-                    (
-                        reference.row_id,
-                        reference.display_at_ms,
-                        reference.name,
-                        reference.provider,
-                        reference.profile,
-                        reference.model_id,
-                        reference.service_tier,
-                    )
-                })
-                .collect();
-            return fingerprint(&rows).map(Some);
-        }
     }
     if key.starts_with("history-tools:") {
         let end = &block.metadata.fold[0].end.block;
@@ -723,8 +686,6 @@ fn section_version(
     {
         Some("summary" | "initial") => {
             let activity = activity::exchange(connection, exchange_id)?;
-            let mut questions = question::list(connection, &[exchange_id])?;
-            questions.retain(|question| question.exchange_id == exchange_id);
             let mut notices = notice::current_for_exchanges(connection, &[exchange_id])?;
             notices.retain(|notice| {
                 matches!(
@@ -732,18 +693,21 @@ fn section_version(
                     notice::NoticeKind::Status(notice::StatusNotice::ApprovalTimeout)
                 )
             });
-            return fingerprint(&(activity, questions, notices)).map(Some);
+            return fingerprint(&(activity, notices)).map(Some);
         }
         Some("agents") => {
             if let Some(version) = &entry.agent_summary_version {
                 return Ok(Some(version.clone()));
             }
-            return fingerprint(&display::saved_agents(connection, exchange_id)?).map(Some);
+            return Ok(None);
         }
         Some("start" | "origin" | "prompt") => {
             let source = persisted::opening_version(connection, exchange_id)?;
             let questions = question::list(connection, &[exchange_id])?;
             return fingerprint(&(source, questions)).map(Some);
+        }
+        Some("questions") => {
+            return fingerprint(&question::list(connection, &[exchange_id])?).map(Some);
         }
         Some(suffix) if suffix.starts_with("question-set:") => {
             let set_id = suffix.trim_start_matches("question-set:");

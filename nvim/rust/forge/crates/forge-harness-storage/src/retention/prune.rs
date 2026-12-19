@@ -52,11 +52,7 @@ pub fn prune_reachable(connection: &Connection, retained: &RetainedHistory) -> R
         &dead_compactions,
     )?;
     connection.execute(
-        "DELETE FROM fork WHERE session_id IN (SELECT value FROM json_each(?1))",
-        [&sessions],
-    )?;
-    connection.execute(
-        "DELETE FROM subagent WHERE session_id IN (SELECT value FROM json_each(?1))",
+        "UPDATE session SET source_turn_id = NULL WHERE id IN (SELECT value FROM json_each(?1))",
         [&sessions],
     )?;
     for statement in [
@@ -73,6 +69,8 @@ pub fn prune_reachable(connection: &Connection, retained: &RetainedHistory) -> R
         "DELETE FROM exchange_text WHERE exchange_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM steer WHERE exchange_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM tool_call WHERE exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM turn WHERE agent_id IS NOT NULL AND exchange_id IN (SELECT value FROM json_each(?1))",
+        "DELETE FROM agent WHERE exchange_id IN (SELECT value FROM json_each(?1))",
     ] {
         connection.execute(statement, [&exchanges])?;
     }

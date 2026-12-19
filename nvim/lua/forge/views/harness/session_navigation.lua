@@ -275,6 +275,7 @@ function M.history_clear()
 end
 
 ---@class ForgeHarnessSessionActivation
+---@field startup? ForgeHarnessStartupTrace
 ---@field state? ForgeHarnessPresentationState
 ---@field open_mode? "current"|"tab"
 ---@field interaction_mode? "reconcile"
@@ -402,6 +403,7 @@ local function switch_in_place(result, source, existing, options)
   -- The controller acts on the active view; the source stays selected while the target prepares.
   local selected = session.harness
   session.activate_harness(target)
+  if options.startup then target.startup_trace = options.startup end
   controller().activate_snapshot(result, { present_questions = false })
   controller().attach()
   controller().attach_transcript(target.transcript_buf)
@@ -663,6 +665,7 @@ function M.activate(result, options)
   register(state, next_session.id)
   state.ready = source_state.ready
   if options.focus == false then session.activate_harness(state) else activate_state(state) end
+  if options.startup then state.startup_trace = options.startup end
   controller().activate_snapshot(result, { present_questions = options.focus ~= false })
   controller().attach()
   controller().attach_transcript(state.transcript_buf)
@@ -704,24 +707,22 @@ function M.retain(result)
   return state
 end
 
----A view opened before the host answers a new-session request, so the tab appears at once. A
----refusal removes it again (`fail_pending`); success binds it to the created session. A fork opens
----no such view: its tab opens only once the host accepts the fork (`open_fork`), because the host
----refuses a fork of a source with running children or of a fork still in its first turn, and a
----tab opened for such a request was drawn before the refusal closed it.
+---An editable view reserved for a pending new or forked session.
 ---@class ForgeHarnessPendingSession
 ---@field state ForgeHarnessPresentationState
 ---@field source_state ForgeHarnessPresentationState The view that issued the request.
 ---@field child_name? string
 ---@field original_buffer? integer
+---@field operation? "fork"
 
 ---Open the tab of a fork the host created and return its view. The tab takes focus only while
 ---the view that issued the fork is still selected; a user who moved elsewhere meanwhile stays
 ---there, and the fork opens behind them.
 ---@param result table The host's `session.fork` result.
 ---@param source_state ForgeHarnessPresentationState The view `/fork` was typed in.
+---@param pending? ForgeHarnessPendingSession
 ---@return ForgeHarnessPresentationState?
-function M.open_fork(result, source_state)
+function M.open_fork(result, source_state, pending)
   local child_session = result and result.session
   if not (child_session and child_session.id) then
     notifications.error("Harness fork returned no session", "Harness fork")
@@ -730,6 +731,12 @@ function M.open_fork(result, source_state)
   local source_session_id = source_state.session and source_state.session.id
   if source_session_id and state_by_session_id[source_session_id] ~= source_state then
     register(source_state, source_session_id)
+  end
+  if pending then
+    if not valid_view(pending.state) then return nil end
+    M.complete_pending(pending, result)
+    require("forge.views.harness.tabline").refresh()
+    return pending.state
   end
   local focus = session.selected_harness() == source_state
   local selected_state, previous_window = session.selected_harness(), vim.api.nvim_get_current_win()
@@ -746,8 +753,9 @@ end
 ---@param name? string
 ---@param open_mode? "current"|"tab"
 ---@param reuse_empty_tab? boolean
+---@param operation? "fork"
 ---@return ForgeHarnessPendingSession
-function M.begin_new(name, open_mode, reuse_empty_tab)
+function M.begin_new(name, open_mode, reuse_empty_tab, operation)
   pending_sequence = pending_sequence + 1
   local source_state = session.harness
   local original_buffer
@@ -766,8 +774,11 @@ function M.begin_new(name, open_mode, reuse_empty_tab)
   -- seconds. Keys typed there meanwhile belong to that composer, so it takes the session's
   -- mappings now; a submit before the session exists keeps the draft and says why.
   require("forge.shared.keymaps").setup_view_keymaps(state.composer_buf, "harness", controller().composer_command_set())
-  local pending = { state = state, source_state = source_state, child_name = name, original_buffer = original_buffer }
-  M.render_pending(pending)
+  local pending = { state = state, source_state = source_state, child_name = name, original_buffer = original_buffer,
+    operation = operation }
+  vim.defer_fn(function()
+    if valid_view(state) and not state.session and not state.start_failure then M.render_pending(pending) end
+  end, 100)
   return pending
 end
 
@@ -776,7 +787,8 @@ function M.render_pending(pending)
   local state = pending.state
   local buf = state and state.transcript_buf
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then return end
-  local line = pending.child_name and pending.child_name ~= "" and ("Creating " .. pending.child_name .. "...")
+  local line = pending.operation == "fork" and "Forking the session..."
+    or pending.child_name and pending.child_name ~= "" and ("Creating " .. pending.child_name .. "...")
     or "Creating a new session..."
   line = line:gsub("[\r\n]+", " ")
   vim.bo[buf].modifiable = true
@@ -804,6 +816,15 @@ end
 function M.fail_pending(pending, message, title)
   local state, source_state = pending.state, pending.source_state
   local displayed = valid_view(state) and vim.api.nvim_get_current_tabpage() == state.timeline_tab
+  if valid_view(state) and state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf) then
+    local draft = require("forge.views.harness.attachment").capture(state.composer_buf)
+    if vim.trim(draft.text) ~= "" or #draft.attachments > 0 then
+      state.start_failure = message
+      controller().with_state(state, controller().render)
+      notifications.error(message, title)
+      return
+    end
+  end
   if displayed and not pending.original_buffer and source_state and source_state ~= state then focus_state(source_state) end
   discard_view(state, pending.original_buffer)
   require("forge.views.harness.tabline").refresh()
@@ -826,6 +847,7 @@ end
 ---@param session_id string
 ---@param options? ForgeHarnessSessionResume
 function M.resume(session_id, options)
+  local startup = require("forge.harness_startup_log").begin({ operation = "resume", session_id = session_id })
   local existing = state_by_session_id[session_id] or session.harness_by_id[session_id]
   -- An unavailable session's owner failed for good, so choosing it asks the host to reopen the
   -- session from storage instead of focusing the view that can no longer run anything.
@@ -840,6 +862,7 @@ function M.resume(session_id, options)
     if settled then settled() end
     focus_state(existing, options and options.insert)
     if not reopen then
+      startup.finish("resident.focused")
       if options and options.on_acquired then options.on_acquired() end
       if options and options.on_open then options.on_open(existing) end
       return
@@ -848,6 +871,7 @@ function M.resume(session_id, options)
   else
     local saved_view = saved_navigation.find(session_id)
     if saved_view then
+      startup.finish("saved.retry")
       if settled then settled() end
       vim.api.nvim_set_current_win(assert(saved_view.destination).window)
       saved_view.on_acquired = options and options.on_acquired
@@ -859,6 +883,7 @@ function M.resume(session_id, options)
   local source_window = vim.api.nvim_get_current_win()
   local source_tab = vim.api.nvim_get_current_tabpage()
   local function failed(failure)
+    startup.finish("failed")
     if settled then settled() end
     if options and options.on_failed then options.on_failed(failure)
     else notifications.error(failure, "Harness session") end
@@ -867,7 +892,7 @@ function M.resume(session_id, options)
     if options and options.on_acquired then options.on_acquired() end
     -- The activation targets the tab where the user chose the session, and takes focus only
     -- when that tab is still the selected one.
-    local activation = vim.tbl_extend("force", {}, options or {}, { source_state = source_state })
+    local activation = vim.tbl_extend("force", {}, options or {}, { source_state = source_state, startup = startup })
     -- Reopening the session the tab already shows keeps its view; another session is prepared
     -- out of sight and replaces the tab's panes once rendered.
     if activation.open_mode == "current" and valid_view(source_state) and existing == source_state then
@@ -888,14 +913,19 @@ function M.resume(session_id, options)
     destination = { tab = source_tab, window = destination_window, buffer = vim.api.nvim_win_get_buf(destination_window) },
     render_window = valid_view(source_state) and source_state.transcript_win or nil,
     expected_id = session_id,
+    startup = startup,
     owns_destination = function()
       return (source_state.session and source_state.session.id) == source_id
         and source_state.transcript_buf == source_buffer
     end,
     live = live,
     failed = failed,
-    abandoned = options and options.on_abandoned,
+    abandoned = function()
+      startup.finish("abandoned")
+      if options and options.on_abandoned then options.on_abandoned() end
+    end,
     saved = not (options and options.on_open) and function(result, current, settle)
+      startup.finish("saved")
       saved_transcript.prepare(result, current, function(view, failure)
         settle()
         if not view then failed(assert(failure)) return end

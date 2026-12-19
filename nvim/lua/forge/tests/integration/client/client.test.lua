@@ -323,6 +323,34 @@ T["publication_replay"] = function()
   MiniTest.expect.equality(#received, 11)
 end
 
+T["first_attachment_reconciles_a_live_delta_that_arrived_before_its_baseline"] = function()
+  local client = require("forge.client")
+  local host = mock_host(function() end)
+  local ready = false
+  client.host_start(function(_, failure) assert(not failure) ready = true end)
+  wait_until(function() return ready end, "mock host did not finish starting")
+  local delivered = {}
+  client.session_events_subscribe(function(name, payload, id)
+    delivered[#delivered + 1] = { name, id, payload.live_gap }
+  end)
+  host.emit({ session_id = "orchard", event = "input_changed", payload = {
+    revision = 2, _live_publication = { epoch = "orchard-owner", sequence = 2 },
+  } })
+  host.emit({ session_id = "meadow", event = "document_changed", payload = {
+    revision = 3, _live_owner_epoch = "meadow-owner",
+  } })
+  wait_until(function() return #delivered == 2 end, "pre-attachment pushes did not arrive")
+  client.adopt_live_publication({ session = { id = "orchard" },
+    live_publication = { epoch = "orchard-owner", sequence = 1 }, timeline_revision = 0 })
+  eq(delivered[3], { "state_invalidated", "orchard", true })
+  client.adopt_live_publication({ session = { id = "orchard" },
+    live_publication = { epoch = "orchard-owner", sequence = 2 }, timeline_revision = 0 })
+  eq(#delivered, 3)
+  client.adopt_live_publication({ session = { id = "meadow" },
+    live_publication = { epoch = "meadow-owner", sequence = 0 }, timeline_revision = 3 })
+  eq(#delivered, 3)
+end
+
 T["multipart_reply_waits_for_completion_without_blocking_other_requests"] = function()
   local client = require("forge.client")
   local requests, replies = {}, {}

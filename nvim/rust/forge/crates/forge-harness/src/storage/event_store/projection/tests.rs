@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use crate::error::{Context, Result};
 use forge_buffer::{
-    identity::{BlockId, FoldId, TargetId},
-    node::{NodeKind, NodeLifecycle},
+    identity::{BlockId, DocumentId, FoldId, TargetId, ViewId},
+    node::NodeKind,
     width::WidthProfile,
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -85,17 +85,190 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     Ok(())
 }
 
+/// Opening the root's collapsed timeline needs no child, tool, question or body rows.
+#[test]
+fn collapsed_root_history_skips_detail_tables() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    store.connection.flush_prepared_statement_cache();
+    store.connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "agent" | "question" | "question_message" | "tool_call" | "exchange_text" | "turn" | "session",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let page = store.collapsed_document("session", &WidthProfile::default(), SHOWN, true)?;
+    let entries = page
+        .entries
+        .iter()
+        .flat_map(|entry| entry.entry.block.iter())
+        .collect::<Vec<_>>();
+    assert!(entries.iter().any(|block| block.id.0 == "1:questions"));
+    assert!(entries.iter().any(|block| block.id.0 == "1:agents"));
+    assert!(
+        entries
+            .iter()
+            .all(|block| !block.id.0.contains("question-set:"))
+    );
+    Ok(())
+}
+
+/// The complete history projection cannot reveal whether a page exposed or skipped a tied row.
+#[test]
+fn timeline_window_preserves_tied_standalone_rows_and_attached_headers() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    store.connection.execute_batch(
+        "INSERT INTO notice (id, session_id, display_at_ms, kind, heading)
+         VALUES (20, 'session', 9, 7, 'Garden notice'), (21, 'session', 9, 7, 'Nursery notice');",
+    )?;
+    let width = WidthProfile::default();
+    let mut before = None;
+    let mut entries = Vec::new();
+    loop {
+        let page =
+            store.collapsed_document_window("session", &width, SHOWN, true, before, Some(1))?;
+        assert_eq!(page.entries.len(), 1);
+        entries.splice(0..0, page.entries);
+        before = page.before;
+        if before.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["2", "compaction:4", "notice:20", "notice:21", "1"]
+    );
+    let full = store.collapsed_document("session", &width, SHOWN, true)?;
+    for (page, complete) in entries.iter().zip(full.entries) {
+        assert_eq!(
+            page.entry
+                .block
+                .iter()
+                .map(|block| &block.id)
+                .collect::<Vec<_>>(),
+            complete
+                .entry
+                .block
+                .iter()
+                .map(|block| &block.id)
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+/// Opening a bounded view keeps the missing rows outside the resident document until demand.
+#[test]
+fn attachment_refills_older_history_without_replacing_visible_entries() -> Result<()> {
+    use crate::buffer::session::{PresentationReply, PresentationRequest, SessionPresentation};
+
+    let (_history, store) = saved_history()?;
+    store.connection.execute_batch(
+        "INSERT INTO notice (id, session_id, display_at_ms, kind, heading)
+         VALUES (20, 'session', 7, 7, 'Garden notice'), (21, 'session', 8, 7, 'Nursery notice');",
+    )?;
+    let mut session = SessionPresentation::new("session".into());
+    session.mark_root_history();
+    let document = DocumentId("transcript".into());
+    let opened = session.open_attachment_window(
+        &store,
+        document.clone(),
+        ViewId("view".into()),
+        WidthProfile::default(),
+        Some(3),
+    )?;
+    assert!(opened.history_pending);
+    let visible = opened
+        .transcript
+        .block
+        .iter()
+        .map(|block| block.id.clone())
+        .collect::<Vec<_>>();
+    assert!(!visible.iter().any(|block| block.0 == "notice:20"));
+    let PresentationReply::Sync(reply) = session.dispatch(PresentationRequest::HistoryBefore {
+        document: document.clone(),
+        revision: opened.transcript.revision,
+    })?
+    else {
+        panic!("expected a history patch")
+    };
+    assert!(!reply.history_pending);
+    assert!(reply.snapshot.is_none());
+    let full = session.snapshot(&document)?;
+    assert!(full.block.iter().any(|block| block.id.0 == "notice:20"));
+    assert!(
+        visible
+            .iter()
+            .all(|id| full.block.iter().any(|block| block.id == *id))
+    );
+    Ok(())
+}
+
+/// An already formatted compatible prefix opens without either timeline or lineage reads.
+#[test]
+fn warm_fork_reuses_committed_presentation_without_storage_reads() -> Result<()> {
+    use crate::buffer::session::SessionPresentation;
+
+    let (_history, store) = saved_history()?;
+    let mut source = SessionPresentation::new("session".into());
+    let width = WidthProfile::default();
+    source.mark_root_history();
+    source.open_with_history(
+        &store,
+        DocumentId("source".into()),
+        ViewId("source-view".into()),
+        width.clone(),
+    )?;
+    let prefix = source
+        .capture_fork_prefix("1", false)
+        .context("missing warm prefix")?;
+    let mut fork = SessionPresentation::new("fork".into());
+    fork.stage_fork_prefix(prefix);
+    store.connection.flush_prepared_statement_cache();
+    store
+        .connection
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+    let opened = fork.open_with_history(
+        &store,
+        DocumentId("fork".into()),
+        ViewId("fork-view".into()),
+        width,
+    )?;
+    let blocks = &opened.transcript.block;
+    assert!(blocks.iter().any(|block| block.id.0 == "1:response"));
+    assert!(blocks.iter().any(|block| block.id.0 == "2:prompt"));
+    assert!(
+        !blocks
+            .iter()
+            .any(|block| block.id.0.starts_with("compaction:"))
+    );
+    assert!(
+        blocks
+            .iter()
+            .all(|block| block.metadata.prompt_input_id.is_none())
+    );
+    Ok(())
+}
+
 /// Saved views do not turn abandoned work into committed results when an owner attaches.
 #[test]
 fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
     let (history, mut writer) = saved_history()?;
     writer.connection.execute_batch(
-        r#"INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
-                  close_cause, close_intent_json)
-           VALUES (12, 'session', 1, 8, 0, NULL, '{"outcome":"complete","occurred_at_ms":9}'),
-                  (13, 'session', 1, 14, 0, 'stopped', NULL),
-                  (14, 'session', 0, 15, 0, NULL, NULL),
-                  (15, 'child', 1, 16, 0, NULL, NULL);
+        r#"BEGIN;
+           INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
+                  close_cause, close_intent_json, workspace_path)
+           VALUES (12, 'session', 1, 8, 0, NULL, '{"outcome":"complete","occurred_at_ms":9}', 'workspace'),
+                  (13, 'session', 1, 14, 0, 'stopped', NULL, 'workspace'),
+                  (14, 'session', 0, 15, 0, NULL, NULL, 'workspace'),
+                  (15, 'session', 1, 16, 0, NULL, NULL, 'workspace');
+           INSERT INTO exchange_summary (exchange_id) VALUES (12), (13), (14), (15);
            UPDATE exchange SET retracted_at_ms = 16 WHERE id = 15;
            INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, observed_duration_ms)
            VALUES (12, 12, 'mock', 1, 8, 2100);
@@ -104,7 +277,8 @@ fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
            INSERT INTO exchange_text (id, exchange_id, turn_id, item_id, native_item_id, display_at_ms,
                      kind, stream_id, content_json, pending_check_ids_json, state, finished_at_ms, text_end_byte, body)
            VALUES (20, 12, 12, 'answer', 'answer', 8, 1, 'uncommitted-answer',
-                   'null', '[]', 1, 9, 13, 'Native answer');"#,
+                   'null', '[]', 1, 9, 13, 'Native answer');
+           COMMIT;"#,
     )?;
     writer.lock_session("session", "replacement")?;
     let store = crate::storage::HistoryReader::current(history.path())?;
@@ -116,47 +290,59 @@ fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
     let preview = store.indexed_session_preview_with_usage("session", &width, SHOWN)?;
     let (snapshot, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
     assert_eq!(
-        saved.entries.iter().map(|entry| entry.entry.id.as_str()).collect::<Vec<_>>(),
+        saved
+            .entries
+            .iter()
+            .map(|entry| entry.entry.id.as_str())
+            .collect::<Vec<_>>(),
         ["12", "2", "compaction:4", "1", "13", "14"],
     );
     for (id, label) in [(12, "Interrupted"), (13, "Cancelled"), (14, "Interrupted")] {
         let block = BlockId(format!("{id}:summary"));
         let preview_blocks = preview.entries.iter().flat_map(|entry| &entry.entry.block);
-        for heading in [preview_blocks.into_iter().find(|item| item.id == block),
-                        snapshot.block.iter().find(|item| item.id == block)] {
+        for heading in [
+            preview_blocks.into_iter().find(|item| item.id == block),
+            snapshot.block.iter().find(|item| item.id == block),
+        ] {
             let heading = heading.context("missing abandoned exchange heading")?;
             assert!(heading.text.wire_rows().join(" ").contains(label));
         }
     }
     let abandoned = &saved.entries[0];
-    assert!(abandoned.text_body.is_empty(), "abandoned answer leaked into output");
-    let expanded = store.indexed_transcript_expansion_with_usage(
-        "session",
-        "12",
-        &width,
-        &HashSet::from([FoldId("12:exchange".into())]),
-        SHOWN,
-    )?.context("missing abandoned Thought detail")?;
-    let tool = expanded.entry.block.iter().find_map(|block| {
-        block.metadata.node.as_ref().filter(|node| node.kind == NodeKind::Tool)
-    }).context("missing retained tool")?;
-    assert_eq!(tool.lifecycle, NodeLifecycle::Settled);
+    assert!(
+        abandoned.text_body.is_empty(),
+        "abandoned answer leaked into output"
+    );
+    assert!(abandoned.entry.block.iter().all(|block| {
+        block
+            .metadata
+            .node
+            .as_ref()
+            .is_none_or(|node| node.kind != NodeKind::Tool)
+    }));
     let persisted = writer.connection.query_row(
         "SELECT owner.state, owner.closed_at_ms, tool.outcome,
                 EXISTS(SELECT 1 FROM exchange_summary WHERE exchange_id = owner.id)
          FROM exchange AS owner JOIN tool_call AS tool ON tool.exchange_id = owner.id
          WHERE owner.id = 12",
         [],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?,
-                     row.get::<_, Option<i64>>(2)?, row.get::<_, bool>(3)?)),
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        },
     )?;
-    assert_eq!(persisted, (1, None, None, false));
+    assert_eq!(persisted, (1, None, None, true));
     Ok(())
 }
 
 fn expanded(store: &SqliteStore, session: &str) -> Result<Option<super::ProjectedEntry>> {
     let folds = HashSet::from([
         FoldId("1:exchange".into()),
+        FoldId("1:questions".into()),
         FoldId("1:question-set:fixture-set".into()),
         FoldId("1:agents".into()),
     ]);
@@ -200,8 +386,8 @@ fn expanded_history_interleaves_steers_and_refreshes_revised_rows() -> Result<()
             "earlier answer",
             "Steer text",
             "Fixture tool",
-            "Which path?",
             "Steer later",
+            "Which path?",
         ],
     )?;
     ordered(&initial, &["Plan submitted", "world", "Turn refused"])?;
@@ -266,9 +452,9 @@ fn expanded_history_preserves_local_action_targets() -> Result<()> {
         Some(TranscriptAction::Plan { plan_id, revision: Some(2) }) if plan_id == "fixture-plan"
     ));
     assert!(matches!(
-        expanded.action.get(&TargetId("1:agents:5".into())),
+        expanded.action.get(&TargetId("1:agents:fixture-child".into())),
         Some(TranscriptAction::AgentExchange { session_id, exchange_id })
-            if session_id == "child" && exchange_id == "5"
+            if session_id == "fixture-child" && exchange_id == "1"
     ));
     assert_eq!(
         store
@@ -365,7 +551,7 @@ fn measured_agent_target_defers_child_details_until_expansion() -> Result<()> {
     connection.flush_prepared_statement_cache();
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
-            table_name: "subagent" | "session_event",
+            table_name: "agent" | "session_event",
             ..
         } => Authorization::Deny,
         _ => Authorization::Allow,
@@ -380,44 +566,35 @@ fn measured_agent_target_defers_child_details_until_expansion() -> Result<()> {
     else {
         crate::error::bail!("could not expand measured agents");
     };
-    assert!(block.iter().any(|row| row.id.0 == "1:agents:5"));
+    assert!(block.iter().any(|row| row.id.0 == "1:agents:fixture-child"));
     Ok(())
 }
 
-/// A follow-up replaces its agent's result row while keeping the agent's original position.
+/// Saved agents expand their typed records rather than legacy notice bodies.
 #[test]
-fn saved_agent_results_keep_only_the_latest_followup() -> Result<()> {
+fn saved_agents_expand_typed_outcomes() -> Result<()> {
     let (_history, store) = saved_history()?;
     store.connection.execute(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms,
-             opening_kind, assigning_exchange_id, history_disposition, retracted_at_ms)
-         VALUES (6, 'child', 3, 13, 15, 1, 1, 0, NULL)",
-        [],
-    )?;
-    store.connection.execute(
-        "INSERT INTO exchange_summary (
-             exchange_id, exchange_elapsed_ms, thinking_has_detail,
-             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
-             check_has_detail, check_run_count, check_definition_count,
-             check_definition_passed_count, check_case_count, check_case_passed_count,
-             timeline_has_notices
-         ) VALUES (6, 3200, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
+        "UPDATE agent SET state = 'closed', finished_at_ms = 15 WHERE id = 'fixture-child'",
         [],
     )?;
     let width = WidthProfile::default();
-    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    let agents = target(targets, "1:agents")?;
-    let SavedTranscriptDetail::Ok { block, .. } =
-        store.saved_transcript_detail("session", &width, SHOWN, agents)?
-    else {
-        crate::error::bail!("could not expand saved agent results");
-    };
-    let ids = block
+    let entry = store
+        .indexed_transcript_expansion_with_usage(
+            "session",
+            "1",
+            &width,
+            &HashSet::from([FoldId("1:agents".into())]),
+            SHOWN,
+        )?
+        .context("missing saved exchange")?;
+    let agent = entry
+        .entry
+        .block
         .iter()
-        .map(|row| row.id.0.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(ids, ["1:agents", "1:agents:6"]);
-    assert!(block[1].text.wire_rows()[0].contains("#1 Research"));
+        .find(|row| row.id.0 == "1:agents:fixture-child")
+        .context("missing saved agent")?;
+    assert!(agent.text.wire_rows()[0].contains("closed"));
     Ok(())
 }
 
@@ -540,27 +717,40 @@ fn saved_edits_heading_needs_only_its_summary() -> Result<()> {
         ["0".repeat(64)],
     )?;
     store.connection.flush_prepared_statement_cache();
-    store.connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "session_event",
-            ..
-        }
-        | AuthAction::Read {
-            table_name: "tool_call",
-            column_name: "file_changes_json",
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
+    store
+        .connection
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "session_event",
+                ..
+            }
+            | AuthAction::Read {
+                table_name: "tool_call",
+                column_name: "file_changes_json",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
     // Inspect the interactive transcript. The read-only preview removes empty fold ranges.
     let saved = store
         .indexed_transcript_summaries_with_usage("session", &WidthProfile::default(), SHOWN)?
         .context("missing saved transcript")?;
     let blocks = saved.entries.iter().flat_map(|entry| &entry.entry.block);
-    let heading = blocks.clone().find(|block| block.id.0 == "1:results:edits")
+    let heading = blocks
+        .clone()
+        .find(|block| block.id.0 == "1:results:edits")
         .context("missing net edits heading")?;
-    assert!(heading.text.rows().any(|row| row.contains("Edits · 2 files +4 -1 · incomplete")));
+    assert!(
+        heading
+            .text
+            .rows()
+            .any(|row| row.contains("Edits · 2 files +4 -1 · incomplete"))
+    );
     assert!(heading.metadata.fold.iter().any(|fold| fold.closed));
-    assert!(!blocks.into_iter().any(|block| block.id.0 == "2:results:edits"));
+    assert!(
+        !blocks
+            .into_iter()
+            .any(|block| block.id.0 == "2:results:edits")
+    );
     Ok(())
 }
 
@@ -604,11 +794,13 @@ fn saved_detail_revalidates_its_own_version_and_visibility() -> Result<()> {
     let thought = target(targets, "1:summary")?;
     deny_event_replay(&store)?;
     let read = || store.saved_transcript_detail("session", &width, SHOWN, thought.clone());
-    connection.execute(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id,
-              opening_text, opening_text_end_byte)
-         VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13)",
-        [],
+    connection.execute_batch(
+        "BEGIN;
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id,
+              opening_text, opening_text_end_byte, workspace_path)
+         VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13, 'workspace');
+         INSERT INTO exchange_summary (exchange_id) VALUES (12);
+         COMMIT;",
     )?;
     let (interrupted, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
     assert_eq!(
@@ -644,7 +836,7 @@ fn fork_at_last_turn(store: &SqliteStore) -> Result<()> {
         "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
                               settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('fork-full', 'workspace', 'Fork full', 5, 'session', 'mock', '{}', 0, 15, 15);
-         INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork-full', 5, 11);",
+         UPDATE session SET source_turn_id = 11 WHERE id = 'fork-full';",
     )?;
     Ok(())
 }
@@ -693,15 +885,11 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
     deny_event_replay(&store)?;
     // A local opening with an earlier clock reading sorts before both inherited rows.
     connection.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
-         VALUES (13, 'fork-full', 3, 8, 16, 0);
-         INSERT INTO exchange_summary (
-             exchange_id, thinking_has_detail,
-             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
-             check_has_detail, check_run_count, check_definition_count,
-             check_definition_passed_count, check_case_count, check_case_passed_count,
-             timeline_has_notices
-         ) VALUES (13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
+        "BEGIN;
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, workspace_path)
+         VALUES (13, 'fork-full', 3, 8, 16, 0, 'workspace');
+         INSERT INTO exchange_summary (exchange_id) VALUES (13);
+         COMMIT;",
     )?;
     let mixed = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
     assert_eq!(
@@ -777,53 +965,37 @@ fn saved_history() -> Result<(tempfile::TempDir, SqliteStore)> {
          INSERT INTO session (id, workspace_path, name, session_type, provider,
              settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('session', 'workspace', 'Conversation', 0, 'mock', '{}', 0, 1, 10);
-             INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
-                 settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('child', 'workspace', 'Research', 4, 'session', 'mock', '{}', 0, 1, 10);
-             INSERT INTO subagent (session_id, profile, model_id, service_tier, source,
-                 instructions, forked, reasoning_effort, approval_mode, write_access)
-             VALUES ('child', 'research', 'fixture-model', 1, 'model', '', 0, 'medium', 'ask', 'read_only');
          INSERT INTO exchange (id, session_id, state, opened_at_ms,
              closed_at_ms, opening_kind, opening_input_id, opening_stream_id,
-             history_disposition, retracted_at_ms)
-         VALUES (1, 'session', 3, 10, 12, 0, 'user-input', 'opening', 0, NULL),
-                (2, 'session', 6, 9, 12, 0, NULL, NULL, 0, NULL),
-                (3, 'session', 3, 10, 12, 0, NULL, NULL, 1, NULL),
-                (4, 'session', 5, 10, 12, 0, NULL, NULL, 0, 12);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms,
-                 closed_at_ms, opening_kind, assigning_exchange_id)
-             VALUES (5, 'child', 3, 10, 12, 1, 1);
-         UPDATE exchange SET opening_text = 'hello' WHERE id = 1;
-         INSERT INTO exchange_summary (
-             exchange_id, thinking_has_detail,
-             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
-             check_has_detail, check_run_count, check_definition_count,
-             check_definition_passed_count, check_case_count, check_case_passed_count,
-             timeline_has_notices
-         )
-         SELECT id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-         FROM exchange;
+             history_disposition, retracted_at_ms, workspace_path)
+         VALUES (1, 'session', 3, 10, 12, 0, 'user-input', 'opening', 0, NULL, 'workspace'),
+                (2, 'session', 6, 9, 12, 0, NULL, NULL, 0, NULL, 'workspace'),
+                (3, 'session', 3, 10, 12, 0, NULL, NULL, 1, NULL, 'workspace'),
+                (4, 'session', 5, 10, 12, 0, NULL, NULL, 0, 12, 'workspace');
+         UPDATE exchange SET opening_text = 'hello', opening_text_end_byte = 5 WHERE id = 1;
+         INSERT INTO exchange_summary (exchange_id) SELECT id FROM exchange;
          UPDATE exchange_summary SET opening_text_end_byte = 5,
-             response_stream_id = 'answer', response_text_end_byte = 5,
+             response_stream_id = 'answer', response_text_end_byte = 5, response_text = 'world!',
              response_at_ms = 11, thinking_has_detail = 1,
              exchange_elapsed_ms = 4000, tool_count = 1, tool_success_count = 1,
              tool_duration_ms = 1900, token_input_count = 200,
              token_cached_input_count = 100, response_token_output_count = 60,
              response_duration_ms = 9000, response_timing_complete = 1,
              estimated_model_active_ms = 2000, token_output_count = 60,
-             context_before = 0, context_after = 58700
+             context_before = 0, context_after = 58700, agent_completed_count = 1,
+             agent_revision = 1, question_pending_count = 1
          WHERE exchange_id = 1;
-         UPDATE exchange_summary SET token_input_count = 200, token_cached_input_count = 100,
-             token_output_count = 60, response_token_output_count = 60,
-             estimated_model_active_ms = 2000, file_provider_changed_count = 1
-         WHERE exchange_id = 5;
          INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
              settings, deleted, created_at_ms, updated_at_ms)
-         VALUES ('fork', 'workspace', 'Fork', 5, 'session', 'mock', '{}', 0, 1, 10);
+         VALUES ('fork', 'workspace', 'Fork', 5, 'session', 'mock', '{}', 0, 12, 12);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, access_label)
          VALUES (10, 1, 'mock', 2, 10, 12, 'rx'),
                 (11, 1, 'mock', 2, 13, 14, 'rxw');
-         INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork', 0, 10);
+         UPDATE session SET source_turn_id = 10 WHERE id = 'fork';
+         INSERT INTO agent (exchange_id, id, origin_turn_id, invocation_key, native_id, identity_json,
+                            nickname, model_id, state, started_at_ms, finished_at_ms)
+         VALUES (1, 'fixture-child', 10, 'fixture-call', 'child', '{}',
+                 'Research', 'fixture-model', 'completed', 11, 12);
              INSERT INTO prompt (id, session_id, recall_eligible, authored_stream_id, authored_text_end_byte, authored_text)
              VALUES (6, 'session', 1, 'prompt:6', 10, 'Steer text'), (7, 'session', 1, 'prompt:7', 11, 'Steer later');
              INSERT INTO steer (id, session_id, exchange_id, turn_id, prompt_id, display_at_ms, input_id, submission_id)
@@ -837,7 +1009,7 @@ fn saved_history() -> Result<(tempfile::TempDir, SqliteStore)> {
              VALUES (3, 1, 10, 'earlier-answer', 'earlier-answer', 10, 1, 'earlier-answer',
                      'null', '[]', 1, 11, 14, 'earlier answer'),
                     (4, 1, 10, 'answer', 'answer', 11, 1, 'answer',
-                     'null', '[]', 1, 11, 6, 'world!');
+                     'null', '[]', 1, 11, 6, NULL);
              INSERT INTO question (id, exchange_id, asking_tool_call_id, question_set_id, ordinal,
                  display_at_ms, revision, header, stream_id, text_end_byte, requirement, allow_freeform,
                  state, body)
@@ -861,7 +1033,7 @@ fn saved_history() -> Result<(tempfile::TempDir, SqliteStore)> {
          INSERT INTO notice (id, session_id, exchange_id, turn_id, display_at_ms, kind,
              heading)
          VALUES (6, 'session', 1, 10, 12, 7, 'Turn refused');
-             UPDATE exchange_summary SET timeline_has_notices = 1, check_latest_state = 5,
+             UPDATE exchange_summary SET check_latest_state = 5,
                  file_edits_unavailable_reason = 0, file_edits_diagnostic = 'Fixture patch error'
              WHERE exchange_id = 1;
          COMMIT;",

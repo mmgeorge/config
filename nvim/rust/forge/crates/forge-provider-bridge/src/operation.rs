@@ -49,6 +49,26 @@ impl OperationRegistry {
         id: &OperationId,
         binding: forge_provider_api::BindingId,
     ) -> Result<(), ProviderError> {
+        self.bind_open_owner(id, binding, None)
+    }
+
+    /// Transfer a live fork to the operation registered for its exact target owner.
+    pub fn bind_fork_open(
+        &self,
+        id: &OperationId,
+        binding: &forge_provider_api::SessionBinding,
+    ) -> Result<(), ProviderError> {
+        let owner = ThreadOwner::from_thread_id(&binding.thread_id)
+            .map_err(|_| operation_ownership_failure())?;
+        self.bind_open_owner(id, binding.id.clone(), Some(&owner))
+    }
+
+    fn bind_open_owner(
+        &self,
+        id: &OperationId,
+        binding: forge_provider_api::BindingId,
+        owner: Option<&ThreadOwner>,
+    ) -> Result<(), ProviderError> {
         let mut records = self
             .records
             .lock()
@@ -56,10 +76,11 @@ impl OperationRegistry {
         let original = records
             .get_mut(id)
             .ok_or_else(|| operation_ownership_failure())?;
-        if original
-            .binding
-            .as_ref()
-            .is_some_and(|original| original != &binding)
+        if owner.is_some_and(|owner| original.scope.owner() != *owner)
+            || original
+                .binding
+                .as_ref()
+                .is_some_and(|original| original != &binding)
         {
             return Err(operation_ownership_failure());
         }

@@ -26,9 +26,9 @@ impl Test {
 /// Reject a specific statement on the host's real transaction without taking a lock.
 pub enum WriteFailure {
     Prompt,
-    MessageReceipt,
     GoalObservation,
     ClosingCheckpoint,
+    ForkSession,
 }
 
 impl WriteFailure {
@@ -39,11 +39,6 @@ impl WriteFailure {
                 "INSERT ON prompt",
                 "authored prompt refused",
             ),
-            Self::MessageReceipt => (
-                "reject_message_delete",
-                "DELETE ON pending_messages",
-                "receipt unavailable",
-            ),
             Self::GoalObservation => (
                 "refuse_goal_observation",
                 "UPDATE OF task ON session WHEN json_type(NEW.task,'$.observed_turn')='object'",
@@ -53,6 +48,11 @@ impl WriteFailure {
                 "reject_closing_checkpoint",
                 "UPDATE OF closing_checkpoint_id ON exchange WHEN NEW.closing_checkpoint_id IS NOT NULL",
                 "test refused closing checkpoint",
+            ),
+            Self::ForkSession => (
+                "reject_fork_session",
+                "INSERT ON session WHEN NEW.source_turn_id IS NOT NULL",
+                "test refused fork session",
             ),
         };
         #[expect(
@@ -111,9 +111,10 @@ pub fn seed_check_runs(data: &Path, runs: &[(CheckRun, CheckRun)]) -> Result<()>
     let mut database = archive(data)?;
     let objects = objects::open(data)?;
     for (admitted, finished) in runs {
-        database.execute(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (?1, ?2, 1, 1, 0)",
+        let transaction = database.transaction()?;
+        transaction.execute(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+             SELECT ?1, id, 1, 1, 0, workspace_path FROM session WHERE id = ?2",
             params![
                 admitted
                     .owner
@@ -122,6 +123,11 @@ pub fn seed_check_runs(data: &Path, runs: &[(CheckRun, CheckRun)]) -> Result<()>
                 admitted.owner.session_id()
             ],
         )?;
+        transaction.execute(
+            "INSERT INTO exchange_summary(exchange_id) VALUES (last_insert_rowid())",
+            [],
+        )?;
+        transaction.commit()?;
         admit_live_check(&mut database, &objects, admitted, None)?;
         finish_live_check(&mut database, &objects, finished, false)?;
     }
@@ -172,11 +178,14 @@ impl Test {
                  params![id,kind,parent,created,updated,self.session])?;
         }
         transaction.execute_batch(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
-             VALUES (1, 'older', 3, 10, 50, 0), (2, 'older', 1, 60, NULL, 0);
-             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
-             VALUES (1, 2, 'mock', 4, 60, 70);
-             INSERT INTO fork (session_id, state) VALUES ('inherited', 5);
+            "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'older', 3, 10, 50, 0, '/workspace'), (2, 'older', 1, 60, NULL, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
+             RELEASE fixture_exchange;
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms, provider_boundary_id)
+             VALUES (1, 2, 'mock', 4, 60, 70, NULL), (2, 1, 'mock', 2, 10, 50, 'fork-checkpoint');
+             UPDATE session SET source_turn_id = 2, provider_thread_id = 'inherited-native' WHERE id = 'inherited';
              INSERT INTO prompt (id, session_id, recall_eligible) VALUES (1, 'newer', 1);",
         )?;
         for (id, state) in [
@@ -193,77 +202,13 @@ impl Test {
     }
 }
 
-/// Attach a legacy child to a single completed exchange in a closed fixture.
-pub fn seed_archived_child(data: &Path, session: &str) -> Result<String> {
-    let mut connection = archive(data)?;
-    let transaction = connection.transaction()?;
-    let parent: i64 = transaction.query_row(
-        "SELECT id FROM exchange WHERE session_id = ?1",
-        [session],
-        |row| row.get(0),
-    )?;
-    transaction.execute(
-        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
-             settings, deleted, created_at_ms, updated_at_ms)
-         SELECT 'archived', workspace_path, 'Survey', 4, id, provider, settings, 0, 1, 2
-         FROM session WHERE id = ?1",
-        [session],
-    )?;
-    transaction.execute(
-        "INSERT INTO subagent (session_id, profile, model_id, service_tier, source,
-             instructions, forked, reasoning_effort, approval_mode, write_access)
-         VALUES ('archived', 'survey', 'mock', 0, 'model', '', 0, 'medium', 'ask', 'off')",
-        [],
-    )?;
-    let child = transaction.query_row(
-        "INSERT INTO exchange (session_id, state, opened_at_ms, closed_at_ms, opening_kind,
-             assigning_exchange_id, assigning_session_id, assignment_operation_id,
-             assignment_source, assignment_ordinal, opening_stream_id, opening_text_end_byte, opening_text)
-         VALUES ('archived', 3, 1, 2, 1, ?1, ?2, 'count', 'model', 1,
-             'survey', 11, 'Count trees') RETURNING id",
-        rusqlite::params![parent, session],
-        |row| row.get::<_, i64>(0),
-    )?;
-    transaction.execute(
-        "INSERT INTO exchange_summary (exchange_id, opening_text_end_byte, thinking_has_detail,
-             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
-             check_has_detail, check_run_count, check_definition_count,
-             check_definition_passed_count, check_case_count, check_case_passed_count,
-             timeline_has_notices)
-         VALUES (?1, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
-        [child],
-    )?;
-    transaction.execute(
-        "UPDATE exchange_summary SET agent_completed_count = 1 WHERE exchange_id = ?1",
-        [parent],
-    )?;
-    transaction.commit()?;
-    Ok(child.to_string())
-}
-
 /// Include both incomplete child usage and usage outside the selected tree.
 pub fn seed_token_history(data: &Path, session: &str) -> Result<()> {
     let mut connection = archive(data)?;
     let transaction = connection.transaction()?;
-    for (id, parent) in [
-        ("child", Some(session)),
-        ("nested", Some("child")),
-        ("unrelated", None),
-    ] {
-        transaction.execute(
-            "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings, deleted, created_at_ms, updated_at_ms)
-             SELECT ?1, workspace_path, ?1, ?2, ?3, provider, settings, 0, 1, 1 FROM session WHERE id=?4",
-            params![id, if parent.is_some() { 4 } else { 0 }, parent, session],
-        )?;
-        if parent.is_some() {
-            transaction.execute(
-                "INSERT INTO subagent (session_id, profile, model_id, service_tier, source,
-                    instructions, forked, reasoning_effort, approval_mode, write_access)
-                 VALUES (?1, 'worker', 'mock', 0, 'model', '', 0, 'medium', 'ask', 'off')",
-                [id],
-            )?;
-        }
-    }
+    transaction.execute(
+        "INSERT INTO session (id,workspace_path,name,session_type,provider,settings,deleted,created_at_ms,updated_at_ms)
+         SELECT 'unrelated',workspace_path,'unrelated',0,provider,settings,0,1,1 FROM session WHERE id=?1",[session])?;
     for (id, owner, input, output) in [
         (1, session, 52_000, Some(8_100)),
         (2, "child", 20_000, Some(2_000)),
@@ -271,12 +216,24 @@ pub fn seed_token_history(data: &Path, session: &str) -> Result<()> {
         (4, "nested", 4_000, Some(2_300)),
         (5, "unrelated", 18_000, Some(10_000)),
     ] {
-        transaction.execute("INSERT INTO exchange (id,session_id,state,opened_at_ms,closed_at_ms,opening_kind) VALUES (?1,?2,3,1,3,0)",params![id,owner])?;
+        let child = matches!(owner, "child" | "nested");
+        if !child {
+            transaction.execute("INSERT INTO exchange (id,session_id,state,opened_at_ms,closed_at_ms,opening_kind,workspace_path)
+                SELECT ?1,id,3,1,3,0,workspace_path FROM session WHERE id=?2",params![id,owner])?;
+            transaction.execute(
+                "INSERT INTO exchange_summary(exchange_id) VALUES (?1)",
+                [id],
+            )?;
+        } else if id != 3 {
+            transaction.execute("INSERT INTO agent(exchange_id,id,parent_id,origin_turn_id,invocation_key,native_id,
+                identity_json,definition,state,started_at_ms) VALUES(1,?1,?2,1,'fixture',?1,'{}','worker','completed',2)",
+                params![owner,(id==4).then_some("child")])?;
+        }
         let mut breakdown = [(None, false); 6];
         breakdown[0] = (Some(input), false);
         breakdown[1] = (output, output.is_none());
-        transaction.execute("INSERT INTO turn (id,exchange_id,provider,state,requested_at_ms,started_at_ms,finished_at_ms,usage_breakdown_json)
-            VALUES (?1,?1,'mock',4,1,2,3,?2)",params![id,serde_json::to_string(&breakdown)?])?;
+        transaction.execute("INSERT INTO turn (id,exchange_id,provider,state,requested_at_ms,started_at_ms,finished_at_ms,usage_breakdown_json,agent_id)
+            VALUES (?1,?3,'mock',4,1,2,3,?2,?4)",params![id,serde_json::to_string(&breakdown)?,if child {1}else{id},child.then_some(owner)])?;
     }
     transaction.commit()?;
     Ok(())

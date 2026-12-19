@@ -7,15 +7,72 @@ use std::path::Path;
 use crate::{
     exchange::rollback::ForkCheckpoints,
     protocol::session::SessionScope,
-    session::{ForkCreation, HarnessPreference, HarnessSession, ProviderForkPoint},
+    session::{ForkCreation, HarnessPreference, HarnessSession},
     storage::{ListedSession, SqliteStore, configuration::ConfigurationIntent, preferences},
     task::Task,
 };
 
 use super::super::{configuration, continuation, fork, fork_lineage, session};
-use super::{NativeForkOutcome, SessionParent, SessionRow, SessionSettings, observation, record};
+use super::{SessionParent, SessionRow, SessionSettings, observation, record};
+
+type OpenSession = (
+    HarnessSession,
+    Option<crate::settings::PortableSettings>,
+    bool,
+    bool,
+    u64,
+);
 
 impl SqliteStore {
+    /// Default selection learns the lease key from the row. Recheck under the lease
+    /// if another connection committed between choosing the row and taking ownership.
+    pub(crate) fn acquire_latest_conversation(
+        &mut self,
+        workspace: &str,
+        provider: &str,
+        client_id: &str,
+    ) -> Result<Option<OpenSession>> {
+        let version = self
+            .connection
+            .query_row("PRAGMA main.data_version", [], |row| row.get::<_, i64>(0))?;
+        let selected = self.read_snapshot(|| {
+            session::latest_conversation(
+                &self.connection,
+                &canonical_workspace(workspace),
+                provider,
+            )?
+            .map(|(row, pending, revision)| self.project_open(row, pending, revision, client_id))
+            .transpose()
+        })?;
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let id = &selected.0.id;
+        self.lock_session(id, client_id)?;
+        let current = self
+            .connection
+            .query_row("PRAGMA main.data_version", [], |row| row.get::<_, i64>(0))?;
+        if version != current {
+            return self.acquire_session_settings(id, client_id).map(Some);
+        }
+        self.session_owner(id, client_id)?
+            .initialize_name(&selected.0.name);
+        Ok(Some(selected))
+    }
+
+    fn project_open(
+        &self,
+        row: SessionRow,
+        pending: bool,
+        revision: u64,
+        client_id: &str,
+    ) -> Result<OpenSession> {
+        let root = row.parent.history_source().is_none();
+        let overrides = row.settings.overrides.clone();
+        let session = project(&self.connection, row, Some(client_id.to_owned()))?;
+        Ok((session, overrides, root, pending, revision))
+    }
+
     /// Load the event-store runtime view in one read snapshot.
     pub(in crate::storage) fn event_session_load(
         &self,
@@ -47,7 +104,6 @@ impl SqliteStore {
         self.read_snapshot(|| {
             session::list(&self.connection, workspace.as_deref())?
                 .into_iter()
-                .filter(|row| !matches!(&row.parent, SessionParent::Subagent(_)))
                 .map(|row| {
                     let owner = self
                         .session_lock
@@ -99,9 +155,8 @@ impl SqliteStore {
                             .entry(row.workspace_path.clone())
                         {
                             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                entry.insert(worktree_repository_id(Path::new(&row.workspace_path))?)
-                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => entry
+                                .insert(worktree_repository_id(Path::new(&row.workspace_path))?),
                         };
                         identity.as_deref() == Some(repository)
                     };
@@ -127,8 +182,10 @@ impl SqliteStore {
                 .filter_map(|row| {
                     let include = match &row.parent {
                         SessionParent::InlineDiscussion(_) => self.thread_has_opening(&row.id),
-                        _ => record::inherited_context(&self.connection, &row.id)
-                            .map(|context| !context.background),
+                        _ => {
+                            record::inherited_context(&self.connection, &row.id, row.parent.clone())
+                                .map(|context| !context.background)
+                        }
                     };
                     match include {
                         Ok(true) => Some(Ok(row)),
@@ -144,16 +201,11 @@ impl SqliteStore {
                         .map(|owner| owner.client_id.clone());
                     let (has_conversation, last_exchange_closed_at_ms): (bool, Option<i64>) =
                         conversation_query.get(&row.id)?;
-                    let has_conversation = match &row.fork {
-                        Some(fork) => {
-                            has_conversation
-                                || fork.source_turn_id.is_some()
-                                || fork.copied_native_history
-                                || !fork_lineage::inherited_exchange_ids(&self.connection, &row.id)?
-                                    .is_empty()
-                        }
-                        None => has_conversation,
-                    };
+                    let has_conversation = has_conversation
+                        || row.source_turn_id.is_some()
+                        || (row.parent.history_source().is_some()
+                            && !fork_lineage::inherited_exchange_ids(&self.connection, &row.id)?
+                                .is_empty());
                     Ok(ListedSession {
                         last_activity_at_ms: last_exchange_closed_at_ms
                             .unwrap_or(row.created_at_ms),
@@ -201,6 +253,11 @@ impl SqliteStore {
             ));
         }
         let id = fork_lineage::checkpoint_source(&self.connection, session, &exchange.session_id)?;
+        if id != session {
+            return Ok(ForkCheckpoints::Unavailable(
+                "This exchange has no checkpoint in the source provider conversation",
+            ));
+        }
         if id == exchange.session_id
             && exchange.disposition() != crate::exchange::HistoryDisposition::Current
         {
@@ -246,17 +303,36 @@ impl SqliteStore {
         id: &str,
         client_id: &str,
     ) -> Result<HarnessSession> {
+        Ok(self.acquire_session_settings(id, client_id)?.0)
+    }
+
+    /// Return the raw session layer with the lease's metadata read.
+    pub(crate) fn acquire_session_settings(
+        &mut self,
+        id: &str,
+        client_id: &str,
+    ) -> Result<OpenSession> {
         let owner = self.prepare_session_owner(id, client_id)?;
-        let session = self
-            .read_snapshot(|| load(&self.connection, id, Some(client_id.to_owned())))?
-            .with_context(|| format!("session {id} is unavailable"))?;
+        let selected = crate::broker::SessionNotFound::require(
+            self.read_snapshot(|| {
+                forge_harness_storage::session::row::for_open::<Task, SessionSettings>(
+                    &self.connection,
+                    id,
+                )?
+                .map(|(row, pending, revision)| {
+                    self.project_open(row, pending, revision, client_id)
+                })
+                .transpose()
+            })?,
+            id,
+        )?;
         if let Some(owner) = owner {
             self.session_lock
                 .insert(id.to_owned(), std::sync::Arc::new(owner));
         }
         self.session_owner(id, client_id)?
-            .initialize_name(&session.name);
-        Ok(session)
+            .initialize_name(&selected.0.name);
+        Ok(selected)
     }
 
     /// Release the same owner that holds the runtime lock.
@@ -287,8 +363,7 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut row = session::get(&transaction, &view.id)?.context("session not found")?;
         ensure!(
-            row.workspace_path == previous && !view.background
-                && !matches!(row.parent, SessionParent::Subagent(_)),
+            row.workspace_path == previous && !view.background,
             "session changed during resume"
         );
         let mut settings = SessionSettings::from(view);
@@ -298,7 +373,12 @@ impl SqliteStore {
              settings = json_set(?4, '$.previous_workspace',
                 coalesce(json_extract(settings, '$.previous_workspace'), workspace_path))
              WHERE id = ?1 AND deleted = 0",
-            rusqlite::params![view.id, view.workspace, repository, serde_json::to_string(&settings)?],
+            rusqlite::params![
+                view.id,
+                view.workspace,
+                repository,
+                serde_json::to_string(&settings)?
+            ],
         )?;
         ensure!(updated == 1, "session unavailable during resume");
         if row.task.is_some() && view.active_task.is_none() {
@@ -332,7 +412,38 @@ impl SqliteStore {
         &self,
         id: &str,
     ) -> Result<Option<crate::settings::PortableSettings>> {
-        Ok(Self::portable_overrides(session::settings_overrides(&self.connection, id)?))
+        Ok(Self::portable_overrides(session::settings_overrides(
+            &self.connection,
+            id,
+        )?))
+    }
+
+    /// A reserved identity has no previous workspace and no stored origin to read.
+    pub(crate) fn bind_new_exchange_origin(&mut self, session: &HarnessSession) -> Result<()> {
+        let workspace = canonical_workspace(&session.workspace);
+        let repository = forge_harness_storage::session::row::repository_id(&workspace)?;
+        self.owner_origin = Some((
+            session.id.clone(),
+            forge_harness_storage::admission::ExchangeOrigin {
+                workspace,
+                repository,
+                previous_workspace: None,
+            },
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn insert_owned_conversation(
+        &self,
+        session: &HarnessSession,
+        client_id: &str,
+    ) -> Result<()> {
+        let owner = self.session_owner(&session.id, client_id)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        admit_session(&transaction, session)?;
+        transaction.commit()?;
+        owner.initialize_name(&session.name);
+        Ok(())
     }
 
     /// Retain the owner's exchange origin and report any outstanding workspace notice.
@@ -355,7 +466,7 @@ impl SqliteStore {
     /// Create a fresh session or save an existing session under the current local owner.
     ///
     /// Fresh admission holds the runtime lock for the insert. Existing saves leave name,
-    /// task, overrides, fork state, and application evidence to their independent writers.
+    /// task, overrides, and application evidence to their independent writers.
     pub(in crate::storage) fn event_session_save(&mut self, view: &HarnessSession) -> Result<()> {
         let owner_holds_lock = self.session_lock.contains_key(&view.id);
         let _admission = (!owner_holds_lock)
@@ -448,10 +559,6 @@ impl SqliteStore {
                 |transaction| {
                     let mut row =
                         session::get(transaction, id)?.context("session is unavailable")?;
-                    forge_harness_storage::ensure!(
-                        !matches!(&row.parent, SessionParent::Subagent(_)),
-                        "subagent task names are fixed at admission"
-                    );
                     forge_harness_storage::ensure!(
                         expected_name.is_none_or(|expected| expected == row.name),
                         "Session name changed during generation"
@@ -641,53 +748,91 @@ impl SqliteStore {
         metadata::fork_names(&self.connection, &workspace).map_err(crate::HarnessError::from)
     }
 
-    /// Admit a child from the current committed source boundary.
-    ///
-    /// The live-head option requires the caller to hold the source controller's idle permit.
-    /// Pinned boundaries can proceed while another host owns the source.
-    pub(crate) fn event_session_fork(
+    /// Read the source and pin its checkpoint while the child is still provisional.
+    pub(crate) fn prepare_session_fork(
+        &self,
+        source_id: &str,
+        child: &HarnessSession,
+        creation: &ForkCreation,
+        selected_turn: Option<(&str, &str, bool)>,
+        resident: Option<&forge_harness_storage::fork::ResidentCheckpoint>,
+    ) -> Result<fork::PreparedSessionFork> {
+        self.read_snapshot(|| {
+            select_fork(
+                &self.connection,
+                source_id,
+                child,
+                creation,
+                selected_turn,
+                resident,
+            )
+            .map(fork::PreparedSessionFork)
+        })
+    }
+
+    /// Publish the completed child and any discussion reservation in one transaction.
+    pub(crate) fn commit_session_fork(
+        &mut self,
+        prepared: fork::PreparedSessionFork,
+        creation: ForkCreation,
+        native_id: Option<&str>,
+    ) -> Result<String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = fork::commit(&transaction, prepared.0, native_id)?;
+        reserve_fork_discussion(&transaction, &row.id, creation)?;
+        transaction.commit()?;
+        Ok(row.id)
+    }
+
+    /// Commit a reserved interactive fork under its existing owner lease.
+    pub(crate) fn commit_owned_fork(
+        &mut self,
+        mut prepared: fork::PreparedSessionFork,
+        creation: ForkCreation,
+        session: &HarnessSession,
+        client_id: &str,
+    ) -> Result<()> {
+        let owner = self.session_owner(&session.id, client_id)?.clone();
+        prepared.apply(session);
+        let id =
+            self.commit_session_fork(prepared, creation, session.provider_session_id.as_deref())?;
+        ensure!(
+            id == session.id,
+            "committed fork belongs to another session"
+        );
+        owner.initialize_name(&session.name);
+        Ok(())
+    }
+
+    /// Create a transcript continuation while validating that the source has no live work.
+    pub(crate) fn create_continuation(
         &mut self,
         source_id: &str,
         child: &HarnessSession,
-        creation: ForkCreation,
-        selected_turn: Option<(&str, &str, bool)>,
-        reserve_live_head: impl FnOnce() -> Result<()>,
-    ) -> Result<HarnessSession> {
+    ) -> Result<()> {
         let mut detached_source_lease = None;
-        let continuation_has_external_owner = if matches!(creation, ForkCreation::Continuation) {
+        let external_owner = if let Some(admission) = self.resident_admission(source_id)? {
             ensure!(
-                selected_turn.is_none(),
-                "a provider continuation selects its latest completed turn"
+                !admission.has_open_exchange(None)?,
+                "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
             );
-            if let Some(admission) = self.resident_admission(source_id)? {
-                ensure!(
-                    !admission.has_open_exchange(None)?,
-                    "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
-                );
-                false
-            } else {
-                match self.acquire_runtime_lock(source_id) {
-                    Ok(lease) => {
-                        detached_source_lease = Some(lease);
-                        false
-                    }
-                    Err(crate::HarnessError::SessionLeaseConflict(_)) => true,
-                    Err(error) => return Err(error),
-                }
-            }
-        } else {
             false
+        } else {
+            match self.acquire_runtime_lock(source_id) {
+                Ok(lease) => {
+                    detached_source_lease = Some(lease);
+                    false
+                }
+                Err(crate::HarnessError::SessionLeaseConflict(_)) => true,
+                Err(error) => return Err(error),
+            }
         };
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if continuation_has_external_owner {
-            // An external owner cannot publish to the local admission and scheduler state. Its
-            // committed work may still be live while it holds the session lease.
-            ensure!(
-                !metadata::has_managed_work(&transaction, source_id)?,
-                "cannot fork to another provider while child agents are running; wait for them to finish or interrupt them"
-            );
+        if external_owner {
             ensure!(
                 !continuation::source_has_open_exchange(&transaction, source_id)?,
                 "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
@@ -697,109 +842,90 @@ impl SqliteStore {
                 "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
             );
         }
-        let default_boundary = match &creation {
-            ForkCreation::Continuation => fork::Boundary::Continuation,
-            ForkCreation::InlineDiscussion {
-                native_fork: true,
-                stops_at_compaction,
-                ..
-            } => fork::Boundary::LatestCommitted {
-                stops_at_compaction: *stops_at_compaction,
-            },
-            ForkCreation::InlineDiscussion {
-                native_fork: false, ..
-            } => fork::Boundary::Fresh,
-            ForkCreation::Aside {
-                stops_at_compaction,
-            }
-            | ForkCreation::Fork {
-                stops_at_compaction,
-            } => fork::Boundary::Latest {
-                stops_at_compaction: *stops_at_compaction,
-            },
-        };
-        let boundary = selected_turn.map_or(
+        let prepared = select_fork(
+            &transaction,
+            source_id,
+            child,
+            &ForkCreation::Continuation,
+            None,
+            None,
+        )?;
+        fork::commit(&transaction, prepared, None)?;
+        transaction.commit()?;
+        drop(detached_source_lease);
+        Ok(())
+    }
+}
+
+fn select_fork(
+    connection: &Connection,
+    source_id: &str,
+    child: &HarnessSession,
+    creation: &ForkCreation,
+    selected_turn: Option<(&str, &str, bool)>,
+    resident: Option<&forge_harness_storage::fork::ResidentCheckpoint>,
+) -> Result<forge_harness_storage::fork::Preparation<Task, SessionSettings>> {
+    let default_boundary = match creation {
+        ForkCreation::Continuation => fork::Boundary::Continuation,
+        ForkCreation::InlineDiscussion {
+            native_fork: true,
+            stops_at_compaction,
+            ..
+        } => fork::Boundary::LatestCommitted {
+            stops_at_compaction: *stops_at_compaction,
+        },
+        ForkCreation::InlineDiscussion {
+            native_fork: false, ..
+        } => fork::Boundary::Fresh,
+        ForkCreation::Aside {
+            stops_at_compaction,
+        }
+        | ForkCreation::Fork {
+            stops_at_compaction,
+        } => fork::Boundary::Latest {
+            stops_at_compaction: *stops_at_compaction,
+        },
+    };
+    let boundary = match resident {
+        Some(resident) => fork::Boundary::Resident(resident),
+        None => selected_turn.map_or(
             default_boundary,
             |(exchange_id, turn_id, stops_at_compaction)| fork::Boundary::FinishedExchange {
                 exchange_id,
                 turn_id,
                 stops_at_compaction,
             },
-        );
-        let mut child = SessionRow::from_session(child, None);
-        child.workspace_path = canonical_workspace(&child.workspace_path);
-        child.parent = match &creation {
-            ForkCreation::Fork { .. } | ForkCreation::Continuation => {
-                SessionParent::Fork(source_id.to_owned())
-            }
-            ForkCreation::Aside { .. } => SessionParent::Aside(source_id.to_owned()),
-            ForkCreation::InlineDiscussion { .. } => {
-                SessionParent::InlineDiscussion(Some(source_id.to_owned()))
-            }
-        };
-        let row = fork::admit(&transaction, source_id, child, boundary)?;
-        if let ForkCreation::InlineDiscussion { reservation, .. } = creation {
-            crate::storage::thread::reserve(
-                &transaction,
-                &row.id,
-                &reservation.scope,
-                &reservation.anchor,
-                &reservation.opening_input_id,
-            )?;
+        ),
+    };
+    let mut child = SessionRow::from_session(child, None);
+    child.workspace_path = canonical_workspace(&child.workspace_path);
+    child.parent = match creation {
+        ForkCreation::Fork { .. } | ForkCreation::Continuation => {
+            SessionParent::Fork(source_id.to_owned())
         }
-        if row.fork.as_ref().is_some_and(|fork| {
-            matches!(&fork.state, Some(session::ForkState::Preparing { point })
-                if point.checkpoint_id.is_none())
-        }) {
-            reserve_live_head()?;
+        ForkCreation::Aside { .. } => SessionParent::Aside(source_id.to_owned()),
+        ForkCreation::InlineDiscussion { .. } => {
+            SessionParent::InlineDiscussion(Some(source_id.to_owned()))
         }
-        let view = project(&transaction, row, None)?;
-        transaction.commit()?;
-        drop(detached_source_lease);
-        Ok(view)
-    }
+    };
+    Ok(fork::prepare(connection, source_id, child, boundary)?)
+}
 
-    /// Publish the selected turn's native boundary under the child's current owner.
-    pub(crate) fn event_session_advance_fork(
-        &mut self,
-        id: &str,
-        client_id: &str,
-        now_ms: i64,
-        stops_at_compaction: bool,
-    ) -> Result<HarnessSession> {
-        self.session_owner(id, client_id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = fork::advance_waiting(&transaction, id, now_ms, stops_at_compaction)?;
-        let view = project(&transaction, row, Some(client_id.to_owned()))?;
-        transaction.commit()?;
-        Ok(view)
+fn reserve_fork_discussion(
+    connection: &rusqlite::Transaction<'_>,
+    child: &str,
+    creation: ForkCreation,
+) -> Result<()> {
+    if let ForkCreation::InlineDiscussion { reservation, .. } = creation {
+        crate::storage::thread::reserve(
+            connection,
+            child,
+            &reservation.scope,
+            &reservation.anchor,
+            &reservation.opening_input_id,
+        )?;
     }
-
-    /// Commit a native fork result only for the matching saved preparation.
-    pub(crate) fn event_session_settle_fork(
-        &mut self,
-        id: &str,
-        client_id: &str,
-        point: &ProviderForkPoint,
-        outcome: Result<&str, String>,
-        now_ms: i64,
-    ) -> Result<HarnessSession> {
-        self.session_owner(id, client_id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = match outcome {
-            Ok(provider_thread_id) => NativeForkOutcome::Ready { provider_thread_id },
-            Err(message) => NativeForkOutcome::Failed { message },
-        };
-        session::settle_native_fork(&transaction, id, point, outcome, now_ms)?;
-        let view = load(&transaction, id, Some(client_id.to_owned()))?
-            .context("fork child is unavailable")?;
-        transaction.commit()?;
-        Ok(view)
-    }
+    Ok(())
 }
 
 /// Load a stored session projection on an existing read snapshot.
@@ -829,8 +955,14 @@ fn project(
     if let Some(task) = &row.task {
         validate_task(connection, &row.id, task)?;
     }
-    let observations = observation::load(connection, &row.id, owner)?;
-    let context = record::inherited_context(connection, &row.id)?;
+    let observations = observation::resolve(
+        connection,
+        &row.id,
+        owner,
+        row.provider_resume_json.as_deref(),
+        row.auto_compaction_attempt_turn_id.map(|id| id.to_string()),
+    )?;
+    let context = record::inherited_context(connection, &row.id, row.parent.clone())?;
     Ok(row.into_session(observations, context))
 }
 
@@ -862,8 +994,7 @@ fn admit_session(transaction: &Connection, view: &HarnessSession) -> Result<()> 
         "session primary agent identity does not belong to this session"
     );
     ensure!(
-        view.provider_fork_state == crate::session::ProviderForkState::Ready
-            && view.aside.is_none(),
+        view.aside.is_none(),
         "fork creation requires an admitted boundary"
     );
     session::create(transaction, &row).map_err(crate::HarnessError::from)

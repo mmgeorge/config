@@ -115,6 +115,19 @@ pub struct QuestionSnapshot {
     pub questions: Vec<QuestionRecord>,
 }
 
+/// Exclusive counts for the questions introduced by one exchange.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct QuestionCounts {
+    /// Questions that still require a decision.
+    pub pending: u64,
+    /// Answers displayed in their original exchange.
+    pub answered: u64,
+    /// Questions withdrawn, retired, dismissed or skipped.
+    pub withdrawn: u64,
+    /// Answers displayed in a later exchange's opening.
+    pub moved: u64,
+}
+
 impl QuestionSnapshot {
     /// Capture open question identities and current wording for the next provider message.
     pub fn prompt_questions(&self) -> forge_provider_api::forge::PendingQuestions {

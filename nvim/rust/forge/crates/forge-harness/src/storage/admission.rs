@@ -115,7 +115,7 @@ impl ResidentTaskNotices {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 /// Active lifecycle values published atomically with admission, excluding historical output.
 pub(crate) struct RuntimeSnapshot {
     pub active_task: Option<crate::task::Task>,
@@ -644,7 +644,7 @@ pub(super) fn registry(root: &Path) -> Result<Arc<AdmissionRegistry>> {
 }
 
 impl AdmissionRegistry {
-    fn bind(&self, store: &SqliteStore, session_id: &str) -> Result<Arc<SessionAdmission>> {
+    fn bind(&self, store: Option<&SqliteStore>, session_id: &str) -> Result<Arc<SessionAdmission>> {
         let mut session = self
             .session
             .lock()
@@ -653,24 +653,35 @@ impl AdmissionRegistry {
         if let Some(existing) = session.get(session_id).and_then(Weak::upgrade) {
             return Ok(existing);
         }
-        let (snapshot, runtime, completed_task_source) = store.read_snapshot(|| {
-            let mut runtime = store.read_runtime(session_id)?;
-            if let Some(task) = &mut runtime.active_task {
-                super::task::pause_detached_task(task)?;
-            }
-            let snapshot = admission_snapshot(session_id, &runtime, false);
-            let completed_task_source = match runtime
-                .active_task
-                .as_ref()
-                .and_then(|task| task.turn.as_ref())
-            {
-                Some(turn) if store.read_continuation_source_complete(session_id, &turn.id)? => {
-                    Some(turn.id.clone())
+        let (snapshot, runtime, completed_task_source) = if let Some(store) = store {
+            store.read_snapshot(|| {
+                let mut runtime = store.read_runtime(session_id)?;
+                if let Some(task) = &mut runtime.active_task {
+                    super::task::pause_detached_task(task)?;
                 }
-                _ => None,
-            };
-            Ok((snapshot, runtime, completed_task_source))
-        })?;
+                let snapshot = admission_snapshot(session_id, &runtime, false);
+                let completed_task_source = match runtime
+                    .active_task
+                    .as_ref()
+                    .and_then(|task| task.turn.as_ref())
+                {
+                    Some(turn)
+                        if store.read_continuation_source_complete(session_id, &turn.id)? =>
+                    {
+                        Some(turn.id.clone())
+                    }
+                    _ => None,
+                };
+                Ok((snapshot, runtime, completed_task_source))
+            })?
+        } else {
+            let runtime = RuntimeSnapshot::default();
+            (
+                admission_snapshot(session_id, &runtime, false),
+                runtime,
+                None,
+            )
+        };
         let created = Arc::new(SessionAdmission {
             task_mutation: Mutex::new(()),
             configuration_lane: Arc::new(tokio::sync::Mutex::new(())),
@@ -918,7 +929,11 @@ impl SqliteStore {
         })
     }
     pub(crate) fn session_admission(&self, session_id: &str) -> Result<Arc<SessionAdmission>> {
-        self.admission.bind(self, session_id)
+        self.admission.bind(Some(self), session_id)
+    }
+
+    pub(crate) fn new_session_admission(&self, session_id: &str) -> Result<Arc<SessionAdmission>> {
+        self.admission.bind(None, session_id)
     }
 
     pub(in crate::storage) fn resident_admission(

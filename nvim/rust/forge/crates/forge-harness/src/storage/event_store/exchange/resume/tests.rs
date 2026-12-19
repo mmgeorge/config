@@ -49,25 +49,18 @@ fn parked_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()>
     let commit_transfer = |staged: &Exchange| {
         writer.exclusive(|store| store.transfer_exchange_inputs(staged, transfer()))?
     };
-    writer.connection()?.execute_batch(
-        "CREATE TEMP TRIGGER refuse_adoption BEFORE INSERT ON pending_messages
-         BEGIN SELECT RAISE(ABORT, 'adoption refused'); END;",
-    )?;
     let error = exchange
         .commit_unsent_steering(vec![adopted.clone()], commit_transfer)
-        .expect_err("trigger must reject adoption");
+        .expect_err("offline owner must reject adoption");
     assert!(
-        crate::storage::distinct_cause_message(&error).contains("adoption refused"),
+        crate::storage::distinct_cause_message(&error).contains("steering recipient is offline"),
         "{error}"
     );
     assert!(exchange.input_node("queued-steering").is_none());
-    assert!(pending_messages::load(&store.connection, "session", "queued-steering")?.is_none());
-
-    writer
-        .connection()?
-        .execute_batch("DROP TRIGGER refuse_adoption")?;
+    let inbox = writer.attach_pending("session", Default::default())?;
     exchange.commit_unsent_steering(vec![adopted], commit_transfer)?;
-    let pending = pending_messages::load(&store.connection, "session", "queued-steering")?
+    let pending = inbox
+        .get("queued-steering")
         .context("adopted input was not retained")?;
     let (prepared, source) = pending.decode()?.into_input_and_source()?;
     assert_eq!(prepared.text(), draft.text);

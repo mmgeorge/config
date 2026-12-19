@@ -41,9 +41,13 @@ fn adapter(provider: Arc<dyn Provider>) -> Arc<Factory> {
 pub fn scripted(
     launch: ProviderLaunch,
     path: PathBuf,
-    purpose: ProviderPurpose,
+    _purpose: ProviderPurpose,
 ) -> Result<ProviderInstance, ProviderError> {
-    (forge_provider_mock::REGISTRATION.create)(launch, path, purpose == ProviderPurpose::Generation)
+    (forge_provider_mock::REGISTRATION.create)(
+        launch,
+        path,
+        forge_provider_api::registration::ProviderAllocation::Dedicated,
+    )
 }
 
 impl MockProvider {

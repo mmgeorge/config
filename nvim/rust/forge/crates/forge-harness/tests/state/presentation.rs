@@ -199,27 +199,17 @@ fn pending_and_settling_turns_show_the_same_outcome() -> Result<()> {
 }
 
 #[test]
-fn blocked_tasks_and_preparing_forks_offer_no_interrupt_hint() -> Result<()> {
-    for (phase, label, animated) in [
-        (
-            SessionPhase::Blocked {
-                reason: "5 consecutive turns changed no files".into(),
-            },
-            "Blocked · 5 consecutive turns changed no files · /task resume · /task clear",
-            false,
-        ),
-        (
-            SessionPhase::PreparingFork,
-            "Preparing fork · copying the source conversation",
-            true,
-        ),
-    ] {
-        let block = phase_status(phase)?;
-        assert_eq!(block.text.wire_rows(), [label]);
-        let status = block.metadata.status.context("missing status metadata")?;
-        assert_eq!(status.animated, animated);
-        assert!(status.hint.is_none());
-    }
+fn blocked_tasks_offer_no_interrupt_hint() -> Result<()> {
+    let block = phase_status(SessionPhase::Blocked {
+        reason: "5 consecutive turns changed no files".into(),
+    })?;
+    assert_eq!(
+        block.text.wire_rows(),
+        ["Blocked · 5 consecutive turns changed no files · /task resume · /task clear"],
+    );
+    let status = block.metadata.status.context("missing status metadata")?;
+    assert!(!status.animated);
+    assert!(status.hint.is_none());
     Ok(())
 }
 

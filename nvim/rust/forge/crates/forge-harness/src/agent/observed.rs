@@ -1,16 +1,16 @@
 //! Retain native child evidence independently of managed tasks and root execution.
 use crate::error::{Context, Result as HarnessResult, ensure};
 use crate::provider::NativeEventSource;
+use crate::provider::ScopeOwner;
 use forge_provider_api::agent::{AgentEvent, AgentLifecycleEvent};
 use forge_provider_api::{ProviderEvent, TurnAddress, TurnEvent};
 use sha2::{Digest, Sha256};
-use crate::provider::ScopeOwner;
 
 use crate::exchange::{Exchange, ExchangeChange, ExchangeOpening};
 use crate::provider::{EventScope, InvocationScope, ThreadOwner};
 use crate::tools::lsp::HostFileChange;
 use forge_provider_api::agent::{AgentActiveState, AgentDescription, AgentId, AgentOutcome};
-use forge_provider_api::{BindingId, EventSequence, ThreadEvent, ThreadId};
+use forge_provider_api::{BindingId, EventSequence, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +46,16 @@ pub struct ObservedAgentKey {
 impl ObservedAgentKey {
     /// Qualify an opaque child ID by its original provider generation.
     pub(crate) fn new(binding_id: BindingId, agent_id: AgentId) -> Self {
-        Self { binding_id, agent_id }
+        Self {
+            binding_id,
+            agent_id,
+        }
+    }
+
+    /// Opaque history identity. A saved destination cannot be used as a binding.
+    pub(crate) fn history_key(&self) -> String {
+        let identity = serde_json::to_vec(self).expect("serializable child key");
+        format!("{:x}", Sha256::digest(identity))
     }
 
     /// Get the original connection generation.
@@ -93,12 +102,14 @@ pub(crate) struct ObservedAgentHead {
 #[serde(try_from = "StoredObservedAgent")]
 pub struct ObservedAgent {
     #[serde(flatten)]
-    head: ObservedAgentHead,
-    exchanges: Arc<Vec<Exchange>>,
+    pub(crate) head: ObservedAgentHead,
+    exchanges: Vec<Arc<Exchange>>,
     #[serde(skip)]
     exchange_index: Arc<HashMap<String, usize>>,
+    #[serde(skip)]
+    measurements: super::measurements::Measurements,
     #[serde(flatten)]
-    history: Arc<ObservedAgentHistory>,
+    pub(crate) history: Arc<ObservedAgentHistory>,
 }
 
 impl PartialEq for ObservedAgent {
@@ -108,19 +119,17 @@ impl PartialEq for ObservedAgent {
             head,
             exchanges,
             exchange_index: _,
+            measurements: _,
             history,
         } = self;
         *head == other.head && *exchanges == other.exchanges && *history == other.history
     }
 }
 
-/// Keep ancillary observations distinct from the child header in decoded payloads.
+/// Retain committed host effects that have no confirmed native turn or item yet.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub(crate) struct ObservedAgentHistory {
     #[serde(default)]
-    thread_events: Vec<ObservedThreadEvent>,
-    #[serde(default)]
-    host_events: Vec<ObservedHostEvent>,
     pending_file_changes: Vec<HostFileChange>,
 }
 
@@ -149,7 +158,11 @@ impl ObservedAgent {
             updated_at_ms: now_ms,
             publication: None,
         };
-        Ok(Self::from_parts(head, Vec::new(), ObservedAgentHistory::default())?)
+        Ok(Self::from_parts(
+            head,
+            Vec::new(),
+            ObservedAgentHistory::default(),
+        )?)
     }
 
     /// Apply one validated publication to the addressed native run without granting execution.
@@ -160,7 +173,10 @@ impl ObservedAgent {
         event: &ProviderEvent,
         now_ms: i64,
     ) -> HarnessResult<Option<ExchangeChange>> {
-        ensure!(source.binding_id == self.head.key.binding_id, "native child binding mismatch");
+        ensure!(
+            source.binding_id == self.head.key.binding_id,
+            "native child binding mismatch"
+        );
         // Stop freezes the displayed clock before collection. Keep accepting
         // ordered evidence from the original binding until the broker retires it.
         let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&(scope, event))?).into();
@@ -184,23 +200,26 @@ impl ObservedAgent {
         match event {
             ProviderEvent::Agent { agent_id, event } => {
                 ensure!(
-                    agent_id == head.key.agent_id() && scope.invocation() == Some(&head.parent_scope),
+                    agent_id == head.key.agent_id()
+                        && scope.invocation() == Some(&head.parent_scope),
                     "native lifecycle crosses parent identity"
                 );
                 head.refine(event)?;
                 head.validate()?;
             }
-            ProviderEvent::Thread { thread_id, event } => {
+            ProviderEvent::Thread { thread_id, .. } => {
                 head.admit_owner(thread_id, scope)?;
-                Arc::make_mut(&mut self.history).thread_events.push(ObservedThreadEvent {
-                    sequence: source.sequence,
-                    event: event.clone(),
-                });
             }
-            ProviderEvent::Turn { thread_id, turn_id, .. }
-            | ProviderEvent::Item { thread_id, turn_id, .. } => {
+            ProviderEvent::Turn {
+                thread_id, turn_id, ..
+            }
+            | ProviderEvent::Item {
+                thread_id, turn_id, ..
+            } => {
                 head.admit_owner(thread_id, scope)?;
-                let invocation = scope.invocation().context("child turn requires an invocation")?;
+                let invocation = scope
+                    .invocation()
+                    .context("child turn requires an invocation")?;
                 ensure!(
                     invocation.exchange_id == head.parent_scope.exchange_id
                         && invocation.turn_id()? == *turn_id,
@@ -227,7 +246,10 @@ impl ObservedAgent {
     /// Freeze live clocks without fabricating a terminal native outcome.
     pub(crate) fn retire(&mut self) {
         if !matches!(self.head.state, ObservedAgentState::Finished(_))
-            || self.exchanges.iter().any(|exchange| !exchange.is_finished())
+            || self
+                .exchanges
+                .iter()
+                .any(|exchange| !exchange.is_finished())
         {
             self.head.availability = ObservedAgentAvailability::Unavailable;
         }
@@ -244,13 +266,18 @@ impl ObservedAgent {
             return Ok(false);
         };
         let id = self.head.exchange_id(&invocation.turn_id()?);
-        let Some(exchange) = self.exchange_mut(&id).filter(|exchange| exchange.has_invocation(invocation)) else {
+        let Some(exchange) = self
+            .exchange_mut(&id)
+            .filter(|exchange| exchange.has_invocation(invocation))
+        else {
             return Ok(false);
         };
         if let crate::provider::HostEvent::PermissionApproval { event, .. } = event {
-            return Ok(exchange.commit_approval_observation(
-                scope, event, now_ms, |_, _| Ok::<_, crate::HarnessError>(()),
-            )?.is_some());
+            return Ok(exchange
+                .commit_approval_observation(scope, event, now_ms, |_, _| {
+                    Ok::<_, crate::HarnessError>(())
+                })?
+                .is_some());
         }
         Ok(false)
     }
@@ -258,42 +285,66 @@ impl ObservedAgent {
     /// Preserve a committed file change even when its native tool has not arrived yet.
     pub(crate) fn observe_change(&mut self, change: &HostFileChange) -> HarnessResult<()> {
         let owner = change.scope.owner();
-        self.head.admit_owner(&owner.thread_id(), &change.scope.clone().into())?;
-        ensure!(self.parent_scope().exchange_id == change.scope.exchange_id,
-            "native file change crosses exchange");
+        self.head
+            .admit_owner(&owner.thread_id(), &change.scope.clone().into())?;
+        ensure!(
+            self.parent_scope().exchange_id == change.scope.exchange_id,
+            "native file change crosses exchange"
+        );
         let id = self.head.exchange_id(&change.scope.turn_id()?);
-        if let Some(exchange) = self.exchange_mut(&id).filter(|exchange| exchange.has_invocation(&change.scope))
-            && change.native_item_id.as_ref().is_none_or(|item|
-                exchange.turn.iter().any(|turn| exchange.tool(turn.id(), item).is_some()))
+        if let Some(exchange) = self
+            .exchange_mut(&id)
+            .filter(|exchange| exchange.has_invocation(&change.scope))
+            && change.native_item_id.as_ref().is_none_or(|item| {
+                exchange
+                    .turn
+                    .iter()
+                    .any(|turn| exchange.tool(turn.id(), item).is_some())
+            })
         {
             exchange.commit_host_file_change(change, |_, _| Ok::<_, crate::HarnessError>(()))?;
         } else if !self.history.pending_file_changes.contains(change) {
-            Arc::make_mut(&mut self.history).pending_file_changes.push(change.clone());
+            Arc::make_mut(&mut self.history)
+                .pending_file_changes
+                .push(change.clone());
         }
         Ok(())
     }
 
     /// Use the native label only for presentation.
     pub(crate) fn label(&self) -> &str {
-        [self.description().nickname.as_deref(), self.description().definition.as_deref()]
-            .into_iter()
-            .flatten()
-            .find(|name| !name.trim().is_empty())
-            .unwrap_or(self.key().agent_id().as_str())
+        [
+            self.description().nickname.as_deref(),
+            self.description().definition.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|name| !name.trim().is_empty())
+        .unwrap_or(self.key().agent_id().as_str())
     }
 
     /// Prefer the child's most recent resolved turn over its launch metadata.
     pub(crate) fn model_label(&self) -> Option<String> {
+        let (_, _, model) = self.measurements.totals(&self.exchanges);
+        self.model_label_for(model.as_deref())
+    }
+
+    fn model_label_for(&self, resolved: Option<&str>) -> Option<String> {
         let description = self.description();
-        let model = self.exchanges().iter().rev()
-            .flat_map(|exchange| exchange.turn.iter().rev())
-            .find_map(|turn| turn.resolved_model())
-            .map(|model| model.model_id.as_str())
-            .or(description.model.as_deref());
-        let effort = description.reasoning_effort.as_deref()
-            .filter(|_| description.model.as_deref().is_none_or(|id| Some(id) == model));
-        let label = [model, effort].into_iter().flatten()
-            .map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+        let model = resolved.or(description.model.as_deref());
+        let effort = description.reasoning_effort.as_deref().filter(|_| {
+            description
+                .model
+                .as_deref()
+                .is_none_or(|id| Some(id) == model)
+        });
+        let label = [model, effort]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         (!label.is_empty()).then_some(label)
     }
 
@@ -330,18 +381,19 @@ impl ObservedAgent {
         self.head.availability
     }
     /// Get independently owned child exchanges in admission order.
-    pub fn exchanges(&self) -> &[Exchange] {
+    pub fn exchanges(&self) -> &[Arc<Exchange>] {
         &self.exchanges
     }
 
     pub(crate) fn exchange_mut(&mut self, id: &str) -> Option<&mut Exchange> {
-        self.exchange_index
-            .get(id)
-            .map(|&index| &mut Arc::make_mut(&mut self.exchanges)[index])
+        let &position = self.exchange_index.get(id)?;
+        self.exchange_at_mut(position)
     }
 
     pub(crate) fn exchange_at_mut(&mut self, position: usize) -> Option<&mut Exchange> {
-        Arc::make_mut(&mut self.exchanges).get_mut(position)
+        let exchange = self.exchanges.get_mut(position)?;
+        self.measurements.mark(position);
+        Some(Arc::make_mut(exchange))
     }
 
     /// Assemble a complete child from one committed read snapshot.
@@ -357,7 +409,8 @@ impl ObservedAgent {
             .collect();
         let observed = Self {
             head,
-            exchanges: Arc::new(exchanges),
+            measurements: super::measurements::Measurements::new(exchanges.len()),
+            exchanges: exchanges.into_iter().map(Arc::new).collect(),
             exchange_index: Arc::new(exchange_index),
             history: Arc::new(history),
         };
@@ -367,6 +420,30 @@ impl ObservedAgent {
     /// Get committed host effects whose native transcript admission has not yet arrived.
     pub(crate) fn pending_file_changes(&self) -> &[crate::tools::lsp::HostFileChange] {
         &self.history.pending_file_changes
+    }
+
+    /// Check native and committed host changes, including effects awaiting a turn.
+    pub(crate) fn has_plan_edits(&self) -> bool {
+        self.summary_measurements().1
+    }
+
+    /// Obtain the incrementally maintained child totals, plan-edit flag and model label.
+    pub(crate) fn summary_measurements(
+        &self,
+    ) -> (forge_exchange::agent::AgentTotals, bool, Option<String>) {
+        let (totals, has_plan_edits, model) = self.measurements.totals(&self.exchanges);
+        (
+            totals,
+            has_plan_edits
+                || self.pending_file_changes().iter().any(|effect| {
+                    effect
+                        .changes
+                        .files()
+                        .iter()
+                        .any(forge_exchange::change::authoring_change)
+                }),
+            self.model_label_for(model.as_deref()),
+        )
     }
     /// Get the first positive native association time.
     pub fn created_at_ms(&self) -> i64 {
@@ -386,8 +463,15 @@ impl ObservedAgent {
     }
 
     /// Address the original observation without allocating a managed child session.
-    pub(crate) fn notice_key(&self) -> String {
-        format!("native-agent:{}:{}", self.parent_scope().exchange_id.as_str(), self.storage_id())
+    pub(crate) fn history_key(&self) -> String {
+        self.storage_id()
+    }
+
+    /// Resolve the affected turn without walking earlier child turns.
+    pub(crate) fn observed_turn(&self, id: &forge_provider_api::TurnId) -> Option<&Exchange> {
+        self.exchange_index
+            .get(&self.head.exchange_id(id))
+            .map(|&index| self.exchanges[index].as_ref())
     }
     /// Replace an existing timeline snapshot only when its registered child ownership remains unchanged.
     pub(crate) fn replace_exchange(
@@ -430,7 +514,11 @@ impl ObservedAgent {
     ) -> HarnessResult<ExchangeChange> {
         let id = self.head.exchange_id(&address.turn_id);
         if !self.exchange_index.contains_key(&id) {
-            let ProviderEvent::Turn { event: TurnEvent::Started(start), .. } = event else {
+            let ProviderEvent::Turn {
+                event: TurnEvent::Started(start),
+                ..
+            } = event
+            else {
                 crate::error::bail!("native child turn has no start");
             };
             let owner = address.scope.owner();
@@ -446,17 +534,34 @@ impl ObservedAgent {
             exchange.agent_id = owner.agent_id().to_string();
             // A native turn retains the parent's exchange ID in its invocation.
             exchange.turn.push(forge_exchange::turn::Turn::new(
-                format!("{id}:turn:1"), address, start.started_at_ms,
+                format!("{id}:turn:1"),
+                address,
+                start.started_at_ms,
             ));
             exchange.index_turns();
             Arc::make_mut(&mut self.exchange_index).insert(id, self.exchanges.len());
-            Arc::make_mut(&mut self.exchanges).push(exchange);
-            return Ok(ExchangeChange::Started { resumed_steering: false });
+            self.measurements.mark(self.exchanges.len());
+            self.exchanges.push(Arc::new(exchange));
+            return Ok(ExchangeChange::Started {
+                resumed_steering: false,
+            });
         }
-        let exchange = self.exchange_mut(&id).context("native child turn missing")?;
-        ensure!(exchange.has_turn(&address), "native child turn changed ownership");
-        let change = exchange.observe_provider_evidence(&address.scope.into(), event, now_ms, Vec::new())?;
-        if let ProviderEvent::Turn { event: TurnEvent::Completed(completed), .. } = event {
+        let &position = self
+            .exchange_index
+            .get(&id)
+            .context("native child turn missing")?;
+        let exchange = Arc::make_mut(&mut self.exchanges[position]);
+        ensure!(
+            exchange.has_turn(&address),
+            "native child turn changed ownership"
+        );
+        let change =
+            exchange.observe_provider_evidence(&address.scope.into(), event, now_ms, Vec::new())?;
+        if let ProviderEvent::Turn {
+            event: TurnEvent::Completed(completed),
+            ..
+        } = event
+        {
             use crate::exchange::ExchangeOutcome;
             use forge_provider_api::turn::TurnOutcome;
             let outcome = match completed.result().outcome() {
@@ -466,31 +571,29 @@ impl ObservedAgent {
             };
             exchange.finish(outcome, completed.result().completed_at_ms())?;
         }
+        let path_change = match &change {
+            ExchangeChange::Terminal(_) => true,
+            ExchangeChange::Tool(crate::exchange::ToolEdit::Lifecycle(edit)) => exchange
+                .tool_history_record(&edit.call)
+                .is_some_and(|(_, tool, _)| tool.kind == "file_change"),
+            ExchangeChange::Tool(crate::exchange::ToolEdit::Metadata(edit)) => matches!(
+                edit.change,
+                forge_exchange::turn::ToolMetadataChange::Changes(_)
+            ),
+            _ => false,
+        };
+        if path_change {
+            self.measurements.mark(position);
+        } else if !matches!(change, ExchangeChange::Unchanged) {
+            self.measurements.mark_metrics(position);
+        }
         Ok(change)
     }
 
     /// Validate decoded records before rendering their owned contents.
     fn validate(&self) -> Result<(), ObservedAgentError> {
         self.head.validate()?;
-        if (self.head.publication.is_none() && !self.exchanges.is_empty())
-            || self.history.thread_events.iter().any(|event| {
-                self.head
-                    .publication
-                    .as_ref()
-                    .is_none_or(|publication| event.sequence > publication.sequence)
-            })
-            || self
-                .history
-                .thread_events
-                .windows(2)
-                .any(|events| events[0].sequence >= events[1].sequence)
-            || self.history.host_events.iter().any(|event| {
-                self.head.owner.as_ref() != Some(&event.scope.owner())
-                    || event.scope.invocation().is_some_and(|scope| {
-                        scope.exchange_id != self.head.parent_scope.exchange_id
-                    })
-            })
-        {
+        if self.head.publication.is_none() && !self.exchanges.is_empty() {
             return Err(ObservedAgentError::Ownership);
         }
         if self.history.pending_file_changes.iter().any(|effect| {
@@ -551,7 +654,7 @@ impl ObservedAgentHead {
 
     /// Get the stable timeline identity of this binding-qualified child.
     pub(crate) fn storage_id(&self) -> String {
-        serde_json::to_string(&self.key).expect("checked identity serialization is infallible")
+        self.key.history_key()
     }
 
     /// Get the last native publication time used to freeze observation clocks.
@@ -569,8 +672,13 @@ impl ObservedAgentHead {
     fn admit_owner(&mut self, thread: &ThreadId, scope: &EventScope) -> HarnessResult<()> {
         let owner = scope.owner();
         ensure!(
-            !owner.is_root() && self.thread_id.as_ref() == Some(thread) && owner.thread_id() == *thread
-                && self.owner.as_ref().is_none_or(|original| original == &owner),
+            !owner.is_root()
+                && self.thread_id.as_ref() == Some(thread)
+                && owner.thread_id() == *thread
+                && self
+                    .owner
+                    .as_ref()
+                    .is_none_or(|original| original == &owner),
             "native child thread ownership mismatch"
         );
         self.owner = Some(owner);
@@ -588,25 +696,35 @@ impl ObservedAgentHead {
                     self.state = state;
                 }
                 if let Some(parent) = &agent.parent_agent_id {
-                    ensure!(self.parent_agent_id.as_ref().is_none_or(|id| id == parent),
-                        "native child parent changed");
+                    ensure!(
+                        self.parent_agent_id.as_ref().is_none_or(|id| id == parent),
+                        "native child parent changed"
+                    );
                     self.parent_agent_id = Some(parent.clone());
                     self.description.parent_agent_id = Some(parent.clone());
                 }
                 if let Some(link) = &agent.delegation {
-                    ensure!(self.description.delegation.as_ref().is_none_or(|old|
-                        old.parent_item_id.is_none() || link.parent_item_id.is_none()
+                    ensure!(
+                        self.description.delegation.as_ref().is_none_or(|old| old
+                            .parent_item_id
+                            .is_none()
+                            || link.parent_item_id.is_none()
                             || old.parent_item_id == link.parent_item_id),
-                        "native child delegation changed");
+                        "native child delegation changed"
+                    );
                     if self.description.delegation.is_none() || link.parent_item_id.is_some() {
                         self.description.delegation = Some(link.clone());
                     }
                 }
                 if agent.model.is_some() {
                     self.description.model.clone_from(&agent.model);
-                    self.description.reasoning_effort.clone_from(&agent.reasoning_effort);
+                    self.description
+                        .reasoning_effort
+                        .clone_from(&agent.reasoning_effort);
                 } else if agent.reasoning_effort.is_some() {
-                    self.description.reasoning_effort.clone_from(&agent.reasoning_effort);
+                    self.description
+                        .reasoning_effort
+                        .clone_from(&agent.reasoning_effort);
                 }
                 if agent.definition.is_some() {
                     self.description.definition.clone_from(&agent.definition);
@@ -621,8 +739,10 @@ impl ObservedAgentHead {
             }
         };
         if let Some(thread) = thread {
-            ensure!(self.thread_id.as_ref().is_none_or(|id| id == thread),
-                "native child conversation changed");
+            ensure!(
+                self.thread_id.as_ref().is_none_or(|id| id == thread),
+                "native child conversation changed"
+            );
             self.thread_id = Some(thread.clone());
             self.description.thread_id = Some(thread.clone());
         }
@@ -678,54 +798,6 @@ struct ObservedPublication {
     observed_at_ms: i64,
 }
 
-/// Retain host-policy history without granting adapter publication or managed task authority.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(crate) struct ObservedHostEvent {
-    pub(crate) scope: EventScope,
-    pub(crate) event: crate::provider::HostEvent,
-    pub(crate) observed_at_ms: i64,
-}
-
-/// Retain thread-level observations separately from canonical child-turn completion.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct ObservedThreadEvent {
-    sequence: EventSequence,
-    event: ThreadEvent,
-}
-
-impl PartialEq for ObservedThreadEvent {
-    /// The provider's live error explanation is absent from published history.
-    fn eq(&self, other: &Self) -> bool {
-        self.sequence == other.sequence
-            && match (&self.event, &other.event) {
-                (
-                    ThreadEvent::Error { error: left, .. },
-                    ThreadEvent::Error { error: right, .. },
-                ) => left == right,
-                (ThreadEvent::IdentityResolved(left), ThreadEvent::IdentityResolved(right)) => {
-                    left == right
-                }
-                (ThreadEvent::ContextUsage(left), ThreadEvent::ContextUsage(right)) => {
-                    left == right
-                }
-                (ThreadEvent::TerminalsUpdated(left), ThreadEvent::TerminalsUpdated(right)) => {
-                    left == right
-                }
-                (
-                    ThreadEvent::CompactionUpdated {
-                        turn_id,
-                        compaction,
-                    },
-                    ThreadEvent::CompactionUpdated {
-                        turn_id: other_turn,
-                        compaction: other_compaction,
-                    },
-                ) => turn_id == other_turn && compaction == other_compaction,
-                _ => false,
-            }
-    }
-}
-
 #[derive(Deserialize)]
 struct StoredObservedAgent {
     #[serde(flatten)]
@@ -746,7 +818,11 @@ impl TryFrom<StoredObservedAgent> for ObservedAgent {
 fn lifecycle(event: &AgentLifecycleEvent) -> (&AgentDescription, ObservedAgentState) {
     match event {
         AgentLifecycleEvent::Started { agent, state }
-        | AgentLifecycleEvent::Updated { agent, state } => (agent, ObservedAgentState::Active(*state)),
-        AgentLifecycleEvent::Finished { agent, outcome } => (agent, ObservedAgentState::Finished(*outcome)),
+        | AgentLifecycleEvent::Updated { agent, state } => {
+            (agent, ObservedAgentState::Active(*state))
+        }
+        AgentLifecycleEvent::Finished { agent, outcome } => {
+            (agent, ObservedAgentState::Finished(*outcome))
+        }
     }
 }

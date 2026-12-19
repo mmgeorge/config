@@ -8,9 +8,7 @@ use forge_harness::{
     storage::{SqliteStore, objects, prune_history as reclaim, state},
     timeline::TimelineOwner,
 };
-use forge_harness_storage::{
-    artifact::record::{artifact_get, artifact_put, checkpoint_manifest},
-};
+use forge_harness_storage::artifact::record::{artifact_get, artifact_put, checkpoint_manifest};
 use serde::Serialize;
 use std::{
     fs,
@@ -356,11 +354,13 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
     store.save_session(&session("session", "workspace")?)?;
     let objects = objects::open(root.path())?;
     let mut connection = rusqlite::Connection::open(state::database(root.path()))?;
-    connection.execute(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'session', 1, 1, 0)",
-        [],
-    )?;
+    connection.execute_batch(
+        "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'session', 1, 1, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1);
+             RELEASE fixture_exchange;",
+        )?;
     let cancellation = objects.put(b"cancelled check input")?;
     let evidence = objects.put(b"check command evidence")?;
     let before = objects.put(b"preparation before")?;

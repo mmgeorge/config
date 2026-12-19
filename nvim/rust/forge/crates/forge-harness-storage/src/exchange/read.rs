@@ -315,11 +315,14 @@ mod tests {
         crate::tests::seed_session(&connection, "source")?;
         crate::tests::seed_session(&connection, "fork")?;
         connection.execute_batch(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
-                                   history_disposition, retracted_at_ms)
-             VALUES (1, 'source', 1, 0, 0, 0, NULL),
-                    (2, 'source', 1, 1, 0, 1, NULL),
-                    (3, 'source', 1, 2, 0, 0, 3);
+            "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
+                                   history_disposition, retracted_at_ms, workspace_path)
+             VALUES (1, 'source', 1, 0, 0, 0, NULL, '/workspace'),
+                    (2, 'source', 1, 1, 0, 1, NULL, '/workspace'),
+                    (3, 'source', 1, 2, 0, 0, 3, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2), (3);
+             RELEASE fixture_exchange;
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, native_turn_id)
              VALUES (1, 1, 'codex', 1, 1, 'native-first'),
                     (2, 2, 'codex', 1, 2, NULL), (3, 3, 'codex', 1, 3, NULL);
@@ -329,7 +332,7 @@ mod tests {
              INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title)
              VALUES (1, 'source', 1, 1, 'native-tool', 2, 2, 'Read the skill');
              UPDATE session SET parent_id = 'source', session_type = 5 WHERE id = 'fork';
-             INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork', 0, 1);"
+             UPDATE session SET source_turn_id = 1 WHERE id = 'fork';"
         )?;
 
         connection.flush_prepared_statement_cache();

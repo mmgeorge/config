@@ -122,6 +122,45 @@ pub struct SessionForkRequest {
     pub target: ForkTarget,
 }
 
+/// Request one history copy with the complete policy for a possible live target.
+#[derive(Clone)]
+pub struct ForkOpenRequest {
+    /// Choose the settled source or exact checkpoint.
+    pub source: ForkSource,
+    /// Define the new durable conversation and retain its callback authority.
+    pub target: SessionRequest,
+}
+
+impl ForkOpenRequest {
+    /// Validate the target before copying any history.
+    pub fn history_request(&self) -> Result<SessionForkRequest, crate::ProviderError> {
+        if self.target.thread_id.host_parts().is_err() {
+            return Err(crate::ProviderError::failure(
+                crate::ProviderOperation::ThreadFork,
+                crate::ProviderFailureKind::WrongInvocation,
+            ));
+        }
+        if !matches!(
+            self.target.history,
+            SessionHistory::Durable { resume: None }
+        ) {
+            return Err(crate::ProviderError::failure(
+                crate::ProviderOperation::ThreadFork,
+                crate::ProviderFailureKind::Rejected,
+            ));
+        }
+        Ok(SessionForkRequest {
+            source: self.source.clone(),
+            target: ForkTarget {
+                thread_id: self.target.thread_id.clone(),
+                workspace: self.target.workspace.clone(),
+                configuration: self.target.configuration.clone(),
+                system_instructions: self.target.system_instructions.clone(),
+            },
+        })
+    }
+}
+
 /// Select a positively stable source boundary before creating fork history.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForkSource {

@@ -4,7 +4,6 @@ mod features;
 
 use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
 use forge_provider_api::discovery::{AgentFormat, NativeSources};
-use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderIntegration,
     approval::ApprovalMode,
@@ -13,6 +12,7 @@ use forge_provider_api::{
     compaction::CompactionCapability,
     registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
 };
+use std::path::Path;
 
 /// Describe this transport's observable limits without starting a provider.
 pub fn capability_report(
@@ -28,6 +28,9 @@ pub fn capability_report(
         binding,
         "Stream JSON",
         [
+            Capability::unavailable(Id::ProviderMultiplexing, Reason::Unsupported, "Stream JSON uses a dedicated CLI process per conversation."),
+            Capability::unavailable(Id::IndependentTermination, Reason::Unsupported, "Force collection ends this conversation's dedicated CLI process."),
+            Capability::unavailable(Id::LiveForkAdoption, Reason::Unsupported, "Stream JSON does not transfer an open target through a provider fork."),
             Capability::forge(
                 Id::MainToolIsolation,
                 "Forge checks the linked Agent tool use and rejects Main-only tools during discovery or dispatch.",
@@ -119,6 +122,7 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         }),
         capability,
         native_sources,
+        allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
         create,
         mcp_launch_incompatibility: |_| None,
     }
@@ -138,8 +142,12 @@ fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
         sources.mcp.push((home.join(".claude.json"), Global));
     }
     for directory in NativeSources::workspace_layers(workspace) {
-        sources.skills.push((directory.join(".claude/skills"), Workspace));
-        sources.agents.push((directory.join(".claude/agents"), Workspace));
+        sources
+            .skills
+            .push((directory.join(".claude/skills"), Workspace));
+        sources
+            .agents
+            .push((directory.join(".claude/agents"), Workspace));
         sources.mcp.push((directory.join(".mcp.json"), Workspace));
     }
     sources

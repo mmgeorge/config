@@ -69,7 +69,6 @@ use check_admission::AutomaticCheckAction;
 mod host_settlement;
 pub(crate) use observation::BrokerObserver;
 
-pub use fork::ForkPreparation;
 pub(crate) use fork::ForkTarget;
 pub use new_session::prepare_new_session;
 pub(crate) use new_session::{NewSessionModel, prepare_new_session_with_model};
@@ -100,7 +99,7 @@ use crate::provider::{
 };
 use crate::session::{
     ApprovalMode, ContextUsage, HarnessPreference, HarnessSession, ModelSetting, PlanExecutor,
-    ProviderForkState, SessionStore,
+    SessionStore,
 };
 use crate::storage::SqliteStore;
 use crate::task::command::{ExecuteSelection, SessionCommand};
@@ -274,7 +273,7 @@ pub struct ObservedTimeline {
 impl From<&crate::agent::ObservedAgent> for ObservedTimeline {
     fn from(agent: &crate::agent::ObservedAgent) -> Self {
         Self {
-            id: agent.notice_key(),
+            id: agent.history_key(),
             parent_exchange: agent.parent_scope().exchange_id.as_str().to_owned(),
             nickname: agent.label().to_owned(),
             state: if agent.availability() == crate::agent::ObservedAgentAvailability::Unavailable
@@ -409,7 +408,10 @@ impl PendingProviderDelivery {
         {
             let update = SessionUpdate::DocumentChanged { patch };
             if self.sink.is_none() {
-                self.events.push(publication::encode_session_event(&publication.session_id, &update)?);
+                self.events.push(publication::encode_session_event(
+                    &publication.session_id,
+                    &update,
+                )?);
             }
             self.updates.push(update);
         }
@@ -1616,12 +1618,11 @@ pub struct DispatchResult {
     pub event: Vec<SessionEvent>,
 }
 
-/// Owns workspace services and retains one provider runtime per provider.
+/// Own workspace services and retain provider bridges through their local collection.
 pub struct BrokerRuntime {
     check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
-    pub(crate) source: forge_provider_api::registry::ProviderSource,
+    pub(crate) provider_instances: forge_provider_api::registry::ProviderInstanceRegistry,
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
-    _state_lease: crate::storage::state::StateLease,
     pub(crate) lsp: Arc<crate::tools::lsp::LspService>,
     /// Routes messages between this host's sessions once the owning service binds it.
     pub(crate) session_messages: Arc<session_message::SessionMessageRouter>,
@@ -1630,19 +1631,41 @@ pub struct BrokerRuntime {
     syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
     workspace_kind: WorkspaceKind,
     pub(crate) provider_features: crate::settings::ProviderFeatures,
+    pub(crate) settings_cache: crate::settings::SettingsCache,
     provider_launch_by_id: HashMap<crate::provider::ProviderId, ProviderLaunch>,
-    provider_by_id:
-        std::sync::Mutex<HashMap<crate::provider::ProviderId, Arc<RootProviderRuntime>>>,
+    provider_runtimes: std::sync::Mutex<HashMap<ProviderRuntimeKey, Arc<ProviderRuntimeStart>>>,
+    retired_runtimes: std::sync::Mutex<Vec<Arc<RootProviderRuntime>>>,
     data_root: PathBuf,
     pub(crate) permission_store: Arc<RwLock<PermissionStore>>,
     permission_coordinator: Arc<PermissionCoordinator>,
     trace: Arc<TraceStore>,
 }
 
+type ProviderRuntimeStart =
+    std::sync::OnceLock<std::result::Result<Arc<RootProviderRuntime>, ProviderError>>;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ProviderRuntimeKey {
+    provider: crate::provider::ProviderId,
+    command: Vec<String>,
+    owner: ProviderRuntimeOwner,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum ProviderRuntimeOwner {
+    Discovery,
+    SharedSessions,
+    Session(String),
+}
+
 /// Select the creation policy that differs from normal conversation startup.
 enum SessionStartup<'source> {
+    /// Interactive root creation can wait for a valid native binding before inserting.
+    Interactive(Option<&'source HarnessSession>),
+    NativeFork(Box<ProvisionalFork>),
     /// Only a user selection can move a session between workspaces.
     Resume,
+    NewConversation(&'source HarnessSession),
     ProviderDestination(&'source HarnessSession),
     InlineDiscussion {
         id: Uuid,
@@ -1740,7 +1763,7 @@ impl BrokerRuntime {
     /// Builds provider infrastructure for a workspace already resolved by the caller.
     /// Session controllers reuse its workspace, permission scope, and caller-owned analysis engine.
     pub fn initialize(
-        source: impl Into<forge_provider_api::registry::ProviderSource>,
+        instances: impl Into<forge_provider_api::registry::ProviderInstanceRegistry>,
         request: &InitializeRequest,
         workspace_kind: WorkspaceKind,
         repositories: Arc<forge_git::store::RepositoryStore>,
@@ -1749,7 +1772,7 @@ impl BrokerRuntime {
         check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
     ) -> Result<Arc<Self>> {
         let data_root = PathBuf::from(&request.data_root);
-        let state_lease = crate::storage::database::HistoryConnection::runtime_lease(&data_root)?;
+        let settings_cache = crate::settings::SettingsCache::new(&data_root)?;
         let workspace = match &workspace_kind {
             WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => {
                 path.to_string_lossy().into_owned()
@@ -1770,11 +1793,10 @@ impl BrokerRuntime {
 
         let mut provider_launch_by_id = request.provider_launch_by_provider.clone();
         provider_launch_by_id.insert(request.provider.kind.clone(), request.provider.clone());
-        let source = source.into();
+        let provider_instances = instances.into();
         Ok(Arc::new(Self {
-            providers: source.catalog(),
-            source,
-            _state_lease: state_lease,
+            providers: provider_instances.catalog(),
+            provider_instances,
             check_commands,
             lsp: Arc::new(Default::default()),
             session_messages: Arc::default(),
@@ -1782,11 +1804,11 @@ impl BrokerRuntime {
             diff,
             syntax,
             workspace_kind,
-            provider_features: crate::settings::SettingsStore::read_only(&data_root)?
-                .provider_features()?
-                .1,
+            provider_features: settings_cache.provider_features()?,
+            settings_cache,
             provider_launch_by_id,
-            provider_by_id: Default::default(),
+            provider_runtimes: Default::default(),
+            retired_runtimes: Default::default(),
             data_root,
             permission_store,
             permission_coordinator,
@@ -1812,33 +1834,104 @@ impl BrokerRuntime {
         Ok(launch)
     }
 
-    fn provider_runtime(&self, launch: &ProviderLaunch) -> Result<Arc<RootProviderRuntime>> {
-        let mut providers = self
-            .provider_by_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(runtime) = providers.get(&launch.kind) {
-            return Ok(runtime.clone());
+    fn provider_runtime(
+        &self,
+        launch: &ProviderLaunch,
+        session_id: Option<&str>,
+    ) -> Result<Arc<RootProviderRuntime>> {
+        let workspace = match &self.workspace_kind {
+            WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => path,
+        };
+        let configured = self.configured_provider_launch(launch.clone());
+        let owner = match session_id {
+            None => ProviderRuntimeOwner::Discovery,
+            Some(_) if self.provider_instances.shares_sessions(&configured.kind) => {
+                ProviderRuntimeOwner::SharedSessions
+            }
+            Some(session_id) => ProviderRuntimeOwner::Session(session_id.to_owned()),
+        };
+        let key = ProviderRuntimeKey {
+            provider: configured.kind.clone(),
+            command: configured.command.clone(),
+            owner,
+        };
+        let reservation = {
+            let mut runtimes = self
+                .provider_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = runtimes.entry(key.clone()).or_default();
+            if let Some(Ok(runtime)) = slot.get()
+                && !runtime.provider.accepts_new_bindings()
+            {
+                self.retired_runtimes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(runtime.clone());
+                *slot = Default::default();
+            }
+            slot.clone()
+        };
+        let purpose = if session_id.is_some() {
+            forge_provider_api::registry::ProviderPurpose::Session
+        } else {
+            forge_provider_api::registry::ProviderPurpose::Discovery
+        };
+        let result = reservation.get_or_init(|| {
+            let provider = Provider::acquire(
+                &self.provider_instances,
+                purpose,
+                configured,
+                self.permission_coordinator.clone(),
+                self.data_root.clone(),
+                workspace,
+            )?;
+            Ok(Arc::new(RootProviderRuntime::new(
+                provider,
+                self.trace.clone(),
+            )))
+        });
+        match result {
+            Ok(runtime) => Ok(runtime.clone()),
+            Err(error) => {
+                let mut runtimes = self
+                    .provider_runtimes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if runtimes
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &reservation))
+                {
+                    runtimes.remove(&key);
+                }
+                Err(error.clone().into())
+            }
         }
-        let mut configured = launch.clone();
-        self.provider_features
-            .apply(self.providers, &mut configured);
-        let provider = crate::provider::build(
-            &self.source,
-            forge_provider_api::registry::ProviderPurpose::Session,
-            configured,
-            self.permission_coordinator.clone(),
-            self.data_root.clone(),
-        )?;
-        let runtime = Arc::new(RootProviderRuntime::new(provider, self.trace.clone()));
-        providers.insert(launch.kind.clone(), runtime.clone());
-        Ok(runtime)
+    }
+
+    /// Apply the process switches captured during host initialization.
+    pub(crate) fn configured_provider_launch(&self, mut launch: ProviderLaunch) -> ProviderLaunch {
+        self.provider_features.apply(self.providers, &mut launch);
+        launch
     }
 
     /// Get the adapter and preserve its shared execution lifetime for later session opens.
     pub(crate) fn provider_handle(&self, provider: &str) -> Result<Arc<Provider>> {
         let launch = self.provider_launch(provider)?;
-        Ok(self.provider_runtime(&launch)?.provider.clone())
+        Ok(self.provider_runtime(&launch, None)?.provider.clone())
+    }
+
+    /// Locate the interactive bridge a saved session acquires when it opens.
+    pub(crate) fn session_provider_handle(
+        &self,
+        provider: &str,
+        session_id: &str,
+    ) -> Result<Arc<Provider>> {
+        let launch = self.provider_launch(provider)?;
+        Ok(self
+            .provider_runtime(&launch, Some(session_id))?
+            .provider
+            .clone())
     }
 
     /// Get the workspace that this host can admit sessions for.
@@ -1848,13 +1941,35 @@ impl BrokerRuntime {
 
     /// Fence admission, drain provider shutdown evidence, then collect execution owners.
     pub(crate) async fn shutdown(&self) -> Result<()> {
-        let providers: Vec<_> = self
-            .provider_by_id
+        let reservations: Vec<_> = self
+            .provider_runtimes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
+        let mut providers: Vec<_> = reservations
+            .iter()
+            .filter_map(|reservation| {
+                reservation
+                    .get_or_init(|| {
+                        Err(ProviderError::failure(
+                            forge_provider_api::ProviderOperation::ThreadOpen,
+                            forge_provider_api::ProviderFailureKind::BindingClosed,
+                        ))
+                    })
+                    .as_ref()
+                    .ok()
+                    .cloned()
+            })
+            .collect();
+        providers.extend(
+            self.retired_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned(),
+        );
         let outcomes = futures_util::future::join_all(providers.iter().map(|runtime| async {
             runtime
                 .shutdown()
@@ -2165,6 +2280,17 @@ pub(crate) struct BrokerStartupTiming {
     presentation_initialized_ms: f64,
 }
 
+struct ProvisionalSession {
+    seed_preference: bool,
+    fork: Option<Box<ProvisionalFork>>,
+}
+
+struct ProvisionalFork {
+    preparation: fork::ForkPreparation,
+    source_provider: Arc<Provider>,
+    copied_identity: Option<forge_provider_api::ProviderSessionId>,
+}
+
 /// Coordinates provider turns, durable state, plan review, goals, and interaction checkpoints.
 pub struct HarnessBroker {
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
@@ -2195,6 +2321,7 @@ pub struct HarnessBroker {
     recorded_plan_approval: Option<Box<acceptance::RecordedPlanApproval>>,
     /// Cumulative usage inherited by the next root exchange, keyed by its predecessor.
     following_usage: Option<(String, Vec<crate::exchange::ThreadUsageBaseline>)>,
+    resident_fork_checkpoint: Option<forge_harness_storage::fork::ResidentCheckpoint>,
     cold_check_setup: Option<(crate::checks::CheckSetupState, i64)>,
     active_operation_id: Option<String>,
     observer: Arc<observation::BrokerObserver>,
@@ -2209,6 +2336,8 @@ pub struct HarnessBroker {
     /// The session is a chat forked to another provider, so its turns ask storage whether the
     /// source conversation's `<handoff>` is still owed.
     provider_fork: bool,
+    /// An uncommitted editor destination, including whether to seed a workspace default.
+    provisional: Option<ProvisionalSession>,
     /// Source checkout to mention on the first foreground turn after a move.
     previous_workspace: Option<String>,
     /// Retain the exchange that an output-free cancellation removed through confirmed retraction,
@@ -2260,6 +2389,81 @@ pub struct HarnessBroker {
 }
 
 impl HarnessBroker {
+    pub(crate) fn is_provisional(&self) -> bool {
+        self.provisional.is_some()
+    }
+
+    pub(crate) fn pending_native_fork(
+        &self,
+        target: &ProviderRequest,
+    ) -> Option<(Arc<Provider>, crate::provider::ProviderForkRequest)> {
+        let fork = self.provisional.as_ref()?.fork.as_ref()?;
+        if fork.copied_identity.is_some() {
+            return None;
+        }
+        let mut request = fork.preparation.provider_request.clone()?;
+        let source_id = request.source.harness_session_id.clone();
+        let source_history = request.source.provider_session_id.clone();
+        request.source = target.clone();
+        request.source.harness_session_id = source_id;
+        request.source.provider_session_id = source_history;
+        Some((fork.source_provider.clone(), request))
+    }
+
+    pub(crate) fn retain_native_fork_identity(
+        &mut self,
+        identity: forge_provider_api::ProviderSessionId,
+    ) -> Result<()> {
+        let fork = self
+            .provisional
+            .as_mut()
+            .and_then(|creation| creation.fork.as_mut())
+            .context("native fork reservation is unavailable")?;
+        fork.copied_identity = Some(identity.clone());
+        self.session.provider_session_id = Some(identity.as_str().to_owned());
+        Ok(())
+    }
+
+    /// The exchange owner has validated the native generation. Commit once before releasing input.
+    pub(crate) fn commit_creation(
+        &mut self,
+        identity: Option<&forge_provider_api::ProviderSessionId>,
+    ) -> Result<()> {
+        let Some(creation) = &self.provisional else {
+            return Ok(());
+        };
+        self.provider
+            .check_startup_resources(&crate::provider::ThreadOwner::root(&self.session.id))?;
+        if let Some(identity) = identity {
+            self.session.provider_session_id = Some(identity.as_str().to_owned());
+        }
+        if let Some(fork) = &creation.fork {
+            self.store.commit_owned_fork(
+                fork.preparation.storage.clone(),
+                fork.preparation.creation.clone(),
+                &self.session,
+                &self.client_id,
+            )?;
+            self.presentation
+                .lock()
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                .commit_fork_lineage();
+        } else {
+            self.store
+                .insert_owned_conversation(&self.session, &self.client_id)?;
+        }
+        let seed_preference = creation.seed_preference;
+        self.provisional = None;
+        self.observer.creation_committed()?;
+        if seed_preference {
+            self.provider.seed_startup_preference(
+                &self.session,
+                &preference_for_session(&self.session, None, true),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Install a fixture provider before its execution owner is opened.
     #[cfg(test)]
     pub(crate) fn set_provider_for_test(&mut self, provider: Arc<crate::provider::Provider>) {
@@ -2325,10 +2529,18 @@ impl HarnessBroker {
         let workspace_kind = crate::workspace::resolve(Path::new(&request.workspace))?;
         let repositories = Arc::new(forge_git::store::RepositoryStore::default());
         let pool = Arc::new(forge_syntax::workers::AnalysisPool::new(
-            forge_syntax::workers::PoolLimits { workers: 4, jobs: 4 },
+            forge_syntax::workers::PoolLimits {
+                workers: 4,
+                jobs: 4,
+            },
         ));
         let syntax = forge_syntax::syntax::SourceAnalysis::new(pool.clone());
-        let diff = forge_diff::engine::DiffEngine::new(repositories.analysis.clone(), syntax.clone(), pool, 4);
+        let diff = forge_diff::engine::DiffEngine::new(
+            repositories.analysis.clone(),
+            syntax.clone(),
+            pool,
+            4,
+        );
         let runtime = BrokerRuntime::initialize(
             providers,
             &request,
@@ -2363,13 +2575,32 @@ impl HarnessBroker {
         )
     }
 
+    pub(crate) fn initialize_interactive(
+        request: InitializeRequest,
+        runtime: Arc<BrokerRuntime>,
+    ) -> Result<Self> {
+        Self::initialize_with_runtime_and_clock(
+            request,
+            runtime,
+            Arc::new(SystemClock),
+            Some(SessionStartup::Interactive(None)),
+            None,
+            None,
+        )
+    }
+
     /// Resolve references from other sessions without moving their execution workspace.
     pub(crate) fn initialize_local(
         request: InitializeRequest,
         runtime: Arc<BrokerRuntime>,
     ) -> Result<Self> {
         Self::initialize_with_runtime_and_clock(
-            request, runtime, Arc::new(SystemClock), None, None, None,
+            request,
+            runtime,
+            Arc::new(SystemClock),
+            None,
+            None,
+            None,
         )
     }
 
@@ -2408,14 +2639,24 @@ impl HarnessBroker {
         source: Option<&HarnessSession>,
         continuation: bool,
         model: Option<NewSessionModel>,
+        interactive: bool,
     ) -> Result<Self> {
-        let startup = source.map(|source| {
-            if continuation {
-                SessionStartup::Continuation(source)
-            } else {
-                SessionStartup::ProviderDestination(source)
-            }
-        });
+        let startup = if interactive
+            && !continuation
+            && source.is_none_or(|source| request.provider.kind.as_str() == source.provider)
+        {
+            Some(SessionStartup::Interactive(source))
+        } else {
+            source.map(|source| {
+                if continuation {
+                    SessionStartup::Continuation(source)
+                } else if request.provider.kind.as_str() == source.provider {
+                    SessionStartup::NewConversation(source)
+                } else {
+                    SessionStartup::ProviderDestination(source)
+                }
+            })
+        };
         Self::initialize_with_runtime_and_clock(
             request,
             runtime,
@@ -2447,6 +2688,31 @@ impl HarnessBroker {
         )
     }
 
+    /// Reserve the fork owner and queue without writing a session before its copy succeeds.
+    pub(crate) fn initialize_native_fork(
+        mut request: InitializeRequest,
+        runtime: Arc<BrokerRuntime>,
+        preparation: fork::ForkPreparation,
+        source_provider: Arc<Provider>,
+    ) -> Result<Self> {
+        request.session_id = None;
+        request.new_session_name = Some(preparation.child.name.clone());
+        request.provider = runtime.provider_launch(&preparation.child.provider)?;
+        request.background = false;
+        Self::initialize_with_runtime_and_clock(
+            request,
+            runtime,
+            Arc::new(SystemClock),
+            Some(SessionStartup::NativeFork(Box::new(ProvisionalFork {
+                preparation,
+                source_provider,
+                copied_identity: None,
+            }))),
+            None,
+            None,
+        )
+    }
+
     fn initialize_with_runtime_and_clock(
         mut request: InitializeRequest,
         runtime: Arc<BrokerRuntime>,
@@ -2457,15 +2723,38 @@ impl HarnessBroker {
     ) -> Result<Self> {
         // A continuation takes the source's approval mode and access exactly like a provider
         // destination; only its final write differs.
-        let explicit_resume = matches!(startup, Some(SessionStartup::Resume))
-            && request.session_id.is_some() && !request.background;
+        let interactive = matches!(
+            startup,
+            Some(SessionStartup::Interactive(_) | SessionStartup::NativeFork(_))
+        );
+        let explicit_resume = matches!(
+            startup,
+            Some(SessionStartup::Resume | SessionStartup::Interactive(None))
+        ) && request.session_id.is_some()
+            && !request.background;
+        let inherited = match &startup {
+            Some(
+                SessionStartup::NewConversation(source) | SessionStartup::Interactive(Some(source)),
+            ) => Some(*source),
+            _ => None,
+        };
+        let (startup, native_fork) = match startup {
+            Some(SessionStartup::NativeFork(fork)) => (None, Some(fork)),
+            other => (other, None),
+        };
         let (policy_source, discussion, continuation) = match startup {
             Some(SessionStartup::ProviderDestination(source)) => (Some(source), None, None),
             Some(SessionStartup::Continuation(source)) => (Some(source), None, Some(source)),
             Some(SessionStartup::InlineDiscussion { id, reservation }) => {
                 (None, Some((id, reservation)), None)
             }
-            Some(SessionStartup::Resume) | None => (None, None, None),
+            Some(
+                SessionStartup::Resume
+                | SessionStartup::NewConversation(_)
+                | SessionStartup::Interactive(_)
+                | SessionStartup::NativeFork(_),
+            )
+            | None => (None, None, None),
         };
         // One clock measures both the exchange's pauses and the labels the presentation renders,
         // so a label can never be measured on a different timeline than the duration it shows.
@@ -2492,7 +2781,8 @@ impl HarnessBroker {
         let selected = if let Some(session_id) =
             request.session_id.as_deref().filter(|_| !force_new_session)
         {
-            let selected = SessionNotFound::require(store.load_session(session_id)?, session_id)?;
+            let (selected, overrides, root, pending, revision) =
+                store.acquire_session_settings(session_id, &request.client_id)?;
             crate::error::ensure!(
                 selected.background == request.background,
                 "Background and interactive sessions cannot share a provider conversation"
@@ -2504,111 +2794,148 @@ impl HarnessBroker {
                 );
             }
             request.provider = runtime.provider_launch(&selected.provider)?;
-            Some(selected)
+            Some((selected, overrides, root, pending, revision))
         } else {
             None
         };
-        let provider_runtime = runtime.provider_runtime(&request.provider)?;
-        let provider = provider_runtime.provider.clone();
         let trace = runtime.trace();
-        let provider_descriptor = provider.descriptor();
+        let provider_descriptor = runtime
+            .providers
+            .resolve(&request.provider.kind)?
+            .descriptor();
+        let mut workspace_settings = runtime
+            .settings_cache
+            .workspace(&workspace, request.provider.kind.as_str())?;
         let mut created_session = false;
-        let mut session = match selected {
-            Some(selected) => store.acquire_session_lease(&selected.id, &request.client_id)?,
-            None => {
-                let latest_session = if force_new_session {
-                    None
-                } else {
-                    store
-                        .list_session(Some(&workspace))?
-                        .into_iter()
-                        .find(|session| {
-                            !session.background
-                                && session.purpose == crate::session::SessionPurpose::Conversation
-                                && session.provider == request.provider.kind.as_str()
-                        })
-                };
-                match latest_session {
-                    Some(session) => {
-                        store.acquire_session_lease(&session.id, &request.client_id)?
-                    }
-                    None => {
+        let (mut session, mut overrides, root_history, pending_config, mut question_revision) =
+            if let Some(fork) = &native_fork {
+                created_session = true;
+                (
+                    fork.preparation.child.clone(),
+                    fork.preparation.storage.overrides(),
+                    false,
+                    false,
+                    0,
+                )
+            } else {
+                match (selected, inherited) {
+                    (Some(selected), _) => selected,
+                    (None, Some(source)) => {
                         created_session = true;
-                        let preference = if request.background {
+                        let child = new_session::from_source(
+                            source.clone(),
+                            workspace_settings.choice.as_ref(),
+                            &request.client_id,
+                            requested_new_session_name,
+                            now_ms,
+                            provider_descriptor.capability.native_compact,
+                        );
+                        (child, None, true, false, 0)
+                    }
+                    (None, None) => {
+                        let latest_session = if force_new_session {
                             None
                         } else {
-                            store.load_preference(&workspace, request.provider.kind.as_str())?
+                            store.acquire_latest_conversation(
+                                &workspace,
+                                request.provider.kind.as_str(),
+                                &request.client_id,
+                            )?
                         };
-                        let selection = crate::settings::InitialModel::inherit(
-                            request.model,
-                            request.effort,
-                            preference.as_ref(),
-                        );
-                        let session_id = discussion
-                            .as_ref()
-                            .map_or_else(Uuid::new_v4, |(id, _)| *id)
-                            .to_string();
-                        let mut session = HarnessSession {
-                            aside: None,
-                            git_checkpoints_disabled: false,
-                            purpose: if discussion.is_some() {
-                                crate::session::SessionPurpose::InlineDiscussion
-                            } else {
-                                crate::session::SessionPurpose::Conversation
-                            },
-                            primary_agent_id: forge_thread_identity::primary_agent_id(&session_id),
-                            id: session_id,
-                            name: requested_new_session_name.unwrap_or_default().to_owned(),
-                            workspace: workspace.clone(),
-                            provider: request.provider.kind.to_string(),
-                            provider_session_id: None,
-                            provider_checkpoint_id: None,
-                            provider_fork_state: ProviderForkState::Ready,
-                            model: selection.model,
-                            model_label: selection.model_label,
-                            provider_label: provider_descriptor.label.clone(),
-                            resolved_model: None,
-                            effort: selection.effort,
-                            plan_executor: preference
-                                .as_ref()
-                                .map_or_else(Default::default, |value| value.plan_executor.clone()),
-                            plan_compact: preference
-                                .as_ref()
-                                .is_some_and(|value| value.plan_compact),
-                            approval_timeout: Default::default(),
-                            tool_timeout: Default::default(),
-                            context_window: selection.context_window,
-                            service_tier: selection.service_tier,
-                            access: preference
-                                .as_ref()
-                                .map(|value| value.access.clone())
-                                .unwrap_or_default(),
-                            shell: preference
-                                .as_ref()
-                                .map_or(Default::default(), |preference| preference.shell),
-                            approval_mode: ApprovalMode::Ask,
-                            active_task: None,
-                            created_at_ms: now_ms,
-                            updated_at_ms: now_ms,
-                            lease_owner: None,
-                            native_fork: false,
-                            native_compact: provider_descriptor.capability.native_compact,
-                            context_usage: None,
-                            background: request.background,
-                            auto_compaction: Default::default(),
-                            last_compaction_turn: None,
-                        };
-                        session.acquire_lease(&request.client_id)?;
-                        session
+                        match latest_session {
+                            Some(selected) => {
+                                crate::error::ensure!(
+                                    !selected.0.background
+                                        && selected.0.provider == request.provider.kind.as_str()
+                                        && selected.0.purpose
+                                            == crate::session::SessionPurpose::Conversation,
+                                    "selected conversation changed before acquisition"
+                                );
+                                selected
+                            }
+                            None => {
+                                created_session = true;
+                                let preference = if request.background {
+                                    None
+                                } else {
+                                    workspace_settings.choice.as_ref()
+                                };
+                                let selection = crate::settings::InitialModel::inherit(
+                                    request.model,
+                                    request.effort,
+                                    preference,
+                                );
+                                let session_id = discussion
+                                    .as_ref()
+                                    .map_or_else(Uuid::new_v4, |(id, _)| *id)
+                                    .to_string();
+                                let mut session = HarnessSession {
+                                    aside: None,
+                                    git_checkpoints_disabled: false,
+                                    purpose: if discussion.is_some() {
+                                        crate::session::SessionPurpose::InlineDiscussion
+                                    } else {
+                                        crate::session::SessionPurpose::Conversation
+                                    },
+                                    primary_agent_id: forge_thread_identity::primary_agent_id(
+                                        &session_id,
+                                    ),
+                                    id: session_id,
+                                    name: requested_new_session_name.unwrap_or_default().to_owned(),
+                                    workspace: workspace.clone(),
+                                    provider: request.provider.kind.to_string(),
+                                    provider_session_id: None,
+                                    provider_checkpoint_id: None,
+                                    model: selection.model,
+                                    model_label: selection.model_label,
+                                    provider_label: provider_descriptor.label.clone(),
+                                    resolved_model: None,
+                                    effort: selection.effort,
+                                    plan_executor: preference
+                                        .as_ref()
+                                        .map_or_else(Default::default, |value| {
+                                            value.plan_executor.clone()
+                                        }),
+                                    plan_compact: preference
+                                        .as_ref()
+                                        .is_some_and(|value| value.plan_compact),
+                                    approval_timeout: Default::default(),
+                                    tool_timeout: Default::default(),
+                                    context_window: selection.context_window,
+                                    service_tier: selection.service_tier,
+                                    access: preference
+                                        .as_ref()
+                                        .map(|value| value.access.clone())
+                                        .unwrap_or_default(),
+                                    shell: preference
+                                        .as_ref()
+                                        .map_or(Default::default(), |preference| preference.shell),
+                                    approval_mode: ApprovalMode::Ask,
+                                    active_task: None,
+                                    created_at_ms: now_ms,
+                                    updated_at_ms: now_ms,
+                                    lease_owner: None,
+                                    native_fork: false,
+                                    native_compact: provider_descriptor.capability.native_compact,
+                                    context_usage: None,
+                                    background: request.background,
+                                    auto_compaction: Default::default(),
+                                    last_compaction_turn: None,
+                                };
+                                session.acquire_lease(&request.client_id)?;
+                                (session, None, continuation.is_none(), false, 0)
+                            }
+                        }
                     }
                 }
-            }
-        };
+            };
         startup_timing.session_selected_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
-        if !created_session && store.recover_configuration_intent(&session.id)? {
-            session = store
-                .load_session(&session.id)?
-                .context("recovered configuration session is missing")?;
+        if pending_config && store.recover_configuration_intent(&session.id)? {
+            (session, overrides, _, _, question_revision) =
+                store.acquire_session_settings(&session.id, &request.client_id)?;
+            workspace_settings = runtime
+                .settings_cache
+                .workspace(&workspace, &session.provider)?;
         }
         let moved = !crate::workspace::same(&session.workspace, &workspace);
         let mut destination_repository = None;
@@ -2619,29 +2946,34 @@ impl HarnessBroker {
                 "session uses a different workspace"
             );
             Self::check_restore_journal(&store, &session.id)?;
-            destination_repository = forge_harness_storage::session::row::repository_id(&workspace)?;
+            destination_repository =
+                forge_harness_storage::session::row::repository_id(&workspace)?;
             let source_repository = store.session_repository(&session.id)?;
             if destination_repository.is_none() || source_repository != destination_repository {
                 // The plan history remains readable, but its execution authority is local.
                 session.active_task = None;
             }
             session.workspace.clone_from(&workspace);
-            let preference = store.load_preference(&workspace, &session.provider)?;
-            session.access = preference.as_ref().map(|value| value.access.clone()).unwrap_or_default();
-            session.shell = preference.as_ref().map(|value| value.shell).unwrap_or_default();
+            let preference = workspace_settings.choice.as_ref();
+            session.access = preference
+                .as_ref()
+                .map(|value| value.access.clone())
+                .unwrap_or_default();
+            session.shell = preference
+                .as_ref()
+                .map(|value| value.shell)
+                .unwrap_or_default();
             session.approval_mode = ApprovalMode::Ask;
         }
         if session.provider_label.is_empty() {
             session.provider_label = provider_descriptor.label.clone();
         }
         session.updated_at_ms = now_ms;
-        let mut settings = crate::settings::SettingsStore::open(&data_root)?;
-        let mut shared = settings.get(
-            &session.workspace,
-            if moved { "" } else { &session.id },
-            &session.provider,
-        )?;
-        if moved && let Some(overrides) = store.destination_overrides(&session.id)? {
+        let mut shared = workspace_settings.catalog.settings.clone();
+        if moved {
+            overrides = store.destination_overrides(&session.id)?;
+        }
+        if let Some(overrides) = overrides {
             shared.desired.inherit(overrides);
         }
         let discussion_writes = (!created_session
@@ -2674,9 +3006,8 @@ impl HarnessBroker {
                 provider_descriptor.capability.native_compact,
             )?;
         }
-        if created_session && !request.background {
-            let workspace_choice = store.load_preference(&session.workspace, &session.provider)?;
-            shared.apply_provider_defaults(&mut session, workspace_choice.as_ref())?;
+        if created_session && native_fork.is_none() && !request.background {
+            shared.apply_provider_defaults(&mut session, workspace_settings.choice.as_ref())?;
         }
         let new_session_model_verified = new_session_model.is_some();
         if let Some(model) = new_session_model {
@@ -2696,28 +3027,26 @@ impl HarnessBroker {
         startup_timing.settings_applied_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         store.lock_session(&session.id, &request.client_id)?;
         let submission_store = crate::provider::submission::SubmissionStore::open(&data_root)?;
+        let provisional = interactive && created_session && !request.background;
         if moved {
             store.resume_workspace(
-                &session, &request.client_id, &previous, destination_repository.as_deref(),
+                &session,
+                &request.client_id,
+                &previous,
+                destination_repository.as_deref(),
             )?;
         } else if let Some((_, reservation)) = discussion {
             store.event_standalone_discussion_create(&session, reservation)?;
         } else if let Some(source) = continuation {
             // One transaction refuses a busy source and records the source as the fork parent;
             // the owned save that follows publishes the new session like any other.
-            store.event_session_fork(
-                &source.id,
-                &session,
-                crate::session::ForkCreation::Continuation,
-                None,
-                || Ok(()),
-            )?;
+            store.create_continuation(&source.id, &session)?;
             store.save_session(&session)?;
-        } else {
+        } else if created_session && !provisional {
             store.save_session(&session)?;
         }
         if let Some(source) = policy_source {
-            settings.patch(
+            crate::settings::SettingsStore::open(&data_root)?.patch(
                 crate::settings::SettingTarget {
                     scope: crate::settings::SettingScope::Session,
                     workspace: &session.workspace,
@@ -2729,19 +3058,32 @@ impl HarnessBroker {
                 },
             )?;
         }
-        let previous_preference = store.load_preference(&session.workspace, &session.provider)?;
         // Opening saved sessions must not turn their models into workspace defaults.
-        if created_session
+        let seed_preference = created_session
+            && native_fork.is_none()
             && !new_session_model_verified
-            && previous_preference.is_none()
+            && workspace_settings.choice.is_none()
             && !request.background
-            && session.purpose == crate::session::SessionPurpose::Conversation
-        {
-            store.save_preference(
+            && session.purpose == crate::session::SessionPurpose::Conversation;
+        if seed_preference && !provisional {
+            crate::storage::preferences::seed_preference(
+                &data_root,
                 &session.workspace,
                 &session.provider,
                 &preference_for_session(&session, None, true),
             )?;
+        }
+        let provider_runtime = runtime.provider_runtime(&request.provider, Some(&session.id))?;
+        let provider = provider_runtime.provider.clone();
+        // Only an attached editor starts its binding immediately. Deferred owners
+        // resolve resources at first use, after any intervening configuration changes.
+        if interactive && !session.background {
+            provider.seed_startup_resources(
+                &session,
+                runtime.settings_cache.clone(),
+                workspace_settings,
+                shared.desired.clone(),
+            );
         }
         let mut capability = provider_descriptor.capability.clone();
         capability.native_fork = session.native_fork || capability.native_fork;
@@ -2762,16 +3104,19 @@ impl HarnessBroker {
                 Ok(Arc::new(checkpoint))
             })
             .transpose()?;
-        let following_usage = store.following_session_metrics(&session.id)?;
-        let cold_check_setup = store
-            .current_exchange_state(&session.id)?
-            .follow_up_check_setup();
-        let agent_registry = load_agent_registry(&store, &session.id)?;
+        let (following_usage, cold_check_setup) = if created_session {
+            (None, None)
+        } else {
+            (
+                store.following_session_metrics(&session.id)?,
+                store
+                    .current_exchange_state(&session.id)?
+                    .follow_up_check_setup(),
+            )
+        };
+        let agent_registry = AgentRegistry::from_run_list(Vec::new());
         let runs = agent_registry.list();
-        let saved_agent_summary = agent_summaries(
-            &runs,
-            &store.list_session_agent_exchange_metadata(&session.id, &runs)?,
-        );
+        let saved_agent_summary = agent_summaries(&runs, &[]);
         permission_coordinator.apply_write_scope(&session.id, session.access.write_access);
         startup_timing.permissions_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         runtime
@@ -2783,6 +3128,15 @@ impl HarnessBroker {
                 Arc::clone(&clock),
             )))
         });
+        if let Some(lineage) = native_fork
+            .as_ref()
+            .and_then(|fork| fork.preparation.storage.lineage())
+        {
+            presentation
+                .lock()
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                .stage_fork_lineage(lineage);
+        }
         let heading_display = shared.desired.heading_display();
         let check_runner = crate::checks::CheckSupervisor::open(
             crate::checks::CheckSupervisorContext {
@@ -2801,29 +3155,37 @@ impl HarnessBroker {
             runtime.syntax.clone(),
         )));
         let plan_file = Arc::new(plan_file);
-        let questions = Arc::new(crate::question::QuestionController::open_for_workspace(
+        let questions = Arc::new(crate::question::QuestionController::open_session(
             runtime.providers,
             &data_root,
             &session.id,
             Path::new(&session.workspace),
+            created_session,
+            Some(question_revision),
         )?);
         let input = Arc::new(crate::input::SessionInputQueue::open(
             &data_root,
             &session.id,
+            session.purpose == crate::session::SessionPurpose::InlineDiscussion,
             &submission_store,
             Path::new(&session.workspace),
         )?);
         let history_writer = crate::storage::writer::HistoryWriter::for_root(&data_root)?;
         let pending = history_writer.attach_pending(&session.id, input.changed.clone())?;
+        check_runner.attach_delivery(Arc::clone(&pending));
+        questions.attach_delivery(Arc::clone(&pending));
         let observer = Arc::new(observation::BrokerObserver {
-            saved_children: store.observed_destinations(&session.id)?,
             providers: runtime.providers,
             presentation: Arc::clone(&presentation),
             pending: pending.clone(),
             input: input.clone(),
             activity: RwLock::new(Default::default()),
             questions: questions.clone(),
-            admission: store.session_admission(&session.id)?,
+            admission: if created_session {
+                store.new_session_admission(&session.id)?
+            } else {
+                store.session_admission(&session.id)?
+            },
             input_schedule: tokio::sync::watch::channel(Default::default()).0,
             lsp: runtime.lsp.clone(),
             status_thoughts: AtomicBool::new(shared.desired.status_thoughts.unwrap_or(true)),
@@ -2843,7 +3205,15 @@ impl HarnessBroker {
             session_metadata: store.session_metadata_writer(&session.id, &request.client_id)?,
             name_target: std::sync::Mutex::new(None),
             snapshot_revision: AtomicU64::new(0),
-            opening_projection: RwLock::new(None),
+            opening_projection: RwLock::new(if created_session && (root_history || provisional) {
+                Some(Arc::new(observation::OpeningProjection::fresh(
+                    shared.desired.clone(),
+                    shared.ask_model()?,
+                )))
+            } else {
+                None
+            }),
+            reserved_session: RwLock::new(provisional.then(|| session.clone())),
             metadata: RwLock::new(observation::ObservationMetadata {
                 revision: 0,
                 capability: capability.clone(),
@@ -2862,12 +3232,26 @@ impl HarnessBroker {
         startup_timing.services_created_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         // Decided once: only a chat forked to another provider ever owes a handoff, so other
         // sessions never read history while preparing a turn.
-        let provider_fork = crate::storage::HistoryReader::current(&data_root)?
-            .event_is_continuation(&session.id)?;
+        let provider_fork = if root_history {
+            false
+        } else if created_session {
+            continuation.is_some()
+        } else {
+            store.event_is_continuation(&session.id)?
+        };
         let mut broker = Self {
             providers: runtime.providers,
             provider_fork,
-            previous_workspace: store.bind_exchange_origin(&session.id)?,
+            provisional: provisional.then_some(ProvisionalSession {
+                seed_preference,
+                fork: native_fork,
+            }),
+            previous_workspace: if created_session {
+                store.bind_new_exchange_origin(&session)?;
+                None
+            } else {
+                store.bind_exchange_origin(&session.id)?
+            },
             question_model: None,
             question_discussion: false,
             question_events: None,
@@ -2924,6 +3308,7 @@ impl HarnessBroker {
             stopped_exchange: None,
             recorded_plan_approval: None,
             following_usage,
+            resident_fork_checkpoint: None,
             cold_check_setup,
             host_settlement: Default::default(),
             pending_host_settlement: None,
@@ -2950,13 +3335,23 @@ impl HarnessBroker {
             startup_timing,
         };
         broker.refresh_input_schedule()?;
-        let initial_timeline = broker.observer.reconcile(&broker, &[])?.timeline;
+        let initial_timeline = if created_session && (root_history || broker.is_provisional()) {
+            broker.observer.publish_resident(&broker)?.timeline
+        } else {
+            broker.observer.reconcile(&broker, &[])?.timeline
+        };
         broker.startup_timing.timeline_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         {
             let mut presentation = broker
                 .presentation
                 .lock()
                 .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+            if root_history {
+                presentation.mark_root_history();
+            }
+            if created_session && root_history {
+                presentation.stage_empty_history(broker.data_root.clone());
+            }
             presentation.set_heading_display(heading_display)?;
             if presentation.revision() == 0 {
                 presentation.initialize(initial_timeline)?;
@@ -2966,6 +3361,29 @@ impl HarnessBroker {
         }
         broker.startup_timing.presentation_initialized_ms =
             startup_started.elapsed().as_secs_f64() * 1000.0;
+        let timing = &broker.startup_timing;
+        let mut previous = 0.0;
+        for (phase, elapsed_ms) in [
+            ("database_open", timing.database_open_ms),
+            ("session_selected", timing.session_selected_ms),
+            ("settings_applied", timing.settings_applied_ms),
+            ("permissions_loaded", timing.permissions_loaded_ms),
+            ("services_created", timing.services_created_ms),
+            ("timeline_loaded", timing.timeline_loaded_ms),
+            (
+                "presentation_initialized",
+                timing.presentation_initialized_ms,
+            ),
+        ] {
+            tracing::info!(
+                event_name = "startup.broker",
+                session_id = broker.observer.session_id(),
+                phase,
+                elapsed_ms,
+                duration_ms = elapsed_ms - previous
+            );
+            previous = elapsed_ms;
+        }
         Ok(broker)
     }
 
@@ -3003,8 +3421,7 @@ impl HarnessBroker {
     /// Capture the current configuration for a native conversation without submitting input.
     pub(crate) fn interactive_open_request(&self) -> Result<Option<ProviderRequest>> {
         (!self.session.background
-            && self.session.purpose == crate::session::SessionPurpose::Conversation
-            && self.provider_fork_state() == crate::session::ProviderForkState::Ready)
+            && self.session.purpose == crate::session::SessionPurpose::Conversation)
             .then(|| self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat))
             .transpose()
     }
@@ -3176,6 +3593,9 @@ impl HarnessBroker {
     }
 
     fn session_view(&self) -> Result<HarnessSession> {
+        if self.is_provisional() {
+            return self.resident_session_view();
+        }
         let mut session = self.session.clone();
         let committed = self
             .store
@@ -3621,6 +4041,19 @@ impl HarnessBroker {
             }
             RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
                 crate::error::bail!("model jumplists require the service coordinator")
+            }
+            RuntimeMethod::SessionAgentHistoryList => {
+                let mut snapshot = self.observer.agent_snapshot(self)?;
+                let mut saved = self.store.observed_destinations(&self.session.id)?;
+                let live = snapshot
+                    .observed
+                    .iter()
+                    .map(|child| (&child.parent_exchange, &child.id))
+                    .collect::<std::collections::HashSet<_>>();
+                saved.retain(|child| !live.contains(&(&child.parent_exchange, &child.id)));
+                snapshot.observed.extend(saved);
+                snapshot.observed.sort_by_key(|child| child.created_at_ms);
+                encode_reply(id, (snapshot, Vec::new()))
             }
             RuntimeMethod::SessionAgentModelList => {
                 crate::error::bail!("model discovery requires the shared provider catalog")
@@ -4825,7 +5258,11 @@ impl HarnessBroker {
 
     fn resume_exchange_runtime(&mut self, interaction: &Exchange) -> Result<()> {
         self.require_restore_recovered()?;
-        if self.reported_edits.as_ref().is_some_and(|edits| edits.owner != interaction.id) {
+        if self
+            .reported_edits
+            .as_ref()
+            .is_some_and(|edits| edits.owner != interaction.id)
+        {
             self.reported_edits = None;
         }
         self.exchange_runtime = Some(ExchangeRuntime {
@@ -5105,47 +5542,15 @@ impl HarnessBroker {
         Ok(())
     }
 
-    /// Capture the last assignment of each direct child before releasing resident ownership.
+    /// Snapshot native counters without traversing the parent transcript.
     fn prepare_agent_totals(&self, parent: &mut Exchange) -> Result<()> {
-        if parent
-            .node_list
-            .iter()
-            .any(|node| matches!(node, ExchangeNode::AgentReference { .. }))
-        {
-            let presentation = self
-                .presentation
-                .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-            parent.metrics.agent_totals = self.child_totals(parent, &presentation);
-        }
+        self.observed_children.apply_totals(parent);
+        let runtime = self.observer.admission.runtime()?;
+        parent.metrics.question_counts = Some(
+            self.questions
+                .decision_counts(parent, runtime.active_plan.as_deref()),
+        );
         Ok(())
-    }
-
-    /// Read historical assignment totals from resident history only.
-    fn child_totals(
-        &self,
-        parent: &Exchange,
-        presentation: &SessionPresentation,
-    ) -> Option<Box<forge_exchange::agent::AgentTotals>> {
-        let mut latest = HashMap::new();
-        for node in &parent.node_list {
-            if let ExchangeNode::AgentReference { agent } = node {
-                latest.insert(&agent.child_agent_id, &agent.child_exchange_id);
-            }
-        }
-        if latest.is_empty() {
-            return None;
-        }
-        let children = latest
-            .into_iter()
-            .map(|(session, id)| {
-                presentation.resident_exchange(id)
-                    .filter(|child| child.session_id == *session && child.is_finished())
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Box::new(
-            forge_exchange::agent::AgentTotals::from_exchanges(children),
-        ))
     }
 
     /// Confirm child settlement from retained executions while the parent still owns them.
@@ -5281,7 +5686,11 @@ impl HarnessBroker {
         observation: OwnerObservation,
     ) -> Result<PendingProviderDelivery> {
         let observation = match observation {
-            OwnerObservation::HostFileChange { binding_id, scope, change } => {
+            OwnerObservation::HostFileChange {
+                binding_id,
+                scope,
+                change,
+            } => {
                 let applied = self.apply_observed_file_change(&binding_id, &scope, &change)?;
                 return self.prepare_provider_delivery(applied);
             }
@@ -5736,9 +6145,10 @@ impl HarnessBroker {
             }
         }
         Ok(PendingProviderDelivery {
-            edits: self.reported_edits.as_ref().and_then(|edits| {
-                edits.publication(&self.session.id, &self.presentation)
-            }),
+            edits: self
+                .reported_edits
+                .as_ref()
+                .and_then(|edits| edits.publication(&self.session.id, &self.presentation)),
             sink: self.event_sink.clone(),
             updates,
             events,
@@ -6031,7 +6441,7 @@ impl HarnessBroker {
         capability.catalog.mcp = supports(CapabilityId::McpCatalog);
         let native_flags_changed = self.session.native_fork != capability.native_fork
             || self.session.native_compact != capability.native_compact;
-        let committed = native_flags_changed
+        let committed = (native_flags_changed && !self.is_provisional())
             .then(|| {
                 self.store.save_session_native_capabilities(
                     &self.session.id,
@@ -6688,9 +7098,10 @@ impl HarnessBroker {
             return Ok(crate::storage::SettledTurnMetadata::Unresolved);
         };
         {
-            let mut presentation = self.presentation.lock().map_err(|_| {
-                crate::HarnessError::Poisoned("session presentation lock poisoned")
-            })?;
+            let mut presentation = self
+                .presentation
+                .lock()
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
             if let Some(exchange) =
                 presentation.retracted_exchange_mut(address.scope.exchange_id.as_str())
                 && exchange.has_turn(address)
@@ -7371,8 +7782,7 @@ impl HarnessBroker {
         Ok(self
             .observer
             .hand_off_phase(runtime.active_task.as_ref(), status)?
-            .blocked_by(runtime.active_task.as_ref())
-            .preparing_fork(&self.session.provider_fork_state))
+            .blocked_by(runtime.active_task.as_ref()))
     }
 
     #[cfg(test)]
@@ -7404,6 +7814,18 @@ impl HarnessBroker {
                 exchange.id.clone(),
                 exchange.metrics.following_usage_baseline(),
             ));
+            self.resident_fork_checkpoint = exchange.turn.last().and_then(|turn| {
+                let checkpoint_id = turn.provider_boundary()?.as_str().to_owned();
+                let provider_session_id = self.session.provider_session_id.clone()?;
+                Some(forge_harness_storage::fork::ResidentCheckpoint {
+                    exchange_id: exchange.id.parse().ok()?,
+                    turn_id: turn.id().parse().ok()?,
+                    native: forge_harness_storage::fork::NativeBoundary {
+                        provider_session_id,
+                        checkpoint_id,
+                    },
+                })
+            });
         }
     }
 
@@ -8005,7 +8427,9 @@ impl HarnessBroker {
             workspace,
             interaction[target_index..]
                 .iter()
-                .filter(|exchange| exchange.disposition() == crate::exchange::HistoryDisposition::Current)
+                .filter(|exchange| {
+                    exchange.disposition() == crate::exchange::HistoryDisposition::Current
+                })
                 .chain([expected_exchange]),
         )?;
         let objects = self.store.objects.clone();
@@ -8291,8 +8715,12 @@ impl HarnessBroker {
         &mut self,
         params: crate::protocol::session::NewSessionRequest,
     ) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
-        let model =
-            NewSessionModel::resolve(&self.provider, &self.session.workspace, &params).await?;
+        let model = NewSessionModel::resolve(
+            || Ok(self.provider.clone()),
+            &self.session.workspace,
+            &params,
+        )
+        .await?;
         let now_ms = self.clock.now_ms();
         let child = prepare_new_session_with_model(
             self.providers,
@@ -8314,11 +8742,6 @@ impl HarnessBroker {
                 child,
             )?],
         ))
-    }
-
-    /// Keep the startup catalog from treating a verified new-session choice as inherited tuning.
-    pub(crate) fn mark_new_session_model_verified(&mut self) {
-        self.new_session_model_verified = true;
     }
 
     async fn configure_session(
@@ -8590,7 +9013,11 @@ impl HarnessBroker {
         observation: OwnerObservation,
     ) -> Result<Vec<SessionEvent>> {
         let observation = match observation {
-            OwnerObservation::HostFileChange { binding_id, scope, change } => {
+            OwnerObservation::HostFileChange {
+                binding_id,
+                scope,
+                change,
+            } => {
                 let applied = self.apply_observed_file_change(&binding_id, &scope, &change)?;
                 return Ok(self.prepare_provider_delivery(applied)?.events);
             }
@@ -9034,7 +9461,7 @@ impl HarnessBroker {
         let parent_session = std::mem::replace(&mut self.session, session);
         let child_workspace = crate::workspace::resolve(Path::new(&self.session.workspace))?;
         let parent_workspace = std::mem::replace(&mut self.workspace_kind, child_workspace);
-        let child_registry = load_agent_registry(&self.store, &self.session.id)?;
+        let child_registry = AgentRegistry::from_run_list(Vec::new());
         let parent_registry = std::mem::replace(&mut self.agent_registry, child_registry);
         let parent_runtime = self.exchange_runtime.take();
         let snapshot = self.snapshot();
@@ -9155,6 +9582,10 @@ impl HarnessBroker {
     }
 
     fn retain_resolved_model(&mut self, model: Option<String>) -> Result<()> {
+        if self.is_provisional() {
+            self.session.resolved_model = model;
+            return Ok(());
+        }
         if self.session.resolved_model == model {
             return Ok(());
         }
@@ -9297,13 +9728,6 @@ fn native_turn_address(observation: &HarnessEvent) -> Option<crate::provider::Tu
         | ProviderEvent::Thread { .. }
         | ProviderEvent::Agent { .. } => None,
     }
-}
-
-/// Collect exact child exchanges for recursive change attribution.
-fn load_agent_registry(store: &SqliteStore, session_id: &str) -> Result<AgentRegistry> {
-    Ok(AgentRegistry::from_run_list(
-        store.list_agent_run(session_id)?,
-    ))
 }
 
 fn preference_for_session(

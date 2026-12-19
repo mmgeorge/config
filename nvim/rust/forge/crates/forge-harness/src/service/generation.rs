@@ -11,7 +11,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 
 pub(super) struct GenerationRuntimes {
-    providers: forge_provider_api::registry::ProviderSource,
+    providers: forge_provider_api::registry::ProviderInstanceRegistry,
     state: Mutex<GenerationState>,
 }
 
@@ -19,8 +19,7 @@ pub(super) struct GenerationRuntimes {
 struct GenerationState {
     closed: bool,
     runtimes: HashMap<GenerationKey, Arc<GenerationRuntime>>,
-    active: Option<GenerationSelection>,
-    spare: Option<PreparedGeneration>,
+    retired: Vec<Arc<GenerationRuntime>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -31,7 +30,7 @@ struct GenerationKey {
     workspace: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct GenerationSelection {
     runtime: GenerationKey,
     model: forge_provider_api::ModelSelection,
@@ -39,7 +38,7 @@ struct GenerationSelection {
 }
 
 struct GenerationRuntime {
-    provider: provider::Provider,
+    provider: Arc<provider::Provider>,
     trace: Arc<TraceStore>,
     _permission_directory: tempfile::TempDir,
     collector: Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
@@ -47,34 +46,13 @@ struct GenerationRuntime {
 
 impl GenerationRuntimes {
     /// Share the host catalog across generation selections.
-    pub(super) fn new(providers: forge_provider_api::registry::ProviderSource) -> Self {
+    pub(super) fn new(providers: forge_provider_api::registry::ProviderInstanceRegistry) -> Self {
         Self {
             providers,
             state: Mutex::default(),
         }
     }
-    /// Start preparing the active selection while the repository evidence is collected.
-    pub(super) async fn prepare(
-        &self,
-        config: &TextGenerationConfig,
-        workspace: &str,
-        purpose: TextGeneration,
-        _request_id: Option<u64>,
-    ) -> Result<()> {
-        let selection = GenerationSelection::new(config, workspace, purpose)?;
-        let mut state = self.state.lock().await;
-        let runtime = state.activate(self.providers.clone(), &selection)?;
-        if !state
-            .spare
-            .as_ref()
-            .is_some_and(PreparedGeneration::available)
-        {
-            state.spare = Some(runtime.prepare(&selection)?);
-        }
-        Ok(())
-    }
-
-    /// Take the prepared conversation and refill the spare when the claimed binding is ready.
+    /// Open a temporary conversation only after its input is ready.
     pub(super) async fn generate(
         &self,
         config: &TextGenerationConfig,
@@ -85,52 +63,25 @@ impl GenerationRuntimes {
         _request_id: Option<u64>,
     ) -> Result<String> {
         let selection = GenerationSelection::new(config, workspace, purpose)?;
-        let (runtime, prepared) = {
-            let mut state = self.state.lock().await;
-            let runtime = state.activate(self.providers.clone(), &selection)?;
-            let prepared = match state.spare.take().filter(PreparedGeneration::available) {
-                Some(prepared) => prepared,
-                None => runtime.prepare(&selection)?,
-            };
-            (runtime, prepared)
-        };
-        let mut ready = prepared.readiness();
-        async {
-            let refill = async {
-                let prepared = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return,
-                    prepared = ready.wait_for(|ready| *ready) => prepared.is_ok(),
-                };
-                if !prepared {
-                    return;
-                }
-                let mut state = self.state.lock().await;
-                if !state.closed
-                    && state.active.as_ref() == Some(&selection)
-                    && state.spare.is_none()
-                    && let Ok(spare) = runtime.prepare(&selection)
-                {
-                    state.spare = Some(spare)
-                }
-            };
-            let (result, ()) = tokio::join!(
-                prepared.submit(purpose.input(input), Some(cancellation.clone())),
-                refill,
-            );
-
-            result.with_context(|| {
+        let runtime = self
+            .state
+            .lock()
+            .await
+            .runtime(self.providers.clone(), &selection.runtime)?;
+        let prepared = runtime.prepare(&selection)?;
+        prepared
+            .submit(purpose.input(input), Some(cancellation))
+            .await
+            .with_context(|| {
                 format!(
                     "{} {} generation failed",
                     runtime.provider.descriptor().label,
                     purpose.name()
                 )
             })
-        }
-        .await
     }
 
-    /// Open one naming conversation without consuming or replacing the repository draft spare.
+    /// Open a naming conversation independently of an admitted repository draft.
     pub(super) async fn session_name(
         &self,
         config: &TextGenerationConfig,
@@ -155,11 +106,35 @@ impl GenerationRuntimes {
             })
     }
 
+    /// Generate a recap on a registry-acquired utility owner and collect its binding before returning.
+    pub(super) async fn recap(
+        &self,
+        config: &TextGenerationConfig,
+        workspace: &str,
+        history: &str,
+    ) -> Result<String> {
+        let selection = GenerationSelection::new(config, workspace, TextGeneration::Recap)?;
+        let runtime = self
+            .state
+            .lock()
+            .await
+            .runtime(self.providers.clone(), &selection.runtime)?;
+        let output = runtime
+            .provider
+            .generate_text(
+                workspace.to_owned(),
+                selection.purpose,
+                selection.model,
+                history,
+            )
+            .await?;
+        selection.purpose.validate(&output)
+    }
+
     /// Close admission and collect each runtime and its retained jobs.
     pub(super) async fn shutdown(&self) -> Result<()> {
         let mut state = self.state.lock().await;
         state.closed = true;
-        state.spare.take();
         let outcomes = futures_util::future::join_all(
             state
                 .runtimes
@@ -168,6 +143,14 @@ impl GenerationRuntimes {
         )
         .await;
         let mut failures = Vec::new();
+        for runtime in &state.retired {
+            if let Err(error) = runtime.shutdown().await {
+                failures.push(format!("retired utility provider: {error:#}"));
+            }
+        }
+        if failures.is_empty() {
+            state.retired.clear();
+        }
         for (key, outcome) in outcomes {
             match outcome {
                 Ok(()) => {
@@ -217,37 +200,28 @@ impl GenerationSelection {
 }
 
 impl GenerationState {
-    fn activate(
-        &mut self,
-        providers: forge_provider_api::registry::ProviderSource,
-        selection: &GenerationSelection,
-    ) -> Result<Arc<GenerationRuntime>> {
-        let runtime = self.runtime(providers, &selection.runtime)?;
-        if self.active.as_ref() != Some(selection) {
-            self.spare.take();
-            self.active = Some(selection.clone());
-        }
-        Ok(runtime)
-    }
-
     fn runtime(
         &mut self,
-        providers: forge_provider_api::registry::ProviderSource,
+        providers: forge_provider_api::registry::ProviderInstanceRegistry,
         key: &GenerationKey,
     ) -> Result<Arc<GenerationRuntime>> {
         ensure!(!self.closed, "Utility generation is shutting down");
-        if let Some(runtime) = self.runtimes.get(key) {
+        if let Some(runtime) = self.runtimes.get(key)
+            && runtime.provider.accepts_new_bindings()
+        {
             return Ok(runtime.clone());
         }
         let runtime = Arc::new(GenerationRuntime::new(providers, key)?);
-        self.runtimes.insert(key.clone(), runtime.clone());
+        if let Some(retired) = self.runtimes.insert(key.clone(), runtime.clone()) {
+            self.retired.push(retired);
+        }
         Ok(runtime)
     }
 }
 
 impl GenerationRuntime {
     fn new(
-        providers: forge_provider_api::registry::ProviderSource,
+        providers: forge_provider_api::registry::ProviderInstanceRegistry,
         key: &GenerationKey,
     ) -> Result<Self> {
         let permission_directory = tempfile::tempdir()?;
@@ -259,21 +233,19 @@ impl GenerationRuntime {
             std::sync::RwLock::new(permission_store),
         )));
         let trace = Arc::new(crate::trace::open(&key.data_root)?);
-        let native = providers.create(
+        let provider = provider::Provider::acquire(
+            &providers,
+            forge_provider_api::registry::ProviderPurpose::Generation,
             provider::ProviderLaunch {
                 kind: key.provider.clone(),
                 command: key.command.clone(),
             },
-            crate::storage::state::directory(&key.data_root),
-            forge_provider_api::registry::ProviderPurpose::Generation,
+            permission,
+            key.data_root.clone(),
+            std::path::Path::new(&key.workspace),
         )?;
         Ok(Self {
-            provider: provider::Provider::new(
-                providers.catalog(),
-                native,
-                permission,
-                key.data_root.clone(),
-            ),
+            provider,
             trace,
             _permission_directory: permission_directory,
             collector: Mutex::new(None),

@@ -52,7 +52,7 @@ pub enum WorkspaceExclusion {
 
 impl WorkspaceExclusion {
     /// Get the settings record key without conflating linked worktrees.
-    fn key(self, workspace: &Path) -> String {
+    pub fn key(self, workspace: &Path) -> String {
         let scope = match self {
             Self::Check => "checks",
             Self::CopilotInstruction => "copilot-instructions",
@@ -329,6 +329,11 @@ pub fn load_preference<T: serde::de::DeserializeOwned>(
         rusqlite::params![workspace, provider],
         |row| row.get(0),
     ).optional()?;
+    decode_preference(raw.as_deref())
+}
+
+/// Decode the same workspace preference envelope for a batched settings reader.
+pub fn decode_preference<T: serde::de::DeserializeOwned>(raw: Option<&str>) -> Result<Option<T>> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -337,13 +342,13 @@ pub fn load_preference<T: serde::de::DeserializeOwned>(
         format_version: u32,
     }
     let header: Header =
-        forge_protocol::codec::from_str(&raw).context("decode Harness storage payload")?;
+        forge_protocol::codec::from_str(raw).context("decode Harness storage payload")?;
     crate::ensure!(
         header.format_version == PREFERENCE_FORMAT_VERSION,
         "unsupported saved workspace preference format"
     );
     let saved: SavedPreference<T> =
-        forge_protocol::codec::from_str(&raw).context("decode saved workspace preference")?;
+        forge_protocol::codec::from_str(raw).context("decode saved workspace preference")?;
     Ok(Some(saved.preference))
 }
 
@@ -385,17 +390,37 @@ fn write_preference(
     provider: &str,
     preference: &impl serde::Serialize,
 ) -> Result<()> {
-    let payload = forge_protocol::codec::to_string(&SavedPreference {
-        format_version: PREFERENCE_FORMAT_VERSION,
-        preference,
-    })
-    .context("encode Harness storage payload")?;
+    let payload = encode_preference(preference)?;
     connection.execute(
         "INSERT INTO preference_record(workspace, backend, payload) VALUES(?1, ?2, ?3) \
          ON CONFLICT(workspace, backend) DO UPDATE SET payload=excluded.payload",
         rusqlite::params![workspace, provider, payload],
     )?;
     Ok(())
+}
+
+/// Seed a workspace choice without overwriting a preference saved by another owner.
+pub fn seed_preference(
+    root: &Path,
+    workspace: &str,
+    provider: &str,
+    preference: &impl serde::Serialize,
+) -> Result<()> {
+    let payload = encode_preference(preference)?;
+    open(root)?.execute(
+        "INSERT INTO preference_record(workspace, backend, payload) VALUES(?1, ?2, ?3)
+         ON CONFLICT(workspace, backend) DO NOTHING",
+        rusqlite::params![workspace, provider, payload],
+    )?;
+    Ok(())
+}
+
+fn encode_preference(preference: &impl serde::Serialize) -> Result<String> {
+    forge_protocol::codec::to_string(&SavedPreference {
+        format_version: PREFERENCE_FORMAT_VERSION,
+        preference,
+    })
+    .context("encode Harness storage payload")
 }
 
 /// History attaches settings read-only, so a workspace selection uses the settings writer.

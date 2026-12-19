@@ -406,6 +406,8 @@ local M = {}
 ---@type fun(session_id: string, params: ForgeActiveProvider, callback: fun(result: ForgeHarnessModel[]?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.agent_model_list = bind("session.active.agent.model.list")
 
+---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: table?, failure: string?, detail: ForgeRpcError?))
+M.agent_history_list = bind("session.active.agent.history.list")
 
 ---@type fun(session_id: string, params: ForgeActiveApproval, callback: fun(result: ForgeActiveResolved?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.approval_resolve = bind("session.active.approval.resolve")

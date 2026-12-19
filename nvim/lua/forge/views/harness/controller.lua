@@ -624,6 +624,9 @@ local function render()
   end
   local opening_session_id, opening_generation = state.session.id, client.host_get_generation()
   local opening_epoch = state.runtime_epoch
+  local opening_revision = state.timeline_revision
+  local startup_attachment = state.startup_attachment
+  state.startup_attachment = nil
   local function displays_session()
     return state.session ~= nil and state.session.id == opening_session_id
   end
@@ -644,6 +647,7 @@ local function render()
     show_exchange_timestamps = state.show_exchange_timestamps,
     show_sticky_prompt = state.show_sticky_prompt,
     startup_trace = state.startup_trace,
+    attachment = startup_attachment,
     capability = function() return state.capability end,
     runtime_epoch = presentation_epoch,
     session_id = state.session.id, transcript_buffer = state.transcript_buf, composer_buffer = state.composer_buf,
@@ -670,7 +674,7 @@ local function render()
         end
       end, nil, exchange_id)
     end
-    opened.sync()
+    if not startup_attachment or state.timeline_revision ~= opening_revision then opened.sync() end
   end)
   M.refresh_winbar()
 end
@@ -904,6 +908,15 @@ M.synchronize_state = synchronize_state
 
 local function on_event(event, payload)
   local state = harness_state()
+  if event == "session_readiness" then
+    if payload.runtime_epoch ~= state.runtime_epoch or payload.request_id ~= state.attachment_request_id then return end
+    state.execution_ready = payload.execution_ready == true
+    state.startup_failure = type(payload.error) == "string" and payload.error or nil
+    if state.startup_trace then state.startup_trace.execution(state.execution_ready, state.startup_failure) end
+    if state.startup_failure then notifications.error(state.startup_failure, "ForgeHarness") end
+    M.refresh_winbar()
+    return
+  end
   if event == "publication_confirmed" then
     if snapshot.confirm_publication(state, payload) and state.publication_more then
       vim.schedule(function() synchronize_state(nil, state) end)
@@ -1128,13 +1141,6 @@ local function on_event(event, payload)
     synchronize_state()
   elseif event == "context_compacted" then
     if snapshot.apply(state, payload) then M.refresh_winbar() schedule_render() end
-  elseif event == "session_fork_ready" or event == "session_fork_failed" then
-    if not snapshot.apply(state, payload.snapshot) then return end
-    M.refresh_winbar()
-    if event == "session_fork_failed" then
-      local provider_fork_state = state.session and state.session.provider_fork_state or {}
-      notifications.error(provider_fork_state.message or "Provider fork preparation failed", "Harness fork")
-    end
   elseif event == "session_configured" or event == "session_changed" then
     if snapshot.apply(state, payload.snapshot) then
       if state.input and state.input.runtime_epoch ~= state.runtime_epoch then input_state.refresh(state) end
@@ -1150,6 +1156,7 @@ local function on_event(event, payload)
       schedule_render()
     end
   elseif event == "state_invalidated" then
+    if payload.live_gap then input_state.refresh(state) end
     synchronize_state()
   else
     error("Unhandled Harness session event: " .. tostring(event))
@@ -1690,9 +1697,7 @@ local function take_session_command(state)
     function() return state.session ~= nil and state.session.id == session_id and state.composer_buf == composer end)
 end
 
----Ask the host to fork the current session, and open the fork's tab once the host has created it.
----A refusal opens nothing, so no frame shows a tab for a session that never existed; the command
----returns to the composer, whose focus and mode never changed.
+---Reserve an editable destination while the provider forks the current session.
 ---@param name? string
 ---@param options? ForgeHarnessForkOptions
 function M.fork_session(name, options)
@@ -1712,22 +1717,42 @@ function M.fork_session(name, options)
   end
   local id, epoch = active_session.id, state.runtime_epoch
   local generation = client.host_get_generation()
+  local pending = session_navigation.begin_new(name, "tab", false, "fork")
+  local startup = require("forge.harness_startup_log").begin({ workspace = active_session.workspace, operation = "fork" })
+  pending.state.startup_trace = startup
+  startup.mark("layout.ready")
+  local session_open = require("forge.views.harness.session_open")
+  local requested = session_open.attachment(pending.state.transcript_win)
+  startup.mark("session.fork.dispatch")
   session_fork.create(id, {
     name = name ~= "" and name or nil,
     aside = aside_prompt and true or nil,
     exchange_id = options and options.exchange_id,
     turn_id = options and options.turn_id,
+    attachment = requested,
   }, function(result, request_error)
+    startup.mark("session.fork.received", { error = request_error, session_id = result and result.session and result.session.id })
     if not state.session or state.session.id ~= id or state.runtime_epoch ~= epoch
-      or client.host_get_generation() ~= generation then return end
+      or client.host_get_generation() ~= generation then
+      request_error = request_error or "The source session changed before the fork completed"
+    end
+    if not request_error and (not result or not session_open.bind_attachment(result, requested)) then
+      request_error = "Harness returned a document for a different fork"
+    end
     if request_error then
+      if client.host_get_generation() == generation then session_open.release_attachment(result, requested) end
+      startup.finish("failed", { error = request_error })
       restore_draft()
-      notifications.error(request_error, "Harness fork")
+      session_navigation.fail_pending(pending, request_error, "Harness fork")
       return
     end
-    local fork_state = session_navigation.open_fork(result, state)
-    if aside_prompt then
-      submit_aside_prompt(fork_state or {}, result and result.session and result.session.id, aside_prompt)
+    local fork_state = session_navigation.open_fork(result, state, pending)
+    if not fork_state then
+      session_open.release_attachment(result, requested)
+      startup.finish("closed_before_ready")
+    end
+    if aside_prompt and fork_state then
+      submit_aside_prompt(fork_state, result.session.id, aside_prompt)
     end
   end)
 end
@@ -2316,8 +2341,11 @@ function M.open_agent_picker()
   require("forge.views.harness.agent_picker").open({
     host = picker_host(state),
     state_provider = function() return state end,
-    on_select = function(run_id)
-      M.with_state(state, function() M.select_agent(run_id and run_id or "main") end)
+    on_select = function(run_id, run)
+      M.with_state(state, function()
+        if run then select_agent_timeline(state, run_id, nil, run.parent_exchange)
+        else M.select_agent(run_id or "main") end
+      end)
     end,
   })
 end
@@ -2526,7 +2554,7 @@ end
 ---@param state ForgeHarnessPresentationState
 ---@return boolean
 local function admit_execution(state)
-  local unavailable = activity.unavailable_reason(state)
+  local unavailable = state.startup_failure or activity.unavailable_reason(state)
   if not unavailable then return true end
   notifications.error("Session unavailable: " .. unavailable, "ForgeHarness")
   return false
@@ -3496,11 +3524,6 @@ function M.select_provider()
     end)
 end
 
-function M.resolve_runtime_model()
-  -- Warm the catalog on attach; the first runtime observation replaces workspace discovery.
-  require("forge.views.harness.provider_catalog").models(true, function() end)
-end
-
 ---@param action table
 ---@param submitted_text? string
 ---@param completed? fun(success: boolean, failure?: string)
@@ -3687,20 +3710,27 @@ end
 function M.activate_snapshot(result, options)
   local state = harness_state()
   local previous_session = state.session and state.session.id
+  local previous_epoch = state.runtime_epoch
   if not snapshot.apply(state, result) then
     state.initial_snapshot_pending = nil
     M.render()
     return
   end
-  if state.input and state.input.session_id == state.session.id then input_state.refresh(state) end
+  local prepared = type(result.attachment) == "table" and result.attachment.request and result.attachment or nil
+  state.startup_attachment = prepared
+  state.input_baseline = prepared and prepared.input
+  state.startup_publication = prepared and prepared.publication
+  state.attachment_request_id = prepared and prepared.request_id
+  state.execution_ready = prepared == nil or prepared.execution_ready == true
+  state.startup_failure = nil
+  if state.startup_trace and state.execution_ready then state.startup_trace.execution(true) end
   state.initial_snapshot_pending = nil
   if previous_session ~= state.session.id then state.queue, state.queue_edit = {}, nil end
   M.render()
-  -- A previous host may have stopped mid-offer, leaving its outbox blocked behind an
-  -- uncertain publication. Only the `session.active.state.get` reconciliation clears that
-  -- block, so every attach reconciles instead of waiting for an event that cannot arrive.
-  synchronize_state()
-  M.resolve_runtime_model()
+  -- A proven owner change in a retained view can leave uncertain offers to reconcile.
+  if not prepared or previous_session == state.session.id and previous_epoch and previous_epoch ~= state.runtime_epoch then
+    synchronize_state()
+  end
   if not options or options.present_questions ~= false then M.present_held_prompts() end
 end
 
@@ -3974,15 +4004,19 @@ end
 
 function M.attach()
   local state = harness_state()
+  local baseline = state.input_baseline
+  state.input_baseline = nil
+  local adopting_baseline = baseline ~= nil
   input_state.attach(state, function()
     local active = session.harness
     session.activate_harness(state)
-    schedule_render()
+    if not adopting_baseline then schedule_render() end
     if queue_editor.delivered(state) then
       vim.schedule(function() M.with_state(state, function() M.settle_delivered_edit(state) end) end)
     end
     if active ~= state then session.activate_harness(active) end
-  end)
+  end, baseline)
+  adopting_baseline = false
   local composer_buffer = state.composer_buf
   M.attach_prompt(state)
   attachment.decorate(state.transcript_buf)
@@ -4027,6 +4061,11 @@ function M.attach()
     end
     if active_state ~= state then session.activate_harness(active_state) end
   end)
+  if state.startup_publication then
+    client.adopt_live_publication({ session = state.session, live_publication = state.startup_publication,
+      timeline_revision = state.timeline_revision })
+    state.startup_publication = nil
+  end
 end
 
 ---@param observer? fun(lines: string[])

@@ -70,11 +70,6 @@ impl CopilotProvider {
         if !state.native_retired.load(Ordering::Acquire) {
             match crate::operation::wait(self.sessions.retire(&state.owner)).await {
                 Ok(Ok(())) => {
-                    if self.generation_only {
-                        self.sessions
-                            .clear_retired_temporary_slot(&state.owner)
-                            .await;
-                    }
                     state.native_retired.store(true, Ordering::Release);
                 }
                 Ok(Err(error)) => failures.push(error.into_provider().unwrap_or_else(|error| {
@@ -110,6 +105,11 @@ impl CopilotProvider {
                     )),
                     Err(error) => failures.push(error),
                 }
+            }
+            if temporary {
+                self.sessions
+                    .clear_retired_temporary_slot(&state.owner)
+                    .await;
             }
         }
         // Native retirement precedes this wait so an in-flight preparation RPC cannot form a close cycle.
@@ -152,9 +152,7 @@ impl CopilotProvider {
             *close_failure = Some(primary.clone());
             return Err(primary);
         }
-        if !self.generation_only {
-            state.runtime.shutdown().await?;
-        }
+        state.runtime.shutdown().await?;
         self.closed_bindings
             .lock()
             .expect("closed binding registry is not poisoned")
@@ -187,31 +185,15 @@ impl CopilotProvider {
         &self,
         thread: &forge_provider_api::ThreadId,
     ) -> Result<(), ProviderError> {
-        let _initialization = if self.generation_only {
-            None
-        } else {
-            Some(self.initialization_lock.lock().await)
-        };
+        let _initialization = self.initialization_lock.lock().await;
         if self.owners.lock().await.contains_key(thread) {
             return Ok(());
         }
         let runtime = self.binding_runtimes.lock().await.get(thread).cloned();
         if let Some(runtime) = runtime {
-            if self.generation_only {
-                self.collect_failed_runtime(&runtime).await?;
-                self.sessions.retire(thread).await.map_err(|error| {
-                    crate::error::contextual_failure(
-                        ProviderOperation::ThreadClose,
-                        ProviderFailureKind::Transport,
-                        error,
-                    )
-                })?;
-                self.sessions.clear_retired_temporary_slot(thread).await;
-            } else {
-                runtime.terminate_opening().await?;
-                self.collect_failed_runtime(&runtime).await?;
-                runtime.shutdown().await?;
-            }
+            runtime.terminate_opening().await?;
+            self.collect_failed_runtime(&runtime).await?;
+            runtime.shutdown().await?;
             self.binding_runtimes.lock().await.remove(thread);
         }
         Ok(())

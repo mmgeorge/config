@@ -52,7 +52,7 @@ async fn stop(
         .map_err(|_| crate::error::HarnessError::Poisoned("stopped session map poisoned"))?
         .insert(session_id.to_owned(), runtime_epoch.clone());
     controller.input_stopping.store(true, Ordering::Release);
-    controller.coordinator.submissions.changed.notify_one();
+    controller.coordinator.submissions.close_admission();
     drop(controllers);
     drop(reopen);
 
@@ -90,10 +90,10 @@ async fn stop(
                     .session_terminate_native(&owner)
                     .await?;
             }
-            collect(registry, &controller, session_id).await
+            collect(&controller, session_id).await
         } else {
             tokio::select! {
-                result = collect(registry, &controller, session_id) => result,
+                result = collect(&controller, session_id) => result,
                 _ = controller.termination.cancelled() => Err(crate::HarnessError::Rejected(
                     "Session stop superseded by termination".into()
                 )),
@@ -111,37 +111,12 @@ async fn stop(
 }
 
 /// Settle all controller work and retire the provider and document state.
-async fn collect(
-    registry: &SessionControllerRegistry,
-    controller: &SessionController,
-    session_id: &str,
-) -> Result<()> {
+async fn collect(controller: &SessionController, session_id: &str) -> Result<()> {
     let mut failure = None;
     controller.stop_inherited_model_resolution();
     if let Err(error) = controller.plan_review.close_all() {
         retain_failure(&mut failure, error);
     }
-    let fork = {
-        let _tasks = registry.fork_task.lock().await;
-        registry
-            .provider_fork_by_id
-            .read()
-            .await
-            .get(session_id)
-            .cloned()
-    };
-    if let Some(fork) = fork {
-        fork.cancellation.cancel();
-        if let Err(error) = fork.wait().await
-            && !provider_fork_cancelled(&error)
-        {
-            retain_failure(
-                &mut failure,
-                error.context("provider fork failed while stopping the session"),
-            );
-        }
-    }
-
     // A failed shutdown still owns its workers and execution slot. Leave them
     // intact for the next close request before attempting controller teardown.
     if let Err(error) = controller.finish_exchange_owner().await {
@@ -205,20 +180,6 @@ async fn collect(
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
-    }
-}
-
-fn provider_fork_cancelled(error: &crate::error::HarnessError) -> bool {
-    match error.kind() {
-        crate::error::HarnessError::TurnCancelled(_) => true,
-        crate::error::HarnessError::ProviderError(error) => match error.as_ref() {
-            crate::provider::ProviderError::Cancelled => true,
-            crate::provider::ProviderError::Failure { failure, .. } => {
-                failure.kind() == forge_provider_api::ProviderFailureKind::Cancelled
-            }
-            _ => false,
-        },
-        _ => false,
     }
 }
 

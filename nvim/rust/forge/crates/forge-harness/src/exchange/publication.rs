@@ -292,7 +292,7 @@ impl SessionPublications {
     }
 
     /// Capture the newest sequence assigned before a reconnect reserves outbound delivery.
-    pub(super) fn live_boundary(&self) -> LivePublication {
+    pub(crate) fn live_boundary(&self) -> LivePublication {
         LivePublication {
             epoch: self.live_epoch,
             sequence: self.live_sequence.load(Ordering::Acquire),

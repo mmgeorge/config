@@ -259,7 +259,8 @@ fn descriptor_shell(descriptor: &ToolDescriptor) -> Option<&str> {
     }
 }
 
-fn stored_outcome(outcome: &ToolOutcome) -> activity::ToolOutcome {
+/// Map native terminal evidence to the saved display outcome.
+pub fn stored_outcome(outcome: &ToolOutcome) -> activity::ToolOutcome {
     match outcome {
         ToolOutcome::Succeeded => activity::ToolOutcome::Succeeded,
         ToolOutcome::Failed { .. } => activity::ToolOutcome::Failed,
@@ -282,8 +283,11 @@ mod tests {
         transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-             VALUES (1, 'source', 1, 1, 0);
+             SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'source', 1, 1, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1);
+             RELEASE fixture_exchange;
              INSERT INTO turn (id, exchange_id, state, provider, requested_at_ms) VALUES (1, 1, 1, 'codex', 1);",
         )?;
         let turn = TurnOwner {

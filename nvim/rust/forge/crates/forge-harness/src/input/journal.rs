@@ -2,9 +2,9 @@ use super::{InputSnapshot, InputUpdate, SteeringTransfer};
 use crate::error::{Result, ensure};
 use crate::storage::{pending_messages::PendingMessage, writer::WriteScope};
 
-/// Persist active input separately from immutable idempotency receipts.
+/// Commit authored prompts and idempotency receipts for a live input queue.
 pub(super) struct InputJournal {
-    /// The state root's history writer; every queue statement runs on its connection.
+    /// Commit authored prompts and idempotency receipts in history order.
     writer: crate::storage::writer::HistoryWriter,
     root: std::path::PathBuf,
     session_id: String,
@@ -14,13 +14,12 @@ pub(super) struct InputJournal {
 
 impl InputJournal {
     /// Open the writer for the owning editor queue.
-    pub(super) fn open(root: &std::path::Path, session_id: &str) -> Result<Self> {
+    pub(super) fn open(
+        root: &std::path::Path,
+        session_id: &str,
+        inline_discussion: bool,
+    ) -> Result<Self> {
         let writer = crate::storage::writer::HistoryWriter::for_root(root)?;
-        let inline_discussion = writer.connection()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM thread WHERE fork_session_id = ?1)",
-            [session_id],
-            |row| row.get(0),
-        )?;
         Ok(Self {
             inline_discussion,
             writer,
@@ -35,20 +34,7 @@ impl InputJournal {
             && matches!(message.purpose, super::InputPurpose::User)
     }
 
-    /// Restore discussion inputs with a fresh revision for this owner.
-    pub(super) fn restore_snapshot(&self) -> Result<InputSnapshot> {
-        let bytes = uuid::Uuid::new_v4();
-        let owner_revision = (u64::from_le_bytes(bytes.as_bytes()[..8].try_into()?) >> 16) + 1;
-        let store = crate::storage::HistoryReader::current(&self.root)?;
-        Ok(InputSnapshot {
-            revision: owner_revision,
-            control_revision: owner_revision,
-            messages: store.load_view_inputs(&self.session_id)?,
-            ..Default::default()
-        })
-    }
-
-    /// Move ownership from the queue to the parked exchange without a crash window.
+    /// Move ownership from the queue to the parked exchange within the current session owner.
     pub(super) fn save_steering_transfer(
         &mut self,
         exchange: &crate::exchange::Exchange,
@@ -114,7 +100,7 @@ impl InputJournal {
                             Some(super::InputAction::Submit { message }) => {
                                 message.authored_draft()
                             }
-                            _ => None,
+                            _ => message.authored_draft(),
                         };
                         let draft = match authored {
                             Some(draft) => draft.clone(),
@@ -134,6 +120,10 @@ impl InputJournal {
                     for id in removed.keys() {
                         transaction.remove_pending(&self.session_id, id)?;
                     }
+                } else {
+                    for id in removed.keys() {
+                        transaction.remove_pending_view(&self.session_id, id);
+                    }
                 }
                 if let Some(super::InputAction::Submit { message }) = action {
                     let message = snapshot
@@ -148,8 +138,7 @@ impl InputJournal {
                                 .iter()
                                 .find_map(|(id, prompt)| (id == &message.id).then_some(*prompt))
                         });
-                        crate::storage::pending_messages::save_view_input(
-                            transaction,
+                        transaction.save_view_input(
                             &self.session_id,
                             message,
                             prompt_id,
@@ -181,8 +170,7 @@ impl InputJournal {
                     {
                         let discussion = self.is_discussion_input(message);
                         if discussion || is_status_change(message) {
-                            crate::storage::pending_messages::save_view_input(
-                                transaction,
+                            transaction.save_view_input(
                                 &self.session_id,
                                 message,
                                 message.prompt_id(),

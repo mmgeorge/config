@@ -1,6 +1,7 @@
 use super::*;
 use crate::provider::ScopeOwner;
 use crate::provider::{Compaction, CompactionResult, CompactionState, EventScope, ThreadOwner};
+use tokio::sync::Notify;
 
 fn observation_descriptor() -> forge_provider_api::ProviderDescriptor {
     forge_provider_api::ProviderDescriptor {

@@ -416,18 +416,16 @@ async fn open_thread(
 
     if existing {
         drop(admission);
-        let child = registry.resolve_reopening(&fork_session_id).await?;
-        registry
-            .await_provider_fork(&fork_session_id, &child, message_sink)
-            .await?;
+        registry.resolve_reopening(&fork_session_id, false).await?;
     } else if let Some(origin_session_id) = origin_session_id {
-        let (_, gate) = super::start_session_fork(
+        super::start_session_fork(
             Arc::clone(&registry),
             origin_session_id,
             ForkSession {
                 name: Some(opening.source_label),
                 ..ForkSession::default()
             },
+            None,
             None,
             crate::broker::ForkTarget::InlineDiscussion {
                 id: opening.fork_session_id,
@@ -437,7 +435,6 @@ async fn open_thread(
         )
         .await?;
         drop(admission);
-        gate.wait().await?;
     } else {
         let workspace = match &opening.reservation.scope {
             crate::protocol::thread::SourceScope::Status { workspace, .. } => {
@@ -520,7 +517,7 @@ async fn settings(
     report: ReportResponse,
 ) -> Result<()> {
     use crate::protocol::settings::{
-        ApplyImport, Change, GetSettings, Layers, PreviewImport, ResourceSelection, UpdateSettings,
+        ApplyImport, Change, GetSettings, PreviewImport, ResourceSelection, UpdateSettings,
     };
     use crate::settings::SettingScope;
     use serde::Deserialize;
@@ -582,23 +579,15 @@ async fn settings(
                 .await?;
             return Ok(());
         }
-        let snapshot = settings.catalog(registry.runtime.providers, &workspace, session_key, provider)?;
+        let snapshot = settings.workspace_settings(&workspace, provider, session_id.as_deref())?;
         let mut value = CatalogResponse {
-            settings: snapshot.settings,
+            settings: snapshot.catalog.settings,
             selected_provider: provider,
             catalog: Resources {
-                mcp: snapshot.server,
-                skill: snapshot.skill,
+                mcp: snapshot.catalog.server,
+                skill: snapshot.catalog.skill,
             },
-            layers: Layers {
-                global: settings.layer_settings(SettingScope::Global, &workspace, session_key)?,
-                workspace: settings.layer_settings(
-                    SettingScope::Workspace,
-                    &workspace,
-                    session_key,
-                )?,
-                session: settings.layer_settings(SettingScope::Session, &workspace, session_key)?,
-            },
+            layers: snapshot.layers,
             application: settings.application(session_key)?,
             model_catalog: None,
             skill_catalog: None,
@@ -610,22 +599,29 @@ async fn settings(
                 "defaults catalog does not accept a session"
             );
             let (model, effort) = registry.initialize.model_defaults(provider);
-            let initial =
-                settings.initial_model(&workspace, provider, &value.settings, model, effort)?;
+            let initial = value
+                .settings
+                .initial_model(snapshot.choice.as_ref(), model, effort)?;
             value.model_catalog =
                 Some(settings_defaults::catalog(&registry, provider, &workspace, initial).await?);
         }
         if query.include_mcp {
-            ensure!(session_id.is_none(), "workspace MCP catalog does not accept a session");
-            value.mcp_catalog = Some(query_catalog(
-                &registry,
-                None,
-                provider,
-                &workspace,
-                |adapter, query| async move {
-                    crate::provider::mcp::snapshot(&adapter, query, None, None).await
-                },
-            ).await?);
+            ensure!(
+                session_id.is_none(),
+                "workspace MCP catalog does not accept a session"
+            );
+            value.mcp_catalog = Some(
+                query_catalog(
+                    &registry,
+                    None,
+                    provider,
+                    &workspace,
+                    |adapter, query| async move {
+                        crate::provider::mcp::snapshot(&adapter, query, None, None).await
+                    },
+                )
+                .await?,
+            );
         }
         if query.include_skills {
             ensure!(
@@ -655,12 +651,29 @@ async fn settings(
                     );
                     if defaults.model.is_some()
                         || defaults.effort.as_deref() == Some("default")
-                        || defaults.ask_model.as_ref().is_some_and(|selection| selection.model.is_some())
+                        || defaults
+                            .ask_model
+                            .as_ref()
+                            .is_some_and(|selection| selection.model.is_some())
                     {
-                        let snapshot = settings.get(&workspace, session_key, provider)?;
+                        let snapshot = registry
+                            .runtime
+                            .settings_cache
+                            .workspace(&workspace, provider)?;
                         let (model, effort) = registry.initialize.model_defaults(provider);
-                        let initial = settings.initial_model(&workspace, provider, &snapshot, model, effort)?;
-                        settings_defaults::resolve(&registry, provider, &workspace, initial, &mut defaults).await?;
+                        let initial = snapshot.catalog.settings.initial_model(
+                            snapshot.choice.as_ref(),
+                            model,
+                            effort,
+                        )?;
+                        settings_defaults::resolve(
+                            &registry,
+                            provider,
+                            &workspace,
+                            initial,
+                            &mut defaults,
+                        )
+                        .await?;
                     }
                     settings_defaults::save(
                         registry.runtime.providers,
@@ -692,9 +705,15 @@ async fn settings(
         }
         RuntimeMethod::SettingsImportPreview => {
             let selection = PreviewImport::deserialize(&request.params)?;
-            let (_, preview) =
-                preview_native_import(registry.runtime.providers, settings, selection, &workspace, session_key, provider)
-                    .await?;
+            let (_, preview) = preview_native_import(
+                registry.runtime.providers,
+                settings,
+                selection,
+                &workspace,
+                session_key,
+                provider,
+            )
+            .await?;
             message_sink
                 .send_response(Response::success(request.id, preview)?)
                 .await?;
@@ -736,9 +755,15 @@ async fn settings(
             "session settings require an explicit session_id"
         );
         if let Edit::Import(apply) = edit {
-            let (restored, preview) =
-                preview_native_import(registry.runtime.providers, settings, apply.preview, &workspace, session_key, provider)
-                    .await?;
+            let (restored, preview) = preview_native_import(
+                registry.runtime.providers,
+                settings,
+                apply.preview,
+                &workspace,
+                session_key,
+                provider,
+            )
+            .await?;
             settings = restored;
             let resource = preview.select(&apply.fingerprint, &apply.selected)?;
             commit_resource_settings(
@@ -777,9 +802,11 @@ async fn settings(
                     let native_id = format!("native:{provider}:{name}");
                     let id = if requested_id.is_none() || requested_id == Some(native_id.as_str()) {
                         let workspace_read_only = method == RuntimeMethod::SettingsMcpSetEnabled
-                            && registry.runtime.providers.native_sources(
-                                provider, Path::new(&workspace), None,
-                            ).workspace_mcp_read_only;
+                            && registry
+                                .runtime
+                                .providers
+                                .native_sources(provider, Path::new(&workspace), None)
+                                .workspace_mcp_read_only;
                         query_catalog(
                             &registry,
                             controller.as_deref(),
@@ -816,13 +843,20 @@ async fn settings(
                         // the set of resources the provider currently reports.
                         let id = requested_id.context("missing import identity")?;
                         let present = if method == RuntimeMethod::SettingsSkillSetEnabled {
-                            settings.skills(registry.runtime.providers, &workspace, provider)?
-                                .iter().any(|entry| entry.id == id && entry.name == name)
+                            settings
+                                .skills(registry.runtime.providers, &workspace, provider)?
+                                .iter()
+                                .any(|entry| entry.id == id && entry.name == name)
                         } else {
-                            settings.servers(registry.runtime.providers, &workspace, provider)?
-                                .iter().any(|entry| entry.id == id && entry.name == name)
+                            settings
+                                .servers(registry.runtime.providers, &workspace, provider)?
+                                .iter()
+                                .any(|entry| entry.id == id && entry.name == name)
                         };
-                        ensure!(present, "Select one resource from the current provider catalog");
+                        ensure!(
+                            present,
+                            "Select one resource from the current provider catalog"
+                        );
                         id.to_owned()
                     };
                     let mut desired = previous.clone();
@@ -932,13 +966,16 @@ where
 {
     let (adapter, query) = if let Some(controller) = controller {
         let adapter = controller.provider_handle();
-        ensure!(adapter.descriptor().kind.as_str() == provider, "session provider changed");
+        ensure!(
+            adapter.descriptor().kind.as_str() == provider,
+            "session provider changed"
+        );
         let request = controller.catalog_request.read().await.clone();
         let query = adapter.query_context(&request).await?;
         (adapter, query)
     } else {
         (
-            settings_defaults::workspace_adapter(registry, provider)?,
+            settings_defaults::workspace_adapter(registry, provider, workspace)?,
             settings_defaults::workspace_context(workspace),
         )
     };
@@ -974,7 +1011,8 @@ async fn profiles(
         Some(id) => Some(registry.owner(id).await?),
         None => None,
     };
-    let provider = controller.as_ref()
+    let provider = controller
+        .as_ref()
         .map(|owner| owner.provider_handle().descriptor().kind.clone())
         .unwrap_or_else(|| registry.initialize.provider.kind.clone());
     let workspace = match &controller {
@@ -999,8 +1037,16 @@ async fn profiles(
             };
             Ok((roles, models))
         },
-    ).await?;
-    if !registry.runtime.providers.resolve(&provider)?.capability.integration.native_delegation {
+    )
+    .await?;
+    if !registry
+        .runtime
+        .providers
+        .resolve(&provider)?
+        .capability
+        .integration
+        .native_delegation
+    {
         for role in roles.iter_mut().flatten() {
             role.controls = Default::default();
         }
@@ -1020,7 +1066,9 @@ async fn profiles(
         &models,
         parent_model.as_deref(),
     )?;
-    message_sink.send_response(Response::success(request.id, catalog)?).await?;
+    message_sink
+        .send_response(Response::success(request.id, catalog)?)
+        .await?;
     Ok(())
 }
 
@@ -1127,8 +1175,15 @@ async fn preview_native_import(
     let session_id = session_id.to_owned();
     let provider = provider.to_owned();
     tokio::task::spawn_blocking(move || {
-        let preview =
-            settings.preview_import(providers, kind, &source, scope, &workspace, &session_id, &provider)?;
+        let preview = settings.preview_import(
+            providers,
+            kind,
+            &source,
+            scope,
+            &workspace,
+            &session_id,
+            &provider,
+        )?;
         Ok((settings, preview))
     })
     .await
@@ -1302,24 +1357,18 @@ pub(super) async fn create_session(
     let provider = selected
         .or_else(|| source.as_ref().map(|source| source.provider.as_str()))
         .unwrap_or(registry.initialize.provider.kind.as_str());
-    let adapter = registry.runtime.provider_handle(provider)?;
     let catalog_workspace = match registry.runtime.workspace_kind() {
         crate::workspace::WorkspaceKind::Git(path)
         | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy(),
     };
-    let model =
-        crate::broker::NewSessionModel::resolve(&adapter, &catalog_workspace, &params).await?;
+    let model = crate::broker::NewSessionModel::resolve(
+        || registry.runtime.provider_handle(provider),
+        &catalog_workspace,
+        &params,
+    )
+    .await?;
     if let Some(source) = inherited {
-        return route_new_session(
-            registry,
-            source.id.clone(),
-            &source.provider,
-            model,
-            request.id,
-            params,
-            message_sink,
-        )
-        .await;
+        initialize.provider = registry.runtime.provider_launch(&source.provider)?;
     }
     initialize.new_session_name = Some(params.name.unwrap_or_default());
     // Hold the source's idle permit through creation so no turn can start in between.
@@ -1328,8 +1377,16 @@ pub(super) async fn create_session(
         _ => None,
     };
     let runtime = registry.runtime.clone();
+    let interactive = request.params.get("attachment").is_some();
     let broker = tokio::task::spawn_blocking(move || {
-        HarnessBroker::initialize_new_session(initialize, runtime, source.as_ref(), forking, model)
+        HarnessBroker::initialize_new_session(
+            initialize,
+            runtime,
+            source.as_ref(),
+            forking,
+            model,
+            interactive,
+        )
     })
     .await
     .context("new session initialization worker failed")??;
@@ -1344,11 +1401,16 @@ pub(super) async fn create_session(
     if params.wait_for_provider {
         controller.wait_for_provider(message_sink).await?;
     }
-    let snapshot = controller.observer.snapshot()?;
+    let publication = controller.publications.live_boundary();
+    let snapshot = controller.attachment_snapshot()?;
     let session = snapshot.session.clone();
-    message_sink
-        .send_response(Response::success(request.id, snapshot)?)
+    let attachment = request.params.get("attachment");
+    controller
+        .send_attached(request.id, publication, snapshot, attachment, message_sink)
         .await?;
+    if attachment.is_none() && !params.wait_for_provider {
+        controller.start_provider(message_sink).await;
+    }
     message_sink
         .send_event(SessionEvent::new(
             session.id.clone(),

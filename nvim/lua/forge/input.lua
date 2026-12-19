@@ -84,7 +84,7 @@ end
 
 ---@param session table
 ---@param window integer
----@param options? {exact_source?: boolean, margin?: integer, scrolloff?: integer, fold_markers?: boolean, virtualedit?: string, columns?: table<string, boolean|string|number>, conceal?: {level: integer, cursor: string}, wrapping?: {indent: boolean, options: string}} Source presentation options retained for this view.
+---@param options? {view_id?: string, exact_source?: boolean, margin?: integer, scrolloff?: integer, fold_markers?: boolean, virtualedit?: string, columns?: table<string, boolean|string|number>, conceal?: {level: integer, cursor: string}, wrapping?: {indent: boolean, options: string}} Source presentation options retained for this view.
 ---@return ForgeInputView
 function M.open(session, window, options)
   if window == 0 then window = vim.api.nvim_get_current_win() end
@@ -101,7 +101,7 @@ function M.open(session, window, options)
   local baseline = window_baseline[window] or presentation.capture(window)
   window_baseline[window] = nil
   if window_view[window] then release_window(window_view[window]) end
-  local view = { id = "view:" .. vim.uv.hrtime() .. ":" .. next_view, document = session.document,
+  local view = { id = options and options.view_id or "view:" .. vim.uv.hrtime() .. ":" .. next_view, document = session.document,
     window = window, sequence = 0, active = true, effect = {}, document_folds = not (options and options.exact_source),
     session = session, baseline = baseline, margin = margin, columns = columns,
     scrolloff = options and options.scrolloff,

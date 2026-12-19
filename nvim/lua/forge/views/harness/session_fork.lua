@@ -11,7 +11,7 @@ local picker = require("forge.views.picker")
 ---@field turn_id string
 
 ---@param id string
----@param options? {name?: string, aside?: boolean, exchange_id?: string, turn_id?: string}
+---@param options? {name?: string, aside?: boolean, exchange_id?: string, turn_id?: string, attachment?: ForgeHarnessAttachmentRequest}
 ---@param callback fun(result?: table, failure?: string)
 function M.create(id, options, callback)
   local params = vim.tbl_extend("force", options or {}, { session_id = id })

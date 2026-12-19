@@ -42,7 +42,6 @@ async fn main() -> Result<()> {
             last_compaction_turn: None,
             provider_session_id: None,
             provider_checkpoint_id: None,
-            provider_fork_state: Default::default(),
             model_label: None,
             resolved_model: None,
             plan_executor: Default::default(),

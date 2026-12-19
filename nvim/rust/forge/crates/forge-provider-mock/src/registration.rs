@@ -2,13 +2,13 @@
 
 use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
 use forge_provider_api::discovery::{AgentFormat, NativeSources};
-use std::path::Path;
 use forge_provider_api::{
     ProviderCapability, ProviderError, ProviderIntegration, ProviderLaunch,
     approval::ApprovalMode,
     compaction::CompactionCapability,
-    registration::{ProviderDefinition, ProviderInstance},
+    registration::{ProviderAllocation, ProviderDefinition, ProviderInstance},
 };
+use std::path::Path;
 use std::{path::PathBuf, sync::Arc};
 
 /// Metadata and constructor for mock.
@@ -23,6 +23,7 @@ pub const REGISTRATION: ProviderDefinition = ProviderDefinition {
     background_generation: None,
     capability,
     native_sources,
+    allocation: ProviderAllocation::Shared,
     create,
     mcp_launch_incompatibility: |_| None,
 };
@@ -31,7 +32,7 @@ pub const REGISTRATION: ProviderDefinition = ProviderDefinition {
 fn create(
     _launch: ProviderLaunch,
     runtime_root: PathBuf,
-    _generation_only: bool,
+    _allocation: ProviderAllocation,
 ) -> Result<ProviderInstance, ProviderError> {
     let provider = crate::provider::MockProvider::new(runtime_root)?;
     Ok(ProviderInstance {
@@ -86,9 +87,7 @@ fn capability() -> ProviderCapability {
         permission_control: true,
         background_terminals: false,
         approval_mode_list: approvals,
-        agent: forge_provider_api::agent::AgentCapability {
-            observe: true,
-        },
+        agent: forge_provider_api::agent::AgentCapability { observe: true },
         catalog: Default::default(),
         ..Default::default()
     }

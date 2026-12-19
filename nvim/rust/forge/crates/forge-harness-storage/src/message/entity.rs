@@ -268,13 +268,24 @@ pub fn resident_response(exchange: &Exchange) -> Option<(StreamRange, i64)> {
 
 /// Read the addressed exchange's message rows and their committed ranges for inspection.
 pub fn read_exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<SavedMessageRow>> {
+    read_scope(connection, exchange_id, None)
+}
+
+/// Load only the requested owner, including messages with colliding provider item IDs.
+pub fn read_scope(
+    connection: &Connection,
+    exchange_id: i64,
+    agent: Option<&str>,
+) -> Result<Vec<SavedMessageRow>> {
     let mut statement = connection.prepare_cached(
-        "SELECT id, turn_id, item_id, native_item_id, display_at_ms, content_json,
-                pending_check_ids_json, state, body, text_end_byte,
+        "SELECT exchange_text.id, turn_id, item_id, native_item_id, display_at_ms, content_json,
+                pending_check_ids_json, state, coalesce(body, saved.response_text) AS body, text_end_byte,
                 coalesce(json_extract(content_json, '$.response_replaced'), 0) AS response_replaced
-         FROM exchange_text WHERE exchange_id = ?1 ORDER BY display_at_ms, id",
+         FROM exchange_text LEFT JOIN exchange_summary AS saved
+           ON saved.exchange_id = exchange_text.exchange_id AND saved.response_stream_id = exchange_text.stream_id
+         WHERE exchange_text.exchange_id = ?1 AND turn_id IN (SELECT id FROM turn WHERE exchange_id = ?1 AND agent_id IS ?2) ORDER BY display_at_ms, exchange_text.id",
     )?;
-    let mut rows = statement.query([exchange_id])?;
+    let mut rows = statement.query(params![exchange_id, agent])?;
     let mut messages = Vec::new();
     while let Some(row) = rows.next()? {
         let text = row.get::<_, Option<String>>("body")?.unwrap_or_default();
@@ -309,7 +320,11 @@ pub fn stream_id(item_id: &str) -> String {
     format!("message:{item_id}")
 }
 
-fn display_kind(message: &Message, response_waits_for_check: bool) -> Option<StateCode<TextKind>> {
+/// Classify the retained message for an owning timeline and continuation.
+pub fn display_kind(
+    message: &Message,
+    response_waits_for_check: bool,
+) -> Option<StateCode<TextKind>> {
     match message.role() {
         Some(AgentMessageRole::Commentary) => Some(StateCode(TextKind::Commentary)),
         Some(AgentMessageRole::Response) if message.state() == MessageState::Completed => {

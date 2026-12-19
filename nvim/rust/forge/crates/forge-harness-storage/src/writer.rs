@@ -23,7 +23,7 @@ use std::{
 use crate::{Context, Result};
 use rusqlite::Connection;
 
-use super::pending_messages::{self, PendingInbox, PendingInboxes, PendingMessage};
+use super::pending_messages::{PendingInbox, PendingInboxes, PendingMessage, PendingPayload};
 use crate::owner::HistoryOwner;
 
 /// Name the state protected by a write fence.
@@ -53,42 +53,112 @@ pub struct HistoryWriteFailure {
 pub struct HistoryTransaction<'batch> {
     connection: &'batch Connection,
     pending_changes: RefCell<Vec<PendingChange>>,
+    pending_inboxes: &'batch PendingInboxes,
 }
 
 enum PendingChange {
-    Enqueued(PendingMessage),
-    Removed { session_id: String, id: String },
+    Enqueued(Arc<PendingInbox>, PendingMessage),
+    View(Arc<PendingInbox>, PendingMessage),
+    Removed(Arc<PendingInbox>, String),
+    RemovedView(Arc<PendingInbox>, String),
 }
 
 impl HistoryTransaction<'_> {
-    /// Insert owed input with its source and publish it in writer commit order.
+    /// Stage owed input for this recipient's live owner.
     pub fn enqueue_pending(&self, message: PendingMessage) -> Result<()> {
-        pending_messages::enqueue(self.connection, &message)?;
-        self.pending_changes
-            .borrow_mut()
-            .push(PendingChange::Enqueued(message));
-        Ok(())
+        self.stage_pending(message, false, None)
     }
 
-    /// Reuse the same pending input when a source retries its exact dispatch admission.
+    /// Stage the exact prior input or a compatible steering claim.
     pub fn ensure_pending(&self, message: PendingMessage) -> Result<()> {
-        pending_messages::ensure_pending(self.connection, &message)?;
-        self.pending_changes
-            .borrow_mut()
-            .push(PendingChange::Enqueued(message));
+        self.stage_pending(message, true, None)
+    }
+
+    /// Require a delayed input to still address the originally captured owner.
+    pub fn ensure_pending_for(
+        &self,
+        owner: &Arc<PendingInbox>,
+        message: PendingMessage,
+    ) -> Result<()> {
+        self.stage_pending(message, true, Some(owner))
+    }
+
+    fn stage_pending(
+        &self,
+        message: PendingMessage,
+        retry: bool,
+        owner: Option<&Arc<PendingInbox>>,
+    ) -> Result<()> {
+        let inbox = self
+            .pending_inboxes
+            .owner(&message.recipient_session_id)
+            .context("pending input recipient is offline")?;
+        crate::ensure!(
+            owner.is_none_or(|owner| Arc::ptr_eq(owner, &inbox)),
+            "pending input recipient changed before commit"
+        );
+        let mut changes = self.pending_changes.borrow_mut();
+        let staged = changes.iter().rev().find_map(|change| match change {
+            PendingChange::Enqueued(owner, pending)
+                if Arc::ptr_eq(owner, &inbox) && pending.id == message.id =>
+            {
+                Some(Some(pending))
+            }
+            PendingChange::Removed(owner, id)
+                if Arc::ptr_eq(owner, &inbox) && id == &message.id =>
+            {
+                Some(None)
+            }
+            _ => None,
+        });
+        let resident = staged.is_none().then(|| inbox.get(&message.id)).flatten();
+        if let Some(previous) = staged.unwrap_or(resident.as_deref()) {
+            crate::ensure!(
+                retry && message.replaces(previous)?,
+                "pending message ID {:?} is already in use",
+                message.id
+            );
+        }
+        changes.push(PendingChange::Enqueued(inbox, message));
         Ok(())
     }
 
-    /// Delete an accepted input and retire the resident copy after commit.
-    pub fn remove_pending(&self, session_id: &str, id: &str) -> Result<()> {
-        pending_messages::remove(self.connection, session_id, id)?;
+    /// Stage a view reservation before committing the command receipt.
+    pub fn save_view_input(
+        &self,
+        session_id: &str,
+        message: &forge_exchange::input::InputMessage,
+        prompt_id: Option<forge_exchange::input::PromptId>,
+        discussion: bool,
+    ) -> Result<()> {
+        let inbox = self
+            .pending_inboxes
+            .owner(session_id)
+            .context("pending input recipient is offline")?;
+        let reservation = PendingMessage::view(session_id, message, prompt_id, discussion)?;
         self.pending_changes
             .borrow_mut()
-            .push(PendingChange::Removed {
-                session_id: session_id.to_owned(),
-                id: id.to_owned(),
-            });
+            .push(PendingChange::View(inbox, reservation));
         Ok(())
+    }
+
+    /// Retire an accepted queue item and its view reservation after commit.
+    pub fn remove_pending(&self, session_id: &str, id: &str) -> Result<()> {
+        if let Some(inbox) = self.pending_inboxes.owner(session_id) {
+            self.pending_changes
+                .borrow_mut()
+                .push(PendingChange::Removed(inbox, id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Retire a view reservation when its live input leaves the queue.
+    pub fn remove_pending_view(&self, session_id: &str, id: &str) {
+        if let Some(inbox) = self.pending_inboxes.owner(session_id) {
+            self.pending_changes
+                .borrow_mut()
+                .push(PendingChange::RemovedView(inbox, id.to_owned()));
+        }
     }
 }
 
@@ -386,36 +456,29 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
         &self.thread.shared
     }
 
-    /// Attach one owner to its committed pending inputs and change notifications.
+    /// Attach an empty inbox to the current owner under the writer lease.
     pub fn attach_pending(
         &self,
         session_id: &str,
         changed: Arc<tokio::sync::Notify>,
     ) -> Result<Arc<PendingInbox>> {
-        let lease = self.lease()?;
-        self.shared()
-            .pending_inboxes
-            .attach(Owner::connection(&lease), session_id, changed)
+        let _lease = self.lease()?;
+        Ok(self.shared().pending_inboxes.attach(session_id, changed))
     }
 
-    /// Get a recipient's committed inbox when its owner is attached.
+    /// Get the currently attached recipient.
     pub fn pending(&self, session_id: &str) -> Option<Arc<PendingInbox>> {
         self.shared().pending_inboxes.owner(session_id)
     }
 
-    /// Publish a committed input from a source that owns a writer lease.
-    ///
-    /// Keep the lease through publication so a later writer batch or attachment
-    /// observes the same order as the committed rows.
-    pub fn publish_pending(&self, message: PendingMessage) {
-        self.shared().pending_inboxes.publish(message);
+    /// Discard unsent input from the addressed owner generation.
+    pub fn retire_pending(&self, session_id: &str, inbox: &Arc<PendingInbox>) {
+        self.shared().pending_inboxes.retire(session_id, inbox);
     }
 
-    /// Publish a committed queue deletion while holding the source writer lease.
-    pub fn publish_pending_removed(&self, recipient_session_id: &str, id: &str) {
-        self.shared()
-            .pending_inboxes
-            .publish_removed(recipient_session_id, id);
+    /// Read live view reservations for discussion and Status cards.
+    pub fn pending_view_inputs(&self) -> Vec<(String, PendingPayload)> {
+        self.shared().pending_inboxes.view_inputs()
     }
 
     /// Run one command in the next batch and return its output after that batch commits.
@@ -464,6 +527,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
             let transaction = HistoryTransaction {
                 connection,
                 pending_changes: RefCell::new(Vec::new()),
+                pending_inboxes: &self.shared().pending_inboxes,
             };
             let changed = connection.total_changes();
             let output = match command(&transaction) {
@@ -501,7 +565,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
                 return Err(error);
             }
             publish(&output);
-            publish_pending_changes(self.shared(), transaction.pending_changes.into_inner());
+            publish_pending_changes(transaction.pending_changes.into_inner());
             if changed != connection.total_changes() {
                 self.publish_commit();
             }
@@ -738,6 +802,7 @@ fn run_batch<Owner: HistoryOwner>(
     let transaction = HistoryTransaction {
         connection,
         pending_changes: RefCell::new(Vec::new()),
+        pending_inboxes: &shared.pending_inboxes,
     };
     let mut awaiting = Vec::new();
     let mut unconfirmed_rollback: Option<(
@@ -829,7 +894,7 @@ fn run_batch<Owner: HistoryOwner>(
         return;
     }
 
-    publish_pending_changes(shared, transaction.pending_changes.into_inner());
+    publish_pending_changes(transaction.pending_changes.into_inner());
     if changed {
         shared
             .committed
@@ -840,16 +905,16 @@ fn run_batch<Owner: HistoryOwner>(
     }
 }
 
-fn publish_pending_changes<Owner: HistoryOwner>(
-    shared: &WriterShared<Owner>,
-    changes: Vec<PendingChange>,
-) {
+fn publish_pending_changes(changes: Vec<PendingChange>) {
     for change in changes {
         match change {
-            PendingChange::Enqueued(message) => shared.pending_inboxes.publish(message),
-            PendingChange::Removed { session_id, id } => {
-                shared.pending_inboxes.publish_removed(&session_id, &id);
+            PendingChange::Enqueued(owner, message) => owner.publish(message),
+            PendingChange::View(owner, message) => owner.publish_view(message),
+            PendingChange::Removed(owner, id) => {
+                owner.remove(&id);
+                owner.remove_view(&id);
             }
+            PendingChange::RemovedView(owner, id) => owner.remove_view(&id),
         }
     }
 }
@@ -971,6 +1036,44 @@ mod tests {
     fn defer_missing_owner(transaction: &HistoryTransaction<'_>) -> Result<()> {
         transaction.pragma_update(None, "defer_foreign_keys", "ON")?;
         insert_notice(transaction, "missing", "orphan")
+    }
+
+    #[test]
+    fn pending_delivery_requires_a_live_owner_and_publishes_after_commit() -> Result<()> {
+        fn prepare() -> Result<PendingMessage> {
+            PendingMessage::prepare(
+                "format".into(),
+                "session".into(),
+                &forge_exchange::input::ProviderInput::from_user_text("Format the report"),
+            )
+        }
+
+        let (_root, writer, _observer) = fixture()?;
+        assert!(
+            writer
+                .commit(|transaction| transaction.enqueue_pending(prepare()?))
+                .is_err()
+        );
+        let first = writer.attach_pending("session", Default::default())?;
+        assert!(
+            writer
+                .commit(|transaction| {
+                    transaction.enqueue_pending(prepare()?)?;
+                    defer_missing_owner(transaction)
+                })
+                .is_err()
+        );
+        assert!(first.is_empty());
+        writer.commit(|transaction| transaction.enqueue_pending(prepare()?))?;
+        assert!(first.contains("format"));
+        let replacement = writer.attach_pending("session", Default::default())?;
+        assert!(
+            writer
+                .commit(move |transaction| { transaction.ensure_pending_for(&first, prepare()?) })
+                .is_err()
+        );
+        assert!(replacement.is_empty());
+        Ok(())
     }
 
     #[test]

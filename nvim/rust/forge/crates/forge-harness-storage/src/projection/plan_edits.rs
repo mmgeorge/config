@@ -9,10 +9,12 @@ use forge_exchange::{
     turn::ToolKind,
 };
 use rusqlite::{Connection, params};
+use std::collections::HashSet;
 
-/// Check for a successful plan edit without reading the retained patch bodies.
-pub(super) fn exists() -> String {
-    format!("owner.assigning_exchange_id IS NULL AND EXISTS ({})", selection("owner.id"))
+#[derive(serde::Deserialize)]
+struct PendingEffects {
+    #[serde(default)]
+    pending_file_changes: Vec<forge_exchange::HostFileChange>,
 }
 
 /// Build an operation diff from the saved plan changes of a visible root exchange.
@@ -24,13 +26,46 @@ pub fn patch(
 ) -> Result<String> {
     let query = format!(
         "{} ORDER BY occurred_at, exchange_id, source_id, artifact_id",
-        selection("(SELECT id FROM exchange WHERE id = ?1 AND session_id = ?2
-            AND assigning_exchange_id IS NULL AND history_disposition = 0 AND retracted_at_ms IS NULL)"),
+        selection(
+            "SELECT id FROM exchange WHERE id = ?1 AND session_id = ?2
+            AND history_disposition = 0 AND retracted_at_ms IS NULL"
+        ),
     );
+    let mut child_effects = connection.prepare_cached(
+        "SELECT turn.id, turn.agent_effects_json FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+         WHERE exchange.id = ?1 AND exchange.session_id = ?2
+           AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL
+           AND turn.agent_id IS NOT NULL AND turn.agent_effects_json IS NOT NULL
+         ORDER BY turn.started_at_ms, turn.id",
+    )?;
+    let mut effect_rows = child_effects.query(params![exchange_id, session_id])?;
+    let mut correlated = HashSet::new();
+    let mut child_patch = String::new();
+    while let Some(row) = effect_rows.next()? {
+        let turn_id = row.get::<_, i64>(0)?;
+        let (_, changes): (
+            Vec<forge_exchange::approval::PermissionApprovalEvent>,
+            Vec<forge_exchange::HostFileChange>,
+        ) = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        for effect in changes {
+            if let Some(operation) = ProviderDiffBuilder::build_authoring_changes(&effect.changes) {
+                if let Some(item) = effect.native_item_id {
+                    correlated.insert((turn_id, item.to_string()));
+                }
+                child_patch.push_str(&operation);
+            }
+        }
+    }
     let mut statement = connection.prepare_cached(&query)?;
     let mut rows = statement.query(params![exchange_id, session_id])?;
     let mut patch = String::new();
     while let Some(row) = rows.next()? {
+        if let Some(turn_id) = row.get::<_, Option<i64>>("child_turn_id")?
+            && let Some(item_id) = row.get::<_, Option<String>>("item_id")?
+            && correlated.contains(&(turn_id, item_id))
+        {
+            continue;
+        }
         let changes = match row.get::<_, Option<ArtifactId>>("artifact_id")? {
             Some(artifact) => host_effect::read_saved(connection, objects, artifact)?,
             None => crate::tool::changes::saved(
@@ -43,22 +78,36 @@ pub fn patch(
             patch.push_str(&operation);
         }
     }
+    patch.push_str(&child_patch);
+    let mut pending = connection.prepare_cached(
+        "SELECT agent.ancillary_json FROM agent JOIN exchange ON exchange.id = agent.exchange_id
+         WHERE exchange.id = ?1 AND exchange.session_id = ?2
+           AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL
+           AND agent.ancillary_json IS NOT NULL
+         ORDER BY agent.started_at_ms, agent.id",
+    )?;
+    let mut rows = pending.query(params![exchange_id, session_id])?;
+    while let Some(row) = rows.next()? {
+        let effects: PendingEffects = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        for effect in effects.pending_file_changes {
+            if let Some(operation) = ProviderDiffBuilder::build_authoring_changes(&effect.changes) {
+                patch.push_str(&operation);
+            }
+        }
+    }
     Ok(patch)
 }
 
 fn selection(root: &str) -> String {
-    // The same metadata predicates drive heading discovery and expansion. Native items
-    // correlated with a committed host write contribute through the host artifact alone.
+    // Correlated native items contribute through the committed host artifact alone.
     format!(
-        "WITH RECURSIVE descendants(id) AS (
-             SELECT {root}
-             UNION ALL
-             SELECT child.id FROM descendants JOIN exchange AS child ON child.assigning_exchange_id = descendants.id
-             WHERE child.history_disposition = 0 AND child.retracted_at_ms IS NULL
-         )
+        "WITH owners(id) AS ({root})
          SELECT tool.session_id, tool.exchange_id, tool.id AS source_id, NULL AS artifact_id,
+                CASE WHEN turn.agent_id IS NOT NULL THEN tool.turn_id END AS child_turn_id,
+                tool.item_id AS item_id,
                 coalesce(tool.completed_at_ms, tool.display_at_ms) AS occurred_at
-         FROM descendants JOIN tool_call AS tool ON tool.exchange_id = descendants.id
+         FROM owners JOIN tool_call AS tool ON tool.exchange_id = owners.id
+         JOIN turn ON turn.id = tool.turn_id AND turn.exchange_id = tool.exchange_id
          WHERE tool.kind = {file_change} AND tool.outcome = {succeeded} AND tool.file_changed_count > 0
            AND instr(tool.file_paths_json, '{marker}') > 0
            AND NOT EXISTS (
@@ -69,13 +118,14 @@ fn selection(root: &str) -> String {
                  AND instr(json_extract(effect.details, '$.paths'), '{marker}') > 0
            )
          UNION ALL
-         SELECT notice.session_id, notice.exchange_id, notice.id, effect.artifact_id, notice.display_at_ms
-         FROM descendants JOIN artifact_reference AS effect
-           ON effect.owner_kind = 'exchange' AND effect.owner_id = CAST(descendants.id AS TEXT)
+         SELECT notice.session_id, notice.exchange_id, notice.id, effect.artifact_id, NULL, NULL, notice.display_at_ms
+         FROM owners JOIN artifact_reference AS effect
+           ON effect.owner_kind = 'exchange' AND effect.owner_id = CAST(owners.id AS TEXT)
           AND effect.role = 'host_file_change'
          JOIN notice ON notice.exchange_id = effect.host_exchange_id AND notice.turn_id = effect.host_turn_id
                     AND notice.artifact_id = effect.artifact_id AND notice.kind = 16 AND notice.retired_at_ms IS NULL
          WHERE instr(json_extract(effect.details, '$.paths'), '{marker}') > 0
+           AND effect.host_turn_id IN (SELECT id FROM turn WHERE exchange_id = notice.exchange_id AND agent_id IS NULL)
          GROUP BY notice.id",
         marker = authoring_marker(),
         file_change = ToolKind::FileChange.storage_code(),

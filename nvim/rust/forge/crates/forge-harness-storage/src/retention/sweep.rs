@@ -69,7 +69,6 @@ pub fn sweep<Cleanup: FnOnce() -> Result<()>>(
     // A retained parent shell keeps its identity and cannot accept new work.
     let deleting = serde_json::to_string(&eligible)?;
     for statement in [
-        "DELETE FROM pending_messages WHERE recipient_session_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM question_operation WHERE session_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM command_receipt WHERE session_id IN (SELECT value FROM json_each(?1))",
     ] {

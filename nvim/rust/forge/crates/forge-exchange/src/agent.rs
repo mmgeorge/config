@@ -40,6 +40,27 @@ impl AgentTotals {
     /// Empty input leaves all fields absent. A field remains absent when any selected exchange
     /// lacks that measurement or when summing it overflows.
     pub fn from_exchanges<'a>(exchanges: impl IntoIterator<Item = &'a crate::Exchange>) -> Self {
+        Self::measure_exchanges(exchanges).0
+    }
+
+    /// Measure exchanges and retain their distinct reported paths for incremental attribution.
+    pub fn measure_exchanges<'a>(
+        exchanges: impl IntoIterator<Item = &'a crate::Exchange>,
+    ) -> (Self, crate::change::ProviderChangeIndex) {
+        Self::measure(exchanges, true)
+    }
+
+    /// Measure exchange lifecycle and usage without revisiting their reported file operations.
+    pub fn measure_without_paths<'a>(
+        exchanges: impl IntoIterator<Item = &'a crate::Exchange>,
+    ) -> Self {
+        Self::measure(exchanges, false).0
+    }
+
+    fn measure<'a>(
+        exchanges: impl IntoIterator<Item = &'a crate::Exchange>,
+        include_paths: bool,
+    ) -> (Self, crate::change::ProviderChangeIndex) {
         let mut totals = Self::default();
         let mut any_exchange = false;
         let mut completed_count = 0_u64;
@@ -106,11 +127,13 @@ impl AgentTotals {
             token_cached_input_count.add(usage.cached_input);
             token_output_count.add(usage.output);
 
-            changes.record(exchange);
+            if include_paths {
+                changes.record(exchange);
+            }
         }
 
         if !any_exchange {
-            return totals;
+            return (totals, changes);
         }
 
         totals.agent_completed_count = Some(completed_count);
@@ -130,10 +153,13 @@ impl AgentTotals {
         totals.agent_token_input_count = token_input_count.finish();
         totals.agent_token_cached_input_count = token_cached_input_count.finish();
         totals.agent_token_output_count = token_output_count.finish();
-        totals.agent_file_changed_count =
-            u64::try_from(crate::change::workspace_paths(changes.paths().iter().cloned()).count())
-                .ok();
-        totals
+        if include_paths {
+            totals.agent_file_changed_count = u64::try_from(
+                crate::change::workspace_paths(changes.paths().iter().cloned()).count(),
+            )
+            .ok();
+        }
+        (totals, changes)
     }
 }
 

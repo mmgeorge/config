@@ -37,15 +37,6 @@ pub struct HistoryConnection {
 }
 
 impl HistoryConnection {
-    /// Validate writable history and retain the runtime lease without keeping SQLite open.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "admit the state version before runtime startup"
-    )]
-    pub fn runtime_lease(root: &Path) -> Result<super::state::StateLease, DatabaseError> {
-        Ok(Self::open(root)?._lease)
-    }
-
     /// Open only this executable's history version, leaving older hosts undisturbed.
     pub fn open(root: &Path) -> Result<Self, DatabaseError> {
         Self::open_attaching(root, super::preferences::attach)
@@ -70,55 +61,9 @@ impl HistoryConnection {
         let _bootstrap = super::state::bootstrap_lock(&directory, "harness")
             .map_err(DatabaseError::Initialization)?;
         let mut connection = connection_open(&path, OpenFlags::default())?;
-        if super::schema::migration_required(&connection).map_err(DatabaseError::Initialization)? {
-            drop(connection);
-            drop(_bootstrap);
-            drop(lease);
-            return Self::open_after_migration(root, attach);
-        }
         super::schema::initialize_current(&mut connection)
             .map_err(DatabaseError::Initialization)?;
         attach(&connection, root).map_err(DatabaseError::Initialization)?;
-        Ok(Self {
-            connection,
-            _lease: lease,
-        })
-    }
-
-    fn open_after_migration(
-        root: &Path,
-        attach: fn(&Connection, &Path) -> crate::Result<()>,
-    ) -> Result<Self, DatabaseError> {
-        let mut migration = super::state::IdleVersion::try_open(root, super::state::VERSION)
-            .map_err(DatabaseError::Initialization)?
-            .ok_or_else(|| {
-                DatabaseError::Initialization(crate::StorageError::InvalidState(
-                    "Cannot migrate Forge history while another host uses this state version"
-                        .into(),
-                ))
-            })?;
-        if !migration
-            .hold_admission()
-            .map_err(DatabaseError::Initialization)?
-        {
-            return Err(DatabaseError::Initialization(
-                crate::StorageError::InvalidState(
-                    "Cannot migrate Forge history while another host is opening this state version"
-                        .into(),
-                ),
-            ));
-        }
-        let directory = migration.directory().to_owned();
-        let _bootstrap = super::state::bootstrap_lock(&directory, "harness")
-            .map_err(DatabaseError::Initialization)?;
-        let mut connection = connection_open(&super::state::database(root), OpenFlags::default())?;
-        super::schema::migrate_current(&mut connection).map_err(DatabaseError::Initialization)?;
-        super::schema::initialize_current(&mut connection)
-            .map_err(DatabaseError::Initialization)?;
-        attach(&connection, root).map_err(DatabaseError::Initialization)?;
-        let lease = migration
-            .into_state_lease()
-            .map_err(DatabaseError::Initialization)?;
         Ok(Self {
             connection,
             _lease: lease,
@@ -223,7 +168,10 @@ pub fn retry_while_busy<Value, E: std::error::Error + 'static>(
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Apply one contention and durability policy to every history handle.
-pub(crate) fn connection_open(path: &Path, flags: OpenFlags) -> Result<Connection, rusqlite::Error> {
+pub(crate) fn connection_open(
+    path: &Path,
+    flags: OpenFlags,
+) -> Result<Connection, rusqlite::Error> {
     #[expect(
         clippy::disallowed_methods,
         reason = "this is the one place a history connection is opened"

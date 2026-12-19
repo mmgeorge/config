@@ -48,15 +48,25 @@ impl MockProvider {
         request: SessionRequest,
     ) -> Result<OpenedSession, ProviderError> {
         let _admission = self.admission.lock().await;
-        operation.admit(ProviderOperation::ThreadOpen)?;
+        let binding = BindingId::new(uuid::Uuid::new_v4().to_string()).expect("UUID is nonempty");
+        self.validate_open(&operation, &request, ProviderOperation::ThreadOpen)
+            .await?;
+        self.install_session(operation, request, binding, ProviderOperation::ThreadOpen)
+            .await
+    }
+
+    pub(super) async fn validate_open(
+        &self,
+        operation: &MockOperation,
+        request: &SessionRequest,
+        kind: ProviderOperation,
+    ) -> Result<(), ProviderError> {
+        operation.admit(kind)?;
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err(failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
-            ));
+            return Err(failure(kind, ProviderFailureKind::BindingClosed));
         }
         validate_model_selection(&request.configuration.model)?;
         let isolated = matches!(request.history, SessionHistory::Temporary);
@@ -66,19 +76,22 @@ impl MockProvider {
                 || !request.configuration.resources.skills.is_empty()
                 || !request.configuration.resources.mcp.is_empty())
         {
-            return Err(failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Policy,
-            ));
+            return Err(failure(kind, ProviderFailureKind::Policy));
         }
         if self.owners.lock().await.contains_key(&request.thread_id) {
-            return Err(failure(
-                ProviderOperation::ThreadOpen,
-                ProviderFailureKind::ResourceConflict,
-            ));
+            return Err(failure(kind, ProviderFailureKind::ResourceConflict));
         }
-        let binding_id =
-            BindingId::new(uuid::Uuid::new_v4().to_string()).expect("UUID is nonempty");
+        Ok(())
+    }
+
+    pub(super) async fn install_session(
+        &self,
+        operation: MockOperation,
+        request: SessionRequest,
+        binding_id: BindingId,
+        kind: ProviderOperation,
+    ) -> Result<OpenedSession, ProviderError> {
+        let isolated = matches!(request.history, SessionHistory::Temporary);
         let provider_session_id = request.history.resume_id().cloned().or_else(|| {
             Some(
                 uuid::Uuid::new_v4()
@@ -128,7 +141,7 @@ impl MockProvider {
         });
         let mut bindings = self.bindings.lock().await;
         let mut owners = self.owners.lock().await;
-        operation.dispatch(ProviderOperation::ThreadOpen)?;
+        operation.dispatch(kind)?;
         let identity_writer = session.sink.activity_writer();
         bindings.insert(binding_id.clone(), session);
         owners.insert(request.thread_id, binding_id);
@@ -142,7 +155,7 @@ impl MockProvider {
                 })
                 .await?;
         }
-        operation.finish(ProviderOperation::ThreadOpen)?;
+        operation.finish(kind)?;
         Ok(OpenedSession {
             binding,
             capabilities: mock_capabilities(),

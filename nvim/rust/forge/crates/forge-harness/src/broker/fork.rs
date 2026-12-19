@@ -1,18 +1,13 @@
 use super::{HarnessBroker, resolve_fork_name};
 use crate::provider::{
-    PromptMode, ProviderCapability, ProviderForkRequest, ProviderForkResult, ProviderInput,
-    ProviderRequest, ProviderTimingRecord,
+    PromptMode, ProviderCapability, ProviderForkRequest, ProviderInput, ProviderRequest,
 };
-use crate::session::{
-    ForkCreation, HarnessSession, ProviderForkPoint, ProviderForkState, SessionPurpose,
-    SessionStore,
-};
+use crate::session::{ForkCreation, HarnessSession, SessionPurpose, SessionStore};
 
 use crate::error::{Context, Result};
 use crate::protocol::session::ForkSession;
-use forge_protocol::message::SessionEvent;
+use forge_harness_storage::fork::{NativeBoundary, ResidentCheckpoint};
 
-use std::time::Instant;
 use uuid::Uuid;
 
 /// Identify the conversation or inline discussion that owns the fork.
@@ -29,27 +24,22 @@ pub(crate) enum ForkTarget {
     },
 }
 
-/// Represents a durable child session plus the provider work that materializes its native fork.
-pub struct ForkPreparation {
+/// Hold the validated target metadata while its native history is copied.
+pub(crate) struct ForkPreparation {
     pub child: HarnessSession,
-    /// The first native attempt. Absent when the source holds no native history to copy, in which
-    /// case the child is already `Ready` and opens a fresh provider conversation.
+    pub storage: crate::storage::PreparedSessionFork,
+    pub creation: ForkCreation,
     pub provider_request: Option<ProviderForkRequest>,
-    pub timing: Vec<ProviderTimingRecord>,
-    pub total_duration_ms: f64,
 }
 
-/// Build one native fork attempt for a durable child.
-///
-/// The child is a copy of its source, so its model, access, and approval configure the target, and
-/// a retry uses the settings the child holds at that time. `checkpoint_id` selects an immutable
-/// history position; without it the provider copies the source's live conversation.
+/// Build a checkpoint copy against the immediate source conversation.
 fn provider_fork_request(
     source_session_id: &str,
     child: &HarnessSession,
-    point: &ProviderForkPoint,
-    checkpoint_id: Option<String>,
+    point: &NativeBoundary,
 ) -> Result<ProviderForkRequest> {
+    let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
+    context.check_shell = child.shell;
     Ok(ProviderForkRequest {
         source: ProviderRequest {
             dispatch: forge_provider_api::submission::DispatchTracker::default(),
@@ -64,19 +54,15 @@ fn provider_fork_request(
             service_tier: child.service_tier,
             access: child.access.clone(),
             approval_mode: child.approval_mode,
-            provider_session_id: point
-                .provider_session_id
-                .clone()
-                .map(TryInto::try_into)
-                .transpose()?,
+            provider_session_id: Some(point.provider_session_id.clone().try_into()?),
             submission: None,
             pending_inputs: Default::default(),
             pending_message_ids: Vec::new(),
             recovered_input: Default::default(),
-            control_context: None,
+            control_context: Some(context),
         },
         target: crate::provider::ThreadOwner::root(&child.id),
-        checkpoint_id,
+        checkpoint_id: Some(point.checkpoint_id.clone()),
         attempt_id: Uuid::new_v4().to_string(),
     })
 }
@@ -98,9 +84,7 @@ impl HarnessBroker {
         }
     }
 
-    /// Admit a fork from committed source metadata and indexed boundaries.
-    ///
-    /// A fork of an unused native copy requires the caller's idle reservation.
+    /// Select a completed native boundary without creating the target session.
     pub(crate) fn prepare_event_fork(
         store: &mut crate::storage::SqliteStore,
         configured_provider: &str,
@@ -108,13 +92,18 @@ impl HarnessBroker {
         default_source: &str,
         params: &ForkSession,
         target: ForkTarget,
-        source_execution: Option<&crate::command::ExecutionAdmission>,
-    ) -> Result<(ForkPreparation, Option<crate::command::ExecutionPermit>)> {
-        let started = Instant::now();
+        resident: Option<(HarnessSession, Option<ResidentCheckpoint>)>,
+    ) -> Result<ForkPreparation> {
         let source_id = params.session_id.as_deref().unwrap_or(default_source);
-        let source = store
-            .load_session(source_id)?
-            .context("source session not found")?;
+        let (source, checkpoint) = match resident {
+            Some((source, checkpoint)) if source.id == source_id => (source, checkpoint),
+            _ => (
+                store
+                    .load_session(source_id)?
+                    .context("source session not found")?,
+                None,
+            ),
+        };
         let native_fork =
             source.native_fork || (source.id == default_source && capability.native_fork);
         crate::error::ensure!(
@@ -150,11 +139,25 @@ impl HarnessBroker {
                 },
             ),
         };
-        let names = store.event_fork_names(&source.workspace)?;
+        let names = if params
+            .name
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+        {
+            Default::default()
+        } else {
+            store.event_fork_names(&source.workspace)?
+        };
         let mut child = source.clone();
         child.id = target_id.to_string();
         child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
         child.purpose = purpose;
+        if params.aside && child.aside.is_none() {
+            child.aside = Some(crate::session::AsideOrigin {
+                session_id: source.id.clone(),
+                session_name: source.name.clone(),
+            });
+        }
         child.name = resolve_fork_name(params.name.as_deref(), &source.name, &names);
         if purpose == SessionPurpose::InlineDiscussion {
             child.access.write_access = crate::session::WriteScope::Off;
@@ -168,16 +171,14 @@ impl HarnessBroker {
         child.context_usage = None;
         child.provider_session_id = None;
         child.provider_checkpoint_id = None;
-        child.provider_fork_state = ProviderForkState::Ready;
         child.created_at_ms = crate::provider::retry::now_ms();
         child.updated_at_ms = child.created_at_ms;
         child.lease_owner = None;
 
-        let mut idle_reservation = None;
-        let child = store.event_session_fork(
+        let storage = store.prepare_session_fork(
             &source.id,
             &child,
-            creation,
+            &creation,
             selected_turn.map(|(exchange, turn)| {
                 (
                     exchange,
@@ -185,255 +186,43 @@ impl HarnessBroker {
                     capability.conversation_rewind_stops_at_compaction,
                 )
             }),
-            || {
-                // The source has completed no turn of its own, so its inherited history has no
-                // checkpoint and only its idle live conversation can be copied.
-                let busy = || {
-                    crate::error::HarnessError::Rejected("cannot fork until this chat completes its first turn; wait for it to finish".to_string())
-                };
-                let execution = source_execution.ok_or_else(busy)?;
-                idle_reservation = Some(execution.try_acquire().map_err(|_| busy())?);
-                Ok(())
-            },
+            checkpoint.as_ref().filter(|checkpoint| {
+                !capability.conversation_rewind_stops_at_compaction
+                    && purpose == SessionPurpose::Conversation
+                    && selected_turn.is_none_or(|(exchange, turn)| {
+                        exchange == checkpoint.exchange_id.to_string()
+                            && turn == checkpoint.turn_id.to_string()
+                    })
+            }),
         )?;
-        let provider_request = match &child.provider_fork_state {
-            ProviderForkState::Preparing {
-                source_session_id,
-                point,
-            } => Some(provider_fork_request(
-                source_session_id,
-                &child,
-                point,
-                point.checkpoint_id.clone(),
-            )?),
-            _ => None,
-        };
-        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        Ok((
-            ForkPreparation {
-                child,
-                provider_request,
-                timing: vec![ProviderTimingRecord {
-                    phase: "broker.persist_child".into(),
-                    duration_ms: elapsed,
-                }],
-                total_duration_ms: elapsed,
-            },
-            idle_reservation,
-        ))
+        let provider_request = storage
+            .native()
+            .map(|point| provider_fork_request(&source.id, &child, point))
+            .transpose()?;
+        Ok(ForkPreparation {
+            child,
+            storage,
+            creation,
+            provider_request,
+        })
     }
 
-    /// Pin a committed finish for the exact turn this controller awaits.
-    pub(crate) fn advance_event_fork(
-        &mut self,
-        source: &str,
-        turn: &str,
-    ) -> Result<ProviderForkState> {
-        crate::error::ensure!(
-            matches!(&self.session.provider_fork_state, ProviderForkState::WaitingForTurn {
-                source_session_id, turn_id: selected_turn,
-            } if source_session_id == source && selected_turn == turn),
-            "child no longer awaits source turn {turn}",
-        );
-        let committed = self.store.event_session_advance_fork(
-            &self.session.id,
-            &self.client_id,
-            self.clock.now_ms(),
-            self.capability.conversation_rewind_stops_at_compaction,
-        )?;
-        Ok(committed.provider_fork_state)
-    }
-    /// Return the provider preparation state that gates child-session provider work.
-    pub fn provider_fork_state(&self) -> ProviderForkState {
-        self.session.provider_fork_state.clone()
-    }
-
-    /// Install the committed native boundary for the exact source turn this child awaits.
-    ///
-    /// The caller advances the durable row first. The returned native request uses its immutable
-    /// checkpoint. An unavailable boundary updates the snapshot and produces no provider work.
-    pub(crate) fn install_committed_fork_boundary(
-        &mut self,
-        source_session: &str,
-        turn: &str,
-        state: ProviderForkState,
-    ) -> Result<Option<ProviderForkRequest>> {
-        crate::error::ensure!(
-            matches!(
-                &self.session.provider_fork_state,
-                ProviderForkState::WaitingForTurn { source_session_id, turn_id }
-                    if source_session_id == source_session && turn_id == turn
-            ),
-            "child session no longer awaits source turn {turn}"
-        );
-        let request = match &state {
-            ProviderForkState::Preparing {
-                source_session_id,
-                point,
-            } if source_session_id == source_session => {
-                let checkpoint = point
-                    .checkpoint_id
-                    .clone()
-                    .context("settled fork has no checkpoint")?;
-                Some(provider_fork_request(
-                    source_session,
-                    &self.session,
-                    point,
-                    Some(checkpoint),
-                )?)
-            }
-            ProviderForkState::BoundaryUnavailable {
-                source_session_id,
-                turn_id,
-                ..
-            } if source_session_id == source_session && turn_id == turn => None,
-            _ => crate::error::bail!("durable fork boundary disagrees with source turn {turn}"),
-        };
-        self.session.provider_fork_state = state;
-        Ok(request)
-    }
-
-    /// Reopen a failed provider fork and build its next native attempt.
-    ///
-    /// The attempt reads the recorded checkpoint when the fork point has one, because the source
-    /// conversation may have advanced since the child captured its inherited history. Returns
-    /// `None` when the fork is already ready.
-    pub fn retry_provider_fork(&mut self) -> Result<Option<ProviderForkRequest>> {
-        let (source_session_id, point) = match self.session.provider_fork_state.clone() {
-            ProviderForkState::Ready => return Ok(None),
-            ProviderForkState::WaitingForTurn { turn_id, .. } => {
-                crate::error::bail!("fork is waiting for source turn {turn_id}")
-            }
-            ProviderForkState::BoundaryUnavailable { message, .. } => {
-                crate::error::bail!("{message}")
-            }
-            ProviderForkState::Preparing { .. } => {
-                crate::error::bail!("provider fork preparation is already running")
-            }
-            ProviderForkState::Failed {
-                source_session_id,
-                point,
-                ..
-            } => (source_session_id, point),
-        };
-        crate::error::ensure!(
-            point.checkpoint_id.is_some(),
-            "inherited native fork boundary is unavailable for retry"
-        );
-        let request = provider_fork_request(
-            &source_session_id,
-            &self.session,
-            &point,
-            point.checkpoint_id.clone(),
-        )?;
-        {
-            // The durable failed point already retains the authority for this attempt.
-            self.session.provider_fork_state = ProviderForkState::Preparing {
-                source_session_id,
-                point,
-            };
-            Ok(Some(request))
-        }
-    }
-
-    /// Build the checkpoint attempt that follows a live-conversation attempt the provider rejected
-    /// because the source started executing.
-    ///
-    /// Returns `None` when the pending fork point recorded no checkpoint.
-    pub fn provider_fork_checkpoint_request(&self) -> Result<Option<ProviderForkRequest>> {
-        let ProviderForkState::Preparing {
-            source_session_id,
-            point,
-        } = &self.session.provider_fork_state
-        else {
-            crate::error::bail!("session does not have a pending provider fork")
-        };
-        let Some(checkpoint_id) = point.checkpoint_id.clone() else {
-            return Ok(None);
-        };
-        provider_fork_request(source_session_id, &self.session, point, Some(checkpoint_id))
-            .map(Some)
-    }
-
-    /// Redraw the status after the provider fork state changed outside an exchange.
-    ///
-    /// A retry that reopens a failed fork and the outcome that ends any attempt change only the
-    /// session record, so nothing else refreshes the status document: the row that names the
-    /// preparation would never appear for a retry, nor leave after a failed attempt.
-    pub fn provider_fork_status_events(&mut self) -> Result<Vec<SessionEvent>> {
-        let patch = self.reconcile_timeline()?;
-        let mut events = Vec::new();
-        if !patch.is_empty() {
-            events.push(self.event(
-                forge_protocol::contract::SessionEventName::DocumentChanged,
-                patch.notification(),
-            )?);
-        }
-        if matches!(
-            self.session.provider_fork_state,
-            ProviderForkState::Preparing { .. }
-        ) {
-            let inherited = self
-                .presentation
-                .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
-                .refresh_fork_history(&self.store)?;
-            if !inherited.is_empty() {
-                events.push(self.event(
-                    forge_protocol::contract::SessionEventName::DocumentChanged,
-                    inherited.notification(),
-                )?);
-            }
-        }
-        Ok(events)
-    }
-
-    /// Commit provider preparation into the durable child before queued work enters the provider.
-    pub fn complete_provider_fork(
-        &mut self,
-        result: std::result::Result<ProviderForkResult, String>,
-    ) -> Result<SessionEvent> {
-        let ProviderForkState::Preparing { point, .. } = self.session.provider_fork_state.clone()
-        else {
-            crate::error::bail!("session does not have a pending provider fork")
-        };
-        {
-            let timing = result
+    /// Reuse the resident owner's session choices while its current admission is coherent.
+    pub(crate) fn resident_fork_source(
+        &self,
+    ) -> Option<(HarnessSession, Option<ResidentCheckpoint>)> {
+        (!self.is_provisional() && self.session.provider_session_id.is_some()).then(|| {
+            let checkpoint = self
+                .resident_fork_checkpoint
                 .as_ref()
-                .ok()
-                .map(|result| result.timing.clone())
-                .unwrap_or_default();
-            let outcome = match &result {
-                Ok(result) => Ok(result.provider_session_id.as_str()),
-                Err(message) => Err(message.clone()),
-            };
-            let committed = self.store.event_session_settle_fork(
-                &self.session.id,
-                &self.client_id,
-                &point,
-                outcome,
-                self.clock.now_ms(),
-            )?;
-            self.session.provider_session_id = committed.provider_session_id;
-            self.session.provider_fork_state = committed.provider_fork_state;
-            self.session.updated_at_ms = committed.updated_at_ms;
-            #[derive(serde::Serialize)]
-            struct ForkSettlement {
-                snapshot: super::BrokerSnapshot,
-                timing: Vec<ProviderTimingRecord>,
-            }
-            Ok(SessionEvent::new(
-                self.session.id.clone(),
-                if result.is_ok() {
-                    forge_protocol::contract::SessionEventName::SessionForkReady
-                } else {
-                    forge_protocol::contract::SessionEventName::SessionForkFailed
-                },
-                ForkSettlement {
-                    snapshot: self.snapshot()?,
-                    timing,
-                },
-            )?)
-        }
+                .filter(|checkpoint| {
+                    self.session.provider_session_id.as_deref()
+                        == Some(checkpoint.native.provider_session_id.as_str())
+                        && self.session.provider_checkpoint_id.as_deref()
+                            == Some(checkpoint.native.checkpoint_id.as_str())
+                })
+                .cloned();
+            (self.session.clone(), checkpoint)
+        })
     }
 }

@@ -122,7 +122,7 @@ impl ExchangeLocation {
                 exchange.get(position)?
             }
             (TimelineEntry::ObservedAgent { agent, .. }, ExchangeSlot::Observed(position)) => {
-                agent.exchanges().get(position)?
+                agent.exchanges().get(position)?.as_ref()
             }
             _ => return None,
         };
@@ -223,19 +223,33 @@ impl TimelineEntry {
         };
         let parent = record.parent_scope().owner();
         match self {
-            Self::Exchange { exchange, agent_by_id, .. } => {
+            Self::Exchange {
+                exchange,
+                agent_by_id,
+                ..
+            } => {
                 if exchange.id != record.parent_scope().exchange_id.as_str()
                     || exchange.session_id != parent.session_id().as_str()
                 {
                     return false;
                 }
-                if parent.is_root() && record.parent_agent_id().is_none_or(|id| id == parent.agent_id()) {
-                    let entry = agent_by_id.entry(record.storage_id()).or_insert_with(make_entry);
+                if parent.is_root()
+                    && record
+                        .parent_agent_id()
+                        .is_none_or(|id| id == parent.agent_id())
+                {
+                    let entry = agent_by_id
+                        .entry(record.storage_id())
+                        .or_insert_with(make_entry);
                     return entry.attach_observed(record);
                 }
-                agent_by_id.values_mut().any(|entry| entry.attach_observed(record))
+                agent_by_id
+                    .values_mut()
+                    .any(|entry| entry.attach_observed(record))
             }
-            Self::ObservedAgent { agent, children, .. } => {
+            Self::ObservedAgent {
+                agent, children, ..
+            } => {
                 if agent.key() == record.key() {
                     **agent = record.clone();
                     return true;
@@ -243,7 +257,10 @@ impl TimelineEntry {
                 if agent.key().binding_id() != record.key().binding_id() {
                     return false;
                 }
-                if children.iter_mut().any(|entry| entry.attach_observed(record)) {
+                if children
+                    .iter_mut()
+                    .any(|entry| entry.attach_observed(record))
+                {
                     return true;
                 }
                 if record.parent_agent_id().map_or_else(
@@ -260,15 +277,30 @@ impl TimelineEntry {
     }
 
     /// Locate a child only inside the exchange that originally delegated its work.
-    pub(crate) fn observed_child(&self, key: &str, exchange: &str) -> Option<&crate::agent::ObservedAgent> {
+    pub(crate) fn observed_child(
+        &self,
+        key: &str,
+        exchange: &str,
+    ) -> Option<&crate::agent::ObservedAgent> {
         match self {
-            Self::Exchange { exchange: root, agent_by_id, .. } if root.id == exchange =>
-                agent_by_id.values().find_map(|entry| entry.observed_child(key, exchange)),
-            Self::ObservedAgent { agent, children, .. } => {
-                if agent.notice_key() == key && agent.parent_scope().exchange_id.as_str() == exchange {
+            Self::Exchange {
+                exchange: root,
+                agent_by_id,
+                ..
+            } if root.id == exchange => agent_by_id
+                .values()
+                .find_map(|entry| entry.observed_child(key, exchange)),
+            Self::ObservedAgent {
+                agent, children, ..
+            } => {
+                if agent.history_key() == key
+                    && agent.parent_scope().exchange_id.as_str() == exchange
+                {
                     Some(agent)
                 } else {
-                    children.iter().find_map(|entry| entry.observed_child(key, exchange))
+                    children
+                        .iter()
+                        .find_map(|entry| entry.observed_child(key, exchange))
                 }
             }
             _ => None,
@@ -283,7 +315,9 @@ impl TimelineEntry {
                     child.collect_observed(result);
                 }
             }
-            Self::ObservedAgent { agent, children, .. } => {
+            Self::ObservedAgent {
+                agent, children, ..
+            } => {
                 result.push((**agent).clone());
                 for child in children {
                     child.collect_observed(result);

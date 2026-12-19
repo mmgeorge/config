@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, path::Path};
 
 const NAME_MESSAGE_CHARACTERS: usize = 1024;
 
-/// A continued chat's source, read from its session and fork rows.
+/// A continued chat's source, read from its session row.
 pub struct ContinuationSource {
     /// Session the chat continues.
     pub source_session_id: String,
@@ -47,35 +47,24 @@ type QuestionRow = (
     Option<String>,
 );
 type NoticeRow = (i64, i64, Option<String>, Option<String>, Option<ArtifactId>);
-type ChildRow = (
-    i64,
-    i64,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<String>,
-);
+type ChildRow = (String, String, String, i64, Option<i64>, Option<String>);
 
 /// Read the source of a fork whose provider differs from its parent's.
 ///
 /// Only a continuation has a different provider from its parent: native forks copy the provider
-/// and aside or inline children always share it. A continuation has no native history to copy, so
-/// its fork row carries no provider session, checkpoint, or error.
+/// and aside or inline children always share it. A continuation starts new native history.
 pub fn continuation_source(
     connection: &Connection,
     session_id: &str,
 ) -> Result<Option<ContinuationSource>> {
     let row: Option<(String, String, String, Option<i64>, i64)> = connection
         .prepare_cached(
-            "SELECT parent.id, parent.name, parent.provider, fork.source_turn_id,
+            "SELECT parent.id, parent.name, parent.provider, child.source_turn_id,
                     child.created_at_ms
              FROM session AS child
-             JOIN fork ON fork.session_id = child.id
              JOIN session AS parent ON parent.id = child.parent_id
              WHERE child.id = ?1 AND child.deleted = 0
-               AND child.provider <> parent.provider
-               AND fork.provider_session_id IS NULL
-               AND fork.provider_checkpoint_id IS NULL AND fork.error IS NULL",
+               AND child.provider <> parent.provider",
         )?
         .query_row(params![session_id], |row| {
             Ok((
@@ -117,14 +106,16 @@ fn source_model(
             .prepare_cached(
                 "WITH boundary AS (
                      SELECT exchange.opened_at_ms, exchange.id AS exchange_id,
-                            turn.requested_at_ms, turn.id AS turn_id
+                            turn.requested_at_ms, turn.id AS turn_id, exchange.session_id AS owner
                      FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-                     WHERE turn.id = ?2 AND exchange.session_id = ?1
+                     JOIN session AS origin ON origin.id = exchange.session_id
+                     JOIN session AS source ON source.id = ?1 AND source.provider = origin.provider
+                     WHERE turn.id = ?2 AND turn.agent_id IS NULL
                  )
                  SELECT turn.model_id
                  FROM turn JOIN exchange ON exchange.id = turn.exchange_id
                  JOIN boundary
-                 WHERE exchange.session_id = ?1 AND turn.model_id IS NOT NULL
+                 WHERE exchange.session_id = boundary.owner AND turn.agent_id IS NULL AND turn.model_id IS NOT NULL
                    AND (exchange.history_disposition = 0 OR exchange.rolled_back_at_ms > ?3)
                    AND exchange.retracted_at_ms IS NULL
                    AND (
@@ -161,7 +152,7 @@ pub fn has_started_turn(connection: &Connection, session_id: &str) -> Result<boo
         "SELECT EXISTS (
              SELECT 1 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
              WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
-               AND exchange.retracted_at_ms IS NULL AND turn.started_at_ms IS NOT NULL
+               AND exchange.retracted_at_ms IS NULL AND turn.started_at_ms IS NOT NULL AND turn.agent_id IS NULL
          )",
         [session_id],
         |row| row.get(0),
@@ -177,7 +168,7 @@ pub fn has_started_turn(connection: &Connection, session_id: &str) -> Result<boo
 /// [`HandoffEntry::Unclassified`], and unfinished or interrupted commentary is skipped. Steers
 /// come from `steer` joined to `prompt`. Questions come from `question` and `question_option` or
 /// `question_message`. Plan review decisions come from `notice` rows. Child spawns and results come
-/// from child exchanges whose `assigning_exchange_id` names this exchange. Check results come from
+/// from the native agents and completed child responses on this exchange. Check results come from
 /// `check` rows. Changed files come from succeeded file-change `tool_call` rows, file notices, and
 /// host file-change artifacts, excluding planning paths.
 pub fn read_exchange(
@@ -274,48 +265,44 @@ pub fn read_exchange(
 
     let children: Vec<ChildRow> = connection
         .prepare_cached(
-            "SELECT child.id, child.opened_at_ms, child.opening_text,
-                        child.opening_task_title, session.name, subagent.profile
-                 FROM exchange AS child
-                 JOIN session ON session.id = child.session_id
-                 LEFT JOIN subagent ON subagent.session_id = child.session_id
-                 WHERE child.assigning_exchange_id = ?1 AND child.assigning_session_id = ?2
-                 ORDER BY child.opened_at_ms, child.id",
+            "SELECT coalesce(agent.nickname, agent.definition, agent.native_id),
+                    coalesce(agent.definition, ''), coalesce(agent.task, ''),
+                    agent.started_at_ms, agent.finished_at_ms,
+                    (SELECT text.body FROM exchange_text AS text
+                     JOIN turn ON turn.id = text.turn_id AND turn.exchange_id = text.exchange_id
+                     WHERE turn.exchange_id = agent.exchange_id AND turn.agent_id = agent.id
+                       AND text.state = 1 AND text.kind = ?2
+                     ORDER BY text.display_at_ms DESC, text.id DESC LIMIT 1)
+             FROM agent
+             WHERE agent.exchange_id = ?1
+             ORDER BY agent.started_at_ms, agent.id",
         )?
-        .query_map(params![exchange_id, session_id], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        })?
+        .query_map(
+            params![exchange_id, StateCode(TextKind::EarlierAnswer)],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
-    for (child_exchange, at_ms, task, title, name, profile) in children {
+    for (name, profile, task, at_ms, finished_at_ms, result) in children {
         timed.push(Timed {
             at_ms,
             entry: HandoffEntry::AgentSpawned {
                 name: name.clone(),
-                profile: profile.unwrap_or_default(),
-                task: task.or(title).unwrap_or_default(),
+                profile,
+                task,
             },
         });
-        let result: Option<String> = connection
-            .query_row(
-                "SELECT text.body FROM exchange_summary AS summary
-                 JOIN exchange_text AS text
-                   ON text.exchange_id = summary.exchange_id
-                  AND text.stream_id = summary.response_stream_id
-                 WHERE summary.exchange_id = ?1 AND text.state = 1",
-                [child_exchange],
-                |row| row.get(0),
-            )
-            .optional()?;
         if let Some(text) = result {
             timed.push(Timed {
-                at_ms,
+                at_ms: finished_at_ms.unwrap_or(at_ms),
                 entry: HandoffEntry::AgentResult { name, text },
             });
         }
@@ -448,11 +435,15 @@ fn read_messages(
 
     let texts: Vec<TextRow> = connection
         .prepare_cached(
-            "SELECT display_at_ms, kind, state,
-                    CASE WHEN ?2 IS NULL THEN body ELSE substr(body, 1, ?2) END
-             FROM exchange_text
-             WHERE exchange_id = ?1 AND state <> 0 AND (?2 IS NULL OR kind IS NOT ?3)
-             ORDER BY display_at_ms, id",
+            "SELECT text.display_at_ms, text.kind, text.state,
+                    CASE WHEN ?2 IS NULL THEN coalesce(summary.response_text, text.body)
+                         ELSE substr(coalesce(summary.response_text, text.body), 1, ?2) END
+             FROM exchange_text AS text
+             JOIN turn ON turn.id = text.turn_id AND turn.agent_id IS NULL
+             LEFT JOIN exchange_summary AS summary ON summary.exchange_id = text.exchange_id
+               AND summary.response_stream_id = text.stream_id
+             WHERE text.exchange_id = ?1 AND text.state <> 0 AND (?2 IS NULL OR text.kind IS NOT ?3)
+             ORDER BY text.display_at_ms, text.id",
         )?
         .query_map(
             params![exchange_id, limit, StateCode(TextKind::Commentary)],

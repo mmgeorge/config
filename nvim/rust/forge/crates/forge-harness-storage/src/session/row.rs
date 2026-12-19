@@ -1,49 +1,14 @@
-//! Store session metadata and fork preparation in the caller’s transaction.
+//! Store session metadata and completed lineage in the caller’s transaction.
 use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use std::path::Path;
 
-use super::{SessionParent, record, record::ForkRecord};
-const COLUMNS: &str = "id, workspace_path, name, session_type, parent_id,
-    task, provider, provider_thread_id, settings, deleted, created_at_ms, updated_at_ms, repository_id";
-
-/// Captures the provider-owned boundary used to materialize one fork.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ProviderForkPoint {
-    #[serde(alias = "backend_session_id")]
-    pub provider_session_id: Option<String>,
-    pub checkpoint_id: Option<String>,
-}
-
-/// Project a pending turn selection or its native preparation for operational callers.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ForkState {
-    WaitingForTurn {
-        turn_id: String,
-    },
-    TurnUnavailable {
-        turn_id: String,
-        message: String,
-    },
-    Preparing {
-        point: ProviderForkPoint,
-    },
-    Failed {
-        point: ProviderForkPoint,
-        message: String,
-    },
-}
-
-/// Retain the immediate parent, native turn pin, and preparation state.
-#[derive(Clone, Debug)]
-pub struct ForkLineage {
-    pub parent_id: String,
-    pub source_turn_id: Option<i64>,
-    pub copied_native_history: bool,
-    pub state: Option<ForkState>,
-}
+use super::SessionParent;
+const WRITE_COLUMNS: &str = "id, workspace_path, name, session_type, parent_id,
+    task, provider, provider_thread_id, settings, deleted, created_at_ms, updated_at_ms, repository_id, source_turn_id";
+const OBSERVATION_COLUMNS: &str = "provider_resume_json, auto_compaction_attempt_turn_id";
 
 /// Session metadata for resume, selectors, and lineage reads.
 #[derive(Clone, Debug)]
@@ -54,7 +19,10 @@ pub struct SessionRow<Task, Settings> {
     pub repository_id: Option<String>,
     pub name: String,
     pub parent: SessionParent,
-    pub fork: Option<ForkLineage>,
+    /// Last inherited root turn selected from the parent conversation.
+    pub source_turn_id: Option<i64>,
+    pub provider_resume_json: Option<String>,
+    pub auto_compaction_attempt_turn_id: Option<i64>,
     pub task: Option<Task>,
     pub provider: String,
     pub provider_thread_id: Option<String>,
@@ -72,17 +40,12 @@ pub struct SessionObservations {
     pub last_compaction_turn: Option<String>,
 }
 
-/// Commit the outcome of a provider-native fork.
-pub enum NativeForkOutcome<'outcome> {
-    Ready { provider_thread_id: &'outcome str },
-    Failed { message: String },
-}
-
 /// The owner supplies the typed settings used for native session configuration.
 pub trait SessionConfiguration: Clone + Serialize {
     type Overrides: DeserializeOwned;
     type Applied: Serialize;
     fn applied(&self) -> &Self::Applied;
+    fn overrides(&self) -> Option<Self::Overrides>;
     fn inherit(&mut self, overrides: Option<Self::Overrides>);
 }
 
@@ -99,31 +62,12 @@ pub fn repository_id(workspace: &str) -> Result<Option<String>> {
         .map(|identity| hex::encode(identity.common_directory.to_string_lossy().as_bytes())))
 }
 
-/// Insert an active session in the transaction that selected its fork boundary.
-///
-/// A new fork starts without a task or native identity. A rejected insert leaves its parent
-/// and the parent's events untouched. The caller authorizes the write and canonicalizes its
-/// workspace before admission.
+/// Insert an active session with its resolved settings and completed lineage.
 pub fn create<Task: Serialize, Settings: SessionConfiguration>(
     transaction: &Connection,
     session: &SessionRow<Task, Settings>,
 ) -> Result<()> {
-    create_with_settings_source(transaction, session, session.parent.history_source())
-}
-
-/// Inherit explicit settings from the issuing chat even when an ancestor owns the checkpoint.
-pub fn create_with_settings_source<Task: Serialize, Settings: SessionConfiguration>(
-    transaction: &Connection,
-    session: &SessionRow<Task, Settings>,
-    settings_source: Option<&str>,
-) -> Result<()> {
-    ensure!(
-        !transaction.is_autocommit(),
-        "session creation requires a write transaction"
-    );
-    ensure!(!session.deleted, "cannot create a deleted session");
-    let mut settings = session.settings.clone();
-    let (session_type, parent_id) = session.parent.columns();
+    let (_, parent_id) = session.parent.columns();
     if let Some(parent_id) = parent_id {
         let active: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1 AND deleted = 0)",
@@ -132,61 +76,32 @@ pub fn create_with_settings_source<Task: Serialize, Settings: SessionConfigurati
         )?;
         ensure!(active, "parent session {parent_id} is unavailable");
     }
-    let fork_record = if let Some(fork) = &session.fork {
-        ensure!(
-            session.parent.history_source() == Some(fork.parent_id.as_str()),
-            "fork lineage disagrees with session history source"
-        );
-        ensure!(session.task.is_none(), "new fork cannot carry a task");
-        ensure!(
-            session.provider_thread_id.is_none(),
-            "new fork cannot carry a native identity"
-        );
-        settings.inherit(settings_overrides(
-            transaction,
-            settings_source.context("fork has no settings source")?,
-        )?);
-        Some(match (&fork.state, fork.source_turn_id) {
-            (Some(ForkState::WaitingForTurn { turn_id }), Some(source_turn_id)) => {
-                ensure!(
-                    crate::identity::row_id(turn_id)? == source_turn_id,
-                    "waiting fork has mismatched turn identities"
-                );
-                validate_turn_owner(transaction, &fork.parent_id, source_turn_id)?;
-                ForkRecord::WaitingForTurn { source_turn_id }
-            }
-            (Some(ForkState::Preparing { point }), source_turn_id) => {
-                validate_native_point(point)?;
-                if let Some(source_turn_id) = source_turn_id {
-                    validate_checkpoint(transaction, &fork.parent_id, source_turn_id)?;
-                }
-                ForkRecord::Preparing {
-                    source_turn_id,
-                    point: point.clone(),
-                }
-            }
-            (None, source_turn_id) => {
-                if let Some(source_turn_id) = source_turn_id {
-                    validate_turn_owner(transaction, &fork.parent_id, source_turn_id)?;
-                }
-                ForkRecord::Ready { source_turn_id }
-            }
-            _ => crate::bail!("invalid initial fork boundary"),
-        })
-    } else {
-        ensure!(
-            session.parent.history_source().is_none(),
-            "history-inheriting session requires a fork record"
-        );
-        None
-    };
     let repository_id = match &session.repository_id {
         Some(id) => Some(id.clone()),
         None => repository_id(&session.workspace_path)?,
     };
+    insert(transaction, session, repository_id.as_deref())
+}
+
+/// Insert a session whose ancestry and repository are already validated by its owner.
+pub(crate) fn insert<Task: Serialize, Settings: SessionConfiguration>(
+    transaction: &Connection,
+    session: &SessionRow<Task, Settings>,
+    repository_id: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        !transaction.is_autocommit(),
+        "session creation requires a write transaction"
+    );
+    ensure!(!session.deleted, "cannot create a deleted session");
+    ensure!(
+        session.source_turn_id.is_none() || session.parent.history_source().is_some(),
+        "a pinned session requires a history source"
+    );
+    let (session_type, parent_id) = session.parent.columns();
     let sql = format!(
-        "INSERT INTO session ({COLUMNS})
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12)"
+        "INSERT INTO session ({WRITE_COLUMNS})
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13)"
     );
     transaction
         .execute(
@@ -204,16 +119,14 @@ pub fn create_with_settings_source<Task: Serialize, Settings: SessionConfigurati
                     .transpose()?,
                 session.provider,
                 session.provider_thread_id,
-                serde_json::to_string(&settings)?,
+                serde_json::to_string(&session.settings)?,
                 session.created_at_ms,
                 session.updated_at_ms,
                 repository_id,
+                session.source_turn_id,
             ],
         )
         .with_context(|| format!("create session {}", session.id))?;
-    if let Some(fork_record) = fork_record {
-        record::create_fork(transaction, &session.id, &fork_record)?;
-    }
     Ok(())
 }
 
@@ -222,9 +135,60 @@ pub fn get<Task: DeserializeOwned, Settings: DeserializeOwned>(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<SessionRow<Task, Settings>>> {
-    let sql = format!("SELECT {COLUMNS} FROM session WHERE id = ?1 AND deleted = 0");
-    let row = connection.query_row(&sql, [id], read_row).optional()?;
-    row.map(|row| with_fork(connection, row)).transpose()
+    let sql = format!(
+        "SELECT {WRITE_COLUMNS}, {OBSERVATION_COLUMNS} FROM session WHERE id = ?1 AND deleted = 0"
+    );
+    Ok(connection
+        .prepare_cached(&sql)?
+        .query_row([id], read_row)
+        .optional()?)
+}
+
+/// A selected session, pending configuration guard and question revision from one read.
+pub type OpeningRow<Task, Settings> = (SessionRow<Task, Settings>, bool, u64);
+
+/// Read the recovery guard with the selected row under the session lease.
+pub fn for_open<Task: DeserializeOwned, Settings: DeserializeOwned>(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<OpeningRow<Task, Settings>>> {
+    let sql = format!("SELECT {WRITE_COLUMNS}, {OBSERVATION_COLUMNS},
+        configuration_operation_json IS NOT NULL, question_revision FROM session WHERE id = ?1 AND deleted = 0");
+    Ok(connection
+        .prepare_cached(&sql)?
+        .query_row([id], |row| Ok((read_row(row)?, row.get(16)?, row.get(17)?)))
+        .optional()?)
+}
+
+/// Fetch the winning row in the same snapshot that determines eligibility.
+pub fn latest_conversation<Task: DeserializeOwned, Settings: DeserializeOwned>(
+    connection: &Connection,
+    workspace: &str,
+    provider: &str,
+) -> Result<Option<OpeningRow<Task, Settings>>> {
+    let sql = format!(
+        "SELECT {WRITE_COLUMNS}, {OBSERVATION_COLUMNS},
+        configuration_operation_json IS NOT NULL, question_revision FROM session WHERE id = (
+         SELECT id FROM session AS candidate
+         WHERE workspace_path = ?1 AND deleted = 0 AND session_type IN (0, 1, 5)
+           AND provider = ?2
+           AND (session_type = 0 OR NOT EXISTS (
+               WITH RECURSIVE ancestry(id, session_type, parent_id) AS (
+                   SELECT candidate.id, candidate.session_type, candidate.parent_id
+                   UNION
+                   SELECT parent.id, parent.session_type, parent.parent_id
+                   FROM session AS parent JOIN ancestry ON parent.id = ancestry.parent_id
+               )
+               SELECT 1 FROM ancestry WHERE session_type = 2
+           ))
+         ORDER BY updated_at_ms DESC, id LIMIT 1)"
+    );
+    Ok(connection
+        .prepare_cached(&sql)?
+        .query_row(params![workspace, provider], |row| {
+            Ok((read_row(row)?, row.get(16)?, row.get(17)?))
+        })
+        .optional()?)
 }
 
 /// List active rows by most recent activity, optionally scoped to a canonical workspace.
@@ -238,11 +202,11 @@ pub fn list<Task: DeserializeOwned, Settings: DeserializeOwned>(
         ""
     };
     let sql = format!(
-        "SELECT {COLUMNS} FROM session WHERE deleted = 0{scope} ORDER BY updated_at_ms DESC, id"
+        "SELECT {WRITE_COLUMNS}, {OBSERVATION_COLUMNS} FROM session WHERE deleted = 0{scope} ORDER BY updated_at_ms DESC, id"
     );
     let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(workspace), read_row)?;
-    rows.map(|row| with_fork(connection, row?)).collect()
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Save an automatic name only for the still-current opening of an unnamed session.
@@ -262,7 +226,7 @@ pub fn rename(
             settings = CASE WHEN ?4 IS NULL THEN json_remove(settings, '$.automatic_name_exchange_id')
                             ELSE json_set(settings, '$.automatic_name_exchange_id', ?4) END
          WHERE id = ?1 AND deleted = 0 AND (?4 IS NULL OR (name = '' AND ?4 = (
-             SELECT id FROM exchange WHERE session_id = ?1 AND assigning_exchange_id IS NULL
+             SELECT id FROM exchange WHERE session_id = ?1
                AND history_disposition = ?5 AND retracted_at_ms IS NULL
              ORDER BY opened_at_ms, id LIMIT 1
          )))",
@@ -323,13 +287,12 @@ pub fn set_settings(
         "UPDATE session SET settings = json_set(settings, '$.applied', json(?2)), provider_thread_id = ?3,
              updated_at_ms = max(updated_at_ms, ?4)
          WHERE id = ?1 AND deleted = 0
-           AND (provider_thread_id IS ?3 OR NOT EXISTS (SELECT 1 FROM fork WHERE session_id = ?1 AND state <> 0))
            AND (provider_thread_id IS ?3 OR provider_thread_id IS NULL OR (
-               NOT EXISTS (SELECT 1 FROM fork WHERE session_id = ?1
-                   AND ((source_turn_id IS NOT NULL AND state <> ?6) OR state = ?5))
+               NOT EXISTS (SELECT 1 FROM session AS parent WHERE parent.id = session.parent_id
+                   AND parent.provider = session.provider AND session.source_turn_id IS NOT NULL)
                AND NOT EXISTS (
                    SELECT 1 FROM exchange JOIN turn ON turn.exchange_id = exchange.id
-                   WHERE exchange.session_id = ?1
+                   WHERE exchange.session_id = ?1 AND turn.agent_id IS NULL
                      AND (turn.native_turn_id IS NOT NULL OR turn.provider_boundary_id IS NOT NULL)
                )
            ))",
@@ -338,9 +301,6 @@ pub fn set_settings(
             serde_json::to_string(settings.applied())?,
             provider_thread_id,
             now_ms,
-            crate::state_code::StateCode(super::ForkState::ReadyCopied),
-            // A continued chat's source turn bounds displayed history, not a native copy.
-            crate::state_code::StateCode(super::ForkState::Ready),
         ],
     )?;
     ensure!(
@@ -430,186 +390,6 @@ pub fn mark_deleted(connection: &Connection, id: &str, now_ms: i64) -> Result<bo
     )? == 1)
 }
 
-/// Publish the native point read from the child's pinned turn in this transaction.
-pub fn publish_fork_boundary(
-    transaction: &Connection,
-    id: &str,
-    source_turn_id: i64,
-    point: ProviderForkPoint,
-    now_ms: i64,
-) -> Result<()> {
-    ensure!(
-        !transaction.is_autocommit(),
-        "fork publication requires a write transaction"
-    );
-    waiting_fork(transaction, id, source_turn_id)?;
-    validate_native_point(&point)?;
-    record::update_fork(
-        transaction,
-        id,
-        &ForkRecord::Preparing {
-            source_turn_id: Some(source_turn_id),
-            point,
-        },
-    )?;
-    touch_fork(transaction, id, now_ms)
-}
-
-/// Record why a pinned turn could not supply a native boundary, preserving its selection.
-pub fn fail_pending_fork(
-    transaction: &Connection,
-    id: &str,
-    source_turn_id: i64,
-    message: String,
-    now_ms: i64,
-) -> Result<()> {
-    ensure!(
-        !transaction.is_autocommit(),
-        "fork failure requires a write transaction"
-    );
-    waiting_fork(transaction, id, source_turn_id)?;
-    record::update_fork(
-        transaction,
-        id,
-        &ForkRecord::TurnUnavailable {
-            source_turn_id,
-            error: message,
-        },
-    )?;
-    touch_fork(transaction, id, now_ms)
-}
-
-/// Commit a matching native result, keeping a failed preparation available for retry.
-///
-/// Success publishes the native identity and clears preparation without releasing the source turn.
-/// A result for another point, a deleted child, or an already completed fork is rejected.
-pub fn settle_native_fork(
-    transaction: &Connection,
-    id: &str,
-    expected: &ProviderForkPoint,
-    outcome: NativeForkOutcome<'_>,
-    now_ms: i64,
-) -> Result<()> {
-    ensure!(
-        !transaction.is_autocommit(),
-        "native fork settlement requires a write transaction"
-    );
-    let record = record::fork(transaction, id)?.context("fork preparation is unavailable")?;
-    let source_turn_id = match &record {
-        ForkRecord::Preparing {
-            source_turn_id,
-            point,
-        }
-        | ForkRecord::Failed {
-            source_turn_id,
-            point,
-            ..
-        } if point == expected => *source_turn_id,
-        _ => crate::bail!("session {id} has no matching native fork preparation"),
-    };
-    let (provider_thread_id, next) = match outcome {
-        NativeForkOutcome::Ready { provider_thread_id } => {
-            ensure!(
-                !provider_thread_id.trim().is_empty(),
-                "native conversation identity is empty"
-            );
-            (
-                Some(provider_thread_id),
-                ForkRecord::ReadyCopied { source_turn_id },
-            )
-        }
-        NativeForkOutcome::Failed { message } => (
-            None,
-            ForkRecord::Failed {
-                source_turn_id,
-                point: expected.clone(),
-                error: message,
-            },
-        ),
-    };
-    let updated = transaction.execute(
-        "UPDATE session SET provider_thread_id = ?2, updated_at_ms = max(updated_at_ms, ?3)
-         WHERE id = ?1 AND deleted = 0",
-        params![id, provider_thread_id, now_ms],
-    )?;
-    ensure!(updated == 1, "session {id} is unavailable");
-    record::update_fork(transaction, id, &next)
-}
-
-fn touch_fork(transaction: &Connection, id: &str, now_ms: i64) -> Result<()> {
-    let updated = transaction.execute(
-        "UPDATE session SET updated_at_ms = max(updated_at_ms, ?2) WHERE id = ?1 AND deleted = 0",
-        params![id, now_ms],
-    )?;
-    ensure!(updated == 1, "session {id} is unavailable");
-    Ok(())
-}
-
-fn waiting_fork(transaction: &Connection, id: &str, source_turn_id: i64) -> Result<()> {
-    let record = record::fork(transaction, id)?.context("session has no fork preparation")?;
-    let pinned = match record {
-        ForkRecord::WaitingForTurn { source_turn_id }
-        | ForkRecord::TurnUnavailable { source_turn_id, .. } => Some(source_turn_id),
-        ForkRecord::Ready { .. }
-        | ForkRecord::ReadyCopied { .. }
-        | ForkRecord::Preparing { .. }
-        | ForkRecord::Failed { .. } => None,
-    };
-    ensure!(
-        pinned == Some(source_turn_id),
-        "session {id} is not waiting for pinned turn {source_turn_id}",
-    );
-    Ok(())
-}
-
-fn validate_checkpoint(connection: &Connection, session: &str, turn_id: i64) -> Result<()> {
-    let (owner, exchange): (String, i64) = connection.query_row(
-        "SELECT exchange.session_id, exchange.id FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-         WHERE turn.id = ?1",
-        [turn_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if owner == session {
-        return validate_turn_owner(connection, session, turn_id);
-    }
-    ensure!(
-        crate::fork_lineage::inherited_exchange_ids(connection, session)?.contains(&exchange)
-            && crate::fork_lineage::checkpoint_source(connection, session, &owner)? == session,
-        "turn {turn_id} is outside session {session}'s native history"
-    );
-    Ok(())
-}
-
-fn validate_turn_owner(connection: &Connection, session: &str, turn_id: i64) -> Result<()> {
-    let owned = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-         WHERE turn.id = ?1 AND exchange.session_id = ?2
-           AND exchange.history_disposition = 0 AND exchange.retracted_at_ms IS NULL)",
-        params![turn_id, session],
-        |row| row.get::<_, bool>(0),
-    )?;
-    ensure!(
-        owned,
-        "turn {turn_id} is outside session {session}'s visible history"
-    );
-    Ok(())
-}
-
-fn validate_native_point(point: &ProviderForkPoint) -> Result<()> {
-    ensure!(
-        point
-            .provider_session_id
-            .as_ref()
-            .is_some_and(|id| !id.trim().is_empty())
-            && point
-                .checkpoint_id
-                .as_ref()
-                .is_none_or(|id| !id.trim().is_empty()),
-        "invalid native fork point",
-    );
-    Ok(())
-}
-
 fn read_row<Task: DeserializeOwned, Settings: DeserializeOwned>(
     row: &Row<'_>,
 ) -> rusqlite::Result<SessionRow<Task, Settings>> {
@@ -619,7 +399,9 @@ fn read_row<Task: DeserializeOwned, Settings: DeserializeOwned>(
         repository_id: row.get(12)?,
         name: row.get(2)?,
         parent: SessionParent::decode(row, 3, 4)?,
-        fork: None,
+        source_turn_id: row.get(13)?,
+        provider_resume_json: row.get(14)?,
+        auto_compaction_attempt_turn_id: row.get(15)?,
         task: read_optional_json(row, 5)?,
         provider: row.get(6)?,
         provider_thread_id: row.get(7)?,
@@ -628,44 +410,6 @@ fn read_row<Task: DeserializeOwned, Settings: DeserializeOwned>(
         created_at_ms: row.get(10)?,
         updated_at_ms: row.get(11)?,
     })
-}
-
-fn with_fork<Task, Settings>(
-    connection: &Connection,
-    mut session: SessionRow<Task, Settings>,
-) -> Result<SessionRow<Task, Settings>> {
-    let Some(parent_id) = session.parent.history_source() else {
-        return Ok(session);
-    };
-    let fork =
-        record::fork(connection, &session.id)?.context("session has no required fork record")?;
-    let source_turn_id = fork.source_turn();
-    let copied_native_history = matches!(fork, ForkRecord::ReadyCopied { .. });
-    let state = match fork {
-        ForkRecord::Ready { .. } | ForkRecord::ReadyCopied { .. } => None,
-        ForkRecord::WaitingForTurn { source_turn_id } => Some(ForkState::WaitingForTurn {
-            turn_id: source_turn_id.to_string(),
-        }),
-        ForkRecord::TurnUnavailable {
-            source_turn_id,
-            error,
-        } => Some(ForkState::TurnUnavailable {
-            turn_id: source_turn_id.to_string(),
-            message: error,
-        }),
-        ForkRecord::Preparing { point, .. } => Some(ForkState::Preparing { point }),
-        ForkRecord::Failed { point, error, .. } => Some(ForkState::Failed {
-            point,
-            message: error,
-        }),
-    };
-    session.fork = Some(ForkLineage {
-        parent_id: parent_id.to_owned(),
-        source_turn_id,
-        copied_native_history,
-        state,
-    });
-    Ok(session)
 }
 
 fn read_optional_json<T: DeserializeOwned>(

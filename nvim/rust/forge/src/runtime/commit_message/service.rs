@@ -141,10 +141,15 @@ impl GenerationService {
     /// Register or cancel generation in transport order before request tasks can run.
     pub(crate) fn admit(&self, id: u64, request: GenerationRequest) -> Result<AdmittedGeneration> {
         let reserve = || -> Result<GenerationLease> {
-            let mut registry = self.cancellation.lock()
+            let mut registry = self
+                .cancellation
+                .lock()
                 .expect("generation cancellation registry poisoned");
             let cancellation = CancellationToken::new();
-            ensure!(!registry.contains_key(&id), "duplicate generation request identity");
+            ensure!(
+                !registry.contains_key(&id),
+                "duplicate generation request identity"
+            );
             registry.insert(id, cancellation.clone());
             Ok(GenerationLease {
                 request_id: id,
@@ -167,7 +172,10 @@ impl GenerationService {
                 Ok(AdmittedGeneration::Generate(input, reserve()?))
             }
             GenerationRequest::WorktreeBranch(input) => {
-                ensure!(!input.prompt.trim().is_empty(), "Describe the work after /worktree");
+                ensure!(
+                    !input.prompt.trim().is_empty(),
+                    "Describe the work after /worktree"
+                );
                 Ok(AdmittedGeneration::WorktreeBranch(input, reserve()?))
             }
             GenerationRequest::Preview(input) => Ok(AdmittedGeneration::Preview(input)),
@@ -195,14 +203,17 @@ impl GenerationService {
             AdmittedGeneration::WorktreeBranch(input, lease) => {
                 let _permit = self.permit()?;
                 let purpose = TextGeneration::WorktreeBranch;
-                let name = harness.sessions.generate_text(
-                    input.generation,
-                    &input.workspace,
-                    purpose,
-                    &input.prompt,
-                    lease.cancellation.clone(),
-                    Some(lease.request_id),
-                ).await?;
+                let name = harness
+                    .sessions
+                    .generate_text(
+                        input.generation,
+                        &input.workspace,
+                        purpose,
+                        &input.prompt,
+                        lease.cancellation.clone(),
+                        Some(lease.request_id),
+                    )
+                    .await?;
                 return Ok(GenerationResponse {
                     session_id: None,
                     state: "ready".into(),
@@ -243,17 +254,6 @@ impl GenerationService {
             "prompt preview does not accept provider configuration"
         );
         let _permit = self.permit()?;
-        if let Some(generation) = request.generation.as_ref() {
-            harness
-                .sessions
-                .prepare_generation(
-                    generation,
-                    &request.workspace,
-                    TextGeneration::CommitMessage,
-                    lease.as_ref().map(|lease| lease.request_id),
-                )
-                .await;
-        }
         let context =
             match context::collect(&self.repository, &self.diff, &self.syntax, &request).await {
                 Ok(context) => context,
@@ -354,8 +354,18 @@ mod tests {
         std::fs::write(workspace.join("change.txt"), "new content")?;
         let data = directory.path().join("data");
         let repositories = Arc::new(RepositoryStore::default());
-        let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
-        let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 1);
+        let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+            forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+                workers: 1,
+                jobs: 1,
+            }),
+        ));
+        let diff = forge_diff::engine::DiffEngine::new(
+            std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+            syntax.clone(),
+            syntax.pool(),
+            1,
+        );
         let harness = HarnessService::new(
             forge_providers::catalog(),
             repositories.clone(),

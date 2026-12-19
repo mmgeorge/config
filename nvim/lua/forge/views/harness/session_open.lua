@@ -2,6 +2,51 @@ local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local width = require("forge.width")
+local editor_instance_id = ("nvim-%d-%s"):format(vim.fn.getpid(), vim.uv.hrtime())
+local attachment_sequence = 0
+
+---@class ForgeHarnessAttachmentRequest
+---@field editor_instance_id string
+---@field request_id string
+---@field document_id string
+---@field view_id string
+---@field width table
+---@field viewport_rows integer
+
+---Reserve the identities used by the initial document and its first view.
+---@param window integer
+---@return ForgeHarnessAttachmentRequest
+function M.attachment(window)
+  attachment_sequence = attachment_sequence + 1
+  local id = editor_instance_id .. ":" .. attachment_sequence
+  return {
+    editor_instance_id = editor_instance_id, request_id = id,
+    document_id = "harness:" .. id, view_id = "view:" .. id,
+    width = width.capture(window),
+    viewport_rows = vim.api.nvim_win_get_height(window),
+  }
+end
+
+---Associate a bundled document with the exact view that requested it.
+---@param result table
+---@param requested ForgeHarnessAttachmentRequest?
+---@return boolean
+function M.bind_attachment(result, requested)
+  if type(result.attachment) ~= "table" then return true end
+  if not requested or result.attachment.request_id ~= requested.request_id
+    or type(result.attachment.document) ~= "table" or type(result.attachment.input) ~= "table" then return false end
+  result.attachment.request = requested
+  return true
+end
+
+---Release a bound document when its provisional destination disappeared during open.
+---@param result table?
+---@param requested ForgeHarnessAttachmentRequest?
+function M.release_attachment(result, requested)
+  if not (requested and result and result.session and type(result.attachment) == "table"
+    and result.attachment.request_id == requested.request_id) then return end
+  rpc.active.document(result.session.id, { operation = "close", document = requested.document_id }, function() end)
+end
 
 ---@class ForgeHarnessOpenDestination
 ---@field tab integer
@@ -40,6 +85,9 @@ end
 ---@param initialize boolean
 function M.open(attempt, initialize)
   local destination = attempt.destination
+  local render_window = attempt.render_window
+  if not render_window or not vim.api.nvim_win_is_valid(render_window) then render_window = destination.window end
+  local attachment = M.attachment(render_window)
   local previous = attempt_by_window[destination.window]
   attempt_by_window[destination.window] = attempt
   if previous and previous.abandoned then previous.abandoned() end
@@ -62,12 +110,19 @@ function M.open(attempt, initialize)
     callback(...)
   end
   local function receive(result, failure, detail)
-    if not current() then return end
+    if not current() then
+      if not generation or generation == client.host_get_generation() then M.release_attachment(result, attachment) end
+      return
+    end
     generation = client.host_get_generation()
     if not failure then
       if not (result and result.session and result.session.id
         and (not attempt.expected_id or result.session.id == attempt.expected_id)) then
         finish(attempt.failed, "Harness returned a different session than requested")
+        return
+      end
+      if not M.bind_attachment(result, attachment) then
+        finish(attempt.failed, "Harness returned a document for a different opening")
         return
       end
       finish(attempt.live, result)
@@ -98,10 +153,10 @@ function M.open(attempt, initialize)
     end)
   end
   if initialize then
-    client.session_initialize(receive, attempt.expected_id and { session_id = attempt.expected_id } or nil, attempt.startup)
+    client.session_initialize(receive, { session_id = attempt.expected_id, attachment = attachment }, attempt.startup)
   else
     local id = assert(attempt.expected_id)
-    rpc.session.resume(id, { session_id = id }, receive)
+    rpc.session.resume(id, { session_id = id, attachment = attachment }, receive)
   end
 end
 

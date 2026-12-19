@@ -118,16 +118,12 @@
       "route": "handle",
       "required": {}
     },
-    "session_fork_ready": {
+    "session_readiness": {
       "route": "handle",
       "required": {
-        "snapshot": "object"
-      }
-    },
-    "session_fork_failed": {
-      "route": "handle",
-      "required": {
-        "snapshot": "object"
+        "runtime_epoch": "string",
+        "request_id": "string",
+        "execution_ready": "boolean"
       }
     },
     "session_changed": {
@@ -863,6 +859,13 @@
       "readiness": "host",
       "admission": "ordinary",
       "recovery": "service"
+    },
+    "session.active.agent.history.list": {
+      "session_context": "required",
+      "ownership": "required",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
     },
     "session.active.agent.model.list": {
       "session_context": "required",

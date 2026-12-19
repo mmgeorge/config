@@ -42,61 +42,78 @@ fn parked_fixture_exchange(
     Ok(exchange)
 }
 
-/// Recover adopted steering from the recipient inbox after replacing the editor queue.
+/// The owner's in-memory acceptance must precede the required foreign-key parent.
+/// Dispatch cannot observe a draft with no durable authored identity.
 #[test]
-fn restart_steering_transfer_survives_reopen() -> Result<()> {
+fn provisional_input_waits_for_the_committed_recipient() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let submissions = SubmissionStore::open(root.path())?;
+    let queue = SessionInputQueue::open(root.path(), "session", false, &submissions, root.path())?;
+    queue.begin_provisional();
+    let operation = queued_operation("garden");
+    let update = queue
+        .apply_provisional(operation.clone())?
+        .context("provisional queue")?;
+    assert!(update.error.is_none());
+    assert!(
+        queue
+            .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+            .is_none()
+    );
+    assert!(
+        queue
+            .apply_provisional(operation)?
+            .context("duplicate receipt")?
+            .error
+            .is_none()
+    );
+    fixture_session(root.path(), "session")?;
+    assert!(
+        queue
+            .commit_provisional(|| {
+                crate::error::bail!("settings changed during provider startup")
+            })
+            .is_err()
+    );
+    assert!(queue.is_provisional());
+    assert!(
+        queue
+            .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+            .is_none()
+    );
+    queue.commit_provisional(|| Ok(()))?;
+    let claimed = queue
+        .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+        .context("ready draft")?;
+    assert!(claimed.message.prompt_id().is_some());
+    assert_eq!(claimed.message.text, "draft garden");
+    Ok(())
+}
+
+/// Adopt locally queued drafts in order and discard them when their owner closes.
+#[test]
+fn steering_transfer_is_local_to_the_admitting_owner() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = fixture_session(root.path(), "session")?;
 
     let mut exchange = parked_fixture_exchange(&mut store)?;
     let exchange_id = exchange.id.clone();
     let submissions = SubmissionStore::open(root.path())?;
-    let open = || SessionInputQueue::open(root.path(), "session", &submissions, root.path());
+    let open = || SessionInputQueue::open(root.path(), "session", false, &submissions, root.path());
     let queue = open()?;
     for id in ["before", "clarification", "between", "follow-up", "after"] {
         queue.apply(queued_operation(id))?;
     }
-    let original_exchange = exchange.clone();
-    let selected = [
-        crate::exchange::command::InputId::new("follow-up")?,
-        crate::exchange::command::InputId::new("clarification")?,
-    ];
-    let database = crate::storage::test::raw_connection(root.path())?;
-    database.execute_batch({
-        "CREATE TRIGGER refuse_steering_transfer BEFORE INSERT ON pending_messages
-         BEGIN SELECT RAISE(ABORT,'steering transfer refused'); END;
-         CREATE TRIGGER forbid_exchange_rewrite BEFORE UPDATE ON exchange
-         BEGIN SELECT RAISE(ABORT,'steering transferred through a full exchange write'); END;"
-    })?;
-    let update = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
-    let error = update
-        .error
-        .context("steering transfer error was not reported")?;
-    assert!(error.contains("steering transfer refused"));
-    assert_eq!(
-        queue
-            .snapshot()?
-            .messages
-            .iter()
-            .map(|message| message.id.as_str())
-            .collect::<Vec<_>>(),
-        ["before", "between", "after"],
-    );
-    assert_eq!(exchange, original_exchange);
-    assert!(exchange.input_node("clarification").is_none());
-    assert!(exchange.input_nodes().next().is_none());
-    database.execute_batch("DROP TRIGGER refuse_steering_transfer;")?;
+    let writer = crate::storage::writer::HistoryWriter::for_root(root.path())?;
+    let inbox = writer.attach_pending("session", queue.changed.clone())?;
     let selected = [
         crate::exchange::command::InputId::new("between")?,
         crate::exchange::command::InputId::new("before")?,
     ];
     let update = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
     assert!(update.error.is_none());
-    drop(queue);
-    let recovered = open()?.snapshot()?;
-    assert!(recovered.messages.is_empty());
-    use crate::storage::pending_messages::{self, PendingSource};
-    let saved = pending_messages::load_for_recipient(&database, "session")?;
+    use crate::storage::pending_messages::PendingSource;
+    let saved = inbox.snapshot();
     let inputs = saved.iter().map(|message| {
         let (input, source) = message.decode()?.into_input_and_source()?;
         ensure!(
@@ -112,5 +129,8 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
             ("before", "draft before".into())
         ]
     );
+    writer.retire_pending("session", &inbox);
+    assert!(inbox.is_empty());
+    assert!(open()?.snapshot()?.messages.is_empty());
     Ok(())
 }

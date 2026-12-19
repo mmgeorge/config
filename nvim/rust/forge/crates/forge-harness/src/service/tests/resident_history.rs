@@ -380,12 +380,18 @@ async fn resident_stop(output_free: bool) -> Result<()> {
     crate::checks::configure_fixture(root.path());
     let fixture = Box::pin(LiveHistoryFixture::start(initialize(&root, "mock"))).await?;
     let database = fixture.database()?;
-    let unrelated: i64 = database.query_row(
-        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
-         VALUES (?1, 0, 0, 0) RETURNING id",
-        [&fixture.session],
+    let transaction = database.unchecked_transaction()?;
+    let unrelated: i64 = transaction.query_row(
+        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (?1, 0, 0, 0, ?2) RETURNING id",
+        params![fixture.session, root.path().to_string_lossy()],
         |row| row.get(0),
     )?;
+    transaction.execute(
+        "INSERT INTO exchange_summary (exchange_id) VALUES (?1)",
+        [unrelated],
+    )?;
+    transaction.commit()?;
     let hold = TestHoldId::new("before-stop")?;
     let mut steps = Vec::new();
     if !output_free {

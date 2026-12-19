@@ -84,18 +84,15 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
 
     let child = fixture_session("child", "/workspace");
     let transaction = connection.transaction()?;
-    session::create(
+    let mut row = session::SessionRow::from_session(&child, None);
+    row.parent = session::SessionParent::Aside(source.id.clone());
+    let fork = forge_harness_storage::fork::prepare(
         &transaction,
-        &session::SessionRow::from_session(
-            &child,
-            Some(session::ForkLineage {
-                parent_id: source.id.clone(),
-                source_turn_id: None,
-                copied_native_history: false,
-                state: None,
-            }),
-        ),
+        &source.id,
+        row,
+        forge_harness_storage::fork::Boundary::Fresh,
     )?;
+    forge_harness_storage::fork::commit(&transaction, fork, None)?;
     transaction.commit()?;
 
     let child_override = session::settings_overrides(&connection, &child.id)?

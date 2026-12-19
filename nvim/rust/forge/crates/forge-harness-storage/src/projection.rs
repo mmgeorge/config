@@ -6,7 +6,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashMap, sync::Arc};
 
 pub mod exchange;
-pub mod open;
 pub mod plan_edits;
 
 /// Pin a body to the byte extent visible to the requesting transcript.
@@ -51,55 +50,6 @@ impl Body<'_> {
 }
 
 pub type TextPrefixBatch<'source> = HashMap<(&'source str, u64), Arc<[u8]>>;
-
-/// Read the unique opening and reply prefixes in one statement.
-pub fn text_prefixes<'source>(
-    connection: &Connection,
-    ranges: Vec<(&'source str, u64, bool)>,
-    page_bytes: usize,
-) -> Result<TextPrefixBatch<'source>> {
-    if ranges.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut prefixes = vec![Vec::new(); ranges.len()];
-    let mut statement = connection.prepare_cached(
-        "WITH requested AS (
-             SELECT CAST(key AS INTEGER) AS request_id,
-                    json_extract(value, '$[0]') AS body_id,
-                    json_extract(value, '$[1]') AS byte_end,
-                    json_extract(value, '$[2]') AS is_opening
-             FROM json_each(?1)
-         )
-         SELECT request_id,
-                substr(CAST(coalesce(opening.opening_text, response.body) AS BLOB),
-                    1, min(byte_end, ?2)),
-                length(CAST(coalesce(opening.opening_text, response.body) AS BLOB))
-         FROM requested
-         LEFT JOIN exchange AS opening ON requested.is_opening
-             AND opening.opening_stream_id = requested.body_id AND opening.opening_text IS NOT NULL
-         LEFT JOIN exchange_text AS response ON NOT requested.is_opening
-             AND response.stream_id = requested.body_id AND response.body IS NOT NULL",
-    )?;
-    let mut rows = statement.query(params![serde_json::to_string(&ranges)?, page_bytes])?;
-    while let Some(row) = rows.next()? {
-        let request: usize = row.get(0)?;
-        let extent = row.get::<_, Option<u64>>(2)?.unwrap_or_default();
-        let (body_id, end, _) = ranges[request];
-        ensure!(end <= extent, "saved body {body_id} is incomplete");
-        prefixes[request] = row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default();
-    }
-    for ((stream, end, _), prefix) in ranges.iter().zip(&prefixes) {
-        ensure!(
-            prefix.len() == usize::try_from(*end)?.min(page_bytes),
-            "saved text prefix for {stream} is incomplete"
-        );
-    }
-    Ok(ranges
-        .into_iter()
-        .map(|(body_id, end, _)| (body_id, end))
-        .zip(prefixes.into_iter().map(Arc::from))
-        .collect())
-}
 
 /// Get the saved tool identity for its exact owner and provider item.
 pub fn indexed_tool_opening(
@@ -148,7 +98,7 @@ pub fn has_preceding_entry(
                          AND (opened_at_ms, id) < (?2, ?3))
              OR EXISTS(SELECT 1 FROM notice
                        WHERE session_id = ?1 AND exchange_id IS NULL
-                         AND display_at_ms < ?2 AND kind NOT IN (0, 1, 2, 18, 19, 20)
+                         AND display_at_ms < ?2 AND kind NOT BETWEEN 17 AND 21 AND kind NOT IN (0, 1, 2)
                          AND retired_at_ms IS NULL)
              OR EXISTS(SELECT 1 FROM compaction
                        WHERE session_id = ?1 AND exchange_id IS NULL
@@ -199,8 +149,7 @@ pub fn opening_question(
 ) -> Result<Option<Option<String>>> {
     let local = connection
         .query_row(
-            "SELECT target.question_set_id FROM exchange AS owner
-         LEFT JOIN question AS target ON target.id = owner.opening_question_id
+            "SELECT owner.opening_question_set_id FROM exchange AS owner
          WHERE owner.id = ?1 AND owner.session_id = ?2
            AND owner.history_disposition = 0 AND owner.retracted_at_ms IS NULL",
             params![exchange_id, viewing_session],

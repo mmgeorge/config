@@ -402,8 +402,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         assert_eq!(*provider.input.lock().unwrap(), ["initial request".to_owned(), wire_input.clone()]);
         assert_eq!(exchange.response().unwrap().1.text(), answer);
         assert!(exchange.input_node("boundary-message").is_none());
-        let history = crate::storage::test::raw_connection(data.path())?;
-        assert!(crate::storage::pending_messages::load(&history, &broker.session.id, "boundary-message")?.is_none());
+        assert!(broker.pending.get("boundary-message").is_none());
         Ok::<(), crate::error::HarnessError>(())
     }.await
 }

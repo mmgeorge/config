@@ -103,16 +103,49 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
         ..provider_row("Conversation", label, Provider, reason)
     };
     match id {
-        CapabilityId::Prompt => required("Streaming prompts", "Send a message and display the provider's response as it arrives, including progress and tool activity."),
-        CapabilityId::Cancel => required("Cancel active work", "Ask the provider to stop the current turn. Stopping work leaves completed edits on disk."),
-        CapabilityId::Resume => required("Resume conversation", "Reconnect to the provider's saved conversation so the next prompt continues with its earlier context."),
-        CapabilityId::Cleanup => required("Collect provider execution", "Wait for outstanding provider work to finish and release its resources before closing the session."),
-        CapabilityId::Tools => required("Harness control tools", "Let the provider call tools registered by Forge. Session settings determine which tools are available."),
+        CapabilityId::Prompt => required(
+            "Streaming prompts",
+            "Send a message and display the provider's response as it arrives, including progress and tool activity.",
+        ),
+        CapabilityId::Cancel => required(
+            "Cancel active work",
+            "Ask the provider to stop the current turn. Stopping work leaves completed edits on disk.",
+        ),
+        CapabilityId::Resume => required(
+            "Resume conversation",
+            "Reconnect to the provider's saved conversation so the next prompt continues with its earlier context.",
+        ),
+        CapabilityId::Cleanup => required(
+            "Collect provider execution",
+            "Wait for outstanding provider work to finish and release its resources before closing the session.",
+        ),
+        CapabilityId::Tools => required(
+            "Harness control tools",
+            "Let the provider call tools registered by Forge. Session settings determine which tools are available.",
+        ),
         CapabilityId::NativeFork => provider_row(
             "History",
             "Fork provider conversation",
             Provider,
             "Start a separate conversation from a point in provider history. Later prompts in the new branch leave the original conversation unchanged.",
+        ),
+        CapabilityId::ProviderMultiplexing => provider_row(
+            "Conversation",
+            "Provider multiplexing",
+            Provider,
+            "Share a compatible native instance across interactive sessions, Background and utility work. Each conversation retains its own binding.",
+        ),
+        CapabilityId::IndependentTermination => provider_row(
+            "Conversation",
+            "Independent termination",
+            Provider,
+            "Collect one binding after failed cancellation while preserving sibling conversations on the provider instance.",
+        ),
+        CapabilityId::LiveForkAdoption => provider_row(
+            "History",
+            "Live fork adoption",
+            Provider,
+            "Keep the copied history's configured native binding and event reader. Begin using the new conversation without a separate resume.",
         ),
         CapabilityId::NativeCompact => provider_row(
             "History",
@@ -239,7 +272,7 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
                 "Harness",
                 "Generate recap, session name, and commit text",
                 Provider,
-            "Use a separate prompt for short text such as a recap or commit message. Its output stays out of the main conversation.",
+                "Use a separate prompt for short text such as a recap or commit message. Its output stays out of the main conversation.",
             )
         },
         CapabilityId::NativeAgentSuppression => provider_row(
@@ -256,7 +289,7 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
                 "Skills",
                 "Apply skill selection",
                 Provider,
-            "Choose which skills the provider should load. Forge saves the selection and checks whether the provider applied it.",
+                "Choose which skills the provider should load. Forge saves the selection and checks whether the provider applied it.",
             )
         },
         CapabilityId::McpMutation => ProviderRowText {
@@ -267,7 +300,7 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
                 "MCP",
                 "Apply MCP selection",
                 Provider,
-            "Choose which MCP servers the session should use. Forge stores this preference separately from the provider's own configuration.",
+                "Choose which MCP servers the session should use. Forge stores this preference separately from the provider's own configuration.",
             )
         },
         CapabilityId::McpRuntimeStatus => provider_row(
@@ -504,8 +537,11 @@ fn provider_capability_row(capability: &Capability) -> CapabilityRow {
         support: capability.support.clone(),
         application: capability.application,
         method: (!matches!(capability.support, Support::Unsupported)).then_some(capability.method),
-        unavailable: matches!(capability.support, Support::Unsupported)
-            .then_some(capability.unavailable.unwrap_or(UnavailableReason::Unsupported)),
+        unavailable: matches!(capability.support, Support::Unsupported).then_some(
+            capability
+                .unavailable
+                .unwrap_or(UnavailableReason::Unsupported),
+        ),
         reason,
     }
 }

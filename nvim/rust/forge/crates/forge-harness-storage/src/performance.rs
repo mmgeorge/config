@@ -12,24 +12,17 @@ use forge_exchange::{HistoryDisposition, turn::MessageState};
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 const TIMINGS: &str = r#"
-WITH RECURSIVE family(id) AS (
-    SELECT ?1
-    UNION
-    SELECT child.id FROM family
-    JOIN session child ON child.parent_id = family.id AND child.deleted = 0
-    JOIN subagent ON subagent.session_id = child.id
-),
-eligible AS (
+WITH eligible AS (
     SELECT t.id, t.exchange_id, t.provider, t.model_id, t.reasoning_effort,
            t.requested_service_tier AS tier,
-           t.started_at_ms, t.finished_at_ms, e.session_id IN family AS in_session,
+           t.started_at_ms, t.finished_at_ms, e.session_id = ?1 AS in_session,
            t.output_tokens, t.estimated_model_active_ms, t.completion_reason, t.native_model_active_ms
     FROM turn t
     JOIN exchange e ON e.id = t.exchange_id
     JOIN session s ON s.id = e.session_id AND s.deleted = 0
     WHERE t.state = ?4 AND e.history_disposition = ?5
       AND t.finished_at_ms BETWEEN t.started_at_ms AND ?2
-      AND (e.session_id IN family OR t.finished_at_ms >= ?3)
+      AND (e.session_id = ?1 OR t.finished_at_ms >= ?3)
 ),
 matched AS (
     SELECT eligible.*, max(in_session) OVER (
@@ -267,8 +260,11 @@ mod tests {
         }
         let now = 32 * DAY_MS;
         connection.execute_batch(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-             VALUES (1, 'current', 3, 0, 0), (2, 'other', 3, 0, 0)",
+            "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'current', 3, 0, 0, '/workspace'), (2, 'other', 3, 0, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
+             RELEASE fixture_exchange;",
         )?;
         for (id, exchange, offset, first_output, input) in [
             (1, 1, 500, 40, Some("fast")),

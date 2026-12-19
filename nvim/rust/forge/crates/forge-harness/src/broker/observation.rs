@@ -114,7 +114,6 @@ impl InputReadiness {
 
 /// Shares durable queries and published transient state without acquiring the execution owner.
 pub(crate) struct BrokerObserver {
-    pub(super) saved_children: Vec<super::ObservedTimeline>,
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     pub(super) presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     pub(crate) input: Arc<crate::input::SessionInputQueue>,
@@ -140,6 +139,7 @@ pub(crate) struct BrokerObserver {
     pub(super) snapshot_revision: AtomicU64,
     pub(super) metadata: RwLock<ObservationMetadata>,
     pub(super) opening_projection: RwLock<Option<Arc<OpeningProjection>>>,
+    pub(super) reserved_session: RwLock<Option<HarnessSession>>,
     pub(crate) plan_file: Arc<PlanFileStore>,
     pub(super) permission_coordinator: Arc<PermissionCoordinator>,
     pub(super) permission_store: Arc<RwLock<PermissionStore>>,
@@ -175,6 +175,23 @@ pub(super) struct OpeningProjection {
     agent_summary: std::collections::HashMap<String, AgentSummary>,
 }
 
+impl OpeningProjection {
+    pub(super) fn fresh(
+        settings: crate::settings::PortableSettings,
+        ask_model: crate::settings::AskModel,
+    ) -> Self {
+        Self {
+            revision: 0,
+            agent_revision: 0,
+            settings,
+            ask_model,
+            access_preference: None,
+            artifacts: Vec::new(),
+            agent_summary: Default::default(),
+        }
+    }
+}
+
 enum SnapshotSource<'exchange> {
     Timeline { retained: &'exchange [String] },
     OwnedTimeline { retained: &'exchange [String] },
@@ -184,6 +201,14 @@ enum SnapshotSource<'exchange> {
 }
 
 impl BrokerObserver {
+    pub(super) fn creation_committed(&self) -> Result<()> {
+        self.reserved_session
+            .write()
+            .map_err(|_| crate::HarnessError::Poisoned("reserved session lock poisoned"))?
+            .take();
+        Ok(())
+    }
+
     /// Read the portable choices carried by this session's execution state.
     pub(super) fn resident_settings(&self) -> Result<crate::settings::PortableSettings> {
         self.opening_projection
@@ -531,6 +556,27 @@ impl BrokerObserver {
         source: SnapshotSource<'_>,
     ) -> Result<BrokerSnapshot> {
         let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let reserved = self
+            .reserved_session
+            .read()
+            .map_err(|_| crate::HarnessError::Poisoned("reserved session lock poisoned"))?
+            .clone();
+        if let Some(session) = reserved {
+            let metadata = self
+                .metadata
+                .read()
+                .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?
+                .clone();
+            return self.build(
+                store,
+                &session,
+                &metadata,
+                Vec::new(),
+                Some(Default::default()),
+                revision,
+                SnapshotSource::Resident,
+            );
+        }
         store.read_snapshot(|| {
             let mut session = store
                 .load_session(&self.session_id)?
@@ -541,7 +587,7 @@ impl BrokerObserver {
                 .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?
                 .clone();
             session.context_usage = metadata.context_usage.clone();
-            let agents = load_agent_registry(store, &session.id)?.list();
+            let agents = Vec::new();
             self.build(store, &session, &metadata, agents, None, revision, source)
         })
     }
@@ -567,8 +613,7 @@ impl BrokerObserver {
             projection.agent_summary.clone_from(&summary);
         }
         Ok(AgentSnapshot {
-            observed: self.saved_children.iter().cloned()
-                .chain(broker.observed_children.timelines()).collect(),
+            observed: broker.observed_children.timelines(),
             revision,
             runtime_epoch: self.runtime_epoch.clone(),
             summary,
@@ -633,7 +678,8 @@ impl BrokerObserver {
             broker.session_view()?
         };
         let agents = broker.agent_registry.list();
-        let summary = (broker.session.id == self.session_id).then(|| broker.saved_agent_summary.clone());
+        let summary =
+            (broker.session.id == self.session_id).then(|| broker.saved_agent_summary.clone());
         let mut result = self.build(
             &broker.store,
             &session,
@@ -646,8 +692,11 @@ impl BrokerObserver {
         if broker.session.id == self.session_id {
             // Opening and resident snapshots omit transcript bodies but must
             // preserve the same navigable destinations as an agent update.
-            if result.agent.observed.len() == self.saved_children.len() {
-                result.agent.observed.extend(broker.observed_children.timelines());
+            if result.agent.observed.is_empty() {
+                result
+                    .agent
+                    .observed
+                    .extend(broker.observed_children.timelines());
             }
             let mut published = self
                 .metadata
@@ -957,16 +1006,9 @@ impl BrokerObserver {
                     .map(|question| question.exchange_id.clone()),
             };
         }
-        let status = self
-            .hand_off_phase(task, status)?
-            .blocked_by(task)
-            .preparing_fork(&source_session.provider_fork_state);
+        let status = self.hand_off_phase(task, status)?.blocked_by(task);
 
-        let agent_exchange_list = if resident.is_some() {
-            Vec::new()
-        } else {
-            store.list_session_agent_exchange_metadata(&source_session.id, &agent_run_list)?
-        };
+        let agent_exchange_list = Vec::new();
         {
             session_event_list.retain(|event| {
                 event.owner.exchange_id().is_none_or(|owner| {
@@ -1016,7 +1058,8 @@ impl BrokerObserver {
         let observed_agents = if source_session.id == self.session_id
             && (include_timeline || matches!(source, SnapshotSource::ClientState))
         {
-            self.presentation.lock()
+            self.presentation
+                .lock()
                 .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                 .observed_children()
         } else {
@@ -1166,9 +1209,10 @@ impl BrokerObserver {
             active_wait,
             prompt_recall,
             agent: AgentSnapshot {
-                observed: self.saved_children.iter()
-                    .filter(|_| source_session.id == self.session_id)
-                    .cloned().chain(observed_agents.iter().map(super::ObservedTimeline::from)).collect(),
+                observed: observed_agents
+                    .iter()
+                    .map(super::ObservedTimeline::from)
+                    .collect(),
                 revision,
                 runtime_epoch: self.runtime_epoch.clone(),
                 summary: agent_summary,

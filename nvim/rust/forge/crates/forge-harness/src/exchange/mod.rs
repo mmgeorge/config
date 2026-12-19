@@ -12,6 +12,7 @@ mod notification;
 pub(crate) use failure::storage_failure;
 mod foreground_publication;
 mod input_command;
+pub(crate) use input_command::prepare_provisional_input;
 mod input_delivery;
 pub(crate) mod input_target;
 mod observation_recovery;
@@ -77,9 +78,9 @@ pub use forge_exchange::metrics::ExchangeMetrics;
 pub use forge_exchange::task::{ExchangeOpening, TaskStart};
 pub(crate) use forge_exchange::tool_event;
 pub(crate) use forge_exchange::{
-    AcceptedInputSourceEdit, ApprovalObservationEdit,
-    CommittedBackgroundTool, CommittedInputPlacement, MessageAppend, MessageUpdate,
-    NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart, PreparedInput, ProjectedInput,
+    AcceptedInputSourceEdit, ApprovalObservationEdit, CommittedBackgroundTool,
+    CommittedInputPlacement, MessageAppend, MessageUpdate, NativeInputHistoryEdit,
+    NativeInputSourceEdit, NativeTurnStart, PreparedInput, ProjectedInput,
     TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate, ToolMetadataUpdate,
     ToolOutputAppend, ToolOutputReplacement,
 };

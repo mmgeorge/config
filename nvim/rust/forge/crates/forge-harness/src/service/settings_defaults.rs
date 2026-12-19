@@ -12,15 +12,25 @@ pub(super) async fn resolve(
 ) -> Result<()> {
     let catalog = catalog(registry, provider, workspace, initial).await?;
     if patch.model.is_some() || patch.effort.as_deref() == Some("default") {
-        let id = patch.model.as_deref().unwrap_or(&catalog.initial_model.model);
+        let id = patch
+            .model
+            .as_deref()
+            .unwrap_or(&catalog.initial_model.model);
         let selected = ProviderModel::resolve_model(&catalog.models, id)
             .context("the selected model is unavailable")?;
         let effort = patch.effort.as_deref().filter(|level| *level != "default");
         if let Some(level) = effort {
-            ensure!(selected.reasoning.iter().any(|candidate| candidate == level),
-                "the selected reasoning effort is unavailable");
+            ensure!(
+                selected
+                    .reasoning
+                    .iter()
+                    .any(|candidate| candidate == level),
+                "the selected reasoning effort is unavailable"
+            );
         }
-        patch.effort = effort.or_else(|| selected.default_effort()).map(str::to_owned);
+        patch.effort = effort
+            .or_else(|| selected.default_effort())
+            .map(str::to_owned);
         if patch.model.is_some() {
             patch.model = Some(selected.id.clone());
         }
@@ -28,7 +38,8 @@ pub(super) async fn resolve(
     if let Some(selection) = &mut patch.ask_model
         && selection.model.is_some()
     {
-        *selection = selection.resolve_override(&catalog.models)
+        *selection = selection
+            .resolve_override(&catalog.models)
             .map_err(|error| crate::HarnessError::External(Box::new(error)))?;
     }
     Ok(())
@@ -72,6 +83,7 @@ pub(super) fn save(
 pub(super) fn workspace_adapter(
     registry: &SessionControllerRegistry,
     provider: &str,
+    workspace: &str,
 ) -> Result<Arc<crate::provider::Provider>> {
     let kind = registry.runtime.providers.select(provider)?;
     let launch = registry
@@ -87,15 +99,17 @@ pub(super) fn workspace_adapter(
             kind,
             command: Vec::new(),
         });
-    crate::provider::build(
-        &registry.runtime.source,
+    let launch = registry.runtime.configured_provider_launch(launch);
+    Ok(crate::provider::Provider::acquire(
+        &registry.runtime.provider_instances,
         forge_provider_api::registry::ProviderPurpose::Discovery,
         launch,
         Arc::new(crate::provider::approval::PermissionCoordinator::new(
             registry.runtime.permission_store.clone(),
         )),
         PathBuf::from(&registry.initialize.data_root),
-    )
+        Path::new(workspace),
+    )?)
 }
 
 pub(super) fn workspace_context(workspace: &str) -> forge_provider_api::QueryContext {
@@ -111,7 +125,7 @@ pub(super) async fn catalog(
     workspace: &str,
     mut initial_model: crate::settings::InitialModel,
 ) -> Result<ModelCatalog> {
-    let adapter = workspace_adapter(registry, provider)?;
+    let adapter = workspace_adapter(registry, provider, workspace)?;
     let mut capability = adapter.descriptor().capability.clone();
     let result = tokio::time::timeout(
         Duration::from_secs(30),
@@ -147,7 +161,7 @@ pub(super) async fn skills(
     provider: &str,
     workspace: &str,
 ) -> Result<Vec<crate::provider::SkillDefinition>> {
-    let adapter = workspace_adapter(registry, provider)?;
+    let adapter = workspace_adapter(registry, provider, workspace)?;
     let result = adapter.reported_skills(workspace_context(workspace)).await;
     let cleanup = tokio::time::timeout(Duration::from_secs(30), adapter.shutdown())
         .await

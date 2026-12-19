@@ -83,6 +83,13 @@ impl TemporaryGenerationOperations {
 /// claiming unsupported changes. Catalog reads never become configuration writes.
 #[async_trait]
 pub trait Provider: Send + Sync + 'static {
+    /// Report whether this instance can still admit new independent bindings.
+    /// Shared adapters must fence this flag when their instance generation is lost.
+    /// This is a local observation and must never wait on native I/O.
+    fn instance_healthy(&self) -> bool {
+        true
+    }
+
     /// Read the registration baseline or one exact binding's negotiated capabilities.
     ///
     /// Never start a process or probe the provider here. A stale binding must fail even
@@ -147,6 +154,23 @@ pub trait Provider: Send + Sync + 'static {
         context.check_admission(ProviderOperation::ThreadFork)?;
         let _ = request;
         Err(UnsupportedCapability(ProviderFeature::NativeFork).into())
+    }
+
+    /// Copy stable history once and optionally transfer the resulting configured binding.
+    ///
+    /// History-only adapters release any native target writer before returning. Live
+    /// adoption requires the complete target policy, independently scoped callbacks
+    /// and cleanup under the retained operation. A live result transfers its reader
+    /// once, and an ambiguous failure never authorizes a second native copy.
+    async fn thread_fork_open(
+        &self,
+        context: OperationContext,
+        request: ForkOpenRequest,
+    ) -> Result<ForkOutcome, ProviderError> {
+        let request = request.history_request()?;
+        self.thread_fork(context, request)
+            .await
+            .map(ForkOutcome::History)
     }
 
     /// Prove that a checkpoint belongs to the exact binding and native history given by the caller.

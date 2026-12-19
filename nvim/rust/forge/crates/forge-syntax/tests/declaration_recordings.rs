@@ -187,9 +187,16 @@ fn declaration_consumers_match_recordings() {
 #[test]
 fn lua_indexed_test_functions_round_trip_through_plan_contract() {
     let path = "harness.test.lua";
-    let source = "local T = {}\nT[\"Interrupt, key=I\"] = function(key) return key end\nreturn T\n";
+    let source = concat!(
+        "local T = {}\n",
+        "T[\"Routes\"] = route_group()\n",
+        "T[\"Routes\"][\"A, key=I\"] = function(key) return key end\n",
+        "return T\n",
+    );
     let overview = DeclarationOverview::extract(path, source).unwrap();
-    assert!(overview.contains("T[\"Interrupt, key=I\"] = function(key) end"));
+    assert!(overview.contains("T[\"Routes\"] = nil"));
+    assert!(overview.contains("T[\"Routes\"][\"A, key=I\"] = function(key) end"));
+    assert!(!overview.contains("route_group"));
     assert!(!overview.contains("return key"));
     DeclarationContract::parse(path, &overview)
         .unwrap_or_else(|error| panic!("{error:?}: {overview}"));

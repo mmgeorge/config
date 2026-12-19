@@ -152,22 +152,6 @@ impl SessionPhase {
             (phase, _) => phase,
         }
     }
-
-    /// Name a forked session's provider preparation in place of an idle phase.
-    ///
-    /// A prompt sent to a fork before the provider has copied the source conversation waits on
-    /// that copy, which can take many seconds under load. Without this phase the status split
-    /// stayed empty while the prompt read `[submitting]`.
-    pub(crate) fn preparing_fork(self, fork_state: &crate::session::ProviderForkState) -> Self {
-        match (self, fork_state) {
-            (
-                Self::Idle,
-                crate::session::ProviderForkState::Preparing { .. }
-                | crate::session::ProviderForkState::WaitingForTurn { .. },
-            ) => Self::PreparingFork,
-            (phase, _) => phase,
-        }
-    }
 }
 
 /// Represents the authoritative workflow phase exposed to one session timeline.
@@ -187,9 +171,6 @@ pub enum SessionPhase {
     Blocked {
         reason: String,
     },
-    /// The provider is still copying the source conversation into this forked session, and
-    /// provider-bound input waits until it finishes.
-    PreparingFork,
     /// The owner is collecting the exchange's turn. The status never names this interval:
     /// it reads as stopped when the turn was cancelled and as work when the turn runs again.
     Stopping {
@@ -545,7 +526,6 @@ impl SessionPhase {
                 | Self::RetryingProvider { .. }
                 | Self::Compacting { .. }
                 | Self::WaitingForAgent { .. }
-                | Self::PreparingFork
                 | Self::Stopping {
                     collection: crate::exchange::ExchangeCollection::Pending
                         | crate::exchange::ExchangeCollection::Settling,

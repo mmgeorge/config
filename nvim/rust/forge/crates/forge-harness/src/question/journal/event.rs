@@ -5,7 +5,7 @@ use crate::provider::ProviderInput;
 use crate::question::{QuestionOutbox, QuestionSnapshot, QuestionState};
 use crate::storage::event_questions::{self, Opening};
 use crate::storage::pending_messages::{
-    self, PendingMessage, PendingPayload, PendingSource, QuestionSource,
+    PendingMessage, PendingPayload, PendingSource, QuestionSource,
 };
 
 use super::{OperationReceipt, PendingChanges, pending_key, request_digest};
@@ -175,7 +175,6 @@ pub(super) fn save(
     for id in &state.original_replies {
         if !retained.contains(id.as_str()) {
             let key = pending_key(session, id);
-            pending_messages::remove(connection, session, &key)?;
             changes.removed.push(key);
         }
     }
@@ -212,7 +211,6 @@ pub(super) fn save(
                     exchange_ids,
                 },
             )?;
-            pending_messages::enqueue(connection, &pending)?;
             changes.enqueued.push(pending);
         }
     }

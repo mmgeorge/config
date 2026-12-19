@@ -37,7 +37,6 @@ pub(crate) fn persist_test_session(root: &std::path::Path, id: &str) -> crate::e
         approval_mode: crate::session::ApprovalMode::Ask,
         created_at_ms: 0,
         updated_at_ms: 0,
-        provider_fork_state: crate::session::ProviderForkState::Ready,
         aside: None,
         purpose: Default::default(),
         background: false,

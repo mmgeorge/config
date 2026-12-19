@@ -1,40 +1,64 @@
-//! Resolve and store the exact fork boundary under the admitting transaction.
+//! Select completed root turns before a native fork and commit only successful children.
 use crate::ensure;
 use crate::{Context, Result};
 use crate::{
-    fork_lineage, identity as admission,
+    fork_lineage,
+    identity::row_id,
     session::{
         SessionParent,
-        row::{
-            self as session, ForkLineage, ForkState, ProviderForkPoint, SessionConfiguration,
-            SessionRow,
-        },
+        row::{self as session, SessionConfiguration, SessionRow},
     },
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Serialize, de::DeserializeOwned};
 
-/// Select the source's last completed turn or the final turn of a finished exchange.
+/// Select the source boundary the child will inherit.
 pub enum Boundary<'target> {
-    /// The newest finished turn with a native checkpoint, even while a later turn still runs.
-    /// A fork without a local checkpoint can reuse the turn pinned by its parent link.
-    Latest {
-        stops_at_compaction: bool,
-    },
+    /// Copy the most recent usable local or inherited checkpoint.
+    Latest { stops_at_compaction: bool },
+    /// Open a fresh discussion with no copied context.
     Fresh,
-    LatestCommitted {
-        stops_at_compaction: bool,
-    },
+    /// Copy a usable checkpoint when available, otherwise open a fresh discussion.
+    LatestCommitted { stops_at_compaction: bool },
+    /// Copy the final turn of one visible finished exchange.
     FinishedExchange {
         exchange_id: &'target str,
         turn_id: &'target str,
         stops_at_compaction: bool,
     },
-    /// Continue the source on a different provider without a native copy. The source's last
-    /// completed turn bounds the history its handoff and transcript inherit.
+    /// The authoritative live owner already retained its most recent closed exchange pin.
+    Resident(&'target ResidentCheckpoint),
+    /// Inherit transcript history while opening a fresh conversation with another provider.
     Continuation,
 }
 
+/// A complete exchange and its final native checkpoint retained by its current owner.
+#[derive(Clone, Debug)]
+pub struct ResidentCheckpoint {
+    pub exchange_id: i64,
+    pub turn_id: i64,
+    pub native: NativeBoundary,
+}
+
+/// Store the source conversation and checkpoint passed to the provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeBoundary {
+    pub provider_session_id: String,
+    pub checkpoint_id: String,
+}
+
+/// Hold the chosen lineage and a fully configured target before persisting it.
+#[derive(Clone)]
+pub struct Preparation<Task, Settings> {
+    pub child: SessionRow<Task, Settings>,
+    pub native: Option<NativeBoundary>,
+    /// Exchange that ends at this pin, if the presentation can reuse its complete rendering.
+    pub rendered_boundary: Option<i64>,
+    /// The selected pin carries the parent's entire inherited prefix.
+    pub keep_inherited_prefix: bool,
+}
+
+#[derive(Clone, Copy)]
 enum TurnHistory {
     Completed,
     WithCheckpoint,
@@ -42,35 +66,30 @@ enum TurnHistory {
 
 struct SelectedTurn {
     id: i64,
-    finished_at_ms: Option<i64>,
+    finished_at_ms: i64,
     provider_boundary_id: Option<String>,
+    rendered_boundary: Option<i64>,
 }
 
-/// Admit a child from the source's addressed turn in the caller's write transaction.
-///
-/// The caller checks provider capability and reserves the source's idle conversation
-/// only when a native copy has no usable checkpoint. Admission never waits for a turn.
-pub fn admit<
-    Task: DeserializeOwned + Serialize,
-    Settings: SessionConfiguration + DeserializeOwned,
->(
-    transaction: &Connection,
+/// Resolve an exact checkpoint against the requested parent's own native conversation.
+pub fn prepare<Task: DeserializeOwned, Settings: SessionConfiguration + DeserializeOwned>(
+    connection: &Connection,
     source_id: &str,
     mut child: SessionRow<Task, Settings>,
     boundary: Boundary<'_>,
-) -> Result<SessionRow<Task, Settings>> {
-    ensure!(
-        !transaction.is_autocommit(),
-        "fork admission requires a write transaction"
-    );
-    let mut source = session::get::<Task, Settings>(transaction, source_id)?
+) -> Result<Preparation<Task, Settings>> {
+    let source = session::get::<Task, Settings>(connection, source_id)?
         .context("fork source is unavailable")?;
     ensure!(
-        source.workspace_path == child.workspace_path,
-        "fork child and source disagree on workspace"
+        source.workspace_path == child.workspace_path
+            && child.parent.history_source() == Some(source_id),
+        "fork child and source disagree on ownership or workspace"
+    );
+    ensure!(
+        !child.deleted && child.source_turn_id.is_none(),
+        "fork child already has a boundary"
     );
     if matches!(boundary, Boundary::Continuation) {
-        // Only a user's own root chat or an ordinary fork of one can be continued elsewhere.
         ensure!(
             matches!(
                 source.parent,
@@ -88,71 +107,60 @@ pub fn admit<
             "fork child and source disagree on provider"
         );
     }
-    ensure!(
-        !child.deleted && child.fork.is_none(),
-        "fork child already has a history boundary"
-    );
 
-    let ordinary_fork = matches!(child.parent, SessionParent::Fork(_));
-    let (source_turn_id, state) = match boundary {
-        Boundary::Fresh => (None, None),
-        // A continuation copies no native history, so its fork is Ready with only its bound.
+    // Pin inherited turns against the immediate source's copy of that checkpoint.
+    let (pin, native, rendered_boundary) = match boundary {
+        Boundary::Fresh => (None, None, None),
+        Boundary::Resident(checkpoint) => {
+            ensure!(
+                source.provider_thread_id.as_deref()
+                    == Some(checkpoint.native.provider_session_id.as_str()),
+                "source native conversation changed after its checkpoint was captured"
+            );
+            (
+                Some(checkpoint.turn_id),
+                Some(checkpoint.native.clone()),
+                Some(checkpoint.exchange_id),
+            )
+        }
         Boundary::Continuation => (
-            latest_finished_turn(transaction, source_id, TurnHistory::Completed)?
-                .map(|turn| turn.id),
+            latest_finished_turn(connection, source_id, TurnHistory::Completed)?
+                .map(|turn| turn.id)
+                .or(source.source_turn_id),
+            None,
             None,
         ),
         Boundary::Latest {
             stops_at_compaction,
-        } => match latest_finished_turn(transaction, source_id, TurnHistory::WithCheckpoint)? {
-            Some(turn) => {
-                let finished_at_ms = turn
-                    .finished_at_ms
-                    .context("committed turn has no finish time")?;
-                ensure!(
-                    !stops_at_compaction
-                        || !compacted_after(transaction, source_id, finished_at_ms)?,
-                    "cannot fork at the last completed turn because the provider compacted its context after it; wait for the current turn to finish"
-                );
-                select(transaction, &source, turn, false)?
-            }
-            None => {
-                if ordinary_fork
-                    && let Some((owner, turn)) =
-                        inherited_tip(transaction, &source, stops_at_compaction)?
-                {
-                    source = owner;
-                    select(transaction, &source, turn, false)?
-                } else if source
-                    .fork
-                    .as_ref()
-                    .is_some_and(|fork| fork.copied_native_history)
-                {
-                    let point = native_point(source.provider_thread_id.as_deref(), None)?;
-                    (None, Some(ForkState::Preparing { point }))
-                } else {
-                    (None, None)
+        } => {
+            let turn =
+                match latest_finished_turn(connection, source_id, TurnHistory::WithCheckpoint)? {
+                    Some(turn) => Some(turn),
+                    None => inherited_tip(connection, source_id, source.source_turn_id)?,
                 }
-            }
-        },
+                .context("cannot fork until this chat has a completed native checkpoint")?;
+            let pin = turn.id;
+            let rendered_boundary = turn.rendered_boundary;
+            let native = select(connection, &source, turn, stops_at_compaction)?;
+            (Some(pin), Some(native), rendered_boundary)
+        }
         Boundary::LatestCommitted {
             stops_at_compaction,
         } => {
-            let turn = latest_finished_turn(transaction, source_id, TurnHistory::WithCheckpoint)?;
-            match (turn, source.provider_thread_id.as_deref()) {
-                (Some(turn), Some(_)) => {
-                    let finished_at_ms = turn
-                        .finished_at_ms
-                        .context("committed turn has no finish time")?;
-                    if stops_at_compaction
-                        && compacted_after(transaction, source_id, finished_at_ms)?
-                    {
-                        (None, None)
-                    } else {
-                        select(transaction, &source, turn, false)?
-                    }
+            let turn = latest_finished_turn(connection, source_id, TurnHistory::WithCheckpoint)?;
+            match (turn, source.provider_thread_id.as_ref()) {
+                (Some(turn), Some(_))
+                    if !stops_at_compaction
+                        || !compacted_after(connection, source_id, turn.finished_at_ms)? =>
+                {
+                    let pin = turn.id;
+                    (
+                        Some(pin),
+                        Some(select(connection, &source, turn, false)?),
+                        None,
+                    )
                 }
-                (None, _) | (Some(_), None) => (None, None),
+                _ => (None, None, None),
             }
         }
         Boundary::FinishedExchange {
@@ -160,134 +168,137 @@ pub fn admit<
             turn_id,
             stops_at_compaction,
         } => {
-            let exchange = admission::row_id(exchange_id)?;
-            let mut exchange_owner = source.id.clone();
-            if ordinary_fork
-                && source.fork.is_some()
-                && let Some((owner, _)) = fork_lineage::inherited_exchanges(transaction, source_id)?
-                    .into_iter()
-                    .find(|(_, id)| *id == exchange)
-            {
-                let native = fork_lineage::checkpoint_source(transaction, source_id, &owner)?;
-                if native != source_id {
-                    source = session::get::<Task, Settings>(transaction, native)?
-                        .context("the session that owns this exchange is unavailable")?;
-                }
-                exchange_owner = owner;
-                ensure!(
-                    source.provider == child.provider,
-                    "this exchange uses a different provider"
-                );
-            }
-            let (turn, closed, final_turn) = transaction
-                .prepare_cached(
-                    "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id,
-                            exchange.closed_at_ms IS NOT NULL,
-                            turn.id = (
-                                SELECT last.id FROM turn AS last WHERE last.exchange_id = exchange.id
-                                ORDER BY last.requested_at_ms DESC, last.id DESC LIMIT 1
-                            )
-                     FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-                     WHERE turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3
-                       AND (exchange.history_disposition = 0 OR ?4) AND exchange.retracted_at_ms IS NULL",
-                )?
-                .query_row(
-                    params![
-                        admission::row_id(turn_id)?,
-                        exchange,
-                        exchange_owner,
-                        exchange_owner != source.id
-                    ],
-                    |row| Ok((read_turn(row)?, row.get::<_, bool>(3)?, row.get::<_, bool>(4)?)),
-                )
-                .optional()?
-                .with_context(|| {
-                    format!("turn {turn_id} is outside session {source_id}'s visible history for exchange {exchange_id}")
-                })?;
-            ensure!(closed, "historical fork requires a finished exchange");
+            let exchange = row_id(exchange_id)?;
+            let inherited = fork_lineage::inherited_exchanges(connection, source_id)?
+                .into_iter()
+                .find(|(_, id)| *id == exchange);
+            let owner = inherited
+                .as_ref()
+                .map_or(source_id, |(owner, _)| owner.as_str());
             ensure!(
-                final_turn && turn.finished_at_ms.is_some(),
-                "historical fork requires the exchange's final completed turn"
+                fork_lineage::checkpoint_source(connection, source_id, owner)? == source_id,
+                "this exchange has no checkpoint in the source provider conversation"
             );
-            select(transaction, &source, turn, stops_at_compaction)?
+            let turn = connection
+                .query_row(
+                    "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id, exchange.id
+                 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+                 WHERE turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3
+                   AND turn.agent_id IS NULL AND turn.finished_at_ms IS NOT NULL
+                   AND exchange.closed_at_ms IS NOT NULL AND exchange.retracted_at_ms IS NULL
+                   AND (exchange.history_disposition = 0 OR ?4)
+                   AND turn.id = (
+                       SELECT last.id FROM turn AS last WHERE last.exchange_id = exchange.id
+                         AND last.agent_id IS NULL
+                       ORDER BY last.requested_at_ms DESC, last.id DESC LIMIT 1
+                   )",
+                    params![row_id(turn_id)?, exchange, owner, inherited.is_some()],
+                    read_turn,
+                )
+                .optional()?;
+            let turn = match turn {
+                Some(turn) => turn,
+                None => invalid_historical_boundary(connection, owner, exchange)?,
+            };
+            let pin = turn.id;
+            let rendered_boundary = turn.rendered_boundary;
+            (
+                Some(pin),
+                Some(select(connection, &source, turn, stops_at_compaction)?),
+                rendered_boundary,
+            )
         }
     };
-    ensure!(
-        source.fork.as_ref().is_none_or(|fork| fork.state.is_none()),
-        "fork source is still preparing"
-    );
-    if source.id != source_id {
-        child.parent = SessionParent::Fork(source.id.clone());
-    }
-    child.fork = Some(ForkLineage {
-        parent_id: source.id,
-        source_turn_id,
-        copied_native_history: false,
-        state,
-    });
+    let keep_inherited_prefix = pin.is_some() && pin == source.source_turn_id;
+    child.source_turn_id = pin;
+    child.repository_id = source.repository_id;
     child.task = None;
     child.provider_thread_id = None;
-    session::create_with_settings_source(transaction, &child, Some(source_id))?;
-    Ok(child)
+    child.settings.inherit(source.settings.overrides());
+    Ok(Preparation {
+        child,
+        native,
+        rendered_boundary,
+        keep_inherited_prefix,
+    })
 }
 
-/// Advance an admitted child after the exact pinned turn commits.
-///
-/// A later source turn never supplies the checkpoint. Provider execution begins
-/// after this transaction commits.
-pub fn advance_waiting<Task: DeserializeOwned, Settings: DeserializeOwned>(
+fn invalid_historical_boundary(
+    connection: &Connection,
+    owner: &str,
+    exchange_id: i64,
+) -> Result<SelectedTurn> {
+    let recorded_owner = connection
+        .query_row(
+            "SELECT session_id FROM exchange WHERE id = ?1",
+            [exchange_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    ensure!(
+        recorded_owner.as_deref() == Some(owner),
+        "selected exchange is outside session history"
+    );
+    crate::bail!(
+        "historical fork requires the final completed turn of a finished exchange in visible history"
+    )
+}
+
+/// Persist the target only after any requested native copy has succeeded.
+pub fn commit<Task: Serialize, Settings: SessionConfiguration>(
     transaction: &Connection,
-    child_id: &str,
-    now_ms: i64,
-    stops_at_compaction: bool,
+    mut prepared: Preparation<Task, Settings>,
+    native_id: Option<&str>,
 ) -> Result<SessionRow<Task, Settings>> {
     ensure!(
-        !transaction.is_autocommit(),
-        "fork advancement requires a write transaction"
+        prepared.native.is_some() == native_id.is_some()
+            && native_id.is_none_or(|id| !id.trim().is_empty()),
+        "fork result disagrees with its selected boundary"
     );
-    let child = session::get::<Task, Settings>(transaction, child_id)?
-        .context("fork child is unavailable")?;
-    let Some(ForkLineage {
-        parent_id,
-        source_turn_id: Some(pinned),
-        state: Some(ForkState::WaitingForTurn { .. }),
-        ..
-    }) = &child.fork
-    else {
-        return Ok(child);
-    };
-
-    // An admitted child keeps its pin even if the source session is subsequently tombstoned.
-    let (turn, source_thread): (SelectedTurn, Option<String>) = transaction
-        .prepare_cached(
-            "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id, session.provider_thread_id
-             FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-             JOIN session ON session.id = exchange.session_id
-             WHERE turn.id = ?1 AND session.id = ?2",
-        )?
-        .query_row(params![pinned, parent_id], |row| Ok((read_turn(row)?, row.get(3)?)))
-        .context("pending fork's selected turn is not owned by its source")?;
-    let Some(finished_at_ms) = turn.finished_at_ms else {
-        return Ok(child);
-    };
-    let failure = match (turn.provider_boundary_id.as_ref(), source_thread.as_ref()) {
-        (None, _) => Some("selected turn settled without a usable native checkpoint"),
-        (_, None) => Some("fork source has no available native conversation"),
-        (Some(_), Some(_))
-            if stops_at_compaction && compacted_after(transaction, parent_id, finished_at_ms)? =>
-        {
-            Some("The provider cannot fork before its context was compacted")
-        }
-        (Some(_), Some(_)) => None,
-    };
-    if let Some(failure) = failure {
-        session::fail_pending_fork(transaction, child_id, *pinned, failure.to_owned(), now_ms)?;
-    } else {
-        let point = native_point(source_thread.as_deref(), turn.provider_boundary_id)?;
-        session::publish_fork_boundary(transaction, child_id, *pinned, point, now_ms)?;
-    }
-    session::get::<Task, Settings>(transaction, child_id)?
-        .context("advanced fork child is unavailable")
+    let parent = prepared
+        .child
+        .parent
+        .history_source()
+        .context("fork parent is missing")?;
+    let native_source = prepared
+        .native
+        .as_ref()
+        .map(|native| native.provider_session_id.as_str());
+    let native_checkpoint = prepared
+        .native
+        .as_ref()
+        .map(|native| native.checkpoint_id.as_str());
+    let source_current = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1 AND deleted = 0 AND workspace_path = ?2
+            AND (?3 IS NULL OR (provider = ?4 AND provider_thread_id = ?3))
+            AND (?6 IS NULL OR EXISTS (
+                SELECT 1 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+                WHERE turn.id = ?6 AND turn.agent_id IS NULL AND turn.finished_at_ms IS NOT NULL
+                  AND exchange.retracted_at_ms IS NULL
+                  AND (exchange.session_id <> session.id OR exchange.history_disposition = 0)
+                  AND (?5 IS NULL OR turn.provider_boundary_id = ?5)
+            )))",
+        params![
+            parent,
+            prepared.child.workspace_path,
+            native_source,
+            prepared.child.provider,
+            native_checkpoint,
+            prepared.child.source_turn_id
+        ],
+        |row| row.get::<_, bool>(0),
+    )?;
+    ensure!(
+        source_current,
+        "source conversation changed while its history was copied"
+    );
+    prepared.child.provider_thread_id = native_id.map(str::to_owned);
+    session::insert(
+        transaction,
+        &prepared.child,
+        prepared.child.repository_id.as_deref(),
+    )?;
+    Ok(prepared.child)
 }
 
 /// Get the last compaction that could invalidate a native checkpoint.
@@ -300,60 +311,32 @@ pub fn newest_compaction(connection: &Connection, session_id: &str) -> Result<Op
         .query_row([session_id], |row| row.get(0))?)
 }
 
-/// Find the original native checkpoint without following the parent's newer work.
-///
-/// A pin can fall inside an open exchange. Only the turn must have finished. If the
-/// owner lost this checkpoint, a ready, idle fork can still copy its own conversation.
-fn inherited_tip<Task: DeserializeOwned, Settings: DeserializeOwned>(
+/// Verify that an inherited pin remains a usable checkpoint in the source's native history.
+fn inherited_tip(
     connection: &Connection,
-    source: &SessionRow<Task, Settings>,
-    stops_at_compaction: bool,
-) -> Result<Option<(SessionRow<Task, Settings>, SelectedTurn)>> {
-    let mut current = source;
-    let mut ancestor;
-    let mut seen = std::collections::HashSet::new();
-    while let SessionParent::Fork(parent) = &current.parent {
-        ensure!(seen.insert(current.id.clone()), "fork lineage has a cycle");
-        let fork = current.fork.as_ref().context("missing fork lineage")?;
-        let Some(owner) = session::get::<Task, Settings>(connection, parent)? else {
-            break;
-        };
-        // The ancestor can move independently after the fork records its history source.
-        if owner.provider != source.provider {
-            break;
-        }
-        let Some(pin) = fork.source_turn_id else {
-            if !fork.copied_native_history {
-                break;
-            }
-            ancestor = owner;
-            current = &ancestor;
-            continue;
-        };
-        // An indirect pin names a turn copied into the parent. Admission validates
-        // membership in that copy even if the original chat has since rolled back.
-        let turn = connection
-            .prepare_cached(
-                "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
-                 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-                 WHERE turn.id = ?1 AND (exchange.session_id <> ?2 OR exchange.history_disposition = 0)
-                   AND exchange.retracted_at_ms IS NULL
-                   AND turn.finished_at_ms IS NOT NULL AND turn.provider_boundary_id IS NOT NULL",
-            )?
-            .query_row(params![pin, parent], read_turn)
-            .optional()?;
-        let Some(turn) = turn else {
-            break;
-        };
-        let finished = turn.finished_at_ms.context("missing finish time")?;
-        if owner.provider_thread_id.is_none()
-            || (stops_at_compaction && compacted_after(connection, parent, finished)?)
-        {
-            break;
-        }
-        return Ok(Some((owner, turn)));
-    }
-    Ok(None)
+    source: &str,
+    pin: Option<i64>,
+) -> Result<Option<SelectedTurn>> {
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    let pinned = connection.query_row(
+        "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id,
+                    CASE WHEN exchange.closed_at_ms IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM turn AS later WHERE later.exchange_id = exchange.id AND later.agent_id IS NULL
+                            AND (later.requested_at_ms, later.id) > (turn.requested_at_ms, turn.id)
+                    ) THEN exchange.id END,
+                    exchange.session_id
+         FROM turn JOIN exchange ON exchange.id = turn.exchange_id
+         WHERE turn.id = ?1 AND turn.agent_id IS NULL AND turn.finished_at_ms IS NOT NULL
+           AND turn.provider_boundary_id IS NOT NULL AND exchange.retracted_at_ms IS NULL",
+        [pin],
+        |row| Ok((read_turn(row)?, row.get::<_, String>(4)?)),
+    ).optional()?;
+    let Some((turn, owner)) = pinned else {
+        return Ok(None);
+    };
+    Ok((fork_lineage::checkpoint_source(connection, source, &owner)? == source).then_some(turn))
 }
 
 /// Find the newest finished turn in visible history, optionally requiring a native checkpoint.
@@ -367,10 +350,15 @@ fn latest_finished_turn(
     let checkpoint = matches!(history, TurnHistory::WithCheckpoint);
     Ok(connection
         .prepare_cached(
-            "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
+            "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id,
+                    CASE WHEN exchange.closed_at_ms IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM turn AS later WHERE later.exchange_id = exchange.id AND later.agent_id IS NULL
+                            AND (later.requested_at_ms, later.id) > (turn.requested_at_ms, turn.id)
+                    ) THEN exchange.id END
              FROM exchange JOIN turn ON turn.exchange_id = exchange.id
              WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
                AND exchange.retracted_at_ms IS NULL AND turn.finished_at_ms IS NOT NULL
+               AND turn.agent_id IS NULL
                AND (?2 = 0 OR turn.provider_boundary_id IS NOT NULL)
              ORDER BY exchange.opened_at_ms DESC, exchange.id DESC,
                       turn.requested_at_ms DESC, turn.id DESC LIMIT 1",
@@ -384,6 +372,7 @@ fn read_turn(row: &Row<'_>) -> rusqlite::Result<SelectedTurn> {
         id: row.get(0)?,
         finished_at_ms: row.get(1)?,
         provider_boundary_id: row.get(2)?,
+        rendered_boundary: row.get(3)?,
     })
 }
 
@@ -392,30 +381,19 @@ fn select<Task, Settings>(
     source: &SessionRow<Task, Settings>,
     turn: SelectedTurn,
     stops_at_compaction: bool,
-) -> Result<(Option<i64>, Option<ForkState>)> {
-    let SelectedTurn {
-        id,
-        finished_at_ms,
-        provider_boundary_id,
-    } = turn;
-    let finished_at_ms = finished_at_ms.context("fork requires a completed turn")?;
+) -> Result<NativeBoundary> {
     ensure!(
-        !stops_at_compaction || !compacted_after(connection, &source.id, finished_at_ms)?,
+        !stops_at_compaction || !compacted_after(connection, &source.id, turn.finished_at_ms)?,
         "The provider cannot fork before its context was compacted"
     );
-    let boundary = provider_boundary_id.context("selected turn has no usable native checkpoint")?;
-    let point = native_point(source.provider_thread_id.as_deref(), Some(boundary))?;
-    Ok((Some(id), Some(ForkState::Preparing { point })))
-}
-
-fn native_point(
-    source_thread_id: Option<&str>,
-    checkpoint_id: Option<String>,
-) -> Result<ProviderForkPoint> {
-    let source_thread_id = source_thread_id.context("fork source has no native conversation")?;
-    Ok(ProviderForkPoint {
-        provider_session_id: Some(source_thread_id.to_owned()),
-        checkpoint_id,
+    Ok(NativeBoundary {
+        provider_session_id: source
+            .provider_thread_id
+            .clone()
+            .context("fork source has no native conversation")?,
+        checkpoint_id: turn
+            .provider_boundary_id
+            .context("selected turn has no usable native checkpoint")?,
     })
 }
 

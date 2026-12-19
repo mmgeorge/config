@@ -8,7 +8,7 @@ use forge_harness::protocol::thread::{
     ArchiveThread, GetThreadStatus, ListStatusChanges, ListThreadExchanges, ListThreads,
     OpenThread, Reservation, SourceAnchor, SourceScope,
 };
-use forge_harness::session::{ProviderForkState, SessionPurpose, WriteScope};
+use forge_harness::session::{SessionPurpose, WriteScope};
 use forge_harness::{
     attachment::PromptDraft,
     protocol::input::{ApplyInput, InputIntent, InputSubmissionTarget},
@@ -18,6 +18,47 @@ use forge_provider_api::forge::{
     StatusDiffSource,
 };
 use forge_test::provider::step;
+
+#[derive(serde::Serialize)]
+struct AttachedFork {
+    #[serde(flatten)]
+    fork: ForkSession,
+    attachment: ForkAttachment,
+}
+
+#[derive(serde::Serialize)]
+struct ForkAttachment {
+    editor_instance_id: &'static str,
+    request_id: &'static str,
+    document_id: forge_buffer::identity::DocumentId,
+    view_id: forge_buffer::identity::ViewId,
+    width: forge_buffer::width::WidthProfile,
+    viewport_rows: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
+struct AttachedForkResult {
+    #[serde(flatten)]
+    fork: forge_harness::protocol::session::ForkSnapshot,
+    attachment: AttachedForkView,
+}
+
+#[derive(serde::Deserialize)]
+struct AttachedForkView {
+    document: ForkDocument,
+}
+
+#[derive(serde::Deserialize)]
+struct ForkDocument {
+    transcript: forge_buffer::patch::BufferSnapshot,
+    #[serde(default)]
+    history_pending: bool,
+}
+
+impl forge_protocol::RpcRequest for AttachedFork {
+    const METHOD: &'static str = <ForkSession as forge_protocol::RpcRequest>::METHOD;
+    type Response = AttachedForkResult;
+}
 
 async fn history(client: &mut Client, session: &str) -> Result<Vec<String>> {
     client.provider(session).history().await
@@ -43,17 +84,8 @@ async fn fork(
 ) -> Result<String> {
     params.session_id = Some(source.into());
     let child = client.rpc(Some(source), params).await?.snapshot.session.id;
-    loop {
-        match store
-            .load_session(&child)?
-            .context("missing saved child")?
-            .provider_fork_state
-        {
-            ProviderForkState::Ready => return Ok(child),
-            ProviderForkState::Preparing { .. } => tokio::task::yield_now().await,
-            state => forge_harness::bail!("failed to copy checkpoint: {state:?}"),
-        }
-    }
+    assert!(store.load_session(&child)?.is_some());
+    Ok(child)
 }
 
 #[tokio::test]
@@ -109,6 +141,247 @@ async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> 
         .await?;
     let retained = fork(&mut test.client, &test.store, &latest, at_turn(&options[0])).await?;
     assert_eq!(history(&mut test.client, &retained).await?, completed);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn live_fork_adopts_its_binding_and_stops_without_interrupting_the_source() -> Result<()> {
+    let mut test = Test::new().await?;
+    test.chat("Inspect the orchid").await?;
+    let parent_hold = test.client.hold_turn(&test.session).await?;
+    let fork = test
+        .client
+        .rpc(Some(&test.session), ForkSession::default())
+        .await?;
+    assert!(
+        fork.fork_performance
+            .timing
+            .iter()
+            .any(|record| record.phase == "provider.adopt_live_binding")
+    );
+    let child = fork.snapshot.session.id;
+    test.client.hold_turn(&child).await?;
+    test.client
+        .rpc(
+            Some(&child),
+            forge_harness::protocol::session::StopSession {},
+        )
+        .await?;
+    assert_eq!(
+        test.store.list_exchange(&child)?[0].state(),
+        ExchangeState::Cancelled
+    );
+    test.client.release(&test.session, &parent_hold).await?;
+    assert_eq!(
+        settled(&test.store, &test.session, 2).await?[1].state(),
+        ExchangeState::Complete
+    );
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session() -> Result<()> {
+    use forge_provider_api::{
+        TurnResult,
+        turn::{TurnCompletionReason, TurnOutcome},
+    };
+    use forge_test::{TestState, provider::EventFixtureProvider, storage::WriteFailure};
+    let state = TestState::new()?;
+    let native =
+        EventFixtureProvider::new(crate::descriptor(), |request, _, start, _| async move {
+            start.observed(1).await?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            Ok(TurnResult::new(
+                TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
+                },
+                now,
+                None,
+                request.input_coverage(),
+                Vec::new(),
+                Some(format!("cut-{}", request.turn_id).try_into().unwrap()),
+            )
+            .unwrap())
+        });
+    let data = state.path().join("data");
+    let (reject, mut rejected) = tokio::sync::mpsc::unbounded_channel();
+    native.with_fork(move |_| {
+        let rejection = WriteFailure::ForkSession
+            .install(&data)
+            .expect("install fork insertion fault");
+        assert!(
+            reject.send(rejection).is_ok(),
+            "fixture owns write rejection"
+        );
+        async {
+            Ok(forge_provider_api::ProviderForkResult::unprofiled(
+                "orchard-copy".try_into().unwrap(),
+            ))
+        }
+    });
+    let providers = crate::MockProvider::default();
+    providers.session(crate::with_models(native.clone())?);
+    let mut test = Test::new().state(state).provider(providers).await?;
+    test.chat("Inspect the orchard").await?;
+    let failure = test
+        .client
+        .rpc(Some(&test.session), ForkSession::default())
+        .await
+        .unwrap_err();
+    let rejected = rejected
+        .recv()
+        .await
+        .context("native fork did not reach its terminal result")?;
+    rejected.restore()?;
+    assert!(
+        format!("{failure:#}").contains("test refused fork session"),
+        "{failure:#}"
+    );
+    assert_eq!(native.take_forks().len(), 1);
+    assert_eq!(test.store.list_session(None)?.len(), 1);
+    test.chat("Check the apples").await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn warm_attached_fork_queues_input_until_the_copy_is_committed() -> Result<()> {
+    attached_fork_while_copy_pending(true).await
+}
+
+#[tokio::test]
+async fn cold_attached_fork_pages_the_pinned_parent_while_the_copy_is_pending() -> Result<()> {
+    attached_fork_while_copy_pending(false).await
+}
+
+async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
+    use forge_provider_api::{
+        TurnResult,
+        turn::{TurnCompletionReason, TurnOutcome},
+    };
+    use forge_test::provider::EventFixtureProvider;
+    use std::sync::Arc;
+    let native =
+        EventFixtureProvider::new(crate::descriptor(), |request, _, start, _| async move {
+            start.observed(1).await?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            Ok(TurnResult::new(
+                TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
+                },
+                now,
+                None,
+                request.input_coverage(),
+                Vec::new(),
+                Some(format!("cut-{}", request.turn_id).try_into().unwrap()),
+            )
+            .unwrap())
+        });
+    let release = Arc::new(tokio::sync::Notify::new());
+    native.with_fork({
+        let release = release.clone();
+        move |_| {
+            let release = release.clone();
+            async move {
+                release.notified().await;
+                Ok(forge_provider_api::ProviderForkResult::unprofiled(
+                    "orchard-copy".try_into().unwrap(),
+                ))
+            }
+        }
+    });
+    let providers = crate::MockProvider::default();
+    providers.session(crate::with_models(native.clone())?);
+    let mut test = Test::new().provider(providers).await?;
+    test.chat("Inspect the orchard").await?;
+    if !warm {
+        for prompt in [
+            "Check the cherries",
+            "Check the pears",
+            "Check the plums",
+            "Excluded apples",
+        ] {
+            test.chat(prompt).await?;
+        }
+    }
+    test.wait_idle().await?;
+    let fork_request = if warm {
+        super::open_transcript(&test).await?;
+        ForkSession::default()
+    } else {
+        let turns = fork_choices(&mut test.client, &test.session).await?;
+        at_turn(&turns[3])
+    };
+    let fork = test
+        .client
+        .rpc(
+            Some(&test.session),
+            AttachedFork {
+                fork: fork_request,
+                attachment: ForkAttachment {
+                    editor_instance_id: "orchard-editor",
+                    request_id: "orchard-fork",
+                    document_id: forge_buffer::identity::DocumentId("orchard-doc".into()),
+                    view_id: forge_buffer::identity::ViewId("orchard-view".into()),
+                    width: Default::default(),
+                    viewport_rows: (!warm).then_some(3),
+                },
+            },
+        )
+        .await?;
+    assert!(fork.fork.fork_performance.provider_pending);
+    let child = fork.fork.snapshot.session.id;
+    assert!(test.store.load_session(&child)?.is_none());
+    if !warm {
+        use forge_harness::buffer::session::PresentationRequest;
+        let document = fork.attachment.document;
+        assert!(document.history_pending);
+        let rows = |snapshot: &forge_buffer::patch::BufferSnapshot, content: &str| {
+            snapshot
+                .block
+                .iter()
+                .any(|block| block.text.rows().any(|row| row.contains(content)))
+        };
+        assert!(!rows(&document.transcript, "Inspect the orchard"));
+        assert!(!rows(&document.transcript, "Excluded apples"));
+        let id = document.transcript.document;
+        test.client
+            .service
+            .document(
+                Some(child.clone()),
+                PresentationRequest::HistoryBefore {
+                    document: id.clone(),
+                    revision: document.transcript.revision,
+                },
+                &test.client.sink,
+            )
+            .await?;
+        let snapshot = test
+            .client
+            .service
+            .document(
+                Some(child.clone()),
+                PresentationRequest::Snapshot { document: id },
+                &test.client.sink,
+            )
+            .await?
+            .into_snapshot()?;
+        assert!(rows(&snapshot, "Inspect the orchard"));
+        assert!(!rows(&snapshot, "Excluded apples"));
+    }
+    test.client
+        .submit(&child, "child-prompt", "Check the apples")
+        .await?;
+    assert!(test.store.list_exchange(&child)?.is_empty());
+    release.notify_one();
+    let saved = settled(&test.store, &child, 1).await?;
+    assert_eq!(saved[0].prompt, "Check the apples");
+    assert_eq!(native.take_forks().len(), 1);
     test.shutdown().await
 }
 
@@ -204,7 +477,10 @@ async fn standalone_provider_matches_new_chat_and_cannot_change_on_retry() -> Re
             .await?;
         settled(&test.store, session, 1).await?;
     }
-    let saved = test.store.load_session(&id)?.context("missing discussion")?;
+    let saved = test
+        .store
+        .load_session(&id)?
+        .context("missing discussion")?;
     let new = test.store.load_session(&new.id)?.context("missing chat")?;
     assert_eq!(saved.provider, "claude");
     assert_eq!(saved.model, "alternate-model");
@@ -768,15 +1044,11 @@ async fn failed_discussion_fork_reports_an_unavailable_native_checkpoint() -> Re
         .rpc(Some(&test.session), open.clone())
         .await
         .unwrap_err();
-    let saved = test
-        .store
-        .load_session(id)?
-        .context("failed fork was not saved")?;
-    let ProviderForkState::Failed { message, .. } = saved.provider_fork_state else {
-        forge_harness::bail!("native failure was not stored: {failure:#}");
-    };
-    assert!(format!("{failure:#}").contains(&message), "{failure:#}");
-    assert!(saved.provider_session_id.is_none());
+    assert!(
+        format!("{failure:#}").to_lowercase().contains("checkpoint"),
+        "{failure:#}"
+    );
+    assert!(test.store.load_session(id)?.is_none());
     test.client.release(&test.session, &hold).await?;
     test.shutdown().await
 }

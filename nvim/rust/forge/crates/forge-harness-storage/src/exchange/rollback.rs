@@ -59,20 +59,12 @@ pub fn require_saved_descendants(
 ) -> Result<()> {
     let pending = connection
         .query_row(
-            "WITH RECURSIVE tree(id, session_id, assigning_exchange_id, state) AS (
-             SELECT id, session_id, assigning_exchange_id, state FROM exchange
-             WHERE id = ?1 AND session_id = ?2
-             UNION
-             SELECT child.id, child.session_id, child.assigning_exchange_id, child.state
-             FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
-                  AND child.assigning_session_id = tree.session_id
-         )
-         SELECT child.assigning_exchange_id, child.session_id, child.id, child.state,
-             EXISTS (SELECT 1 FROM turn WHERE turn.exchange_id = child.id AND turn.state IN (0, 1))
-                AS has_open_turn
-         FROM tree AS child
-         WHERE child.id <> ?1 AND (child.state IN (0, 1, 2) OR has_open_turn)
-         ORDER BY child.id LIMIT 1",
+            "SELECT e.id, a.id, e.id, e.state,
+                    EXISTS (SELECT 1 FROM turn t WHERE t.exchange_id = a.exchange_id
+                            AND t.agent_id = a.id AND t.state IN (0, 1)) AS has_open_turn
+             FROM exchange e JOIN agent a ON a.exchange_id = e.id
+             WHERE e.id = ?1 AND e.session_id = ?2 AND a.state = 'active'
+             ORDER BY a.id LIMIT 1",
             params![parent_id, session_id],
             |row| {
                 Ok((
@@ -85,10 +77,10 @@ pub fn require_saved_descendants(
             },
         )
         .optional()?;
-    if let Some((parent_id, child_session, exchange_id, state, has_open_turn)) = pending {
+    if let Some((parent_id, agent_id, exchange_id, state, has_open_turn)) = pending {
         return Err(DescendantUnsettled {
             parent_exchange_id: Some(parent_id),
-            agent_id: forge_thread_identity::primary_agent_id(&child_session),
+            agent_id,
             exchange_id,
             state: Some(state),
             obligation: if has_open_turn {
@@ -120,15 +112,7 @@ pub fn indexed_checkpoint_owner(
 ) -> Result<String> {
     connection
         .query_row(
-            "WITH RECURSIVE ancestry(id) AS (
-                 SELECT ?2 UNION
-                 SELECT child.assigning_exchange_id FROM exchange AS child JOIN ancestry
-                   ON child.id = ancestry.id
-                 WHERE child.assigning_exchange_id IS NOT NULL
-             )
-             SELECT exchange.id FROM ancestry JOIN exchange ON exchange.id = ancestry.id
-             WHERE exchange.session_id = ?1
-               AND exchange.assigning_exchange_id IS NULL",
+            "SELECT id FROM exchange WHERE session_id = ?1 AND id = ?2",
             params![session, row_id(selected)?],
             |row| read_id(row, 0),
         )
@@ -136,19 +120,16 @@ pub fn indexed_checkpoint_owner(
         .context("selected exchange has no checkpoint owner in this session")
 }
 
-/// Validate local roots and every managed child before a native rewind.
+/// Validate local roots and their observed activity before a native rewind.
 pub fn indexed_rollback_scope(
     connection: &Connection,
     session_id: &str,
     roots: &[String],
 ) -> Result<Vec<RollbackExchange>> {
     let mut statement = connection.prepare_cached(
-            "WITH RECURSIVE tree(id, root) AS (
-                 SELECT value, CAST(key AS INTEGER) FROM json_each(?1)
-                 UNION
-                 SELECT child.id, tree.root
-                 FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
-             ), unique_scope AS (SELECT id, min(root) AS root FROM tree GROUP BY id)
+            "WITH unique_scope AS (
+                 SELECT value AS id, min(CAST(key AS INTEGER)) AS root FROM json_each(?1) GROUP BY value
+             )
              SELECT scope.id, scope.root, work.session_id, work.state, work.opened_at_ms,
                     work.history_disposition,
                     json_array(
@@ -171,7 +152,7 @@ pub fn indexed_rollback_scope(
                          FROM notice WHERE exchange_id = work.id)
                     ),
                     EXISTS (SELECT 1 FROM turn
-                            WHERE exchange_id = work.id AND finished_at_ms IS NULL)
+                            WHERE exchange_id = work.id AND agent_id IS NULL AND finished_at_ms IS NULL)
              FROM unique_scope AS scope LEFT JOIN exchange AS work ON work.id = scope.id
              ORDER BY scope.root, work.opened_at_ms, scope.id",
         )?;
@@ -239,8 +220,7 @@ pub fn snapshot(
 ) -> Result<String> {
     let session: Option<String> = connection.query_row(
         "SELECT json_array(id, workspace_path, name, session_type, provider, provider_thread_id, parent_id,
-                (SELECT json_array(state, source_turn_id, provider_session_id, provider_checkpoint_id, error)
-                 FROM fork WHERE session_id = ?1),
+                source_turn_id,
                 task, settings, deleted, created_at_ms, updated_at_ms,
                 question_revision, provider_resume_json, auto_compaction_attempt_turn_id,
                 (SELECT json_group_array(json_array(id, state, history_disposition, retracted_at_ms,

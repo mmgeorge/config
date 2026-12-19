@@ -31,6 +31,10 @@ impl HarnessBroker {
     pub(crate) fn revoke_question_delivery(
         &mut self,
     ) -> Result<Vec<crate::question::QuestionRecord>> {
+        // An uncommitted conversation cannot have dispatched a question-producing turn.
+        if self.is_provisional() {
+            return Ok(Vec::new());
+        }
         let active = self.owner_current_exchange()?;
         self.questions
             .cancel_chat(active.as_ref().map(|exchange| exchange.id.as_str()))

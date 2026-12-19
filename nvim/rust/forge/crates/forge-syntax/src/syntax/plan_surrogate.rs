@@ -13,9 +13,7 @@ pub(super) fn declaration_tree(
     source: &str,
 ) -> Result<Arc<ParsedSource>, SyntaxError> {
     let tree = source_declaration_tree(language, source)?;
-    if tree.root_node().has_error()
-        && profile(language) == Some(DeclarationProfile::Typescript)
-    {
+    if tree.root_node().has_error() && profile(language) == Some(DeclarationProfile::Typescript) {
         let repair = tree
             .repair
             .get_or_try_init(|| TypeScript::repair_method_tree(language, source, &tree))?;
@@ -456,6 +454,10 @@ impl PlanSurrogate for Lua {
                 let mut output = prefix.to_owned();
                 project_lua_table(table, name, source, records, &mut output);
                 return Some(output);
+            }
+            if name.contains('[') {
+                // An indexed binding needs an assignment even after its initializer is removed.
+                return Some(format!("{prefix} = nil"));
             }
         }
         Some(prefix.into())

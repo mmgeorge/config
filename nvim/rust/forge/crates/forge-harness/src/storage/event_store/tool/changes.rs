@@ -40,7 +40,10 @@ impl IndexedFileChanges {
     pub(crate) fn plan(session_id: &str, exchange_id: i64, revision: Option<usize>) -> Self {
         Self {
             session_id: session_id.to_owned(),
-            address: ChangeAddress::Plan { exchange_id, revision },
+            address: ChangeAddress::Plan {
+                exchange_id,
+                revision,
+            },
         }
     }
 
@@ -52,7 +55,10 @@ impl IndexedFileChanges {
     ) -> Self {
         Self {
             session_id: session_id.to_owned(),
-            address: ChangeAddress::Reported { exchange_id, object_id },
+            address: ChangeAddress::Reported {
+                exchange_id,
+                object_id,
+            },
         }
     }
 
@@ -91,21 +97,36 @@ impl IndexedFileChanges {
             ChangeAddress::Plan { exchange_id, .. } => {
                 let objects = crate::storage::objects::open(root)?;
                 let patch = forge_harness_storage::projection::plan_edits::patch(
-                    &snapshot, &objects, &self.session_id, *exchange_id,
+                    &snapshot,
+                    &objects,
+                    &self.session_id,
+                    *exchange_id,
                 )?;
-                crate::error::ensure!(!patch.is_empty(), "reported plan edits are no longer visible");
+                crate::error::ensure!(
+                    !patch.is_empty(),
+                    "reported plan edits are no longer visible"
+                );
                 snapshot.commit()?;
                 return Ok(patch);
             }
-            ChangeAddress::Reported { exchange_id, object_id } => {
+            ChangeAddress::Reported {
+                exchange_id,
+                object_id,
+            } => {
                 use forge_exchange::change::replay::EditRecord;
                 use forge_harness_storage::{fork_lineage, projection::exchange};
 
                 let inherited = fork_lineage::inherited_exchange_ids(&snapshot, &self.session_id)?;
-                let owner = exchange::saved_exchange(&snapshot, &self.session_id, *exchange_id, &inherited)?
-                    .context("reported edits are no longer visible")?;
+                let owner = exchange::saved_exchange(
+                    &snapshot,
+                    &self.session_id,
+                    *exchange_id,
+                    &inherited,
+                )?
+                .and_then(|owner| owner.summary)
+                .context("reported edits are no longer visible")?;
                 crate::error::ensure!(
-                    owner.summary.edit_object_id.as_ref() == Some(object_id),
+                    owner.edit_object_id.as_ref() == Some(object_id),
                     "reported edits changed since the heading was loaded"
                 );
                 let objects = crate::storage::objects::open(root)?;
@@ -113,7 +134,7 @@ impl IndexedFileChanges {
                 let record: EditRecord = serde_json::from_slice(&bytes)?;
                 crate::error::ensure!(
                     record.exchange_id == exchange_id.to_string()
-                        && owner.summary.file_checkpoint_before_id.as_ref() == Some(&record.baseline_id),
+                        && owner.file_checkpoint_before_id.as_ref() == Some(&record.baseline_id),
                     "reported edits do not belong to the selected exchange and baseline"
                 );
                 snapshot.commit()?;

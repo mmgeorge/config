@@ -6,6 +6,7 @@ mod observations;
 pub use forge_harness_storage::database;
 pub use observations::CompactionRecord;
 mod event_store;
+pub(crate) use event_store::PreparedSessionFork;
 pub(crate) use event_store::authored_prompt::PromptId;
 pub(crate) use event_store::authored_prompt::insert as authored_insert;
 pub(crate) use event_store::checkpoint::EditsSummary;
@@ -13,11 +14,11 @@ pub use event_store::checkpoint::IndexedCheckpointDiff;
 pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
 pub(crate) use event_store::pending_messages;
 pub(crate) use event_store::prepare_pending_steering;
+pub use event_store::prune_history;
 pub(crate) use event_store::question as event_questions;
 pub(crate) use event_store::{
     DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,
 };
-pub use event_store::prune_history;
 pub use event_store::{IndexedFileChanges, IndexedPlanPatch};
 pub use event_store::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod history_checkpoint;
@@ -28,7 +29,7 @@ pub(crate) use history_compaction::{
 mod history_host_effect;
 mod history_input;
 mod history_message;
-mod history_observed;
+pub(crate) mod history_observed;
 mod history_order;
 pub(crate) use history_order::{CommittedReadRows, RetainedRead};
 mod history_terminal;
@@ -65,7 +66,6 @@ mod tool_output;
 pub(crate) use tool_output::SettledToolUpdate;
 pub(crate) mod writer;
 
-use crate::agent::Agent;
 use crate::checkpoint::CheckpointRecord;
 use crate::error::{Context, Result};
 use crate::exchange::Exchange;
@@ -382,11 +382,6 @@ impl SqliteStore {
         self.transfer_event_exchange_inputs(exchange, transfer)
     }
 
-    /// Restore ordered task outcomes within one visible root session.
-    pub fn list_agent_task(&self, session_id: &str) -> Result<Vec<crate::agent::AgentTask>> {
-        self.event_list_agent_tasks(session_id)
-    }
-
     /// Remove one provisional interaction after its provider turn is retracted.
     pub fn delete_exchange(&mut self, interaction_id: &str) -> Result<()> {
         self.retract_event_exchange(interaction_id)
@@ -689,24 +684,6 @@ impl SqliteStore {
     pub fn list_prompt_history(&self) -> Result<Vec<crate::attachment::PromptDraft>> {
         self.read_snapshot(|| self.list_event_prompts())
     }
-
-    /// Load child-agent runs in creation order for one Harness session.
-    pub fn list_agent_run(&self, session_id: &str) -> Result<Vec<Agent>> {
-        self.event_list_agents(session_id)
-    }
-
-    /// Load exchanges in admission order for one child agent.
-    pub fn list_agent_exchange(&self, run_id: &str) -> Result<Vec<Exchange>> {
-        self.read_snapshot(|| {
-            let ids = forge_harness_storage::exchange::assigned_ids(&self.connection, run_id)?;
-            ids.into_iter()
-                .map(|id| {
-                    self.load_event_exchange(&id)?
-                        .context("managed exchange opening is unavailable")
-                })
-                .collect()
-        })
-    }
 }
 
 impl SessionStore for SqliteStore {
@@ -879,7 +856,6 @@ pub(crate) mod test {
             provider: "fixture-beta".into(),
             provider_session_id: None,
             provider_checkpoint_id: None,
-            provider_fork_state: crate::session::ProviderForkState::Ready,
             model: "default".into(),
             model_label: None,
             provider_label: "Fixture Beta".into(),

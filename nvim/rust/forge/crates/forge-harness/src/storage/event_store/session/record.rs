@@ -19,8 +19,6 @@ pub(in crate::storage::event_store) struct InheritedContext {
     pub(super) background: bool,
 }
 
-pub(in crate::storage::event_store) use forge_harness_storage::session::subagent::decode_subagent;
-
 /// Describe a saved Background conversation using only its session row.
 #[derive(Clone, serde::Serialize)]
 pub(crate) struct BackgroundSession {
@@ -37,6 +35,7 @@ pub(crate) struct BackgroundSession {
 pub(super) fn inherited_context(
     connection: &Connection,
     session: &str,
+    mut creation: SessionParent,
 ) -> Result<InheritedContext> {
     let mut seen = HashSet::new();
     let mut current = session.to_owned();
@@ -47,20 +46,22 @@ pub(super) fn inherited_context(
             seen.insert(current.clone()),
             "session ancestry cycle at {current}"
         );
-        let (parent, _) = session_parent(connection, &current)?;
-        match parent {
+        match creation {
             SessionParent::Background => {
                 context.background = true;
                 return Ok(context);
             }
             SessionParent::Aside(parent) => {
                 if resolve_aside {
-                    let (_, session_name) = session_parent(connection, &parent)?;
+                    let (ancestor, session_name) = session_parent(connection, &parent)?;
                     context.aside = Some(AsideOrigin {
                         session_id: parent.clone(),
                         session_name,
                     });
                     resolve_aside = false;
+                    current = parent;
+                    creation = ancestor;
+                    continue;
                 }
                 current = parent;
             }
@@ -69,10 +70,11 @@ pub(super) fn inherited_context(
                 resolve_aside = false;
                 current = parent;
             }
-            SessionParent::Conversation
-            | SessionParent::Subagent(_)
-            | SessionParent::InlineDiscussion(None) => return Ok(context),
+            SessionParent::Conversation | SessionParent::InlineDiscussion(None) => {
+                return Ok(context);
+            }
         }
+        (creation, _) = session_parent(connection, &current)?;
     }
 }
 

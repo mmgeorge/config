@@ -95,6 +95,7 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field stopped_initial_session_id? string Initial session whose cached startup snapshot was retired.
 ---@field publication_by_session table<string, {generation: integer, cursor: integer, seen: table<integer, boolean>}>
 ---@field live_publication_by_session table<string, {epoch: string, sequence: integer, waiting: boolean, pending: table<integer, table>, retired: table<string, boolean>}>
+---@field observed_live_by_session table<string, {epoch: string, sequence: integer, timeline_revision: integer}>
 
 ---@type ForgeClient?
 M._client = nil
@@ -130,6 +131,7 @@ local function host_state()
     snapshot_by_id = {},
     publication_by_session = {},
     live_publication_by_session = {},
+    observed_live_by_session = {},
     harness_ready = false,
     harness_starting = false,
     harness_initialize_callback = {},
@@ -617,6 +619,14 @@ local function accept_publication(client, message)
   return true
 end
 
+---@param result table?
+local function retained_session_snapshot(result)
+  if not result or not result.attachment then return result end
+  local snapshot = vim.tbl_extend("force", {}, result)
+  snapshot.attachment = nil
+  return snapshot
+end
+
 ---@param message table
 ---@param replayed? boolean
 local function host_dispatch_message(message, timing, replayed)
@@ -720,6 +730,23 @@ local function host_dispatch_message(message, timing, replayed)
   local payload = message.event and type(message.payload) == "table" and message.payload
   local live = payload and payload._live_publication
   local boundary = payload and client.live_publication_by_session[message.session_id]
+  local epoch = type(live) == "table" and live.epoch or payload and payload._live_owner_epoch
+  if type(message.session_id) == "string" and type(epoch) == "string"
+    and (not boundary or epoch ~= boundary.epoch and not boundary.retired[epoch]) then
+    -- The owner can publish before its first attachment response. Retain the observed watermark
+    -- so adoption can detect a missed delta even if no later notification arrives.
+    local observed = client.observed_live_by_session[message.session_id]
+    if not observed or observed.epoch ~= epoch then
+      observed = { epoch = epoch, sequence = 0, timeline_revision = 0 }
+      client.observed_live_by_session[message.session_id] = observed
+    end
+    if type(live) == "table" and type(live.sequence) == "number" then
+      observed.sequence = math.max(observed.sequence, live.sequence)
+    end
+    if message.event == "document_changed" and type(payload.revision) == "number" then
+      observed.timeline_revision = math.max(observed.timeline_revision, payload.revision)
+    end
+  end
   if boundary and payload._live_owner_epoch and payload._live_owner_epoch ~= boundary.epoch then return end
   if type(live) == "table" and boundary then
     if boundary.retired[live.epoch] then return end
@@ -826,10 +853,10 @@ local function host_dispatch_message(message, timing, replayed)
         M.replay_publication(message.result)
         if not cached or cached.runtime_epoch ~= result_epoch
           or (message.result.snapshot_revision or 0) >= (cached.snapshot_revision or 0) then
-          client.snapshot_by_id[result_session_id] = message.result
+          client.snapshot_by_id[result_session_id] = retained_session_snapshot(message.result)
         end
         if pending.method == "session.resume" and client.stopped_initial_session_id == result_session_id then
-          client.snapshot = message.result
+          client.snapshot = retained_session_snapshot(message.result)
           client.stopped_initial_session_id = nil
         end
       end
@@ -880,6 +907,15 @@ function M.adopt_live_publication(snapshot)
     retired = retired,
   }
   client.live_publication_by_session[session_id] = boundary
+  local observed = client.observed_live_by_session[session_id]
+  if observed and observed.epoch == incoming.epoch then
+    if observed.sequence > incoming.sequence or observed.timeline_revision > (snapshot.timeline_revision or 0) then
+      boundary.waiting = true
+      host_dispatch_message({ event = "state_invalidated", session_id = session_id, payload = { live_gap = true } })
+    else
+      client.observed_live_by_session[session_id] = nil
+    end
+  end
   if not same_owner then return end
   local pending = vim.tbl_keys(previous.pending)
   table.sort(pending)
@@ -913,25 +949,16 @@ local function session_send_initialize(callback, initialize_options, startup)
     end
     if result and result.storage_notice then vim.notify(result.storage_notice, vim.log.levels.WARN, { title = "Forge storage reset" }) end
     client.runtime_ready = true
+    local retained = retained_session_snapshot(result)
     if mode == "harness" then
-      client.snapshot = result
+      client.snapshot = retained
       client.stopped_initial_session_id = nil
     end
     local initialized_session_id = result and result.session and result.session.id
-    if initialized_session_id then client.snapshot_by_id[initialized_session_id] = result end
+    if initialized_session_id then client.snapshot_by_id[initialized_session_id] = retained end
     client[mode .. "_ready"] = true
     if mode == "harness" then session.harness.ready = true end
-    send_request(nil, "host.trace.configure", { level = config.options.log_level, default_only = true }, function(status, failure)
-      if startup then startup.mark("trace.configure.received", { error = failure }) end
-      if failure then
-        client[mode .. "_ready"] = false
-        if mode == "harness" then session.harness.ready = false end
-        session_finish_initialize(mode, callback, nil, failure)
-        return
-      end
-      if mode == "harness" then require("forge.views.harness.settings").adopt(status) end
-      session_finish_initialize(mode, callback, result, nil)
-    end)
+    session_finish_initialize(mode, callback, result, nil)
   end
   local provider_launch_by_provider = {}
   for kind, provider in pairs(harness_config.providers) do
@@ -943,33 +970,21 @@ local function session_send_initialize(callback, initialize_options, startup)
       vim.uv.fs_realpath(debug.getinfo(1, "S").source:sub(2)) or debug.getinfo(1, "S").source:sub(2))))),
     permission_file = vim.fs.joinpath(vim.fn.stdpath("config"), "forge", "permissions.json"),
     workspace = vim.fn.getcwd(),
-    client_id = ("nvim-%s-%s"):format(vim.fn.getpid(), vim.uv.hrtime()),
+    client_id = initialize_options and initialize_options.attachment and initialize_options.attachment.editor_instance_id
+      or ("nvim-%s-%s"):format(vim.fn.getpid(), vim.uv.hrtime()),
     provider = { kind = descriptor.kind, command = descriptor.command },
+    use_saved_provider = not config.harness_provider_explicit and not session.harness.session,
     provider_launch_by_provider = provider_launch_by_provider,
     model = harness_config.model,
     effort = harness_config.effort,
     goal_max_turns = harness_config.goal_max_turns,
     session_id = initialize_options and initialize_options.session_id or nil,
     new_session_name = initialize_options and initialize_options.new_session_name or nil,
+    attachment = initialize_options and initialize_options.attachment or nil,
     services_only = mode == "runtime",
   }
   if startup then startup.mark("harness.initialize.requested") end
-  if not config.harness_provider_explicit and not session.harness.session then
-    send_request(nil, "settings.provider.get", { data_root = params.data_root }, function(saved, failure)
-      if failure then initialized(nil, failure) return end
-      local selected = saved and saved.provider
-      if selected and selected ~= vim.NIL then
-        if not harness_config.providers[selected] then initialized(nil, "Saved provider is unavailable: " .. tostring(selected)) return end
-        harness_config.provider = selected
-        local chosen = session_provider_descriptor()
-        params.provider = { kind = chosen.kind, command = chosen.command }
-      end
-      send_request(nil, "session.initialize", params, initialized)
-    end)
-  else
-    send_request(nil, "session.initialize", params, initialized)
-  end
-
+  send_request(nil, "session.initialize", params, initialized)
 end
 
 ---@param callback ForgeCallback
@@ -989,11 +1004,19 @@ local function host_send_initialize(callback)
       require("forge.startup_log").write("host.git_config_cache", result.git_config_cache)
       if result.git_config_cache.warning then notifications.error(result.git_config_cache.warning, "Forge") end
     end
+    if type(result.provider_registry) == "table" then
+      local ok, provider_map = pcall(adopt_provider_registry, result.provider_registry)
+      if not ok then host_finish_start(callback, nil, tostring(provider_map)) return end
+      client.provider_registry = {
+        generation = client.generation, registry = result.provider_registry, provider_map = provider_map,
+      }
+    end
     client.ready = not client.draining
     host_finish_start(callback, { generation = client.generation }, nil)
   end }
   local ok, failure = pcall(client.process.write, client.process, protocol.encode_request(id, "host.initialize", {
     protocol_version = protocol.VERSION,
+    log_level = config.options.log_level,
     math_converter = require("forge.integrations.markdown_math").host_command(),
     recovery_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "recovery", "github", "v1"),
     status_ignored_directory = vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "status-ignored"),
@@ -1246,12 +1269,14 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
     if mode == "harness" then
       initialize_options = initialize_options or {}
       if initialize_options.new_session_name ~= nil then
-        M.session_create({ name = initialize_options.new_session_name }, callback)
+        M.session_create({ name = initialize_options.new_session_name, attachment = initialize_options.attachment }, callback)
         return
       end
       local target = initialize_options.session_id or client.stopped_initial_session_id
+        or (initialize_options.attachment and client.snapshot and client.snapshot.session and client.snapshot.session.id)
       if target then
-        M.request({ method = "session.resume", session_id = target, params = { session_id = target } }, callback)
+        M.request({ method = "session.resume", session_id = target,
+          params = { session_id = target, attachment = initialize_options.attachment } }, callback)
         return
       end
     end
@@ -1278,9 +1303,10 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
           and conflict.session_id ~= "" and conflict.session_id
         local target = initialize_options.session_id
         if conflicted_id and initialize_options.new_session_name ~= nil then
-          M.session_create({ name = initialize_options.new_session_name }, callback)
+          M.session_create({ name = initialize_options.new_session_name, attachment = initialize_options.attachment }, callback)
         elseif conflicted_id and target and conflicted_id ~= target then
-          M.request({ method = "session.resume", session_id = target, params = { session_id = target } }, callback)
+          M.request({ method = "session.resume", session_id = target,
+            params = { session_id = target, attachment = initialize_options.attachment } }, callback)
         else
           callback(result, failure, detail)
         end
@@ -1412,14 +1438,22 @@ local function session_scope_callback(request_state, callback)
   end
 end
 
----@param options? {source_session_id?: string, name?: string, provider?: string, model?: string, reasoning_effort?: string, workspace?: string, wait_for_provider?: boolean, fork?: boolean}
+---@param options? {source_session_id?: string, name?: string, provider?: string, model?: string, reasoning_effort?: string, workspace?: string, wait_for_provider?: boolean, fork?: boolean, attachment?: ForgeHarnessAttachmentRequest}
 ---@param callback? fun(result?: any, error?: string, error_detail?: table)
 function M.session_create(options, callback)
   options = options or {}
+  local client = host_state()
+  if not client.runtime_ready and not options.source_session_id and not options.provider
+    and not options.model and not options.reasoning_effort and not options.workspace
+    and not options.wait_for_provider and not options.fork then
+    M.session_initialize(callback, { new_session_name = options.name or "", attachment = options.attachment })
+    return
+  end
   M.request({ method = "session.new", params = {
     name = options.name, source_session_id = options.source_session_id,
     provider = options.provider, workspace = options.workspace, wait_for_provider = options.wait_for_provider,
     fork = options.fork, model = options.model, reasoning_effort = options.reasoning_effort,
+    attachment = options.attachment,
   } }, callback)
 end
 
@@ -1673,6 +1707,7 @@ function M.history_clear(callback)
       client.snapshot, client.snapshot_by_id, client.publication_by_session = nil, {}, {}
       client.stopped_initial_session_id = nil
       client.live_publication_by_session = {}
+      client.observed_live_by_session = {}
       local cleaned, cleanup_error = pcall(function()
         require("forge.views.harness.session_navigation").history_clear()
       end)

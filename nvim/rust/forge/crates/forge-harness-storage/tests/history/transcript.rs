@@ -9,7 +9,6 @@ use forge_harness_storage::{
     transcript::{self, Role},
 };
 
-
 #[test]
 fn recap_uses_only_main_prompts_and_responses() -> Result<()> {
     let connection = conversation()?;
@@ -66,6 +65,49 @@ fn initial_name_rejects_a_retracted_prompt_and_ignores_replies() -> Result<()> {
     assert_eq!(
         transcript::opening_prompt(&connection, "session", "3")?,
         "Next subject"
+    );
+    Ok(())
+}
+
+#[test]
+fn settlement_transfers_an_empty_response_to_its_single_body_address() -> Result<()> {
+    let mut connection = super::database(&["session"])?;
+    let transaction = connection.transaction()?;
+    let id = exchange(
+        &transaction,
+        "session",
+        "prompt",
+        "Review",
+        ExchangeState::Complete,
+    )?;
+    let turn = turn(&transaction, id)?;
+    text(
+        &transaction,
+        id,
+        turn,
+        "response",
+        "",
+        3,
+        TextKind::EarlierAnswer,
+    )?;
+    let mut summary = CompletedExchangeSummary::new(id, ExchangeOutcome::Complete);
+    summary.response_stream_id = Some("response".into());
+    summary.response_text_end_byte = Some(0);
+    summary.response_at_ms = Some(3);
+    summary.response_text = Some(String::new());
+    super::deny_selects(&transaction)?;
+    summary.write_row(&transaction)?;
+    transaction.commit()?;
+    super::allow_reads(&connection)?;
+    let bodies: u64 = connection.query_row(
+        "SELECT count(*) FROM saved_body WHERE body_id = 'response'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(bodies, 1);
+    assert_eq!(
+        forge_harness_storage::content::read_bytes(&connection, "response", 0, 1)?.content,
+        b""
     );
     Ok(())
 }
@@ -228,14 +270,19 @@ fn exchange(
     state: ExchangeState,
 ) -> Result<i64> {
     let closed = (state == ExchangeState::Complete).then_some(4);
-    Ok(connection.query_row(
+    let exchange = connection.query_row(
         "INSERT INTO exchange (
              session_id, state, opening_kind, opened_at_ms, opening_stream_id, opening_text_end_byte,
-             closed_at_ms, opening_text
-         ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7) RETURNING id",
+             closed_at_ms, opening_text, workspace_path
+         ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, 'workspace') RETURNING id",
         params![session, StateCode(state), StateCode(OpeningKind::User), stream, prompt.len(), closed, prompt],
         |row| row.get(0),
-    )?)
+    )?;
+    connection.execute(
+        "INSERT INTO exchange_summary (exchange_id) VALUES (?1)",
+        [exchange],
+    )?;
+    Ok(exchange)
 }
 
 fn turn(connection: &Connection, exchange: i64) -> Result<i64> {
@@ -286,6 +333,11 @@ fn summary(
         summary.response_stream_id = Some(stream.to_owned());
         summary.response_text_end_byte = Some(u64::try_from(end_byte)?);
         summary.response_at_ms = Some(3);
+        summary.response_text = connection.query_row(
+            "SELECT body FROM exchange_text WHERE exchange_id = ?1 AND stream_id = ?2",
+            params![exchange, stream],
+            |row| row.get(0),
+        )?;
     }
     summary.write(connection)
 }

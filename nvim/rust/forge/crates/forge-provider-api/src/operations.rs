@@ -83,6 +83,19 @@ pub struct OpenedSession {
     pub events: crate::ProviderEventStream,
 }
 
+/// Carry durable fork history and transfer at most one live result.
+pub enum ForkOutcome {
+    /// The provider released the copied target. Resume this identity once to use it.
+    History(crate::ProviderForkResult),
+    /// The provider retained the target with the requested policy and reader.
+    Live {
+        /// Durable identity confirmed for the target.
+        history: crate::ProviderForkResult,
+        /// Binding, capabilities and sole reader transferred to the caller.
+        opened: Box<OpenedSession>,
+    },
+}
+
 /// Own confirmed complete defaults and the matching effective support snapshot.
 /// The host commits these values only after consuming the binding stream through watermark;
 /// stream closure before that point is observation failure, not successful configuration.

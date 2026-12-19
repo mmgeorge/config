@@ -20,9 +20,13 @@ async fn unsupported_options_reject_before_launch() {
                 .into(),
         ],
     };
-    let provider = (REGISTRATION.create)(launch, directory.path().join("runtime"), false)
-        .unwrap()
-        .adapter;
+    let provider = (REGISTRATION.create)(
+        launch,
+        directory.path().join("runtime"),
+        forge_provider_api::registration::ProviderAllocation::Dedicated,
+    )
+    .unwrap()
+    .adapter;
     let mut request = session_request(directory.path());
     request.configuration.access.sandbox = true;
     assert!(matches!(
@@ -103,11 +107,14 @@ async fn agent_catalog_distinguishes_missing_empty_and_reported_initialization()
                         frame.request_id.clone(),
                         ControlResult::Agents {
                             models: peer::catalog_models(),
-                            agents: vec![peer::Agent {
-                                name: "painter",
-                                description: "Mix pigments",
-                                model: "small",
-                            }; count],
+                            agents: vec![
+                                peer::Agent {
+                                    name: "painter",
+                                    description: "Mix pigments",
+                                    model: "small",
+                                };
+                                count
+                            ],
                             claude_code_version: "2.1.317",
                         },
                     )]
@@ -117,35 +124,56 @@ async fn agent_catalog_distinguishes_missing_empty_and_reported_initialization()
         let provider =
             ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
         let expected = count.map(|count| {
-            vec![AgentDefinition {
-                name: "painter".into(),
-                description: Some("Mix pigments".into()),
-                model: Some("small".into()),
-                controls: forge_provider_api::catalog::AgentControls {
-                    model_ids: (count == 1).then_some(&["sonnet", "opus", "haiku", "fable"][..]),
-                    model: count == 1,
-                    effort: count == 1,
-                    enablement: count == 1,
-                },
-                ..Default::default()
-            }; count]
+            vec![
+                AgentDefinition {
+                    name: "painter".into(),
+                    description: Some("Mix pigments".into()),
+                    model: Some("small".into()),
+                    controls: forge_provider_api::catalog::AgentControls {
+                        model_ids: (count == 1)
+                            .then_some(&["sonnet", "opus", "haiku", "fable"][..]),
+                        model: count == 1,
+                        effort: count == 1,
+                        enablement: count == 1,
+                    },
+                    ..Default::default()
+                };
+                count
+            ]
         });
         let workspace = QueryContext::Workspace(WorkspaceContext {
             workspace: directory.path().to_string_lossy().into_owned(),
         });
         assert_eq!(
-            provider.agent_definition_list(operation_context(), workspace).await.unwrap(),
+            provider
+                .agent_definition_list(operation_context(), workspace)
+                .await
+                .unwrap(),
             expected
         );
         let launches = launcher.record.lock().unwrap().launches.clone();
         assert_eq!(launches.len(), 1);
-        assert!(launches[0].iter().any(|arg| arg == "--no-session-persistence"));
+        assert!(
+            launches[0]
+                .iter()
+                .any(|arg| arg == "--no-session-persistence")
+        );
         assert!(launches[0].iter().any(|arg| arg == "--strict-mcp-config"));
-        assert!(!launches[0].iter().any(|arg| arg == "--safe-mode" || arg.starts_with("--setting-sources")));
-        let opened = provider.thread_open(operation_context(), session_request(directory.path())).await.unwrap();
+        assert!(
+            !launches[0]
+                .iter()
+                .any(|arg| arg == "--safe-mode" || arg.starts_with("--setting-sources"))
+        );
+        let opened = provider
+            .thread_open(operation_context(), session_request(directory.path()))
+            .await
+            .unwrap();
         let binding = QueryContext::Binding(opened.binding.id);
         assert_eq!(
-            provider.agent_definition_list(operation_context(), binding).await.unwrap(),
+            provider
+                .agent_definition_list(operation_context(), binding)
+                .await
+                .unwrap(),
             expected
         );
         assert_eq!(launcher.record.lock().unwrap().launches.len(), 2);
@@ -246,14 +274,22 @@ async fn configured_server_without_a_native_status_row_is_absent() {
             (frame.request.subtype == "mcp_status").then(|| {
                 vec![success(
                     frame.request_id.clone(),
-                    ControlResult::Servers { mcp_servers: vec![] },
+                    ControlResult::Servers {
+                        mcp_servers: vec![],
+                    },
                 )]
             })
         })
     });
     let (provider, opened) = open_mcp(launcher, directory.path(), None).await;
     let query = McpQuery::Observed(QueryContext::Binding(opened.binding.id));
-    assert!(provider.mcp_list(operation_context(), query).await.unwrap().is_empty());
+    assert!(
+        provider
+            .mcp_list(operation_context(), query)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -283,27 +319,35 @@ async fn native_skill_discovery_requires_provider_confirmation() {
         .resources
         .skill_overrides
         .insert("report".into(), false);
-    request.configuration.resources.skills.push(forge_provider_api::catalog::SkillDefinition {
-        name: "curate".into(),
-        description: "Prepare an exhibition".into(),
-        enabled: true,
-        user_invocable: true,
-        resource_id: None,
-        scope: None,
-        path: None,
-        source: None,
-        argument_hint: None,
-    });
+    request
+        .configuration
+        .resources
+        .skills
+        .push(forge_provider_api::catalog::SkillDefinition {
+            name: "curate".into(),
+            description: "Prepare an exhibition".into(),
+            enabled: true,
+            user_invocable: true,
+            resource_id: None,
+            scope: None,
+            path: None,
+            source: None,
+            argument_hint: None,
+        });
     let mut opened = provider
         .thread_open(operation_context(), request)
         .await
         .unwrap();
     assert!(matches!(
-        provider.skill_list(
-            operation_context(),
-            forge_provider_api::QueryContext::Binding(opened.binding.id.clone()),
-        ).await,
-        Err(ProviderError::Unsupported(UnsupportedCapability(ProviderFeature::SkillCatalog)))
+        provider
+            .skill_list(
+                operation_context(),
+                forge_provider_api::QueryContext::Binding(opened.binding.id.clone()),
+            )
+            .await,
+        Err(ProviderError::Unsupported(UnsupportedCapability(
+            ProviderFeature::SkillCatalog
+        )))
     ));
     start_prompt(&provider, &opened.binding.id, "turn-1").await;
     let _ = until_completed(&mut opened.events).await;
@@ -314,7 +358,11 @@ async fn native_skill_discovery_requires_provider_confirmation() {
         )
         .await
         .unwrap();
-    assert!(skills.iter().any(|skill| skill.name == "archive" && skill.enabled));
+    assert!(
+        skills
+            .iter()
+            .any(|skill| skill.name == "archive" && skill.enabled)
+    );
     assert_eq!(skills.len(), 1);
     provider.shutdown(operation_context()).await.unwrap();
 }

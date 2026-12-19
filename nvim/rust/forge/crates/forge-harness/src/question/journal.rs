@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction};
 
 use super::{QuestionId, QuestionOutbox, QuestionRuntime, QuestionSnapshot, QuestionState};
 use crate::storage::event_questions;
-use crate::storage::pending_messages::{self, PendingMessage};
+use crate::storage::pending_messages::{PendingInbox, PendingMessage};
 
 mod event;
 
@@ -22,12 +22,13 @@ pub(super) struct PendingChanges {
 }
 
 impl PendingChanges {
-    pub(super) fn publish(self, writer: &crate::storage::writer::HistoryWriter, session_id: &str) {
+    pub(super) fn publish(self, inbox: Option<&PendingInbox>) {
+        let Some(inbox) = inbox else { return };
         for id in self.removed {
-            writer.publish_pending_removed(session_id, &id);
+            inbox.remove(&id);
         }
         for message in self.enqueued {
-            writer.publish_pending(message);
+            inbox.publish(message);
         }
     }
 }
@@ -41,10 +42,6 @@ pub(super) struct OperationReceipt {
 impl OperationReceipt {
     pub(super) fn matches(&self, request: &str) -> bool {
         self.request_digest == request_digest(request)
-    }
-
-    pub(super) fn is_clarification(&self) -> bool {
-        self.request_digest.starts_with("clarification:")
     }
 }
 
@@ -61,19 +58,11 @@ fn request_digest(request: &str) -> String {
 
 /// Load the question controller's current records and delivery metadata together.
 pub(super) fn load_state(
-    connection: &Connection,
-    writer: &crate::storage::writer::HistoryWriter,
-    session_id: &str,
+    inbox: Option<&PendingInbox>,
     runtime: QuestionRuntime,
     snapshot: QuestionSnapshot,
 ) -> Result<QuestionState> {
-    let replies = if let Some(inbox) = writer.pending(session_id) {
-        let messages = inbox.snapshot();
-        event::pending_replies(messages.iter().map(AsRef::as_ref))?
-    } else {
-        let messages = pending_messages::load_for_recipient(connection, session_id)?;
-        event::pending_replies(&messages)?
-    };
+    let replies = pending_replies(inbox)?;
     Ok(QuestionState {
         original_questions: snapshot.questions.clone(),
         original_replies: replies.iter().map(|message| message.id.clone()).collect(),
@@ -93,18 +82,13 @@ pub(super) fn snapshot(connection: &Connection, session_id: &str) -> Result<Ques
     event::snapshot(read.as_deref().unwrap_or(connection), session_id)
 }
 
-/// Read the live recipient queue, with a cold read for independent observers.
-pub(super) fn pending_replies(
-    writer: &crate::storage::writer::HistoryWriter,
-    session_id: &str,
-) -> Result<Vec<QuestionOutbox>> {
-    if let Some(inbox) = writer.pending(session_id) {
+/// Read outstanding replies from the current live recipient.
+pub(super) fn pending_replies(inbox: Option<&PendingInbox>) -> Result<Vec<QuestionOutbox>> {
+    if let Some(inbox) = inbox {
         let snapshot = inbox.snapshot();
         return event::pending_replies(snapshot.iter().map(AsRef::as_ref));
     }
-    let connection = writer.connection()?;
-    let messages = pending_messages::load_for_recipient(&connection, session_id)?;
-    event::pending_replies(&messages)
+    Ok(Vec::new())
 }
 
 /// Read one exact committed request by its session and operation identity.

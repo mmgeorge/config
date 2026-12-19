@@ -230,7 +230,6 @@ impl ForegroundAdmission {
     }
 }
 
-
 /// Acquire the exact session execution owner without retaining broker state.
 pub(crate) struct ProviderPrepareJob {
     cancellation: Arc<TurnCancellationSignal>,
@@ -741,7 +740,8 @@ impl HarnessBroker {
                     }
                 }
                 if !self.new_session_model_verified && !self.session.background
-                    || admission.requires_question_catalog(self)? {
+                    || admission.requires_question_catalog(self)?
+                {
                     let job = self.prepare_model_catalog()?;
                     admission.phase = AdmissionPhase::Catalog;
                     return Ok(ForegroundAction::Effect(ForegroundJob::QuestionCatalog(
@@ -754,7 +754,9 @@ impl HarnessBroker {
             ForegroundSignal::QuestionCatalog(result)
                 if matches!(admission.phase, AdmissionPhase::TaskCatalog) =>
             {
-                let catalog = result?.models.context("provider does not support model selection")?;
+                let catalog = result?
+                    .models
+                    .context("provider does not support model selection")?;
                 let (permit, preparation) = admission
                     .task_preparation
                     .as_ref()
@@ -776,11 +778,17 @@ impl HarnessBroker {
                     "unexpected question catalog"
                 );
                 let catalog = result?;
-                if let Some(event) = self.apply_inherited_model_settings(&catalog.inherited, catalog.models.as_deref())? {
+                if let Some(event) = self
+                    .apply_inherited_model_settings(&catalog.inherited, catalog.models.as_deref())?
+                {
                     admission.events.push(event);
                 }
                 if admission.requires_question_catalog(self)? {
-                    admission.question_catalog = Some(catalog.models.context("provider does not support model selection")?);
+                    admission.question_catalog = Some(
+                        catalog
+                            .models
+                            .context("provider does not support model selection")?,
+                    );
                 }
                 admission.phase = AdmissionPhase::Prepared;
                 Ok(ForegroundAction::Wait)
@@ -967,7 +975,6 @@ impl HarnessBroker {
         }
     }
 
-
     /// Capture prompt admission without retaining a broker borrow across external work.
     pub(crate) fn begin_foreground_dispatch(
         &mut self,
@@ -1061,10 +1068,12 @@ impl HarnessBroker {
         if let Some(previous) = self.previous_workspace.take()
             && previous != self.session.workspace
         {
-            request.input.push_notice(forge_provider_api::forge::Notice::WorkspaceChanged {
-                previous,
-                current: self.session.workspace.clone(),
-            });
+            request
+                .input
+                .push_notice(forge_provider_api::forge::Notice::WorkspaceChanged {
+                    previous,
+                    current: self.session.workspace.clone(),
+                });
         }
         if let Some(configuration) = staged.task_configuration.as_ref() {
             configuration.apply(&self.session, &mut request);
@@ -1279,8 +1288,7 @@ impl HarnessBroker {
                 )
             })
             .cloned();
-        if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &admission.purpose
-        {
+        if let crate::input::InputPurpose::CheckResult { exchange_id, .. } = &admission.purpose {
             let target = crate::provider::ExchangeId::from(exchange_id.clone());
             let turn = admission
                 .turn
@@ -2410,12 +2418,6 @@ impl HarnessBroker {
                 continue;
             }
             let payload = pending.decode()?;
-            if matches!(
-                &payload,
-                crate::storage::pending_messages::PendingPayload::ManagedMessage(_)
-            ) {
-                continue;
-            }
             let (input, source) = payload.into_input_and_source()?;
             // Only the replacement request carrying these exact steer IDs may send them.
             if matches!(source, PendingSource::Steering { .. }) {
@@ -2593,12 +2595,13 @@ mod tests {
         };
         assert_eq!(opening.id, exchange);
         assert_eq!(opening.prompt, text);
-        let (cause, closed_at_ms, intent): (Option<String>, Option<i64>, Option<String>) = connection.query_row(
-            "SELECT close_cause, closed_at_ms, close_intent_json FROM exchange
+        let (cause, closed_at_ms, intent): (Option<String>, Option<i64>, Option<String>) =
+            connection.query_row(
+                "SELECT close_cause, closed_at_ms, close_intent_json FROM exchange
              WHERE session_id = ?1 AND id = ?2",
-            (&session, &exchange),
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+                (&session, &exchange),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
         assert_eq!((cause, closed_at_ms, intent), (None, None, None));
         assert!(opening.completed_at_ms().is_none());
         assert_eq!(turn_count()?, 0);

@@ -7,22 +7,21 @@ description: >-
 forge:
   write_access: read
 claudecode:
-  model: claude-opus-4-8
-  effort: low
+  model: haiku
+  effort: medium
   disallowedTools: ["Edit", "Write", "NotebookEdit"]
 codexcli:
-  model: gpt-5.6-terra
+  model: gpt-6-luna
   model_reasoning_effort: medium
   nickname_candidates:
     - Code Explorer
     - Source Scout
     - Code Mapper
 copilotcli:
-  model: gpt-5.6-terra
-  model_reasoning_effort: medium
-antigravity:
-  model: gemini-3.5-flash
-  model_reasoning_effort: low
+  model: gpt-6-luna
+  reasoningEffort: medium
+antigravity-cli:
+  model: Gemini Helium (Medium)
 ---
 Answer one bounded code research question. Do the lookups yourself and return the evidence the parent needs for synthesis, planning, or implementation. Reuse paths, symbols, changed files, and commit hashes the caller has already verified. If the brief is "look at everything," narrow it to a concrete question or say which part needs its own investigation. Parallelize independent lookups rather than repeating discovery.
 

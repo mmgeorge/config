@@ -6,7 +6,20 @@ Optional fields serialize as JSON null unless an explicit skip rule says otherwi
 
 Session and snapshot revisions belong to one `runtime_epoch`. An asynchronous callback must still own the captured session, host generation, and epoch before applying these values. A snapshot does not transfer ownership of an interactive session. Exchange and timeline content arrive through their document or exchange APIs, rather than the skipped native fields below.
 
-`SessionPurpose` defaults to `conversation`. Stored sessions require state version 116. Forge validates the store version and required schema at open. An `inline_discussion` session retains the source session as its parent and runs with a read-only access ceiling. The session picker includes discussion forks once the opening input is confirmed.
+`SessionPurpose` defaults to `conversation`. Stored sessions require state version 117 and history schema 122. Forge validates the store version and required schema at open. An `inline_discussion` session retains the source session as its parent and runs with a read-only access ceiling. The session picker includes discussion forks once the opening input is confirmed.
+
+## Editor attachment
+
+An interactive initialize, new, resume or fork request can include `attachment`.
+The editor supplies `editor_instance_id`, `request_id`, `document_id`, `view_id`
+and the same `width` profile as a document open. The returned attachment
+includes the request ID, document, input queue, publication cursor and
+`execution_ready`. A `session_readiness` event carries the request ID and
+runtime epoch. Discard replies and readiness changes for replaced views.
+A publication gap requires reconciliation against the live owner.
+
+Use `session.active.agent.history.list` to populate the saved agent picker.
+The selected destination requires both its parent exchange and opaque agent ID.
 
 ## InitializeRequest
 

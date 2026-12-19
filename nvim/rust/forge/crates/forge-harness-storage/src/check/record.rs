@@ -471,8 +471,6 @@ mod tests {
 
     #[test]
     fn result_and_owed_message_commit_together() -> Result<()> {
-        use crate::pending_messages;
-
         let mut connection = database()?;
         let directory = tempfile::tempdir()?;
         let objects = crate::objects::open(directory.path())?;
@@ -486,32 +484,23 @@ mod tests {
         run.state = CheckState::Passed;
         run.completed_at_ms = Some(20);
         connection.execute_batch(
-            "CREATE TRIGGER reject_pending BEFORE INSERT ON pending_messages
+            "CREATE TRIGGER reject_pending BEFORE UPDATE ON \"check\"
              BEGIN SELECT RAISE(ABORT, 'fixture rejects pending message'); END;",
         )?;
         let transaction = connection.transaction()?;
         assert!(super::super::runtime::write(&transaction, &objects, &run).is_err());
         transaction.rollback()?;
         assert!(current(&connection, owner)?.unwrap().result.is_none());
-        assert!(pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?.is_empty());
         connection.execute_batch("DROP TRIGGER reject_pending")?;
 
         let transaction = connection.transaction()?;
-        assert_eq!(
-            super::super::runtime::write(&transaction, &objects, &run)?.len(),
-            1
-        );
+        let delivery = super::super::runtime::write(&transaction, &objects, &run)?;
+        assert_eq!(delivery.len(), 1);
         transaction.commit()?;
         assert!(current(&connection, owner)?.unwrap().result.is_some());
-        let pending = pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?;
-        let [result] = pending.as_slice() else {
-            crate::bail!("expected one queued check result");
-        };
-        pending_messages::remove(&connection, EXCHANGE.session_id, &result.id)?;
         let transaction = connection.transaction()?;
         assert!(super::super::runtime::write(&transaction, &objects, &run)?.is_empty());
         transaction.commit()?;
-        assert!(pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?.is_empty());
         Ok(())
     }
 
@@ -546,8 +535,11 @@ mod tests {
                  id, workspace_path, name, session_type, provider, settings, deleted,
                  created_at_ms, updated_at_ms
              ) VALUES ('source', '.', 'source', 0, 'mock', '{}', 0, 0, 0);
-             INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
-             VALUES ('source', 1, 0, 0);",
+             SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES ('source', 1, 0, 0, '.');
+             INSERT INTO exchange_summary(exchange_id) VALUES (last_insert_rowid());
+             RELEASE fixture_exchange;",
         )?;
         Ok(connection)
     }

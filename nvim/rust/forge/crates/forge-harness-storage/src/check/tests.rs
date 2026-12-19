@@ -180,8 +180,11 @@ fn fixture() -> Result<Connection> {
                 ('other', '/other', 'Other', 0, 'mock', '{}', 0, 0, 0);",
     )?;
     connection.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'root', 1, 0, 0), (2, 'other', 1, 0, 0);",
+        "SAVEPOINT fixture_exchange;
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'root', 1, 0, 0, '/workspace'), (2, 'other', 1, 0, 0, '/workspace');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
+             RELEASE fixture_exchange;",
     )?;
     Ok(connection)
 }

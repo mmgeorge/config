@@ -123,13 +123,16 @@ fn store_completed_message(
 fn database() -> Result<Connection> {
     let connection = super::database(&[])?;
     connection.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted,
+        "BEGIN;
+         INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted,
                               created_at_ms, updated_at_ms)
          VALUES ('session', '.', 'Session', 0, 'mock', '{}', 0, 1, 1);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'session', 1, 1, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+         VALUES (1, 'session', 1, 1, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-         VALUES (1, 1, 'mock', 1, 2);",
+         VALUES (1, 1, 'mock', 1, 2);
+         COMMIT;",
     )?;
     Ok(connection)
 }

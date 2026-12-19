@@ -120,7 +120,7 @@ impl SqliteStore {
                         exchange.elapsed(stopped_at),
                     )?;
                 } else {
-                    Self::write_event_exchange_close(transaction, exchange)?;
+                    Self::write_event_exchange_close(transaction, &self.data_root, exchange)?;
                 }
                 Ok(())
             },

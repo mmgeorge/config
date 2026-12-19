@@ -406,7 +406,7 @@ impl CommandQueue {
         self.fail_pending(failure);
     }
 
-    /// Preserve durable queued intent and release waiters while the host shuts down.
+    /// Release waiters while the host retires the session queue.
     pub(super) fn close(&mut self, session: &str, step: u64) {
         if matches!(
             *self.availability.borrow(),

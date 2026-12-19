@@ -20,4 +20,4 @@ pub use store::{
     ApplicationState, BackgroundModel, BackgroundPreferences, InitialModel, PortableSettings,
     ProviderPreferences, SettingScope, SettingsApplication, SettingsSnapshot, SettingsStore,
 };
-pub(crate) use store::{IntentCommit, SettingTarget};
+pub(crate) use store::{IntentCommit, SettingTarget, SettingsCache, WorkspaceSettings};

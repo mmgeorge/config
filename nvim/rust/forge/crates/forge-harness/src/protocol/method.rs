@@ -108,6 +108,8 @@ pub enum RuntimeMethod {
     ProviderRegistryList,
     #[serde(rename = "session.active.agent.model.list")]
     SessionAgentModelList,
+    #[serde(rename = "session.active.agent.history.list")]
+    SessionAgentHistoryList,
     #[serde(rename = "agent.profile.get")]
     AgentProfileGet,
     #[serde(rename = "agent.profile.save")]
@@ -305,9 +307,7 @@ impl RuntimeMethod {
     pub fn requires_provider_fork(self) -> bool {
         matches!(
             self,
-            Self::SessionPromptSubmit
-                | Self::SessionCheckComplete
-                | Self::SessionQuestionContinue
+            Self::SessionPromptSubmit | Self::SessionCheckComplete | Self::SessionQuestionContinue
         )
     }
 }

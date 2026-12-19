@@ -76,6 +76,16 @@ impl HarnessService {
             .await
     }
 
+    /// Reserve an editor destination while its first native binding opens.
+    pub async fn open_interactive_session(
+        &self,
+        request_id: u64,
+        initialize: InitializeRequest,
+    ) -> Result<Response> {
+        self.initialize(request_id, initialize, InitializationMode::Interactive)
+            .await
+    }
+
     /// Initialize shared services without creating or selecting a conversation.
     pub async fn initialize_services(
         &self,

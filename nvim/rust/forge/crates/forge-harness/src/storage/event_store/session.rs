@@ -6,7 +6,7 @@ use crate::{
     provider::ServiceTier,
     session::{
         AccessPolicy, ApprovalMode, AutoCompaction, CheckShell, HarnessSession, InputTimeout,
-        PlanExecutor, ProviderForkState, SessionPurpose,
+        PlanExecutor, SessionPurpose,
     },
     settings::{PortableSettings, SettingsApplication},
     task::Task,
@@ -19,8 +19,7 @@ pub(in crate::storage) use forge_harness_storage::session::SessionParent;
 use forge_harness_storage::session::row;
 pub(in crate::storage) use repository::{list_unowned, load as load_projection};
 pub(super) use row::{
-    ForkLineage, ForkState, NativeForkOutcome, SessionObservations, create, mark_deleted, rename,
-    set_settings, settle_native_fork,
+    SessionObservations, create, latest_conversation, mark_deleted, rename, set_settings,
 };
 pub(crate) use row::{set_settings_application, set_settings_overrides};
 
@@ -63,6 +62,10 @@ impl row::SessionConfiguration for SessionSettings {
     fn applied(&self) -> &Self::Applied {
         &self.applied
     }
+    fn overrides(&self) -> Option<Self::Overrides> {
+        self.overrides.clone()
+    }
+
     fn inherit(&mut self, overrides: Option<Self::Overrides>) {
         self.overrides = overrides;
         self.application = None;
@@ -71,14 +74,14 @@ impl row::SessionConfiguration for SessionSettings {
 
 /// Persist the selected settings and last applied provider configuration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct SessionSettings {
+pub(in crate::storage) struct SessionSettings {
     applied: AppliedSessionSettings,
     overrides: Option<PortableSettings>,
     application: Option<SettingsApplication>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct AppliedSessionSettings {
+pub(in crate::storage) struct AppliedSessionSettings {
     auto_compaction: AutoCompaction,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     git_checkpoints_disabled: bool,
@@ -137,7 +140,7 @@ impl From<&HarnessSession> for AppliedSessionSettings {
 
 pub(super) trait SessionProjection: Sized {
     /// Capture durable metadata, with lineage selected independently from the projection.
-    fn from_session(session: &HarnessSession, fork: Option<ForkLineage>) -> Self;
+    fn from_session(session: &HarnessSession, source_turn_id: Option<i64>) -> Self;
 
     /// Assemble the current Harness projection from metadata and caller-owned observations.
     fn into_session(
@@ -149,15 +152,8 @@ pub(super) trait SessionProjection: Sized {
 
 impl SessionProjection for SessionRow {
     /// Capture durable metadata, with lineage selected independently from the projection.
-    fn from_session(session: &HarnessSession, fork: Option<ForkLineage>) -> Self {
-        let parent = if let Some(fork) = &fork {
-            match session.purpose {
-                SessionPurpose::Conversation => SessionParent::Fork(fork.parent_id.clone()),
-                SessionPurpose::InlineDiscussion => {
-                    SessionParent::InlineDiscussion(Some(fork.parent_id.clone()))
-                }
-            }
-        } else if session.purpose == SessionPurpose::InlineDiscussion {
+    fn from_session(session: &HarnessSession, source_turn_id: Option<i64>) -> Self {
+        let parent = if session.purpose == SessionPurpose::InlineDiscussion {
             SessionParent::InlineDiscussion(None)
         } else if session.background {
             SessionParent::Background
@@ -170,7 +166,9 @@ impl SessionProjection for SessionRow {
             repository_id: None,
             name: session.name.clone(),
             parent,
-            fork,
+            source_turn_id,
+            provider_resume_json: None,
+            auto_compaction_attempt_turn_id: None,
             task: session.active_task.clone(),
             provider: session.provider.clone(),
             provider_thread_id: session.provider_session_id.clone(),
@@ -187,22 +185,12 @@ impl SessionProjection for SessionRow {
         observations: SessionObservations,
         inherited: record::InheritedContext,
     ) -> HarnessSession {
-        let managed_child = matches!(self.parent, SessionParent::Subagent(_));
         let purpose = match self.parent {
             SessionParent::InlineDiscussion(_) => SessionPurpose::InlineDiscussion,
             _ => SessionPurpose::Conversation,
         };
         let aside = inherited.aside;
         let background = inherited.background;
-        let provider_fork_state = match self.fork {
-            Some(ForkLineage {
-                parent_id,
-                state: Some(state),
-                source_turn_id: _,
-                copied_native_history: _,
-            }) => state.into_projection(parent_id),
-            _ => ProviderForkState::Ready,
-        };
         let AppliedSessionSettings {
             auto_compaction,
             git_checkpoints_disabled,
@@ -232,7 +220,7 @@ impl SessionProjection for SessionRow {
             aside,
             purpose,
             background,
-            git_checkpoints_disabled: managed_child || git_checkpoints_disabled,
+            git_checkpoints_disabled,
             primary_agent_id: forge_thread_identity::primary_agent_id(&self.id),
             id: self.id,
             name: self.name,
@@ -240,7 +228,6 @@ impl SessionProjection for SessionRow {
             provider: self.provider,
             provider_session_id: self.provider_thread_id,
             provider_checkpoint_id,
-            provider_fork_state,
             auto_compaction,
             model,
             model_label,
@@ -264,35 +251,6 @@ impl SessionProjection for SessionRow {
             lease_owner,
             context_usage: None,
             last_compaction_turn,
-        }
-    }
-}
-
-trait ForkProjection {
-    fn into_projection(self, source_session_id: String) -> ProviderForkState;
-}
-
-impl ForkProjection for ForkState {
-    fn into_projection(self, source_session_id: String) -> ProviderForkState {
-        match self {
-            Self::WaitingForTurn { turn_id } => ProviderForkState::WaitingForTurn {
-                source_session_id,
-                turn_id,
-            },
-            Self::TurnUnavailable { turn_id, message } => ProviderForkState::BoundaryUnavailable {
-                source_session_id,
-                turn_id,
-                message,
-            },
-            Self::Preparing { point } => ProviderForkState::Preparing {
-                source_session_id,
-                point,
-            },
-            Self::Failed { point, message } => ProviderForkState::Failed {
-                source_session_id,
-                point,
-                message,
-            },
         }
     }
 }

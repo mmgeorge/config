@@ -2,12 +2,18 @@
 
 use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
 use forge_provider_api::registration::ProviderDefinition;
-use forge_provider_api::registry::{CatalogError, ProviderCatalog};
+use forge_provider_api::registry::{
+    CatalogError, ProviderCatalog, ProviderInstanceRegistry, ProviderPurpose, ProviderSource,
+};
 use forge_provider_api::{
     ProviderId, ProviderLaunch,
     session::{McpLaunch, McpTransport},
 };
 use forge_providers::catalog;
+use std::sync::{
+    Arc, Barrier,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[test]
 fn catalog_defaults_and_aliases_resolve_to_selectable_adapters() {
@@ -56,7 +62,9 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
         assert_eq!(report.provider, entry.id);
         assert_eq!(report.source, CapabilitySource::Registration);
         if entry.selectable {
-            let isolation = report.capability.iter()
+            let isolation = report
+                .capability
+                .iter()
                 .find(|row| row.id == CapabilityId::MainToolIsolation)
                 .expect("every provider reports Main tool isolation");
             assert!(entry.capability.integration.native_delegation);
@@ -75,13 +83,21 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
                 }
                 _ => panic!("missing isolation contract for {}", entry.id.as_str()),
             }
-            assert!(isolation.explanation.as_ref().is_some_and(|text| !text.is_empty()));
+            assert!(
+                isolation
+                    .explanation
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty())
+            );
             // Registration has no active session toggle.
             assert!(!report.supports(CapabilityId::NativeSpawn));
             assert!(report.capability.iter().any(|row| {
                 row.id == CapabilityId::NativeSpawn
                     && row.unavailable.is_some()
-                    && row.explanation.as_ref().is_some_and(|text| !text.is_empty())
+                    && row
+                        .explanation
+                        .as_ref()
+                        .is_some_and(|text| !text.is_empty())
             }));
         }
         let ids = report
@@ -91,6 +107,14 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(ids.len(), report.capability.len());
         assert!(report.support(CapabilityId::ChildToolExclusion).is_some());
+        for id in [
+            CapabilityId::ProviderMultiplexing,
+            CapabilityId::IndependentTermination,
+            CapabilityId::LiveForkAdoption,
+        ] {
+            assert_eq!(report.supports(id), !entry.selectable);
+            assert!(report.support(id).is_some());
+        }
         assert!(matches!(
             adapter
                 .capabilities(Some(&foreign))
@@ -99,6 +123,83 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
             Poll::Ready(Err(_))
         ));
     }
+}
+
+/// Compatible purposes share one construction, even when requested by concurrent callers.
+#[test]
+fn compatible_purposes_share_one_start_and_failed_starts_retry() {
+    use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+    let starts = Arc::new(AtomicUsize::new(0));
+    let registry = ProviderInstanceRegistry::new(ProviderSource::new(catalog(), {
+        let starts = starts.clone();
+        move |launch, root, _| {
+            if starts.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(ProviderError::failure(
+                    ProviderOperation::ThreadOpen,
+                    ProviderFailureKind::Initialization,
+                ));
+            }
+            let definition = &forge_provider_mock::REGISTRATION;
+            (definition.create)(launch, root, definition.allocation)
+        }
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let launch = ProviderLaunch {
+        kind: ProviderId::new("mock").unwrap(),
+        command: vec![],
+    };
+    let acquire = |purpose| registry.acquire(launch.clone(), root.to_owned(), root, purpose);
+    assert!(acquire(ProviderPurpose::Session).is_err());
+    let barrier = Barrier::new(2);
+    let (session, generation) = std::thread::scope(|scope| {
+        let session = scope.spawn(|| {
+            barrier.wait();
+            acquire(ProviderPurpose::Session).unwrap()
+        });
+        barrier.wait();
+        let generation = acquire(ProviderPurpose::Generation).unwrap();
+        (session.join().unwrap(), generation)
+    });
+    assert!(session.shared());
+    assert!(Arc::ptr_eq(session.adapter(), generation.adapter()));
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+}
+
+/// Compare launch compatibility and dedicated allocation without opening a native CLI.
+#[test]
+fn incompatible_launches_keep_independent_owners() {
+    let registry = ProviderInstanceRegistry::from(catalog());
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let launch = ProviderLaunch {
+        kind: ProviderId::new("mock").unwrap(),
+        command: vec![],
+    };
+    let acquire = |launch, root: &std::path::Path, workspace: &std::path::Path| {
+        registry
+            .acquire(launch, root.to_owned(), workspace, ProviderPurpose::Session)
+            .unwrap()
+    };
+    let reference = acquire(launch.clone(), root, root);
+    let mut different = launch.clone();
+    different.command.push("orchard".into());
+    for sibling in [
+        acquire(different, root, root),
+        acquire(launch.clone(), &root.join("data"), root),
+        acquire(launch, root, &root.join("workspace")),
+    ] {
+        assert!(!Arc::ptr_eq(reference.adapter(), sibling.adapter()));
+    }
+    let codex = self::launch(
+        &catalog()
+            .resolve(&ProviderId::new("codex").unwrap())
+            .unwrap(),
+    );
+    let session = acquire(codex.clone(), root, root);
+    let sibling = acquire(codex, root, root);
+    assert!(!session.shared());
+    assert!(!Arc::ptr_eq(session.adapter(), sibling.adapter()));
 }
 
 /// A linked worktree's .git file bounds discovery even when a parent also holds config.
@@ -163,7 +264,10 @@ fn renamed_fixture_discovers_only_its_own_agent_files() {
     let sources = fixture.native_sources("orchard", &workspace, Some(&config));
     assert_eq!(
         sources.agent_definition_list().unwrap(),
-        [(personal.join("harvest.md"), Global), (project.join("prune.md"), Workspace)]
+        [
+            (personal.join("harvest.md"), Global),
+            (project.join("prune.md"), Workspace)
+        ]
     );
     let missing = fixture.native_sources("mock", &workspace, Some(&config));
     assert!(missing.agents.is_empty() && missing.skills.is_empty() && missing.mcp.is_empty());
@@ -201,12 +305,17 @@ fn launch(entry: &forge_provider_api::registration::ProviderRegistration) -> Pro
 #[test]
 fn selection_and_creation_share_declared_support() {
     let root = tempfile::tempdir().unwrap();
+    let registry = ProviderInstanceRegistry::from(catalog());
     for entry in catalog().descriptors() {
-        for construct in [
-            ProviderCatalog::create,
-            ProviderCatalog::create_for_generation,
+        for purpose in [
+            ProviderPurpose::Session,
+            ProviderPurpose::Generation,
+            ProviderPurpose::Discovery,
         ] {
-            let owner = construct(catalog(), launch(&entry), root.path().to_owned()).unwrap();
+            let lease = registry
+                .acquire(launch(&entry), root.path().to_owned(), root.path(), purpose)
+                .unwrap();
+            let owner = lease.registered();
             let descriptor = owner.descriptor();
             assert_eq!(descriptor.kind, entry.id);
             assert_eq!(descriptor.label, entry.label);
@@ -225,15 +334,26 @@ fn unknown_or_unresolved_identities_never_construct_an_adapter() {
     for name in ["unknown", "agy"] {
         let id = ProviderId::new(name).unwrap();
         assert!(catalog().resolve(&id).is_err());
-        for construct in [
-            ProviderCatalog::create,
-            ProviderCatalog::create_for_generation,
+        let registry = ProviderInstanceRegistry::from(catalog());
+        for purpose in [
+            ProviderPurpose::Session,
+            ProviderPurpose::Generation,
+            ProviderPurpose::Discovery,
         ] {
             let launch = ProviderLaunch {
                 kind: id.clone(),
                 command: vec![],
             };
-            assert!(construct(catalog(), launch, Default::default()).is_err());
+            assert!(
+                registry
+                    .acquire(
+                        launch,
+                        Default::default(),
+                        std::path::Path::new(""),
+                        purpose
+                    )
+                    .is_err()
+            );
         }
     }
 }

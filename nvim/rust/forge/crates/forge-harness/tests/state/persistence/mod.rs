@@ -220,10 +220,7 @@ fn execution_update_commits_without_selecting_a_durable_predecessor() -> Result<
 #[test]
 fn aside_context_uses_current_origin_and_plan_view_clears_it() -> Result<()> {
     use forge_harness::storage::state;
-    use forge_harness_storage::session::{
-        SessionParent,
-        record::{ForkRecord, create_fork},
-    };
+    use forge_harness_storage::session::SessionParent;
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open(root.path())?;
     let database = rusqlite::Connection::open(state::database(root.path()))?;
@@ -243,17 +240,6 @@ fn aside_context_uses_current_origin_and_plan_view_clears_it() -> Result<()> {
             "UPDATE session SET session_type = ?1, parent_id = ?2 WHERE id = ?3",
             rusqlite::params![kind, parent, id],
         )?;
-        if origin.history_source().is_some() {
-            let transaction = database.unchecked_transaction()?;
-            create_fork(
-                &transaction,
-                id,
-                &ForkRecord::Ready {
-                    source_turn_id: None,
-                },
-            )?;
-            transaction.commit()?;
-        }
     }
     database.execute(
         "UPDATE session SET name = 'renamed' WHERE id = 'workspace'",
@@ -280,7 +266,6 @@ pub(super) fn session(id: &str, workspace: &str) -> Result<HarnessSession> {
         name: id.into(),
         workspace: workspace.into(),
         provider: "mock".into(),
-        provider_fork_state: Default::default(),
         model: "default".into(),
         effort: "medium".into(),
         approval_mode: forge_harness::session::ApprovalMode::Ask,

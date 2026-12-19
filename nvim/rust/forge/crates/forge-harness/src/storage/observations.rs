@@ -5,7 +5,7 @@ use crate::error::Result;
 use forge_harness_storage::{
     authored_prompt::PromptId,
     identity::{read_optional_id, row_id},
-    pending_messages::{self, PendingMessage},
+    pending_messages::PendingMessage,
     state_code::StateCode,
 };
 use forge_provider_api::CompactionState;
@@ -64,8 +64,13 @@ impl SqliteStore {
     }
 
     /// Read the outstanding messages owed to this recipient in delivery order.
-    pub fn pending_messages(&self, session_id: &str) -> Result<Vec<PendingMessage>> {
-        pending_messages::load_for_recipient(&self.connection, session_id)
-            .map_err(crate::HarnessError::from)
+    pub fn pending_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<std::sync::Arc<PendingMessage>>> {
+        Ok(super::writer::HistoryWriter::started(&self.data_root)
+            .and_then(|writer| writer.pending(session_id))
+            .map(|inbox| inbox.snapshot())
+            .unwrap_or_default())
     }
 }

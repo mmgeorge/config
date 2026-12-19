@@ -2,7 +2,7 @@
 
 use crate::ensure;
 use crate::{Context, Result};
-use rusqlite::{Connection, Row, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde::{Deserialize, Serialize};
 
 use forge_exchange::question::{
@@ -209,7 +209,7 @@ pub(super) fn remove_set(
         "DELETE FROM question WHERE exchange_id = ?1 AND question_set_id = ?2",
         params![exchange_id, question_set_id],
     )?;
-    Ok(())
+    refresh_counts(transaction, exchange_id)
 }
 
 /// Commit a new question, its wording, and its ordered choices in the owner's transaction.
@@ -247,7 +247,7 @@ pub(super) fn open(transaction: &Connection, opening: QuestionOpening<'_>) -> Re
         "question opening has no exchange in its session"
     );
     insert_options(transaction, &key, &content.options)?;
-    Ok(())
+    refresh_counts(transaction, opening.exchange_id)
 }
 
 /// Save the new wording and choices together with the question revision.
@@ -344,22 +344,26 @@ pub(super) fn resolve(
         Resolution::Retired(reason) => (QuestionState::Retired, None, None, None, Some(reason)),
         Resolution::Skipped(source) => (QuestionState::Skipped, Some(*source), None, None, None),
     };
-    let updated = transaction.execute(
-        "UPDATE question SET state = ?3, resolution_source = ?4,
+    let owner = transaction
+        .query_row(
+            "UPDATE question SET state = ?3, resolution_source = ?4,
                 selected_option_id = ?5, answer_message_id = ?6, resolution_reason = ?7
-         WHERE id = ?1 AND revision = ?2 AND state = 0",
-        params![
-            stored_id(session_id, question_id),
-            i64::try_from(revision)?,
-            StateCode(state),
-            source.map(StateCode),
-            option_id,
-            message_id,
-            reason,
-        ],
-    )?;
-    ensure!(updated == 1, "question settlement has no pending revision");
-    Ok(())
+         WHERE id = ?1 AND revision = ?2 AND state = 0
+         RETURNING exchange_id",
+            params![
+                stored_id(session_id, question_id),
+                i64::try_from(revision)?,
+                StateCode(state),
+                source.map(StateCode),
+                option_id,
+                message_id,
+                reason,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("question settlement has no pending revision")?;
+    refresh_counts(transaction, owner)
 }
 
 /// Settle pending questions under one interrupted exchange without touching finished answers.
@@ -369,7 +373,7 @@ pub(super) fn retire_pending_for_exchange(
     reason: &str,
 ) -> Result<usize> {
     super::require_transaction(transaction)?;
-    Ok(transaction.execute(
+    let updated = transaction.execute(
         "UPDATE question SET state = ?2, resolution_reason = ?3
          WHERE exchange_id = ?1 AND state = ?4",
         params![
@@ -378,7 +382,11 @@ pub(super) fn retire_pending_for_exchange(
             reason,
             StateCode(QuestionState::Pending)
         ],
-    )?)
+    )?;
+    if updated > 0 {
+        refresh_counts(transaction, exchange_id)?;
+    }
+    Ok(updated)
 }
 
 /// Retire only operational pending questions under the specified task.
@@ -394,7 +402,7 @@ pub(super) fn retire_pending_for_task(
          WHERE task_id = ?2 AND state = ?5 AND substr(id, 1, length(?1)) = ?1
          RETURNING exchange_id",
     )?;
-    Ok(update
+    let owners = update
         .query_map(
             params![
                 prefix,
@@ -403,9 +411,13 @@ pub(super) fn retire_pending_for_task(
                 forge_exchange::question::TASK_QUESTION_RETIRED_REASON,
                 StateCode(QuestionState::Pending)
             ],
-            |row| Ok(row.get::<_, i64>(0)?.to_string()),
+            |row| row.get::<_, i64>(0),
         )?
-        .collect::<rusqlite::Result<_>>()?)
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    for owner in &owners {
+        refresh_counts(transaction, *owner)?;
+    }
+    Ok(owners.into_iter().map(|owner| owner.to_string()).collect())
 }
 
 /// Retire the pending presentation rows of the addressed interaction gate.
@@ -429,7 +441,7 @@ pub(super) fn retire_interaction_for_exchange(
             StateCode(QuestionState::Pending)
         ],
     )?;
-    Ok(())
+    refresh_counts(transaction, exchange_id)
 }
 
 /// Associate one delivered answer with the later exchange that displays its opening.
@@ -447,24 +459,87 @@ pub fn bind_answer_opening(
         source_exchange_id != opening_exchange_id,
         "answer opening must have a separate exchange"
     );
-    let guarded = transaction.execute(
-        "UPDATE question SET answer_message_id = ?3
-         WHERE id = ?1 AND exchange_id = ?2 AND answer_message_id = ?3",
-        params![key, source_exchange_id, message_id],
-    )?;
-    ensure!(
-        guarded == 1,
-        "opening is not an admitted delivery of this question answer"
-    );
-    let updated = transaction.execute(
+    let question_set = transaction
+        .query_row(
+            "UPDATE question SET answer_message_id = ?3
+         WHERE id = ?1 AND exchange_id = ?2 AND answer_message_id = ?3
+         RETURNING question_set_id",
+            params![key, source_exchange_id, message_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .context("opening is not an admitted delivery of this question answer")?;
+    let attached = transaction.execute(
         "UPDATE question_message SET exchange_id = ?3
-         WHERE question_id = ?1 AND id = ?2 AND (exchange_id IS NULL OR exchange_id = ?3)",
+         WHERE question_id = ?1 AND id = ?2 AND exchange_id IS NULL",
         params![key, message_id, opening_exchange_id],
     )?;
-    ensure!(
-        updated == 1,
-        "opening is not an admitted delivery of this question answer"
-    );
+    if attached == 0 {
+        // An admitted retry validates the same destination without counting the answer again.
+        let replay = transaction.execute(
+            "UPDATE question_message SET exchange_id = ?3
+             WHERE question_id = ?1 AND id = ?2 AND exchange_id = ?3",
+            params![key, message_id, opening_exchange_id],
+        )?;
+        ensure!(
+            replay == 1,
+            "opening is not an admitted delivery of this question answer"
+        );
+        return Ok(());
+    }
+    transaction.execute(
+        "UPDATE exchange SET
+            opening_question_set_id = CASE WHEN opening_question_id = ?2 THEN ?3 ELSE opening_question_set_id END,
+            opening_answer_count = coalesce(opening_answer_count, 0) + 1
+         WHERE id = ?1 AND opening_question_id IS NOT NULL",
+        params![opening_exchange_id, key, question_set],
+    )?;
+    refresh_counts(transaction, source_exchange_id)
+}
+
+/// Get the four exclusive display counts for one owning exchange.
+pub fn counts(
+    connection: &Connection,
+    exchange_id: i64,
+) -> Result<forge_exchange::question::QuestionCounts> {
+    Ok(connection.prepare_cached(
+        "SELECT count(*) FILTER (WHERE question.state = 0),
+                count(*) FILTER (WHERE question.state = 1 AND
+                    (answer.exchange_id IS NULL OR answer.exchange_id = question.exchange_id)),
+                count(*) FILTER (WHERE question.state NOT IN (0, 1)),
+                count(*) FILTER (WHERE question.state = 1 AND answer.exchange_id <> question.exchange_id)
+         FROM question LEFT JOIN question_message AS answer
+           ON answer.question_id = question.id AND answer.id = question.answer_message_id
+         WHERE question.exchange_id = ?1",
+    )?.query_row([exchange_id], |row| Ok(forge_exchange::question::QuestionCounts {
+        pending: row.get(0)?, answered: row.get(1)?, withdrawn: row.get(2)?, moved: row.get(3)?,
+    }))?)
+}
+
+/// Refresh only the display counts of a previously settled exchange.
+fn refresh_counts(connection: &Connection, exchange_id: i64) -> Result<()> {
+    let settled = connection
+        .prepare_cached(
+            "SELECT closed_at_ms IS NOT NULL AND state IN (3, 4, 5) FROM exchange WHERE id = ?1",
+        )?
+        .query_row([exchange_id], |row| row.get::<_, bool>(0))?;
+    if !settled {
+        return Ok(());
+    }
+    let forge_exchange::question::QuestionCounts {
+        pending,
+        answered,
+        withdrawn,
+        moved,
+    } = counts(connection, exchange_id)?;
+    connection
+        .prepare_cached(
+            "UPDATE exchange_summary
+         SET question_pending_count = ?2, question_answered_count = ?3,
+             question_withdrawn_count = ?4, question_moved_count = ?5
+         WHERE exchange_id = ?1",
+        )?
+        .execute(params![exchange_id, pending, answered, withdrawn, moved])?;
     Ok(())
 }
 
@@ -822,20 +897,30 @@ mod tests {
             first_wording,
             answer,
         } = answered_questions(&transaction)?;
-        transaction.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
-            use rusqlite::hooks::{AuthAction, Authorization};
-            match context.action {
-                AuthAction::Select => Authorization::Deny,
-                _ => Authorization::Allow,
-            }
-        }))?;
+        deny_event_reads(&transaction)?;
         assert!(
             bind_answer_opening(&transaction, "source", &primary, "clarification", 1, 2).is_err()
         );
         assert!(bind_answer_opening(&transaction, "source", &primary, "answer", 2, 1).is_err());
         bind_answer_opening(&transaction, "source", &primary, "answer", 1, 2)?;
         bind_answer_opening(&transaction, "source", &other_set, "other-answer", 1, 2)?;
+        bind_answer_opening(&transaction, "source", &primary, "answer", 1, 2)?;
         transaction.commit()?;
+
+        let counts = connection.query_row(
+            "SELECT opening_answer_count, question_moved_count, question_pending_count
+             FROM exchange AS opening JOIN exchange_summary AS summary ON summary.exchange_id = 1
+             WHERE opening.id = 2",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, u64>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(counts, (2, 2, 1));
 
         deny_event_reads(&connection)?;
         let questions = list(&connection, &[2])?;
@@ -898,8 +983,9 @@ mod tests {
             "INSERT INTO session (id, workspace_path, name, session_type, provider,
                                   settings, deleted, created_at_ms, updated_at_ms)
              VALUES ('source', '.', 'Source', 0, 'mock', '{}', 0, 0, 0);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-             VALUES (1, 'source', 1, 1, 0), (2, 'source', 1, 30, 0);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+             VALUES (1, 'source', 1, 1, 0, '.'), (2, 'source', 1, 30, 0, '.');
+             INSERT INTO exchange_summary (exchange_id) VALUES (1), (2);
              INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
              VALUES (1, 1, 'mock', 1, 2);
              INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title)
@@ -989,6 +1075,22 @@ mod tests {
             "UPDATE exchange SET opening_stream_id = ?1, opening_question_id = ?2 WHERE id = 2",
             params![answer.stream_id, stored_id("source", &primary)],
         )?;
+        let placeholder: u64 = transaction.query_row(
+            "SELECT question_answered_count + question_pending_count + question_withdrawn_count + question_moved_count
+             FROM exchange_summary WHERE exchange_id = 1", [], |row| row.get(0),
+        )?;
+        assert_eq!(placeholder, 0);
+        transaction.execute(
+            "UPDATE exchange SET state = 3, closed_at_ms = 29 WHERE id = 1",
+            [],
+        )?;
+        let mut summary = crate::exchange_summary::record::CompletedExchangeSummary::new(
+            1,
+            forge_exchange::ExchangeOutcome::Complete,
+        );
+        summary.question_answered_count = 2;
+        summary.question_pending_count = 1;
+        summary.write_row(transaction)?;
         Ok(Answers {
             primary,
             other_set,

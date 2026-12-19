@@ -91,6 +91,7 @@ impl SqliteStore {
     /// Commit a task-owned close, leaving transient wait state on the resident exchange.
     pub(in crate::storage) fn write_event_task_exchange(
         connection: &Connection,
+        root: &std::path::Path,
         session: &str,
         exchange: &Exchange,
         _now: i64,
@@ -102,7 +103,7 @@ impl SqliteStore {
             "task exchange belongs to another owner or was retired"
         );
         if exchange.is_finished() {
-            Self::write_event_exchange_close(connection, exchange)?;
+            Self::write_event_exchange_close(connection, root, exchange)?;
         }
         Self::write_event_check_setup(connection, exchange)
     }
@@ -151,6 +152,10 @@ impl SqliteStore {
             .as_deref()
             .map(InputId::new)
             .transpose()?;
+        let inbox = input_id.as_ref().and_then(|_| {
+            super::super::super::writer::HistoryWriter::started(&self.data_root)
+                .and_then(|writer| writer.pending(&exchange.session_id))
+        });
         let opening = opening_facts(exchange, prompt_id)?;
         let answers = opening_answers(&opening)?
             .into_iter()
@@ -185,7 +190,6 @@ impl SqliteStore {
                 text,
                 input_id: input_id.as_ref(),
                 question_id: question_id.as_deref(),
-                assigning_exchange_id: None,
             },
         )?;
         let ordinal = u64::try_from(admission::row_id(exchange_id.as_str())?)?;
@@ -214,6 +218,9 @@ impl SqliteStore {
             exchange.id = previous_id;
             exchange.ordinal = previous_ordinal;
             return Err(error);
+        }
+        if let (Some(inbox), Some(input)) = (inbox, input_id.as_ref()) {
+            inbox.remove_view(input.as_str());
         }
         if let Some((owner, origin)) = &mut self.owner_origin
             && owner == &exchange.session_id
@@ -263,7 +270,7 @@ impl SqliteStore {
                             write_finalization(transaction, exchange, now_ms)
                         }
                         ExchangeState::Failed | ExchangeState::Cancelled => {
-                            Self::write_event_exchange_close(transaction, exchange)
+                            Self::write_event_exchange_close(transaction, &self.data_root, exchange)
                                 .map_err(forge_harness_storage::StorageError::from)
                         }
                         _ => forge_harness_storage::bail!(
@@ -282,7 +289,7 @@ impl SqliteStore {
         writer.commit_borrowed(
             crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
             |transaction| {
-                Self::write_event_exchange_close(transaction, exchange)
+                Self::write_event_exchange_close(transaction, &self.data_root, exchange)
                     .map_err(forge_harness_storage::StorageError::from)
             },
         )?;
@@ -292,11 +299,12 @@ impl SqliteStore {
     /// Close an exchange inside the same transaction that records the closing checkpoint.
     pub(in crate::storage) fn write_event_exchange_close(
         connection: &Connection,
+        root: &std::path::Path,
         exchange: &Exchange,
     ) -> Result<()> {
         lifecycle::close_resident(connection, exchange)?;
         super::super::usage::commit_resident_usage(connection, exchange)?;
-        super::super::exchange_summary::write_resident(connection, exchange)
+        super::super::exchange_summary::write_resident(connection, root, exchange)
     }
 }
 
@@ -318,7 +326,6 @@ fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<()> {
             text: Some(&exchange.prompt),
             input_id: input_id.as_ref(),
             question_id: None,
-            assigning_exchange_id: None,
         },
     )?;
     ensure!(

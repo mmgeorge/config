@@ -31,7 +31,11 @@ function M.open(options, callback)
     end
     loading_mark = {}
   end
-  local identity = "harness:" .. options.session_id .. ":" .. tostring(vim.uv.hrtime())
+  local attachment = options.attachment
+  options.attachment = nil
+  local requested = attachment and attachment.request
+  local identity = requested and requested.document_id
+    or "harness:" .. options.session_id .. ":" .. tostring(vim.uv.hrtime())
   ---@class HarnessPresentation
   ---@field status_view HarnessStatusView
   ---@field sticky_prompt ForgeStickyPrompt
@@ -172,7 +176,7 @@ function M.open(options, callback)
     local function complete_request(result, failure, detail)
       local operation = current.params.operation
       local code = detail and detail.code
-      local read = operation == "sync" or operation == "open"
+      local read = operation == "sync" or operation == "open" or operation == "history_before"
       -- A closed owner requires a new open. Retrying this document could never restore it.
       if (code == "session_not_found" or code == "session_not_active") and not cleanup_request(current.params) then
         owner.session_missing = true
@@ -318,6 +322,13 @@ function M.open(options, callback)
   end
 
   local function request_open(done)
+    if attachment then
+      local document = attachment.document
+      attachment = nil
+      acknowledged_width[requested.view_id] = requested.width
+      vim.schedule(function() done(document) end)
+      return
+    end
     local params = { operation = "open", document = identity, view = owner.view.id,
       width = require("forge.width").capture(options.transcript_window) }
     request(params, function(opened, failure)
@@ -393,7 +404,7 @@ function M.open(options, callback)
   end
   owner.selection = require("forge.document_commands").attach_selection(owner.transcript, { normalize = false })
   owner.transcript.fold_loading = {}
-  owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window)
+  owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window, nil, requested and requested.view_id)
   owner.views[options.transcript_window] = owner.view
   owner.group = vim.api.nvim_create_augroup("ForgeHarnessPresentation" .. tostring(vim.uv.hrtime()), { clear = true })
   owner.sticky_prompt = require("forge.views.harness.sticky_prompt").attach(
@@ -422,6 +433,7 @@ function M.open(options, callback)
       return
     end
     owner.can_interrupt_steering = opened.can_interrupt_steering == true
+    owner.history_pending = opened.history_pending == true
     owner.status_view:publish(opened.status)
     owner.ready = true
     owner.status_view:schedule_refresh(opened.activity_due_in_ms)
@@ -627,6 +639,18 @@ function M.open(options, callback)
   end
 
   local sync_waiter_list = {}
+  local history_request
+
+  -- Serialize older pages with live patches so both start from the applied revision.
+  local function before_history(after)
+    if not alive() or not owner.ready or not owner.history_pending or owner.timeline_key ~= "main" then return end
+    if history_request then
+      if after then history_request.after = after end
+      return
+    end
+    history_request = { epoch = owner.epoch, after = after }
+    owner.sync()
+  end
 
   ---@param on_synced? fun() Runs after a synchronization requested by this call commits.
   function owner.sync(on_synced)
@@ -662,6 +686,10 @@ function M.open(options, callback)
     end
     owner.refresh_ready = nil
     owner.pending, owner.syncing = false, true
+    local page = history_request
+    if page and (page.epoch ~= owner.epoch or owner.timeline_key ~= "main" or not owner.history_pending) then
+      history_request, page = nil, nil
+    end
     local sync_started = perf.timing_enabled() and perf.now()
     local waiters = sync_waiter_list
     sync_waiter_list = {}
@@ -696,6 +724,8 @@ function M.open(options, callback)
       end
       local function complete()
         owner.applying, owner.syncing = false, false
+        owner.history_pending = result.history_pending == true
+        if page then history_request = nil end
         local speed = type(result.exchange_speed) == "string" and result.exchange_speed or nil
         local speed_changed = owner.exchange_speed ~= speed
         owner.exchange_speed = speed
@@ -735,6 +765,7 @@ function M.open(options, callback)
           owner.status_view:handoff())
         owner.sticky_prompt.refresh()
         for _, waiter in ipairs(waiters) do waiter() end
+        if page and page.after and page.epoch == owner.epoch then page.after() end
         watch_suggestions(result.suggestion_paths)
         if result.syntax_pending then owner.highlight() end
         if owner.pending then owner.sync() end
@@ -777,7 +808,7 @@ function M.open(options, callback)
         end))
       end))
     end
-    request({ operation = "sync", document = identity, revision = owner.transcript.revision }, receive)
+    request({ operation = page and "history_before" or "sync", document = identity, revision = owner.transcript.revision }, receive)
   end
 
   flush_diff = function()
@@ -1186,6 +1217,12 @@ function M.open(options, callback)
           id = "prompt", document = captured.document, revision = captured.revision, view = captured.view,
           sequence = captured.sequence, kind = "cursor", block = result.anchor.block, position = result.anchor.position,
         })
+      elseif previous and current_input(view, captured) then
+        before_history(function()
+          if current_input(view, captured, true) and vim.api.nvim_get_current_win() == view.window then
+            owner.navigate_prompt(true)
+          end
+        end)
       end
     end)
   end
@@ -1421,6 +1458,16 @@ function M.open(options, callback)
     end,
   })
   local observation_scheduled = false
+  vim.api.nvim_create_autocmd("WinScrolled", {
+    group = owner.group, callback = function(event)
+      local window = tonumber(event.match)
+      if not window or not owner.views[window] or not owner.history_pending then return end
+      local movement = vim.v.event[event.match]
+      if movement and movement.topline < 0 and vim.fn.line("w0", window) <= vim.api.nvim_win_get_height(window) then
+        vim.schedule(function() before_history() end)
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd({ "WinScrolled", "CursorMoved", "CursorMovedI", "BufWinEnter", "WinClosed" }, {
     group = owner.group, callback = function()
       if observation_scheduled then return end
