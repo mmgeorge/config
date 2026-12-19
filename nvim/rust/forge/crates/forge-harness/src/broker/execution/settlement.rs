@@ -1142,8 +1142,11 @@ impl HarnessBroker {
                 };
                 self.apply_final_check_action(finalization, admission.request.id, action)
             }
-            ForegroundSignal::FinalResponsePublished(result) => {
+            ForegroundSignal::FinalResponsePublished(result, pinned_diff) => {
                 admission.events.extend(result?);
+                if let Some(pinned) = pinned_diff {
+                    self.store.stage_diff_revisions(pinned);
+                }
                 match finalization.phase {
                     FinalizationPhase::CheckDiagnostic => {
                         let result = finalization
@@ -1986,7 +1989,6 @@ impl HarnessBroker {
                 crate::workspace::WorkspaceKind::Git(workspace),
                 crate::session::SessionPurpose::Conversation,
             ) if finalization.outcome.is_ok() => crate::buffer::linked_diff::Capture::prepare(
-                &self.data_root,
                 workspace,
                 &self.repositories,
                 exchange,
@@ -2892,7 +2894,7 @@ mod cancellation_tests {
         let events = publication.deliver().await?;
         broker.step_foreground(
             &mut dispatch,
-            ForegroundSignal::FinalResponsePublished(Ok(events)),
+            ForegroundSignal::FinalResponsePublished(Ok(events), None),
         )?;
         let ForegroundAction::Effect(commit @ ForegroundJob::SettlementCommit { .. }) =
             broker.step_foreground(&mut dispatch, ForegroundSignal::PublicationDrained)?

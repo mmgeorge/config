@@ -267,10 +267,6 @@ impl HarnessBroker {
             outcome,
             captured_at_ms: self.clock.now_ms(),
         };
-        if !interaction.is_finished() {
-            self.store
-                .save_event_finalization(interaction, job.captured_at_ms)?;
-        }
         Ok(job)
     }
 
@@ -387,9 +383,11 @@ impl HarnessBroker {
         let mut decision = None;
         self.prepare_agent_totals(interaction)?;
         fields.swap_into(interaction);
+        let observed_children = self.observed_children.settled_children(&interaction.id)?;
+        let store = &mut self.store;
         let committed = interaction.commit_finish(outcome, now, |settled, _| {
             if task_close {
-                decision = self.store.exchange_close_commit(
+                decision = store.exchange_close_commit_with_children(
                     settled,
                     Some(crate::storage::ForegroundCloseCheckpoint {
                         checkpoint: &captured.checkpoint,
@@ -398,14 +396,16 @@ impl HarnessBroker {
                     }),
                     approval,
                     phase,
+                    &observed_children,
                 )?;
                 Ok(())
             } else {
-                self.store.save_event_final_checkpoint(
+                store.save_event_final_checkpoint_with_children(
                     &captured.checkpoint,
                     settled,
                     fields.before.as_deref(),
                     fields.after.as_deref(),
+                    &observed_children,
                 )
             }
         });
@@ -456,14 +456,21 @@ impl HarnessBroker {
             || approval.is_some()
             || self.task_owns_exchange_progress(exchange.record())?;
         let mut decision = None;
+        let exchange_id = exchange.record().id.clone();
+        let observed_children = self.observed_children.settled_children(&exchange_id)?;
+        let store = &mut self.store;
         exchange.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
             if task_close {
-                decision = self
-                    .store
-                    .exchange_close_commit(closed, None, approval, phase)?;
+                decision = store.exchange_close_commit_with_children(
+                    closed,
+                    None,
+                    approval,
+                    phase,
+                    &observed_children,
+                )?;
                 Ok(())
             } else {
-                self.store.save_event_exchange_close(closed)
+                store.save_event_exchange_close_with_children(closed, &observed_children)
             }
         })?;
         self.review_approval_release(&exchange.record().id);
@@ -497,7 +504,9 @@ impl HarnessBroker {
     pub(crate) fn finish_stopped_close(
         &mut self,
         capture: Option<Result<FinalCheckpointResult>>,
+        dispatch: Option<&mut crate::broker::execution::TurnTransaction>,
     ) -> Result<Vec<SessionEvent>> {
+        let mut events = self.absorb_stopped_native_checkpoint(dispatch)?;
         let mut exchange = self
             .stopped_exchange
             .take()
@@ -520,7 +529,12 @@ impl HarnessBroker {
             let result = self
                 .require_settled_resident_descendants(&exchange)
                 .and_then(|_| self.prepare_agent_totals(&mut exchange))
-                .and_then(|_| self.store.save_event_exchange_close(&exchange));
+                .and_then(|_| {
+                    let observed_children =
+                        self.observed_children.settled_children(&exchange.id)?;
+                    self.store
+                        .save_event_exchange_close_with_children(&exchange, &observed_children)
+                });
             if let Err(error) = result {
                 self.stopped_exchange = Some(exchange);
                 return Err(error);
@@ -530,14 +544,114 @@ impl HarnessBroker {
             self.resident_workspace_baseline.take();
         }
         let patch = self.present_admitted_interaction(*exchange)?;
-        Ok(if patch.is_empty() {
-            Vec::new()
-        } else {
-            vec![self.event(
+        if !patch.is_empty() {
+            events.push(self.event(
                 forge_protocol::contract::SessionEventName::DocumentChanged,
                 patch.notification(),
-            )?]
-        })
+            )?);
+        }
+        Ok(events)
+    }
+
+    /// Capture any native checkpoint boundary delivered with a stopped turn's interruption
+    /// before committing its single closing transaction, without running post-settlement patching.
+    fn absorb_stopped_native_checkpoint(
+        &mut self,
+        dispatch: Option<&mut crate::broker::execution::TurnTransaction>,
+    ) -> Result<Vec<SessionEvent>> {
+        let now_ms = self.clock.now_ms();
+        if let Some(
+            crate::broker::execution::TurnTransaction::Running { transaction, .. }
+            | crate::broker::execution::TurnTransaction::Finalizing { transaction, .. },
+        ) = dispatch
+        {
+            transaction.inbox_claim = None;
+            if let Some(exchange) = self.stopped_exchange.as_deref_mut() {
+                let mut absorb =
+                    |observation: crate::provider::session_execution::OwnerObservation| {
+                        let crate::provider::session_execution::OwnerObservation::Event(
+                            ref event @ crate::provider::HarnessEvent::Native {
+                                event: ref native, ..
+                            },
+                        ) = observation
+                        else {
+                            return;
+                        };
+                        if let Some(address) = native_turn_address(event)
+                            && address.scope.exchange_id.as_str() == exchange.id
+                            && let forge_provider_api::ProviderEvent::Turn {
+                                event: forge_provider_api::TurnEvent::Completed(completed),
+                                ..
+                            } = native.as_ref()
+                            && let Ok(Some(terminal)) =
+                                exchange.prepare_terminal_turn(&address, completed, now_ms)
+                        {
+                            exchange.apply_terminal_turn(&terminal);
+                        }
+                    };
+                for observation in transaction.pending_session_observations.drain(..) {
+                    absorb(observation);
+                }
+                while let Ok(Some(observation)) = transaction.native.events.try_next() {
+                    absorb(observation);
+                }
+            }
+        }
+        self.drain_session_events()
+    }
+
+    /// Record the native rewind checkpoint delivered by a stopped turn's interrupt completion
+    /// when Stop closed the exchange immediately (without a deferred git checkpoint).
+    pub(crate) fn record_stopped_native_checkpoint(
+        &mut self,
+        dispatch: &mut crate::broker::execution::TurnTransaction,
+    ) -> Result<()> {
+        let (crate::broker::execution::TurnTransaction::Running { transaction, .. }
+        | crate::broker::execution::TurnTransaction::Finalizing { transaction, .. }) = dispatch
+        else {
+            return Ok(());
+        };
+        let exchange_id = transaction.state.scope.exchange_id.as_str().to_owned();
+        let mut boundary = None;
+        let mut inspect =
+            |observation: crate::provider::session_execution::OwnerObservation| {
+                let crate::provider::session_execution::OwnerObservation::Event(
+                    ref event @ crate::provider::HarnessEvent::Native {
+                        event: ref native, ..
+                    },
+                ) = observation
+                else {
+                    return;
+                };
+                if let Some(address) = native_turn_address(event)
+                    && address.scope.exchange_id.as_str() == exchange_id
+                    && let forge_provider_api::ProviderEvent::Turn {
+                        event: forge_provider_api::TurnEvent::Completed(completed),
+                        ..
+                    } = native.as_ref()
+                    && let Some(checkpoint_id) = completed.result().checkpoint_id()
+                {
+                    boundary = Some((
+                        address.scope.turn_id.as_str().to_owned(),
+                        checkpoint_id.clone(),
+                    ));
+                }
+            };
+        for observation in transaction.pending_session_observations.drain(..) {
+            inspect(observation);
+        }
+        while let Ok(Some(observation)) = transaction.native.events.try_next() {
+            inspect(observation);
+        }
+        if let Some((turn_id, checkpoint_id)) = boundary {
+            self.store.save_stopped_turn_boundary(
+                &self.session.id,
+                &exchange_id,
+                &turn_id,
+                &checkpoint_id,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn publish_task_close(

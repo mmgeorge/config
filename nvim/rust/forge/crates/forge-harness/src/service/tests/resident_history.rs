@@ -250,21 +250,27 @@ async fn resident_exchange() -> Result<()> {
         fixture.wait(&before_output).await?;
         let exchange_id = fixture.wait_for_started_exchange(&database).await?;
         loop {
-            let started: bool = database.query_row(
-                "SELECT EXISTS (SELECT 1 FROM tool_call WHERE exchange_id = ?1 AND started_at_ms IS NOT NULL)",
-                [exchange_id], |row| row.get(0),
-            )?;
             let presented = {
                 let presentation = fixture.controller.presentation.lock().unwrap();
                 presentation.live_exchange(&exchange_id.to_string()).is_some_and(|exchange| {
-                    exchange.turn.last().is_some_and(|turn| exchange.tool(turn.id(), &tool).is_some())
+                    exchange.turn.last().is_some_and(|turn| {
+                        exchange
+                            .tool(turn.id(), &tool)
+                            .is_some_and(|record| record.started_at_ms.is_some())
+                    })
                 })
             };
-            if started && presented {
+            if presented {
                 break;
             }
             tokio::task::yield_now().await;
         }
+        let persisted_tools: i64 = database.query_row(
+            "SELECT count(*) FROM tool_call WHERE exchange_id = ?1",
+            [exchange_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(persisted_tools, 0, "live tool committed before settlement");
         let before_append = *fixture.writer.commits().borrow();
         audit.phase("streaming and expanding live tool output");
         fixture.release(&before_output).await?;
@@ -315,10 +321,13 @@ async fn resident_exchange() -> Result<()> {
         audit.phase("continuing and closing the exchange");
         fixture.release(&hold).await?;
         loop {
-            let first_turn_finished: bool = database.query_row(
-                "SELECT finished_at_ms IS NOT NULL FROM turn WHERE exchange_id = ?1 ORDER BY id LIMIT 1",
-                [exchange_id], |row| row.get(0),
-            )?;
+            let first_turn_finished = {
+                let presentation = fixture.controller.presentation.lock().unwrap();
+                presentation
+                    .live_exchange(&exchange_id.to_string())
+                    .and_then(|exchange| exchange.turn.first())
+                    .is_some_and(|turn| turn.completed_at_ms().is_some())
+            };
             if first_turn_finished {
                 break;
             }
@@ -523,14 +532,11 @@ async fn resident_stop(output_free: bool) -> Result<()> {
             ));
             let retraction = tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 loop {
-                    let retracted_and_collected: bool = database.query_row(
-                        "SELECT retracted_at_ms IS NOT NULL
-                                AND EXISTS (SELECT 1 FROM turn
-                                            WHERE exchange_id = exchange.id AND native_completed_at_ms IS NOT NULL)
-                         FROM exchange WHERE id = ?1",
+                    let retracted: bool = database.query_row(
+                        "SELECT retracted_at_ms IS NOT NULL FROM exchange WHERE id = ?1",
                         [exchange_id], |row| row.get(0),
                     )?;
-                    if retracted_and_collected {
+                    if retracted {
                         return Ok::<(), crate::error::HarnessError>(());
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -960,20 +966,17 @@ impl LiveHistoryFixture {
         Ok(())
     }
 
-    async fn wait_for_started_exchange(&self, database: &Connection) -> Result<i64> {
-        use rusqlite::OptionalExtension;
+    async fn wait_for_started_exchange(&self, _database: &Connection) -> Result<i64> {
         loop {
-            if let Some(exchange_id) = database
-                .query_row(
-                    "SELECT e.id FROM exchange AS e JOIN turn AS t ON t.exchange_id = e.id
-                 WHERE e.session_id = ?1 AND t.started_at_ms IS NOT NULL
-                 ORDER BY t.id LIMIT 1",
-                    [&self.session],
-                    |row| row.get(0),
-                )
-                .optional()?
-            {
-                return Ok(exchange_id);
+            let started = {
+                let presentation = self.controller.presentation.lock().unwrap();
+                presentation
+                    .unfinished_exchange()
+                    .filter(|exchange| !exchange.turn.is_empty())
+                    .map(|exchange| exchange.id.parse::<i64>())
+            };
+            if let Some(exchange_id) = started {
+                return Ok(exchange_id?);
             }
             tokio::task::yield_now().await;
         }

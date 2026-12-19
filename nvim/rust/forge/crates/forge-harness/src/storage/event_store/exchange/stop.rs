@@ -9,7 +9,7 @@ use crate::{
     broker::{Clock, SystemClock},
     exchange::{Exchange, ExchangeOutcome, ExchangeState, StopSettlement},
     storage::{
-        ExchangeCloseIntent, SqliteStore,
+        ExchangeCloseIntent, SettledObservedChild, SqliteStore,
         writer::{HistoryTransaction, HistoryWriter},
     },
     turn::{MessageState, Turn, TurnState},
@@ -40,14 +40,23 @@ impl SqliteStore {
                 retract_rows(transaction, exchange, now_ms)
             })?;
         } else {
+            let payload = self.settlement_payload(&exchange.id, &[]);
             exchange.commit_stop(now_ms, |stopped, edits| {
                 writer.commit_borrowed(scope, |transaction| {
                     remove_stopped_inputs(writer, transaction, stopped, pending_message_ids)?;
+                    super::super::settlement::write_settled_exchange_contents(
+                        transaction,
+                        &self.objects,
+                        stopped,
+                        &payload,
+                    )
+                    .map_err(forge_harness_storage::StorageError::from)?;
                     settle_resident_stop(transaction, stopped, now_ms, edits)?;
                     retract_rows(transaction, stopped, now_ms)
                 })
             })?;
         }
+        self.clear_deferred_settlement(&exchange.id);
         self.publish_checkpoint_exchange(exchange)
     }
 
@@ -82,6 +91,24 @@ impl SqliteStore {
         pending_message_ids: &[String],
         defer_close: bool,
     ) -> Result<()> {
+        self.save_event_stopped_exchange_with_children(
+            exchange,
+            edits,
+            pending_message_ids,
+            defer_close,
+            &[],
+        )
+    }
+
+    /// Freeze the stopped foreground together with its in-memory turns, items, and observed children.
+    pub(crate) fn save_event_stopped_exchange_with_children(
+        &mut self,
+        exchange: &Exchange,
+        edits: StopSettlement<'_>,
+        pending_message_ids: &[String],
+        defer_close: bool,
+        observed_children: &[SettledObservedChild<'_>],
+    ) -> Result<()> {
         ensure!(
             exchange.state() == ExchangeState::Cancelled && exchange.cancellation_requested,
             "exchange has no committed Stop decision"
@@ -91,9 +118,17 @@ impl SqliteStore {
             .context("stopped exchange has no completion time")?;
         self.verify_committed_exchange(exchange)?;
         let writer = self.connection.writer(&self.data_root)?;
+        let payload = self.settlement_payload(&exchange.id, observed_children);
         writer.commit_borrowed(
             crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
             |transaction| {
+                super::super::settlement::write_settled_exchange_contents(
+                    transaction,
+                    &self.objects,
+                    exchange,
+                    &payload,
+                )
+                .map_err(forge_harness_storage::StorageError::from)?;
                 settle_resident_stop(transaction, exchange, stopped_at, edits)?;
                 let owner = ExchangeOwner {
                     session_id: &exchange.session_id,
@@ -120,12 +155,42 @@ impl SqliteStore {
                         exchange.elapsed(stopped_at),
                     )?;
                 } else {
-                    Self::write_event_exchange_close(transaction, &self.data_root, exchange)?;
+                    Self::write_event_exchange_close_tail(transaction, &self.data_root, exchange)?;
                 }
                 Ok(())
             },
         )?;
+        self.clear_deferred_settlement(&exchange.id);
         self.publish_checkpoint_exchange(exchange)
+    }
+
+    /// Record the native rewind checkpoint returned when a stopped turn's interrupt settles.
+    ///
+    /// Used only when Stop closed a non-checkpointed exchange immediately before the provider
+    /// answered `cancel_exchange` with the interrupted turn's native checkpoint boundary.
+    pub(crate) fn save_stopped_turn_boundary(
+        &mut self,
+        session_id: &str,
+        exchange_id: &str,
+        turn_id: &str,
+        checkpoint_id: &forge_provider_api::CheckpointId,
+    ) -> Result<()> {
+        let writer = self.connection.writer(&self.data_root)?;
+        let turn_row_id = row_id(turn_id)?;
+        let exchange_row_id = row_id(exchange_id)?;
+        writer.commit_borrowed(
+            crate::storage::writer::WriteScope::Session(session_id.to_owned()),
+            |transaction| {
+                transaction.execute(
+                    "UPDATE turn
+                     SET provider_boundary_id = COALESCE(provider_boundary_id, ?3)
+                     WHERE id = ?1 AND exchange_id = ?2",
+                    rusqlite::params![turn_row_id, exchange_row_id, checkpoint_id.as_str()],
+                )?;
+                Ok(())
+            },
+        )?;
+        Ok(())
     }
 
     /// Retire the current presentation of an exchange whose owning work was retracted.
@@ -201,7 +266,7 @@ fn settle_resident_stop(
     }
     let exchange_id = row_id(&exchange.id)?;
     turn::record::interrupt_requested_for_exchange(connection, exchange_id, stopped_at, cause)?;
-    super::super::tool::entity::settle_unfinished_foreground(
+    super::super::tool::entity::settle_unfinished_for_exchange(
         connection,
         exchange_id,
         stopped_at,

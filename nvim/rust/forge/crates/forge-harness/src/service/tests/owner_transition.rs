@@ -317,6 +317,8 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
     assert!(initial.can_interrupt_steering);
     let rows = initial
         .status
+        .as_ref()
+        .context("pending follow-up status")?
         .block
         .iter()
         .flat_map(|block| block.text.rows())
@@ -336,6 +338,8 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
     assert!(synced.can_interrupt_steering);
     let lines: Vec<_> = synced
         .status
+        .as_ref()
+        .context("revealed steering status")?
         .block
         .iter()
         .flat_map(|block| block.text.rows())

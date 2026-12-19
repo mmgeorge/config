@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::exchange::ExchangeResumePredecessor;
 
-use super::{ExchangeLocation, ExchangeSlot, TimelineEntry};
+use super::TimelineEntry;
 
 /// Represents one atomic change to a session's projected timeline.
 #[derive(Debug, Serialize)]
@@ -44,6 +44,11 @@ pub enum TimelineOperation {
         index: usize,
         entry: EntryPublication,
         exchange_id: String,
+    },
+    /// Refresh only the parent exchange's compact Agents summary fold.
+    AgentSummaries {
+        index: usize,
+        entry_id: String,
     },
     ToolOutput {
         index: usize,
@@ -249,12 +254,11 @@ pub struct TimelineStream {
     revision: u64,
     entry_list: Vec<TimelineEntry>,
     entry_index: HashMap<String, usize>,
-    exchange_owner: HashMap<String, ExchangeLocation>,
-    managed_agent_index: HashMap<String, Vec<(u64, String)>>,
+    exchange_owner: HashMap<String, usize>,
     root_exchanges: BTreeSet<usize>,
     latest_completed: Option<crate::exchange::Exchange>,
     root_responses: BTreeSet<usize>,
-    agent_responses: HashMap<String, BTreeSet<(u64, String)>>,
+    observed_agents: HashMap<(String, String), crate::agent::ObservedAgent>,
     removed_exchange: std::collections::HashSet<String>,
     ticking: BTreeSet<usize>,
 }
@@ -268,14 +272,13 @@ impl TimelineStream {
         status: &crate::session::state_machine::SessionPhase,
         status_thoughts: bool,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(location) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
         let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        let index = location.entry;
-        let Some(exchange) = location.exchange_mut(&mut self.entry_list[index], &source.id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         if exchange.session_id != source.session_id
@@ -361,7 +364,7 @@ impl TimelineStream {
             id: exchange.id.clone(),
             created_at_ms: exchange.created_at_ms,
             exchange: Box::new(exchange),
-            agent_by_id: HashMap::new(),
+            agent_summaries: Vec::new(),
         };
         let insertion = self.insertion_index(&entry);
         self.upsert(entry, insertion, &mut operation)?;
@@ -390,14 +393,10 @@ impl TimelineStream {
             return Ok(None);
         };
         let id = scope.exchange_id.as_str();
-        let Some(owner) = self.exchange_owner.get(id) else {
+        let Some(&index) = self.exchange_owner.get(id) else {
             return Ok(None);
         };
-        if !matches!(owner.slot, ExchangeSlot::Root) || !owner.route.is_empty() {
-            return Ok(None);
-        }
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         let projected_tail = source_start
@@ -459,22 +458,18 @@ impl TimelineStream {
     ) -> Result<Option<TimelinePatch>> {
         use crate::exchange::ExchangeNode;
 
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
-        let status = match (owner.slot, root_status) {
-            (ExchangeSlot::Root, Some((phase, thoughts))) => {
-                let Some(index) = self.live_status_index(thoughts) else {
-                    return Ok(None);
-                };
-                Some((index, phase))
-            }
-            (ExchangeSlot::Managed(_), None) => None,
-            _ => return Ok(None),
+        let Some((phase, thoughts)) = root_status else {
+            return Ok(None);
         };
+        let Some(status_index) = self.live_status_index(thoughts) else {
+            return Ok(None);
+        };
+        let status = Some((status_index, phase));
         let source_end = source.source_node_count();
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], &source.id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         if exchange.session_id != source.session_id
@@ -528,69 +523,6 @@ impl TimelineStream {
         )))
     }
 
-    /// Apply a read append to its original retained exchange without altering session status.
-    pub(crate) fn append_retained_read_rows(
-        &mut self,
-        address: &crate::provider::TurnAddress,
-        edit: crate::storage::CommittedReadRows,
-    ) -> Result<Option<TimelinePatch>> {
-        if self
-            .exchange_owner
-            .get(&edit.exchange_id)
-            .is_none_or(|owner| {
-                !matches!(owner.slot, ExchangeSlot::Root | ExchangeSlot::Managed(_))
-            })
-        {
-            return Ok(None);
-        }
-        self.append_owned_read_rows(address, edit)
-    }
-
-    fn append_owned_read_rows(
-        &mut self,
-        address: &crate::provider::TurnAddress,
-        edit: crate::storage::CommittedReadRows,
-    ) -> Result<Option<TimelinePatch>> {
-        use crate::exchange::ExchangeNode;
-
-        let Some(owner) = self.exchange_owner.get(&edit.exchange_id) else {
-            return Ok(None);
-        };
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], &edit.exchange_id)
-        else {
-            return Ok(None);
-        };
-        let Some(turn) = exchange.turn_by_address(address) else {
-            return Ok(None);
-        };
-        if turn.id() != edit.turn_id
-            || (turn.state() != crate::turn::TurnState::Running) != edit.turn_settled
-            || exchange.node_list.len() != exchange.source_node_count()
-            || edit.rows.iter().any(|node| {
-                !matches!(node, ExchangeNode::InstructionRead { turn_id, .. } | ExchangeNode::SkillRead { turn_id, .. }
-                    if turn_id == &edit.turn_id)
-                    || exchange.has_content_node(node.id())
-            })
-        {
-            return Ok(None);
-        }
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        let appended = !edit.rows.is_empty();
-        for node in edit.rows {
-            exchange.append_content_node(node);
-        }
-        Ok(Some(self.publish_scoped_exchange_change(
-            index,
-            &edit.exchange_id,
-            appended,
-            None,
-        )))
-    }
-
     fn publish_scoped_exchange_change(
         &mut self,
         index: usize,
@@ -632,16 +564,10 @@ impl TimelineStream {
         let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        let Some(location) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
-        let index = location.entry;
-        let TimelineEntry::Exchange {
-            exchange,
-            agent_by_id,
-            ..
-        } = &mut self.entry_list[index]
-        else {
+        let TimelineEntry::Exchange { exchange, .. } = &mut self.entry_list[index] else {
             return Ok(None);
         };
         if exchange.id != source.id
@@ -668,10 +594,6 @@ impl TimelineStream {
                     .map(|turn| (turn.provider(), turn.state()))
             || exchange.node_list.len() != exchange.source_node_count()
             || source.node_list.len() != source.source_node_count()
-            || (!agent_by_id.is_empty()
-                && source.input_node(input_id).is_some_and(|prompt| {
-                    !prompt.is_check_result() && prompt.consumption.is_consumed()
-                }))
         {
             return Ok(None);
         }
@@ -731,10 +653,9 @@ impl TimelineStream {
         let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        let Some(location) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
-        let index = location.entry;
         let TimelineEntry::Exchange { exchange, .. } = &mut self.entry_list[index] else {
             return Ok(None);
         };
@@ -857,14 +778,13 @@ impl TimelineStream {
         {
             return Ok(None);
         }
-        let Some(location) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
         let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        let index = location.entry;
-        let Some(exchange) = location.exchange_mut(&mut self.entry_list[index], &source.id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         if exchange.session_id != source.session_id
@@ -945,11 +865,10 @@ impl TimelineStream {
         exchange_id: &str,
         edit: &crate::turn::TurnMetadataEdit,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+        let Some(&index) = self.exchange_owner.get(exchange_id) else {
             return Ok(None);
         };
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         ensure!(
@@ -984,7 +903,7 @@ impl TimelineStream {
         terminal: &crate::exchange::TerminalTurn,
         live_root_status: Option<(&crate::session::state_machine::SessionPhase, bool)>,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+        let Some(&index) = self.exchange_owner.get(exchange_id) else {
             if let Some(exchange) = self
                 .latest_completed
                 .as_mut()
@@ -995,10 +914,8 @@ impl TimelineStream {
             }
             return Ok(None);
         };
-        let index = owner.entry;
-        let root = matches!(&self.entry_list[index], TimelineEntry::Exchange { exchange, .. } if exchange.id == exchange_id);
         let status_index = if let Some((_, thoughts)) = live_root_status {
-            let Some(status_index) = self.live_status_index(thoughts).filter(|_| root) else {
+            let Some(status_index) = self.live_status_index(thoughts) else {
                 return Ok(None);
             };
             Some(status_index)
@@ -1007,7 +924,7 @@ impl TimelineStream {
                 .get(&format!("{}:status", self.session_id))
                 .copied()
         };
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         if !exchange.can_apply_terminal_turn(terminal) {
@@ -1064,13 +981,8 @@ impl TimelineStream {
         } else {
             Vec::new()
         };
-        if let Some(status_index) = status_index {
-            if let Some((status, _)) = live_root_status {
-                self.update_live_status(status_index, status, &mut operation);
-            } else if !root && self.refresh_terminal_child_status(index, status_index, exchange_id)
-            {
-                self.publish_entry_change(status_index, &mut operation);
-            }
+        if let (Some(status_index), Some((status, _))) = (status_index, live_root_status) {
+            self.update_live_status(status_index, status, &mut operation);
         }
         if !operation.is_empty() {
             self.revision += 1;
@@ -1083,47 +995,6 @@ impl TimelineStream {
         }))
     }
 
-    fn refresh_terminal_child_status(
-        &mut self,
-        index: usize,
-        status_index: usize,
-        exchange_id: &str,
-    ) -> bool {
-        let Ok(
-            [
-                entry,
-                TimelineEntry::Status {
-                    agents,
-                    status_thoughts,
-                    ..
-                },
-            ],
-        ) = self.entry_list.get_disjoint_mut([index, status_index])
-        else {
-            return false;
-        };
-        let Some(exchange) = self.exchange_owner[exchange_id].exchange(entry, exchange_id) else {
-            return false;
-        };
-        let Some(agent) = agents
-            .iter_mut()
-            .find(|agent| agent.exchange_id == exchange_id)
-        else {
-            return false;
-        };
-        let tools_changed = agent.refresh_tools(exchange);
-        let summary = if *status_thoughts {
-            exchange.latest_reasoning_summary()
-        } else {
-            None
-        };
-        if agent.reasoning_summary.as_deref() == summary {
-            return tools_changed;
-        }
-        agent.reasoning_summary = summary.map(str::to_owned);
-        true
-    }
-
     /// Publish newly reconstructed edits on the root without replacing a child or its tools.
     pub(crate) fn update_reported_edits(
         &mut self,
@@ -1131,10 +1002,9 @@ impl TimelineStream {
         edits: std::sync::Arc<forge_exchange::change::replay::ReportedEdits>,
         plan_revision: Option<usize>,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+        let Some(&index) = self.exchange_owner.get(exchange_id) else {
             return Ok(None);
         };
-        let index = owner.entry;
         let TimelineEntry::Exchange { exchange, .. } = &mut self.entry_list[index] else {
             return Ok(None);
         };
@@ -1188,7 +1058,7 @@ impl TimelineStream {
         turn_count: usize,
         apply: impl FnOnce(&mut crate::exchange::Exchange) -> bool,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+        let Some(&index) = self.exchange_owner.get(exchange_id) else {
             if let Some(exchange) = self
                 .latest_completed
                 .as_mut()
@@ -1199,8 +1069,7 @@ impl TimelineStream {
             }
             return Ok(None);
         };
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         if exchange.id != exchange_id || exchange.turn.len() != turn_count {
@@ -1249,7 +1118,7 @@ impl TimelineStream {
         status: &crate::session::state_machine::SessionPhase,
         status_thoughts: bool,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(index) = self.exchange_owner.get(&source.id).map(|owner| owner.entry) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
         let Some(status_index) = self.live_status_index(status_thoughts) else {
@@ -1281,6 +1150,8 @@ impl TimelineStream {
             self.revision < forge_buffer::MAX_COUNTER,
             "timeline revision exhausted"
         );
+        let access_label_changed = preceding.is_empty()
+            && started.access_label() != exchange.opening_access_label.as_deref();
         exchange.start_turn(started.provider().clone(), started.started_at_ms())?;
         exchange
             .turn
@@ -1289,7 +1160,14 @@ impl TimelineStream {
             .record_access_label(started.access_label());
         let base_revision = self.revision;
         let mut operation = Vec::new();
-        self.publish_entry_change(index, &mut operation);
+        if access_label_changed {
+            self.publish_entry_change(index, &mut operation);
+        } else {
+            operation.push(TimelineOperation::AgentWait {
+                index,
+                entry: self.entry_change(index),
+            });
+        }
         self.update_live_status(status_index, status, &mut operation);
         self.revision += 1;
         Ok(Some(TimelinePatch {
@@ -1318,10 +1196,10 @@ impl TimelineStream {
         let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        let Some(location) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
-        let TimelineEntry::Exchange { exchange, .. } = &self.entry_list[location.entry] else {
+        let TimelineEntry::Exchange { exchange, .. } = &self.entry_list[index] else {
             return Ok(None);
         };
         let source_count = source.source_node_count();
@@ -1386,11 +1264,10 @@ impl TimelineStream {
         } else {
             None
         };
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
-        let index = owner.entry;
-        let Some(retained) = owner.exchange_mut(&mut self.entry_list[index], &source.id) else {
+        let Some(retained) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         if retained.session_id != source.session_id
@@ -1435,13 +1312,12 @@ impl TimelineStream {
     ) -> Result<Option<TimelinePatch>> {
         use crate::exchange::{ExchangeNode, ExchangeState};
 
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
         let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        let index = owner.entry;
         let TimelineEntry::Exchange { exchange, .. } = &mut self.entry_list[index] else {
             return Ok(None);
         };
@@ -1532,7 +1408,7 @@ impl TimelineStream {
         }))
     }
 
-    /// Install one committed approval on the retained root or child that owns it.
+    /// Install one committed approval on the retained root exchange that owns it.
     pub(crate) fn update_approval_observation(
         &mut self,
         source: &crate::exchange::Exchange,
@@ -1542,41 +1418,16 @@ impl TimelineStream {
     ) -> Result<Option<TimelinePatch>> {
         use crate::provider::{ApprovalScope, PermissionApprovalEvent, PermissionDecision};
 
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
-        let index = owner.entry;
-        let root = matches!(&self.entry_list[index],
-            TimelineEntry::Exchange { exchange, .. } if exchange.id == source.id);
-        let (status_index, child_position) = if let Some((_, status_thoughts)) = live_root_status {
-            let Some(status_index) = self.live_status_index(status_thoughts).filter(|_| root)
-            else {
-                return Ok(None);
-            };
-            (status_index, None)
-        } else {
-            let Some(&status_index) = self
-                .entry_index
-                .get(&format!("{}:status", self.session_id))
-                .filter(|_| !root)
-            else {
-                return Ok(None);
-            };
-            let TimelineEntry::Status { agents, .. } = &self.entry_list[status_index] else {
-                return Ok(None);
-            };
-            let Some(position) = agents
-                .iter()
-                .position(|agent| agent.exchange_id == source.id)
-            else {
-                return Ok(None);
-            };
-            if agents[position].clock != previous.clock {
-                return Ok(None);
-            }
-            (status_index, Some(position))
+        let Some((status, status_thoughts)) = live_root_status else {
+            return Ok(None);
         };
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], &source.id) else {
+        let Some(status_index) = self.live_status_index(status_thoughts) else {
+            return Ok(None);
+        };
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         let count = source.source_node_count();
@@ -1629,9 +1480,7 @@ impl TimelineStream {
             }
         };
         let mut operation = Vec::new();
-        if tool_changed
-            || (activity_changed && (!root || source.execution_started_at_ms().is_some()))
-        {
+        if tool_changed || (activity_changed && source.execution_started_at_ms().is_some()) {
             let mut entry = self.entry_change(index);
             entry.changed_exchange = Some(source.id.clone());
             operation.push(TimelineOperation::Replace { index, entry });
@@ -1641,15 +1490,7 @@ impl TimelineStream {
                 entry: self.entry_change(index),
             });
         }
-        if let Some((status, _)) = live_root_status {
-            self.update_live_status(status_index, status, &mut operation);
-        } else if let Some(position) = child_position
-            && let TimelineEntry::Status { agents, .. } = &mut self.entry_list[status_index]
-            && agents[position].clock != source.clock
-        {
-            agents[position].clock = source.clock;
-            self.publish_entry_change(status_index, &mut operation);
-        }
+        self.update_live_status(status_index, status, &mut operation);
         let base_revision = self.revision;
         if !operation.is_empty() {
             self.revision += 1;
@@ -1670,13 +1511,12 @@ impl TimelineStream {
         status_thoughts: bool,
         questions: Option<crate::question::QuestionRows>,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
         let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        let index = owner.entry;
         let TimelineEntry::Exchange { exchange, .. } = &mut self.entry_list[index] else {
             return Ok(None);
         };
@@ -1739,14 +1579,13 @@ impl TimelineStream {
         status_thoughts: bool,
         context: Option<&crate::exchange::metrics::context::ContextChange>,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
         let Some(status_index) = self.live_status_index(status_thoughts) else {
             return Ok(None);
         };
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], &source.id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         ensure!(
@@ -1791,16 +1630,14 @@ impl TimelineStream {
         use crate::session::state_machine::SessionPhase;
 
         let (status_root_id, status_root_state) = status_root;
-        let Some(root) = self.exchange_owner.get(status_root_id) else {
+        let Some(&root_index) = self.exchange_owner.get(status_root_id) else {
             return Ok(None);
         };
-        if !matches!(root.slot, ExchangeSlot::Root)
-            || !root.route.is_empty()
-            || !root
-                .exchange(&self.entry_list[root.entry], status_root_id)
-                .is_some_and(|exchange| {
-                    exchange.session_id == self.session_id && exchange.state() == status_root_state
-                })
+        if !self.entry_list[root_index]
+            .exchange()
+            .is_some_and(|exchange| {
+                exchange.session_id == self.session_id && exchange.state() == status_root_state
+            })
         {
             return Ok(None);
         }
@@ -1808,11 +1645,10 @@ impl TimelineStream {
             return Ok(None);
         };
         let exchange_id = &edit.exchange_id;
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+        let Some(&index) = self.exchange_owner.get(exchange_id) else {
             return Ok(None);
         };
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         if exchange.session_id != self.session_id
@@ -1875,7 +1711,7 @@ impl TimelineStream {
         status: &crate::session::state_machine::SessionPhase,
         status_thoughts: bool,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(index) = self.exchange_owner.get(&source.id).map(|owner| owner.entry) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
         let Some(status_index) = self.live_status_index(status_thoughts) else {
@@ -1959,12 +1795,10 @@ impl TimelineStream {
         source: &crate::exchange::Exchange,
         update: &crate::exchange::ToolLifecycleUpdate,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
-        let index = owner.entry;
-        let root = matches!(&self.entry_list[index], TimelineEntry::Exchange { exchange, .. } if exchange.id == source.id);
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], &source.id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         if exchange.id != source.id {
@@ -1988,7 +1822,7 @@ impl TimelineStream {
                 exchange_id: source.id.clone(),
                 call: update.call.clone(),
             });
-            self.refresh_tool_status(source, root, &mut operation);
+            self.refresh_tool_status(source, &mut operation);
             self.revision += 1;
         }
         Ok(Some(TimelinePatch {
@@ -2002,7 +1836,6 @@ impl TimelineStream {
     fn refresh_tool_status(
         &mut self,
         source: &crate::exchange::Exchange,
-        root: bool,
         operation: &mut Vec<TimelineOperation>,
     ) {
         let Some(index) = self
@@ -2016,16 +1849,12 @@ impl TimelineStream {
             TimelineEntry::Status {
                 status: crate::session::state_machine::SessionPhase::Working { running_tool, .. },
                 ..
-            } if root => {
+            } => {
                 let label = source.running_tool_label();
                 let changed = *running_tool != label;
                 *running_tool = label;
                 changed
             }
-            TimelineEntry::Status { agents, .. } if !root => agents
-                .iter_mut()
-                .find(|agent| agent.exchange_id == source.id)
-                .is_some_and(|agent| agent.refresh_tools(source)),
             _ => false,
         };
         if changed {
@@ -2040,12 +1869,10 @@ impl TimelineStream {
         source: &crate::exchange::Exchange,
         update: &crate::exchange::ToolMetadataUpdate,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(&source.id) else {
+        let Some(&index) = self.exchange_owner.get(&source.id) else {
             return Ok(None);
         };
-        let index = owner.entry;
-        let root = matches!(&self.entry_list[index], TimelineEntry::Exchange { exchange, .. } if exchange.id == source.id);
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], &source.id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         ensure!(
@@ -2076,7 +1903,7 @@ impl TimelineStream {
             });
         }
         if !operation.is_empty() {
-            self.refresh_tool_status(source, root, &mut operation);
+            self.refresh_tool_status(source, &mut operation);
             self.revision += 1;
         }
         Ok(Some(TimelinePatch {
@@ -2085,79 +1912,6 @@ impl TimelineStream {
             revision: self.revision,
             operation,
         }))
-    }
-
-    pub(crate) fn update_background_tool(
-        &mut self,
-        exchange_id: &str,
-        record: crate::exchange::CommittedBackgroundTool,
-    ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
-            return Ok(None);
-        };
-        let index = owner.entry;
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
-            return Ok(None);
-        };
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        let call = record.call.clone();
-        if !exchange.project_background_tool(record)? {
-            return Ok(None);
-        }
-        let base_revision = self.revision;
-        let entry = self.entry_change(index);
-        self.revision += 1;
-        Ok(Some(TimelinePatch {
-            session_id: self.session_id.clone(),
-            base_revision,
-            revision: self.revision,
-            operation: vec![TimelineOperation::ToolLifecycle {
-                index,
-                entry,
-                exchange_id: exchange_id.to_owned(),
-                call,
-            }],
-        }))
-    }
-
-    /// Apply late output to its original certified background command while resident.
-    pub(crate) fn update_resident_tool_output(
-        &mut self,
-        call: crate::turn::ToolAddress,
-        update: &forge_provider_api::TextUpdate,
-    ) -> Result<Option<TimelinePatch>> {
-        use forge_provider_api::TextUpdate;
-
-        let exchange_id = call.turn.scope.exchange_id.to_string();
-        let Some((_, tool, execution)) = self
-            .retained_exchange(&exchange_id)
-            .and_then(|exchange| exchange.tool_history_record(&call))
-        else {
-            return Ok(None);
-        };
-        if !execution.is_running_background(tool) {
-            return Ok(None);
-        }
-        match update {
-            TextUpdate::Append(delta) if !delta.is_empty() => self.append_owned_tool_output(
-                &exchange_id,
-                call,
-                tool.output.len(),
-                delta.clone(),
-                None,
-            ),
-            TextUpdate::Replace(text) => {
-                if tool.output == text.as_str() {
-                    return Ok(None);
-                }
-                let output = crate::turn::ToolOutputText::from(text.as_str());
-                self.replace_owned_tool_output(&exchange_id, call, output, None)
-            }
-            TextUpdate::Append(_) => Ok(None),
-        }
     }
 
     /// Replace one live tool's committed output at the prefix accepted by its exchange.
@@ -2187,12 +1941,11 @@ impl TimelineStream {
         output: crate::turn::ToolOutputText,
         live: Option<(&crate::exchange::ToolOutputReplacement, u64)>,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+        let Some(&index) = self.exchange_owner.get(exchange_id) else {
             return Ok(None);
         };
-        let index = owner.entry;
         let entry_id = self.entry_list[index].id();
-        let Some(exchange) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
+        let Some(exchange) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         let mut changed = true;
@@ -2269,17 +2022,12 @@ impl TimelineStream {
         if message.kind() == crate::turn::MessageKind::User {
             return Ok(None);
         }
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+        let Some(&index) = self.exchange_owner.get(exchange_id) else {
             return Ok(None);
         };
         let (address, item_id) = update.address();
-        let index = owner.entry;
         let entry_id = self.entry_list[index].id();
-        let main_exchange = matches!(
-            &self.entry_list[index],
-            TimelineEntry::Exchange { exchange: owner, .. } if owner.id == exchange_id
-        );
-        let Some(target) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
+        let Some(target) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         let Some(turn) = target.turn_by_address(address) else {
@@ -2343,38 +2091,17 @@ impl TimelineStream {
                 .get(&format!("{}:status", self.session_id))
                 .copied()
         {
-            let changed = if main_exchange {
-                if let TimelineEntry::Status {
-                    status:
-                        crate::session::state_machine::SessionPhase::Working {
-                            reasoning_summary, ..
-                        },
-                    ..
-                } = &mut self.entry_list[status_index]
-                {
-                    let changed = *reasoning_summary != summary;
-                    *reasoning_summary = summary;
-                    changed
-                } else {
-                    false
-                }
-            } else if let TimelineEntry::Status {
-                agents,
-                status_thoughts,
+            let changed = if let TimelineEntry::Status {
+                status:
+                    crate::session::state_machine::SessionPhase::Working {
+                        reasoning_summary, ..
+                    },
                 ..
             } = &mut self.entry_list[status_index]
             {
-                agents
-                    .iter_mut()
-                    .find(|agent| agent.exchange_id == exchange_id)
-                    .is_some_and(|agent| {
-                        let summary = if *status_thoughts { summary } else { None };
-                        if agent.reasoning_summary == summary {
-                            return false;
-                        }
-                        agent.reasoning_summary = summary;
-                        true
-                    })
+                let changed = *reasoning_summary != summary;
+                *reasoning_summary = summary;
+                changed
             } else {
                 false
             };
@@ -2434,12 +2161,11 @@ impl TimelineStream {
         delta: String,
         elapsed_ms: Option<u64>,
     ) -> Result<Option<TimelinePatch>> {
-        let Some(owner) = self.exchange_owner.get(exchange_id) else {
+        let Some(&index) = self.exchange_owner.get(exchange_id) else {
             return Ok(None);
         };
-        let index = owner.entry;
         let entry_id = self.entry_list[index].id();
-        let Some(target) = owner.exchange_mut(&mut self.entry_list[index], exchange_id) else {
+        let Some(target) = self.entry_list[index].exchange_mut() else {
             return Ok(None);
         };
         let Some(turn) = target.turn_by_address(&call.turn) else {
@@ -2481,11 +2207,10 @@ impl TimelineStream {
             entry_list: Vec::new(),
             entry_index: HashMap::new(),
             exchange_owner: HashMap::new(),
-            managed_agent_index: HashMap::new(),
             root_exchanges: BTreeSet::new(),
             latest_completed: None,
             root_responses: BTreeSet::new(),
-            agent_responses: HashMap::new(),
+            observed_agents: HashMap::new(),
             removed_exchange: Default::default(),
             ticking: BTreeSet::new(),
         }
@@ -2542,10 +2267,11 @@ impl TimelineStream {
 
     /// Borrow a live exchange by its owner key.
     pub(crate) fn live_exchange(&self, exchange_id: &str) -> Option<&crate::exchange::Exchange> {
-        let owner = self.exchange_owner.get(exchange_id)?;
-        owner
-            .exchange(self.entry_list.get(owner.entry)?, exchange_id)
-            .filter(|exchange| !exchange.is_finished())
+        let &index = self.exchange_owner.get(exchange_id)?;
+        self.entry_list
+            .get(index)?
+            .exchange()
+            .filter(|exchange| exchange.id == exchange_id && !exchange.is_finished())
     }
 
     pub(crate) fn latest_completed_exchange(&self, id: &str) -> Option<&crate::exchange::Exchange> {
@@ -2569,10 +2295,14 @@ impl TimelineStream {
         }
     }
 
-    /// Borrow the exchange already held by this timeline, including a settled child.
+    /// Borrow the exchange already held by this timeline.
     pub(crate) fn retained_exchange(&self, id: &str) -> Option<&crate::exchange::Exchange> {
-        if let Some(owner) = self.exchange_owner.get(id) {
-            return owner.exchange(self.entry_list.get(owner.entry)?, id);
+        if let Some(&index) = self.exchange_owner.get(id) {
+            return self
+                .entry_list
+                .get(index)?
+                .exchange()
+                .filter(|exchange| exchange.id == id);
         }
         self.latest_completed_exchange(id)
     }
@@ -2589,25 +2319,7 @@ impl TimelineStream {
     }
 
     /// Keep the newest exchange and the two preceding exchanges that admitted final prose.
-    pub(crate) fn recent_response_exchanges(&self, agent: Option<&str>) -> Vec<String> {
-        if let Some(agent) = agent {
-            let Some(latest) = self
-                .managed_agent_index
-                .get(agent)
-                .and_then(|exchanges| exchanges.last())
-            else {
-                return Vec::new();
-            };
-            return std::iter::once(latest.1.clone())
-                .chain(
-                    self.agent_responses
-                        .get(agent)
-                        .into_iter()
-                        .flat_map(|responses| responses.range(..latest).rev().take(2))
-                        .map(|(_, id)| id.clone()),
-                )
-                .collect();
-        }
+    pub(crate) fn recent_response_exchanges(&self) -> Vec<String> {
         let Some(&latest) = self.root_exchanges.last() else {
             return Vec::new();
         };
@@ -2618,61 +2330,44 @@ impl TimelineStream {
     }
 
     fn refresh_response_membership(&mut self, id: &str) {
-        let location = &self.exchange_owner[id];
-        let exchange = location
-            .exchange(&self.entry_list[location.entry], id)
+        let index = self.exchange_owner[id];
+        let exchange = self.entry_list[index]
+            .exchange()
             .expect("indexed response owner");
-        Self::set_response_membership(
-            &mut self.root_responses,
-            &mut self.agent_responses,
-            location,
-            exchange,
-            exchange.has_final_assistant(),
-        );
-    }
-
-    fn set_response_membership(
-        roots: &mut BTreeSet<usize>,
-        agents: &mut HashMap<String, BTreeSet<(u64, String)>>,
-        location: &ExchangeLocation,
-        exchange: &crate::exchange::Exchange,
-        present: bool,
-    ) {
-        match location.slot {
-            ExchangeSlot::Root if location.route.is_empty() => {
-                if present {
-                    roots.insert(location.entry);
-                } else {
-                    roots.remove(&location.entry);
-                }
-            }
-            ExchangeSlot::Managed(_) => {
-                let position = (exchange.ordinal, exchange.id.clone());
-                if present {
-                    agents
-                        .entry(exchange.agent_id.clone())
-                        .or_default()
-                        .insert(position);
-                } else if let Some(existing) = agents.get_mut(&exchange.agent_id) {
-                    existing.remove(&position);
-                }
-            }
-            ExchangeSlot::Observed(_) | ExchangeSlot::Root => {}
+        if exchange.has_final_assistant() {
+            self.root_responses.insert(index);
+        } else {
+            self.root_responses.remove(&index);
         }
     }
 
-    /// Borrow all retained exchanges of one reusable managed agent in task order.
-    pub(crate) fn agent_exchanges(
+    /// Look up one live observed child by its delegating exchange and history key.
+    pub(crate) fn observed_child(
         &self,
-        run_id: &str,
-    ) -> Option<impl DoubleEndedIterator<Item = &crate::exchange::Exchange>> {
-        let exchanges = self.managed_agent_index.get(run_id)?;
-        Some(exchanges.iter().map(|(_, id)| {
-            let owner = &self.exchange_owner[id];
-            owner
-                .exchange(&self.entry_list[owner.entry], id)
-                .expect("indexed managed exchange")
-        }))
+        exchange_id: &str,
+        key: &str,
+    ) -> Option<&crate::agent::ObservedAgent> {
+        self.observed_agents
+            .get(&(exchange_id.to_owned(), key.to_owned()))
+    }
+
+    /// Snapshot live observed children in creation order without walking parent entries.
+    pub(crate) fn observed_children(&self) -> Vec<crate::agent::ObservedAgent> {
+        let mut children = self.observed_agents.values().cloned().collect::<Vec<_>>();
+        children.sort_by_cached_key(|agent| (agent.created_at_ms(), agent.storage_id()));
+        children
+    }
+
+    /// Collect sorted summaries for one delegating root exchange.
+    fn summaries_for_exchange(&self, exchange_id: &str) -> Vec<crate::agent::summary::ChildSummary> {
+        let mut summaries = self
+            .observed_agents
+            .iter()
+            .filter(|((parent_id, _), _)| parent_id == exchange_id)
+            .map(|(_, agent)| crate::agent::summary::ChildSummary::observed(agent))
+            .collect::<Vec<_>>();
+        summaries.sort_by(|left, right| (left.started, &left.key).cmp(&(right.started, &right.key)));
+        summaries
     }
 
     /// Borrow a projected message at the owner and native address named by the revision.
@@ -2693,22 +2388,13 @@ impl TimelineStream {
         index: usize,
         exchange_id: &str,
     ) -> Option<&crate::exchange::Exchange> {
-        let owner = self.exchange_owner.get(exchange_id)?;
-        if owner.entry != index {
+        if self.exchange_owner.get(exchange_id).copied() != Some(index) {
             return None;
         }
-        owner.exchange(self.entry_list.get(index)?, exchange_id)
-    }
-
-    /// Verify that this entry owns the named native-observed exchange.
-    pub(crate) fn projects_observed_exchange(&self, index: usize, exchange_id: &str) -> bool {
-        self.exchange_owner.get(exchange_id).is_some_and(|owner| {
-            owner.entry == index && matches!(owner.slot, ExchangeSlot::Observed(_))
-        })
-    }
-
-    pub(crate) fn ticking_entries(&self) -> impl Iterator<Item = &TimelineEntry> {
-        self.ticking.iter().map(|index| &self.entry_list[*index])
+        self.entry_list
+            .get(index)?
+            .exchange()
+            .filter(|exchange| exchange.id == exchange_id)
     }
 
     /// Toggles the current status preview while retaining streamed messages and phase state.
@@ -2725,7 +2411,7 @@ impl TimelineStream {
                 self.revision < forge_buffer::MAX_COUNTER,
                 "timeline revision exhausted"
             );
-            let running = super::running_agents(&self.entry_list, enabled);
+            let running = super::running_agents(self.observed_agents.values(), enabled);
             let TimelineEntry::Status {
                 status_thoughts,
                 agents,
@@ -2829,7 +2515,7 @@ impl TimelineStream {
             )?;
         }
         entries.sort_by(|left, right| left.order_key().cmp(&right.order_key()));
-        let agents = super::running_agents(&entries, status_thoughts);
+        let agents = super::running_agents(self.observed_agents.values(), status_thoughts);
         entries.push(TimelineEntry::Status {
             id: format!("{}:status", self.session_id),
             created_at_ms: 0,
@@ -2922,7 +2608,7 @@ impl TimelineStream {
     ) -> Result<TimelinePatch> {
         let base_revision = self.revision;
         let mut operation = Vec::new();
-        let owner = self
+        let &index = self
             .exchange_owner
             .get(exchange_id)
             .context("question owner is missing")?;
@@ -2930,9 +2616,8 @@ impl TimelineStream {
             self.revision < forge_buffer::MAX_COUNTER,
             "timeline revision exhausted"
         );
-        let index = owner.entry;
-        let exchange = owner
-            .exchange_mut(&mut self.entry_list[index], exchange_id)
+        let exchange = self.entry_list[index]
+            .exchange_mut()
             .context("timeline owner lost the question exchange")?;
         if questions.apply(exchange) {
             self.publish_entry_change(index, &mut operation);
@@ -3007,28 +2692,90 @@ impl TimelineStream {
         Ok(patch)
     }
 
-    /// Replace only the owning root row and its running-child status.
-    pub(crate) fn publish_observed_child(&mut self, record: &crate::agent::ObservedAgent) -> Result<TimelinePatch> {
-        let Some(index) = self.exchange_owner.get(record.parent_scope().exchange_id.as_str()).map(|owner| owner.entry)
-            else { return self.indexed_document_change(false) };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
-        if !self.entry_list[index].attach_observed(record) {
-            return self.indexed_document_change(false);
+    /// Update the flat observed-child store and emit targeted summary/status patches without
+    /// replacing the parent exchange.
+    pub(crate) fn publish_observed_child(
+        &mut self,
+        record: &crate::agent::ObservedAgent,
+        change: Option<(forge_provider_api::TurnId, crate::exchange::ExchangeChange)>,
+        force_revision: bool,
+    ) -> Result<TimelinePatch> {
+        ensure!(
+            self.revision < forge_buffer::MAX_COUNTER,
+            "timeline revision exhausted"
+        );
+        let parent_id = record.parent_scope().exchange_id.as_str();
+        let key = (parent_id.to_owned(), record.history_key());
+        let mirrored = if let (Some(existing), Some((turn_id, change))) =
+            (self.observed_agents.get_mut(&key), change)
+        {
+            existing.mirror_change(record, &turn_id, change)
+        } else {
+            false
+        };
+        if !mirrored {
+            self.observed_agents.insert(key, record.clone());
         }
-        self.entry_list[index].index_exchanges(index, &mut self.exchange_owner);
+        let summary = crate::agent::summary::ChildSummary::observed(record);
         let mut operation = Vec::new();
-        self.publish_entry_change(index, &mut operation);
-        if let Some(TimelineEntry::Status { status_thoughts, .. }) = self.entry_list.last() {
-            let fresh = super::running_agents(&self.entry_list, *status_thoughts);
-            let position = self.entry_list.len() - 1;
-            if let TimelineEntry::Status { agents, .. } = &mut self.entry_list[position]
+        if let Some(&parent_index) = self.exchange_owner.get(parent_id)
+            && let TimelineEntry::Exchange {
+                agent_summaries, ..
+            } = &mut self.entry_list[parent_index]
+        {
+            let changed = match agent_summaries
+                .iter_mut()
+                .find(|existing| existing.key == summary.key)
+            {
+                Some(existing) if *existing == summary => false,
+                Some(existing) => {
+                    let started_changed = existing.started != summary.started;
+                    *existing = summary;
+                    if started_changed {
+                        agent_summaries.sort_by(|left, right| {
+                            (left.started, &left.key).cmp(&(right.started, &right.key))
+                        });
+                    }
+                    true
+                }
+                None => {
+                    agent_summaries.push(summary);
+                    agent_summaries.sort_by(|left, right| {
+                        (left.started, &left.key).cmp(&(right.started, &right.key))
+                    });
+                    true
+                }
+            };
+            if changed {
+                operation.push(TimelineOperation::AgentSummaries {
+                    index: parent_index,
+                    entry_id: parent_id.to_owned(),
+                });
+            }
+        }
+        if let Some(&status_index) = self.entry_index.get(&format!("{}:status", self.session_id))
+            && let TimelineEntry::Status {
+                status_thoughts, ..
+            } = &self.entry_list[status_index]
+        {
+            let fresh = super::running_agents(self.observed_agents.values(), *status_thoughts);
+            if let TimelineEntry::Status { agents, .. } = &mut self.entry_list[status_index]
                 && *agents != fresh
             {
                 *agents = fresh;
-                self.publish_entry_change(position, &mut operation);
+                self.publish_entry_change(status_index, &mut operation);
             }
         }
-        Ok(self.finish_check_patch(self.revision, operation))
+        let base_revision = self.revision;
+        if !operation.is_empty() || force_revision {
+            self.revision += 1;
+        }
+        Ok(TimelinePatch {
+            session_id: self.session_id.clone(),
+            base_revision,
+            revision: self.revision,
+            operation,
+        })
     }
 
     pub(crate) fn indexed_document_change(&mut self, changed: bool) -> Result<TimelinePatch> {
@@ -3060,7 +2807,7 @@ impl TimelineStream {
             "timeline revision exhausted"
         );
         let status_id = format!("{}:status", self.session_id);
-        let (checks, mut agents) = match self.entry(&status_id) {
+        let (checks, agents) = match self.entry(&status_id) {
             Some(TimelineEntry::Status {
                 checks,
                 agents,
@@ -3076,48 +2823,26 @@ impl TimelineStream {
         let mut operation = Vec::new();
         if let Some(interaction) = interaction {
             self.discard_completed_exchange(&interaction.id);
-            if let Some(location) = self.exchange_owner.get(&interaction.id) {
-                let index = location.entry;
+            if let Some(&index) = self.exchange_owner.get(&interaction.id) {
                 let exchange_id = interaction.id.clone();
-                if location
-                    .replace_exchange(&mut self.entry_list[index], interaction, &mut questions)?
+                if self.entry_list[index]
+                    .replace_exchange(interaction, &mut questions)?
                     .context("timeline owner lost its exchange")?
                 {
                     self.refresh_response_membership(&exchange_id);
                     self.publish_entry_change(index, &mut operation);
-                    let owner = &self.entry_list[index];
-                    let is_root = matches!(owner, TimelineEntry::Exchange { exchange, .. } if exchange.id == exchange_id);
-                    if !is_root && let Some(running) = &mut agents {
-                        let interaction = self.exchange_owner[&exchange_id]
-                            .exchange(owner, &exchange_id)
-                            .context("timeline owner lost its updated exchange")?;
-                        let row = running
-                            .iter()
-                            .position(|agent| agent.exchange_id == interaction.id);
-                        let visible =
-                            !interaction.is_finished() && !interaction.cancellation_requested;
-                        match (row, visible) {
-                            (Some(row), true) => {
-                                running[row].refresh_exchange(interaction, status_thoughts)
-                            }
-                            (Some(row), false) => {
-                                running.remove(row);
-                            }
-                            (None, true) => agents = None,
-                            (None, false) => {}
-                        }
-                    }
                 }
             } else {
                 let mut exchange = interaction;
                 if let Some(questions) = questions {
                     questions.apply(&mut exchange);
                 }
+                let agent_summaries = self.summaries_for_exchange(&exchange.id);
                 let entry = TimelineEntry::Exchange {
                     id: exchange.id.clone(),
                     created_at_ms: exchange.created_at_ms,
                     exchange: exchange.into(),
-                    agent_by_id: HashMap::new(),
+                    agent_summaries,
                 };
                 let insertion = self.insertion_index(&entry);
                 self.upsert(entry, insertion, &mut operation)?;
@@ -3125,8 +2850,9 @@ impl TimelineStream {
         }
         let next_status = TimelineEntry::Status {
             checks,
-            agents: agents
-                .unwrap_or_else(|| super::running_agents(&self.entry_list, status_thoughts)),
+            agents: agents.unwrap_or_else(|| {
+                super::running_agents(self.observed_agents.values(), status_thoughts)
+            }),
             status_thoughts,
             id: status_id.clone(),
             created_at_ms: 0,
@@ -3184,23 +2910,18 @@ impl TimelineStream {
         if let Some(index) = self.entry_index.get(&entry.id()).copied() {
             if self.entry_list[index] != entry {
                 let publication = (&entry).into();
-                self.entry_list[index].visit_exchanges(&mut |exchange| {
-                    if let Some(location) = self.exchange_owner.remove(&exchange.id) {
-                        Self::set_response_membership(
-                            &mut self.root_responses,
-                            &mut self.agent_responses,
-                            &location,
-                            exchange,
-                            false,
-                        );
-                    }
-                });
+                if let Some(exchange) = self.entry_list[index].exchange() {
+                    self.exchange_owner.remove(&exchange.id);
+                    self.root_responses.remove(&index);
+                }
                 self.entry_list[index] = entry;
                 operation.push(TimelineOperation::Replace {
                     index,
                     entry: publication,
                 });
-                self.entry_list[index].index_exchanges(index, &mut self.exchange_owner);
+                if let Some(exchange) = self.entry_list[index].exchange() {
+                    self.exchange_owner.insert(exchange.id.clone(), index);
+                }
                 self.index_entry_responses(index);
                 if ticking(&self.entry_list[index]) {
                     self.ticking.insert(index);
@@ -3233,7 +2954,9 @@ impl TimelineStream {
             for (offset, entry) in self.entry_list[insertion..].iter().enumerate() {
                 let index = insertion + offset;
                 self.entry_index.insert(entry.id(), index);
-                entry.index_exchanges(index, &mut self.exchange_owner);
+                if let Some(exchange) = entry.exchange() {
+                    self.exchange_owner.insert(exchange.id.clone(), index);
+                }
             }
             self.index_entry_responses(insertion);
         }
@@ -3241,18 +2964,11 @@ impl TimelineStream {
     }
 
     fn index_entry_responses(&mut self, index: usize) {
-        self.entry_list[index].visit_exchanges(&mut |exchange| {
-            if exchange.has_final_assistant() {
-                let location = &self.exchange_owner[&exchange.id];
-                Self::set_response_membership(
-                    &mut self.root_responses,
-                    &mut self.agent_responses,
-                    location,
-                    exchange,
-                    true,
-                );
-            }
-        });
+        if let Some(exchange) = self.entry_list[index].exchange()
+            && exchange.has_final_assistant()
+        {
+            self.root_responses.insert(index);
+        }
     }
 
     fn reindex(&mut self) {
@@ -3263,15 +2979,12 @@ impl TimelineStream {
             .map(|(index, entry)| (entry.id(), index))
             .collect();
         self.exchange_owner.clear();
-        self.managed_agent_index.clear();
         self.root_exchanges.clear();
         self.root_responses.clear();
-        self.agent_responses.clear();
         self.ticking.clear();
         for (index, entry) in self.entry_list.iter().enumerate() {
-            entry.index_exchanges(index, &mut self.exchange_owner);
-            entry.index_managed_agents(&mut self.managed_agent_index);
-            if matches!(entry, TimelineEntry::Exchange { .. }) {
+            if let Some(exchange) = entry.exchange() {
+                self.exchange_owner.insert(exchange.id.clone(), index);
                 self.root_exchanges.insert(index);
             }
             if ticking(entry) {
@@ -3280,10 +2993,6 @@ impl TimelineStream {
         }
         for index in 0..self.entry_list.len() {
             self.index_entry_responses(index);
-        }
-        for exchanges in self.managed_agent_index.values_mut() {
-            exchanges.sort_unstable();
-            exchanges.dedup();
         }
     }
 
@@ -3322,10 +3031,8 @@ impl TimelineStream {
         let mut operation = Vec::new();
         if run.state != crate::checks::CheckState::Running {
             if let Some(owner) = run.owner.exchange_id() {
-                if let Some(location) = self.exchange_owner.get(owner) {
-                    let index = location.entry;
-                    if let Some(exchange) =
-                        location.exchange_mut(&mut self.entry_list[index], owner)
+                if let Some(&index) = self.exchange_owner.get(owner) {
+                    if let Some(exchange) = self.entry_list[index].exchange_mut()
                         && exchange.record_check(run.clone())?
                     {
                         let mut entry = self.entry_change(index);
@@ -3565,39 +3272,10 @@ impl TimelineStream {
 
 fn ticking(entry: &TimelineEntry) -> bool {
     match entry {
-        TimelineEntry::Exchange {
-            exchange,
-            agent_by_id,
-            ..
-        } => {
+        TimelineEntry::Exchange { exchange, .. } => {
             !exchange.is_finished()
                 && (crate::buffer::projection::heading_clock_runs(exchange)
                     || exchange.tool_counter.running != 0)
-                || agent_by_id.values().any(ticking)
-        }
-        TimelineEntry::AgentLifecycle {
-            run,
-            exchange,
-            agent,
-            ..
-        } => {
-            matches!(
-                run.state,
-                crate::agent::AgentState::Starting | crate::agent::AgentState::Closing
-            ) || exchange.iter().any(|exchange| {
-                !exchange.is_finished()
-                    && (crate::buffer::projection::heading_clock_runs(exchange)
-                        || exchange.tool_counter.running != 0)
-            }) || agent.iter().any(ticking)
-        }
-        TimelineEntry::ObservedAgent {
-            agent, children, ..
-        } => {
-            agent.availability() == crate::agent::ObservedAgentAvailability::Available
-                && agent.exchanges().iter().any(|exchange| {
-                    !exchange.is_finished() && exchange.execution_started_at_ms().is_some()
-                })
-                || children.iter().any(ticking)
         }
         TimelineEntry::Status {
             status,
@@ -3664,7 +3342,7 @@ mod test {
             id: exchange.id.clone(),
             created_at_ms: exchange.created_at_ms,
             exchange: Box::new(exchange),
-            agent_by_id: Default::default(),
+            agent_summaries: Default::default(),
         };
         let mut stream = TimelineStream::new(session_id.clone());
         stream.initialize(vec![

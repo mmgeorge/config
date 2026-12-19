@@ -1,6 +1,6 @@
 use crate::error::{Context, Result, ensure};
 
-use crate::exchange::{Exchange, MessageChange, MessageUpdate};
+use crate::exchange::{Exchange, MessageChange};
 use crate::turn::{MessageKind, MessageState};
 
 use super::SqliteStore;
@@ -10,33 +10,6 @@ use forge_harness_storage::{identity::row_id, state_code::StateCode};
 use rusqlite::{OptionalExtension, params};
 
 impl SqliteStore {
-    /// Record resolved Git revisions alongside the completed message's native content.
-    pub(crate) fn save_diff_revisions(
-        root: &std::path::Path,
-        exchange: &str,
-        block: &str,
-        revisions: BTreeMap<String, String>,
-    ) -> Result<()> {
-        let (exchange, stream) = response_address(exchange, block)?;
-        let revisions = serde_json::to_string(&revisions)?;
-        super::writer::HistoryWriter::for_root(root)?.commit(move |connection| {
-            let recorded = connection.execute(
-                "UPDATE exchange_text
-                 SET content_json = json_insert(content_json, '$.diff_revisions', json(?3))
-                 WHERE exchange_id = ?1 AND stream_id = ?2 AND state = ?4",
-                params![
-                    exchange,
-                    stream,
-                    revisions,
-                    StateCode(MessageState::Completed)
-                ],
-            )?;
-            forge_harness_storage::ensure!(recorded == 1, "linked diff has no completed response");
-            Ok(())
-        })?;
-        Ok(())
-    }
-
     /// Read the Git revisions pinned by the response writer for this display block.
     pub(crate) fn diff_revisions(
         &self,
@@ -61,8 +34,16 @@ impl SqliteStore {
             .unwrap_or_default())
     }
 
-    /// Commit a correlated echo with its input, keeping ordinary stream deltas resident.
-    pub(crate) fn save_message(&mut self, source: &Exchange, edit: &MessageChange) -> Result<()> {
+    /// Stage a message update in memory during a live exchange without committing to SQLite.
+    ///
+    /// Correlated native user echoes still confirm carried/accepted steering in memory and
+    /// queue deferred `steer` rows for the single settlement transaction.
+    pub(crate) fn stage_message_in_memory(
+        &mut self,
+        source: &Exchange,
+        edit: &MessageChange,
+        pending: Option<&super::pending_messages::PendingInbox>,
+    ) -> Result<()> {
         let update = &edit.update;
         if update
             .append()
@@ -75,41 +56,103 @@ impl SqliteStore {
             .turn_by_address(turn)
             .and_then(|owner| owner.provider_message(item))
             .context("accepted message lost its original owner")?;
-        if message.submission_id().is_some() {
-            let placement = edit.input.as_ref().map(|input| &input.edit);
+        if let Some(receipt) = message.submission_id() {
+            use crate::provider::ScopeOwner;
             let empty = Default::default();
+            let placement = edit.input.as_ref().map_or(&empty, |input| &input.edit);
             ensure!(
-                self.save_addressed_native_input(
-                    source,
-                    Some((update, placement.unwrap_or(&empty)))
-                )?,
-                "native message lost its submission receipt"
+                message.kind() == MessageKind::User,
+                "native input changed message kind"
             );
-            return Ok(());
-        }
-        if matches!(update, MessageUpdate::Appended(_))
-            || (!matches!(update, MessageUpdate::Started(_))
-                && message.state() == MessageState::Streaming)
-        {
-            return Ok(());
-        }
-        if let Some(failure) = self.history_write_failure(&source.session_id) {
-            return Err(failure.into());
-        }
-        if matches!(update, MessageUpdate::Started(_)) && message.kind() != MessageKind::User {
+            let record = Self::event_prompt_receipt(&self.data_root, receipt)?;
             ensure!(
-                self.save_addressed_item_admission(source, Some(update), None)?,
-                "message admission lost its original owner"
+                record.request.owner()? == turn.scope.owner()
+                    && record
+                        .steering_target()
+                        .is_none_or(|(scope, _)| scope == &turn.scope),
+                "native input echo belongs to another invocation owner"
             );
-            return Ok(());
+            let consumed = matches!(
+                &placement.source,
+                Some(
+                    crate::exchange::NativeInputSourceEdit::Append { .. }
+                        | crate::exchange::NativeInputSourceEdit::MoveConsumed { .. }
+                )
+            );
+            let now_ms = crate::provider::retry::now_ms();
+            for id in &placement.restarted {
+                ensure!(
+                    record
+                        .request
+                        .input
+                        .turn()
+                        .restarted_steering_ids()
+                        .any(|value| value == id),
+                    "native input confirmed someone else's carried steer"
+                );
+                let row = source
+                    .input_node(id)
+                    .context("replacement lost its carried steer")?;
+                if row.submission_id.is_some() {
+                    continue;
+                }
+                if let Some(queued) = pending.and_then(|inbox| inbox.get(id)) {
+                    let (input, src) = queued.decode()?.into_input_and_source()?;
+                    ensure!(
+                        matches!(src, super::pending_messages::PendingSource::Steering { exchange_id } if exchange_id == source.id),
+                        "replacement carries a pending steer from another exchange"
+                    );
+                    let prompt = input
+                        .authored_prompt_id()
+                        .context("adopted steer has no authored prompt")?;
+                    self.deferred_steers
+                        .entry(source.id.clone())
+                        .or_default()
+                        .push(super::event_store::DeferredSteerRow {
+                            turn_id: turn.scope.turn_id.as_str().to_owned(),
+                            prompt_id: prompt,
+                            input_id: id.clone(),
+                            submission_id: Some(receipt.as_str().to_owned()),
+                            consumption_observed: true,
+                            display_at_ms: now_ms,
+                        });
+                }
+                if let Some(inbox) = pending {
+                    inbox.remove(id);
+                }
+            }
+            if let Some(input_id) = record.input_message_id.as_deref().filter(|_| {
+                consumed && record.task_receipt.is_none() && record.steering_target().is_some()
+            }) {
+                if let Some(crate::exchange::NativeInputSourceEdit::MoveConsumed { id, .. }) =
+                    &placement.source
+                {
+                    ensure!(input_id == id, "native input moved an unrelated prompt");
+                }
+                if let Some(prompt) = record.authored_prompt() {
+                    self.deferred_steers
+                        .entry(source.id.clone())
+                        .or_default()
+                        .push(super::event_store::DeferredSteerRow {
+                            turn_id: turn.scope.turn_id.as_str().to_owned(),
+                            prompt_id: prompt,
+                            input_id: input_id.to_owned(),
+                            submission_id: Some(record.id.clone()),
+                            consumption_observed: true,
+                            display_at_ms: message.opened_at_ms(),
+                        });
+                }
+                if let Some(inbox) = pending {
+                    inbox.remove(input_id);
+                }
+            }
         }
-        // A foreign echo can acquire its first visible row after its original message admission.
-        self.event_save_message(source, update)
+        Ok(())
     }
 }
 
-/// Use the body stream shared by live message nodes and indexed history.
-fn response_address(exchange: &str, block: &str) -> Result<(i64, String)> {
+/// Resolve the message stream identifier shared by live message nodes and indexed history.
+pub(crate) fn response_stream_id(block: &str) -> Result<String> {
     let (turn, item) = block
         .split_once(":content:")
         .context("invalid response address")?;
@@ -118,5 +161,10 @@ fn response_address(exchange: &str, block: &str) -> Result<(i64, String)> {
         forge_harness_storage::message::display_address(&stream) == Some((turn, item)),
         "response block does not address a message stream"
     );
-    Ok((row_id(exchange)?, stream))
+    Ok(stream)
+}
+
+/// Use the body stream shared by live message nodes and indexed history.
+fn response_address(exchange: &str, block: &str) -> Result<(i64, String)> {
+    Ok((row_id(exchange)?, response_stream_id(block)?))
 }

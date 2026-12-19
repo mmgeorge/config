@@ -719,7 +719,7 @@ fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
         id: exchange.id.clone(),
         created_at_ms: exchange.created_at_ms,
         exchange: Box::new(exchange),
-        agent_by_id: HashMap::new(),
+        agent_summaries: Vec::new(),
     };
     for (entry, ids) in [
         (&started, &[][..]),

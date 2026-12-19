@@ -10,8 +10,31 @@ impl HarnessBroker {
         receipt: Option<&forge_provider_api::SubmissionId>,
         pending_message_ids: &[String],
     ) -> Result<AppliedProviderEvent> {
-        if let Some(routed) = self.apply_settled_parent_event(interaction, &observation)? {
-            return Ok(routed);
+        if let Some(address) =
+            native_turn_address(&observation).or_else(|| Self::read_row_turn(&observation))
+            && !interaction.has_turn(&address)
+        {
+            let is_starting_root_turn = address.scope.exchange_id.as_str() == interaction.id
+                && matches!(
+                    &observation,
+                    HarnessEvent::Native { event, .. }
+                        if matches!(
+                            event.as_ref(),
+                            ProviderEvent::Turn {
+                                event: forge_provider_api::TurnEvent::Started(_),
+                                ..
+                            }
+                        )
+                );
+            if !is_starting_root_turn {
+                tracing::debug!(
+                    session_id = %self.session.id,
+                    exchange_id = %address.scope.exchange_id.as_str(),
+                    turn_id = %address.scope.turn_id.as_str(),
+                    "dropping late native event outside active root turn"
+                );
+                return Ok(AppliedProviderEvent::None);
+            }
         }
         let previous_source_count = interaction.source_node_count();
         let change = self.ingest_root(

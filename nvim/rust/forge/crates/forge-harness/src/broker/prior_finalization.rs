@@ -241,12 +241,22 @@ impl HarnessBroker {
         let now_ms = self.clock.now_ms();
         let task_close = self.task_owns_question_gate(&state.exchange)?;
         {
+            let observed_children = self
+                .observed_children
+                .settled_children(&state.exchange.id)?;
+            let store = &mut self.store;
             state.exchange.commit_finish(outcome, now_ms, |closed, _| {
                 if task_close {
-                    self.store.exchange_close_commit(closed, None, None, None)?;
+                    store.exchange_close_commit_with_children(
+                        closed,
+                        None,
+                        None,
+                        None,
+                        &observed_children,
+                    )?;
                     Ok(())
                 } else {
-                    self.store.save_event_exchange_close(closed)
+                    store.save_event_exchange_close_with_children(closed, &observed_children)
                 }
             })?;
         }

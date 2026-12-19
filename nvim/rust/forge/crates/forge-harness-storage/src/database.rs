@@ -183,6 +183,20 @@ pub(crate) fn connection_open(
 
 fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
     connection.busy_timeout(BUSY_TIMEOUT)?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_connections_use_wal_normal_synchronous_policy() {
+        let connection = in_memory().expect("in-memory history database");
+        let synchronous: i64 = connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .expect("query synchronous pragma");
+        assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
+    }
 }

@@ -1,10 +1,11 @@
 use forge_provider_api::{
-    InspectableArguments, ItemCompletion, ItemId, ItemStart, ProviderEvent, TextUpdate,
+    InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart, ProviderEvent, TextUpdate,
     ToolCompletion, ToolDescriptor, ToolItemEvent, ToolOutcome, TurnEvent,
     turn::{TurnCompletionReason, TurnStarted},
 };
 
 use crate::{
+    exchange::ExchangeOutcome,
     session::SessionStore,
     storage::{
         event_store::{admission, admitted_input::AdmittedTurnInput},
@@ -14,10 +15,9 @@ use crate::{
 };
 
 use super::*;
-use forge_harness_storage::identity::row_id;
 
 #[test]
-fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Result<()> {
+fn batched_settlement_writes_staged_tools_once_without_mid_exchange_commits() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = SqliteStore::open(directory.path())?;
     store.save_session(&fixture_session("session", "/workspace"))?;
@@ -41,7 +41,6 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
         turn: address.clone(),
         item_id: ItemId::new("command")?,
     };
-    let owner = turn_owner("session", &call)?;
     let scope = address.scope.clone().into();
     let start = crate::exchange::fixture::start(
         &mut exchange,
@@ -53,143 +52,88 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
         },
     )?
     .context("missing initial start")?;
-    assert!(store.save_native_turn_start(&exchange, &start, &[])?);
+    assert!(
+        store
+            .stage_root_native_turn_start(&mut exchange, &start, &[], None, None)?
+            .0
+    );
     let event = |event| ProviderEvent::Item {
         thread_id: address.thread_id.clone(),
         turn_id: address.turn_id.clone(),
         item_id: call.item_id.clone(),
         event,
     };
-    let admission = crate::exchange::fixture::lifecycle(exchange.observe_provider_evidence(
-        &scope,
-        &event(ItemEvent::Started(ItemStart::CommandExecution(
-            ToolDescriptor {
+    for (observation, now) in [
+        (
+            ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
                 name: "exec".into(),
                 title: "original".into(),
                 semantics: Default::default(),
                 arguments: InspectableArguments::absent(),
+            })),
+            11,
+        ),
+        (
+            ItemEvent::Tool {
+                event: ToolItemEvent::ExecutionStarted,
             },
-        ))),
-        11,
-        Vec::new(),
-    )?)
-    .context("missing tool admission")?;
-    assert!(store.save_addressed_item_admission(&exchange, None, Some(&admission))?);
-    let id = call.item_id.as_str();
-    let tool = ToolOwner {
-        display: crate::storage::event_store::tool::DISPLAY,
-        turn: owner,
-        item_id: id,
-    };
-    let original: i64 = store.connection().query_row(
-        "SELECT id FROM tool_call WHERE item_id = ?1",
-        [id],
+            12,
+        ),
+        (
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append("output".into())),
+            },
+            13,
+        ),
+        (
+            ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
+                outcome: ToolOutcome::Succeeded,
+                descriptor: None,
+                output: None,
+                changes: Default::default(),
+            })),
+            14,
+        ),
+    ] {
+        let change = exchange.observe_provider_evidence(&scope, &event(observation), now, Vec::new())?;
+        if let crate::exchange::ExchangeChange::Tool(edit) = change {
+            store.stage_tool_in_memory(&exchange, &edit, None)?;
+        }
+    }
+    // Zero tool rows exist in SQLite before settlement.
+    let tool_count_before: i64 = store.connection().query_row(
+        "SELECT count(*) FROM tool_call WHERE exchange_id = ?1",
+        [&exchange.id],
         |row| row.get(0),
     )?;
-    for (observation, now) in [
-        (ToolItemEvent::ExecutionStarted, 12),
-        (ToolItemEvent::Backgrounded, 13),
-    ] {
-        let update = crate::exchange::fixture::lifecycle(exchange.observe_provider_evidence(
-            &scope,
-            &event(ItemEvent::Tool { event: observation }),
-            now,
-            Vec::new(),
-        )?)
-        .context("missing tool activity")?;
-        store.save_tool_lifecycle(&exchange, &update)?;
-    }
-    exchange.observe_provider_evidence(
-        &scope,
-        &event(ItemEvent::Tool {
-            event: ToolItemEvent::Output(TextUpdate::Append("λ".into())),
-        }),
-        15,
-        Vec::new(),
-    )?;
-    let transaction = store.connection_mut().transaction()?;
-    let finish = super::super::super::turn::TurnFinish {
-        outcome: TurnOutcome::Completed {
+    assert_eq!(tool_count_before, 0);
+
+    let result = forge_provider_api::TurnResult::new(
+        TurnOutcome::Completed {
             stop_reason: TurnCompletionReason::Normal,
         },
-        checkpoint_id: None,
-        observed_duration_ms: None,
-        reported_duration_ms: None,
-        cause: None,
-    };
-    assert!(super::super::super::turn::record::settle(
-        &transaction,
-        owner,
         16,
-        Some(&super::super::super::turn::fixture::collected(
-            owner, &finish, 16
-        )?),
-        &finish,
-    )?);
-    let exchange_id = row_id(&exchange.id)?;
-    let outcome = crate::exchange::ExchangeOutcome::Complete;
-    transaction.execute(
-        "UPDATE exchange SET state = 3, closed_at_ms = 17, observed_elapsed_ms = 7 WHERE id = ?1",
-        [exchange_id],
+        None,
+        Vec::new(),
+        Vec::new(),
+        None,
     )?;
-    let mut summary = super::super::super::exchange_summary::record::CompletedExchangeSummary::new(
-        exchange_id,
-        outcome,
-    );
-    summary.tool_count = 1;
-    summary.write_row(&transaction)?;
-    transaction.commit()?;
-    let saved_summary = |store: &SqliteStore| -> Result<(i64, u64, u64)> {
-        Ok(store.connection().query_row(
-            "SELECT exchange.closed_at_ms, exchange_summary.tool_count, exchange_summary.tool_success_count
-             FROM exchange_summary JOIN exchange ON exchange.id = exchange_summary.exchange_id
-             WHERE exchange_summary.exchange_id = ?1",
-            [&exchange.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?)
-    };
-    let first_summary = saved_summary(&store)?;
-    assert_eq!(first_summary, (17, 1, 0));
-    assert!(matches!(
-        store.update_settled_tool(
-            "session",
-            call.clone(),
-            &ItemEvent::Tool {
-                event: ToolItemEvent::TitleChanged("late heading".into())
-            },
-            18,
-        )?,
-        SettledToolUpdate::Updated { .. }
-    ));
-    assert_eq!(saved_summary(&store)?, first_summary);
-    let completion = ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
-        outcome: ToolOutcome::Succeeded,
-        descriptor: None,
-        output: Some("late raw tool output".into()),
-        changes: Default::default(),
-    }));
-    assert!(matches!(
-        store.update_settled_tool("session", call.clone(), &completion, 25)?,
-        SettledToolUpdate::Updated { .. }
-    ));
-    let refreshed = saved_summary(&store)?;
-    assert_eq!(refreshed, (17, 1, 1));
-    assert!(matches!(
-        store.update_settled_tool("session", call.clone(), &completion, 26)?,
-        SettledToolUpdate::Ignored
-    ));
-    assert_eq!(saved_summary(&store)?, refreshed);
-    let opening_id: i64 = store.connection().query_row(
-        "SELECT id FROM tool_call WHERE item_id = ?1",
-        [id],
-        |row| row.get(0),
-    )?;
-    assert_eq!(opening_id, original);
-    let saved = find_snapshot(store.connection(), tool, &call, true)?
-        .context("saved tool")?
-        .tool;
-    assert_eq!(saved.title, "late heading");
-    assert_eq!(saved.state(), ToolState::Completed);
-    assert!(saved.output.is_empty());
+    let completed = crate::provider::test_support::completed_turn(address.scope.clone(), result)?;
+    let terminal = exchange
+        .prepare_terminal_turn(&address, &completed, 16)?
+        .context("terminal turn")?;
+    store.stage_terminal_turn_in_memory(&exchange, &terminal, &[], None)?;
+    exchange.apply_terminal_turn(&terminal);
+    exchange.finish(ExchangeOutcome::Complete, 17)?;
+    store.save_event_exchange_close(&exchange)?;
+
+    let reopened = store
+        .load_exchange(&exchange.id)?
+        .context("settled exchange")?;
+    let (_, tool, _) = reopened
+        .tool_history_record(&call)
+        .context("persisted tool")?;
+    assert_eq!(tool.title, "original");
+    assert_eq!(tool.state(), ToolState::Completed);
     Ok(())
 }

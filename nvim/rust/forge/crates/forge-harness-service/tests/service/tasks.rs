@@ -51,22 +51,18 @@ async fn pending_steers_stay_in_status() -> Result<()> {
         test.client.submit(&test.session, id, prompt).await?;
         let frame = transcript.snapshot().await?;
         let sync = transcript.sync(frame.revision).await?;
-        assert!(!text(&sync.status).contains(prompt));
+        assert!(!transcript.current_status_text().contains(prompt));
         assert!(sync.can_interrupt_steering);
         assert!(sync.activity_due_in_ms.is_some_and(|delay| delay <= 64));
         tokio::time::advance(std::time::Duration::from_millis(63)).await;
-        let status = text(&transcript.sync(frame.revision).await?.status);
+        let status = transcript.status_text(frame.revision).await?;
         assert!(!status.contains(prompt), "{status}");
         if id == "second" {
             assert!(status.contains("Which files?"));
         }
         tokio::time::advance(std::time::Duration::from_millis(1)).await;
-        let sync = transcript.sync(frame.revision).await?;
-        assert!(
-            text(&sync.status).contains(prompt),
-            "{}",
-            text(&sync.status)
-        );
+        let status = transcript.status_text(frame.revision).await?;
+        assert!(status.contains(prompt), "{status}");
         let visible = text(&transcript.snapshot().await?);
         assert!(!visible.contains(prompt), "{visible}");
     }
@@ -78,7 +74,7 @@ async fn pending_steers_stay_in_status() -> Result<()> {
         tokio::task::yield_now().await;
     }
     let frame = transcript.snapshot().await?;
-    let status = text(&transcript.sync(frame.revision).await?.status);
+    let status = transcript.status_text(frame.revision).await?;
     assert!(
         status.contains("Which files?") && status.contains("Why?"),
         "{status}"

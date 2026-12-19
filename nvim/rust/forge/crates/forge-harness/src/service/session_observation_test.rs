@@ -434,16 +434,19 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
         loop {
             let scope = recorded.lock().unwrap().clone();
             // Native completion does not close the exchange while a certified terminal lives.
-            if let Some(scope) = scope
-                && let Some(exchange) =
-                    SqliteStore::read_only(&data_root)?.load_exchange(scope.exchange_id.as_str())?
-                && exchange
-                    .turn
-                    .iter()
-                    .any(|turn| turn.completed_at_ms().is_some())
-            {
-                assert_eq!(exchange.state(), crate::exchange::ExchangeState::Running);
-                break Ok::<_, crate::error::HarnessError>(scope.exchange_id.as_str().to_owned());
+            if let Some(scope) = scope {
+                let live = controller.presentation.lock().unwrap();
+                if let Some(exchange) = live.live_exchange(scope.exchange_id.as_str())
+                    && exchange
+                        .turn
+                        .iter()
+                        .any(|turn| turn.completed_at_ms().is_some())
+                {
+                    assert_eq!(exchange.state(), crate::exchange::ExchangeState::Running);
+                    break Ok::<_, crate::error::HarnessError>(
+                        scope.exchange_id.as_str().to_owned(),
+                    );
+                }
             }
             tokio::task::yield_now().await;
         }
@@ -663,6 +666,32 @@ impl BackgroundTerminalFixture {
             .context("native call stream closed")
     }
 
+    async fn live_exchange_when(
+        &self,
+        scope: &crate::provider::InvocationScope,
+        expected: &str,
+        ready: impl Fn(&crate::exchange::Exchange) -> bool,
+    ) -> Result<crate::exchange::Exchange> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                {
+                    let presentation = self.controller.presentation.lock().unwrap();
+                    if let Some(exchange) = presentation.live_exchange(scope.exchange_id.as_str())
+                        && ready(exchange)
+                    {
+                        return Ok(exchange.clone());
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .with_context(|| {
+            let errors = self.errors.lock().expect("fixture error list");
+            format!("live background exchange did not reach {expected}, errors {errors:?}")
+        })?
+    }
+
     async fn exchange_when(
         &self,
         scope: &crate::provider::InvocationScope,
@@ -791,7 +820,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     fixture.submit("open-background-terminals")?;
     let first = fixture.next_call("opening the first exchange").await?;
     let exchange = fixture
-        .exchange_when(&first, "two admitted terminals", |exchange| {
+        .live_exchange_when(&first, "two admitted terminals", |exchange| {
             exchange.tools().count() == 2
         })
         .await?;
@@ -804,7 +833,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     fixture.submit("next-user-prompt")?;
     fixture.finish_first_turn.notify_one();
     let parked = fixture
-        .exchange_when(&first, "the first native completion", |exchange| {
+        .live_exchange_when(&first, "the first native completion", |exchange| {
             exchange
                 .turn
                 .last()
@@ -843,7 +872,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     let check_continuation = fixture.next_call("the owed check continuation").await?;
     assert_eq!(check_continuation.exchange_id, first.exchange_id);
     fixture
-        .exchange_when(
+        .live_exchange_when(
             &first,
             "the check continuation's native completion",
             |exchange| {
@@ -861,7 +890,7 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
         .tool_event(&first, "terminal-a", successful_terminal_exit())
         .await?;
     let waiting = fixture
-        .exchange_when(&first, "the first terminal exit", |exchange| {
+        .live_exchange_when(&first, "the first terminal exit", |exchange| {
             exchange.tools().any(|(_, tool)| {
                 tool.title == "terminal-a" && tool.state() == crate::turn::ToolState::Completed
             })
@@ -916,7 +945,7 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
     let first = fixture.next_call("opening the exchange to Stop").await?;
     fixture.finish_first_turn.notify_one();
     fixture
-        .exchange_when(&first, "native completion before Stop", |exchange| {
+        .live_exchange_when(&first, "native completion before Stop", |exchange| {
             exchange
                 .turn
                 .last()
@@ -927,7 +956,7 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
         .tool_event(&first, "terminal-a", successful_terminal_exit())
         .await?;
     let waiting = fixture
-        .exchange_when(&first, "the terminal exit before Stop", |exchange| {
+        .live_exchange_when(&first, "the terminal exit before Stop", |exchange| {
             exchange.tools().any(|(_, tool)| {
                 tool.title == "terminal-a" && tool.state() == crate::turn::ToolState::Completed
             })
@@ -964,6 +993,7 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
     );
     interrupt_release.notify_one();
 
+    // Post-settlement late terminal events are dropped without reopening SQLite rows.
     fixture.deny_exchange_hydration().await?;
     fixture
         .tool_event(
@@ -978,10 +1008,8 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
         .tool_event(&first, "terminal-b", successful_terminal_exit())
         .await?;
     let stopped = fixture
-        .exchange_when(&first, "the surviving terminal's late exit", |exchange| {
-            exchange.tools().any(|(_, tool)| {
-                tool.title == "terminal-b" && tool.state() == crate::turn::ToolState::Completed
-            })
+        .exchange_when(&first, "settled Stop remains intact", |exchange| {
+            exchange.state() == crate::exchange::ExchangeState::Cancelled
         })
         .await?;
     let survivor = stopped
@@ -990,24 +1018,6 @@ async fn stop_releases_background_terminal_wait() -> Result<()> {
         .context("surviving terminal")?
         .1;
     assert!(survivor.output.is_empty());
-    let live_output = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            {
-                let presentation = fixture.controller.presentation.lock().unwrap();
-                if let Some(exchange) = presentation.resident_exchange(first.exchange_id.as_str())
-                    && let Some((_, tool)) = exchange.tools().find(|(_, tool)| {
-                        tool.title == "terminal-b"
-                            && tool.state() == crate::turn::ToolState::Completed
-                    })
-                {
-                    break tool.output.clone();
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("late terminal completion did not reach its resident owner")?;
-    assert_eq!(live_output, "BEGIN\nLATE\n");
+    assert_ne!(survivor.state(), crate::turn::ToolState::Completed);
     fixture.finish().await
 }

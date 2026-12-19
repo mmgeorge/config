@@ -78,11 +78,10 @@ pub use forge_exchange::metrics::ExchangeMetrics;
 pub use forge_exchange::task::{ExchangeOpening, TaskStart};
 pub(crate) use forge_exchange::tool_event;
 pub(crate) use forge_exchange::{
-    AcceptedInputSourceEdit, ApprovalObservationEdit, CommittedBackgroundTool,
-    CommittedInputPlacement, MessageAppend, MessageUpdate, NativeInputHistoryEdit,
-    NativeInputSourceEdit, NativeTurnStart, PreparedInput, ProjectedInput,
-    TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate, ToolMetadataUpdate,
-    ToolOutputAppend, ToolOutputReplacement,
+    AcceptedInputSourceEdit, ApprovalObservationEdit, CommittedInputPlacement, MessageAppend,
+    MessageUpdate, NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart, PreparedInput,
+    ProjectedInput, TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate,
+    ToolMetadataUpdate, ToolOutputAppend, ToolOutputReplacement,
 };
 pub(crate) use forge_exchange::{CheckpointComparison, ExchangeChangeResult};
 pub(crate) use forge_exchange::{CheckpointSettlement, HostFileChangeEdit, StopSettlement};

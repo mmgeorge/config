@@ -731,8 +731,12 @@ pub(crate) enum ForegroundSignal {
     FinalizeCheckContinuationRequested,
     FinalResponseNeedsForward {
         events: Vec<SessionEvent>,
+        pinned_diff: Option<crate::buffer::linked_diff::PinnedDiffRevisions>,
     },
-    FinalResponsePublished(Result<Vec<SessionEvent>>),
+    FinalResponsePublished(
+        Result<Vec<SessionEvent>>,
+        Option<crate::buffer::linked_diff::PinnedDiffRevisions>,
+    ),
     ClarificationNeedsForward {
         events: Vec<SessionEvent>,
     },
@@ -1154,16 +1158,24 @@ impl ForegroundJob {
                 ))),
             },
             Self::FinalResponsePublication(delivery, diff) => {
-                if let Some(diff) = diff
-                    && let Err(error) = diff.run().await
-                {
-                    tracing::warn!(%error, "could not pin linked diff revisions");
-                }
+                let pinned_diff = match diff {
+                    Some(diff) => match diff.resolve().await {
+                        Ok(pinned) => Some(pinned),
+                        Err(error) => {
+                            tracing::warn!(%error, "could not pin linked diff revisions");
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 match delivery.deliver_and_flush().await {
                     Ok(events) if !events.is_empty() => {
-                        Ok(ForegroundSignal::FinalResponseNeedsForward { events })
+                        Ok(ForegroundSignal::FinalResponseNeedsForward {
+                            events,
+                            pinned_diff,
+                        })
                     }
-                    result => Ok(ForegroundSignal::FinalResponsePublished(result)),
+                    result => Ok(ForegroundSignal::FinalResponsePublished(result, pinned_diff)),
                 }
             }
             Self::ClarificationPublication(delivery) => match delivery.deliver_and_flush().await {
@@ -6566,10 +6578,7 @@ impl HarnessBroker {
             &scope,
             &update,
             self.clock.now_ms(),
-            |staged, previous| {
-                self.store
-                    .save_approval_observation(staged, &update, previous)
-            },
+            |_, _| Ok::<(), crate::HarnessError>(()),
         )?
         else {
             return Ok(None);
@@ -7014,327 +7023,6 @@ impl HarnessBroker {
         Ok(Some(patch))
     }
 
-    /// Apply a late observation to its settled owner and retain its ordered effects.
-    fn apply_settled_parent_event(
-        &mut self,
-        current: &Exchange,
-        observation: &HarnessEvent,
-    ) -> Result<Option<AppliedProviderEvent>> {
-        if let Some(address) = Self::read_row_turn(observation)
-            && !current.has_turn(&address)
-            && let Some(patch) = self.publish_late_read_rows(
-                observation,
-                &address,
-                Some(current),
-                self.clock.now_ms(),
-            )?
-        {
-            return Ok(Some(patch.map_or(
-                AppliedProviderEvent::None,
-                AppliedProviderEvent::Timeline,
-            )));
-        }
-        let Some(address) = native_turn_address(observation) else {
-            return Ok(None);
-        };
-        if current.has_turn(&address) {
-            return Ok(None);
-        }
-        if address.scope.exchange_id.as_str() == current.id
-            && matches!(
-                observation,
-                HarnessEvent::Native { event, .. }
-                    if matches!(
-                        event.as_ref(),
-                        ProviderEvent::Turn {
-                            event: forge_provider_api::TurnEvent::Started(_),
-                            ..
-                        }
-                    )
-            )
-        {
-            // Native start establishes the address of an already admitted invocation.
-            return Ok(None);
-        }
-        match self.commit_settled_turn_metadata(observation, &address)? {
-            crate::storage::SettledTurnMetadata::Unresolved => {}
-            crate::storage::SettledTurnMetadata::Duplicate
-            | crate::storage::SettledTurnMetadata::Retracted => {
-                return Ok(Some(AppliedProviderEvent::None));
-            }
-            crate::storage::SettledTurnMetadata::Committed {
-                exchange_id, edit, ..
-            } => {
-                let patch =
-                    self.publish_committed_turn_metadata(&exchange_id, &edit, Some(current))?;
-                let mut effects = SessionUpdate::from_observation(observation)
-                    .map(AppliedProviderEvent::Update)
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                effects.push(AppliedProviderEvent::Timeline(patch));
-                return Ok(Some(AppliedProviderEvent::Effects(effects)));
-            }
-        }
-        if let Some(patch) = self.publish_late_turn_update(observation, &address, Some(current))? {
-            return Ok(Some(patch.map_or(
-                AppliedProviderEvent::None,
-                AppliedProviderEvent::Timeline,
-            )));
-        }
-        Ok(Some(AppliedProviderEvent::None))
-    }
-
-    fn commit_settled_turn_metadata(
-        &mut self,
-        observation: &HarnessEvent,
-        address: &crate::provider::TurnAddress,
-    ) -> Result<crate::storage::SettledTurnMetadata> {
-        let HarnessEvent::Native { event, .. } = observation else {
-            return Ok(crate::storage::SettledTurnMetadata::Unresolved);
-        };
-        let ProviderEvent::Turn {
-            event:
-                event @ (forge_provider_api::TurnEvent::ModelResolved(_)
-                | forge_provider_api::TurnEvent::Error { .. }),
-            ..
-        } = event.as_ref()
-        else {
-            return Ok(crate::storage::SettledTurnMetadata::Unresolved);
-        };
-        {
-            let mut presentation = self
-                .presentation
-                .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-            if let Some(exchange) =
-                presentation.retracted_exchange_mut(address.scope.exchange_id.as_str())
-                && exchange.has_turn(address)
-            {
-                exchange.edit(&address.scope)?.apply_metadata(
-                    address,
-                    event,
-                    self.clock.now_ms(),
-                    |exchange, edit| self.store.save_turn_metadata(exchange, edit),
-                )?;
-                return Ok(crate::storage::SettledTurnMetadata::Retracted);
-            }
-        }
-        self.store
-            .save_settled_turn_metadata(&self.session.id, address, event, self.clock.now_ms())
-    }
-
-    fn publish_committed_turn_metadata(
-        &mut self,
-        exchange_id: &str,
-        edit: &crate::turn::TurnMetadataEdit,
-        current: Option<&Exchange>,
-    ) -> Result<TimelinePatch> {
-        if let Some(patch) = self
-            .presentation
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
-            .update_turn_metadata(exchange_id, edit)?
-        {
-            return Ok(patch);
-        }
-        self.recover_late_projection(exchange_id, current)
-    }
-
-    /// Resolve native start replays and late evidence under the original turn address.
-    fn publish_late_turn_update(
-        &mut self,
-        observation: &HarnessEvent,
-        address: &crate::provider::TurnAddress,
-        current: Option<&Exchange>,
-    ) -> Result<Option<Option<TimelinePatch>>> {
-        let HarnessEvent::Native { event, .. } = observation else {
-            return Ok(None);
-        };
-        if let ProviderEvent::Turn {
-            event: forge_provider_api::TurnEvent::Started(start),
-            ..
-        } = event.as_ref()
-        {
-            let resident_start = current
-                .and_then(|exchange| exchange.turn_by_address(address))
-                .map(crate::turn::Turn::started_at_ms)
-                .or(self
-                    .presentation
-                    .lock()
-                    .map_err(|_| {
-                        crate::HarnessError::Poisoned("session presentation lock poisoned")
-                    })?
-                    .retained_native_exchange(address.scope.exchange_id.as_str())
-                    .and_then(|exchange| exchange.turn_by_address(address))
-                    .map(crate::turn::Turn::started_at_ms));
-            if let Some(resident_start) = resident_start {
-                crate::error::ensure!(
-                    resident_start == start.started_at_ms,
-                    "native start timestamp cannot change"
-                );
-                return Ok(Some(None));
-            }
-            let replay =
-                self.store
-                    .native_start_replay(&self.session.id, address, start.started_at_ms)?;
-            return Ok(replay.then_some(None));
-        }
-        if let ProviderEvent::Turn {
-            event: forge_provider_api::TurnEvent::Completed(completed),
-            ..
-        } = event.as_ref()
-        {
-            return self.publish_retained_terminal(address, completed, current);
-        }
-        if let ProviderEvent::Turn {
-            event: forge_provider_api::TurnEvent::Usage(report),
-            ..
-        } = event.as_ref()
-        {
-            use crate::storage::SettledUsage;
-            return match self
-                .store
-                .save_settled_usage(&self.session.id, address, report)?
-            {
-                SettledUsage::Unresolved => Ok(None),
-                SettledUsage::Duplicate => Ok(Some(None)),
-                SettledUsage::Committed {
-                    exchange_id,
-                    turn_count,
-                    elapsed_ms,
-                    mutation,
-                    following,
-                } => {
-                    if let Some((id, baseline)) = &mut self.following_usage
-                        && id == &exchange_id
-                    {
-                        *baseline = following;
-                    }
-                    let patch = self
-                        .presentation
-                        .lock()
-                        .map_err(|_| {
-                            crate::HarnessError::Poisoned("session presentation lock poisoned")
-                        })?
-                        .update_exchange_usage(&exchange_id, turn_count, elapsed_ms, *mutation)?;
-                    let patch = match patch {
-                        Some(patch) => patch,
-                        None => self.recover_late_projection(&exchange_id, current)?,
-                    };
-                    Ok(Some(Some(patch)))
-                }
-            };
-        }
-        let ProviderEvent::Item { item_id, event, .. } = event.as_ref() else {
-            return Ok(None);
-        };
-        let call = || crate::turn::ToolAddress {
-            turn: address.clone(),
-            item_id: item_id.clone(),
-        };
-        match event {
-            forge_provider_api::ItemEvent::Tool {
-                event: forge_provider_api::ToolItemEvent::Output(update),
-            } => {
-                let patch = self
-                    .presentation
-                    .lock()
-                    .map_err(|_| {
-                        crate::HarnessError::Poisoned("session presentation lock poisoned")
-                    })?
-                    .update_resident_tool_output(call(), update)?;
-                Ok(Some(patch))
-            }
-            event if crate::exchange::tool_event(event) => match self.store.update_settled_tool(
-                &self.session.id,
-                call(),
-                event,
-                self.clock.now_ms(),
-            )? {
-                crate::storage::SettledToolUpdate::Unresolved => Ok(None),
-                crate::storage::SettledToolUpdate::Ignored => Ok(Some(None)),
-                crate::storage::SettledToolUpdate::Updated {
-                    exchange_id,
-                    record,
-                } => {
-                    let patch = self
-                        .presentation
-                        .lock()
-                        .map_err(|_| {
-                            crate::HarnessError::Poisoned("session presentation lock poisoned")
-                        })?
-                        .update_background_tool(&exchange_id, *record)?;
-                    let patch = match patch {
-                        Some(patch) => patch,
-                        None => self.recover_late_projection(&exchange_id, current)?,
-                    };
-                    Ok(Some(Some(patch)))
-                }
-            },
-            _ if self
-                .store
-                .provider_turn_settled(&self.session.id, address)? =>
-            {
-                Ok(Some(None))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn publish_retained_terminal(
-        &mut self,
-        address: &crate::provider::TurnAddress,
-        completed: &forge_provider_api::CompletedTurn,
-        current: Option<&Exchange>,
-    ) -> Result<Option<Option<TimelinePatch>>> {
-        use crate::storage::SettledTerminal;
-
-        let exchange_id = address.scope.exchange_id.as_str();
-        let now_ms = self.clock.now_ms();
-        {
-            let mut presentation = self
-                .presentation
-                .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-            if let Some(exchange) = presentation.retained_native_exchange(exchange_id)
-                && exchange
-                    .turn_by_address(address)
-                    .is_some_and(|turn| turn.state() != crate::turn::TurnState::Running)
-            {
-                let Some(terminal) = exchange.prepare_terminal_turn(address, completed, now_ms)?
-                else {
-                    return Ok(Some(None));
-                };
-                if self
-                    .store
-                    .save_retained_terminal_turn(exchange, &terminal)?
-                {
-                    return Ok(Some(presentation.update_terminal_turn(
-                        exchange_id,
-                        &terminal,
-                        None,
-                    )?));
-                }
-            }
-        }
-        if self
-            .store
-            .settled_terminal_replay(&self.session.id, address, completed)?
-        {
-            return Ok(Some(None));
-        }
-        match self
-            .store
-            .save_settled_terminal_turn(&self.session.id, address, completed, now_ms)?
-        {
-            SettledTerminal::Unresolved => Ok(None),
-            SettledTerminal::Duplicate => Ok(Some(None)),
-            SettledTerminal::Committed { exchange_id } => Ok(Some(Some(
-                self.recover_late_projection(&exchange_id, current)?,
-            ))),
-        }
-    }
-
     /// Repair a missing or incompatible presentation after the original durable owner committed.
     fn recover_late_projection(
         &mut self,
@@ -7463,22 +7151,6 @@ impl HarnessBroker {
         Ok(patch)
     }
 
-    /// Apply and deliver a settled-owner event in staged-interface tests.
-    #[cfg(test)]
-    async fn test_apply_settled_parent_event(
-        &mut self,
-        current: &Exchange,
-        provider_event: &HarnessEvent,
-        event: &mut Vec<SessionEvent>,
-    ) -> Result<bool> {
-        let Some(applied) = self.apply_settled_parent_event(current, provider_event)? else {
-            return Ok(false);
-        };
-        let delivery = self.prepare_provider_delivery(applied)?;
-        event.extend(delivery.deliver().await?);
-        Ok(true)
-    }
-
     /// Capture a committed update and timeline patch without awaiting a presentation sink.
     fn prepare_live_interaction(
         &mut self,
@@ -7543,63 +7215,6 @@ impl HarnessBroker {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
         })
-    }
-
-    fn publish_late_read_rows(
-        &mut self,
-        observation: &HarnessEvent,
-        address: &crate::provider::TurnAddress,
-        current: Option<&Exchange>,
-        now_ms: i64,
-    ) -> Result<Option<Option<TimelinePatch>>> {
-        use crate::storage::RetainedRead;
-        use forge_exchange::ReadEvidence;
-
-        if address.thread_id != address.scope.thread_id || address.turn_id != address.scope.turn_id
-        {
-            return Ok(Some(None));
-        }
-        let evidence = match observation {
-            HarnessEvent::Native { event, .. } => match event.as_ref() {
-                ProviderEvent::Turn {
-                    event: forge_provider_api::TurnEvent::InstructionRead(read),
-                    ..
-                } => ReadEvidence::Instruction(read),
-                _ => return Ok(None),
-            },
-            HarnessEvent::Host {
-                event: HostEvent::SkillRead { read, .. },
-                ..
-            } => ReadEvidence::Skills(read),
-            HarnessEvent::Host { .. } => return Ok(None),
-        };
-        match self.store.save_retained_read_rows(
-            &self.session.id,
-            address,
-            evidence,
-            current.is_some(),
-            now_ms,
-        )? {
-            RetainedRead::Unresolved => Ok(None),
-            RetainedRead::Unchanged => Ok(Some(None)),
-            RetainedRead::Committed(edit) => {
-                let exchange_id = edit.exchange_id.clone();
-                let appended = !edit.rows.is_empty();
-                let patch = self
-                    .presentation
-                    .lock()
-                    .map_err(|_| {
-                        crate::HarnessError::Poisoned("session presentation lock poisoned")
-                    })?
-                    .append_retained_read_rows(address, edit)?;
-                if patch.is_some() || !appended {
-                    return Ok(Some(patch));
-                }
-                Ok(Some(Some(
-                    self.recover_late_projection(&exchange_id, current)?,
-                )))
-            }
-        }
     }
 
     async fn emit_session_update(
@@ -9284,88 +8899,29 @@ impl HarnessBroker {
                 ProviderEvent::Turn { .. } | ProviderEvent::Item { .. } => {}
             }
         }
-        if let Some(address) = Self::read_row_turn(&observation)
-            && let Some(patch) =
-                self.publish_late_read_rows(&observation, &address, None, now_ms)?
+        if let Some(address) =
+            native_turn_address(&observation).or_else(|| Self::read_row_turn(&observation))
         {
-            return Ok(match patch {
-                Some(patch) if !patch.is_empty() => {
-                    vec![self.event(
-                        forge_protocol::contract::SessionEventName::DocumentChanged,
-                        patch.notification(),
-                    )?]
-                }
-                _ => Vec::new(),
-            });
-        }
-        if let Some(address) = native_turn_address(&observation) {
-            match self.commit_settled_turn_metadata(&observation, &address)? {
-                crate::storage::SettledTurnMetadata::Unresolved => {}
-                crate::storage::SettledTurnMetadata::Duplicate
-                | crate::storage::SettledTurnMetadata::Retracted => {
-                    return self.idle_observation_events(&observation);
-                }
-                crate::storage::SettledTurnMetadata::Committed {
-                    exchange_id,
-                    turn_id,
-                    edit,
-                } => {
-                    let mut updates = Vec::new();
-                    if let crate::turn::TurnMetadataChange::Model { model, .. } = &edit.change
-                        && let HarnessEvent::Native { source, scope, .. } = &observation
-                        && self.store.latest_root_turn_is(
-                            &self.session.id,
-                            &exchange_id,
-                            &turn_id,
-                        )?
-                        && self
-                            .provider
-                            .binding_source_status(
-                                &source.binding_id,
-                                &scope.owner(),
-                                Some(&address.thread_id),
-                            )
-                            .is_ok_and(|status| {
-                                status == crate::provider::NativeBindingStatus::Active
-                            })
-                    {
-                        self.retain_resolved_model(Some(model.model_id.as_str().to_owned()))?;
-                        updates.push(self.event(
-                            forge_protocol::contract::SessionEventName::ProviderEvent,
-                            SessionUpdate::Runtime {
-                                session_id: self.session.id.clone(),
-                                runtime: crate::provider::ProviderRuntime {
-                                    provider: self.session.provider.clone(),
-                                    model: self.session.resolved_model.clone(),
-                                },
-                            },
-                        )?);
-                    }
-                    let patch = self.publish_committed_turn_metadata(&exchange_id, &edit, None)?;
-                    if !patch.is_empty() {
-                        updates.push(self.event(
-                            forge_protocol::contract::SessionEventName::DocumentChanged,
-                            patch.notification(),
-                        )?);
-                    }
-                    return if updates.is_empty() {
-                        self.idle_observation_events(&observation)
-                    } else {
-                        Ok(updates)
-                    };
-                }
+            if let Some(stopped) = self.stopped_exchange.as_deref_mut()
+                && address.scope.exchange_id.as_str() == stopped.id
+                && let HarnessEvent::Native { event, .. } = &observation
+                && let ProviderEvent::Turn {
+                    event: forge_provider_api::TurnEvent::Completed(completed),
+                    ..
+                } = event.as_ref()
+                && let Ok(Some(terminal)) =
+                    stopped.prepare_terminal_turn(&address, completed, now_ms)
+            {
+                stopped.apply_terminal_turn(&terminal);
+                return Ok(Vec::new());
             }
-            if let Some(patch) = self.publish_late_turn_update(&observation, &address, None)? {
-                return Ok(match patch {
-                    Some(patch) if !patch.is_empty() => {
-                        vec![self.event(
-                            forge_protocol::contract::SessionEventName::DocumentChanged,
-                            patch.notification(),
-                        )?]
-                    }
-                    _ => Vec::new(),
-                });
-            }
+            tracing::debug!(
+                session_id = %self.session.id,
+                exchange_id = %address.scope.exchange_id.as_str(),
+                turn_id = %address.scope.turn_id.as_str(),
+                "dropping post-settlement native turn or item event"
+            );
+            return Ok(Vec::new());
         }
         self.idle_observation_events(&observation)
     }

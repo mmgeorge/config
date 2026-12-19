@@ -139,7 +139,8 @@ fn run() -> ControlToolDefinition {
                 reviewed in Ask mode. Forge rejects unsupported scopes without widening. \
                 Repeating the same workspace, check, operation and selector in this session cancels \
                 the queued or running original. Returns run_id and, on replacement, superseded_run_id. \
-                Harness delivers check_result after collection.",
+                Harness delivers check_result after collection. Reserved for the main agent. \
+                Children must not call check_run because child check execution is unsupported.",
         input_schema: schemars::schema_for!(forge_checks::request::RunToolRequest),
     }
 }

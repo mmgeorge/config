@@ -194,7 +194,7 @@ impl HarnessBroker {
                     | ForegroundSignal::CheckRepairPublished(_)
                     | ForegroundSignal::CompactionCompleted(_)
                     | ForegroundSignal::AutoCompactionPublished(_)
-                    | ForegroundSignal::FinalResponsePublished(_)
+                    | ForegroundSignal::FinalResponsePublished(..)
             )
         {
             return self.step_foreground_finalization(dispatch, signal);
@@ -312,10 +312,16 @@ impl HarnessBroker {
                 };
                 let delivery =
                     self.prepare_provider_delivery(AppliedProviderEvent::Update(update))?;
-                transaction.observation_publication_in_flight = true;
-                Ok(ForegroundAction::Effect(
-                    ForegroundJob::ObservationPublication(delivery),
-                ))
+                if delivery.events.is_empty() {
+                    Ok(ForegroundAction::Effect(ForegroundJob::Publication(
+                        delivery,
+                    )))
+                } else {
+                    transaction.observation_publication_in_flight = true;
+                    Ok(ForegroundAction::Effect(
+                        ForegroundJob::ObservationPublication(delivery),
+                    ))
+                }
             }
             ForegroundSignal::Native(NativeForegroundSignal::ProviderEvent(observation)) => {
                 // Apply through the merged queue so queued session events with earlier native
@@ -586,7 +592,7 @@ impl HarnessBroker {
             | ForegroundSignal::CheckRepairPublished(_)
             | ForegroundSignal::CompactionCompleted(_)
             | ForegroundSignal::AutoCompactionPublished(_)
-            | ForegroundSignal::FinalResponsePublished(_)
+            | ForegroundSignal::FinalResponsePublished(..)
             | ForegroundSignal::FinalizeChecksRequested
             | ForegroundSignal::FinalizeCheckContinuationRequested
             | ForegroundSignal::FinalizeEffectsRequested
@@ -669,16 +675,29 @@ impl HarnessBroker {
         }))
     }
 
-    /// Apply retained session events in order, publishing each before the next is applied.
+    /// Drain retained session events in one batch, stopping early only at interactive boundaries.
     pub(in crate::broker) fn apply_foreground_session_observations(
         &mut self,
         transaction: &mut ForegroundTransaction,
     ) -> Result<ForegroundAction> {
         self.collect_foreground_observations(transaction)?;
+        let mut combined: Option<PendingProviderDelivery> = None;
         while let Some(observation) = transaction.pending_session_observations.pop_front() {
             if todos::observe(self, transaction, &observation) {
                 continue;
             }
+            let is_root_turn_completed = matches!(
+                &observation,
+                OwnerObservation::Event(HarnessEvent::Native { scope, event, .. })
+                    if scope.owner() == transaction.state.scope.owner()
+                    && matches!(
+                        event.as_ref(),
+                        ProviderEvent::Turn {
+                            event: forge_provider_api::TurnEvent::Completed(_),
+                            ..
+                        }
+                    )
+            );
             let root_thread_event = matches!(&observation,
             OwnerObservation::Event(HarnessEvent::Native { event, scope, .. })
                 if scope.owner() == transaction.state.scope.owner()
@@ -688,7 +707,7 @@ impl HarnessBroker {
                     ..
                 }));
             // Keep late child items on their original observation path even after a successor starts.
-            if root_thread_event
+            let delivery = if root_thread_event
                 || matches!(&observation, OwnerObservation::Event(event) if observed_agents::is_child(event))
                 || observation.scope().invocation().is_some_and(|scope| {
                     scope.exchange_id
@@ -697,147 +716,83 @@ impl HarnessBroker {
                         )
                 })
             {
-                let delivery = self.apply_foreground_observation(transaction, observation)?;
-                transaction.observation_publication_in_flight = true;
-                return Ok(ForegroundAction::Effect(
-                    ForegroundJob::ObservationPublication(delivery),
-                ));
-            }
-            let mut events = Vec::new();
-            let applied = match &observation {
-                crate::provider::session_execution::OwnerObservation::HostFileChange { binding_id, scope, change } => {
-                    Some(self.apply_observed_file_change(binding_id, scope, change)?)
-                }
-                crate::provider::session_execution::OwnerObservation::Event(
-                    event @ crate::provider::HarnessEvent::Native {
-                        event: native_event,
+                Some(self.apply_foreground_observation(transaction, observation)?)
+            } else {
+                let mut events = Vec::new();
+                let applied = match &observation {
+                    crate::provider::session_execution::OwnerObservation::HostFileChange {
+                        binding_id,
+                        scope,
+                        change,
+                    } => Some(self.apply_observed_file_change(binding_id, scope, change)?),
+                    crate::provider::session_execution::OwnerObservation::Event(
+                        crate::provider::HarnessEvent::Native {
+                            scope,
+                            event: native_event,
+                            ..
+                        },
+                    ) if matches!(
+                        native_event.as_ref(),
+                        forge_provider_api::ProviderEvent::Item { .. }
+                    ) =>
+                    {
+                        tracing::debug!(
+                            session_id = %self.session.id,
+                            scope = ?scope,
+                            "dropping post-settlement native item event"
+                        );
+                        None
+                    }
+                    crate::provider::session_execution::OwnerObservation::Event(_)
+                    | crate::provider::session_execution::OwnerObservation::InputAcceptance {
                         ..
-                    },
-                ) if matches!(
-                    native_event.as_ref(),
-                    forge_provider_api::ProviderEvent::Item { .. }
-                ) =>
-                {
-                    self.apply_settled_parent_event(transaction.state.interaction.record(), event)?
-                }
-                crate::provider::session_execution::OwnerObservation::Event(_)
-                | crate::provider::session_execution::OwnerObservation::InputAcceptance {
-                    ..
-                } => {
-                    events.extend(self.observe_session_event(observation)?);
+                    } => {
+                        events.extend(self.observe_session_event(observation)?);
+                        None
+                    }
+                };
+                if applied.is_some() || !events.is_empty() {
+                    let mut delivery = self.prepare_provider_delivery(
+                        applied.unwrap_or_else(|| AppliedProviderEvent::Effects(Vec::new())),
+                    )?;
+                    events.append(&mut delivery.events);
+                    delivery.events = events;
+                    Some(delivery)
+                } else {
                     None
                 }
             };
-            if applied.is_some() || !events.is_empty() {
-                let mut delivery = self.prepare_provider_delivery(
-                    applied.unwrap_or_else(|| AppliedProviderEvent::Effects(Vec::new())),
-                )?;
-                events.append(&mut delivery.events);
-                delivery.events = events;
-                transaction.observation_publication_in_flight = true;
-                return Ok(ForegroundAction::Effect(
-                    ForegroundJob::ObservationPublication(delivery),
-                ));
+            let has_approval = delivery.as_ref().is_some_and(|delivery| {
+                delivery
+                    .updates
+                    .iter()
+                    .any(|update| matches!(update, SessionUpdate::Approval { .. }))
+            });
+            if let Some(delivery) = delivery {
+                merge_provider_delivery(&mut combined, delivery);
             }
-        }
-        Ok(ForegroundAction::Wait)
-    }
-
-    /// Retain steering echoes from the stopped invocation's remaining observations.
-    pub(crate) fn observe_stopped_steers(
-        &mut self,
-        dispatch: &mut TurnTransaction,
-    ) -> Result<Vec<SessionEvent>> {
-        let (TurnTransaction::Running { transaction, .. }
-        | TurnTransaction::Finalizing { transaction, .. }) = dispatch
-        else {
-            return Ok(Vec::new());
-        };
-        let mut echoed = Vec::new();
-        let mut events = Vec::new();
-        loop {
-            self.collect_foreground_observations(transaction)?;
-            if transaction.pending_session_observations.is_empty() {
+            let interactive_boundary = is_root_turn_completed
+                || has_approval
+                || transaction.state.interaction.record().is_finished()
+                || (transaction.question_enabled
+                    && transaction.question_changes.has_changed().unwrap_or(false));
+            if interactive_boundary {
                 break;
             }
-            for observation in transaction.pending_session_observations.drain(..) {
-                if let OwnerObservation::Event(native @ HarnessEvent::Native { scope, event, .. }) =
-                    &observation
-                    && scope.invocation() == Some(&transaction.state.scope)
-                    && let ProviderEvent::Item {
-                        item_id,
-                        event:
-                            forge_provider_api::ItemEvent::Started(
-                                forge_provider_api::ItemStart::UserMessage(message),
-                            ),
-                        ..
-                    } = event.as_ref()
-                    && let Some(receipt) = &message.submission_id
-                    && let Some(address) = native_turn_address(native)
-                {
-                    echoed.push((receipt.clone(), address, item_id.as_str().to_owned()));
-                }
-                events.extend(self.observe_session_event(observation)?);
-            }
         }
-        let original = transaction.state.interaction.record();
-        let mut stopped = self
-            .retained_settlement_exchange(&original.id)?
-            .filter(Exchange::is_finished);
-        let mut confirmed = false;
-        echoed.retain(|(_, address, _)| original.turn_by_address(address).is_some());
-        for (receipt, address, source_item) in &echoed {
-            let record = self
-                .submission_store
-                .submission(receipt.as_str())?
-                .record()?;
-            if !record.belongs_to_queue()
-                || record.steering_target()
-                    != Some((
-                        &address.scope,
-                        crate::provider::session_execution::AcceptedInputDelivery::Steering,
-                    ))
-            {
-                continue;
-            }
-            let Some(id) = record.input_message_id.as_deref() else {
-                continue;
-            };
-            if stopped
-                .as_ref()
-                .unwrap_or(original)
-                .input_node(id)
-                .is_none_or(|input| !input.consumption.is_consumed())
-            {
-                self.store.retain_stopped_steer_echo(
-                    &address.scope,
-                    &record,
-                    id,
-                    source_item,
-                    self.clock.now_ms(),
-                )?;
-                if let Some(exchange) = stopped.as_mut()
-                    && exchange.input_node(id).is_some_and(|input| {
-                        input.consumption == crate::exchange::InputConsumption::Unconfirmed
-                            && input.restarted_submission.is_none()
-                    })
-                {
-                    exchange.restore_restarted_steering_consumed(id)?;
-                    confirmed = true;
-                }
-            }
+        let Some(delivery) = combined else {
+            return Ok(ForegroundAction::Wait);
+        };
+        if delivery.events.is_empty() {
+            Ok(ForegroundAction::Effect(ForegroundJob::Publication(
+                delivery,
+            )))
+        } else {
+            transaction.observation_publication_in_flight = true;
+            Ok(ForegroundAction::Effect(
+                ForegroundJob::ObservationPublication(delivery),
+            ))
         }
-        if confirmed {
-            let patch =
-                self.present_admitted_interaction(stopped.expect("confirmed resident Stop"))?;
-            if !patch.is_empty() {
-                events.push(self.event(
-                    forge_protocol::contract::SessionEventName::DocumentChanged,
-                    patch.notification(),
-                )?);
-            }
-        }
-        Ok(events)
     }
 
     /// Retain invocation events even if the subsequent session inbox reports failure.
@@ -935,4 +890,94 @@ impl HarnessBroker {
         }
         Ok(())
     }
+}
+
+fn merge_provider_delivery(
+    combined: &mut Option<PendingProviderDelivery>,
+    mut next: PendingProviderDelivery,
+) {
+    if next.edits.is_none() && next.updates.is_empty() && next.events.is_empty() {
+        return;
+    }
+    let target = combined.get_or_insert_with(|| PendingProviderDelivery {
+        edits: None,
+        sink: next.sink.clone(),
+        updates: Vec::new(),
+        events: Vec::new(),
+    });
+    if next.edits.is_some() {
+        target.edits = next.edits;
+    }
+    if target.sink.is_none() {
+        target.sink = next.sink;
+    }
+    for update in next.updates {
+        push_coalesced_update(&mut target.updates, update);
+    }
+    target.events.append(&mut next.events);
+}
+
+fn push_coalesced_update(updates: &mut Vec<SessionUpdate>, update: SessionUpdate) {
+    let SessionUpdate::DocumentChanged { mut patch } = update else {
+        updates.push(update);
+        return;
+    };
+    if let Some(SessionUpdate::DocumentChanged { patch: prev }) = updates.last_mut()
+        && !patch_is_handoff(prev)
+    {
+        prev.revision = prev.revision.max(patch.revision);
+        if let Some(status_op) =
+            take_last_status_operation(&patch.session_id, &mut patch.operation)
+        {
+            prev.operation.clear();
+            prev.operation.push(status_op);
+        } else if let Some(prev_status) =
+            take_last_status_operation(&prev.session_id, &mut prev.operation)
+        {
+            prev.operation.clear();
+            prev.operation.push(prev_status);
+        } else {
+            prev.operation.clear();
+        }
+        return;
+    }
+    updates.push(SessionUpdate::DocumentChanged { patch });
+}
+
+fn patch_is_handoff(patch: &TimelinePatch) -> bool {
+    matches!(
+        patch.notification().status(),
+        Some(crate::session::state_machine::SessionPhase::Working {
+            activity: crate::session::state_machine::WorkflowActivity::HandingOff,
+            ..
+        })
+    )
+}
+
+fn is_status_operation(
+    session_id: &str,
+    operation: &crate::timeline::stream::TimelineOperation,
+) -> bool {
+    use crate::timeline::stream::{EntryDetail, TimelineOperation};
+    match operation {
+        TimelineOperation::Insert { entry, .. } | TimelineOperation::Replace { entry, .. } => {
+            matches!(entry.detail, EntryDetail::Status { .. })
+        }
+        TimelineOperation::Remove { id, .. } => {
+            id.len() == session_id.len() + ":status".len()
+                && id.starts_with(session_id)
+                && id.ends_with(":status")
+        }
+        _ => false,
+    }
+}
+
+fn take_last_status_operation(
+    session_id: &str,
+    operations: &mut Vec<crate::timeline::stream::TimelineOperation>,
+) -> Option<crate::timeline::stream::TimelineOperation> {
+    let position = operations
+        .iter()
+        .rposition(|operation| is_status_operation(session_id, operation))?;
+    Some(operations.swap_remove(position))
 }

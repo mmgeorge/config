@@ -14,6 +14,7 @@ pub use event_store::checkpoint::IndexedCheckpointDiff;
 pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
 pub(crate) use event_store::pending_messages;
 pub(crate) use event_store::prepare_pending_steering;
+pub(crate) use event_store::SettledObservedChild;
 pub use event_store::prune_history;
 pub(crate) use event_store::question as event_questions;
 pub(crate) use event_store::{
@@ -28,17 +29,14 @@ pub(crate) use history_compaction::{
 };
 mod history_host_effect;
 mod history_input;
-mod history_message;
+pub(crate) mod history_message;
 pub(crate) mod history_observed;
 mod history_order;
-pub(crate) use history_order::{CommittedReadRows, RetainedRead};
 mod history_terminal;
 pub(crate) use history_terminal::SettledTerminal;
 mod history_turn_metadata;
 mod history_turn_start;
-pub(crate) use history_turn_metadata::SettledTurnMetadata;
 mod history_usage;
-pub(crate) use history_usage::SettledUsage;
 pub(crate) use history_usage::{ReportedTokenAmount, TokenAmount};
 pub(crate) mod inspection;
 pub(crate) use forge_harness_storage::layout;
@@ -63,7 +61,6 @@ pub(crate) use task::{
 };
 pub(crate) use terminal::{TerminalCommit, TerminalDisposition, TerminalResult};
 mod tool_output;
-pub(crate) use tool_output::SettledToolUpdate;
 pub(crate) mod writer;
 
 use crate::checkpoint::CheckpointRecord;
@@ -150,6 +147,10 @@ pub struct SqliteStore {
     session_lock: std::collections::HashMap<String, std::sync::Arc<SessionRuntimeOwner>>,
     data_root: std::path::PathBuf,
     pub objects: objects::ObjectStore,
+    deferred_steers: std::collections::HashMap<String, Vec<event_store::DeferredSteerRow>>,
+    restarted_compactions: std::collections::HashMap<String, i64>,
+    deferred_diff_revisions:
+        std::collections::HashMap<String, (String, std::collections::BTreeMap<String, String>)>,
 }
 
 impl SqliteStore {
@@ -294,6 +295,9 @@ impl SqliteStore {
             owner_origin: None,
             data_root: data_root.to_owned(),
             objects: crate::storage::objects::open(data_root)?,
+            deferred_steers: Default::default(),
+            restarted_compactions: Default::default(),
+            deferred_diff_revisions: Default::default(),
         })
     }
 
@@ -390,17 +394,6 @@ impl SqliteStore {
     /// Load one exchange with its retained tool output.
     pub fn load_exchange(&self, id: &str) -> Result<Option<Exchange>> {
         self.load_event_exchange(id)
-    }
-
-    /// Confirm a known original turn has settled without loading its exchange.
-    pub(crate) fn provider_turn_settled(
-        &self,
-        session_id: &str,
-        address: &crate::provider::TurnAddress,
-    ) -> Result<bool> {
-        Ok(self
-            .event_settled_turn_owner(session_id, address)?
-            .is_some())
     }
 
     /// Load interactions in their admitted user-action order.

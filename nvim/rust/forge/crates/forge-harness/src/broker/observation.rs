@@ -1085,21 +1085,32 @@ impl BrokerObserver {
                 deviation_list: store.list_plan_deviation(&source_session.id)?,
                 audit_list: store.list_plan_audit(&source_session.id)?,
                 resolution_list: store.list_plan_resolution(&source_session.id)?,
-                agent_run_list: agent_run_list.clone(),
-                agent_exchange_list,
                 session_event_list,
                 plan_file: &self.plan_file,
             })?;
             let mut timeline = TimelineProjector::with_history(timeline, check_history, &retired)?;
             for agent in &observed_agents {
-                if let Some(entry) = timeline.iter_mut().find(|entry| {
+                if let Some(TimelineEntry::Exchange {
+                    agent_summaries, ..
+                }) = timeline.iter_mut().find(|entry| {
                     matches!(entry, TimelineEntry::Exchange { exchange, .. }
                         if exchange.id == agent.parent_scope().exchange_id.as_str())
                 }) {
-                    entry.attach_observed(agent);
+                    let summary = crate::agent::summary::ChildSummary::observed(agent);
+                    if let Some(existing) = agent_summaries
+                        .iter_mut()
+                        .find(|existing| existing.key == summary.key)
+                    {
+                        *existing = summary;
+                    } else {
+                        agent_summaries.push(summary);
+                    }
+                    agent_summaries.sort_by(|left, right| {
+                        (left.started, &left.key).cmp(&(right.started, &right.key))
+                    });
                 }
             }
-            let agents = crate::timeline::running_agents(&timeline, status_thoughts);
+            let agents = crate::timeline::running_agents(&observed_agents, status_thoughts);
             timeline.push(TimelineEntry::Status {
                 checks,
                 agents,

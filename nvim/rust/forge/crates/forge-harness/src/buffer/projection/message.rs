@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::error::{Context, Result};
-use forge_buffer::block::{BufferBlock, ContentLayout};
+use crate::error::Result;
+use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::width::{LayoutWidth, WidthProfile};
 use forge_markdown::markdown::MarkdownLinkKind;
@@ -102,50 +102,6 @@ pub(in crate::buffer) fn response_tail_block(
         block.metadata.content_node = Some(node.id.clone());
     }
     block.metadata.transcript_exchange = Some(section_id.to_owned());
-    TranscriptRenderer::resolve_marker(block)?;
-    crate::buffer::layout::materialize(block)?;
-    crate::buffer::message::prepare(block, width)?;
-    Ok(projected)
-}
-
-/// Render a new or reclassified leaf at its parent's content indent.
-pub(in crate::buffer) fn activity_message_block(
-    id: &BlockId,
-    heading: &BufferBlock,
-    message: &crate::turn::Message,
-    order: usize,
-    width: &WidthProfile,
-    excerpts: &crate::buffer::source_excerpt::ExcerptCache,
-) -> Result<ProjectedMessage> {
-    let role = MarkdownRole::activity(message, true);
-    let parent = heading
-        .metadata
-        .node
-        .as_ref()
-        .context("activity heading has no node")?;
-    let indent = heading
-        .metadata
-        .layout
-        .as_ref()
-        .map_or(2, |layout| layout.indent)
-        + 2;
-    let mut projected = render_message(id, message.text(), Some(role), indent, width, excerpts)?;
-    let block = &mut projected.block;
-    let layout = block.metadata.layout.get_or_insert(ContentLayout {
-        indent,
-        marker: None,
-        source_indent: 0,
-    });
-    layout.indent = indent;
-    if let Some(node) = &mut block.metadata.node {
-        node.parent = Some(parent.id.clone());
-        node.order = order;
-        block.metadata.content_node = Some(node.id.clone());
-    }
-    block
-        .metadata
-        .transcript_exchange
-        .clone_from(&heading.metadata.transcript_exchange);
     TranscriptRenderer::resolve_marker(block)?;
     crate::buffer::layout::materialize(block)?;
     crate::buffer::message::prepare(block, width)?;

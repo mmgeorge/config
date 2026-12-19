@@ -414,6 +414,11 @@ function Sequence:base_reader()
   end
 end
 
+function Sequence:commit()
+  assert(self.undo, "no block transaction")
+  self.undo = nil
+end
+
 function Sequence:rollback()
   local undo = assert(self.undo, "no block transaction")
   self.undo = nil

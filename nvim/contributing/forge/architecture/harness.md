@@ -44,7 +44,7 @@ An aside has its own conversation and access policy. It can inspect permitted hi
 
 An **exchange** groups the initial request with the provider turns, tool activity and follow-up work it causes. A **turn** is one provider invocation. A **task** can span several exchanges and retains its workflow phase independently of the current turn.
 
-Queued input waits for an exchange boundary. Steering targets the current exchange and can reach a running turn or start a continuation. Harness separates live queue acceptance from committed provider acceptance. Unsent work and Status and discussion reservations live on the session owner. A view can detach and reconnect without replacing that owner. Closing Neovim retires the owner’s inbox and drops queued work. Authored prompts remain available for recall, and accepted exchanges and their receipts remain in history. Late results publish only to their original owner after the source transaction commits. Pruning requires an idle state lease, so it cannot collect artifacts while a live queue can still use them.
+Queued input waits for an exchange boundary. Steering targets the current exchange and can reach a running turn or start a continuation. Harness separates live queue acceptance from committed provider acceptance. Unsent work and Status and discussion reservations live on the session owner. A view can detach and reconnect without replacing that owner. Closing Neovim retires the owner’s inbox and drops queued work. Authored prompts remain available for recall, and accepted exchanges and their receipts remain in history. Late results publish only to their original owner while that exchange remains open. Pruning requires an idle state lease, so it cannot collect artifacts while a live queue can still use them.
 
 [Provider adapters](providers.md) declare how configuration changes affect a binding. Local settings can take effect immediately. Other changes need an idle binding or a restart. The owner coordinates that transition with ongoing work so a replacement cannot take over an unfinished invocation.
 
@@ -52,7 +52,9 @@ Queued input waits for an exchange boundary. Steering targets the current exchan
 
 The exchange owner collects provider completion, admitted callbacks and [project checks](project-checks.md). Checks can run alongside native agents in either launch order. The provider delivers [native child](child-agents.md) results inside its own conversation. Harness attaches observed activity to the originating exchange without injecting a second answer. An exchange can remain open after the provider turn ends while checks finish and their results reach the parent.
 
-Stop separates the user's decision from provider cleanup. The host acknowledges cancellation and clears the working status without waiting for an interrupt to finish. A new request can appear as working while execution waits for the previous invocation to release its resources. The provider owns interruption of its commands. If interruption fails or exceeds its deadline, Harness isolates the failed binding and attempts recovery before admitting further work.
+During a running exchange, the foreground loop operates as a batched in-memory observer. On each wake, `apply_foreground_session_observations` drains `pending_session_observations` in one pass, mutating active root and observed child state in memory and stopping early only at interactive boundaries such as root turn completion, approval requests, question changes, or exchange settlement. Streaming observations coalesce into a single presentation wake without per-event `observation_publication_in_flight` gating, reserving that serialization only when an observation emits broker-level session events.
+
+Stop separates the user's decision from provider cleanup. The host acknowledges cancellation, clears the working status, and settles the exchange immediately without draining steering echoes or waiting on a collection deadline. Once an exchange settles, Harness drops late native item events for that invocation and logs a debug trace entry instead of patching settled SQLite rows. A new request can appear as working while execution waits for the previous invocation to release its resources. The provider owns interruption of its commands. If interruption fails or exceeds its deadline, Harness isolates the failed binding and attempts recovery before admitting further work.
 
 ## Tool execution deadlines
 
@@ -68,7 +70,13 @@ A provider's completion request remains provisional until the turn settles and t
 
 ## Durable storage
 
-Versioned SQLite storage records sessions, exchanges, turns and their outcomes. Live execution uses the owner's in-memory state. Saved views read summaries first and load addressed details on demand. Recovery preserves committed work and distinguishes an acknowledged cancellation from an interrupted owner. Opening history does not replay incomplete tool calls.
+Versioned SQLite storage records sessions, exchanges, turns and their outcomes in WAL mode with `PRAGMA synchronous = NORMAL`. Persistence follows an observer model with writes only at exchange boundaries:
+
+- **Exchange open:** Admission commits the `exchange` row, its partner `exchange_summary` row, and the initial Git checkpoint in one transaction.
+- **Live execution:** Streaming deltas, tool updates, and observed child activity mutate in-memory state only, performing zero mid-exchange SQLite reads or writes.
+- **Exchange settlement:** When an exchange reaches a terminal state, `storage/event_store/settlement.rs::write_settled_exchange_contents` flushes all root and observed child turns, messages, tools, summaries, and the final checkpoint in one batched transaction.
+
+Saved views read summaries first and load addressed details on demand. Total crash recovery of mid-exchange history is not a goal. The native provider harness owns conversation execution and recovery, and Git checkpoints serve as the workspace source of truth. If the host crashes before settlement, partial tool output and in-flight responses are lost, and reopening the session marks any unfinished exchange without a live owner as `Interrupted` while retaining its opening prompt and initial Git checkpoint. Reopen distinguishes an acknowledged cancellation from an interrupted owner, skips replaying incomplete tool calls, and lets the user continue the session with the next prompt.
 
 A session records its last workspace and, for Git, the identity of the common Git directory. Each exchange records its workspace and repository at admission so later session opens do not change its origin. Older exchange rows keep their origin unset when the history schema did not record it.
 

@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 /// Keep the native generation in every lookup, including late observations after a restart.
 #[derive(Default)]
 pub(super) struct ObservedChildren {
-    turns: HashMap<(ObservedAgentKey, forge_provider_api::TurnId), i64>,
     summaries: HashMap<String, HashMap<ObservedAgentKey, crate::agent::summary::ChildSummary>>,
     origins: HashMap<ObservedAgentKey, i64>,
     records: HashMap<ObservedAgentKey, ObservedAgent>,
@@ -24,6 +23,52 @@ pub(super) struct ObservedChildren {
 }
 
 impl ObservedChildren {
+    /// Collect all in-memory observed children belonging to `exchange_id` for batched settlement.
+    pub(super) fn settled_children(
+        &self,
+        exchange_id: &str,
+    ) -> Result<Vec<crate::storage::SettledObservedChild<'_>>> {
+        let mut items = Vec::new();
+        for (key, agent) in &self.records {
+            if agent.parent_scope().exchange_id.as_str() != exchange_id {
+                continue;
+            }
+            let summary = self
+                .summaries
+                .get(exchange_id)
+                .and_then(|rows| rows.get(key))
+                .cloned()
+                .unwrap_or_else(|| crate::agent::summary::ChildSummary::observed(agent));
+            let parent_key = agent
+                .parent_agent_id()
+                .map(|id| ObservedAgentKey::new(key.binding_id().clone(), id.clone()))
+                .filter(|candidate| self.records.contains_key(candidate))
+                .map(|candidate| candidate.history_key().to_owned());
+            let origin_turn_id = match self.origins.get(key).copied() {
+                Some(origin) => origin,
+                None => forge_harness_storage::identity::row_id(
+                    agent.parent_scope().turn_id.as_str(),
+                )?,
+            };
+            items.push(crate::storage::SettledObservedChild {
+                agent,
+                summary,
+                parent_key,
+                origin_turn_id,
+            });
+        }
+        // Persist parent agents before nested children and keep deterministic order.
+        items.sort_by(|left, right| {
+            let left_nested = left.parent_key.is_some();
+            let right_nested = right.parent_key.is_some();
+            left_nested
+                .cmp(&right_nested)
+                .then_with(|| left.summary.started.cmp(&right.summary.started))
+                .then_with(|| left.summary.key.cmp(&right.summary.key))
+        });
+        Ok(items)
+    }
+
     pub(super) fn apply_totals(&self, parent: &mut crate::exchange::Exchange) {
         let Some(rows) = self.summaries.get(&parent.id) else {
             return;
@@ -44,10 +89,11 @@ impl ObservedChildren {
             .collect()
     }
 
-    /// Resolve a callback using only the originally associated thread.
-    fn child(&self, binding: &BindingId, thread: &ThreadId) -> Option<&ObservedAgent> {
-        let key = self.threads.get(&(binding.clone(), thread.clone()))?;
-        self.records.get(key)
+    /// Resolve a child key using only the originally associated thread.
+    fn child_key(&self, binding: &BindingId, thread: &ThreadId) -> Option<ObservedAgentKey> {
+        self.threads
+            .get(&(binding.clone(), thread.clone()))
+            .cloned()
     }
 
     /// Exclude the entire raw reasoning stream before any client-visible snapshot is assembled.
@@ -90,19 +136,23 @@ impl HarnessBroker {
         let unfinished = self
             .observed_children
             .records
-            .values()
-            .filter(|agent| {
+            .iter()
+            .filter(|(_, agent)| {
                 agent.parent_scope().exchange_id.as_str() == exchange
                     && agent.availability() == crate::agent::ObservedAgentAvailability::Available
                     && (!matches!(agent.state(), crate::agent::ObservedAgentState::Finished(_))
                         || agent.exchanges().iter().any(|turn| !turn.is_finished()))
             })
-            .cloned()
+            .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         let mut events = Vec::new();
-        for mut agent in unfinished {
+        for key in unfinished {
+            let Some(agent) = self.observed_children.records.get_mut(&key) else {
+                continue;
+            };
+            let previous = Some(ObservedSnapshot::of(agent));
             agent.retire();
-            let effect = self.publish_observed_child(agent, true, None, None, None)?;
+            let effect = self.publish_observed_child(&key, previous, true, None, None, None)?;
             events.extend(self.observation_events(effect)?);
         }
         Ok(events)
@@ -131,25 +181,30 @@ impl HarnessBroker {
                 {
                     return Ok(AppliedProviderEvent::None);
                 }
-                let mut agent = match event.as_ref() {
+                let (key, previous) = match event.as_ref() {
                     ProviderEvent::Provider { event } => {
                         let mut effects = Vec::new();
                         if matches!(
                             event,
                             forge_provider_api::ProviderConnectionEvent::Unavailable(_)
                         ) {
-                            let records = self
+                            let keys = self
                                 .observed_children
                                 .records
-                                .values()
-                                .filter(|child| child.key().binding_id() == &source.binding_id)
+                                .keys()
+                                .filter(|key| key.binding_id() == &source.binding_id)
                                 .cloned()
                                 .collect::<Vec<_>>();
-                            for mut record in records {
+                            for key in keys {
+                                let Some(record) = self.observed_children.records.get_mut(&key)
+                                else {
+                                    continue;
+                                };
+                                let previous = Some(ObservedSnapshot::of(record));
                                 record.retire();
-                                effects.push(
-                                    self.publish_observed_child(record, true, None, None, None)?,
-                                );
+                                effects.push(self.publish_observed_child(
+                                    &key, previous, true, None, None, None,
+                                )?);
                             }
                             self.observed_children
                                 .retired
@@ -169,71 +224,86 @@ impl HarnessBroker {
                         }
                         return Ok(AppliedProviderEvent::Effects(effects));
                     }
-                    ProviderEvent::Agent { agent_id, event } => {
+                    ProviderEvent::Agent {
+                        agent_id,
+                        event: agent_event,
+                    } => {
                         let key =
                             ObservedAgentKey::new(source.binding_id.clone(), agent_id.clone());
-                        match self.observed_children.records.get(&key) {
-                            Some(record) => record.clone(),
-                            None => ObservedAgent::registered(
-                                key,
+                        if let Some(thread) = agent_event_thread_id(agent_event) {
+                            ensure!(
+                                self.observed_children
+                                    .threads
+                                    .get(&(source.binding_id.clone(), thread.clone()))
+                                    .is_none_or(|owner| owner == &key),
+                                "native child thread is already bound"
+                            );
+                        }
+                        if let Some(record) = self.observed_children.records.get(&key) {
+                            (key, Some(ObservedSnapshot::of(record)))
+                        } else {
+                            let mut agent = ObservedAgent::registered(
+                                key.clone(),
                                 scope
                                     .invocation()
                                     .context("native agent requires a parent turn")?
                                     .clone(),
-                                event,
+                                agent_event,
                                 now_ms,
-                            )?,
+                            )?;
+                            let change = match agent.observe(source, scope, event, now_ms) {
+                                Ok(Some(change)) => change,
+                                Ok(None) => return Ok(AppliedProviderEvent::None),
+                                Err(_) => return Ok(child_mismatch_diagnostic(scope, agent_id)),
+                            };
+                            let durable = is_durable_child_event(event.as_ref(), &change, &agent);
+                            self.observed_children.records.insert(key.clone(), agent);
+                            return match self.publish_observed_child(
+                                &key,
+                                None,
+                                durable,
+                                Some(change),
+                                Some(event.as_ref()),
+                                None,
+                            ) {
+                                Ok(effect) => Ok(effect),
+                                Err(error) => {
+                                    self.observed_children.records.remove(&key);
+                                    Err(error)
+                                }
+                            };
                         }
                     }
                     ProviderEvent::Thread { thread_id, .. }
                     | ProviderEvent::Turn { thread_id, .. }
                     | ProviderEvent::Item { thread_id, .. } => {
-                        let Some(record) =
-                            self.observed_children.child(&source.binding_id, thread_id)
+                        let Some(key) = self
+                            .observed_children
+                            .child_key(&source.binding_id, thread_id)
                         else {
                             return Ok(AppliedProviderEvent::None);
                         };
-                        record.clone()
+                        let Some(record) = self.observed_children.records.get(&key) else {
+                            return Ok(AppliedProviderEvent::None);
+                        };
+                        (key, Some(ObservedSnapshot::of(record)))
                     }
                 };
-                let change = match agent.observe(source, scope, event, now_ms) {
+                let Some(record) = self.observed_children.records.get_mut(&key) else {
+                    return Ok(AppliedProviderEvent::None);
+                };
+                let change = match record.observe(source, scope, event, now_ms) {
                     Ok(Some(change)) => change,
                     Ok(None) => return Ok(AppliedProviderEvent::None),
                     Err(_) => {
-                        // Only the staged child changed. Keep the last committed snapshot intact.
-                        return Ok(AppliedProviderEvent::Update(SessionUpdate::Diagnostic {
-                            diagnostic: super::publication::DiagnosticView {
-                                kind: forge_provider_api::ProviderFailureKind::Protocol,
-                                severity: super::publication::DiagnosticSeverity::Warning,
-                                message: forge_provider_api::SanitizedMessage::new(
-                                    "A child event did not match its registered turn. Its timeline may be incomplete.",
-                                ).expect("child diagnostic is nonempty"),
-                                scope: scope.clone(),
-                                native_scope: forge_provider_api::WarningScope::Agent {
-                                    agent_id: agent.key().agent_id().clone(),
-                                },
-                            },
-                        }));
+                        // Validation failed before mutating the record. Keep the prior state intact.
+                        return Ok(child_mismatch_diagnostic(scope, key.agent_id()));
                     }
                 };
-                let durable = matches!(
-                    event.as_ref(),
-                    ProviderEvent::Agent { .. }
-                        | ProviderEvent::Turn {
-                            event: TurnEvent::Started(_) | TurnEvent::Completed(_),
-                            ..
-                        }
-                        | ProviderEvent::Item {
-                            event: forge_provider_api::ItemEvent::Started(_)
-                                | forge_provider_api::ItemEvent::Completed(_),
-                            ..
-                        }
-                ) || matches!(change, crate::exchange::ExchangeChange::Usage(_))
-                    && crate::storage::history_observed::turn_id(event.as_ref())
-                        .and_then(|turn| agent.observed_turn(turn))
-                        .is_some_and(|turn| turn.is_finished());
+                let durable = is_durable_child_event(event.as_ref(), &change, record);
                 self.publish_observed_child(
-                    agent,
+                    &key,
+                    previous,
                     durable,
                     Some(change),
                     Some(event.as_ref()),
@@ -252,20 +322,24 @@ impl HarnessBroker {
                     proof.turn() == invocation,
                     "native host event changed invocation"
                 );
-                let Some(mut record) = self
+                let Some(key) = self
                     .observed_children
-                    .child(proof.binding_id(), &scope.owner().thread_id())
-                    .cloned()
+                    .child_key(proof.binding_id(), &scope.owner().thread_id())
                 else {
                     return Ok(AppliedProviderEvent::Update(update));
                 };
+                let Some(record) = self.observed_children.records.get_mut(&key) else {
+                    return Ok(AppliedProviderEvent::Update(update));
+                };
+                let previous = Some(ObservedSnapshot::of(record));
                 if !record.observe_host(scope, event, now_ms)? {
                     return Ok(AppliedProviderEvent::Update(update));
                 }
                 Ok(AppliedProviderEvent::Effects(vec![
                     AppliedProviderEvent::Update(update),
                     self.publish_observed_child(
-                        record,
+                        &key,
+                        previous,
                         true,
                         None,
                         None,
@@ -276,7 +350,7 @@ impl HarnessBroker {
         }
     }
 
-    /// Acknowledge a native child's physical edit only after its history is durable.
+    /// Record a native child's host file edit in memory for display.
     pub(super) fn apply_observed_file_change(
         &mut self,
         binding: &BindingId,
@@ -287,14 +361,19 @@ impl HarnessBroker {
             scope == &change.scope && scope.owner().session_id().as_str() == self.session.id,
             "native file effect crosses session ownership"
         );
-        let mut agent = self
+        let key = self
             .observed_children
-            .child(binding, &scope.owner().thread_id())
-            .context("native file effect has no child owner")?
-            .clone();
-        agent.observe_change(change)?;
+            .child_key(binding, &scope.owner().thread_id())
+            .context("native file effect has no child owner")?;
+        let record = self
+            .observed_children
+            .records
+            .get_mut(&key)
+            .context("native file effect has no child owner")?;
+        let previous = Some(ObservedSnapshot::of(record));
+        record.observe_change(change)?;
         let applied =
-            self.publish_observed_child(agent, true, None, None, Some(scope.turn_id()?))?;
+            self.publish_observed_child(&key, previous, false, None, None, Some(scope.turn_id()?))?;
         self.observe_host_edit(change);
         change.recorded()?;
         Ok(applied)
@@ -324,189 +403,235 @@ impl HarnessBroker {
             .collect()
     }
 
-    /// Commit display facts before publishing them to the live timeline.
+    /// Publish an updated in-place child record to live presentation without mid-exchange SQLite I/O.
+    ///
+    /// Observed child rows are persisted once in the parent exchange's batched settlement transaction.
+    /// Late events arriving after the parent exchange settles are dropped cleanly.
     fn publish_observed_child(
         &mut self,
-        agent: ObservedAgent,
-        durable: bool,
+        key: &ObservedAgentKey,
+        previous: Option<ObservedSnapshot>,
+        _durable: bool,
         change: Option<crate::exchange::ExchangeChange>,
         event: Option<&ProviderEvent>,
-        effect: Option<forge_provider_api::TurnId>,
+        _effect: Option<forge_provider_api::TurnId>,
     ) -> Result<AppliedProviderEvent> {
-        let key = agent.key().clone();
+        let agent = self
+            .observed_children
+            .records
+            .get(key)
+            .context("observed native child record missing")?;
         if let Some(thread) = agent.thread_id() {
             let address = (key.binding_id().clone(), thread.clone());
             ensure!(
                 self.observed_children
                     .threads
                     .get(&address)
-                    .is_none_or(|owner| owner == &key),
+                    .is_none_or(|owner| owner == key),
                 "native child thread is already bound"
             );
         }
-        let mut changed_summary = false;
-        if durable {
-            let scope = agent.parent_scope();
-            let parent = agent
-                .parent_agent_id()
-                .map(|id| ObservedAgentKey::new(key.binding_id().clone(), id.clone()))
-                .filter(|candidate| self.observed_children.origins.contains_key(candidate));
-            let origin = match parent.as_ref() {
-                Some(parent) => self.observed_children.origins[parent],
-                None => forge_harness_storage::identity::row_id(scope.turn_id.as_str())?,
-            };
-            let turn = effect
-                .as_ref()
-                .or_else(|| event.and_then(crate::storage::history_observed::turn_id));
-            let address = turn.map(|id| (key.clone(), id.clone()));
-            let local = address
-                .as_ref()
-                .and_then(|id| self.observed_children.turns.get(id))
-                .copied();
-            let summary = crate::agent::summary::ChildSummary::observed(&agent);
-            changed_summary = self
-                .observed_children
-                .summaries
-                .get(scope.exchange_id.as_str())
-                .and_then(|rows| rows.get(&key))
-                != Some(&summary);
-            let late = (changed_summary
-                || change.as_ref().is_some_and(|change| {
-                    !matches!(change, crate::exchange::ExchangeChange::Unchanged)
-                }))
-                && {
-                    let presentation = self.presentation.lock().map_err(|_| {
-                        crate::HarnessError::Poisoned("session presentation lock poisoned")
-                    })?;
-                    presentation
-                        .resident_exchange(scope.exchange_id.as_str())
-                        .is_none_or(|parent| parent.is_finished())
-                };
-            let saved = self.store.save_observed_child(
-                crate::storage::history_observed::ChildObservation {
-                    agent: &agent,
-                    event,
-                    change: change.as_ref(),
-                    native: turn,
-                    parent: parent
-                        .as_ref()
-                        .map(ObservedAgentKey::history_key)
-                        .as_deref(),
-                    origin,
-                    local_turn: local,
-                    summary: &summary,
-                    late,
-                },
-            )?;
-            if let (Some(address), Some(saved)) = (address, saved) {
-                self.observed_children.turns.insert(address, saved);
-            }
-            self.observed_children.origins.insert(key.clone(), origin);
+        let scope_exchange_id = agent.parent_scope().exchange_id.as_str().to_owned();
+        let parent_settled = {
+            let presentation = self
+                .presentation
+                .lock()
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+            presentation
+                .resident_exchange(&scope_exchange_id)
+                .is_none_or(|parent| parent.is_finished())
+        };
+        if parent_settled && event.is_some() {
+            tracing::debug!(
+                session_id = %self.session.id,
+                exchange_id = %scope_exchange_id,
+                agent_id = %key.agent_id().as_str(),
+                "dropping post-settlement observed child event"
+            );
+            return Ok(AppliedProviderEvent::None);
+        }
+        let summary = crate::agent::summary::ChildSummary::observed(agent);
+        let changed_summary = self
+            .observed_children
+            .summaries
+            .get(&scope_exchange_id)
+            .and_then(|rows| rows.get(key))
+            != Some(&summary);
+        let parent = agent
+            .parent_agent_id()
+            .map(|id| ObservedAgentKey::new(key.binding_id().clone(), id.clone()))
+            .filter(|candidate| self.observed_children.origins.contains_key(candidate));
+        let origin = match parent.as_ref() {
+            Some(parent) => self.observed_children.origins[parent],
+            None => forge_harness_storage::identity::row_id(
+                agent.parent_scope().turn_id.as_str(),
+            )?,
+        };
+        self.observed_children.origins.insert(key.clone(), origin);
+        if changed_summary {
             self.observed_children
                 .summaries
-                .entry(scope.exchange_id.as_str().to_owned())
+                .entry(scope_exchange_id.clone())
                 .or_default()
                 .insert(key.clone(), summary);
         }
-        if let Some(change) = change.as_ref()
-            && let crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Lifecycle(edit)) =
+        let file_change_edit = change.as_ref().is_some_and(|change| {
+            let crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Lifecycle(edit)) =
                 change
-            && let Some(exchange) = agent
-                .exchanges()
-                .iter()
-                .find(|exchange| exchange.has_turn(&edit.call.turn))
-        {
-            self.observe_edit(exchange, change);
-        }
+            else {
+                return false;
+            };
+            agent.exchanges().iter().any(|exchange| {
+                exchange.has_turn(&edit.call.turn)
+                    && exchange
+                        .tool_history_record(&edit.call)
+                        .is_some_and(|(_, tool, _)| tool.kind == "file_change")
+            })
+        });
         if let Some(thread) = agent.thread_id() {
             self.observed_children
                 .threads
                 .insert((key.binding_id().clone(), thread.clone()), key.clone());
         }
-        let parent_id = agent.parent_scope().exchange_id.as_str();
-        // Stream through the same addressed deltas used by the root timeline. A newly
-        // admitted turn or a structural lifecycle change still needs an entry publication.
-        let delta = if !changed_summary {
-            use crate::exchange::ExchangeChange;
-            match (
-                change,
-                event.and_then(crate::storage::history_observed::turn_id),
-            ) {
-                (Some(ExchangeChange::Unchanged), _)
-                    if self
-                        .observed_children
-                        .records
-                        .get(&key)
-                        .is_some_and(|previous| previous.thread_id() == agent.thread_id()) =>
-                {
-                    let presentation = self.presentation.lock().map_err(|_| {
-                        crate::HarnessError::Poisoned("session presentation lock poisoned")
-                    })?;
-                    Some(crate::timeline::stream::TimelinePatch {
-                        session_id: self.session.id.clone(),
-                        base_revision: presentation.revision(),
-                        revision: presentation.revision(),
-                        operation: Vec::new(),
-                    })
-                }
-                (
-                    Some(
-                        change @ (ExchangeChange::Message(_)
-                        | ExchangeChange::Tool(_)
-                        | ExchangeChange::Usage(_)
-                        | ExchangeChange::Metadata(_)),
-                    ),
-                    Some(turn),
-                ) => {
-                    if let Some(source) = agent.observed_turn(turn) {
-                        super::publication::project_change(
-                            self,
-                            source,
-                            change,
-                            super::publication::ProjectionTarget::Child,
-                        )?
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
+        let changed = previous.as_ref().is_none_or(|previous| {
+            previous.state != agent.state()
+                || previous.availability != agent.availability()
+                || previous.label != agent.label()
+        });
+        let thread_unchanged = previous
+            .as_ref()
+            .is_some_and(|previous| previous.thread_id.as_ref() == agent.thread_id());
+        if file_change_edit
+            && let Some(change) = change.as_ref()
+            && let Some(record) = self.observed_children.records.remove(key)
+        {
+            if let crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Lifecycle(
+                edit,
+            )) = change
+                && let Some(exchange) = record
+                    .exchanges()
+                    .iter()
+                    .find(|exchange| exchange.has_turn(&edit.call.turn))
+            {
+                self.observe_edit(exchange, change);
             }
-        } else {
-            None
+            self.observed_children.records.insert(key.clone(), record);
+        }
+        if !changed
+            && !changed_summary
+            && thread_unchanged
+            && matches!(change, Some(crate::exchange::ExchangeChange::Unchanged))
+        {
+            return Ok(AppliedProviderEvent::None);
+        }
+        let agent = self
+            .observed_children
+            .records
+            .get(key)
+            .context("observed native child record missing")?;
+        let turn_change = match (
+            change,
+            event.and_then(crate::storage::history_observed::turn_id),
+        ) {
+            (Some(change), Some(turn)) => Some((turn.clone(), change)),
+            _ => None,
         };
-        let patch = if let Some(patch) = delta {
-            patch
-        } else {
+        let patch = {
             let mut presentation = self
                 .presentation
                 .lock()
                 .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-            if durable && presentation.resident_exchange(parent_id).is_none() {
-                drop(presentation);
-                self.refresh_indexed_exchange(parent_id)?
-            } else {
-                presentation.publish_observed_child(&agent)?
-            }
+            presentation.publish_observed_child(agent, turn_change)?
         };
-        let changed = self
-            .observed_children
-            .records
-            .get(&key)
-            .is_none_or(|previous| {
-                previous.state() != agent.state()
-                    || previous.availability() != agent.availability()
-                    || previous.label() != agent.label()
-            });
-        self.observed_children.records.insert(key, agent);
+        let mut effects = Vec::new();
         if changed {
             let snapshot = self.observer.agent_snapshot(self)?;
-            return Ok(AppliedProviderEvent::Effects(vec![
-                AppliedProviderEvent::Update(SessionUpdate::Agent { snapshot }),
-                AppliedProviderEvent::Timeline(patch),
-            ]));
+            effects.push(AppliedProviderEvent::Update(SessionUpdate::Agent {
+                snapshot,
+            }));
         }
-        Ok(AppliedProviderEvent::Timeline(patch))
+        if !patch.is_empty() {
+            effects.push(AppliedProviderEvent::Timeline(patch));
+        }
+        Ok(match effects.len() {
+            0 => AppliedProviderEvent::None,
+            1 => effects.pop().expect("single effect"),
+            _ => AppliedProviderEvent::Effects(effects),
+        })
     }
+}
+
+struct ObservedSnapshot {
+    thread_id: Option<ThreadId>,
+    state: crate::agent::ObservedAgentState,
+    availability: crate::agent::ObservedAgentAvailability,
+    label: String,
+}
+
+impl ObservedSnapshot {
+    fn of(agent: &ObservedAgent) -> Self {
+        Self {
+            thread_id: agent.thread_id().cloned(),
+            state: agent.state(),
+            availability: agent.availability(),
+            label: agent.label().to_owned(),
+        }
+    }
+}
+
+fn agent_event_thread_id(event: &forge_provider_api::agent::AgentEvent) -> Option<&ThreadId> {
+    use forge_provider_api::agent::{AgentEvent, AgentLifecycleEvent};
+    match event {
+        AgentEvent::ConversationResolved { thread_id } => Some(thread_id),
+        AgentEvent::Lifecycle { event } => match event {
+            AgentLifecycleEvent::Started { agent, .. }
+            | AgentLifecycleEvent::Updated { agent, .. }
+            | AgentLifecycleEvent::Finished { agent, .. } => agent.thread_id.as_ref(),
+        },
+    }
+}
+
+fn is_durable_child_event(
+    event: &ProviderEvent,
+    change: &crate::exchange::ExchangeChange,
+    agent: &ObservedAgent,
+) -> bool {
+    matches!(
+        event,
+        ProviderEvent::Agent { .. }
+            | ProviderEvent::Turn {
+                event: TurnEvent::Started(_) | TurnEvent::Completed(_),
+                ..
+            }
+            | ProviderEvent::Item {
+                event: forge_provider_api::ItemEvent::Started(_)
+                    | forge_provider_api::ItemEvent::Completed(_),
+                ..
+            }
+    ) || matches!(change, crate::exchange::ExchangeChange::Usage(_))
+        && crate::storage::history_observed::turn_id(event)
+            .and_then(|turn| agent.observed_turn(turn))
+            .is_some_and(|turn| turn.is_finished())
+}
+
+fn child_mismatch_diagnostic(
+    scope: &crate::provider::EventScope,
+    agent_id: &forge_provider_api::agent::AgentId,
+) -> AppliedProviderEvent {
+    AppliedProviderEvent::Update(SessionUpdate::Diagnostic {
+        diagnostic: super::publication::DiagnosticView {
+            kind: forge_provider_api::ProviderFailureKind::Protocol,
+            severity: super::publication::DiagnosticSeverity::Warning,
+            message: forge_provider_api::SanitizedMessage::new(
+                "A child event did not match its registered turn. Its timeline may be incomplete.",
+            )
+            .expect("child diagnostic is nonempty"),
+            scope: scope.clone(),
+            native_scope: forge_provider_api::WarningScope::Agent {
+                agent_id: agent_id.clone(),
+            },
+        },
+    })
 }
 
 /// Recognize lifecycle events addressed to the parent as well as child-scoped calls.

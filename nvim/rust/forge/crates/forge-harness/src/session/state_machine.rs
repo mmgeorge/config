@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -239,24 +241,103 @@ pub enum SessionPhase {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-/// Retains file comparison evidence independently of the model's reasoning summary.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Retains compact comparison counts for notifications and shared evidence for local projection.
 pub struct ExecutionStatus {
     /// Execution identity used to preserve detail folds across progress updates.
     pub id: String,
-    /// Latest comparison of the accepted design and workspace files.
-    pub progress: SemanticProgress,
+    /// Monotonic comparison revision carried from the execution record.
+    #[serde(default)]
+    pub comparison_revision: u64,
+    /// Whether the latest comparison recorded matched, mismatched, or unverified evidence.
+    #[serde(default)]
+    pub has_comparison: bool,
+    /// Distinct files with missing, different, or unverified comparison findings.
+    #[serde(default)]
+    pub attention_file_count: usize,
+    /// Shared comparison detail for local transcript projection; omitted from wire notifications.
+    #[serde(skip)]
+    pub progress: Option<Arc<SemanticProgress>>,
 }
 
+impl PartialEq for ExecutionStatus {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.comparison_revision == other.comparison_revision
+            && self.has_comparison == other.has_comparison
+            && self.attention_file_count == other.attention_file_count
+            && match (&self.progress, &other.progress) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right) || left == right,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ExecutionStatus {}
+
 impl ExecutionStatus {
+    /// Build a slim execution status from a comparison snapshot.
+    pub fn new(id: String, comparison_revision: u64, progress: SemanticProgress) -> Self {
+        let has_comparison = progress_has_comparison(&progress);
+        let attention_file_count = if has_comparison {
+            attention_file_count(&progress)
+        } else {
+            0
+        };
+        Self {
+            id,
+            comparison_revision,
+            has_comparison,
+            attention_file_count,
+            progress: has_comparison.then(|| Arc::new(progress)),
+        }
+    }
+
+    /// Build a slim execution status from an execution record.
+    pub fn from_record(record: &PlanExecutionRecord) -> Self {
+        let has_comparison = progress_has_comparison(&record.progress);
+        let attention_file_count = if has_comparison {
+            attention_file_count(&record.progress)
+        } else {
+            0
+        };
+        Self {
+            id: record.id.clone(),
+            comparison_revision: record.observed_document_version,
+            has_comparison,
+            attention_file_count,
+            progress: has_comparison.then(|| Arc::new(record.progress.clone())),
+        }
+    }
+
     /// Reports recorded comparison evidence without treating an empty result as running work.
     pub(crate) fn has_comparison(&self) -> bool {
-        !self.progress.matched.is_empty()
-            || !self.progress.missing.is_empty()
-            || !self.progress.different.is_empty()
-            || !self.progress.unverified.is_empty()
-            || !self.progress.declaration_changes.is_empty()
+        self.has_comparison
     }
+}
+
+fn progress_has_comparison(progress: &SemanticProgress) -> bool {
+    !progress.matched.is_empty()
+        || !progress.missing.is_empty()
+        || !progress.different.is_empty()
+        || !progress.unverified.is_empty()
+        || !progress.declaration_changes.is_empty()
+}
+
+fn attention_file_count(progress: &SemanticProgress) -> usize {
+    progress
+        .missing
+        .iter()
+        .chain(&progress.different)
+        .chain(&progress.unverified)
+        .map(|finding| {
+            finding
+                .split_once(": ")
+                .map_or(finding.as_str(), |(path, _)| path)
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 #[derive(Clone, Debug)]
@@ -288,10 +369,7 @@ impl SessionPhase {
     /// Project execution progress only when the phase displays it.
     pub(crate) fn apply_execution(&mut self, record: &PlanExecutionRecord) {
         if let Self::Working { execution, .. } = self {
-            *execution = Some(Box::new(ExecutionStatus {
-                id: record.id.clone(),
-                progress: record.progress.clone(),
-            }));
+            *execution = Some(Box::new(ExecutionStatus::from_record(record)));
             return;
         }
         if matches!(self, Self::Idle) && record.state == crate::plan::PlanExecutionState::Paused {
@@ -558,5 +636,86 @@ impl SessionPhase {
                     ..
                 }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_status_skips_progress_on_wire_and_shares_arc_on_clone() {
+        let progress = SemanticProgress {
+            matched: vec!["src/alpha.rs".into()],
+            missing: vec!["src/beta.rs: missing entry".into()],
+            different: vec![
+                "src/beta.rs: signature differs".into(),
+                "src/gamma.rs: body differs".into(),
+            ],
+            unverified: vec!["src/delta.rs: parse error".into()],
+            ..Default::default()
+        };
+        let status = ExecutionStatus::new("exec-1".into(), 4, progress);
+        assert!(status.has_comparison());
+        assert_eq!(status.comparison_revision, 4);
+        assert_eq!(status.attention_file_count, 3);
+
+        let cloned = status.clone();
+        assert_eq!(status, cloned);
+        assert!(Arc::ptr_eq(
+            status.progress.as_ref().unwrap(),
+            cloned.progress.as_ref().unwrap()
+        ));
+
+        let phase = SessionPhase::Working {
+            duration_ms: 1_000,
+            started_at_ms: Some(0),
+            activity: WorkflowActivity::Implementing,
+            reasoning_summary: None,
+            running_tool: None,
+            execution: Some(Box::new(status)),
+        };
+        let encoded = serde_json::to_string(&phase).expect("serialize working phase");
+        assert!(!encoded.contains("src/beta.rs"));
+        assert!(!encoded.contains("progress"));
+        assert!(encoded.contains("\"attention_file_count\":3"));
+        assert!(encoded.contains("\"comparison_revision\":4"));
+        assert!(encoded.contains("\"has_comparison\":true"));
+
+        let decoded: SessionPhase =
+            serde_json::from_str(&encoded).expect("deserialize working phase");
+        let SessionPhase::Working {
+            execution: Some(decoded_exec),
+            ..
+        } = decoded
+        else {
+            panic!("expected working phase with execution");
+        };
+        assert_eq!(decoded_exec.id, "exec-1");
+        assert_eq!(decoded_exec.comparison_revision, 4);
+        assert!(decoded_exec.has_comparison);
+        assert_eq!(decoded_exec.attention_file_count, 3);
+        assert!(decoded_exec.progress.is_none());
+    }
+
+    #[test]
+    fn execution_status_equality_detects_progress_content_changes() {
+        let first = ExecutionStatus::new(
+            "exec-1".into(),
+            1,
+            SemanticProgress {
+                different: vec!["src/alpha.rs: mismatch A".into()],
+                ..Default::default()
+            },
+        );
+        let second = ExecutionStatus::new(
+            "exec-1".into(),
+            1,
+            SemanticProgress {
+                different: vec!["src/alpha.rs: mismatch B".into()],
+                ..Default::default()
+            },
+        );
+        assert_ne!(first, second);
     }
 }

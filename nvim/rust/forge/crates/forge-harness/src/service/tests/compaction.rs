@@ -81,7 +81,7 @@ fn assert_periodic_compaction_heading(exchange: crate::exchange::Exchange) -> Re
             id: exchange.id.clone(),
             created_at_ms: exchange.created_at_ms,
             exchange: exchange.into(),
-            agent_by_id: Default::default(),
+            agent_summaries: Default::default(),
         },
         crate::timeline::TimelineEntry::Status {
             id: "session:status".into(),
@@ -101,40 +101,34 @@ fn assert_periodic_compaction_heading(exchange: crate::exchange::Exchange) -> Re
         forge_buffer::identity::ViewId("compaction-view".into()),
         forge_buffer::width::WidthProfile::default(),
     )?;
-    let mut replica = opened.transcript;
-    let mut samples = Vec::new();
+    let replica = opened.transcript;
+    let heading_block = replica
+        .block
+        .iter()
+        .find(|block| block.id.0 == heading_id)
+        .context("the exchange has no heading")?;
+    let heading = heading_block.text.wire_rows()[0];
+    assert_eq!(
+        heading.split(" │ ").next().unwrap_or_default(),
+        "● Compacting"
+    );
+    assert_eq!(heading_block.metadata.clocks.len(), 1);
+    assert_eq!(heading_block.metadata.clocks[0].started_at_ms, Some(1_000));
+    assert_eq!(heading_block.metadata.clocks[0].prefix, " ");
+    let status_block = &opened.status.block[0];
+    assert_eq!(status_block.text.wire_rows()[0], "Compacting");
+    assert_eq!(status_block.metadata.clocks.len(), 1);
+    assert_eq!(status_block.metadata.clocks[0].started_at_ms, Some(1_000));
+    assert_eq!(status_block.metadata.clocks[0].prefix, " · ");
+    assert_eq!(opened.activity_due_in_ms, None);
     for now_ms in [2_000, 3_000, 6_500] {
         clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
         let synced = presentation.sync(&document, replica.revision)?;
-        if let Some(snapshot) = synced.snapshot {
-            replica = snapshot;
-        }
-        for patch in &synced.patch {
-            replica = forge_buffer::patch::apply_snapshot_reference(&replica, patch)?;
-        }
-        let heading = replica
-            .block
-            .iter()
-            .find(|block| block.id.0 == heading_id)
-            .and_then(|block| block.text.wire_rows().first().map(|row| (*row).to_owned()))
-            .context("the exchange has no heading")?;
-        let status = synced.status.block[0].text.wire_rows()[0].to_owned();
-        samples.push((heading, status, synced.activity_due_in_ms.is_some()));
+        assert!(synced.snapshot.is_none());
+        assert!(synced.patch.is_empty());
+        assert!(synced.status.is_none());
+        assert_eq!(synced.activity_due_in_ms, None);
     }
-    assert_eq!(
-        samples
-            .iter()
-            .map(|(heading, _, _)| heading.split(" │ ").next().unwrap_or_default())
-            .collect::<Vec<_>>(),
-        ["● Compacting 1s", "● Compacting 2s", "● Compacting 5s"],
-        "{samples:#?}"
-    );
-    assert!(
-        samples
-            .iter()
-            .all(|(_, status, due)| status.contains("Compacting") && *due),
-        "{samples:#?}"
-    );
     Ok(())
 }
 

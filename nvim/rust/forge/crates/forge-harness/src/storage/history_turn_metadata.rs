@@ -10,12 +10,7 @@ use super::SqliteStore;
 pub(crate) enum SettledTurnMetadata {
     Unresolved,
     Duplicate,
-    Retracted,
-    Committed {
-        exchange_id: String,
-        turn_id: String,
-        edit: Box<TurnMetadataEdit>,
-    },
+    Committed { edit: Box<TurnMetadataEdit> },
 }
 
 impl SqliteStore {
@@ -43,35 +38,6 @@ impl SqliteStore {
             return Err(failure.into());
         }
         self.save_event_settled_turn_metadata(session_id, address, event, now_ms)
-    }
-
-    /// Confirm the latest root turn by durable identity without loading its exchange.
-    pub(crate) fn latest_root_turn_is(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-        turn_id: &str,
-    ) -> Result<bool> {
-        Ok(self
-            .latest_exchange_frontier(session_id)?
-            .is_some_and(|frontier| {
-                frontier.id == exchange_id
-                    && frontier.turn_count > 0
-                    && (frontier
-                        .last_turn
-                        .is_some_and(|address| address.scope.turn_id.as_str() == turn_id)
-                        || format!("{}:turn:{}", frontier.id, frontier.turn_count) == turn_id)
-            }))
-    }
-
-    /// Validate a native start replay under its original scope. An unknown address still needs admission.
-    pub(crate) fn native_start_replay(
-        &self,
-        session_id: &str,
-        address: &TurnAddress,
-        started_at_ms: i64,
-    ) -> Result<bool> {
-        self.event_native_start_replay(session_id, address, started_at_ms)
     }
 
     /// Validate a native completion replay without opening a settled exchange's body.
@@ -198,7 +164,7 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER fail_turn_notice")?;
-        let SettledTurnMetadata::Committed { edit, .. } =
+        let SettledTurnMetadata::Committed { edit } =
             store.save_settled_turn_metadata(&exchange.session_id, &address, &diagnostic, 21)?
         else {
             crate::error::bail!("diagnostic did not reach its settled owner");

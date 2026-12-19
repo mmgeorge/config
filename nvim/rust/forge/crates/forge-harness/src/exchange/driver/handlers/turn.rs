@@ -290,21 +290,33 @@ impl ExchangeDriver {
                 {
                     finalization.push(error.context("release stopped host settlement"));
                 }
-                if stop.is_some() && broker.lock().await.stopped_close_pending() {
-                    let checkpoint = broker.lock().await.prepare_stopped_checkpoint();
-                    let captured = match checkpoint {
-                        Ok(Some(job)) => Some(job.run().await),
-                        Ok(None) => None,
-                        Err(error) => Some(Err(error)),
-                    };
-                    let result = broker.lock().await.finish_stopped_close(captured);
-                    if let Err(error) = result.and_then(|events| {
-                        services
-                            .publications
-                            .publish_batch(events)
-                            .map_err(Into::into)
-                    }) {
-                        finalization.push(error.context("finish stopped exchange"));
+                if stop.is_some() {
+                    if broker.lock().await.stopped_close_pending() {
+                        let checkpoint = broker.lock().await.prepare_stopped_checkpoint();
+                        let captured = match checkpoint {
+                            Ok(Some(job)) => Some(job.run().await),
+                            Ok(None) => None,
+                            Err(error) => Some(Err(error)),
+                        };
+                        let result = broker.lock().await.finish_stopped_close(
+                            captured,
+                            runtime.as_mut().map(|runtime| &mut runtime.transaction),
+                        );
+                        if let Err(error) = result.and_then(|events| {
+                            services
+                                .publications
+                                .publish_batch(events)
+                                .map_err(Into::into)
+                        }) {
+                            finalization.push(error.context("finish stopped exchange"));
+                        }
+                    } else if let Some(runtime) = runtime.as_mut()
+                        && let Err(error) = broker
+                            .lock()
+                            .await
+                            .record_stopped_native_checkpoint(&mut runtime.transaction)
+                    {
+                        finalization.push(error.context("record stopped native checkpoint"));
                     }
                 }
                 publish_updates(
@@ -352,22 +364,6 @@ impl ExchangeDriver {
                             crate::HarnessError::from(error)
                                 .context("publish stopped cleanup result"),
                         );
-                    }
-                }
-                if stop.is_some()
-                    && let Some(runtime) = &mut runtime
-                {
-                    let recovered = broker
-                        .lock()
-                        .await
-                        .observe_stopped_steers(&mut runtime.transaction);
-                    if let Err(error) = recovered.and_then(|events| {
-                        services
-                            .publications
-                            .publish_batch(events)
-                            .map_err(Into::into)
-                    }) {
-                        finalization.push(error.context("recover stopped steering"));
                     }
                 }
                 let mut error = match cleanup {

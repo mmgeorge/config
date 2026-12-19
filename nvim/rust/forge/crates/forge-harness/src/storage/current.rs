@@ -15,52 +15,7 @@ pub(super) struct CurrentExchangeCache {
     state: Arc<CurrentExchangeState>,
 }
 
-pub(crate) struct ExchangeFrontier {
-    pub(crate) id: String,
-    pub(crate) turn_count: usize,
-    pub(crate) last_turn: Option<crate::provider::TurnAddress>,
-}
-
 impl SqliteStore {
-    /// Read the latest root exchange and its turn boundary without opening its content.
-    pub(crate) fn latest_exchange_frontier(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<ExchangeFrontier>> {
-        let record = admission::latest_exchange_frontier(&self.connection, session_id)?;
-        record
-            .map(
-                |admission::ExchangeFrontier {
-                     id,
-                     turn_count,
-                     last_turn,
-                 }| {
-                    let last_turn = last_turn
-                        .map(|turn_id| {
-                            let turn_id = forge_provider_api::TurnId::new(turn_id)?;
-                            let thread_id =
-                                crate::provider::ThreadOwner::root(session_id).thread_id();
-                            Ok::<_, crate::HarnessError>(crate::provider::TurnAddress {
-                                scope: forge_provider_api::InvocationScope {
-                                    thread_id: thread_id.clone(),
-                                    exchange_id: id.as_str().into(),
-                                    turn_id: turn_id.clone(),
-                                },
-                                thread_id,
-                                turn_id,
-                            })
-                        })
-                        .transpose()?;
-                    Ok(ExchangeFrontier {
-                        id,
-                        turn_count: usize::try_from(turn_count)?,
-                        last_turn,
-                    })
-                },
-            )
-            .transpose()
-    }
-
     /// Reuses current admission state until this connection or another writer changes storage.
     /// Refreshes only admission fields and pending-question identity on one read snapshot.
     /// Failed refreshes retain the previous cache but return the storage error to the caller.

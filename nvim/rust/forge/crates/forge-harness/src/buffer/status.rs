@@ -1,6 +1,7 @@
 use crate::error::{Result, ensure};
 use forge_buffer::block::{
-    BufferBlock, Decoration, StatusHint, StatusPresentation, TargetRange, TextPosition, TextRange,
+    BufferBlock, Decoration, LiveClock, StatusHint, StatusPresentation, TargetRange, TextPosition,
+    TextRange,
 };
 use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, TargetId};
@@ -45,23 +46,12 @@ impl StatusProjection {
             rendered: Box::new(view.render(width, now_ms)?),
         })
     }
-
-    /// Record when a running label of a status entry next shows a new value.
-    pub fn label_due(
-        entry: &crate::timeline::TimelineEntry,
-        now_ms: i64,
-        due: &mut super::duration::LabelDue,
-    ) {
-        if let Some(view) = StatusView::from_entry(entry) {
-            view.label_due(now_ms, due);
-        }
-    }
 }
 
 pub(super) const STAGING_BLOCK: &str = "harness:staging";
 
 /// Independent status sections in visual order.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct StatusSlots {
     staging: Option<BufferBlock>,
     todos: Option<BufferBlock>,
@@ -91,6 +81,10 @@ impl StatusDocument {
 
     pub fn snapshot(&self) -> BufferSnapshot {
         self.document.snapshot()
+    }
+
+    pub fn revision(&self) -> DocumentRevision {
+        self.document.revision()
     }
 
     pub fn id(&self) -> &DocumentId {
@@ -178,6 +172,9 @@ impl StatusDocument {
 
     /// Commit occupied slots in order with one gap between neighboring blocks.
     fn compose(&mut self, slots: StatusSlots) -> Result<()> {
+        if self.slots == slots {
+            return Ok(());
+        }
         let mut blocks = Vec::new();
         let mut previous = None;
         for (name, block) in [
@@ -288,19 +285,37 @@ impl<'source> StatusView<'source> {
                 action: None,
             });
         }
+        let live_clocks = inline_tools.is_none();
         let standalone_checks = checks.filter(|_| idle);
         // An idle root with only running children has no phase of its own to report, so the
         // agents heading takes the primary row, as the check heading does for idle checks.
         let delegating = idle && checks.is_none();
-        let mut text = if let Some(checks) = standalone_checks {
+        let (mut text, primary_clock) = if let Some(checks) = standalone_checks {
             match checks.first_running() {
-                Some(run) => format!("Working · {}", elapsed_label(run.elapsed_ms(now_ms) / 1000)),
-                None => "Checks queued".into(),
+                Some(run) if live_clocks && run.started_at_ms.is_some() => (
+                    "Working".into(),
+                    Some(LiveClock {
+                        row: 0,
+                        column: "Working".len(),
+                        started_at_ms: run.started_at_ms,
+                        base_elapsed_ms: run.duration_ms,
+                        countdown_to_ms: None,
+                        prefix: " · ".into(),
+                        suffix: String::new(),
+                        width: None,
+                        capture: "ForgeTimelineStatus".into(),
+                    }),
+                ),
+                Some(run) => (
+                    format!("Working · {}", elapsed_label(run.elapsed_ms(now_ms) / 1000)),
+                    None,
+                ),
+                None => ("Checks queued".into(), None),
             }
         } else if delegating {
-            agents_heading(agents)
+            (agents_heading(agents), None)
         } else {
-            primary_text(status, now_ms)
+            primary_text_with_clock(status, now_ms, live_clocks)
         };
         if let Some(tools) = inline_tools
             && matches!(status, SessionPhase::Working { .. })
@@ -327,6 +342,12 @@ impl<'source> StatusView<'source> {
         );
         let mut block =
             TranscriptRenderer::new(width)?.literal(BlockId(id.to_owned()), &text, 0)?;
+        if let Some(mut clock) = primary_clock {
+            let (row, column) = map_wrapped_offset(&block.text.wire_rows(), 0, clock.column);
+            clock.row = row;
+            clock.column = column;
+            block.metadata.clocks.push(clock);
+        }
         block.metadata.status = Some(StatusPresentation {
             row: 0,
             animated: idle || status.animated(),
@@ -355,7 +376,14 @@ impl<'source> StatusView<'source> {
         });
         let action = bind_action(&mut block, id, status);
         if let Some(checks) = checks {
-            append_checks(&mut block, width, checks, agents.is_empty(), now_ms)?;
+            append_checks(
+                &mut block,
+                width,
+                checks,
+                agents.is_empty(),
+                now_ms,
+                live_clocks,
+            )?;
         }
         if !agents.is_empty() {
             // The primary row already names running agents when the root is idle or waiting for
@@ -365,7 +393,7 @@ impl<'source> StatusView<'source> {
             let heading = !delegating
                 && !stopping
                 && (checks.is_some() || !matches!(status, SessionPhase::WaitingForAgent { .. }));
-            append_agents(&mut block, agents, heading, now_ms, width)?;
+            append_agents(&mut block, agents, heading, now_ms, width, live_clocks)?;
         }
         if status_thoughts
             && let SessionPhase::Working {
@@ -382,57 +410,26 @@ impl<'source> StatusView<'source> {
     }
 }
 
-impl StatusView<'_> {
-    /// Record the next change of each running clock that `render` formats.
-    ///
-    /// Each clause names the clock of one label: the primary phase row, the provider retry
-    /// countdown, the standalone check clock and running commands, and each child agent with its tools.
-    fn label_due(&self, now_ms: i64, due: &mut super::duration::LabelDue) {
-        match self.status {
-            SessionPhase::Working {
-                started_at_ms: Some(_),
-                ..
-            }
-            | SessionPhase::RetryingPlanGeneration {
-                started_at_ms: Some(_),
-                ..
-            }
-            | SessionPhase::Compacting { .. } => {
-                due.elapsed(now_ms, self.status.elapsed_ms(now_ms));
-            }
-            SessionPhase::RetryingProvider {
-                retry:
-                    crate::provider::retry::ProviderRetry {
-                        retry_at_ms: Some(deadline),
-                        ..
-                    },
-                ..
-            } => due.countdown(now_ms, *deadline),
-            _ => {}
-        }
-        if let Some(checks) = self.checks {
-            if matches!(self.status, SessionPhase::Idle)
-                && let Some(run) = checks
-                    .first_running()
-                    .filter(|run| run.started_at_ms.is_some())
-            {
-                due.elapsed(now_ms, run.elapsed_ms(now_ms));
-            }
-            for command in checks.commands() {
-                if command.state == CheckState::Running
-                    && let Some(elapsed) = command.elapsed_ms(now_ms)
-                {
-                    due.elapsed(now_ms, elapsed);
-                }
+/// Map a byte offset in unwrapped text onto wrapped physical rows with uniform continuation indent.
+fn map_wrapped_offset(rows: &[&str], continuation_indent: usize, byte_offset: usize) -> (usize, usize) {
+    let mut consumed = 0;
+    for (row_index, row) in rows.iter().enumerate() {
+        let indent = if row_index == 0 {
+            0
+        } else {
+            continuation_indent.min(row.len())
+        };
+        let row_bytes = row.len().saturating_sub(indent);
+        if byte_offset <= consumed + row_bytes {
+            let column = indent + (byte_offset - consumed);
+            if row.is_char_boundary(column) {
+                return (row_index, column);
             }
         }
-        for agent in self.agents {
-            if agent.starting {
-                continue;
-            }
-            due.elapsed(now_ms, agent.elapsed_ms(now_ms));
-        }
+        consumed += row_bytes;
     }
+    let last = rows.len().saturating_sub(1);
+    (last, rows.get(last).map_or(0, |row| row.len()))
 }
 
 /// Status rows and their optional plan-review action.
@@ -458,57 +455,136 @@ fn status_spinner(row: usize, column: usize, marker: &str) -> Decoration {
     }
 }
 
-fn primary_text(status: &SessionPhase, now_ms: i64) -> String {
+fn primary_text_with_clock(
+    status: &SessionPhase,
+    now_ms: i64,
+    live_clocks: bool,
+) -> (String, Option<LiveClock>) {
     match status {
-        SessionPhase::Idle => "Idle".into(),
-        SessionPhase::Paused { waiting: None } => "Paused".into(),
+        SessionPhase::Idle => ("Idle".into(), None),
+        SessionPhase::Paused { waiting: None } => ("Paused".into(), None),
         SessionPhase::Paused {
             waiting: Some(crate::session::state_machine::PausedWait::PlanReview { .. }),
-        } => "Paused · plan review waits · /task resume".into(),
-        SessionPhase::Blocked { reason } => {
-            format!("Blocked · {reason} · /task resume · /task clear")
-        }
+        } => ("Paused · plan review waits · /task resume".into(), None),
+        SessionPhase::Blocked { reason } => (
+            format!("Blocked · {reason} · /task resume · /task clear"),
+            None,
+        ),
         // The reader is not shown the interval a collection takes: a cancelled turn reads as
         // stopped at once, and a turn stopped to run again keeps reading as work.
         SessionPhase::Stopping {
             collection,
             cancelled,
-        } => match collection.overdue_label() {
-            Some(overdue) => overdue.into(),
-            None if *cancelled => "Stopped".into(),
-            None => "Working".into(),
-        },
-        SessionPhase::Compacting { .. } => {
-            let elapsed_seconds = status.elapsed_ms(now_ms) / 1_000;
-            format!("Compacting · {}", elapsed_label(elapsed_seconds))
+        } => (
+            match collection.overdue_label() {
+                Some(overdue) => overdue.into(),
+                None if *cancelled => "Stopped".into(),
+                None => "Working".into(),
+            },
+            None,
+        ),
+        SessionPhase::Compacting { started_at_ms, .. } => {
+            if live_clocks {
+                (
+                    "Compacting".into(),
+                    Some(LiveClock {
+                        row: 0,
+                        column: "Compacting".len(),
+                        started_at_ms: Some(*started_at_ms),
+                        base_elapsed_ms: 0,
+                        countdown_to_ms: None,
+                        prefix: " · ".into(),
+                        suffix: String::new(),
+                        width: None,
+                        capture: "ForgeTimelineStatus".into(),
+                    }),
+                )
+            } else {
+                let elapsed_seconds = status.elapsed_ms(now_ms) / 1_000;
+                (
+                    format!("Compacting · {}", elapsed_label(elapsed_seconds)),
+                    None,
+                )
+            }
         }
         SessionPhase::Finalizing { outcome, error, .. } => {
             let label = finalization_label(*outcome);
-            error
-                .as_ref()
-                .map_or_else(|| label.into(), |error| format!("{label} failed · {error}"))
+            (
+                error
+                    .as_ref()
+                    .map_or_else(|| label.into(), |error| format!("{label} failed · {error}")),
+                None,
+            )
         }
         // The hand-off has no clock of its own; its successor publishes the first one.
         SessionPhase::Working {
             activity: WorkflowActivity::HandingOff,
             ..
-        } => WorkflowActivity::HandingOff.active_label().into(),
+        } => (WorkflowActivity::HandingOff.active_label().into(), None),
         SessionPhase::Working {
+            started_at_ms,
+            duration_ms,
             activity,
             execution,
             ..
         } => {
-            let elapsed_seconds = status.elapsed_ms(now_ms) / 1_000;
-            working_status_text(elapsed_seconds, *activity, execution.as_deref())
+            if live_clocks && let Some(started_at_ms) = *started_at_ms {
+                let phase = activity.active_label();
+                let text = working_status_text_live(*activity, execution.as_deref());
+                (
+                    text,
+                    Some(LiveClock {
+                        row: 0,
+                        column: phase.len(),
+                        started_at_ms: Some(started_at_ms),
+                        base_elapsed_ms: *duration_ms,
+                        countdown_to_ms: None,
+                        prefix: " · ".into(),
+                        suffix: String::new(),
+                        width: None,
+                        capture: "ForgeTimelineStatus".into(),
+                    }),
+                )
+            } else {
+                let elapsed_seconds = status.elapsed_ms(now_ms) / 1_000;
+                (
+                    working_status_text(elapsed_seconds, *activity, execution.as_deref()),
+                    None,
+                )
+            }
         }
-        SessionPhase::AwaitingInput { .. } => "Waiting for your answer".into(),
-        SessionPhase::AwaitingApproval { .. } => "Waiting for your approval".into(),
-        SessionPhase::AwaitingPlanReview { revision, .. } => {
-            format!("Waiting for plan review · revision {revision}")
-        }
-        SessionPhase::RetryingPlanGeneration { activity, .. } => {
-            let elapsed = status.elapsed_ms(now_ms) / 1_000;
-            format!("{} · {}", activity.active_label(), elapsed_label(elapsed))
+        SessionPhase::AwaitingInput { .. } => ("Waiting for your answer".into(), None),
+        SessionPhase::AwaitingApproval { .. } => ("Waiting for your approval".into(), None),
+        SessionPhase::AwaitingPlanReview { revision, .. } => (
+            format!("Waiting for plan review · revision {revision}"),
+            None,
+        ),
+        SessionPhase::RetryingPlanGeneration {
+            started_at_ms,
+            duration_ms,
+            activity,
+            ..
+        } => {
+            let phase = activity.active_label();
+            if live_clocks && let Some(started_at_ms) = *started_at_ms {
+                (
+                    phase.into(),
+                    Some(LiveClock {
+                        row: 0,
+                        column: phase.len(),
+                        started_at_ms: Some(started_at_ms),
+                        base_elapsed_ms: *duration_ms,
+                        countdown_to_ms: None,
+                        prefix: " · ".into(),
+                        suffix: String::new(),
+                        width: None,
+                        capture: "ForgeTimelineStatus".into(),
+                    }),
+                )
+            } else {
+                let elapsed = status.elapsed_ms(now_ms) / 1_000;
+                (format!("{phase} · {}", elapsed_label(elapsed)), None)
+            }
         }
         SessionPhase::RetryingProvider { retry, activity } => {
             let label = format!(
@@ -518,20 +594,42 @@ fn primary_text(status: &SessionPhase, now_ms: i64) -> String {
                 retry.max_attempts
             );
             match retry.retry_at_ms {
-                Some(deadline) => format!(
-                    "{label} · retrying in {}s",
-                    (deadline.saturating_sub(now_ms).max(0) as u64).div_ceil(1000)
+                Some(deadline) if live_clocks => {
+                    let column = label.len();
+                    (
+                        label,
+                        Some(LiveClock {
+                            row: 0,
+                            column,
+                            started_at_ms: None,
+                            base_elapsed_ms: 0,
+                            countdown_to_ms: Some(deadline),
+                            prefix: " · retrying in ".into(),
+                            suffix: String::new(),
+                            width: None,
+                            capture: "ForgeTimelineStatus".into(),
+                        }),
+                    )
+                }
+                Some(deadline) => (
+                    format!(
+                        "{label} · retrying in {}s",
+                        (deadline.saturating_sub(now_ms).max(0) as u64).div_ceil(1000)
+                    ),
+                    None,
                 ),
-                None => label,
+                None => (label, None),
             }
         }
         SessionPhase::PlanningFailed { reason, .. } => {
-            format!("Planning stopped · {reason}")
+            (format!("Planning stopped · {reason}"), None)
         }
-        SessionPhase::WaitingForAgent { agent_count: 0 } => "Working".into(),
-        SessionPhase::WaitingForAgent { agent_count: 1 } => "Working · 1 agent running".into(),
+        SessionPhase::WaitingForAgent { agent_count: 0 } => ("Working".into(), None),
+        SessionPhase::WaitingForAgent { agent_count: 1 } => {
+            ("Working · 1 agent running".into(), None)
+        }
         SessionPhase::WaitingForAgent { agent_count } => {
-            format!("Working · {agent_count} agents running")
+            (format!("Working · {agent_count} agents running"), None)
         }
     }
 }
@@ -608,7 +706,12 @@ struct CheckStatusRow<'source> {
 }
 
 /// Fit one check heading to a physical row, shortening its filter before other details.
-fn check_status_row(width: &WidthProfile, row: CheckStatusRow<'_>) -> Result<String> {
+/// Fit one check heading to a physical row and return the byte offset immediately after the
+/// command title and optional filter, where the live elapsed clock attaches.
+fn check_status_row_with_anchor(
+    width: &WidthProfile,
+    row: CheckStatusRow<'_>,
+) -> Result<(String, usize)> {
     let CheckStatusRow {
         prefix,
         filter,
@@ -624,6 +727,7 @@ fn check_status_row(width: &WidthProfile, row: CheckStatusRow<'_>) -> Result<Str
             line.push_str(" · filter ");
             line.push_str(filter);
         }
+        let anchor = line.len();
         line.push_str(details);
         if let Some(target) = target {
             line.push_str(" · ");
@@ -634,15 +738,15 @@ fn check_status_row(width: &WidthProfile, row: CheckStatusRow<'_>) -> Result<Str
             line.push_str(" · ");
             line.push_str(output);
         }
-        line
+        (line, anchor)
     };
-    let full = render(filter, target, output);
+    let (full, anchor) = render(filter, target, output);
     if display_cells(&full)? <= width.columns {
-        return Ok(full);
+        return Ok((full, anchor));
     }
 
     if let Some(filter) = filter {
-        let without_filter = render(None, target, output);
+        let (without_filter, _) = render(None, target, output);
         let filter_prefix = " · filter ";
         let occupied = display_cells(&without_filter)? + display_cells(filter_prefix)?;
         if occupied < width.columns {
@@ -651,18 +755,24 @@ fn check_status_row(width: &WidthProfile, row: CheckStatusRow<'_>) -> Result<Str
                 .inset(width.columns.saturating_sub(available))
                 .clip_plain(filter, "…")?;
             if !clipped.is_empty() {
-                let candidate = render(Some(&clipped), target, output);
+                let (candidate, candidate_anchor) = render(Some(&clipped), target, output);
                 if display_cells(&candidate)? <= width.columns {
-                    return Ok(candidate);
+                    return Ok((candidate, candidate_anchor));
                 }
             }
         }
     }
 
-    let fixed = render(None, None, None);
+    let (fixed, fixed_anchor) = render(None, None, None);
     let fixed_cells = display_cells(&fixed)?;
     if fixed_cells >= width.columns {
-        return Ok(width.clip_plain(&fixed, "…")?);
+        let clipped = width.clip_plain(&fixed, "…")?;
+        let anchor = if clipped.len() >= fixed_anchor && clipped.is_char_boundary(fixed_anchor) {
+            fixed_anchor
+        } else {
+            clipped.len()
+        };
+        return Ok((clipped, anchor));
     }
 
     let separator_cells = display_cells(" · ")?;
@@ -718,6 +828,7 @@ fn append_checks(
     checks: &CheckStatus,
     last_group: bool,
     now_ms: i64,
+    live_clocks: bool,
 ) -> Result<()> {
     use crate::checks::adapter::{AdapterProgress, events::TestPhase};
 
@@ -727,6 +838,7 @@ fn append_checks(
     }
     let mut lines = Vec::new();
     let mut running_rows = Vec::new();
+    let mut running_clocks = Vec::<(usize, usize, i64)>::new();
     let mut diagnostic_decorations = Vec::new();
     while let Some(command) = commands.next() {
         let last = last_group && commands.peek().is_none();
@@ -744,12 +856,21 @@ fn append_checks(
             CheckState::Stale => ("!", " · stale"),
             CheckState::Stopped => ("!", " · stopped"),
         };
-        let elapsed = command
-            .elapsed_ms(now_ms)
-            .map_or_else(String::new, |elapsed| {
-                format!(" · {}", elapsed_label(elapsed / 1000))
-            });
         let running = command.state == CheckState::Running;
+        let live_started = if running && live_clocks {
+            command.started_at_ms
+        } else {
+            None
+        };
+        let elapsed = if live_started.is_some() {
+            String::new()
+        } else {
+            command
+                .elapsed_ms(now_ms)
+                .map_or_else(String::new, |elapsed| {
+                    format!(" · {}", elapsed_label(elapsed / 1000))
+                })
+        };
         if running {
             running_rows.push(lines.len());
         }
@@ -844,8 +965,16 @@ fn append_checks(
             .iter()
             .map(|detail| format!(" · {detail}"))
             .collect();
-        let line = check_status_row(
-            width,
+        let row_width = if live_started.is_some() {
+            WidthProfile {
+                columns: width.columns.saturating_sub(7).max(16),
+                ..width.clone()
+            }
+        } else {
+            width.clone()
+        };
+        let (line, clock_anchor) = check_status_row_with_anchor(
+            &row_width,
             CheckStatusRow {
                 prefix: &format!("{branch} {marker} {}", one_line_check_text(&command.title)),
                 filter: command
@@ -859,6 +988,9 @@ fn append_checks(
                 output: output.as_deref(),
             },
         )?;
+        if let Some(started_at_ms) = live_started {
+            running_clocks.push((lines.len(), clock_anchor, started_at_ms));
+        }
         for (row, label, capture) in diagnostic_decorations
             .iter()
             .filter(|(row, _, _)| *row == lines.len())
@@ -908,6 +1040,24 @@ fn append_checks(
                     break;
                 }
             }
+        }
+        if let Some(&(_, anchor_bytes, started_at_ms)) = running_clocks
+            .iter()
+            .find(|(row, _, _)| *row == source_row)
+        {
+            let wrapped_refs = wrapped.iter().map(String::as_str).collect::<Vec<_>>();
+            let (offset, column) = map_wrapped_offset(&wrapped_refs, 0, anchor_bytes);
+            block.metadata.clocks.push(LiveClock {
+                row: rendered_row + offset,
+                column,
+                started_at_ms: Some(started_at_ms),
+                base_elapsed_ms: 0,
+                countdown_to_ms: None,
+                prefix: " · ".into(),
+                suffix: String::new(),
+                width: None,
+                capture: "ForgeStatusHint".into(),
+            });
         }
         rendered_row += wrapped.len();
     }
@@ -968,6 +1118,7 @@ fn append_agents(
     heading: bool,
     now_ms: i64,
     width: &WidthProfile,
+    live_clocks: bool,
 ) -> Result<()> {
     struct DisplayAgent<'agent> {
         agent: &'agent StatusAgent,
@@ -975,6 +1126,7 @@ fn append_agents(
         number: usize,
         model: &'agent str,
         elapsed: String,
+        live_clock: Option<(i64, u64)>,
         tools: String,
         thought: Option<(BufferBlock, String)>,
     }
@@ -989,8 +1141,21 @@ fn append_agents(
     let mut display_agents = Vec::with_capacity(agents.len());
     for agent in agents {
         let (profile, number) = agent.display_identity();
+        let live_clock = if live_clocks && !agent.starting {
+            match agent.clock {
+                crate::exchange::ExchangeClock::Running {
+                    elapsed_ms,
+                    started_at_ms,
+                } => Some((started_at_ms, elapsed_ms)),
+                crate::exchange::ExchangeClock::Paused { .. } => None,
+            }
+        } else {
+            None
+        };
         let elapsed = if agent.starting {
             "starting".to_owned()
+        } else if live_clock.is_some() {
+            String::new()
         } else {
             elapsed_label(agent.elapsed_ms(now_ms) / 1000)
         };
@@ -1025,6 +1190,7 @@ fn append_agents(
             number,
             model: agent.model_label.as_deref().unwrap_or(""),
             elapsed,
+            live_clock,
             tools,
             thought,
         });
@@ -1062,7 +1228,13 @@ fn append_agents(
         .unwrap_or_default();
     let elapsed_width = display_agents
         .iter()
-        .map(|agent| width.cells(&agent.elapsed, 0))
+        .map(|agent| {
+            if agent.live_clock.is_some() {
+                Ok(4)
+            } else {
+                width.cells(&agent.elapsed, 0)
+            }
+        })
         .collect::<std::result::Result<Vec<_>, _>>()?
         .into_iter()
         .max()
@@ -1118,6 +1290,7 @@ fn append_agents(
     if single_agent {
         let agent = &mut display_agents[0];
         let depth = agent.agent.depth;
+        let row_number = rows.len();
         let mut row = format!(
             "{}└ ◐ {} #{}",
             "  ".repeat(depth),
@@ -1127,8 +1300,28 @@ fn append_agents(
         if !agent.model.is_empty() {
             row.push_str(&format!(" · {}", agent.model));
         }
-        row.push_str(&format!(" · {} · {}", agent.elapsed, agent.tools));
-        let max_thought_width = width.columns.saturating_sub(width.cells(&row, 0)? + 3);
+        let reserved_clock_cells = if let Some((started_at_ms, base_elapsed_ms)) = agent.live_clock
+        {
+            block.metadata.clocks.push(LiveClock {
+                row: row_number,
+                column: row.len(),
+                started_at_ms: Some(started_at_ms),
+                base_elapsed_ms,
+                countdown_to_ms: None,
+                prefix: " · ".into(),
+                suffix: String::new(),
+                width: None,
+                capture: "ForgeStatusHint".into(),
+            });
+            row.push_str(&format!(" · {}", agent.tools));
+            7
+        } else {
+            row.push_str(&format!(" · {} · {}", agent.elapsed, agent.tools));
+            0
+        };
+        let max_thought_width = width
+            .columns
+            .saturating_sub(width.cells(&row, 0)? + reserved_clock_cells + 3);
         let separator = agent.thought.is_some() && max_thought_width > 0;
         let thought_column = if separator {
             row.push_str(" · ");
@@ -1136,7 +1329,6 @@ fn append_agents(
         } else {
             None
         };
-        let row_number = rows.len();
         if let (Some((thought, source)), Some(column)) = (agent.thought.take(), thought_column) {
             let preview = append_inline_thought(
                 block,
@@ -1179,27 +1371,46 @@ fn append_agents(
                 let mut row = "  ".repeat(*depth + 2);
                 let left_width =
                     fixed_width + usize::from(thought_widths.0 > 0) * 3 + thought_widths.0;
+                let mut left_clock_cells = 0;
                 for (side, index) in pair.iter().enumerate() {
                     let agent = &mut display_agents[*index];
                     let preview_width = if side == 0 {
                         thought_widths.0
                     } else {
                         let right_start = (*depth + 2) * 2 + left_width + 4;
-                        row.push_str(
-                            &" ".repeat(right_start.saturating_sub(width.cells(&row, 0)?)),
-                        );
+                        let visual_cells = width.cells(&row, 0)? + left_clock_cells;
+                        row.push_str(&" ".repeat(right_start.saturating_sub(visual_cells)));
                         thought_widths.1
                     };
                     block
                         .metadata
                         .decoration
                         .push(status_spinner(row_number, row.len(), "◐"));
-                    row.push_str(&format!(
-                        "◐  {:>number_width$} {:>elapsed_width$} · {:>tools_width$}",
-                        format!("#{}", agent.number),
-                        agent.elapsed,
-                        agent.tools
-                    ));
+                    if let Some((started_at_ms, base_elapsed_ms)) = agent.live_clock {
+                        row.push_str(&format!("◐  {:>number_width$} ", format!("#{}", agent.number)));
+                        block.metadata.clocks.push(LiveClock {
+                            row: row_number,
+                            column: row.len(),
+                            started_at_ms: Some(started_at_ms),
+                            base_elapsed_ms,
+                            countdown_to_ms: None,
+                            prefix: String::new(),
+                            suffix: String::new(),
+                            width: Some(elapsed_width as u8),
+                            capture: "ForgeStatusHint".into(),
+                        });
+                        if side == 0 {
+                            left_clock_cells = elapsed_width;
+                        }
+                        row.push_str(&format!(" · {:>tools_width$}", agent.tools));
+                    } else {
+                        row.push_str(&format!(
+                            "◐  {:>number_width$} {:>elapsed_width$} · {:>tools_width$}",
+                            format!("#{}", agent.number),
+                            agent.elapsed,
+                            agent.tools
+                        ));
+                    }
                     if preview_width > 0
                         && let Some((thought, source)) = agent.thought.take()
                     {
@@ -1394,6 +1605,27 @@ fn place_thought(
     }
 }
 
+fn working_status_text_live(
+    activity: WorkflowActivity,
+    execution: Option<&ExecutionStatus>,
+) -> String {
+    let phase = activity.active_label();
+    if let Some(execution) = execution.filter(|execution| {
+        WorkflowActivity::Implementing == activity && execution.has_comparison()
+    }) {
+        let count = execution.attention_file_count;
+        let attention = if count == 1 {
+            "1 file needs attention".into()
+        } else if count > 1 {
+            format!("{count} files need attention")
+        } else {
+            "all files matched".into()
+        };
+        return format!("{phase} · {attention}");
+    }
+    phase.into()
+}
+
 fn working_status_text(
     elapsed_seconds: u64,
     activity: WorkflowActivity,
@@ -1403,19 +1635,7 @@ fn working_status_text(
     if let Some(execution) = execution.filter(|execution| {
         WorkflowActivity::Implementing == activity && execution.has_comparison()
     }) {
-        let progress = &execution.progress;
-        let count = progress
-            .missing
-            .iter()
-            .chain(&progress.different)
-            .chain(&progress.unverified)
-            .map(|finding| {
-                finding
-                    .split_once(": ")
-                    .map_or(finding.as_str(), |(path, _)| path)
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
+        let count = execution.attention_file_count;
         let attention = if count == 1 {
             "1 file needs attention".into()
         } else if count > 1 {
@@ -1648,11 +1868,20 @@ mod tests {
         let text = rows.join("\n");
         assert_eq!(
             rows.last().copied(),
-            Some("└ ⠋ Lua host tests · case · 1 · 3s · 1/1 tests · 1 failed"),
+            Some("└ ⠋ Lua host tests · case · 1 · 1/1 tests · 1 failed"),
         );
         assert!(
-            text.contains("├ ⠋ tests · 15s · Building · test targets"),
+            text.contains("├ ⠋ tests · Building · test targets"),
             "{rows:#?}"
+        );
+        assert!(
+            block
+                .metadata
+                .clocks
+                .iter()
+                .any(|clock| clock.started_at_ms == Some(15_000) && clock.prefix == " · "),
+            "{:#?}",
+            block.metadata.clocks
         );
         let markers = block
             .metadata
@@ -1693,7 +1922,7 @@ mod tests {
         .block
         .unwrap();
         let rows = block.text.wire_rows();
-        assert!(rows.contains(&"├ ⠋ tests · 15s · Checking · forge-protocol ·  1 ·  2"));
+        assert!(rows.contains(&"├ ⠋ tests · Checking · forge-protocol ·  1 ·  2"));
         assert_eq!(
             rows.last().copied(),
             Some("└ ✗ Lua host tests · case · 1 · 3s · failed · 1/1 tests · 1 failed"),
@@ -1731,7 +1960,7 @@ mod tests {
             columns: 114,
             ..WidthProfile::default()
         };
-        let row = check_status_row(
+        let row = check_status_row_with_anchor(
             &width,
             CheckStatusRow {
                 prefix: "└ ⠋ rust-test",
@@ -1741,7 +1970,8 @@ mod tests {
                 trailing: " ·  20 ·  4",
                 output: None,
             },
-        )?;
+        )?
+        .0;
         assert!(row.contains("filter parent_report_"));
         assert!(row.ends_with("·  20 ·  4"), "{row}");
         assert!(row.contains("forge-provider-antigravity"), "{row}");
@@ -1869,8 +2099,17 @@ mod tests {
         let rows = block.text.wire_rows();
         assert_eq!(rows.len(), 2, "{rows:#?}");
         assert!(
-            rows[1].starts_with("└ ◐ code-writer #1 · 󱐌 gpt-6-luna · 43s · 14/15 · "),
+            rows[1].starts_with("└ ◐ code-writer #1 · 󱐌 gpt-6-luna · 14/15 · "),
             "{rows:#?}"
+        );
+        assert!(
+            block
+                .metadata
+                .clocks
+                .iter()
+                .any(|clock| clock.row == 1 && clock.started_at_ms == Some(1_000)),
+            "{:#?}",
+            block.metadata.clocks
         );
         assert!(!rows[1].contains("Agents ·"), "{rows:#?}");
         assert!(

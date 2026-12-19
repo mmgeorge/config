@@ -972,6 +972,8 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   vim.o.columns = 120
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local current_time, tick = 0, nil
+  local datetime = require("forge.integrations.datetime")
+  stub(datetime, "now_override", function() return 18 end)
   local status
   stub(vim.uv, "now", function() return current_time end)
   stub(require("forge.infra.render_loop"), "every", function(_, callback)
@@ -996,7 +998,11 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   status:apply(snapshot, function(result) applied = result end)
   wait_until(function() return applied ~= nil end, "status snapshot did not apply")
   eq(applied, true)
-  eq(status.content.lines[1]:find("  Working · 18s · 2/4 checks finished", 1, true), 1)
+  eq(status.content.lines[1]:find("  Working · 2/4 checks finished", 1, true), 1)
+  local clock_marks = vim.api.nvim_buf_get_extmarks(status.buffer, status.clock_namespace, 0, -1, { details = true })
+  eq(#clock_marks, 2)
+  eq(clock_marks[1][4].virt_text[1][1], " · 18s")
+  eq(clock_marks[2][4].virt_text[1][1], " · 15s")
   eq(status.content.lines[1]:find("<C-c> cancel · <leader>e answer questions │ ", 1, true) ~= nil, true)
   local thought = vim.iter(status.content.highlights):find(function(highlight)
     return highlight.capture == "ForgeHarnessFooterThought"
@@ -1021,6 +1027,8 @@ end
 
 T["status_agents_branch_coexists_with_question_branch"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local datetime = require("forge.integrations.datetime")
+  stub(datetime, "now_override", function() return 44 end)
   stub(vim.uv, "now", function() return 0 end)
   vim.o.columns = 200
   local snapshot = vim.json.decode(table.concat(vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/status-agents.json"), "\n"))
@@ -1045,10 +1053,16 @@ T["status_agents_branch_coexists_with_question_branch"] = function()
   eq(lines[1]:find(" │ Waiting on the explorers", 1, true) ~= nil, true)
   eq(lines[2], "├ Agents · 3 running")
   eq(lines[3], "│ └ code-explorer · 󱐌 gpt-6-luna")
-  eq(lines[4], "│   ◐  #1 43s ·   6/6 · Tracing reservation admission    ◐  #2 43s · 12/13")
+  eq(lines[4], "│   ◐  #1  ·   6/6 · Tracing reservation admission    ◐  #2  · 12/13")
   eq(lines[5], "│   └ nested-reviewer · 󱐌 gpt-6-luna")
-  eq(lines[6], "│     ◐  #1 43s ·   0/0")
+  eq(lines[6], "│     ◐  #1  ·   0/0")
   eq(lines[#lines], "└ Should this apply to all sessions?")
+  local clock_marks = vim.api.nvim_buf_get_extmarks(status.buffer, status.clock_namespace, 0, -1, { details = true })
+  eq(#clock_marks, 4)
+  eq(clock_marks[1][4].virt_text[1][1], " · 44s")
+  eq(clock_marks[2][4].virt_text[1][1], " 43s")
+  eq(clock_marks[3][4].virt_text[1][1], " 43s")
+  eq(clock_marks[4][4].virt_text[1][1], " 43s")
   local thought_text = vim.iter(status.content.highlights):filter(function(highlight)
     return highlight.capture == "ForgeHarnessFooterThought"
   end):map(function(highlight)
@@ -6419,6 +6433,129 @@ T["a terminal update supersedes a delayed read from the same session"] = functio
   host:publish("provider_event", { kind = "terminals_changed", data = {} }, "other")
   pending:reply({ supported = true, terminal = {} })
   eq(updates, { current })
+end
+
+T["status_view_validates_synchronously_without_a_hidden_native_buffer"] = function()
+  local transcript, window, _, composer = require("forge.views.harness.layout").open("thin-status")
+  local notices = {}
+  local status = require("forge.views.harness.status_view").new({
+    transcript = { document = "thin-status", buffer = transcript },
+    transcript_window = window, composer_window = composer,
+    alive = function() return true end,
+    notice = function(message) notices[#notices + 1] = message end,
+  })
+  MiniTest.finally(function() pcall(status.close, status) end)
+  local before = #vim.api.nvim_list_bufs()
+  local applied
+  status:apply({ document = "thin-status:status", revision = 2, block = {
+    { id = "status", text = { "Working · 4s" }, metadata = { status = { row = 0, animated = true } } },
+  } }, function(ok) applied = ok end)
+  eq(applied, true)
+  eq(rawget(status, "native"), nil)
+  eq(#vim.api.nvim_list_bufs(), before)
+  local stale, wrong_doc
+  status:prepare({ document = "thin-status:status", revision = 1, block = {} }, function(ok) stale = ok end)
+  status:prepare({ document = "other:status", revision = 3, block = {} }, function(ok) wrong_doc = ok end)
+  eq({ stale, wrong_doc, #notices }, { false, false, 1 })
+end
+
+T["presentation_sync_skips_status_prepare_and_publish_when_status_is_omitted"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:handle(rpc.active.document, function(request)
+    local operation = request.spec.params.operation
+    if operation == "background_terminals" then request:reply({ supported = false })
+    elseif operation ~= "open" and operation ~= "sync" then request:reply({}) end
+  end)
+  local transcript, window, composer, input = require("forge.views.harness.layout").open("omit-status")
+  local owner = require("forge.views.harness.presentation").open({
+    session_id = "omit-status", transcript_buffer = transcript, transcript_window = window,
+    composer_buffer = composer, composer_window = input, is_alive = function() return true end, notice = error,
+  }, function(_, failure) assert(not failure, failure) end)
+  MiniTest.finally(function() pcall(owner.close) end)
+  local open_req = host:take(rpc.active.document)
+  open_req:reply({
+    transcript = { document = owner.document, revision = 0, block = {
+      { id = "body", text = { "hello" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+    } },
+    status = { document = owner.document .. ":status", revision = 1, block = {
+      { id = "status", text = { "Working" }, metadata = { status = { row = 0, animated = true } } },
+    } },
+  })
+  wait_until(function() return owner.ready end, "transcript did not open")
+  local prepared, published, rendered = 0, 0, 0
+  local orig_render = owner.status_view.render
+  stub(owner.status_view, "prepare", function() prepared = prepared + 1 end)
+  stub(owner.status_view, "publish", function() published = published + 1 end)
+  stub(owner.status_view, "render", function(view, ...) rendered = rendered + 1 return orig_render(view, ...) end)
+  owner.sync()
+  host:take(rpc.active.document):reply({
+    patch = { {
+      document = owner.document, base = 0, next = 1, base_rows = 1, next_rows = 1,
+      base_blocks = 1, next_blocks = 1, block_edit = {}, removed_block = {},
+      text_edit = { { start_row = 0, removed_rows = 1, text = { "hello world" } } },
+      metadata_edit = { { block = "body", row_count = 1, metadata = { target = {}, decoration = {}, editable_region = {} } } },
+    } },
+  })
+  wait_until(function() return not owner.syncing end, "sync with omitted status did not finish")
+  eq(buffer.lines(transcript), { "hello world" })
+  eq({ prepared, published, rendered, owner.status_view.snapshot.revision }, { 0, 0, 0, 1 })
+  owner.sync()
+  host:take(rpc.active.document):reply({ can_interrupt_steering = true, status = vim.NIL })
+  wait_until(function() return not owner.syncing end, "hint-only sync with vim.NIL status did not finish")
+  eq({ prepared, published, rendered, owner.can_interrupt_steering }, { 0, 0, 1, true })
+end
+
+T["status_view_ticks_live_clocks_locally_without_label_timer"] = function()
+  local datetime = require("forge.integrations.datetime")
+  local current_sec = 10
+  local tick
+  stub(vim.uv, "now", function() return 0 end)
+  stub(datetime, "now_override", function() return current_sec end)
+  stub(require("forge.infra.render_loop"), "every", function(_, callback)
+    tick = function() callback(0) end
+    return function() tick = nil end
+  end)
+  local transcript, window, _, composer = require("forge.views.harness.layout").open("status-clocks")
+  local status = require("forge.views.harness.status_view").new({
+    transcript = { document = "status-clocks", buffer = transcript },
+    transcript_window = window, composer_window = composer,
+    alive = function() return true end, notice = error,
+  })
+  MiniTest.finally(function() pcall(status.close, status) end)
+  eq(rawget(status, "label_timer"), nil)
+  eq(status.schedule_refresh, nil)
+  local applied
+  status:apply({ document = "status-clocks:status", revision = 1, block = {
+    { id = "status", text = {
+      "Working · 1/2 checks finished",
+      "└ ⠋ tests · Building",
+    }, metadata = {
+      status = { row = 0, animated = true, hint = "working" },
+      clocks = {
+        { row = 0, column = #"Working", started_at_ms = 5000, base_elapsed_ms = 0, prefix = " · ", capture = "ForgeTimelineStatus" },
+        { row = 1, column = #"└ ⠋ tests", started_at_ms = 7000, base_elapsed_ms = 0, prefix = " · ", capture = "ForgeStatusHint" },
+      },
+    } },
+  } }, function(ok) applied = ok end)
+  eq(applied, true)
+  local function clock_labels()
+    local labels = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(status.buffer, status.clock_namespace, 0, -1, { details = true })) do
+      labels[#labels + 1] = { mark[2], mark[3], mark[4].virt_text[1][1], mark[4].virt_text_pos }
+    end
+    return labels
+  end
+  eq(clock_labels(), {
+    { 0, #"  Working", " · 5s", "inline" },
+    { 1, #"└ ⠋ tests", " · 3s", "inline" },
+  })
+  current_sec = 75
+  tick()
+  eq(clock_labels(), {
+    { 0, #"  Working", " · 1.1m", "inline" },
+    { 1, #"└ ⠋ tests", " · 1.1m", "inline" },
+  })
 end
 
 return T

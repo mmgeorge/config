@@ -104,6 +104,16 @@ impl MockOwnerFixture {
         SqliteStore::read_only(&self.controller.data_root)?.list_exchange(&self.session)
     }
 
+    /// Read the currently running live exchange from resident presentation state.
+    fn live_exchange(&self, exchange_id: &str) -> Option<crate::exchange::Exchange> {
+        self.controller
+            .presentation
+            .lock()
+            .expect("presentation lock")
+            .live_exchange(exchange_id)
+            .cloned()
+    }
+
     /// Stop the owner and its publication reader.
     async fn finish(self) -> Result<()> {
         self.controller.finish_exchange_owner().await?;
@@ -217,20 +227,20 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
         )?;
     }
     fixture.hold_running_turn().await?;
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let exchange_id = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if fixture
-                .exchanges()?
-                .first()
-                .is_some_and(|exchange| exchange.turn.len() == 1)
+            if let Some(exchange) = fixture.exchanges()?.first()
+                && fixture
+                    .live_exchange(&exchange.id)
+                    .is_some_and(|live| live.turn.len() == 1)
             {
-                return Ok::<_, crate::error::HarnessError>(());
+                return Ok::<_, crate::error::HarnessError>(exchange.id.clone());
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .context("mock did not commit the held native start")??;
+    .context("mock did not publish the held native start")??;
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         fixture.controller.exchange_owner.execute_identified(
@@ -251,7 +261,14 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
             .write_access,
         crate::session::WriteScope::Workspace
     );
-    assert_eq!(fixture.exchanges()?[0].turn.len(), 1);
+    assert_eq!(
+        fixture
+            .live_exchange(&exchange_id)
+            .context("live exchange disappeared")?
+            .turn
+            .len(),
+        1
+    );
     // A rolled-back owner command fences normal intake. Use the replacement owner's cleanup
     // path, which releases that failed generation without another domain commit.
     tokio::time::timeout(Duration::from_secs(2), async {

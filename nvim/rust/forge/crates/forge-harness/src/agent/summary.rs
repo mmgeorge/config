@@ -6,8 +6,8 @@ use forge_transcript::agent::{AgentResultRow, summary_label};
 use forge_transcript::heading::HeadingDisplay;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ChildSummary {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChildSummary {
     pub key: String,
     pub name: String,
     pub model: Option<String>,

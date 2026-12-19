@@ -494,27 +494,28 @@ impl HarnessBroker {
             } else {
                 exchange.cancellation_requested = true;
                 exchange.stop_unrecorded_provider_work = unrecorded_provider_work;
+                // Stop can commit outside normal foreground finalization.
+                // Freeze the visible children before writing the single Stop settlement transaction.
+                events.extend(self.retire_foreground_observations(&exchange_id)?);
                 let defer_close = (exchange.checkpoint_before.is_some()
                     && exchange.checkpoint_after.is_none())
                     || self
                         .require_settled_resident_descendants(&exchange)
                         .is_err();
-                if !defer_close {
-                    self.prepare_agent_totals(&mut exchange)?;
-                }
+                self.prepare_agent_totals(&mut exchange)?;
+                let observed_children = self.observed_children.settled_children(&exchange_id)?;
+                let store = &mut self.store;
                 exchange.commit_stop(self.clock.now_ms(), |stopped, edits| {
                     check_runner.commit_exchange_stop(&exchange_id, &inbox, || {
-                        self.store.save_event_stopped_exchange(
+                        store.save_event_stopped_exchange_with_children(
                             stopped,
                             edits,
                             &pending_message_ids,
                             defer_close,
+                            &observed_children,
                         )
                     })
                 })?;
-                // Stop can commit outside normal foreground finalization.
-                // Freeze the visible children while collection drains late evidence.
-                events.extend(self.retire_foreground_observations(&exchange_id)?);
                 self.interrupt_chat_questions(&exchange.id)?;
                 events.push(self.event(
                     forge_protocol::contract::SessionEventName::ExchangeComplete,

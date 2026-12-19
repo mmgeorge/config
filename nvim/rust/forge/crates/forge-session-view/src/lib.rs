@@ -5,7 +5,6 @@ pub mod entry;
 mod failure;
 pub mod history;
 pub mod identity;
-mod limits;
 pub mod output;
 pub mod presentation;
 pub mod sections;

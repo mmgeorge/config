@@ -6,6 +6,7 @@ local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local status_fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
@@ -1024,6 +1025,119 @@ T["wrapped_transcript_diff_gutter"] = function()
     assert(syntax_with_background ~= intraline_background, "intraline background hid the syntax color")
     assert(intraline_background ~= line_background, "missing intraline background")
   end
+end
+
+T["patch_hot_path_skips_diff_and_metadata_clone_while_preserving_recovery"] = function()
+  local replica = require("forge.buffer")
+  local recovered = 0
+  local owner = replica.open("hot-path", {
+    source_projected = true,
+    recover = function() recovered = recovered + 1 end,
+  })
+  MiniTest.finally(function() pcall(replica.close, owner) end)
+  local empty = { target = {}, decoration = {}, editable_region = {} }
+  eq(replica.apply_snapshot(owner, { document = owner.document, revision = 0, block = {
+    { id = "body", text = { "one", "two" }, metadata = empty },
+  } }).kind, "Applied")
+  local diff_calls, rollback_calls = 0, 0
+  stub(vim.text, "diff", function(...) diff_calls = diff_calls + 1 return {} end)
+  local orig_rollback = owner.sequence.rollback
+  stub(owner.sequence, "rollback", function(seq) rollback_calls = rollback_calls + 1 return orig_rollback(seq) end)
+  local updated = { target = {}, decoration = {}, editable_region = {} }
+  local applied = replica.apply_patch(owner, {
+    document = owner.document, base = 0, next = 1, base_rows = 2, next_rows = 3,
+    base_blocks = 1, next_blocks = 1, block_edit = {}, removed_block = {},
+    text_edit = { { start_row = 0, removed_rows = 2, text = { "alpha", "beta", "gamma" } } },
+    metadata_edit = { { block = "body", row_count = 3, metadata = updated } },
+  })
+  eq(applied.kind, "Applied")
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "alpha", "beta", "gamma" })
+  eq(owner.block.body.metadata == updated, true)
+  eq({ diff_calls, rollback_calls }, { 0, 0 })
+  local failed = replica.apply_patch(owner, {
+    document = owner.document, base = 1, next = 2, base_rows = 3, next_rows = 4,
+    base_blocks = 1, next_blocks = 1, block_edit = {}, removed_block = {},
+    text_edit = { { start_row = 0, removed_rows = 3, text = { "a", "b", "c", "d" } } },
+    metadata_edit = { { block = "body", row_count = 2, metadata = empty } },
+  })
+  eq(failed.kind, "Desynchronized")
+  eq({ rollback_calls, owner.sequence:rows(), recovered }, { 1, 3, 1 })
+end
+
+T["live_clocks_tick_locally_on_visible_rows_without_mutating_text"] = function()
+  local replica = require("forge.buffer")
+  local datetime = require("forge.integrations.datetime")
+  local current_sec = 100
+  local tick
+  stub(datetime, "now_override", function() return current_sec end)
+  stub(require("forge.infra.render_loop"), "every", function(interval, callback)
+    eq(interval, 1000)
+    tick = callback
+    return function() tick = nil end
+  end)
+  vim.o.lines = 6
+  local owner = replica.open("live-clocks", { source_projected = true })
+  MiniTest.finally(function() pcall(replica.close, owner) end)
+  vim.api.nvim_set_current_buf(owner.buffer)
+  local padding = {}
+  for index = 1, 20 do padding[index] = ("line %d"):format(index) end
+  local blocks = {
+    { id = "heading", text = { "● Thinking │ 0/1 tools" }, metadata = {
+      target = {}, decoration = {}, editable_region = {},
+      clocks = {
+        { row = 0, column = #"● Thinking", started_at_ms = 95000, base_elapsed_ms = 0, prefix = " ", capture = "ForgeHarnessThinking" },
+        { row = 0, column = #"● Thinking │ 0/1 tools", started_at_ms = 98000, base_elapsed_ms = 0, prefix = " · ", capture = "ForgeHarnessThinking" },
+      },
+    } },
+    { id = "tool", text = { "• cargo test" }, metadata = {
+      target = {}, decoration = {}, editable_region = {},
+      clocks = {
+        { row = 0, column = #"• ", started_at_ms = 98000, base_elapsed_ms = 0, suffix = " ", width = 5, capture = "Normal" },
+      },
+    } },
+    { id = "pad", text = padding, metadata = { target = {}, decoration = {}, editable_region = {} } },
+    { id = "offscreen", text = { "▸ Tools · 0/1" }, metadata = {
+      target = {}, decoration = {}, editable_region = {},
+      clocks = {
+        { row = 0, column = #"▸ Tools · 0/1", started_at_ms = 90000, base_elapsed_ms = 0, prefix = " · ", capture = "Normal" },
+      },
+    } },
+  }
+  eq(replica.apply_snapshot(owner, { document = owner.document, revision = 0, block = blocks }).kind, "Applied")
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.cmd("redraw!")
+  -- Buffer text never receives clock characters; extmarks live in the dedicated clock namespace.
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, 2, false), { "● Thinking │ 0/1 tools", "• cargo test" })
+  local function clock_texts()
+    local result = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(owner.buffer, owner.clock_namespace, 0, -1, { details = true })) do
+      result[#result + 1] = { mark[2], mark[3], mark[4].virt_text[1][1], mark[4].virt_text_pos }
+    end
+    return result
+  end
+  eq(clock_texts(), {
+    { 0, #"● Thinking", " 5s", "inline" },
+    { 0, #"● Thinking │ 0/1 tools", " · 2s", "inline" },
+    { 1, #"• ", "   2s ", "inline" },
+    { 22, #"▸ Tools · 0/1", " · 10s", "inline" },
+  })
+  assert(type(tick) == "function", "expected 1-second clock loop")
+  current_sec = 104
+  tick()
+  -- Visible rows advance; off-screen row 22 stays untouched until visible.
+  eq(clock_texts(), {
+    { 0, #"● Thinking", " 9s", "inline" },
+    { 0, #"● Thinking │ 0/1 tools", " · 6s", "inline" },
+    { 1, #"• ", "   6s ", "inline" },
+    { 22, #"▸ Tools · 0/1", " · 10s", "inline" },
+  })
+  -- Settling drops all clocks and stops the clock loop.
+  local settled = replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
+    { id = "heading", text = { "● Thought 9s │ 1/1 tools · 6s" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+  } })
+  eq(settled.kind, "Applied")
+  eq(clock_texts(), {})
+  eq(tick, nil)
 end
 
 return T

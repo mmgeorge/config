@@ -252,7 +252,7 @@ async fn newest_prose_replaces_an_earlier_answer_before_classification() -> Resu
     ] {
         test.client.wait(&test.session, hold).await?;
         let revision = transcript.snapshot().await?.revision;
-        while !text(&transcript.sync(revision).await?.status).contains(label) {
+        while !transcript.status_text(revision).await?.contains(label) {
             tokio::task::yield_now().await;
         }
         let visible = text(&transcript.snapshot().await?);
@@ -379,8 +379,8 @@ async fn live_reply(
 ) -> Result<BufferSnapshot> {
     loop {
         let frame = transcript.snapshot().await?;
-        let sync = transcript.sync(frame.revision).await?;
-        if text(&frame).contains(expected) && text(&sync.status).contains(progress) {
+        let status = transcript.status_text(frame.revision).await?;
+        if text(&frame).contains(expected) && status.contains(progress) {
             assert!(!text(&frame).contains("Check parser"));
             return Ok(frame);
         }

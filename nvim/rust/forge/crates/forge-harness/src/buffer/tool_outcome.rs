@@ -35,29 +35,6 @@ pub(crate) fn timed_out<'exchange>(
     })
 }
 
-/// Choose a row's marker state: a call its tool deadline stopped has failed, whatever the
-/// provider still reports.
-///
-/// Claude Code keeps reporting the stopped call as running until its turn ends, and the timer
-/// refresh redrew the row from that state, so the row lost its failure marker beside
-/// `Failed: timed out`. Every heading of a timed-out call takes this state.
-pub(super) fn heading_state(
-    exchange: &Exchange,
-    turn: &crate::turn::Turn,
-    tool: &crate::turn::ToolCall,
-) -> crate::turn::ToolState {
-    let stopped = exchange.tool_timeout.iter().any(|record| {
-        record.thread_id == turn.provider().thread_id
-            && record.turn_id == turn.provider().turn_id
-            && record.item_id.as_str() == tool.id
-    });
-    if stopped {
-        crate::turn::ToolState::Failed
-    } else {
-        tool.state()
-    }
-}
-
 /// State that a tool deadline stopped the exchange, naming the call as its row does.
 ///
 /// The record keeps the provider's raw title, which for Codex is the whole shell invocation;

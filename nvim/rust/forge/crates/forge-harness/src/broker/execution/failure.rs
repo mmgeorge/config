@@ -335,7 +335,9 @@ fn checkpoint_failure(
 
 impl HarnessBroker {
     fn commit_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
-        self.store.save_event_foreground_failure(exchange, now_ms)?;
+        let observed_children = self.observed_children.settled_children(&exchange.id)?;
+        self.store
+            .save_event_foreground_failure_with_children(exchange, now_ms, &observed_children)?;
         self.remember_following_usage(exchange);
         Ok(())
     }

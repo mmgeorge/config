@@ -22,9 +22,16 @@ use forge_syntax::{
     workers::WorkPriority,
 };
 
+/// Resolved Git revisions staged in memory until the exchange settlement transaction commits.
+#[derive(Clone, Debug)]
+pub(crate) struct PinnedDiffRevisions {
+    pub exchange_id: String,
+    pub stream_id: String,
+    pub revisions: std::collections::BTreeMap<String, String>,
+}
+
 /// Resolve authored branch names before publishing the completed answer.
 pub(crate) struct Capture {
-    root: PathBuf,
     workspace: PathBuf,
     repositories: Arc<RepositoryStore>,
     exchange: String,
@@ -35,7 +42,6 @@ pub(crate) struct Capture {
 impl Capture {
     /// Select revisions from the owning exchange's completed response.
     pub(crate) fn prepare(
-        root: &Path,
         workspace: &Path,
         repositories: &Arc<RepositoryStore>,
         exchange: &crate::exchange::Exchange,
@@ -62,7 +68,6 @@ impl Capture {
             return None;
         }
         Some(Self {
-            root: root.to_owned(),
             workspace: workspace.to_owned(),
             repositories: repositories.clone(),
             exchange: exchange.id.clone(),
@@ -71,8 +76,9 @@ impl Capture {
         })
     }
 
-    /// Resolve references on the Git read pool and commit them through the history writer.
-    pub(crate) async fn run(self) -> Result<()> {
+    /// Resolve references on the Git read pool for inclusion in the settlement transaction.
+    pub(crate) async fn resolve(self) -> Result<PinnedDiffRevisions> {
+        let stream_id = crate::storage::history_message::response_stream_id(&self.block)?;
         let repository = self
             .repositories
             .open(self.workspace)
@@ -80,15 +86,11 @@ impl Capture {
             .context("linked diff needs a Git repository")?;
         let revisions =
             pinned::resolve_commits(&self.repositories, repository, self.references).await?;
-        tokio::task::spawn_blocking(move || {
-            crate::storage::SqliteStore::save_diff_revisions(
-                &self.root,
-                &self.exchange,
-                &self.block,
-                revisions,
-            )
+        Ok(PinnedDiffRevisions {
+            exchange_id: self.exchange,
+            stream_id,
+            revisions,
         })
-        .await?
     }
 }
 

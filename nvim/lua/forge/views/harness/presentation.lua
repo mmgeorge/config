@@ -336,9 +336,31 @@ function M.open(options, callback)
       done(opened, failure)
     end)
   end
+  local steering_timer
+  local function cancel_steering_timer()
+    if not steering_timer then return end
+    steering_timer:stop()
+    steering_timer:close()
+    steering_timer = nil
+  end
+  local function schedule_steering_refresh(delay_ms)
+    cancel_steering_timer()
+    if owner.closed or type(delay_ms) ~= "number" then return end
+    local timer = vim.uv.new_timer()
+    if not timer then return end
+    steering_timer = timer
+    timer:start(math.max(0, math.ceil(delay_ms)), 0, vim.schedule_wrap(function()
+      if steering_timer ~= timer then return end
+      steering_timer = nil
+      timer:close()
+      if alive() and owner.ready then owner.sync() end
+    end))
+  end
+
   local transcript_tick = vim.api.nvim_buf_get_changedtick(options.transcript_buffer)
   local function reject_open(message)
     owner.closed = true
+    cancel_steering_timer()
     if owner.sticky_prompt then owner.sticky_prompt.close() end
     if owner.status_view then owner.status_view:close() end
     if owner.selection then owner.selection.close() end
@@ -376,7 +398,6 @@ function M.open(options, callback)
     composer_window = options.composer_window, alive = alive, notice = notice,
     status_context = options.status_context,
     on_resize = function() owner.schedule_resize() end,
-    refresh = function() if owner.ready and not owner.closed then owner.sync() end end,
   }
   owner.status_view = require("forge.views.harness.status_view").new(status_options)
 
@@ -436,7 +457,7 @@ function M.open(options, callback)
     owner.history_pending = opened.history_pending == true
     owner.status_view:publish(opened.status)
     owner.ready = true
-    owner.status_view:schedule_refresh(opened.activity_due_in_ms)
+    schedule_steering_refresh(opened.activity_due_in_ms)
     response_reveal:publish(owner.transcript, owner.views, true)
     owner.sticky_prompt.refresh()
     owner.exchange_speed = type(opened.exchange_speed) == "string" and opened.exchange_speed or nil
@@ -713,14 +734,21 @@ function M.open(options, callback)
         recovering = true
         request_open(receive)
       end
-      -- Arm the next elapsed label immediately, including during a long transcript reflow.
-      owner.status_view:schedule_refresh(result.activity_due_in_ms)
+      schedule_steering_refresh(result.activity_due_in_ms)
+      local next_status = result.status ~= vim.NIL and result.status or nil
       local can_interrupt = result.can_interrupt_steering == true
       local hint_changed = owner.can_interrupt_steering ~= can_interrupt
       local function publish_status()
-        if not hint_changed and owner.status_view.snapshot.revision == result.status.revision then return end
+        if next_status == nil then
+          if not hint_changed then return end
+          owner.can_interrupt_steering = can_interrupt
+          owner.status_view:render()
+          return
+        end
+        if not hint_changed and owner.status_view.snapshot
+          and owner.status_view.snapshot.revision == next_status.revision then return end
         owner.can_interrupt_steering = can_interrupt
-        owner.status_view:publish(result.status)
+        owner.status_view:publish(next_status)
       end
       local function complete()
         owner.applying, owner.syncing = false, false
@@ -771,8 +799,7 @@ function M.open(options, callback)
         if owner.pending then owner.sync() end
         dispatch_next()
       end
-      owner.status_view:prepare(result.status, guard(function(prepared)
-        if not prepared then recover() return end
+      local function apply_transcript()
         local snapshot = result.transcript or (type(result.snapshot) == "table" and result.snapshot or nil)
         local patches = result.patch or {}
         if not snapshot and #patches == 0 then
@@ -783,7 +810,8 @@ function M.open(options, callback)
         end
         -- A sync carries one status snapshot for the final transcript revision. Prepare
         -- the first edit cooperatively, then commit the rest before the next redraw.
-        if sync_started and owner.status_view.snapshot.revision ~= result.status.revision then transfer_timing = {} end
+        if sync_started and next_status and owner.status_view.snapshot
+          and owner.status_view.snapshot.revision ~= next_status.revision then transfer_timing = {} end
         local update = snapshot or patches[1]
         replica.apply_async(owner.transcript, update, alive, guard(function(applied)
           if not snapshot then
@@ -806,7 +834,16 @@ function M.open(options, callback)
           end
           complete()
         end))
-      end))
+      end
+      if next_status == nil then
+        if recovering then recover() return end
+        apply_transcript()
+      else
+        owner.status_view:prepare(next_status, guard(function(prepared)
+          if not prepared then recover() return end
+          apply_transcript()
+        end))
+      end
     end
     request({ operation = page and "history_before" or "sync", document = identity, revision = owner.transcript.revision }, receive)
   end
@@ -1429,6 +1466,7 @@ function M.open(options, callback)
     clear_loading()
     owner.transcript.fold_loading = {}
     cancel_refresh_timer()
+    cancel_steering_timer()
     if owner.terminals then owner.terminals.close() end
     owner.sticky_prompt.close()
     if owner.group then vim.api.nvim_del_augroup_by_id(owner.group) end

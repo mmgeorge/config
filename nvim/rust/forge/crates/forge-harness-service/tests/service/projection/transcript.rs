@@ -24,6 +24,7 @@ pub(crate) struct Transcript {
     document: DocumentId,
     view: ViewId,
     width: WidthProfile,
+    last_status_text: std::sync::Mutex<String>,
 }
 
 impl Transcript {
@@ -35,6 +36,7 @@ impl Transcript {
             document: DocumentId("transcript".into()),
             view: ViewId("transcript-view".into()),
             width,
+            last_status_text: std::sync::Mutex::new(String::new()),
         };
         transcript.attach().await?;
         Ok(transcript)
@@ -47,13 +49,16 @@ impl Transcript {
     }
 
     async fn attach(&self) -> Result<PresentationOpen> {
-        self.call(PresentationRequest::Open {
-            document: self.document.clone(),
-            view: self.view.clone(),
-            width: self.width.clone(),
-        })
-        .await?
-        .into_open()
+        let opened = self
+            .call(PresentationRequest::Open {
+                document: self.document.clone(),
+                view: self.view.clone(),
+                width: self.width.clone(),
+            })
+            .await?
+            .into_open()?;
+        *self.last_status_text.lock().unwrap() = text(&opened.status);
+        Ok(opened)
     }
 
     pub async fn reopen(&self) -> Result<PresentationOpen> {
@@ -91,12 +96,26 @@ impl Transcript {
     }
 
     pub async fn sync(&self, revision: DocumentRevision) -> Result<PresentationSync<BufferPatch>> {
-        self.call(PresentationRequest::Sync {
-            document: self.document.clone(),
-            revision,
-        })
-        .await?
-        .into_sync()
+        let synced = self
+            .call(PresentationRequest::Sync {
+                document: self.document.clone(),
+                revision,
+            })
+            .await?
+            .into_sync()?;
+        if let Some(status) = &synced.status {
+            *self.last_status_text.lock().unwrap() = text(status);
+        }
+        Ok(synced)
+    }
+
+    pub async fn status_text(&self, revision: DocumentRevision) -> Result<String> {
+        self.sync(revision).await?;
+        Ok(self.current_status_text())
+    }
+
+    pub fn current_status_text(&self) -> String {
+        self.last_status_text.lock().unwrap().clone()
     }
 
     pub async fn expand(

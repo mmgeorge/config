@@ -58,6 +58,7 @@ pub(crate) struct ForegroundCloseCheckpoint<'exchange> {
 pub(crate) struct ForegroundClose<'exchange> {
     exchange: &'exchange crate::exchange::Exchange,
     checkpoint: Option<ForegroundCloseCheckpoint<'exchange>>,
+    observed_children: &'exchange [super::SettledObservedChild<'exchange>],
 }
 
 pub(crate) use forge_harness_storage::plan::{PlanAmendmentHistory, PlanSubmissionHistory};
@@ -99,6 +100,18 @@ impl SqliteStore {
         approval: Option<crate::task::ApprovedPlanClose>,
         phase: Option<&crate::task::PreparedPhaseClose>,
     ) -> Result<Option<crate::task::TaskKind>> {
+        self.exchange_close_commit_with_children(exchange, checkpoint, approval, phase, &[])
+    }
+
+    /// Commit the pending task decision together with this exact foreground close and observed children.
+    pub(crate) fn exchange_close_commit_with_children(
+        &mut self,
+        exchange: &crate::exchange::Exchange,
+        checkpoint: Option<ForegroundCloseCheckpoint<'_>>,
+        approval: Option<crate::task::ApprovedPlanClose>,
+        phase: Option<&crate::task::PreparedPhaseClose>,
+        observed_children: &[super::SettledObservedChild<'_>],
+    ) -> Result<Option<crate::task::TaskKind>> {
         self.verify_committed_exchange(exchange)?;
         let now_ms = exchange
             .completed_at_ms()
@@ -107,6 +120,7 @@ impl SqliteStore {
         let close = ForegroundClose {
             exchange,
             checkpoint,
+            observed_children,
         };
         let output = self.commit_task_effects_fenced(
             &exchange.session_id,
@@ -130,6 +144,7 @@ impl SqliteStore {
                 Ok((output, effects))
             },
         )?;
+        self.clear_deferred_settlement(&exchange.id);
         if output.is_none() {
             // A prior commit can survive a lost acknowledgement. Restore its task publication.
             self.publish_admission(&exchange.session_id)?;
@@ -369,6 +384,22 @@ impl SqliteStore {
                     &self.objects,
                     close.exchange,
                     close.checkpoint.as_ref(),
+                    &super::event_store::SettlementPayload {
+                        observed_children: close.observed_children,
+                        deferred_steers: self
+                            .deferred_steers
+                            .get(&close.exchange.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        restarted_compaction_at: self
+                            .restarted_compactions
+                            .get(&close.exchange.id)
+                            .copied(),
+                        diff_revisions: self
+                            .deferred_diff_revisions
+                            .get(&close.exchange.id)
+                            .map(|(stream, revisions)| (stream.as_str(), revisions)),
+                    },
                 )
             {
                 // A lost response may repeat the exact close. Drop any staged writes.
@@ -426,8 +457,25 @@ impl SqliteStore {
                 Self::write_event_task_exchange(
                     &transaction,
                     &self.data_root,
+                    &self.objects,
                     session_id,
                     exchange,
+                    &super::event_store::SettlementPayload {
+                        observed_children: &[],
+                        deferred_steers: self
+                            .deferred_steers
+                            .get(&exchange.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        restarted_compaction_at: self
+                            .restarted_compactions
+                            .get(&exchange.id)
+                            .copied(),
+                        diff_revisions: self
+                            .deferred_diff_revisions
+                            .get(&exchange.id)
+                            .map(|(stream, revisions)| (stream.as_str(), revisions)),
+                    },
                     now_ms,
                 )?;
             }

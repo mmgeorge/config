@@ -460,14 +460,6 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
             .checkpoint_before
             .as_deref()
             .context("opening checkpoint missing")?;
-        for id in ["before interrupt", "during interrupt"] {
-            assert!(
-                running[0]
-                    .input_node(id)
-                    .is_some_and(|input| input.consumption.is_consumed()),
-                "{id}"
-            );
-        }
         finish_replacement.add_permits(1);
         let follow_up = starts.recv().await.context("follow-up never started")?;
         assert_ne!(follow_up.scope.exchange_id, opening.scope.exchange_id);
@@ -475,6 +467,14 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         assert_eq!(completed[0].state(), ExchangeState::Complete);
         assert_eq!(completed[0].checkpoint_before.as_deref(), Some(baseline));
         assert!(completed[0].checkpoint_after.is_some());
+        for id in ["before interrupt", "during interrupt"] {
+            assert!(
+                completed[0]
+                    .input_node(id)
+                    .is_some_and(|input| input.consumption.is_consumed()),
+                "{id}"
+            );
+        }
     } else {
         let queue = client.rpc(Some(session), GetInput {}).await?;
         let retained: Vec<_> = queue

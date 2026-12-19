@@ -90,13 +90,13 @@ async fn fast_steering_echo_skips_status() -> Result<()> {
     let prompt = "prefer the short form";
     test.client.submit(&test.session, "steer", prompt).await?;
     let revision = transcript.snapshot().await?.revision;
-    assert!(!text(&transcript.sync(revision).await?.status).contains(prompt));
+    assert!(!transcript.status_text(revision).await?.contains(prompt));
     advance.add_permits(1);
     while !text(&transcript.snapshot().await?).contains(prompt) {
         tokio::task::yield_now().await;
     }
     tokio::time::advance(std::time::Duration::from_millis(64)).await;
-    assert!(!text(&transcript.sync(revision).await?.status).contains(prompt));
+    assert!(!transcript.status_text(revision).await?.contains(prompt));
     assert_eq!(
         text(&transcript.snapshot().await?).matches(prompt).count(),
         1
@@ -138,13 +138,13 @@ async fn acknowledged_steering_moves_to_the_timeline_on_echo() -> Result<()> {
         tokio::task::yield_now().await;
     }
     let revision = transcript.snapshot().await?.revision;
-    assert!(!text(&transcript.sync(revision).await?.status).contains(prompt));
+    assert!(!transcript.status_text(revision).await?.contains(prompt));
     tokio::time::advance(std::time::Duration::from_millis(64)).await;
-    assert!(text(&transcript.sync(revision).await?.status).contains(prompt));
+    assert!(transcript.status_text(revision).await?.contains(prompt));
     tokio::time::resume();
     assert!(!text(&transcript.snapshot().await?).contains(prompt));
     advance.add_permits(1);
-    while text(&transcript.sync(revision).await?.status).contains(prompt) {
+    while transcript.status_text(revision).await?.contains(prompt) {
         tokio::task::yield_now().await;
     }
     let frame = transcript.snapshot().await?;

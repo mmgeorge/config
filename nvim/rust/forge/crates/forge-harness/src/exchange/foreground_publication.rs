@@ -93,13 +93,16 @@ pub(super) async fn forward_signal(
             .await;
             crate::broker::ForegroundSignal::ClarificationPublished(result)
         }
-        crate::broker::ForegroundSignal::FinalResponseNeedsForward { events } => {
+        crate::broker::ForegroundSignal::FinalResponseNeedsForward {
+            events,
+            pinned_diff,
+        } => {
             let result = async {
                 publications.publish_batch(events)?;
                 Ok(Vec::new())
             }
             .await;
-            crate::broker::ForegroundSignal::FinalResponsePublished(result)
+            crate::broker::ForegroundSignal::FinalResponsePublished(result, pinned_diff)
         }
         crate::broker::ForegroundSignal::PlanTerminalNeedsForward { events, receipts } => {
             let result = async {

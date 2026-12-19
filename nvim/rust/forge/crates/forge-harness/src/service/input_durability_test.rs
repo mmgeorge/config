@@ -471,12 +471,21 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
         .context("admitted input has no live send attempt")?;
     assert!(matches!(attempt.delivery, SendAttemptState::Sending { .. }));
     let submission = controller.submission_store.submission(&attempt.id)?;
-    while !history.query_row(
-        "SELECT EXISTS(SELECT 1 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-         WHERE exchange.session_id = ?1 AND exchange.id = ?2 AND turn.id = ?3 AND started_at_ms IS NOT NULL)",
-        rusqlite::params![session, exchange, turn],
-        |row| row.get::<_, bool>(0),
-    )? {
+    let exchange_id = exchange.to_string();
+    loop {
+        let started = controller
+            .presentation
+            .lock()
+            .expect("presentation lock")
+            .live_exchange(&exchange_id)
+            .is_some_and(|live| {
+                live.turn
+                    .iter()
+                    .any(|t| t.provider().scope.turn_id.as_str() == turn.to_string())
+            });
+        if started {
+            break;
+        }
         tokio::task::yield_now().await;
     }
 
@@ -531,12 +540,15 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
     };
     assert_eq!(recovered.id, exchange.to_string());
     assert_eq!(recovered.prompt, "Owned receipt");
-    assert_eq!(recovered.turn.len(), 1);
-    assert_eq!(
-        recovered.turn[0].provider().scope.turn_id.as_str(),
-        turn.to_string()
-    );
-    assert_eq!(recovered.turn[0].state(), crate::turn::TurnState::Running);
+    assert_eq!(recovered.state(), crate::exchange::ExchangeState::Running);
+    // Under the observer model, turns are flushed at settlement rather than mid-exchange,
+    // so an owner crash before settlement retains the allocated turn row without hydrated turn output.
+    let turn_count: i64 = crate::storage::test::raw_connection(&reopened.data_root)?.query_row(
+        "SELECT COUNT(*) FROM turn WHERE exchange_id = ?1 AND id = ?2",
+        rusqlite::params![exchange, turn],
+        |row| row.get(0),
+    )?;
+    assert_eq!(turn_count, 1);
     reopened.finish_exchange_owner().await?;
     Ok(())
 }
@@ -839,13 +851,24 @@ impl InputSession {
         Ok(())
     }
 
-    /// A provider barrier observes dispatch before the owner commits the native turn.
+    /// Read the live resident exchange without requiring mid-exchange SQLite commits.
+    fn live_exchange(&self, id: &str) -> Option<crate::exchange::Exchange> {
+        self.controller
+            .presentation
+            .lock()
+            .expect("presentation lock")
+            .live_exchange(id)
+            .cloned()
+    }
+
+    /// A provider barrier observes dispatch before the owner applies the native turn start.
     async fn started_exchange(&self, history: &SqliteStore) -> Result<crate::exchange::Exchange> {
         loop {
             if let Some(exchange) = history.latest_exchange(&self.session)?
-                && !exchange.turn.is_empty()
+                && let Some(live) = self.live_exchange(&exchange.id)
+                && !live.turn.is_empty()
             {
-                return Ok(exchange);
+                return Ok(live);
             }
             tokio::task::yield_now().await;
         }
@@ -1095,8 +1118,8 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     let answer = fixture.hold().await?;
     let successor = fixture.hold().await?;
     let execution = fixture.park_after_reply(&initial).await?;
-    let parked = history
-        .load_exchange(&original.id)?
+    let parked = fixture
+        .live_exchange(&original.id)
         .context("parked goal exchange")?;
     assert!(parked.is_waiting());
     let (charged, turn) = budget()?;
@@ -1208,8 +1231,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
 
     // Keep collection and input delivery separate while the first native turn settles.
     let execution = fixture.park_after_reply(initial).await?;
-    let parked = history
-        .load_exchange(&original.id)?
+    let parked = fixture
+        .live_exchange(&original.id)
         .context("parked check owner")?;
     assert!(
         parked.is_waiting(),
@@ -1277,8 +1300,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     // Wait for the owner's native start, then synchronize the pending visual batch.
     let live = loop {
         let broker = controller.broker.lock().await;
-        let started = history
-            .load_exchange(&original.id)?
+        let started = fixture
+            .live_exchange(&original.id)
             .is_some_and(|exchange| {
                 exchange.turn.len() == 2
                     && exchange.turn[1].state() == crate::turn::TurnState::Running
@@ -1318,8 +1341,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         "the live steer should appear once"
     );
     let execution = fixture.park_after_reply(steering).await?;
-    let parked = history
-        .load_exchange(&original.id)?
+    let parked = fixture
+        .live_exchange(&original.id)
         .context("steered check owner")?;
     assert!(parked.is_waiting());
     assert_eq!(parked.turn.len(), 2);
@@ -1337,25 +1360,25 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .await?;
     drop(execution);
     fixture.wait(follow_up).await?;
-    let exchanges = loop {
+    let live_exchange = loop {
         let exchanges = history.list_exchange(&fixture.session)?;
-        if exchanges.len() != 1 || exchanges[0].turn.len() == 3 {
-            break exchanges;
+        if exchanges.len() != 1 {
+            crate::error::bail!("the next exchange opened before check settlement");
+        }
+        if let Some(live) = fixture.live_exchange(&original.id)
+            && live.turn.len() == 3
+        {
+            break live;
         }
         tokio::task::yield_now().await;
     };
+    assert_eq!(live_exchange.id, original.id);
     assert_eq!(
-        exchanges.len(),
-        1,
-        "the next exchange opened before check settlement"
-    );
-    assert_eq!(exchanges[0].id, original.id);
-    assert_eq!(
-        exchanges[0].turn.len(),
+        live_exchange.turn.len(),
         3,
         "the result did not continue its check owner"
     );
-    assert_eq!(exchanges[0].state(), ExchangeState::Running);
+    assert_eq!(live_exchange.state(), ExchangeState::Running);
     let queued = controller.coordinator.submissions.snapshot()?;
     let next = queued
         .messages

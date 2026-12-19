@@ -3,10 +3,10 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
     exchange::{
-        Exchange, ExchangeClock, ExchangeOpening, ExchangeState, HistoryDisposition,
-        command::InputId,
+        Exchange, ExchangeClock, ExchangeOpening, ExchangeOutcome, ExchangeState,
+        HistoryDisposition, command::InputId,
     },
-    storage::{PromptId, SqliteStore},
+    storage::{PromptId, SettledObservedChild, SqliteStore},
 };
 
 use super::super::{
@@ -22,6 +22,40 @@ pub(in crate::storage::event_store) use forge_harness_storage::exchange::lifecyc
 };
 
 impl SqliteStore {
+    pub(crate) fn stage_diff_revisions(
+        &mut self,
+        pinned: crate::buffer::linked_diff::PinnedDiffRevisions,
+    ) {
+        self.deferred_diff_revisions
+            .insert(pinned.exchange_id, (pinned.stream_id, pinned.revisions));
+    }
+
+    pub(in crate::storage) fn settlement_payload<'a>(
+        &'a self,
+        exchange_id: &str,
+        observed_children: &'a [SettledObservedChild<'a>],
+    ) -> super::super::SettlementPayload<'a> {
+        super::super::SettlementPayload {
+            observed_children,
+            deferred_steers: self
+                .deferred_steers
+                .get(exchange_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            restarted_compaction_at: self.restarted_compactions.get(exchange_id).copied(),
+            diff_revisions: self
+                .deferred_diff_revisions
+                .get(exchange_id)
+                .map(|(stream, revisions)| (stream.as_str(), revisions)),
+        }
+    }
+
+    pub(in crate::storage) fn clear_deferred_settlement(&mut self, exchange_id: &str) {
+        self.deferred_steers.remove(exchange_id);
+        self.restarted_compactions.remove(exchange_id);
+        self.deferred_diff_revisions.remove(exchange_id);
+    }
+
     /// Record an accepted Stop and the elapsed time observed by its live owner.
     pub(crate) fn save_resident_stop_cause(
         &mut self,
@@ -63,10 +97,18 @@ impl SqliteStore {
             "restart pause lost its resident exchange predecessor"
         );
         let writer = self.connection.writer(&self.data_root)?;
+        let payload = self.settlement_payload(&exchange.id, &[]);
         writer
             .commit_borrowed(
                 crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
                 |transaction| {
+                    super::super::settlement::write_settled_exchange_contents(
+                        transaction,
+                        &self.objects,
+                        exchange,
+                        &payload,
+                    )
+                    .map_err(forge_harness_storage::StorageError::from)?;
                     super::stop::interrupt_unsettled_execution(
                         transaction,
                         exchange,
@@ -85,15 +127,19 @@ impl SqliteStore {
                     retain_observed_elapsed(transaction, owner, exchange.elapsed(now_ms))
                 },
             )
-            .map_err(crate::HarnessError::from)
+            .map_err(crate::HarnessError::from)?;
+        self.clear_deferred_settlement(&exchange.id);
+        Ok(())
     }
 
     /// Commit a task-owned close, leaving transient wait state on the resident exchange.
     pub(in crate::storage) fn write_event_task_exchange(
         connection: &Connection,
         root: &std::path::Path,
+        objects: &crate::storage::objects::ObjectStore,
         session: &str,
         exchange: &Exchange,
+        payload: &super::super::SettlementPayload<'_>,
         _now: i64,
     ) -> Result<()> {
         ensure!(
@@ -103,7 +149,9 @@ impl SqliteStore {
             "task exchange belongs to another owner or was retired"
         );
         if exchange.is_finished() {
-            Self::write_event_exchange_close(connection, root, exchange)?;
+            Self::write_event_exchange_close_with_settlement(
+                connection, root, objects, exchange, payload,
+            )?;
         }
         Self::write_event_check_setup(connection, exchange)
     }
@@ -246,18 +294,27 @@ impl SqliteStore {
             .map_err(crate::HarnessError::from)
     }
 
-    /// Record the collected foreground's failure before its checkpoint or terminal publication.
-    pub(crate) fn save_event_foreground_failure(
+    /// Record the collected foreground's failure together with its observed children.
+    pub(crate) fn save_event_foreground_failure_with_children(
         &mut self,
         exchange: &Exchange,
         now_ms: i64,
+        observed_children: &[SettledObservedChild<'_>],
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let writer = self.connection.writer(&self.data_root)?;
+        let payload = self.settlement_payload(&exchange.id, observed_children);
         writer
             .commit_borrowed(
                 crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
                 |transaction| {
+                    super::super::settlement::write_settled_exchange_contents(
+                        transaction,
+                        &self.objects,
+                        exchange,
+                        &payload,
+                    )
+                    .map_err(forge_harness_storage::StorageError::from)?;
                     super::super::tool::timeout::retain(transaction, exchange)?;
                     super::stop::settle_failed_execution(transaction, exchange, now_ms)?;
                     if let Some(inbox) = writer.pending(&exchange.session_id) {
@@ -270,8 +327,12 @@ impl SqliteStore {
                             write_finalization(transaction, exchange, now_ms)
                         }
                         ExchangeState::Failed | ExchangeState::Cancelled => {
-                            Self::write_event_exchange_close(transaction, &self.data_root, exchange)
-                                .map_err(forge_harness_storage::StorageError::from)
+                            Self::write_event_exchange_close_tail(
+                                transaction,
+                                &self.data_root,
+                                exchange,
+                            )
+                            .map_err(forge_harness_storage::StorageError::from)
                         }
                         _ => forge_harness_storage::bail!(
                             "foreground failure must be finalizing or settled"
@@ -279,29 +340,78 @@ impl SqliteStore {
                     }
                 },
             )
-            .map_err(crate::HarnessError::from)
+            .map_err(crate::HarnessError::from)?;
+        self.clear_deferred_settlement(&exchange.id);
+        Ok(())
     }
 
     /// Complete a finalization that has no workspace checkpoint to publish.
     pub(crate) fn save_event_exchange_close(&mut self, exchange: &Exchange) -> Result<()> {
+        self.save_event_exchange_close_with_children(exchange, &[])
+    }
+
+    /// Complete a finalization together with all in-memory turns, items, and observed children.
+    pub(crate) fn save_event_exchange_close_with_children(
+        &mut self,
+        exchange: &Exchange,
+        observed_children: &[SettledObservedChild<'_>],
+    ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let writer = self.connection.writer(&self.data_root)?;
+        let payload = self.settlement_payload(&exchange.id, observed_children);
         writer.commit_borrowed(
             crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
             |transaction| {
-                Self::write_event_exchange_close(transaction, &self.data_root, exchange)
-                    .map_err(forge_harness_storage::StorageError::from)
+                Self::write_event_exchange_close_with_settlement(
+                    transaction,
+                    &self.data_root,
+                    &self.objects,
+                    exchange,
+                    &payload,
+                )
+                .map_err(forge_harness_storage::StorageError::from)
             },
         )?;
+        self.clear_deferred_settlement(&exchange.id);
         self.publish_checkpoint_exchange(exchange)
     }
 
-    /// Close an exchange inside the same transaction that records the closing checkpoint.
-    pub(in crate::storage) fn write_event_exchange_close(
+    /// Close an exchange inside the same transaction that records its contents and closing checkpoint.
+    pub(in crate::storage) fn write_event_exchange_close_with_settlement(
+        connection: &Connection,
+        root: &std::path::Path,
+        objects: &crate::storage::objects::ObjectStore,
+        exchange: &Exchange,
+        payload: &super::super::SettlementPayload<'_>,
+    ) -> Result<()> {
+        super::super::settlement::write_settled_exchange_contents(
+            connection, objects, exchange, payload,
+        )?;
+        Self::write_event_exchange_close_tail(connection, root, exchange)
+    }
+
+    /// Close an exchange after its root and child entity rows are already written in `connection`.
+    pub(in crate::storage) fn write_event_exchange_close_tail(
         connection: &Connection,
         root: &std::path::Path,
         exchange: &Exchange,
     ) -> Result<()> {
+        if exchange.checkpoint_after.is_some()
+            && ExchangeOutcome::try_from(exchange.state())? == ExchangeOutcome::Complete
+            && let Some(completed_at_ms) = exchange.completed_at_ms()
+        {
+            write_close_intent(
+                connection,
+                ExchangeOwner {
+                    session_id: &exchange.session_id,
+                    exchange_id: &exchange.id,
+                },
+                &crate::storage::ExchangeCloseIntent {
+                    outcome: ExchangeOutcome::Complete,
+                    occurred_at_ms: completed_at_ms,
+                },
+            )?;
+        }
         lifecycle::close_resident(connection, exchange)?;
         super::super::usage::commit_resident_usage(connection, exchange)?;
         super::super::exchange_summary::write_resident(connection, root, exchange)

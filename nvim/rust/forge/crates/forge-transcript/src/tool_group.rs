@@ -3,7 +3,12 @@
 use std::collections::HashMap;
 
 use crate::error::Result;
-use forge_buffer::{block::BufferBlock, identity::FoldId, node::NodeKind, width::WidthProfile};
+use forge_buffer::{
+    block::{BufferBlock, LiveClock},
+    identity::FoldId,
+    node::NodeKind,
+    width::WidthProfile,
+};
 
 use crate::{
     heading::{heading_width, tool_tally_label},
@@ -105,13 +110,67 @@ impl ToolGroupSummary {
         )
     }
 
+    /// Return the static heading text and an optional live duration clock when a call in this
+    /// group is actively ticking.
+    pub fn label_and_clock(
+        &self,
+        now: forge_exchange::turn::ToolInstant,
+        ticking: bool,
+    ) -> (String, Option<(i64, u64)>) {
+        if ticking
+            && self.counter.running > 0
+            && let Some(elapsed_ms) = self.elapsed(now)
+        {
+            return (
+                format!("▸ Tools · {}", tool_tally_label(self.counter.into(), None, "")),
+                Some((now.wall_ms, elapsed_ms)),
+            );
+        }
+        (self.label(now), None)
+    }
+
     pub fn refresh(
         &self,
         previous: &BufferBlock,
         width: &WidthProfile,
         now: forge_exchange::turn::ToolInstant,
     ) -> Result<BufferBlock> {
-        refresh_tool_group_heading(previous, width, &self.label(now))
+        self.refresh_with_clock(previous, width, now, false)
+    }
+
+    pub fn refresh_with_clock(
+        &self,
+        previous: &BufferBlock,
+        width: &WidthProfile,
+        now: forge_exchange::turn::ToolInstant,
+        ticking: bool,
+    ) -> Result<BufferBlock> {
+        let (label, clock) = self.label_and_clock(now, ticking);
+        let mut block = refresh_tool_group_heading(previous, width, &label)?;
+        attach_group_clock(&mut block, clock);
+        Ok(block)
+    }
+}
+
+/// Attach or clear the live duration clock at the end of a rendered Tools group heading.
+pub fn attach_group_clock(block: &mut BufferBlock, clock: Option<(i64, u64)>) {
+    block.metadata.clocks.clear();
+    if let Some((started_at_ms, base_elapsed_ms)) = clock
+        && block.text.row_count() > 0
+    {
+        let row = block.text.row_count() - 1;
+        let column = block.text.row(row).map_or(0, str::len);
+        block.metadata.clocks.push(LiveClock {
+            row,
+            column,
+            started_at_ms: Some(started_at_ms),
+            base_elapsed_ms,
+            countdown_to_ms: None,
+            prefix: " · ".into(),
+            suffix: String::new(),
+            width: None,
+            capture: "Normal".into(),
+        });
     }
 }
 
@@ -171,6 +230,7 @@ pub fn refresh_tool_group_heading(
     let profile = heading_width(width, previous);
     let mut block = TranscriptRenderer::new(profile)?.literal(previous.id.clone(), label, 2)?;
     block.metadata = previous.metadata.clone();
+    block.metadata.clocks.clear();
     for span in &mut block.metadata.decoration {
         if span.range.end.row == previous.text.row_count() {
             span.range.end.row = block.text.row_count();

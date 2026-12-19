@@ -50,11 +50,7 @@ fn ingest(
                 &address,
                 forge_exchange::ReadEvidence::Skills(read),
                 now,
-                |record, start| {
-                    context
-                        .store
-                        .save_addressed_read_rows(record, &address, start, now)
-                },
+                |_, _| Ok(true),
             );
         }
         HarnessEvent::Host { .. } => return Ok(ExchangeChange::Unchanged),
@@ -63,6 +59,9 @@ fn ingest(
     let change = match event {
         ProviderEvent::Item { event, item_id, .. } => {
             let store = context.store;
+            let inbox = match context.start {
+                TurnStartInputs::Root { pending, .. } => Some(pending),
+            };
             if crate::exchange::tool_event(event) {
                 target.apply_tool(
                     &crate::turn::ToolAddress {
@@ -71,7 +70,7 @@ fn ingest(
                     },
                     event,
                     now,
-                    |source, edit| store.save_tool(source, edit),
+                    |source, edit| store.stage_tool_in_memory(source, edit, inbox),
                 )?
             } else {
                 target.apply_message(
@@ -79,7 +78,7 @@ fn ingest(
                     event,
                     now,
                     context.dependencies,
-                    |source, edit| store.save_message(source, edit),
+                    |source, edit| store.stage_message_in_memory(source, edit, inbox),
                 )?
             }
         }

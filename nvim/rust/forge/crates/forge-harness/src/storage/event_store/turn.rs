@@ -49,9 +49,9 @@ impl SqliteStore {
         let Some(finish) = owner.retained_finish(&transaction)? else {
             return Ok(SettledTurnMetadata::Unresolved);
         };
-        let Some(turn_id) = owner.acknowledged_id(&transaction)? else {
+        if owner.acknowledged_id(&transaction)?.is_none() {
             return Ok(SettledTurnMetadata::Unresolved);
-        };
+        }
         let state = TurnState::Finished {
             outcome: finish.outcome,
         };
@@ -69,8 +69,6 @@ impl SqliteStore {
         write_metadata(owner, &transaction, &edit, now_ms)?;
         transaction.commit()?;
         Ok(SettledTurnMetadata::Committed {
-            exchange_id: owner.exchange_id.to_owned(),
-            turn_id,
             edit: Box::new(edit),
         })
     }

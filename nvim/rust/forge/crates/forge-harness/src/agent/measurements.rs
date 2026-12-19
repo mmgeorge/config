@@ -108,7 +108,7 @@ impl Measurements {
     /// Measure dirty turns and obtain the aggregate without traversing prior turns' bodies.
     pub(super) fn totals(
         &self,
-        exchanges: &[Arc<Exchange>],
+        exchanges: &[Exchange],
     ) -> (AgentTotals, bool, Option<String>) {
         let mut cursor = self
             .0

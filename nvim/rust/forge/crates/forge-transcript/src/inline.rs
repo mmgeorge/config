@@ -64,10 +64,12 @@ impl<'a> InlineOutput<'a> {
             wall_ms: now_ms,
             active_ms: captured.active_ms,
         };
+        let ticking = !self.previous.metadata.clocks.is_empty();
         let mut heading = self.renderer.tool_header(
             self.previous.id.clone(),
             self.previous.metadata.target[0].id.clone(),
-            output_heading(call, self.source, instant, self.expanded),
+            output_heading(call, self.source, instant, self.expanded)
+                .with_live_clock(now_ms, ticking),
         )?;
         heading
             .metadata
@@ -160,13 +162,15 @@ pub fn refresh_call(
     call: &forge_exchange::turn::ToolCall,
     output: &ToolOutputView,
     instant: forge_exchange::turn::ToolInstant,
+    ticking: bool,
 ) -> Result<BufferBlock> {
     let expanded = previous
         .metadata
         .node
         .as_ref()
         .is_some_and(|node| node.expansion == Some(true));
-    let heading = output_heading(call, output, instant, expanded);
+    let heading = output_heading(call, output, instant, expanded)
+        .with_live_clock(instant.wall_ms, ticking);
     let mut tool = TranscriptRenderer::new(heading_width(width, previous))?
         .refresh_tool_heading(previous, heading)?;
     if let Some(node) = &mut tool.metadata.node {

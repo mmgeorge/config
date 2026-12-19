@@ -37,6 +37,18 @@ local function inside_thought(first, last, thoughts)
   return false
 end
 
+local function clock_reserved_cells(clocks, row)
+  local cells = 0
+  for _, clock in ipairs(clocks or {}) do
+    if clock.row == row then
+      cells = cells + vim.fn.strdisplaywidth(clock.prefix or "")
+        + (clock.width or 4)
+        + vim.fn.strdisplaywidth(clock.suffix or "")
+    end
+  end
+  return cells
+end
+
 ---Compose complete status text without mutating the native snapshot.
 ---@param snapshot table
 ---@param context HarnessStatusContext
@@ -44,7 +56,7 @@ end
 ---@param width? integer Available display columns, including status indentation.
 ---@return table
 function M.compose(snapshot, context, commands, width)
-  local content = { lines = {}, highlights = {}, spinners = {} }
+  local content = { lines = {}, highlights = {}, spinners = {}, clocks = {} }
   local inventory = context.background_terminals
   local terminal_notice = inventory and inventory.unavailable and "Terminal status unavailable"
     or inventory and inventory.starting and "Terminal status: starting" or nil
@@ -134,7 +146,8 @@ function M.compose(snapshot, context, commands, width)
           if root_thought then
             local preview = block.text[root_thought.start.row + 1]:sub(1, root_thought["end"].column)
             local label = content.lines[row + 1] .. " │ "
-            local available = (width or vim.o.columns) - vim.fn.strdisplaywidth(label)
+            local reserved = clock_reserved_cells(metadata.clocks, index - 1)
+            local available = (width or vim.o.columns) - vim.fn.strdisplaywidth(label) - reserved
             local visible = clip_thought(preview, available)
             if visible ~= "" then
               content.lines[row + 1] = label .. visible
@@ -169,6 +182,22 @@ function M.compose(snapshot, context, commands, width)
         local column = thought.start.column + column_shift[row]
         local text = block.text[index]:sub(thought.start.column + 1, thought["end"].column)
         highlight_thought(content, row, column, text)
+      end
+    end
+    for _, clock in ipairs(metadata.clocks or {}) do
+      local rendered_row = rendered_rows[clock.row + 1]
+      if rendered_row then
+        content.clocks[#content.clocks + 1] = {
+          row = rendered_row,
+          column = clock.column + column_shift[rendered_row],
+          started_at_ms = clock.started_at_ms,
+          base_elapsed_ms = clock.base_elapsed_ms,
+          countdown_to_ms = clock.countdown_to_ms,
+          prefix = clock.prefix,
+          suffix = clock.suffix,
+          width = clock.width,
+          capture = clock.capture,
+        }
       end
     end
     for _, decoration in ipairs(metadata.decoration or {}) do

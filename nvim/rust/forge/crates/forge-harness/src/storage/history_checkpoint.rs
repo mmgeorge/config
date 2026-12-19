@@ -4,8 +4,11 @@ use rusqlite::Connection;
 use crate::checkpoint::CheckpointRecord;
 use crate::exchange::Exchange;
 
-use super::event_store::checkpoint::{ClosingCapture, capture_final};
-use super::{ForegroundCloseCheckpoint, SqliteStore};
+use super::event_store::{
+    SettlementPayload,
+    checkpoint::{ClosingCapture, capture_final},
+};
+use super::{ForegroundCloseCheckpoint, SettledObservedChild, SqliteStore};
 
 impl SqliteStore {
     /// Write the closing checkpoint and exchange through the caller's transaction.
@@ -15,6 +18,7 @@ impl SqliteStore {
         objects: &super::objects::ObjectStore,
         exchange: &Exchange,
         checkpoint: Option<&ForegroundCloseCheckpoint<'_>>,
+        payload: &SettlementPayload<'_>,
     ) -> Result<()> {
         if let Some(closing) = checkpoint
             && matches!(
@@ -31,21 +35,25 @@ impl SqliteStore {
         {
             return Ok(());
         }
-        Self::write_event_exchange_close(connection, root, exchange)
+        Self::write_event_exchange_close_with_settlement(
+            connection, root, objects, exchange, payload,
+        )
     }
 
-    /// Commit the closing workspace boundary and exchange in one transaction.
-    pub(crate) fn save_event_final_checkpoint(
+    /// Commit the closing workspace boundary, exchange contents, and observed children in one transaction.
+    pub(crate) fn save_event_final_checkpoint_with_children(
         &mut self,
         checkpoint: &CheckpointRecord,
         exchange: &Exchange,
         previous_before: Option<&str>,
         previous_after: Option<&str>,
+        observed_children: &[SettledObservedChild<'_>],
     ) -> Result<()> {
         if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
         let writer = self.connection.writer(&self.data_root)?;
+        let payload = self.settlement_payload(&exchange.id, observed_children);
         writer
             .commit_borrowed(
                 super::writer::WriteScope::Session(exchange.session_id.clone()),
@@ -60,11 +68,14 @@ impl SqliteStore {
                             previous_before,
                             previous_after,
                         }),
+                        &payload,
                     )
                     .map_err(forge_harness_storage::StorageError::from)
                 },
             )
-            .map_err(crate::HarnessError::from)
+            .map_err(crate::HarnessError::from)?;
+        self.clear_deferred_settlement(&exchange.id);
+        Ok(())
     }
 }
 
@@ -116,7 +127,13 @@ mod tests {
         )?;
         let error = exchange
             .commit_finish(ExchangeOutcome::Complete, 22, |staged, _| {
-                store.save_event_final_checkpoint(&after, staged, Some(&before.id), None)
+                store.save_event_final_checkpoint_with_children(
+                    &after,
+                    staged,
+                    Some(&before.id),
+                    None,
+                    &[],
+                )
             })
             .expect_err("summary failure must abort close");
         assert!(crate::storage::distinct_cause_message(&error).contains("summary refused"));
@@ -134,7 +151,13 @@ mod tests {
             .connection()
             .execute_batch("DROP TRIGGER reject_summary;")?;
         exchange.commit_finish(ExchangeOutcome::Complete, 22, |staged, _| {
-            store.save_event_final_checkpoint(&after, staged, Some(&before.id), None)
+            store.save_event_final_checkpoint_with_children(
+                &after,
+                staged,
+                Some(&before.id),
+                None,
+                &[],
+            )
         })?;
         assert!(store.load_checkpoint(&after_id)?.is_some());
         assert!(store.has_exchange_summary(&exchange.session_id, &exchange.id)?);

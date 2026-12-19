@@ -36,6 +36,52 @@ local function before_or_equal(left, right)
   return left.row < right.row or (left.row == right.row and left.column <= right.column)
 end
 
+local function format_elapsed_seconds(seconds)
+  if seconds < 60 then return ("%ds"):format(seconds) end
+  local divisor, unit
+  if seconds < 3600 then divisor, unit = 60, "m"
+  elseif seconds < 86400 then divisor, unit = 3600, "h"
+  else divisor, unit = 86400, "d" end
+  local whole = math.floor(seconds / divisor)
+  local tenth = math.floor(((seconds % divisor) * 10) / divisor)
+  if tenth == 0 then return ("%d%s"):format(whole, unit) end
+  return ("%d.%d%s"):format(whole, tenth, unit)
+end
+
+---Current wall-clock Unix milliseconds, respecting `datetime.now_override` in tests.
+---@return integer
+function M.clock_now_ms()
+  local datetime = require("forge.integrations.datetime")
+  if type(datetime.now_override) == "function" then
+    local ok, value = pcall(datetime.now_override)
+    if ok and type(value) == "number" then return math.floor(value * 1000) end
+  end
+  local sec, usec = vim.uv.gettimeofday()
+  return sec * 1000 + math.floor(usec / 1000)
+end
+
+---Format a live elapsed-time or countdown clock at `now_ms`.
+---@param clock table
+---@param now_ms integer
+---@return string
+function M.format_clock(clock, now_ms)
+  local label
+  if clock.countdown_to_ms ~= nil then
+    local remaining = math.max(0, clock.countdown_to_ms - now_ms)
+    label = ("%ds"):format(math.ceil(remaining / 1000))
+  else
+    local elapsed = clock.base_elapsed_ms or 0
+    if clock.started_at_ms ~= nil then
+      elapsed = elapsed + math.max(0, now_ms - clock.started_at_ms)
+    end
+    label = format_elapsed_seconds(math.floor(elapsed / 1000))
+  end
+  if clock.width and clock.width > 0 and #label < clock.width then
+    label = (" "):rep(clock.width - #label) .. label
+  end
+  return (clock.prefix or "") .. label .. (clock.suffix or "")
+end
+
 local function validate_metadata(entry, read_row, region_seen, validate_boundary)
   if entry.metadata.gaps then
     local seen = {}
@@ -172,6 +218,19 @@ local function validate_metadata(entry, read_row, region_seen, validate_boundary
     identity(overlay.capture)
     assert(counter(overlay.priority) <= 65535, "invalid source overlay priority")
   end
+  for _, clock in ipairs(array(entry.metadata.clocks or {})) do
+    local position = { row = counter(clock.row), column = counter(clock.column) }
+    assert(position.row < entry.row_count, "live clock requires a physical row")
+    validate_range({ start = position, ["end"] = position })
+    assert(clock.started_at_ms == nil or type(clock.started_at_ms) == "number", "invalid live clock start")
+    assert(clock.countdown_to_ms == nil or type(clock.countdown_to_ms) == "number", "invalid live clock deadline")
+    assert(clock.started_at_ms ~= nil or clock.countdown_to_ms ~= nil, "live clock requires start or deadline")
+    if clock.base_elapsed_ms ~= nil then counter(clock.base_elapsed_ms) end
+    if clock.prefix ~= nil then assert(type(clock.prefix) == "string" and not clock.prefix:find("%c"), "invalid live clock prefix") end
+    if clock.suffix ~= nil then assert(type(clock.suffix) == "string" and not clock.suffix:find("%c"), "invalid live clock suffix") end
+    if clock.width ~= nil then assert(counter(clock.width) > 0 and clock.width <= 32, "invalid live clock width") end
+    identity(clock.capture)
+  end
   local previous = {}
   for _, region in ipairs(array(entry.metadata.editable_region)) do
     identity(region.id)
@@ -243,7 +302,9 @@ function M.open(document, options)
     expected_changedtick = generated and options.expected_changedtick or nil,
     generated_filetype = options.filetype or "forge",
     document = document, buffer = buffer, namespace = vim.api.nvim_create_namespace(""),
+    clock_namespace = vim.api.nvim_create_namespace(""),
     revision = nil, row_count = 0, sequence = BlockSequence.new(), block = {}, marks = {}, region_owner = {},
+    clocks = {}, clock_marks = {},
     node_owner = {}, block_node = {},
     changedtick = vim.api.nvim_buf_get_changedtick(buffer), status = "Desynchronized",
     editable = editable.new(document), recover = options.recover, notice = options.notice,
@@ -260,8 +321,11 @@ end
 function M.fail_apply(session, diagnostic)
   session.status = "Desynchronized"
   session.diagnostic = tostring(diagnostic)
+  if session.stop_clocks then session.stop_clocks() session.stop_clocks = nil end
+  session.clocks, session.clock_marks = {}, {}
   if vim.api.nvim_buf_is_valid(session.buffer) then
     pcall(vim.api.nvim_buf_clear_namespace, session.buffer, session.namespace, 0, -1)
+    if session.clock_namespace then pcall(vim.api.nvim_buf_clear_namespace, session.buffer, session.clock_namespace, 0, -1) end
     if not session.physical then pcall(function() vim.bo[session.buffer].modifiable = false end) end
   end
   if session.notice then
@@ -381,8 +445,9 @@ function M.preflight(session, patch, options)
   for _, edit in ipairs(array(patch.metadata_edit)) do
     identity(edit.block)
     assert(not changed[edit.block], "duplicate metadata identity")
+    assert(type(edit.metadata) == "table", "invalid block metadata")
     changed[edit.block] = true
-    entries[edit.block] = { row_count = counter(edit.row_count), metadata = vim.deepcopy(edit.metadata), version = patch.next }
+    entries[edit.block] = { row_count = counter(edit.row_count), metadata = edit.metadata, version = patch.next }
   end
   for _, id in ipairs(array(patch.removed_block)) do
     assert(removed[id] and not inserted[id] and not retired[id], "invalid retired identity")
@@ -409,8 +474,13 @@ function M.preflight(session, patch, options)
       end
     end
   end
+  local base_row_cache = {}
   local function read_base_row(row)
-    return assert(vim.api.nvim_buf_get_lines(session.buffer, row, row + 1, true)[1], "missing resulting row")
+    local cached = base_row_cache[row]
+    if cached ~= nil then return cached end
+    local line = assert(vim.api.nvim_buf_get_lines(session.buffer, row, row + 1, true)[1], "missing resulting row")
+    base_row_cache[row] = line
+    return line
   end
   local function read_row(row)
     if options and options.read_row then return options.read_row(row) end
@@ -446,7 +516,12 @@ function M.preflight(session, patch, options)
       end
     end
   end
+  local keep_sequence = options and options.keep_sequence == true
+  local captured_view
   local validation = cooperative.atomic(function()
+    if options and options.capture_view then
+      captured_view = options.capture_view(entries, retired)
+    end
     session.sequence:begin()
     local valid, failure = pcall(function()
       change_sequence(session.sequence, patch, entries)
@@ -466,12 +541,16 @@ function M.preflight(session, patch, options)
       nodes.validate(session.sequence, changed, retired, session.fold, read_row, validate_boundary)
       node_contract.validate(session.sequence, changed, retired, session)
     end)
-    session.sequence:rollback()
+    if valid and keep_sequence then
+      session.sequence:commit()
+    else
+      session.sequence:rollback()
+    end
     return { valid = valid, failure = failure }
   end)
   if not validation.valid then error(validation.failure) end
   return { block = entries, position = position, region = region, changed = changed, retired = retired,
-    released_region = released_region, region_owner = region_owner }
+    released_region = released_region, region_owner = region_owner, retained_view = captured_view }
 end
 
 local function install_layout(session, id, entry, row, locate)
@@ -487,14 +566,113 @@ local function install_layout(session, id, entry, row, locate)
   return marks
 end
 
+local function clear_block_clocks(session, id)
+  if not session.clock_marks then return end
+  local marks = session.clock_marks[id]
+  if marks then
+    for _, item in ipairs(marks) do
+      pcall(vim.api.nvim_buf_del_extmark, session.buffer, session.clock_namespace, item.handle)
+    end
+    session.clock_marks[id] = nil
+  end
+  if session.clocks then session.clocks[id] = nil end
+end
+
+local function install_block_clocks(session, id, entry, start_row, locate, now_ms)
+  local clocks = entry.metadata.clocks
+  if not clocks or #clocks == 0 then return end
+  session.clocks = session.clocks or {}
+  session.clock_marks = session.clock_marks or {}
+  session.clocks[id] = clocks
+  local marks = {}
+  for _, clock in ipairs(clocks) do
+    local row = start_row + clock.row
+    if locate then row = locate(row) end
+    if row then
+      local line = vim.api.nvim_buf_get_lines(session.buffer, row, row + 1, false)[1] or ""
+      if clock.column <= #line then
+        local label = M.format_clock(clock, now_ms)
+        local handle = vim.api.nvim_buf_set_extmark(session.buffer, session.clock_namespace, row, clock.column, {
+          virt_text = { { label, clock.capture } },
+          virt_text_pos = "inline",
+          right_gravity = false,
+        })
+        marks[#marks + 1] = { handle = handle, clock = clock, label = label }
+      end
+    end
+  end
+  if #marks > 0 then session.clock_marks[id] = marks end
+end
+
+local function refresh_visible_clocks(session)
+  if not session.clocks or not next(session.clocks) or not vim.api.nvim_buf_is_valid(session.buffer) then
+    if session.stop_clocks then session.stop_clocks() session.stop_clocks = nil end
+    return
+  end
+  if session.applying then return end
+  local windows = vim.fn.win_findbuf(session.buffer)
+  if #windows == 0 then return end
+  local ranges = {}
+  for _, window in ipairs(windows) do
+    if vim.api.nvim_win_is_valid(window) then
+      ranges[#ranges + 1] = { vim.fn.line("w0", window) - 1, vim.fn.line("w$", window) - 1 }
+    end
+  end
+  if #ranges == 0 then return end
+  local now = M.clock_now_ms()
+  local changed = false
+  for _, marks in pairs(session.clock_marks or {}) do
+    for _, item in ipairs(marks) do
+      local position = vim.api.nvim_buf_get_extmark_by_id(session.buffer, session.clock_namespace, item.handle, {})
+      local row = position[1]
+      if row then
+        local visible = false
+        for _, range in ipairs(ranges) do
+          if row >= range[1] and row <= range[2] then visible = true break end
+        end
+        if visible then
+          local label = M.format_clock(item.clock, now)
+          if label ~= item.label then
+            vim.api.nvim_buf_set_extmark(session.buffer, session.clock_namespace, row, position[2], {
+              id = item.handle,
+              virt_text = { { label, item.clock.capture } },
+              virt_text_pos = "inline",
+              right_gravity = false,
+            })
+            item.label = label
+            changed = true
+          end
+        end
+      end
+    end
+  end
+  if changed then require("forge.infra.command_line_redraw").request() end
+end
+
+local function sync_clock_loop(session)
+  if session.clocks and next(session.clocks) then
+    if not session.stop_clocks then
+      session.stop_clocks = require("forge.infra.render_loop").every(1000, function()
+        refresh_visible_clocks(session)
+      end)
+    end
+  elseif session.stop_clocks then
+    session.stop_clocks()
+    session.stop_clocks = nil
+  end
+end
+
 local function install_metadata(session, prepared, replace_all)
   local physical_row = prepared.source_projected and session.physical_row or nil
   local layout_row = prepared.source_projected and session.source_layout_row or physical_row
   node_contract.update(session, prepared, replace_all)
   if replace_all then
     vim.api.nvim_buf_clear_namespace(session.buffer, session.namespace, 0, -1)
+    if session.clock_namespace then vim.api.nvim_buf_clear_namespace(session.buffer, session.clock_namespace, 0, -1) end
     session.marks = {}
     session.layout_marks = {}
+    session.clocks = {}
+    session.clock_marks = {}
     if session.timestamps then session.timestamps = {} end
     session.sentinel = vim.api.nvim_buf_set_extmark(session.buffer, session.namespace, 0, 0, {})
   end
@@ -505,10 +683,12 @@ local function install_metadata(session, prepared, replace_all)
         vim.api.nvim_buf_del_extmark(session.buffer, session.namespace, handle)
       end
       session.marks[id] = nil
+      clear_block_clocks(session, id)
       if session.timestamps then session.timestamps[id] = nil end
       if session.layout_marks then session.layout_marks[id] = nil end
     end
   end
+  local clock_now
   for id in pairs(prepared.changed) do
       local entry, mark = prepared.block[id], {}
       local start_row = prepared.position[id]
@@ -516,6 +696,10 @@ local function install_metadata(session, prepared, replace_all)
       session.layout_marks = session.layout_marks or {}
       session.layout_marks[id] = layout_marks
       vim.list_extend(mark, layout_marks)
+      if entry.metadata.clocks and #entry.metadata.clocks > 0 then
+        clock_now = clock_now or M.clock_now_ms()
+        install_block_clocks(session, id, entry, start_row, layout_row or physical_row, clock_now)
+      end
       -- A source renderer that paints its visible rows owns their highlights and conceal marks.
       -- Hidden rows have no physical byte columns at which canonical marks could be installed.
       local row_marks = prepared.source_projected and session.projection_owns_row_marks and {} or entry.metadata
@@ -555,6 +739,7 @@ local function install_metadata(session, prepared, replace_all)
       session.marks[id] = mark
       cooperative.checkpoint()
   end
+  sync_clock_loop(session)
 end
 
 ---Reanchor source layout and release row marks owned by the local projection.
@@ -562,6 +747,7 @@ end
 ---@param locate fun(row: integer): integer? Returns nil for hidden source rows.
 function M.refresh_source_layout(session, locate)
   session.layout_marks = session.layout_marks or {}
+  local clock_now
   for index = 0, session.sequence:count() - 1 do
     local node = session.sequence:at(index)
     local previous = {}
@@ -584,7 +770,13 @@ function M.refresh_source_layout(session, locate)
     session.layout_marks[node.id] = marks
     vim.list_extend(retained, marks)
     session.marks[node.id] = retained
+    if node.entry.metadata.clocks and #node.entry.metadata.clocks > 0 then
+      clear_block_clocks(session, node.id)
+      clock_now = clock_now or M.clock_now_ms()
+      install_block_clocks(session, node.id, node.entry, start, locate, clock_now)
+    end
   end
+  sync_clock_loop(session)
 end
 
 ---Resolve a region against the committed document before any local edits.
@@ -649,17 +841,18 @@ local function write_rows(buffer, start_row, finish, text)
 end
 
 --- Applies descending edits while retaining untouched text and extmarks.
---- A multi-row edit is written as its differing row runs only: replacing unchanged rows makes
---- Tree-sitter and extmark bookkeeping pay for the whole span instead of the change.
+--- Exact patches write each edit range directly. Set `diff` for whole-buffer replacements
+--- (such as editable-region restores) that must skip unchanged rows to preserve marks.
 ---@param buffer integer
 ---@param edits {start_row: integer, removed_rows: integer, text: string[], append_column: integer?}[]
 ---@param empty? boolean Whether the old document consists only of Neovim's placeholder line.
-function M.apply_text_edits(buffer, edits, empty)
+---@param diff? boolean Whether multi-row edits should diff against existing buffer lines.
+function M.apply_text_edits(buffer, edits, empty, diff)
   for _, edit in ipairs(edits) do
     local finish = empty and 1 or edit.start_row + edit.removed_rows
     if edit.append_column then
       vim.api.nvim_buf_set_text(buffer, edit.start_row, edit.append_column, edit.start_row, edit.append_column, edit.text)
-    elseif empty or edit.removed_rows < 2 or #edit.text < 2 then
+    elseif not diff or empty or edit.removed_rows < 2 or #edit.text < 2 then
       write_rows(buffer, edit.start_row, finish, edit.text)
     else
       local previous = vim.api.nvim_buf_get_lines(buffer, edit.start_row, finish, true)
@@ -706,15 +899,20 @@ local function commit_patch(session, patch)
     timing.status, timing.elapsed_ms = status, perf.elapsed_ms(started)
     perf.event("harness", "ui.buffer.patch", timing)
   end
-  local ok, prepared = pcall(M.preflight, session, patch)
+  local ok, prepared = pcall(M.preflight, session, patch, {
+    keep_sequence = true,
+    capture_view = function(entries, retired)
+      return buffer_view.capture(session, function(id)
+        local entry = not retired[id] and (entries[id] or session.block[id])
+        return entry ~= nil and entry ~= false and entry.row_count > 0
+      end)
+    end,
+  })
   checkpoint("preflight")
   if not ok then finish("preflight_failed") return M.fail_apply(session, prepared) end
   return cooperative.atomic(function()
     if session.before_commit then session.before_commit() end
-    local retained_view = buffer_view.capture(session, function(id)
-      local entry = not prepared.retired[id] and (prepared.block[id] or session.block[id])
-      return entry ~= nil and entry ~= false and entry.row_count > 0
-    end)
+    local retained_view = prepared.retained_view
     checkpoint("view_capture")
     prepared.retain_folds = true
     for _, edit in ipairs(patch.text_edit) do
@@ -724,7 +922,6 @@ local function commit_patch(session, patch)
     ok, prepared.failure = pcall(function()
       assert(not vim.in_fast_event(), "buffer mutation requires the main loop")
       session.applying = true
-      change_sequence(session.sequence, patch, prepared.block)
       for id in pairs(prepared.retired) do session.block[id] = nil end
       for id, entry in pairs(prepared.block) do session.block[id] = entry end
       nodes.update(session, prepared, false)
@@ -870,7 +1067,7 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
         if render_source then render_source()
         elseif session.editable.policy then
           M.apply_text_edits(session.buffer, { { start_row = 0, removed_rows = vim.api.nvim_buf_line_count(session.buffer),
-            text = prepared.text } })
+            text = prepared.text } }, false, true)
         else vim.api.nvim_buf_set_lines(session.buffer, 0, -1, true, prepared.text) end
         vim.bo[session.buffer].modifiable = false
       end
@@ -982,6 +1179,8 @@ end
 local function release(session, preserve_buffer)
   if session.status == "Closed" then return end
   if session.stop_timestamps then session.stop_timestamps() end
+  if session.stop_clocks then session.stop_clocks() session.stop_clocks = nil end
+  session.clocks, session.clock_marks = {}, {}
   session.status = "Closed"
   if session.lifecycle_autocmd then
     pcall(vim.api.nvim_del_autocmd, session.lifecycle_autocmd)
@@ -993,6 +1192,7 @@ local function release(session, preserve_buffer)
   if vim.api.nvim_buf_is_valid(session.buffer) then
     if preserve_buffer or session.physical or (session.generated and not session.generated_owned) then
       vim.api.nvim_buf_clear_namespace(session.buffer, session.namespace, 0, -1)
+      if session.clock_namespace then vim.api.nvim_buf_clear_namespace(session.buffer, session.clock_namespace, 0, -1) end
       vim.b[session.buffer].forge_native_document = session.previous_native
     else
       vim.api.nvim_buf_delete(session.buffer, { force = true })

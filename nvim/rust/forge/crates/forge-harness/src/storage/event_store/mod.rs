@@ -39,13 +39,15 @@ pub(crate) mod question;
 mod retention;
 pub use retention::prune_history;
 pub(super) mod session;
+pub(super) mod settlement;
+pub(crate) use settlement::{DeferredSteerRow, SettledObservedChild, SettlementPayload};
 #[cfg(test)]
 pub(super) mod state_code;
 mod steering;
 pub(crate) use steering::prepare_pending_steering;
 pub(super) use steering::{
     confirm_resumed_steering_at_start, retain_accepted as retain_accepted_steering,
-    retain_carried_steering, retain_pending_steering,
+    retain_pending_steering,
 };
 pub(super) mod tool;
 use forge_harness_storage::admitted_input;

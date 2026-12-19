@@ -86,6 +86,45 @@ pub fn settle_running(
     )
 }
 
+/// Persist the settled state of one resident exchange compaction inside the caller's transaction.
+pub fn settle_resident_exchange_compaction(
+    connection: &Connection,
+    scope: Scope<'_>,
+    compaction: &Compaction,
+    observed_at_ms: i64,
+    turn_restarted: bool,
+) -> Result<()> {
+    if let Some(existing) = entity::get(
+        connection,
+        scope.session_id,
+        &compaction.thread_id,
+        &compaction.id,
+    )? {
+        if existing.exchange_id.as_deref() == scope.exchange_id
+            && (existing.compaction != *compaction || turn_restarted)
+        {
+            entity::update(
+                connection,
+                scope,
+                &existing.compaction,
+                compaction,
+                observed_at_ms,
+                turn_restarted,
+            )?;
+        }
+    } else {
+        entity::open(
+            connection,
+            scope,
+            &Uuid::new_v4().to_string(),
+            compaction,
+            observed_at_ms,
+            turn_restarted,
+        )?;
+    }
+    Ok(())
+}
+
 /// Open a newly admitted session compaction from its resident record.
 pub fn open_resident_session_compaction(
     connection: &mut Connection,

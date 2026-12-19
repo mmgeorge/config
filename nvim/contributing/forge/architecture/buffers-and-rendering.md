@@ -10,11 +10,19 @@ Lua keeps a local replica with the applied revision, Neovim change counter and b
 
 ## Atomic publication
 
-A snapshot establishes a base. A patch describes changes relative to that base. Before applying a patch, Lua checks the document identity, revision, local edits and affected ranges. It commits text and metadata together on the main loop and advances the revision only after both succeed.
+A snapshot establishes a base. A patch describes changes relative to that base. To bound retained patch history without serializing each patch to JSON, `OpenPresentation::retain_patch` estimates wire size in O(1) per edit via `estimate_patch_bytes`, summing inserted text lengths and fixed per-edit overheads before evicting older patches or falling back to a snapshot.
+
+Before applying a patch, `buffer.lua` checks the document identity, revision, local edits, base row count, and base block count in a single `preflight` pass (`keep_sequence = true`) without deep-copying block metadata or running `change_sequence` twice. Normal streaming patches write exact descending row ranges directly with `nvim_buf_set_text` and `nvim_buf_set_lines`, skipping `vim.text.diff` (which remains reserved for whole-buffer replacements such as editable-region restores). Lua commits text and metadata together on the main loop and advances the revision only after both succeed.
 
 A partial Neovim API failure can leave the text and its action targets out of sync. Lua marks the replica invalid and recovers from a complete snapshot. Replacing the host revokes the old owner's authority even if the buffer remains visible during recovery.
 
-A visible transcript allows one synchronization request in flight and combines further notifications into a trailing refresh. A hidden transcript refreshes less often to limit background work. Returning to the tab ends that delay.
+A visible transcript allows one synchronization request in flight and combines further notifications into a trailing refresh. A hidden transcript refreshes less often to limit background work. Returning to the tab ends that delay. In `SessionPresentation::sync`, the host returns `status: Option<BufferSnapshot>`, omitting the status snapshot when the client already holds the current status revision unless a full transcript snapshot is sent. `StatusView` composes its split directly from the latest status snapshot via `status_hint.lua` rather than keeping a hidden native buffer replica or scheduling timer-driven `sync` refreshes.
+
+## Live elapsed clocks
+
+Running elapsed-time and countdown labels tick locally in Lua without rewriting Rust document text or issuing clock-timer RPCs. For active headings, tools, tool groups, checks, and child agent rows, Rust attaches `LiveClock` metadata to `BlockMetadata.clocks` with the block-relative row, byte column, start timestamp or countdown deadline, accumulated base milliseconds, prefix, suffix, optional width, and highlight capture.
+
+In transcript buffers, `buffer.lua` installs each clock as a `virt_text_pos = "inline"` extmark and refreshes visible clocks every second on `forge.infra.render_loop`. In the status split, `status_hint.lua` maps block clocks onto composed rows (reserving display cells before clipping inline thought previews) and `status_view.lua` updates changed clock labels as `inline` extmarks on the shared `render_loop` timer. Because clocks live in virtual text, Rust's document text and byte offsets stay unchanged, and unattended sessions generate zero clock-driven `sync` traffic. When work settles, Rust drops the `LiveClock` entry and writes the static final duration into the settled block text.
 
 ## Editable regions
 

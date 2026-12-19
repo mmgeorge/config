@@ -1,21 +1,19 @@
-use super::super::{exchange::ExchangeOwner, pending_messages::PendingInbox, turn::TurnOwner};
+use super::super::{pending_messages::PendingInbox, turn::TurnOwner};
 use super::{ToolFinish, ToolOpening, ToolOwner};
 use crate::error::{Context, Result, bail, ensure};
 use crate::{
-    exchange::{CommittedBackgroundTool, Exchange, ToolLifecycleUpdate},
+    exchange::{Exchange, ToolLifecycleUpdate},
     provider::ScopeOwner,
     storage::{
         SqliteStore,
-        tool_output::SettledToolUpdate,
         writer::{HistoryTransaction, WriteScope},
     },
     turn::{ToolAddress, ToolKind},
 };
 use forge_harness_storage::tool::runtime::{
-    Snapshot, find_snapshot, late_clock, persist_snapshot, retain_final_details, retain_input,
-    retain_late_outcome, save_snapshot, settled,
+    Snapshot, persist_snapshot, retain_final_details, retain_input,
 };
-use forge_provider_api::{ItemEvent, ToolOutcome};
+use forge_provider_api::ToolOutcome;
 
 impl SqliteStore {
     /// Commit the tool opening under the immutable native admission and group.
@@ -154,74 +152,6 @@ impl SqliteStore {
             inbox.release_tool_confirmation(owner.turn.turn_id, owner.item_id);
         }
         Ok(())
-    }
-
-    /// Route a late native event through the original admitted tool and clock.
-    pub(in crate::storage) fn event_update_settled_tool(
-        &mut self,
-        session_id: &str,
-        call: ToolAddress,
-        event: &ItemEvent,
-        now: i64,
-    ) -> Result<SettledToolUpdate> {
-        let writer = self.connection.writer(&self.data_root)?;
-        writer
-            .commit_borrowed(WriteScope::Session(session_id.to_owned()), |transaction| {
-                let turn = turn_owner(session_id, &call)?;
-                let owner = ToolOwner {
-                    display: crate::storage::event_store::tool::DISPLAY,
-                    turn,
-                    item_id: call.item_id.as_str(),
-                };
-                match settled(transaction, turn)? {
-                    None => return Ok(SettledToolUpdate::Ignored),
-                    Some(false) => return Ok(SettledToolUpdate::Unresolved),
-                    Some(true) => {}
-                }
-                let Some(mut previous) = find_snapshot(transaction, owner, &call, true)? else {
-                    forge_harness_storage::ensure!(
-                        matches!(event, ItemEvent::Completed(_)),
-                        "completed turn rejects tool events"
-                    );
-                    return Ok(SettledToolUpdate::Ignored);
-                };
-                if let Some((_, changes)) =
-                    forge_harness_storage::tool::changes::current(transaction, owner)?
-                {
-                    previous.tool.change = changes;
-                }
-                let exchange = ExchangeOwner {
-                    session_id: turn.session_id,
-                    exchange_id: turn.exchange_id,
-                };
-                let mut next = previous.clone();
-                let clock = late_clock(transaction, exchange)?;
-                let instant = clock.instant(now);
-                if !next
-                    .execution
-                    .record_settled(&mut next.tool, &call, event, instant)?
-                {
-                    return Ok(SettledToolUpdate::Ignored);
-                }
-                let elapsed_ms = clock.elapsed(now);
-                let output = std::mem::take(&mut next.tool.output);
-                save_snapshot(transaction, owner, &previous, &next, instant)?;
-                if previous.execution.outcome != next.execution.outcome {
-                    retain_late_outcome(transaction, exchange, &previous.tool, &next.tool)?;
-                }
-                next.tool.output = output;
-                let exchange_id = turn.exchange_id.to_owned();
-                Ok(SettledToolUpdate::Updated {
-                    exchange_id,
-                    record: Box::new(CommittedBackgroundTool {
-                        call,
-                        tool: next.tool,
-                        execution: next.execution,
-                        elapsed_ms,
-                    }),
-                })
-            })
-            .map_err(crate::HarnessError::from)
     }
 }
 

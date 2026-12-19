@@ -7,7 +7,7 @@ use forge_harness::protocol::configuration::{
     ConfigurationState, PermissionChange, SetPermission,
 };
 use forge_harness::{
-    exchange::{Exchange, ExchangeState},
+    exchange::ExchangeState,
     storage::SqliteStore,
 };
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
@@ -230,7 +230,7 @@ async fn check_deadline_survives_the_requesting_turn() -> Result<()> {
     .await?;
     let mut command = test.checks.started("local-build").await?;
     turn.finish(COMPLETED)?;
-    parked(&test.store, &test.session, 1).await?;
+    parked(&mut test.client, &test.store, &test.session).await?;
     test.client.rpc(Some(&test.session), timeout(60)).await?;
 
     tokio::time::pause();
@@ -317,7 +317,13 @@ async fn delivered_check(
 }
 
 /// Observe the gap between native turns before releasing the next result.
-async fn parked(store: &SqliteStore, session: &str, turns: usize) -> Result<Exchange> {
+async fn parked(
+    client: &mut forge_test::client::Client,
+    store: &SqliteStore,
+    session: &str,
+) -> Result<String> {
+    use forge_harness::protocol::input::SessionStatus;
+
     loop {
         let mut exchanges = store.list_exchange(session)?;
         forge_harness::ensure!(
@@ -330,8 +336,15 @@ async fn parked(store: &SqliteStore, session: &str, turns: usize) -> Result<Exch
                 "exchange settled early: {:?}",
                 exchange.finalization_error
             );
-            if exchange.turn.len() == turns && exchange.is_waiting() {
-                return Ok(exchange);
+            let status = client.state(session).await?.status;
+            if matches!(
+                status,
+                SessionStatus::Working {
+                    started_at_ms: None,
+                    ..
+                }
+            ) {
+                return Ok(exchange.id);
             }
         }
         tokio::task::yield_now().await;
@@ -349,22 +362,32 @@ async fn separate_check_results_keep_one_exchange_open_across_three_turns() -> R
             step::response("Started checks"),
         ])
         .await?;
-    test.provider().respond("Saw first check").await?;
+    test.provider()
+        .turn([
+            step::barrier("first-check"),
+            step::response("Saw first check"),
+        ])
+        .await?;
     test.provider().respond("Saw both checks").await?;
 
     let prompt = test.submit("Run both checks").await?;
     let first = test.checks.started("first").await?;
     let second = test.checks.started("second").await?;
-    let original = parked(&test.store, &test.session, 1).await?;
+    let original_id = parked(&mut test.client, &test.store, &test.session).await?;
     let follow_up = test.queue("Follow up after both checks").await?;
     first.exit(1)?;
-    assert_eq!(parked(&test.store, &test.session, 2).await?.id, original.id);
+    test.client.wait(&test.session, "first-check").await?;
+    test.client.release(&test.session, "first-check").await?;
+    assert_eq!(
+        parked(&mut test.client, &test.store, &test.session).await?,
+        original_id
+    );
     // The first continuation must leave the user's prompt queued and editable.
     test.withdraw(follow_up).await?;
     second.exit(0)?;
     let exchange = test.settled(&prompt).await?;
     assert_eq!(test.store.list_exchange(&test.session)?.len(), 1);
-    assert_eq!(exchange.id, original.id);
+    assert_eq!(exchange.id, original_id);
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert_eq!(exchange.turn.len(), 3);
     assert_eq!(
@@ -411,8 +434,21 @@ async fn failed_check_follow_up_preserves_the_interim_answer() -> Result<()> {
         turn.sink.send_wait(activity(event)?).await?;
     }
     turn.finish(COMPLETED)?;
-    let waiting = parked(&test.store, &test.session, 1).await?;
-    assert!(waiting.response().is_none());
+    parked(&mut test.client, &test.store, &test.session).await?;
+    assert!(
+        !transcript
+            .snapshot()
+            .await?
+            .block
+            .iter()
+            .any(|block| block
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref())
+                .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")),
+        "interim reply presented as final before check completed"
+    );
     check.exit(0)?;
     let follow_up = turns.recv().await.context("missing check follow-up")?;
     let forge_provider_api::forge::TurnKind::CheckResult { result } =

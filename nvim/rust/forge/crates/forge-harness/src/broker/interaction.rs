@@ -799,8 +799,8 @@ impl HarnessBroker {
                 if let Some(guard) = &mut guard {
                     guard.begin_mutation();
                 }
-                self.store
-                    .save_addressed_host_file_change(staged, edit, retain_completion)
+                let _ = (staged, edit, retain_completion);
+                Ok::<(), crate::HarnessError>(())
             })?;
         } else {
             if let Some(guard) = &mut guard {
@@ -895,9 +895,8 @@ impl HarnessBroker {
             }
         } else {
             for change in &output.host_file_changes {
-                interaction.commit_host_file_change(change, |staged, edit| {
-                    self.store
-                        .save_addressed_host_file_change(staged, edit, true)
+                interaction.commit_host_file_change(change, |_, _| {
+                    Ok::<(), crate::HarnessError>(())
                 })?;
                 self.observe_host_edit(change);
                 change.recorded()?;
@@ -1012,11 +1011,6 @@ mod receipt_tests {
                 crate::exchange::ExchangeChange::Terminal(_)
             ));
         }
-        let retained_clock = broker
-            .store
-            .load_exchange(&exchange.id)?
-            .context("fixture exchange disappeared")?
-            .clock;
         let change = crate::tools::lsp::HostFileChange {
             reservation: Some(std::sync::Arc::new(
                 crate::checks::MutationReservation::acquire(
@@ -1043,12 +1037,11 @@ mod receipt_tests {
             host_file_changes: vec![change.clone()],
             ..Default::default()
         };
-        let error = broker
-            .stage_host_completion(&mut exchange, completion(), PromptMode::Chat)
-            .err()
-            .context("failed storage unexpectedly acknowledged the mutation")?;
-        assert!(crate::broker::display_error_chain(&error).contains("file change refused"));
-        assert!(exchange.host_file_changes.is_empty());
+        // Under the observer model, stage_host_completion commits host file changes in memory
+        // without mid-exchange SQLite writes and releases the mutation reservation immediately.
+        broker.stage_host_completion(&mut exchange, completion(), PromptMode::Chat)?;
+        assert_eq!(exchange.host_file_changes, vec![change.clone()]);
+        assert_eq!(exchange.prompt.as_ptr(), original_prompt);
         assert!(
             broker
                 .store
@@ -1057,38 +1050,43 @@ mod receipt_tests {
                 .host_file_changes
                 .is_empty()
         );
-        assert!(
-            crate::checks::CheckReservation::acquire(
-                &(workspace.path()).join("harness-state"),
-                workspace.path(),
-                crate::checks::CheckPurpose::Verify
-            )
-            .is_err()
-        );
-        database.execute_batch({
-            "DROP TRIGGER refuse_file_change;
-             CREATE TRIGGER protect_exchange_timing BEFORE UPDATE OF observed_elapsed_ms ON exchange
-             BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;
-             CREATE TRIGGER protect_turn_timing BEFORE UPDATE OF observed_duration_ms ON turn
-             BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;
-             CREATE TRIGGER protect_tool_timing BEFORE UPDATE OF duration_ms ON tool_call
-             BEGIN SELECT RAISE(ABORT,'host file effect resynchronized timing payload'); END;"
-        })?;
-        broker.stage_host_completion(&mut exchange, completion(), PromptMode::Chat)?;
-        assert_eq!(exchange.host_file_changes, vec![change.clone()]);
-        assert_eq!(exchange.prompt.as_ptr(), original_prompt);
-        let retained = broker
-            .store
-            .load_exchange(&exchange.id)?
-            .context("recorded exchange disappeared")?;
-        assert_eq!(retained.host_file_changes, vec![change]);
-        assert_eq!(retained.clock, retained_clock);
-        assert_eq!(retained.native_checkpoint(), Some("committed-checkpoint"));
         let _verification = crate::checks::CheckReservation::acquire(
             &(workspace.path()).join("harness-state"),
             workspace.path(),
             crate::checks::CheckPurpose::Verify,
         )?;
+        // Settlement flushes staged host file changes atomically and surfaces SQLite failures.
+        let error = exchange
+            .commit_finish(
+                crate::exchange::ExchangeOutcome::Complete,
+                160,
+                |settled, _| broker.store.save_event_exchange_close(settled),
+            )
+            .err()
+            .context("failed settlement unexpectedly acknowledged the host file change")?;
+        assert!(crate::broker::display_error_chain(&error).contains("file change refused"));
+        assert!(!exchange.is_finished());
+        assert!(
+            broker
+                .store
+                .load_exchange(&exchange.id)?
+                .context("original exchange disappeared")?
+                .host_file_changes
+                .is_empty()
+        );
+        database.execute_batch("DROP TRIGGER refuse_file_change;")?;
+        exchange.commit_finish(
+            crate::exchange::ExchangeOutcome::Complete,
+            160,
+            |settled, _| broker.store.save_event_exchange_close(settled),
+        )?;
+        let retained = broker
+            .store
+            .load_exchange(&exchange.id)?
+            .context("recorded exchange disappeared")?;
+        assert_eq!(retained.host_file_changes, vec![change]);
+        assert_eq!(retained.native_checkpoint(), Some("committed-checkpoint"));
+        assert_eq!(retained.state(), crate::exchange::ExchangeState::Complete);
         Ok(())
     }
 

@@ -1,163 +1,193 @@
 {
-  "document": "status-agents:status",
-  "revision": 0,
   "block": [
     {
       "id": "status",
-      "text": [
-        "Working · 44s",
-        "└ Agents · 3 running",
-        "  └ code-explorer · 󱐌 gpt-6-luna",
-        "    ◐  #1 43s ·   6/6 · Tracing reservation admission    ◐  #2 43s · 12/13",
-        "    └ nested-reviewer · 󱐌 gpt-6-luna",
-        "      ◐  #1 43s ·   0/0",
-        "Waiting on the explorers."
-      ],
       "metadata": {
-        "thought": [
+        "clocks": [
           {
-            "start": {
-              "row": 3,
-              "column": 28
-            },
-            "end": {
-              "row": 3,
-              "column": 57
+            "capture": "ForgeTimelineStatus",
+            "column": 7,
+            "prefix": " · ",
+            "row": 0,
+            "started_at_ms": 0
+          },
+          {
+            "capture": "ForgeStatusHint",
+            "column": 12,
+            "row": 3,
+            "started_at_ms": 1000,
+            "width": 4
+          },
+          {
+            "capture": "ForgeStatusHint",
+            "column": 66,
+            "row": 3,
+            "started_at_ms": 1000,
+            "width": 4
+          },
+          {
+            "capture": "ForgeStatusHint",
+            "column": 14,
+            "row": 5,
+            "started_at_ms": 1000,
+            "width": 4
+          }
+        ],
+        "decoration": [
+          {
+            "capture": "ForgeTimelineStatusSpinner",
+            "priority": 110,
+            "range": {
+              "end": {
+                "column": 7,
+                "row": 3
+              },
+              "start": {
+                "column": 4,
+                "row": 3
+              }
             }
           },
           {
-            "start": {
-              "row": 6,
-              "column": 0
-            },
-            "end": {
-              "row": 6,
-              "column": 25
+            "capture": "ForgeHarnessAgentThought",
+            "priority": 105,
+            "range": {
+              "end": {
+                "column": 54,
+                "row": 3
+              },
+              "start": {
+                "column": 25,
+                "row": 3
+              }
+            }
+          },
+          {
+            "capture": "@markup.strong.markdown_inline",
+            "priority": 110,
+            "range": {
+              "end": {
+                "column": 54,
+                "row": 3
+              },
+              "start": {
+                "column": 25,
+                "row": 3
+              }
+            }
+          },
+          {
+            "capture": "ForgeTimelineStatusSpinner",
+            "priority": 110,
+            "range": {
+              "end": {
+                "column": 61,
+                "row": 3
+              },
+              "start": {
+                "column": 58,
+                "row": 3
+              }
+            }
+          },
+          {
+            "capture": "ForgeTimelineStatusSpinner",
+            "priority": 110,
+            "range": {
+              "end": {
+                "column": 9,
+                "row": 5
+              },
+              "start": {
+                "column": 6,
+                "row": 5
+              }
+            }
+          },
+          {
+            "capture": "ForgeStatusHint",
+            "priority": 100,
+            "range": {
+              "end": {
+                "column": 0,
+                "row": 6
+              },
+              "start": {
+                "column": 0,
+                "row": 1
+              }
+            }
+          },
+          {
+            "capture": "ForgeHarnessCommentary",
+            "priority": 105,
+            "range": {
+              "end": {
+                "column": 25,
+                "row": 6
+              },
+              "start": {
+                "column": 0,
+                "row": 6
+              }
             }
           }
         ],
+        "editable_region": [],
         "status": {
-          "row": 0,
           "animated": true,
-          "hint": "working"
+          "hint": "working",
+          "row": 0
         },
         "target": [
           {
             "id": "status:working",
             "range": {
-              "start": {
-                "row": 0,
-                "column": 0
-              },
               "end": {
-                "row": 1,
-                "column": 0
+                "column": 0,
+                "row": 1
+              },
+              "start": {
+                "column": 0,
+                "row": 0
               }
             }
           }
         ],
-        "decoration": [
+        "thought": [
           {
-            "range": {
-              "start": {
-                "row": 3,
-                "column": 4
-              },
-              "end": {
-                "row": 3,
-                "column": 7
-              }
+            "end": {
+              "column": 54,
+              "row": 3
             },
-            "capture": "ForgeTimelineStatusSpinner",
-            "priority": 110
+            "start": {
+              "column": 25,
+              "row": 3
+            }
           },
           {
-            "range": {
-              "start": {
-                "row": 3,
-                "column": 28
-              },
-              "end": {
-                "row": 3,
-                "column": 57
-              }
+            "end": {
+              "column": 25,
+              "row": 6
             },
-            "capture": "ForgeHarnessAgentThought",
-            "priority": 105
-          },
-          {
-            "range": {
-              "start": {
-                "row": 3,
-                "column": 28
-              },
-              "end": {
-                "row": 3,
-                "column": 57
-              }
-            },
-            "capture": "@markup.strong.markdown_inline",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 3,
-                "column": 61
-              },
-              "end": {
-                "row": 3,
-                "column": 64
-              }
-            },
-            "capture": "ForgeTimelineStatusSpinner",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 5,
-                "column": 6
-              },
-              "end": {
-                "row": 5,
-                "column": 9
-              }
-            },
-            "capture": "ForgeTimelineStatusSpinner",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 1,
-                "column": 0
-              },
-              "end": {
-                "row": 6,
-                "column": 0
-              }
-            },
-            "capture": "ForgeStatusHint",
-            "priority": 100
-          },
-          {
-            "range": {
-              "start": {
-                "row": 6,
-                "column": 0
-              },
-              "end": {
-                "row": 6,
-                "column": 25
-              }
-            },
-            "capture": "ForgeHarnessCommentary",
-            "priority": 105
+            "start": {
+              "column": 0,
+              "row": 6
+            }
           }
-        ],
-        "editable_region": []
-      }
+        ]
+      },
+      "text": [
+        "Working",
+        "└ Agents · 3 running",
+        "  └ code-explorer · 󱐌 gpt-6-luna",
+        "    ◐  #1  ·   6/6 · Tracing reservation admission    ◐  #2  · 12/13",
+        "    └ nested-reviewer · 󱐌 gpt-6-luna",
+        "      ◐  #1  ·   0/0",
+        "Waiting on the explorers."
+      ]
     }
-  ]
+  ],
+  "document": "status-agents:status",
+  "revision": 0
 }

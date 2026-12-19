@@ -1,98 +1,126 @@
 {
-  "document": "status-layout:status",
-  "revision": 0,
   "block": [
     {
       "id": "status",
-      "text": [
-        "Working · 18s · 2/4 checks finished",
-        "├ ✓ format · 1s · passed",
-        "├ ✗ lint · 2s · failed · unknown field",
-        "├ ⠋ tests · 15s · Building · test targets · Running session tests",
-        "└ ○ Lua host tests · case · 1 · queued",
-        "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
-      ],
       "metadata": {
-        "thought": [
+        "clocks": [
           {
-            "start": { "row": 5, "column": 0 },
-            "end": { "row": 5, "column": 80 }
+            "capture": "ForgeTimelineStatus",
+            "column": 7,
+            "prefix": " · ",
+            "row": 0,
+            "started_at_ms": 0
+          },
+          {
+            "capture": "ForgeStatusHint",
+            "column": 13,
+            "prefix": " · ",
+            "row": 3,
+            "started_at_ms": 3000
           }
         ],
+        "decoration": [
+          {
+            "capture": "ForgeTimelineStatusSpinner",
+            "priority": 110,
+            "range": {
+              "end": {
+                "column": 7,
+                "row": 3
+              },
+              "start": {
+                "column": 4,
+                "row": 3
+              }
+            }
+          },
+          {
+            "capture": "ForgeStatusHint",
+            "priority": 100,
+            "range": {
+              "end": {
+                "column": 0,
+                "row": 5
+              },
+              "start": {
+                "column": 0,
+                "row": 1
+              }
+            }
+          },
+          {
+            "capture": "ForgeHarnessCommentary",
+            "priority": 105,
+            "range": {
+              "end": {
+                "column": 80,
+                "row": 5
+              },
+              "start": {
+                "column": 0,
+                "row": 5
+              }
+            }
+          },
+          {
+            "capture": "@markup.strong.markdown_inline",
+            "priority": 110,
+            "range": {
+              "end": {
+                "column": 58,
+                "row": 5
+              },
+              "start": {
+                "column": 49,
+                "row": 5
+              }
+            }
+          }
+        ],
+        "editable_region": [],
         "status": {
-          "row": 0,
           "animated": true,
-          "hint": "working"
+          "hint": "working",
+          "row": 0
         },
         "target": [
           {
             "id": "status:working",
             "range": {
-              "start": {
-                "row": 0,
-                "column": 0
-              },
               "end": {
-                "row": 1,
-                "column": 0
+                "column": 0,
+                "row": 1
+              },
+              "start": {
+                "column": 0,
+                "row": 0
               }
             }
           }
         ],
-        "decoration": [
+        "thought": [
           {
-            "range": {
-              "start": {
-                "row": 3,
-                "column": 4
-              },
-              "end": {
-                "row": 3,
-                "column": 7
-              }
+            "end": {
+              "column": 80,
+              "row": 5
             },
-            "capture": "ForgeTimelineStatusSpinner",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 1,
-                "column": 0
-              },
-              "end": {
-                "row": 5,
-                "column": 0
-              }
-            },
-            "capture": "ForgeStatusHint",
-            "priority": 100
-          },
-          {
-            "range": {
-              "start": {
-                "row": 5,
-                "column": 0
-              },
-              "end": {
-                "row": 5,
-                "column": 80
-              }
-            },
-            "capture": "ForgeHarnessCommentary",
-            "priority": 105
-          },
-          {
-            "range": {
-              "start": { "row": 5, "column": 49 },
-              "end": { "row": 5, "column": 58 }
-            },
-            "capture": "@markup.strong.markdown_inline",
-            "priority": 110
+            "start": {
+              "column": 0,
+              "row": 5
+            }
           }
-        ],
-        "editable_region": []
-      }
+        ]
+      },
+      "text": [
+        "Working · 2/4 checks finished",
+        "├ ✓ format · 1s · passed",
+        "├ ✗ lint · 2s · failed · unknown field",
+        "├ ⠋ tests · Building · test targets · Running session tests",
+        "└ ○ Lua host tests · case · 1 · queued",
+        "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
+      ]
     }
-  ]
+  ],
+  "document": "status-layout:status",
+  "revision": 0
 }

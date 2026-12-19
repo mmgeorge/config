@@ -699,7 +699,6 @@ pub async fn failed(sink: Option<&SessionUpdateSink>) -> std::io::Error {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProjectionTarget {
     Root,
-    Child,
 }
 
 /// Apply one accepted record edit. A missing predecessor requests the owner's full projection.
@@ -707,7 +706,7 @@ pub(super) fn project_change(
     broker: &super::HarnessBroker,
     source: &crate::exchange::Exchange,
     change: crate::exchange::ExchangeChange,
-    target: ProjectionTarget,
+    _target: ProjectionTarget,
 ) -> crate::error::Result<Option<crate::timeline::stream::TimelinePatch>> {
     use crate::exchange::{ExchangeChange, ToolEdit};
     let status = || -> crate::error::Result<_> {
@@ -728,7 +727,7 @@ pub(super) fn project_change(
     match change {
         ExchangeChange::Unchanged => unreachable!("no-op handled by owner"),
         ExchangeChange::Started { resumed_steering } => {
-            if resumed_steering || target == ProjectionTarget::Child {
+            if resumed_steering {
                 return Ok(None);
             }
             let (phase, thoughts) = status()?;
@@ -741,18 +740,8 @@ pub(super) fn project_change(
             source.metrics.observed_elapsed_ms,
             usage,
         ),
-        ExchangeChange::Context(change) => {
-            crate::error::ensure!(
-                target == ProjectionTarget::Root,
-                "child cannot update root context"
-            );
-            presentation()?.update_exchange_context(&change)
-        }
+        ExchangeChange::Context(change) => presentation()?.update_exchange_context(&change),
         ExchangeChange::Compaction { position, context } => {
-            crate::error::ensure!(
-                target == ProjectionTarget::Root,
-                "child cannot update root compaction"
-            );
             let (phase, thoughts) = status()?;
             presentation()?.update_exchange_compaction_with_context(
                 source,
@@ -763,31 +752,16 @@ pub(super) fn project_change(
             )
         }
         ExchangeChange::Terminal(terminal) => {
-            let phase = (target == ProjectionTarget::Root)
-                .then(status)
-                .transpose()?;
-            presentation()?.update_terminal_turn(
-                &source.id,
-                &terminal,
-                phase.as_ref().map(|(value, thoughts)| (value, *thoughts)),
-            )
+            let (phase, thoughts) = status()?;
+            presentation()?.update_terminal_turn(&source.id, &terminal, Some((&phase, thoughts)))
         }
         ExchangeChange::Read { turn, source_start } => {
             crate::error::ensure!(source.has_turn(&turn), "read lost its original turn");
-            let phase = (target == ProjectionTarget::Root)
-                .then(status)
-                .transpose()?;
-            presentation()?.append_read_rows(
-                source,
-                source_start,
-                phase.as_ref().map(|(value, thoughts)| (value, *thoughts)),
-            )
+            let (phase, thoughts) = status()?;
+            presentation()?.append_read_rows(source, source_start, Some((&phase, thoughts)))
         }
         ExchangeChange::Message(message) => {
             if let Some(input) = message.input {
-                if target == ProjectionTarget::Child {
-                    return Ok(None);
-                }
                 let (phase, thoughts) = status()?;
                 presentation()?.update_root_native_input(
                     source,

@@ -54,45 +54,48 @@ impl MockProvider {
         request: SteeringRequest,
     ) -> Result<session::SteeringAcceptance, ProviderError> {
         let session = self.binding(binding, ProviderOperation::TurnSteer).await?;
-        // A held steer answers once its turn is interrupted, as a provider does that answers a
-        // steer only when the turn ends, or once termination has removed its binding, as a
-        // killed process ends the requests still waiting on it.
+        // A held steer answers once its turn ends or is interrupted, as a provider does that
+        // answers a steer only when the turn ends, or once termination has removed its binding, as
+        // a killed process ends the requests still waiting on it.
         if self
             .control
             .held_steer
             .lock_unpoisoned()
             .contains(&session.owner)
         {
-            let mut interrupted = session
+            let active_turn = session
                 .active
                 .lock()
                 .await
                 .as_ref()
                 .filter(|invocation| invocation.scope == request.scope)
-                .map(|invocation| invocation.cancelled.subscribe());
-            loop {
-                let terminated = self.control.terminated.notified();
-                tokio::pin!(terminated);
-                terminated.as_mut().enable();
-                if !self.bindings.lock().await.contains_key(binding) {
-                    return Err(failure(
-                        ProviderOperation::TurnSteer,
-                        ProviderFailureKind::BindingClosed,
-                    ));
-                }
-                let Some(turn) = interrupted.as_mut() else {
-                    terminated.await;
-                    continue;
-                };
-                if *turn.borrow() {
-                    // The interrupted turn refuses the steer below.
-                    break;
-                }
-                tokio::select! {
-                    () = &mut terminated => {}
-                    changed = turn.changed() => {
-                        if changed.is_err() {
-                            interrupted = None;
+                .map(|invocation| (invocation.cancelled.subscribe(), invocation.settled.subscribe()));
+            if let Some((mut cancelled, mut settled)) = active_turn {
+                loop {
+                    let terminated = self.control.terminated.notified();
+                    tokio::pin!(terminated);
+                    terminated.as_mut().enable();
+                    if !self.bindings.lock().await.contains_key(binding) {
+                        return Err(failure(
+                            ProviderOperation::TurnSteer,
+                            ProviderFailureKind::BindingClosed,
+                        ));
+                    }
+                    if *cancelled.borrow() || settled.borrow().is_some() {
+                        // The interrupted or settled turn refuses the steer below.
+                        break;
+                    }
+                    tokio::select! {
+                        () = &mut terminated => {}
+                        changed = cancelled.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        changed = settled.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
                         }
                     }
                 }

@@ -469,21 +469,12 @@ impl SessionDocument<'_> {
                 Box::new(opened),
             )));
         }
-        let synchronize = matches!(
-            &request,
-            PresentationRequest::Sync { .. } | PresentationRequest::HistoryBefore { .. }
-        );
         let mut result = presentation.dispatch(request)?;
-        if synchronize {
-            controller
-                .publications
-                .flush_document(&mut presentation, true)?;
-            if let PresentationReply::Sync(sync) = &mut result
-                && sync.syntax_pending
-            {
-                self.runtime.schedule_syntax(&controller, &mut presentation);
-                sync.syntax_pending = false;
-            }
+        if let PresentationReply::Sync(sync) = &mut result
+            && sync.syntax_pending
+        {
+            self.runtime.schedule_syntax(&controller, &mut presentation);
+            sync.syntax_pending = false;
         }
         Ok(DocumentReply::Presentation(result))
     }

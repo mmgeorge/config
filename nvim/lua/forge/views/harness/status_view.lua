@@ -5,14 +5,12 @@
 ---@field alive fun(): boolean
 ---@field notice fun(message: string)
 ---@field recover? fun(document: table)
----@field refresh? fun()
 ---@field status_context? fun(): HarnessStatusContext, ForgeViewCommandSet
 ---@field on_resize? fun()
 
 ---@class HarnessStatusView
 ---@field buffer integer
 ---@field window? integer
----@field native? table
 ---@field snapshot? table
 ---@field context HarnessStatusContext
 ---@field commands ForgeViewCommandSet
@@ -22,12 +20,13 @@
 ---@field leading_rows integer Blank rows before the composed status in the split.
 ---@field namespace integer
 ---@field animation_namespace integer
+---@field clock_namespace integer
 ---@field group integer
 ---@field stop_animation? fun()
 ---@field animation_interval? integer
 ---@field phase_frame? string
 ---@field check_frame? string
----@field label_timer? uv.uv_timer_t Requests the synchronization that brings the next elapsed label.
+---@field clock_labels table<integer, string>
 ---@field release_geometry? fun()
 ---@field closed boolean
 ---@field suspended boolean
@@ -37,8 +36,8 @@
 ---@field details? {window: integer, origin: integer, buffer: integer}
 local StatusView = {}
 StatusView.__index = StatusView
-local replica = require("forge.buffer")
 local position = require("forge.buffer_view")
+local replica = require("forge.buffer")
 local spinner = require("forge.render.spinner")
 local hint = require("forge.views.harness.status_hint")
 local command_line_redraw = require("forge.infra.command_line_redraw")
@@ -51,6 +50,7 @@ function StatusView.new(options)
   local self = setmetatable({ options = options, context = {}, commands = { action_by_id = {}, order = {} },
     buffer = vim.api.nvim_create_buf(false, true), namespace = vim.api.nvim_create_namespace(""),
     animation_namespace = vim.api.nvim_create_namespace(""),
+    clock_namespace = vim.api.nvim_create_namespace(""), clock_labels = {},
     closed = false, suspended = false, leading_rows = 0 }, StatusView)
   vim.bo[self.buffer].buftype = "nofile"
   vim.bo[self.buffer].bufhidden = "hide"
@@ -110,25 +110,27 @@ function StatusView:pin_view()
   end)
 end
 
----Validate the hidden native document without changing the split or its resize callbacks.
----@param snapshot table
+---Validate the status snapshot without changing the split or its resize callbacks.
+---@param snapshot? table
 ---@param done fun(ok: boolean)
 function StatusView:prepare(snapshot, done)
-  if self.closed then done(false) return end
+  if self.closed or not self.options.alive() then done(false) return end
   if type(snapshot) ~= "table" or snapshot.document ~= self.options.transcript.document .. ":status" then
     self.options.notice("Harness status response has an invalid document identity")
     done(false)
     return
   end
-  if self.snapshot and snapshot.revision < self.snapshot.revision then done(false) return end
-  if self.native and self.native.status == "Applied" and snapshot.revision == self.native.revision then done(true) return end
-  if not self.native then
-    self.native = replica.open(snapshot.document, { filetype = "ForgeHarnessStatus", notice = self.options.notice,
-      recover = function() if self.options.recover then self.options.recover(self.native) end end })
+  if type(snapshot.revision) ~= "number" or snapshot.revision < 0 or snapshot.revision ~= math.floor(snapshot.revision)
+    or type(snapshot.block) ~= "table" then
+    self.options.notice("Harness status response is malformed")
+    done(false)
+    return
   end
-  replica.apply_async(self.native, snapshot, function() return not self.closed and self.options.alive() end, function(result)
-    done(result.kind == "Applied")
-  end)
+  if self.snapshot and self.snapshot.revision and snapshot.revision < self.snapshot.revision then
+    done(false)
+    return
+  end
+  done(true)
 end
 
 ---@param snapshot table
@@ -173,8 +175,15 @@ function StatusView:render(context, commands)
   ---Measure wrapped previews with the owning window's display options.
   local function compose()
     local content = hint.compose(self.snapshot or { block = {} }, self.context, self.commands, width)
+    local row0_clock_cells = 0
+    for _, clock in ipairs(content.clocks or {}) do
+      if clock.row == 0 then
+        row0_clock_cells = row0_clock_cells + vim.fn.strdisplaywidth(clock.prefix or "")
+          + (clock.width or 4) + vim.fn.strdisplaywidth(clock.suffix or "")
+      end
+    end
     local single_spinner = #content.lines == 1 and content.animated == 0
-      and vim.fn.strdisplaywidth(content.lines[1]) <= width
+      and vim.fn.strdisplaywidth(content.lines[1]) + row0_clock_cells <= width
     return { content = content, leading_rows = single_spinner and 1 or 0 }
   end
   local display = valid_window and vim.api.nvim_win_call(window, compose) or compose()
@@ -230,6 +239,22 @@ function StatusView:draw_animation(now)
     end
     self.check_frame = circle
   end
+  if content.clocks and #content.clocks > 0 then
+    local wall_now = replica.clock_now_ms()
+    for index, clock in ipairs(content.clocks) do
+      local label = replica.format_clock(clock, wall_now)
+      if label ~= self.clock_labels[index] then
+        vim.api.nvim_buf_set_extmark(self.buffer, self.clock_namespace, clock.row + self.leading_rows, clock.column, {
+          id = index,
+          virt_text = { { label, clock.capture } },
+          virt_text_pos = "inline",
+          right_gravity = false,
+        })
+        self.clock_labels[index] = label
+        changed = true
+      end
+    end
+  end
   if changed then command_line_redraw.request() end
 end
 
@@ -240,7 +265,8 @@ function StatusView:update_animation()
   local interval
   if visible and content then
     if content.animated then interval = spinner.frame_interval_ms
-    elseif content.spinners and #content.spinners > 0 then interval = spinner.circle_frame_interval_ms end
+    elseif content.spinners and #content.spinners > 0 then interval = spinner.circle_frame_interval_ms
+    elseif content.clocks and #content.clocks > 0 then interval = 1000 end
   end
   if self.stop_animation and self.animation_interval ~= interval then
     self.stop_animation()
@@ -248,7 +274,8 @@ function StatusView:update_animation()
   end
   if not valid then return end
   vim.api.nvim_buf_clear_namespace(self.buffer, self.animation_namespace, 0, -1)
-  self.phase_frame, self.check_frame = nil, nil
+  vim.api.nvim_buf_clear_namespace(self.buffer, self.clock_namespace, 0, -1)
+  self.phase_frame, self.check_frame, self.clock_labels = nil, nil, {}
   if content and content.waiting and visible then
     vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.waiting + self.leading_rows, 0,
       { id = 1, virt_text = { { "◷", "ForgeStatusHint" } }, virt_text_win_col = 0 })
@@ -258,29 +285,6 @@ function StatusView:update_animation()
   if self.stop_animation then return end
   self.animation_interval = interval
   self.stop_animation = require("forge.infra.render_loop").every(interval, function(now) self:draw_animation(now) end)
-end
-
----Request one synchronization after `delay_ms`, when the host reports that a running elapsed
----label shows its next value. Rust renders the labels and a silent tool produces no host events,
----so this request is what advances them; `nil` cancels a pending request because no clock runs.
----@param delay_ms? integer
-function StatusView:schedule_refresh(delay_ms)
-  if self.label_timer then
-    self.label_timer:stop()
-    self.label_timer:close()
-    self.label_timer = nil
-  end
-  local refresh = self.options.refresh
-  if self.closed or not refresh or type(delay_ms) ~= "number" then return end
-  local timer, failure = vim.uv.new_timer()
-  if not timer then self.options.notice("Could not start the status label timer: " .. tostring(failure)) return end
-  self.label_timer = timer
-  timer:start(math.max(0, math.ceil(delay_ms)), 0, vim.schedule_wrap(function()
-    if self.label_timer ~= timer then return end
-    self.label_timer = nil
-    timer:close()
-    if not self.closed and self.options.alive() then refresh() end
-  end))
 end
 
 function StatusView:resize()
@@ -397,10 +401,8 @@ function StatusView:close(wiping)
   self:suspend(true)
   self.closed = true
   if self.release_geometry then self.release_geometry() end
-  self:schedule_refresh(nil)
   vim.api.nvim_del_augroup_by_id(self.group)
   if self.details and vim.api.nvim_win_is_valid(self.details.window) then vim.api.nvim_win_close(self.details.window, true) end
-  if self.native then replica.close(self.native) end
   if not wiping and vim.api.nvim_buf_is_valid(self.buffer) then vim.api.nvim_buf_delete(self.buffer, { force = true }) end
 end
 

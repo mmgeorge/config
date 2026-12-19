@@ -1,8 +1,7 @@
-use crate::error::{Context, Result, ensure};
+use crate::error::{Result, ensure};
 
 use crate::exchange::{
-    AcceptedInputSourceEdit, Exchange, ExchangeInput, ExchangeResumePredecessor, MessageUpdate,
-    NativeInputHistoryEdit, NativeInputSourceEdit,
+    AcceptedInputSourceEdit, Exchange, ExchangeInput, ExchangeResumePredecessor,
 };
 
 use super::SqliteStore;
@@ -24,99 +23,6 @@ impl SqliteStore {
             return Err(failure.into());
         }
         self.save_event_exchange_resume(exchange, previous)
-    }
-
-    /// Commit a native user echo and the accepted input it identifies.
-    pub(crate) fn save_addressed_native_input(
-        &mut self,
-        exchange: &Exchange,
-        input: Option<(&MessageUpdate, &NativeInputHistoryEdit)>,
-    ) -> Result<bool> {
-        use crate::provider::ScopeOwner;
-
-        let Some((update, edit)) = input else {
-            return Ok(false);
-        };
-        let (address, item) = update.address();
-        let message = exchange
-            .turn_by_address(address)
-            .and_then(|turn| turn.provider_message(item))
-            .context("native input has no recorded message")?;
-        ensure!(
-            message.kind() == crate::turn::MessageKind::User,
-            "native input changed message kind"
-        );
-        let Some(receipt) = message.submission_id() else {
-            return Ok(false);
-        };
-        let record = Self::event_prompt_receipt(&self.data_root, receipt)?;
-        ensure!(
-            record.request.owner()? == address.scope.owner()
-                && record
-                    .steering_target()
-                    .is_none_or(|(scope, _)| scope == &address.scope),
-            "native input echo belongs to another invocation owner"
-        );
-        // The first echo moves the prompt or leaves an anchor for its acknowledgement.
-        let consumed = matches!(
-            &edit.source,
-            Some(NativeInputSourceEdit::Append { .. } | NativeInputSourceEdit::MoveConsumed { .. })
-        );
-        let now_ms = crate::provider::retry::now_ms();
-        let writer = self.connection.writer(&self.data_root)?;
-        let pending = writer.pending(&exchange.session_id);
-        writer.commit_borrowed(
-            super::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                super::event_store::commit_message(transaction, exchange, now_ms, update)?;
-                let carried = edit
-                    .restarted
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>();
-                forge_harness_storage::ensure!(
-                    carried.iter().all(|id| record
-                        .request
-                        .input
-                        .turn()
-                        .restarted_steering_ids()
-                        .any(|value| value == *id)),
-                    "native input confirmed someone else's carried steer"
-                );
-                for id in super::event_store::retain_carried_steering(
-                    transaction,
-                    exchange,
-                    &address.scope,
-                    receipt,
-                    pending.as_deref(),
-                    &carried,
-                    now_ms,
-                )? {
-                    transaction.remove_pending(&exchange.session_id, &id)?;
-                }
-                if let Some(input_id) = record.input_message_id.as_deref().filter(|_| {
-                    consumed && record.task_receipt.is_none() && record.steering_target().is_some()
-                }) {
-                    if let Some(NativeInputSourceEdit::MoveConsumed { id, .. }) = &edit.source {
-                        forge_harness_storage::ensure!(
-                            input_id == id,
-                            "native input moved an unrelated prompt"
-                        );
-                    }
-                    super::event_store::retain_accepted_steering(
-                        transaction,
-                        &address.scope,
-                        &record,
-                        input_id,
-                        true,
-                        message.opened_at_ms(),
-                    )?;
-                    transaction.remove_pending(&exchange.session_id, input_id)?;
-                }
-                Ok(())
-            },
-        )?;
-        Ok(true)
     }
 
     /// Commit an accepted input before applying its prepared placement in memory.
@@ -178,38 +84,6 @@ impl SqliteStore {
                         now_ms,
                     )?;
                     transaction.remove_pending(&exchange.session_id, &prompt.id)
-                },
-            )
-            .map_err(crate::HarnessError::from)
-    }
-
-    /// Retain late native proof of the stopped invocation's steering acceptance.
-    pub(crate) fn retain_stopped_steer_echo(
-        &mut self,
-        scope: &crate::provider::InvocationScope,
-        record: &crate::provider::submission::SubmissionRecord,
-        input_id: &str,
-        _source_item_id: &str,
-        now_ms: i64,
-    ) -> Result<()> {
-        use crate::provider::ScopeOwner;
-
-        let owner = scope.owner();
-        let session_id = owner.session_id().as_str();
-        let writer = self.connection.writer(&self.data_root)?;
-        writer
-            .commit_borrowed(
-                super::writer::WriteScope::Session(session_id.to_owned()),
-                |transaction| {
-                    super::event_store::retain_accepted_steering(
-                        transaction,
-                        scope,
-                        record,
-                        input_id,
-                        true,
-                        now_ms,
-                    )?;
-                    transaction.remove_pending(session_id, input_id)
                 },
             )
             .map_err(crate::HarnessError::from)

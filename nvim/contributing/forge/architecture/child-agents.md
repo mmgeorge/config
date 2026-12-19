@@ -6,9 +6,11 @@ The active provider owns delegation. It chooses the role, context, model, capaci
 
 Main can start [project checks](project-checks.md#explicit-selection-and-execution) while a child works. The provider can launch children while checks run. These operations share a workspace, so edits during a run can affect the inputs a check reads.
 
-The [provider runtime](../../../rust/forge/crates/forge-provider-runtime/src/agent.rs) registers a child against the original parent turn before publishing its items. The link can also identify the delegating tool. Each child has its own turn address and activity writer on the provider stream. The [broker](../../../rust/forge/crates/forge-harness/src/broker/observed_agents.rs) scopes child identities and threads to the binding, keeping delayed events separate from a replacement conversation. A child completion updates its own record. It cannot settle the parent's turn or advance a task.
+The [provider runtime](../../../rust/forge/crates/forge-provider-runtime/src/agent.rs) registers a child against the original parent turn before publishing its items. The link can also identify the delegating tool. Each child has its own turn address and activity writer on the provider stream. The [broker](../../../rust/forge/crates/forge-harness/src/broker/observed_agents.rs) scopes child identities and threads to the binding, keeping delayed events separate from a replacement conversation. `ObservedChildren` stores each live `ObservedAgent` in a flat map and validates binding, thread, and turn ownership against the registered head before mutating the child's exchanges in place. A child completion updates its own record. It cannot settle the parent's turn or advance a task.
 
-The [timeline](timeline.md#exchange-content) consumes these records. A launch acknowledgement, a returned handle, a final message and confirmed collection describe different stages of work. Losing observation can leave the outcome unconfirmed. It does not establish that a writer stopped.
+The [timeline](timeline.md#exchange-content) mirrors live children into a flat `observed_agents` side store keyed by `(parent_exchange_id, history_key)` and mutates them in place as incremental changes arrive. Child timelines never embed inside the parent exchange's `Thought` fold. Instead, a child update refreshes only the targets whose state changed: the parent exchange's `Agents` summary fold via `ChildSummary`, the status bar's running `StatusAgent` rows fed directly from `observed_agents`, and any open `SelectAgent` view scoped to that child. At parent settlement, the settlement writer flushes all observed children for that exchange together with the parent in one SQLite transaction.
+
+A launch acknowledgement, a returned handle, a final message and confirmed collection describe different stages of work. Losing observation can leave the outcome unconfirmed. It does not establish that a writer stopped.
 
 ## Child attribution
 
@@ -27,15 +29,11 @@ Interactive delegation and main-only tool isolation are separate capabilities. *
 | Copilot | Native task tools | Best effort. Forge restricts attributed child tool calls. Calls without child attribution may use Main's tool context. |
 | Antigravity | Native tools in the interactive ACP profile | Disabled. Shared MCP requests do not reliably distinguish Main from a child. |
 
-A provider can route [approval requests](permissions.md#native-child-callbacks) without identifying the child. Permission prompts and tool isolation use separate evidence. The editor exposes parent Stop and read-only child inspection. A parent interruption does not guarantee that every detached descendant stopped. Forge offers no manual spawn, child messaging, follow-up queue or individual cancellation action.
+A provider can route [approval requests](permissions.md#native-child-callbacks) without identifying the child. Permission prompts and tool isolation use separate evidence. The editor exposes parent Stop and read-only child inspection. A parent interruption does not guarantee that every detached descendant stopped. Forge offers no manual spawn, child messaging, follow-up queue or individual cancellation action. The mock provider emits native child events through the same observation path as interactive providers.
 
 ## Agent definitions
 
 [Provider configuration](provider-configuration.md#agent-preferences) determines which roles Forge can inspect or customize. A reported name provides no execution authority. The provider may still reject a role, apply its own tool restrictions or resolve a different model. Reported execution settings belong to the observed run.
-
-## Older sessions and the mock provider
-
-Saved managed assignments retain their historical identities and transcripts. Opening one grants no execution authority. The mock provider emits native lifecycle events through the same observation path as interactive providers. Tests seed archived assignments directly when they need to exercise history readers.
 
 ## Session inspection
 
@@ -43,8 +41,8 @@ Forge can recover some missing replies during active observation. Codex reads a 
 
 Reopening a session reads the evidence Forge saved. It does not start a provider or search native transcript directories.
 
-The parent timeline keeps individual links under Thought and a separate Agents fold per exchange. The fold counts child identities independently of display names or the number of reported turns. The live view derives measurements from child exchanges. Each native notice stores a compact summary alongside its detail so saved views can render the same rows without reconstructing child turns. The child’s observed model and thinking level take precedence over role preferences. Missing measurements stay unknown.
+Live and saved parent timelines share the same non-embedded presentation. Each parent exchange renders a collapsed `Agents` summary fold from `ChildSummary` records, counting child identities independently of display names or the number of reported turns. Expanding `Agents` shows one row per child, and selecting a row or choosing a child from the agent picker opens an on-demand `SelectAgent` view. `SelectAgent` reads active children from the live `observed_agents` side store first and falls back to saved SQLite history for settled children, receiving live incremental updates while open. The child's observed model and thinking level take precedence over role preferences. Missing measurements stay unknown.
 
-When a session forks, the picker lists saved native children from the exchanges the fork inherited. The timeline keeps the same read-only links. Selecting a child checks its original exchange against that history before opening the transcript. Later work in the source session stays outside the fork.
+When a session forks, the picker lists saved native children from the exchanges the fork inherited. The timeline keeps the same read-only `Agents` summary rows. Selecting a child checks its original exchange against that history before opening the transcript. Later work in the source session stays outside the fork.
 
 Inspection reads saved history through a read-only snapshot. Access depends on the caller's permission to read the target workspace. The target session's grants do not transfer. Results are paged, and diagnostic log inspection omits private fields. Reading history never acquires execution ownership of the inspected session.

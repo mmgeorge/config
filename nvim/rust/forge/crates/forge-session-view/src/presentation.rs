@@ -372,8 +372,8 @@ impl<Activity> OpenPresentation<Activity> {
         }
         Ok(())
     }
-    fn retain_patch(&mut self, patch: BufferPatch) -> Result<()> {
-        let bytes = crate::limits::serialized_size(&patch)?;
+    fn retain_patch(&mut self, patch: BufferPatch) {
+        let bytes = estimate_patch_bytes(&patch);
         while self.pending.len() >= 64 || self.pending_bytes + bytes > MAX_PENDING_BYTES {
             let Some((_, removed)) = self.pending.pop_front() else {
                 break;
@@ -387,7 +387,6 @@ impl<Activity> OpenPresentation<Activity> {
             self.pending.clear();
             self.pending_bytes = 0;
         }
-        Ok(())
     }
 
     /// Publish only visible section changes, coalescing source edits while batching.
@@ -413,8 +412,142 @@ impl<Activity> OpenPresentation<Activity> {
             }
         };
         for patch in patches {
-            self.retain_patch(patch)?;
+            self.retain_patch(patch);
         }
+        Ok(())
+    }
+}
+
+/// Estimate wire byte size in O(1) per edit from patch field sizes without JSON serialization.
+fn estimate_patch_bytes(patch: &BufferPatch) -> usize {
+    const PATCH_BASE_OVERHEAD: usize = 160;
+    const TEXT_EDIT_OVERHEAD: usize = 80;
+    const ROW_JSON_OVERHEAD: usize = 4;
+    const BLOCK_EDIT_OVERHEAD: usize = 64;
+    const BLOCK_ID_OVERHEAD: usize = 3;
+    const METADATA_EDIT_OVERHEAD: usize = 128;
+    const METADATA_ITEM_OVERHEAD: usize = 96;
+    const FOLD_ITEM_OVERHEAD: usize = 128;
+
+    let mut bytes = PATCH_BASE_OVERHEAD.saturating_add(patch.document.0.len());
+    for edit in &patch.text_edit {
+        bytes = bytes
+            .saturating_add(TEXT_EDIT_OVERHEAD)
+            .saturating_add(edit.text.byte_count())
+            .saturating_add(edit.text.row_count().saturating_mul(ROW_JSON_OVERHEAD));
+    }
+    for edit in &patch.block_edit {
+        bytes = bytes.saturating_add(BLOCK_EDIT_OVERHEAD);
+        for id in &edit.inserted {
+            bytes = bytes
+                .saturating_add(id.0.len())
+                .saturating_add(BLOCK_ID_OVERHEAD);
+        }
+    }
+    for id in &patch.removed_block {
+        bytes = bytes
+            .saturating_add(id.0.len())
+            .saturating_add(BLOCK_ID_OVERHEAD);
+    }
+    for edit in &patch.metadata_edit {
+        let meta = &edit.metadata;
+        let item_count = meta
+            .decoration
+            .len()
+            .saturating_add(meta.visible_decoration.len())
+            .saturating_add(meta.source_highlight.len())
+            .saturating_add(meta.target.len())
+            .saturating_add(meta.markdown_segment.len())
+            .saturating_add(meta.thought.len())
+            .saturating_add(meta.conceal.len())
+            .saturating_add(meta.source_overlay.len())
+            .saturating_add(meta.editable_region.len())
+            .saturating_add(meta.gutter.len())
+            .saturating_add(meta.collapse.len())
+            .saturating_add(meta.section.len())
+            .saturating_add(meta.source_lines.len())
+            .saturating_add(meta.gaps.len());
+        bytes = bytes
+            .saturating_add(METADATA_EDIT_OVERHEAD)
+            .saturating_add(edit.block.0.len())
+            .saturating_add(item_count.saturating_mul(METADATA_ITEM_OVERHEAD))
+            .saturating_add(meta.fold.len().saturating_mul(FOLD_ITEM_OVERHEAD))
+            .saturating_add(meta.prompt_preview.as_ref().map_or(0, String::len));
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_buffer::block::BlockMetadata;
+    use forge_buffer::identity::BlockId;
+    use forge_buffer::patch::{BlockOrderEdit, MetadataEdit, TextEdit};
+    use forge_buffer::text::BufferText;
+
+    fn sample_patch(base: u64, text_len: usize) -> BufferPatch {
+        let text = BufferText::from_rows([&"x".repeat(text_len)]).unwrap();
+        BufferPatch {
+            document: DocumentId("doc".into()),
+            base: DocumentRevision(base),
+            next: DocumentRevision(base + 1),
+            base_rows: 1,
+            next_rows: 1,
+            base_blocks: 1,
+            next_blocks: 1,
+            text_edit: vec![TextEdit {
+                start_row: 0,
+                removed_rows: 1,
+                text,
+                append_column: None,
+            }],
+            metadata_edit: vec![MetadataEdit {
+                block: BlockId("block-1".into()),
+                row_count: 1,
+                metadata: BlockMetadata::default(),
+            }],
+            removed_block: Vec::new(),
+            block_edit: vec![BlockOrderEdit {
+                start_block: 0,
+                removed_blocks: 1,
+                inserted: vec![BlockId("block-1".into())],
+            }],
+        }
+    }
+
+    #[test]
+    fn estimate_patch_bytes_tracks_text_and_evicts_over_budget() -> Result<()> {
+        let small = sample_patch(0, 128);
+        let large = sample_patch(1, 512 * 1024);
+        assert!(estimate_patch_bytes(&large) > estimate_patch_bytes(&small));
+        assert!(estimate_patch_bytes(&large) >= 512 * 1024);
+
+        let transcript = TranscriptDocument::open_projected(
+            DocumentId("doc".into()),
+            "session".into(),
+            0,
+            Vec::new(),
+            ViewId("view".into()),
+            WidthProfile::default(),
+        )?;
+        let mut presentation = OpenPresentation::<()>::new(
+            DocumentId("doc".into()),
+            ViewId("view".into()),
+            WidthProfile::default(),
+            transcript,
+            DisplayRegistry::default(),
+            false,
+        )?;
+
+        for index in 0..6u64 {
+            presentation.retain_patch(sample_patch(index, 512 * 1024));
+            assert!(presentation.pending_bytes <= MAX_PENDING_BYTES);
+        }
+        assert!(presentation.pending.len() < 6);
+
+        presentation.retain_patch(sample_patch(6, MAX_PENDING_BYTES + 1));
+        assert!(presentation.pending.is_empty());
+        assert_eq!(presentation.pending_bytes, 0);
         Ok(())
     }
 }

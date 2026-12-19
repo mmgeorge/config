@@ -1180,6 +1180,11 @@ impl Exchange {
             .or_else(|| self.interim_response_where(includes))
     }
 
+    /// Index of the first turn whose completed responses remain eligible for the exchange answer.
+    pub fn response_start_turn(&self) -> usize {
+        self.content_index.response_start_turn
+    }
+
     /// Retire responses owned by turns through the replaced invocation.
     pub fn retire_responses_through(&mut self, turn_index: usize) {
         self.content_index.response_start_turn =

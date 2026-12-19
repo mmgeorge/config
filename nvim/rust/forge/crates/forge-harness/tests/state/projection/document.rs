@@ -115,6 +115,6 @@ fn interaction_entry(id: &str) -> TimelineEntry {
         id: id.into(),
         created_at_ms: exchange.created_at_ms,
         exchange: exchange.into(),
-        agent_by_id: Default::default(),
+        agent_summaries: Default::default(),
     }
 }

@@ -279,6 +279,39 @@ pub enum StatusHint {
     Permission,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Live elapsed-time or countdown clock rendered locally in the editor without mutating text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveClock {
+    /// Zero-based physical row within this block.
+    pub row: usize,
+    /// UTF-8 byte column within `row` where the clock text is inserted inline.
+    pub column: usize,
+    /// Unix milliseconds when the running segment started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    /// Accumulated elapsed milliseconds prior to `started_at_ms`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub base_elapsed_ms: u64,
+    /// Unix milliseconds deadline for a countdown clock (for example provider retry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countdown_to_ms: Option<i64>,
+    /// Literal prefix rendered immediately before the formatted duration.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// Literal suffix rendered immediately after the formatted duration.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub suffix: String,
+    /// Optional right-aligned cell width for the formatted duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u8>,
+    /// Highlight capture for the rendered clock text.
+    pub capture: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockMetadata {
     /// Physical source rows selected for a noncontiguous fold preview before publication.
@@ -368,6 +401,9 @@ pub struct BlockMetadata {
     /// Expandable source intervals indexed by their block-relative control row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<DiffGap>,
+    /// Live elapsed-time or countdown clocks rendered locally in the editor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clocks: Vec<LiveClock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +480,14 @@ impl BlockMetadata {
             + self.gutter.capacity() * size_of::<Gutter>()
             + self.gaps.capacity() * size_of::<DiffGap>()
             + self.gaps.iter().map(|gap| gap.id.capacity()).sum::<usize>()
+            + self.clocks.capacity() * size_of::<LiveClock>()
+            + self
+                .clocks
+                .iter()
+                .map(|clock| {
+                    clock.prefix.capacity() + clock.suffix.capacity() + clock.capture.capacity()
+                })
+                .sum::<usize>()
             + self
                 .target
                 .iter()
@@ -737,6 +781,26 @@ impl BufferBlock {
                 if chunk.text.contains(['\n', '\0']) || chunk.capture.is_empty() {
                     return Err(ContractError("gutter chunk has invalid text or capture"));
                 }
+            }
+        }
+        for clock in &self.metadata.clocks {
+            let position = TextPosition {
+                row: clock.row,
+                column: clock.column,
+            };
+            TextRange {
+                start: position,
+                end: position,
+            }
+            .validate(&self.text)?;
+            if clock.row >= self.text.row_count()
+                || (clock.started_at_ms.is_none() && clock.countdown_to_ms.is_none())
+                || clock.prefix.chars().any(char::is_control)
+                || clock.suffix.chars().any(char::is_control)
+                || clock.width.is_some_and(|width| width == 0 || width > 32)
+                || clock.capture.is_empty()
+            {
+                return Err(ContractError("invalid live clock metadata"));
             }
         }
         Ok(())

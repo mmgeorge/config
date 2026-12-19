@@ -1784,6 +1784,18 @@ fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<Buf
                 .filter(|gap| gap.row < rows.len())
                 .cloned()
                 .collect(),
+            clocks: metadata
+                .clocks
+                .iter()
+                .filter(|clock| {
+                    clock.row < rows.len()
+                        && TextPosition {
+                            row: clock.row,
+                            column: clock.column,
+                        } <= end
+                })
+                .cloned()
+                .collect(),
             gutter: metadata
                 .gutter
                 .iter()

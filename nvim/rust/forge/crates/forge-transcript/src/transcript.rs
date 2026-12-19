@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::error::Result;
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Conceal, ContentLayout, Decoration, FoldRange,
-    TargetRange, TextChunk, TextPosition, TextRange,
+    LiveClock, TargetRange, TextChunk, TextPosition, TextRange,
 };
 use forge_buffer::identity::{BlockId, FoldId, TargetId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
@@ -28,6 +28,8 @@ pub struct ToolHeading<'call> {
     pub kind: &'call str,
     pub shell: Option<&'call str>,
     pub elapsed_ms: Option<u64>,
+    /// Live clock `(started_at_ms, base_elapsed_ms)` when the call ticks locally in the editor.
+    pub live_clock: Option<(i64, u64)>,
     /// Typed lifecycle that selects the row marker; display strings never decide it.
     pub state: forge_exchange::turn::ToolState,
     pub title: &'call str,
@@ -45,10 +47,22 @@ impl<'call> ToolHeading<'call> {
             kind: &call.kind,
             shell: call.command_shell.as_deref(),
             elapsed_ms: call.elapsed_ms(now),
+            live_clock: None,
             state: call.state(),
             title: &call.title,
             expanded,
         }
+    }
+
+    /// Attach a local live clock when this running call's exchange clock is ticking.
+    pub fn with_live_clock(mut self, now_ms: i64, ticking: bool) -> Self {
+        if ticking
+            && self.state == forge_exchange::turn::ToolState::Running
+            && let Some(elapsed_ms) = self.elapsed_ms
+        {
+            self.live_clock = Some((now_ms, elapsed_ms));
+        }
+        self
     }
 }
 
@@ -583,13 +597,21 @@ impl<'profile> TranscriptRenderer<'profile> {
             shell,
             kind,
             elapsed_ms,
+            live_clock,
             state,
             title,
             expanded,
         } = heading;
         id.validate()?;
         target.validate()?;
-        let mut row = vec![tool_heading(self.profile, kind, title, elapsed_ms, shell)?];
+        let mut row = vec![tool_heading(
+            self.profile,
+            kind,
+            title,
+            elapsed_ms,
+            live_clock.is_some(),
+            shell,
+        )?];
         let title_rows = row.len();
         if expanded {
             row.extend(tool_source_rows(self.profile, kind, title)?);
@@ -604,15 +626,46 @@ impl<'profile> TranscriptRenderer<'profile> {
             },
         };
         range.validate(&text)?;
+        let mut clocks = Vec::new();
+        if let Some((started_at_ms, base_elapsed_ms)) = live_clock
+            && let Some(first_row) = text.row(0)
+        {
+            if kind == "check" {
+                clocks.push(LiveClock {
+                    row: 0,
+                    column: first_row.len(),
+                    started_at_ms: Some(started_at_ms),
+                    base_elapsed_ms,
+                    countdown_to_ms: None,
+                    prefix: " · ".into(),
+                    suffix: String::new(),
+                    width: None,
+                    capture: "Normal".into(),
+                });
+            } else if let Some(index) = first_row.find("• ") {
+                clocks.push(LiveClock {
+                    row: 0,
+                    column: index + "• ".len(),
+                    started_at_ms: Some(started_at_ms),
+                    base_elapsed_ms,
+                    countdown_to_ms: None,
+                    prefix: String::new(),
+                    suffix: " ".into(),
+                    width: Some(5),
+                    capture: "Normal".into(),
+                });
+            }
+        }
         let mut block = BufferBlock {
             id,
             text,
             metadata: BlockMetadata {
                 target: vec![TargetRange { id: target, range }],
+                clocks,
                 ..BlockMetadata::default()
             },
         };
-        decorate_tool_heading(&mut block, title_rows, kind, state);
+        decorate_tool_heading(&mut block, title_rows, kind, state, live_clock.is_some());
         Self::heading_marker(&mut block, "Normal");
         if block.text.row_count() > title_rows {
             block.metadata.decoration.push(Decoration {
@@ -705,18 +758,32 @@ fn tool_heading(
     kind: &str,
     title: &str,
     elapsed_ms: Option<u64>,
+    live_clock: bool,
     shell: Option<&str>,
 ) -> Result<String> {
-    let normalized = tool_display_title(kind, title, shell);
-    let duration = tool_duration(elapsed_ms);
-    let full = if kind == "check" && elapsed_ms.is_none() {
-        format!("▸ {normalized}")
-    } else if kind == "check" {
-        format!("▸ {normalized} · {}", duration.trim())
-    } else if kind == "command" && elapsed_ms.is_none() {
-        format!("• Shell {} {normalized}", duration.trim())
+    let profile = if live_clock {
+        profile.inset(7.min(profile.columns().saturating_sub(4)))
     } else {
-        format!("• {duration} {normalized}")
+        profile
+    };
+    let normalized = tool_display_title(kind, title, shell);
+    let full = if live_clock {
+        if kind == "check" {
+            format!("▸ {normalized}")
+        } else {
+            format!("• {normalized}")
+        }
+    } else {
+        let duration = tool_duration(elapsed_ms);
+        if kind == "check" && elapsed_ms.is_none() {
+            format!("▸ {normalized}")
+        } else if kind == "check" {
+            format!("▸ {normalized} · {}", duration.trim())
+        } else if kind == "command" && elapsed_ms.is_none() {
+            format!("• Shell {} {normalized}", duration.trim())
+        } else {
+            format!("• {duration} {normalized}")
+        }
     };
     if profile.cells(&full, 0)? <= profile.columns() {
         return Ok(full);
@@ -784,6 +851,7 @@ fn decorate_tool_heading(
     title_rows: usize,
     kind: &str,
     state: forge_exchange::turn::ToolState,
+    has_live_clock: bool,
 ) {
     use forge_exchange::turn::ToolState;
     if let Some(column) = block.text.row(0).and_then(|text| text.find('•')) {
@@ -806,14 +874,17 @@ fn decorate_tool_heading(
         });
     }
     match kind {
-        "command" => decorate_command(block, title_rows),
-        "tool_call" => decorate_tool_call(block, title_rows),
+        "command" => decorate_command(block, title_rows, has_live_clock),
+        "tool_call" => decorate_tool_call(block, title_rows, has_live_clock),
         _ => {}
     }
 }
 
 /// Skips the padded duration column so timing text never receives command or MCP styling.
-fn tool_content_start(text: &str) -> usize {
+fn tool_content_start(text: &str, has_live_clock: bool) -> usize {
+    if has_live_clock {
+        return text.find("• ").map_or(0, |index| index + "• ".len());
+    }
     let after_bullet = text.split_once("• ").map(|(_, tail)| tail).unwrap_or("");
     let title = after_bullet
         .trim_start()
@@ -823,14 +894,14 @@ fn tool_content_start(text: &str) -> usize {
     text.len() - title.len()
 }
 
-fn decorate_command(block: &mut BufferBlock, title_rows: usize) {
+fn decorate_command(block: &mut BufferBlock, title_rows: usize, has_live_clock: bool) {
     let mut expects_command = true;
     for row in 0..title_rows {
         let Some(text) = block.text.row(row).map(str::to_owned) else {
             continue;
         };
         let content_start = if row == 0 {
-            tool_content_start(&text)
+            tool_content_start(&text, has_live_clock)
         } else {
             text.len() - text.trim_start().len()
         };
@@ -859,14 +930,14 @@ fn decorate_command(block: &mut BufferBlock, title_rows: usize) {
     }
 }
 
-fn decorate_tool_call(block: &mut BufferBlock, title_rows: usize) {
+fn decorate_tool_call(block: &mut BufferBlock, title_rows: usize, has_live_clock: bool) {
     let mut in_arguments = false;
     for row in 0..title_rows {
         let Some(text) = block.text.row(row).map(str::to_owned) else {
             continue;
         };
         let content_start = if row == 0 {
-            tool_content_start(&text)
+            tool_content_start(&text, has_live_clock)
         } else {
             text.len() - text.trim_start().len()
         };

@@ -1111,6 +1111,7 @@ impl HarnessBroker {
                 .0,
             policy.clone(),
             self.turn_cancellation.requested_flag(),
+            Some(self.presentation.clone()),
             self.trace.clone(),
         )?;
         let (lsp, lsp_lease) = self.lsp.scope(

@@ -64,6 +64,7 @@ fn a_command_that_never_ran_names_its_tool_before_the_dash() -> Result<()> {
                 shell: None,
                 kind: "command",
                 elapsed_ms,
+                live_clock: None,
                 state: forge_exchange::turn::ToolState::Denied,
                 title: "Set-Content -LiteralPath notes/wave.txt -Value 'wave'",
                 expanded: true,
@@ -976,4 +977,79 @@ fn tool_group_duration_handles_wall_fallback_and_missing_endpoints() {
     assert_eq!(tool_group_label(&calls, now), "▸ Tools · 1/2 · 3s",);
     calls[1].started_at_ms = None;
     assert_eq!(tool_group_label(&calls, now), "▸ Tools · 1/2 · 100ms",);
+}
+
+#[test]
+fn running_tool_and_group_headings_emit_live_clocks_and_reserve_title_headroom() -> Result<()> {
+    use forge_exchange::turn::{ToolCall, ToolInstant, ToolState};
+
+    let profile = WidthProfile {
+        columns: 40,
+        ..WidthProfile::default()
+    };
+    let running = ToolCall::projection(
+        "cmd".into(),
+        "command".into(),
+        "cargo nextest run --package forge-harness --lib buffer::session".into(),
+        ToolState::Running,
+        Some(1_000),
+        None,
+    );
+    let instant = ToolInstant::wall(6_000);
+    let heading = ToolHeading::of(&running, instant, false).with_live_clock(6_000, true);
+    let block = TranscriptRenderer::new(&profile)?.tool_header(
+        BlockId("cmd:tool".into()),
+        TargetId("cmd:tool".into()),
+        heading,
+    )?;
+    let row = block.text.wire_rows()[0];
+    assert!(row.starts_with("• cargo "), "{row}");
+    assert!(!row.contains("5s"), "{row}");
+    assert!(profile.cells(row, 0)? <= profile.columns - 7, "{row}");
+    assert_eq!(block.metadata.clocks.len(), 1);
+    let clock = &block.metadata.clocks[0];
+    assert_eq!(clock.row, 0);
+    assert_eq!(clock.column, "• ".len());
+    assert_eq!(clock.started_at_ms, Some(6_000));
+    assert_eq!(clock.base_elapsed_ms, 5_000);
+    assert_eq!(clock.width, Some(5));
+    assert_eq!(clock.suffix, " ");
+    assert!(
+        block.metadata.decoration.iter().any(|span| {
+            span.capture == "ForgeHarnessCommand"
+                && &row[span.range.start.column..span.range.end.column] == "cargo"
+        }),
+        "{:#?}",
+        block.metadata.decoration
+    );
+
+    let settled = ToolCall::projection(
+        "cmd".into(),
+        "command".into(),
+        "cargo nextest run".into(),
+        ToolState::Completed,
+        Some(1_000),
+        Some(6_000),
+    );
+    let settled_block = TranscriptRenderer::new(&profile)?.tool_header(
+        BlockId("cmd:tool".into()),
+        TargetId("cmd:tool".into()),
+        ToolHeading::of(&settled, instant, false).with_live_clock(6_000, true),
+    )?;
+    assert_eq!(settled_block.text.wire_rows()[0], "•    5s cargo nextest run");
+    assert!(settled_block.metadata.clocks.is_empty());
+
+    let mut summary = ToolGroupSummary::new(&forge_exchange::ThoughtGroup {
+        call: Vec::new(),
+        live: true,
+        current: true,
+    });
+    summary.append(&running);
+    let (label, live) = summary.label_and_clock(instant, true);
+    assert_eq!(label, "▸ Tools · 0/1");
+    assert_eq!(live, Some((6_000, 5_000)));
+    let (paused_label, paused_live) = summary.label_and_clock(instant, false);
+    assert_eq!(paused_label, "▸ Tools · 0/1 · 5s");
+    assert_eq!(paused_live, None);
+    Ok(())
 }

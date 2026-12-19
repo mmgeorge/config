@@ -4,10 +4,6 @@ use crate::exchange::{Exchange, ExchangeNode};
 
 use crate::turn::{Turn, TurnItem};
 
-use forge_exchange::ReadEvidence;
-
-pub(crate) use forge_harness_storage::exchange::read::{CommittedReadRows, RetainedRead};
-
 struct TurnItemIdentity<'item> {
     native: &'item str,
 }
@@ -29,48 +25,6 @@ fn item_identity<'item>(
 }
 
 impl super::SqliteStore {
-    /// Resolve the original read owner and append only its new source rows.
-    pub(crate) fn save_retained_read_rows(
-        &mut self,
-        session_id: &str,
-        address: &crate::provider::TurnAddress,
-        evidence: ReadEvidence<'_>,
-        settled_only: bool,
-        now_ms: i64,
-    ) -> Result<RetainedRead> {
-        if let Some(failure) = self.history_write_failure(session_id) {
-            return Err(failure.into());
-        }
-        self.save_event_retained_read_rows(session_id, address, evidence, settled_only, now_ms)
-    }
-
-    /// Retain accepted context reads under their original turn and observation time.
-    pub(crate) fn save_addressed_read_rows(
-        &mut self,
-        exchange: &Exchange,
-        address: &crate::provider::TurnAddress,
-        source_start: usize,
-        observed_at_ms: i64,
-    ) -> Result<bool> {
-        let turn = exchange
-            .turn_by_address(address)
-            .context("accepted read has no original turn")?;
-        let source_end = exchange.source_node_count();
-        if source_start > source_end {
-            return Ok(false);
-        }
-        let rows = (source_start..source_end)
-            .map(|position| exchange.source_node(position).expect("indexed read row"));
-        if rows.clone().any(|node| {
-            !matches!(node,
-            ExchangeNode::InstructionRead { turn_id, .. } | ExchangeNode::SkillRead { turn_id, .. }
-                if turn_id == turn.id())
-        }) {
-            return Ok(false);
-        }
-        self.save_event_read_rows(exchange, address, observed_at_ms, rows)
-    }
-
     /// Commit a new native item, its source link, and its stream under the admitted turn.
     pub(crate) fn save_addressed_item_admission(
         &mut self,

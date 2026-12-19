@@ -285,12 +285,10 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
     let mut test = Test::new().await?;
     test.chat("Keep this exchange").await?;
     test.client.hold_turn(&test.session).await?;
-    while test
-        .store
-        .list_exchange(&test.session)?
-        .get(1)
-        .is_none_or(|exchange| exchange.turn.is_empty())
-    {
+    while !matches!(
+        test.client.state(&test.session).await?.status,
+        SessionStatus::Working { .. }
+    ) {
         tokio::task::yield_now().await;
     }
     test.client
@@ -345,11 +343,11 @@ async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Re
             .await?;
         test.client.rpc(Some(&test.session), command).await?;
         test.client.wait(&test.session, &barrier).await?;
-        while test
-            .store
-            .list_exchange(&test.session)?
-            .get(index + 1)
-            .is_none_or(|e| e.is_output_free_continuation())
+        while !test
+            .client
+            .transcript(&test.session)
+            .await?
+            .contains("I updated a file")
         {
             tokio::task::yield_now().await;
         }

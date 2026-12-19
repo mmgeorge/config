@@ -574,6 +574,7 @@ impl TranscriptRenderer<'_> {
                 } else {
                     elapsed
                 },
+                live_clock: None,
                 state: heading.state(),
                 title: &title,
                 expanded,

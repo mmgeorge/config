@@ -282,7 +282,7 @@ fn plan_completion_is_one_row_after_the_response() -> Result<()> {
         id: exchange.id.clone(),
         created_at_ms: 0,
         exchange: exchange.into(),
-        agent_by_id: HashMap::new(),
+        agent_summaries: Vec::new(),
     })?;
     let completion = rows
         .iter()
@@ -1207,7 +1207,7 @@ fn exchange_rows() -> Result<String> {
         id: exchange.id.clone(),
         created_at_ms: 1,
         exchange: exchange.into(),
-        agent_by_id: HashMap::new(),
+        agent_summaries: Vec::new(),
     })?
     .join("\n"))
 }
@@ -1231,7 +1231,7 @@ fn rows_of(exchange: forge_harness::exchange::Exchange) -> Result<Vec<String>> {
         id: exchange.id.clone(),
         created_at_ms: 0,
         exchange: exchange.into(),
-        agent_by_id: HashMap::new(),
+        agent_summaries: Vec::new(),
     })
 }
 

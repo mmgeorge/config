@@ -20,8 +20,11 @@ impl SqliteStore {
             .map(|(saved, ..)| saved)
     }
 
-    /// Commit root start and its carried input rows before updating the live exchange.
-    pub(crate) fn save_root_native_turn_start(
+    /// Stage root turn start and its carried input rows in memory without committing to SQLite.
+    ///
+    /// Turn rows, carried steering rows, and compaction timestamps are flushed in the single
+    /// batched settlement transaction when the exchange finishes.
+    pub(crate) fn stage_root_native_turn_start(
         &mut self,
         exchange: &mut Exchange,
         start: &NativeTurnStart,
@@ -29,6 +32,29 @@ impl SqliteStore {
         submission: Option<&Submission>,
         pending: Option<&PendingInbox>,
     ) -> Result<(bool, bool)> {
+        let collecting = exchange.collection.is_some();
+        let continuation = exchange.state() == ExchangeState::Finalizing
+            && exchange.finalization_outcome() == Some(crate::exchange::ExchangeOutcome::Complete);
+        if (exchange.state() != ExchangeState::Running && !continuation)
+            || start.address.scope.exchange_id.as_str() != exchange.id
+        {
+            return Ok((false, false));
+        }
+        let turn = exchange.turn.last().context("native start lost its turn")?;
+        ensure!(
+            turn.provider() == &start.address
+                && turn.state() == TurnState::Running
+                && turn.items().is_empty()
+                && (if collecting {
+                    exchange.cancellation_requested == start.previous_cancellation_requested
+                } else {
+                    !exchange.cancellation_requested
+                })
+                && !exchange.stop_unrecorded_provider_work
+                && start.address.scope.owner().session_id().as_str() == exchange.session_id
+                && start.address.scope.owner().agent_id().as_str() == exchange.agent_id,
+            "native start lost its admitted state"
+        );
         let record = submission.map(Submission::record).transpose()?;
         let accepted_prelude = super::event_store::prepare_pending_steering(
             exchange,
@@ -37,16 +63,126 @@ impl SqliteStore {
             pending_message_ids,
             start.observation.started_at_ms,
         )?;
-        let (saved, confirmed, dispatched) = self.commit_native_turn_start(
-            exchange,
-            start,
-            pending_message_ids,
-            record.as_ref(),
-            pending,
-        )?;
-        if !saved {
-            return Ok((false, false));
+        let receipt = record
+            .as_ref()
+            .map(|r| r.id.parse::<SubmissionId>())
+            .transpose()?;
+        let mut adopted = Vec::new();
+        let mut confirmed = None;
+        let mut dispatched = None;
+        let scope = &start.address.scope;
+        let started_at_ms = start.observation.started_at_ms;
+        if let Some(record) = record.as_ref() {
+            let owner = scope.owner();
+            ensure!(
+                scope.exchange_id.as_str() == exchange.id
+                    && owner.session_id().as_str() == exchange.session_id
+                    && record.request.owner()? == owner,
+                "replacement start crosses original ownership"
+            );
+            let sub_id = SubmissionId::try_from(record.id.as_str())?;
+            let carried = exchange
+                .restarted_steering_inputs(&sub_id)
+                .map(|prompt| prompt.id.clone())
+                .collect::<Vec<_>>();
+            for id in &carried {
+                let row = exchange
+                    .input_node(id)
+                    .context("replacement lost its carried steer")?;
+                if row.submission_id.is_some() {
+                    continue;
+                }
+                let queued = pending
+                    .and_then(|inbox| inbox.get(id))
+                    .context("replacement lost its adopted pending steer")?;
+                let (input, source) = queued.decode()?.into_input_and_source()?;
+                ensure!(
+                    matches!(source, super::pending_messages::PendingSource::Steering { exchange_id } if exchange_id == exchange.id),
+                    "replacement carries a pending steer from another exchange"
+                );
+                let prompt = input
+                    .authored_prompt_id()
+                    .context("adopted steer has no authored prompt")?;
+                self.deferred_steers
+                    .entry(exchange.id.clone())
+                    .or_default()
+                    .push(super::event_store::DeferredSteerRow {
+                        turn_id: scope.turn_id.as_str().to_owned(),
+                        prompt_id: prompt,
+                        input_id: id.clone(),
+                        submission_id: Some(sub_id.as_str().to_owned()),
+                        consumption_observed: true,
+                        display_at_ms: started_at_ms,
+                    });
+                adopted.push(id.clone());
+            }
+            if !carried.is_empty() {
+                confirmed = Some(sub_id.clone());
+            }
+            if let Some(prompt) = record.authored_prompt()
+                && record.steering_target()
+                    == Some((
+                        scope,
+                        crate::provider::session_execution::AcceptedInputDelivery::TurnPrompt,
+                    ))
+                && let Some(input_id) = &record.input_message_id
+            {
+                let prepared = exchange.prepare_recovered_dispatch(
+                    scope,
+                    input_id.clone(),
+                    sub_id,
+                    record.request.input.text(),
+                    started_at_ms,
+                )?;
+                self.deferred_steers
+                    .entry(exchange.id.clone())
+                    .or_default()
+                    .push(super::event_store::DeferredSteerRow {
+                        turn_id: scope.turn_id.as_str().to_owned(),
+                        prompt_id: prompt,
+                        input_id: input_id.clone(),
+                        submission_id: Some(record.id.clone()),
+                        consumption_observed: true,
+                        display_at_ms: started_at_ms,
+                    });
+                dispatched = Some(prepared);
+            }
         }
+        if let Some(inbox) = pending {
+            for id in pending_message_ids {
+                if let Some(message) = inbox.get(id) {
+                    let payload = message.decode()?;
+                    if let super::pending_messages::PendingPayload::Provider(_) = &payload {
+                        let (input, source) = payload.into_input_and_source()?;
+                        if matches!(
+                            source,
+                            super::pending_messages::PendingSource::Steering { .. }
+                        ) {
+                            let prompt = input
+                                .authored_prompt_id()
+                                .context("pending steer has no authored prompt")?;
+                            self.deferred_steers
+                                .entry(exchange.id.clone())
+                                .or_default()
+                                .push(super::event_store::DeferredSteerRow {
+                                    turn_id: scope.turn_id.as_str().to_owned(),
+                                    prompt_id: prompt,
+                                    input_id: id.clone(),
+                                    submission_id: receipt.as_ref().map(|r| r.as_str().to_owned()),
+                                    consumption_observed: true,
+                                    display_at_ms: started_at_ms,
+                                });
+                        }
+                    }
+                }
+            }
+            for id in pending_message_ids.iter().chain(&adopted) {
+                inbox.remove(id);
+            }
+        }
+        self.restarted_compactions
+            .insert(exchange.id.clone(), started_at_ms);
+
         let changed = confirmed.is_some_and(|receipt| {
             !exchange
                 .confirm_restarted_steering(&receipt, &start.address.scope)

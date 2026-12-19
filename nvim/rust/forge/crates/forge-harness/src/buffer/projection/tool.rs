@@ -37,6 +37,11 @@ pub(in crate::buffer) struct ProjectedToolGroup {
     pub heading: Option<ExchangeHeading>,
 }
 
+fn section_clock_ticks(section: ConversationSection<'_>) -> bool {
+    let clock = section.tool_clock();
+    !section.is_finished() && clock.running && clock.clock.started_at_ms().is_some()
+}
+
 /// Render one admitted call in a retained Tools group.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::buffer) fn tool_append_blocks(
@@ -78,7 +83,8 @@ pub(in crate::buffer) fn tool_append_blocks(
         suggestion: HashMap::new(),
     };
     let instant = section.tool_clock().instant(now_ms);
-    let (id, _) = render_call(&mut renderer, call, None, group, exchange, instant)?;
+    let ticking = section_clock_ticks(section);
+    let (id, _) = render_call(&mut renderer, call, None, group, exchange, instant, ticking)?;
     let node_id = format!("{id}:tool");
     let node = renderer.fold(0, &node_id, true, NodeKind::Tool);
     node.lifecycle = NodeLifecycle::Live;
@@ -186,7 +192,7 @@ pub(in crate::buffer) fn first_tool_group(
                 return Ok(None);
             }
             let fold = renderer.begin_exchange_activity(section, None)?;
-            renderer.content(section, &HashMap::new(), 0, &content, None)?;
+            renderer.content(section, 0, &content, None)?;
             renderer.finish_exchange_activity(section, fold);
             renderer.offset_layout(0, indent.saturating_sub(2) / 2);
         }
@@ -296,12 +302,26 @@ pub(super) fn render_group(
     };
     let group_id = format!("{}:tools", first.id);
     let summary = ToolGroupSummary::new(group);
+    let ticking = section_clock_ticks(section);
     let instant = section.tool_clock().instant(timeline.now_ms);
-    timeline.literal(&group_id, &summary.label(instant), None)?;
+    let (group_label, group_clock) = summary.label_and_clock(instant, ticking);
+    timeline.literal(&group_id, &group_label, None)?;
+    if group_clock.is_some()
+        && let Some(block) = timeline.block.last_mut()
+    {
+        forge_transcript::tool_group::attach_group_clock(&mut block.content, group_clock);
+    }
     for call in &group.call {
         let tool_start = timeline.block.len();
-        let (call_id, more) =
-            render_call(timeline, call, None, &group_id, section.exchange, instant)?;
+        let (call_id, more) = render_call(
+            timeline,
+            call,
+            None,
+            &group_id,
+            section.exchange,
+            instant,
+            ticking,
+        )?;
         let node_id = format!("{call_id}:tool");
         let expansion = timeline.expansion.get(&node_id).copied();
         let node = timeline.fold(tool_start, &node_id, true, NodeKind::Tool);
@@ -327,6 +347,7 @@ pub(super) fn render_call(
     group: &str,
     exchange: &Exchange,
     instant: crate::turn::ToolInstant,
+    ticking: bool,
 ) -> Result<(crate::buffer::identity::DisplayId, bool)> {
     let tool = call.tool;
     let display = timeline.display.tool(
@@ -360,7 +381,8 @@ pub(super) fn render_call(
     let renderer = TranscriptRenderer::new(width)?;
     let choice = timeline.expansion.get(&format!("{call_id}:tool")).copied();
     let expanded = !group.is_empty() && choice == Some(true);
-    let heading = output_heading(tool, &output, instant, expanded);
+    let heading = output_heading(tool, &output, instant, expanded)
+        .with_live_clock(instant.wall_ms, ticking);
     let block = renderer.tool_header(BlockId(id), target.clone(), heading)?;
     timeline
         .action

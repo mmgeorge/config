@@ -13,7 +13,6 @@ use forge_provider_api::agent::{AgentActiveState, AgentDescription, AgentId, Age
 use forge_provider_api::{BindingId, EventSequence, ThreadId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Preserve a native child's observed state without creating a managed AgentTask.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -103,13 +102,11 @@ pub(crate) struct ObservedAgentHead {
 pub struct ObservedAgent {
     #[serde(flatten)]
     pub(crate) head: ObservedAgentHead,
-    exchanges: Vec<Arc<Exchange>>,
+    exchanges: Vec<Exchange>,
     #[serde(skip)]
-    exchange_index: Arc<HashMap<String, usize>>,
+    exchange_index: HashMap<String, usize>,
     #[serde(skip)]
     measurements: super::measurements::Measurements,
-    #[serde(flatten)]
-    pub(crate) history: Arc<ObservedAgentHistory>,
 }
 
 impl PartialEq for ObservedAgent {
@@ -120,17 +117,9 @@ impl PartialEq for ObservedAgent {
             exchanges,
             exchange_index: _,
             measurements: _,
-            history,
         } = self;
-        *head == other.head && *exchanges == other.exchanges && *history == other.history
+        *head == other.head && *exchanges == other.exchanges
     }
-}
-
-/// Retain committed host effects that have no confirmed native turn or item yet.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-pub(crate) struct ObservedAgentHistory {
-    #[serde(default)]
-    pending_file_changes: Vec<HostFileChange>,
 }
 
 impl ObservedAgent {
@@ -158,11 +147,7 @@ impl ObservedAgent {
             updated_at_ms: now_ms,
             publication: None,
         };
-        Ok(Self::from_parts(
-            head,
-            Vec::new(),
-            ObservedAgentHistory::default(),
-        )?)
+        Ok(Self::from_parts(head, Vec::new())?)
     }
 
     /// Apply one validated publication to the addressed native run without granting execution.
@@ -179,21 +164,15 @@ impl ObservedAgent {
         );
         // Stop freezes the displayed clock before collection. Keep accepting
         // ordered evidence from the original binding until the broker retires it.
-        let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&(scope, event))?).into();
         if let Some(last) = self.head.publication
             && source.sequence <= last.sequence
         {
-            ensure!(
-                source.sequence != last.sequence || fingerprint == last.fingerprint,
-                "conflicting native child replay"
-            );
             return Ok(None);
         }
         let mut head = self.head.clone();
         head.updated_at_ms = now_ms.max(head.updated_at_ms);
         head.publication = Some(ObservedPublication {
             sequence: source.sequence,
-            fingerprint,
             observed_at_ms: head.updated_at_ms,
         });
         let mut change = ExchangeChange::Unchanged;
@@ -235,11 +214,6 @@ impl ObservedAgent {
             ProviderEvent::Provider { .. } => return Ok(None),
         }
         self.head = head;
-        if !self.history.pending_file_changes.is_empty() {
-            for file in std::mem::take(&mut Arc::make_mut(&mut self.history).pending_file_changes) {
-                self.observe_change(&file)?;
-            }
-        }
         Ok(Some(change))
     }
 
@@ -266,10 +240,13 @@ impl ObservedAgent {
             return Ok(false);
         };
         let id = self.head.exchange_id(&invocation.turn_id()?);
-        let Some(exchange) = self
-            .exchange_mut(&id)
-            .filter(|exchange| exchange.has_invocation(invocation))
-        else {
+        let Some(&position) = self.exchange_index.get(&id) else {
+            return Ok(false);
+        };
+        if !self.exchanges[position].has_invocation(invocation) {
+            return Ok(false);
+        }
+        let Some(exchange) = self.exchange_at_mut(position) else {
             return Ok(false);
         };
         if let crate::provider::HostEvent::PermissionApproval { event, .. } = event {
@@ -282,32 +259,38 @@ impl ObservedAgent {
         Ok(false)
     }
 
-    /// Preserve a committed file change even when its native tool has not arrived yet.
+    /// Record a host file change on its matching child turn for live display.
     pub(crate) fn observe_change(&mut self, change: &HostFileChange) -> HarnessResult<()> {
-        let owner = change.scope.owner();
-        self.head
-            .admit_owner(&owner.thread_id(), &change.scope.clone().into())?;
         ensure!(
             self.parent_scope().exchange_id == change.scope.exchange_id,
             "native file change crosses exchange"
         );
-        let id = self.head.exchange_id(&change.scope.turn_id()?);
-        if let Some(exchange) = self
-            .exchange_mut(&id)
-            .filter(|exchange| exchange.has_invocation(&change.scope))
-            && change.native_item_id.as_ref().is_none_or(|item| {
-                exchange
-                    .turn
-                    .iter()
-                    .any(|turn| exchange.tool(turn.id(), item).is_some())
-            })
-        {
-            exchange.commit_host_file_change(change, |_, _| Ok::<_, crate::HarnessError>(()))?;
-        } else if !self.history.pending_file_changes.contains(change) {
-            Arc::make_mut(&mut self.history)
-                .pending_file_changes
-                .push(change.clone());
+        let owner = change.scope.owner();
+        let mut head = self.head.clone();
+        head.admit_owner(&owner.thread_id(), &change.scope.clone().into())?;
+        let id = head.exchange_id(&change.scope.turn_id()?);
+        if let Some(&position) = self.exchange_index.get(&id) {
+            let matches = {
+                let exchange = &self.exchanges[position];
+                exchange.has_invocation(&change.scope)
+                    && change.native_item_id.as_ref().is_none_or(|item| {
+                        exchange
+                            .turn
+                            .iter()
+                            .any(|turn| exchange.tool(turn.id(), item).is_some())
+                    })
+            };
+            if matches {
+                let mut display_change = change.clone();
+                display_change.reservation = None;
+                if let Some(exchange) = self.exchange_at_mut(position) {
+                    exchange.commit_host_file_change(&display_change, |_, _| {
+                        Ok::<_, crate::HarnessError>(())
+                    })?;
+                }
+            }
         }
+        self.head = head;
         Ok(())
     }
 
@@ -381,26 +364,20 @@ impl ObservedAgent {
         self.head.availability
     }
     /// Get independently owned child exchanges in admission order.
-    pub fn exchanges(&self) -> &[Arc<Exchange>] {
+    pub fn exchanges(&self) -> &[Exchange] {
         &self.exchanges
-    }
-
-    pub(crate) fn exchange_mut(&mut self, id: &str) -> Option<&mut Exchange> {
-        let &position = self.exchange_index.get(id)?;
-        self.exchange_at_mut(position)
     }
 
     pub(crate) fn exchange_at_mut(&mut self, position: usize) -> Option<&mut Exchange> {
         let exchange = self.exchanges.get_mut(position)?;
         self.measurements.mark(position);
-        Some(Arc::make_mut(exchange))
+        Some(exchange)
     }
 
     /// Assemble a complete child from one committed read snapshot.
     pub(crate) fn from_parts(
         head: ObservedAgentHead,
         exchanges: Vec<Exchange>,
-        history: ObservedAgentHistory,
     ) -> Result<Self, ObservedAgentError> {
         let exchange_index = exchanges
             .iter()
@@ -410,21 +387,121 @@ impl ObservedAgent {
         let observed = Self {
             head,
             measurements: super::measurements::Measurements::new(exchanges.len()),
-            exchanges: exchanges.into_iter().map(Arc::new).collect(),
-            exchange_index: Arc::new(exchange_index),
-            history: Arc::new(history),
+            exchanges,
+            exchange_index,
         };
         observed.validate()?;
         Ok(observed)
     }
-    /// Get committed host effects whose native transcript admission has not yet arrived.
-    pub(crate) fn pending_file_changes(&self) -> &[crate::tools::lsp::HostFileChange] {
-        &self.history.pending_file_changes
-    }
 
-    /// Check native and committed host changes, including effects awaiting a turn.
-    pub(crate) fn has_plan_edits(&self) -> bool {
-        self.summary_measurements().1
+    /// Mirror one incremental turn delta from the authoritative copy without cloning exchanges.
+    pub(crate) fn mirror_change(
+        &mut self,
+        source: &ObservedAgent,
+        turn_id: &forge_provider_api::TurnId,
+        change: ExchangeChange,
+    ) -> bool {
+        use crate::exchange::ToolEdit;
+        let Some(source_exchange) = source.observed_turn(turn_id) else {
+            return false;
+        };
+        let Some(&position) = self.exchange_index.get(&source_exchange.id) else {
+            return false;
+        };
+        let target = &mut self.exchanges[position];
+        let mut path_change = false;
+        let mut unchanged = false;
+        let applied = match change {
+            ExchangeChange::Unchanged => {
+                unchanged = true;
+                true
+            }
+            ExchangeChange::Metadata(edit) => target.project_turn_metadata(&edit),
+            ExchangeChange::Usage(usage) => {
+                target.project_usage(usage, source_exchange.metrics.observed_elapsed_ms)
+            }
+            ExchangeChange::Message(message) if message.input.is_none() => {
+                let (address, item_id) = message.update.address();
+                let Some(turn) = source_exchange.turn_by_address(address) else {
+                    return false;
+                };
+                let Some(source_message) = turn.provider_message(item_id) else {
+                    return false;
+                };
+                if target.project_message(&message.update, source_message) {
+                    target
+                        .metrics
+                        .observe_elapsed(source_exchange.metrics.observed_elapsed_ms);
+                    true
+                } else {
+                    false
+                }
+            }
+            ExchangeChange::Tool(ToolEdit::Append(output)) => {
+                let Some(turn) = target.turn_by_address(&output.call.turn) else {
+                    return false;
+                };
+                let turn_id = turn.id().to_owned();
+                if target.append_projected_tool_output(
+                    &turn_id,
+                    &output.call.item_id,
+                    output.offset,
+                    &output.delta,
+                ) {
+                    target
+                        .metrics
+                        .observe_elapsed(source_exchange.metrics.observed_elapsed_ms);
+                    true
+                } else {
+                    false
+                }
+            }
+            ExchangeChange::Tool(ToolEdit::Replace(output)) => {
+                let Some((_, tool, _)) = source_exchange.tool_history_record(&output.call) else {
+                    return false;
+                };
+                if target
+                    .replace_projected_tool_output(&output.call, &tool.output)
+                    .unwrap_or(false)
+                {
+                    target
+                        .metrics
+                        .observe_elapsed(source_exchange.metrics.observed_elapsed_ms);
+                    true
+                } else {
+                    false
+                }
+            }
+            ExchangeChange::Tool(ToolEdit::Lifecycle(update)) => {
+                let applied = target
+                    .project_tool_lifecycle(source_exchange, &update)
+                    .unwrap_or(false);
+                if applied {
+                    path_change = target
+                        .tool_history_record(&update.call)
+                        .is_some_and(|(_, tool, _)| tool.kind == "file_change");
+                }
+                applied
+            }
+            ExchangeChange::Tool(ToolEdit::Metadata(update)) => {
+                path_change = matches!(
+                    update.change,
+                    forge_exchange::turn::ToolMetadataChange::Changes(_)
+                );
+                target.project_tool_metadata(source_exchange, &update)
+            }
+            _ => false,
+        };
+        if !applied {
+            return false;
+        }
+        self.head = source.head.clone();
+        if path_change {
+            self.measurements.mark(position);
+        } else if !unchanged {
+            self.measurements.mark_metrics(position);
+        }
+        true
     }
 
     /// Obtain the incrementally maintained child totals, plan-edit flag and model label.
@@ -434,14 +511,7 @@ impl ObservedAgent {
         let (totals, has_plan_edits, model) = self.measurements.totals(&self.exchanges);
         (
             totals,
-            has_plan_edits
-                || self.pending_file_changes().iter().any(|effect| {
-                    effect
-                        .changes
-                        .files()
-                        .iter()
-                        .any(forge_exchange::change::authoring_change)
-                }),
+            has_plan_edits,
             self.model_label_for(model.as_deref()),
         )
     }
@@ -471,38 +541,7 @@ impl ObservedAgent {
     pub(crate) fn observed_turn(&self, id: &forge_provider_api::TurnId) -> Option<&Exchange> {
         self.exchange_index
             .get(&self.head.exchange_id(id))
-            .map(|&index| self.exchanges[index].as_ref())
-    }
-    /// Replace an existing timeline snapshot only when its registered child ownership remains unchanged.
-    pub(crate) fn replace_exchange(
-        &mut self,
-        mut replacement: Exchange,
-        questions: &mut Option<crate::question::QuestionRows>,
-    ) -> Result<Option<bool>, ObservedAgentError> {
-        let Some(current) = self.exchange_mut(&replacement.id) else {
-            return Ok(None);
-        };
-        if current.ordinal != replacement.ordinal
-            || current.opening != replacement.opening
-            || current.session_id != replacement.session_id
-            || current.agent_id != replacement.agent_id
-            || current
-                .turn
-                .iter()
-                .map(|turn| turn.provider())
-                .ne(replacement.turn.iter().map(|turn| turn.provider()))
-        {
-            return Err(ObservedAgentError::Ownership);
-        }
-        if let Some(questions) = questions.take() {
-            questions.apply(&mut replacement);
-        }
-        if *current == replacement {
-            current.metrics.user_wait_resume = replacement.metrics.user_wait_resume;
-            return Ok(Some(false));
-        }
-        *current = replacement;
-        Ok(Some(true))
+            .map(|&index| &self.exchanges[index])
     }
 
     /// Keep one independent display exchange for each positively identified native turn.
@@ -539,9 +578,9 @@ impl ObservedAgent {
                 start.started_at_ms,
             ));
             exchange.index_turns();
-            Arc::make_mut(&mut self.exchange_index).insert(id, self.exchanges.len());
+            self.exchange_index.insert(id, self.exchanges.len());
             self.measurements.mark(self.exchanges.len());
-            self.exchanges.push(Arc::new(exchange));
+            self.exchanges.push(exchange);
             return Ok(ExchangeChange::Started {
                 resumed_steering: false,
             });
@@ -550,11 +589,11 @@ impl ObservedAgent {
             .exchange_index
             .get(&id)
             .context("native child turn missing")?;
-        let exchange = Arc::make_mut(&mut self.exchanges[position]);
         ensure!(
-            exchange.has_turn(&address),
+            self.exchanges[position].has_turn(&address),
             "native child turn changed ownership"
         );
+        let exchange = &mut self.exchanges[position];
         let change =
             exchange.observe_provider_evidence(&address.scope.into(), event, now_ms, Vec::new())?;
         if let ProviderEvent::Turn {
@@ -594,12 +633,6 @@ impl ObservedAgent {
     fn validate(&self) -> Result<(), ObservedAgentError> {
         self.head.validate()?;
         if self.head.publication.is_none() && !self.exchanges.is_empty() {
-            return Err(ObservedAgentError::Ownership);
-        }
-        if self.history.pending_file_changes.iter().any(|effect| {
-            self.head.owner.as_ref() != Some(&effect.scope.owner())
-                || effect.scope.exchange_id != self.head.parent_scope.exchange_id
-        }) {
             return Err(ObservedAgentError::Ownership);
         }
         let mut turns = std::collections::HashSet::new();
@@ -790,11 +823,10 @@ impl ObservedAgentHead {
     }
 }
 
-/// Bind replay identity to the exact typed contents published at one native sequence.
+/// Record the last consumed native sequence and observation timestamp.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct ObservedPublication {
     sequence: EventSequence,
-    fingerprint: [u8; 32],
     observed_at_ms: i64,
 }
 
@@ -803,14 +835,12 @@ struct StoredObservedAgent {
     #[serde(flatten)]
     head: ObservedAgentHead,
     exchanges: Vec<Exchange>,
-    #[serde(flatten)]
-    history: ObservedAgentHistory,
 }
 impl TryFrom<StoredObservedAgent> for ObservedAgent {
     type Error = ObservedAgentError;
     /// Validate persisted ancestry and owned exchanges through the same domain contract.
     fn try_from(value: StoredObservedAgent) -> Result<Self, Self::Error> {
-        Self::from_parts(value.head, value.exchanges, value.history)
+        Self::from_parts(value.head, value.exchanges)
     }
 }
 
@@ -824,5 +854,320 @@ fn lifecycle(event: &AgentLifecycleEvent) -> (&AgentDescription, ObservedAgentSt
         AgentLifecycleEvent::Finished { agent, outcome } => {
             (agent, ObservedAgentState::Finished(*outcome))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_provider_api::control::ToolCallId;
+    use forge_provider_api::turn::TurnStarted;
+    use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange, TurnId};
+    use std::sync::Arc;
+
+    fn fixture_agent() -> (
+        ObservedAgent,
+        BindingId,
+        AgentId,
+        ThreadId,
+        InvocationScope,
+        ThreadOwner,
+    ) {
+        let binding = BindingId::new("binding-alpha").expect("binding");
+        let agent_id = AgentId::new("child-scout").expect("agent");
+        let parent_owner = ThreadOwner::root("session-orchard");
+        let parent_scope = InvocationScope::new(parent_owner, "exchange-1");
+        let child_owner =
+            ThreadOwner::new("session-orchard".into(), agent_id.clone()).expect("child owner");
+        let thread_id = child_owner.thread_id();
+        let description = AgentDescription {
+            model: Some("model-a".to_owned()),
+            reasoning_effort: None,
+            parent_agent_id: None,
+            delegation: None,
+            thread_id: Some(thread_id.clone()),
+            definition: Some("explorer".to_owned()),
+            nickname: Some("Scout".to_owned()),
+            task: None,
+        };
+        let start_event = AgentEvent::Lifecycle {
+            event: AgentLifecycleEvent::Started {
+                agent: Arc::new(description),
+                state: AgentActiveState::Running,
+            },
+        };
+        let key = ObservedAgentKey::new(binding.clone(), agent_id.clone());
+        let agent = ObservedAgent::registered(key, parent_scope.clone(), &start_event, 100)
+            .expect("registered child");
+        (
+            agent,
+            binding,
+            agent_id,
+            thread_id,
+            parent_scope,
+            child_owner,
+        )
+    }
+
+    #[test]
+    fn observed_sequence_guard_ignores_duplicates_and_out_of_order_without_hashing() {
+        let (mut agent, binding, agent_id, thread_id, parent_scope, _) = fixture_agent();
+        let started = ProviderEvent::Agent {
+            agent_id: agent_id.clone(),
+            event: AgentEvent::Lifecycle {
+                event: AgentLifecycleEvent::Started {
+                    agent: Arc::new(AgentDescription {
+                        model: Some("model-a".to_owned()),
+                        reasoning_effort: None,
+                        parent_agent_id: None,
+                        delegation: None,
+                        thread_id: Some(thread_id.clone()),
+                        definition: Some("explorer".to_owned()),
+                        nickname: Some("Scout".to_owned()),
+                        task: None,
+                    }),
+                    state: AgentActiveState::Running,
+                },
+            },
+        };
+        let source_2 = NativeEventSource {
+            binding_id: binding.clone(),
+            sequence: EventSequence::new(2),
+        };
+        assert!(
+            agent
+                .observe(&source_2, &parent_scope.clone().into(), &started, 200)
+                .expect("first observation")
+                .is_some()
+        );
+        // Same sequence with a different payload is silently ignored (monotonic guard, no fingerprint check).
+        let updated = ProviderEvent::Agent {
+            agent_id: agent_id.clone(),
+            event: AgentEvent::Lifecycle {
+                event: AgentLifecycleEvent::Updated {
+                    agent: Arc::new(AgentDescription {
+                        model: Some("model-b".to_owned()),
+                        reasoning_effort: None,
+                        parent_agent_id: None,
+                        delegation: None,
+                        thread_id: Some(thread_id),
+                        definition: None,
+                        nickname: Some("Scout-Renamed".to_owned()),
+                        task: None,
+                    }),
+                    state: AgentActiveState::Waiting,
+                },
+            },
+        };
+        assert!(
+            agent
+                .observe(&source_2, &parent_scope.clone().into(), &updated, 250)
+                .expect("duplicate sequence ignored")
+                .is_none()
+        );
+        // Earlier sequence is also ignored.
+        let source_1 = NativeEventSource {
+            binding_id: binding,
+            sequence: EventSequence::new(1),
+        };
+        assert!(
+            agent
+                .observe(&source_1, &parent_scope.into(), &updated, 260)
+                .expect("stale sequence ignored")
+                .is_none()
+        );
+        assert_eq!(agent.label(), "Scout");
+        assert_eq!(
+            agent.state(),
+            ObservedAgentState::Active(AgentActiveState::Running)
+        );
+    }
+
+    #[test]
+    fn observed_legacy_json_with_fingerprint_and_pending_changes_deserializes() {
+        let (mut agent, binding, agent_id, thread_id, parent_scope, _) = fixture_agent();
+        let started = ProviderEvent::Agent {
+            agent_id,
+            event: AgentEvent::Lifecycle {
+                event: AgentLifecycleEvent::Started {
+                    agent: Arc::new(AgentDescription {
+                        model: None,
+                        reasoning_effort: None,
+                        parent_agent_id: None,
+                        delegation: None,
+                        thread_id: Some(thread_id),
+                        definition: None,
+                        nickname: Some("Scout".to_owned()),
+                        task: None,
+                    }),
+                    state: AgentActiveState::Running,
+                },
+            },
+        };
+        agent
+            .observe(
+                &NativeEventSource {
+                    binding_id: binding,
+                    sequence: EventSequence::new(1),
+                },
+                &parent_scope.into(),
+                &started,
+                150,
+            )
+            .expect("observe");
+        let mut value = serde_json::to_value(&agent).expect("serialize");
+        value["publication"]["fingerprint"] = serde_json::json!(vec![0u8; 32]);
+        value["pending_file_changes"] = serde_json::json!([]);
+        let decoded: ObservedAgent = serde_json::from_value(value).expect("deserialize legacy");
+        assert_eq!(decoded, agent);
+    }
+
+    #[test]
+    fn observed_ownership_error_leaves_record_unchanged() {
+        let (mut agent, binding, agent_id, thread_id, parent_scope, child_owner) = fixture_agent();
+        let started = ProviderEvent::Agent {
+            agent_id,
+            event: AgentEvent::Lifecycle {
+                event: AgentLifecycleEvent::Started {
+                    agent: Arc::new(AgentDescription {
+                        model: None,
+                        reasoning_effort: None,
+                        parent_agent_id: None,
+                        delegation: None,
+                        thread_id: Some(thread_id.clone()),
+                        definition: None,
+                        nickname: Some("Scout".to_owned()),
+                        task: None,
+                    }),
+                    state: AgentActiveState::Running,
+                },
+            },
+        };
+        agent
+            .observe(
+                &NativeEventSource {
+                    binding_id: binding.clone(),
+                    sequence: EventSequence::new(1),
+                },
+                &parent_scope.into(),
+                &started,
+                150,
+            )
+            .expect("observe");
+        let before = agent.clone();
+        // Wrong exchange_id on child turn must fail without mutating head or exchanges.
+        let bad_scope = InvocationScope::new(child_owner, "exchange-other");
+        let turn_id = bad_scope.turn_id().expect("turn id");
+        let bad_turn = ProviderEvent::Turn {
+            thread_id,
+            turn_id,
+            event: TurnEvent::Started(TurnStarted {
+                started_at_ms: 200,
+                native_turn_id: None,
+            }),
+        };
+        assert!(
+            agent
+                .observe(
+                    &NativeEventSource {
+                        binding_id: binding,
+                        sequence: EventSequence::new(2),
+                    },
+                    &bad_scope.into(),
+                    &bad_turn,
+                    200,
+                )
+                .is_err()
+        );
+        assert_eq!(agent, before);
+        assert!(agent.exchanges().is_empty());
+    }
+
+    #[test]
+    fn observed_file_change_records_on_matching_turn_without_pending_queue() {
+        let (mut agent, binding, agent_id, thread_id, parent_scope, child_owner) = fixture_agent();
+        let started = ProviderEvent::Agent {
+            agent_id,
+            event: AgentEvent::Lifecycle {
+                event: AgentLifecycleEvent::Started {
+                    agent: Arc::new(AgentDescription {
+                        model: None,
+                        reasoning_effort: None,
+                        parent_agent_id: None,
+                        delegation: None,
+                        thread_id: Some(thread_id.clone()),
+                        definition: None,
+                        nickname: Some("Scout".to_owned()),
+                        task: None,
+                    }),
+                    state: AgentActiveState::Running,
+                },
+            },
+        };
+        agent
+            .observe(
+                &NativeEventSource {
+                    binding_id: binding.clone(),
+                    sequence: EventSequence::new(1),
+                },
+                &parent_scope.into(),
+                &started,
+                150,
+            )
+            .expect("observe start");
+        let child_scope = InvocationScope::new(child_owner, "exchange-1");
+        let turn_id: TurnId = child_scope.turn_id().expect("turn id");
+        let pre_turn_change = HostFileChange {
+            reservation: None,
+            scope: child_scope.clone(),
+            call_id: ToolCallId::new("call-early").expect("call id"),
+            native_item_id: None,
+            changes: ProviderChangeSet::from(vec![ProviderFileChange {
+                path: "notes.txt".to_owned(),
+                move_path: None,
+                kind: ProviderChangeKind::Update,
+                diff: "@@ -1 +1 @@\n-a\n+b\n".to_owned(),
+            }]),
+        };
+        agent
+            .observe_change(&pre_turn_change)
+            .expect("pre-turn change accepted without pending queue");
+
+        let turn_start = ProviderEvent::Turn {
+            thread_id,
+            turn_id,
+            event: TurnEvent::Started(TurnStarted {
+                started_at_ms: 200,
+                native_turn_id: None,
+            }),
+        };
+        agent
+            .observe(
+                &NativeEventSource {
+                    binding_id: binding,
+                    sequence: EventSequence::new(2),
+                },
+                &child_scope.clone().into(),
+                &turn_start,
+                200,
+            )
+            .expect("turn start");
+        let in_turn_change = HostFileChange {
+            reservation: None,
+            scope: child_scope,
+            call_id: ToolCallId::new("call-live").expect("call id"),
+            native_item_id: None,
+            changes: ProviderChangeSet::from(vec![ProviderFileChange {
+                path: "notes.txt".to_owned(),
+                move_path: None,
+                kind: ProviderChangeKind::Update,
+                diff: "@@ -1 +1 @@\n-a\n+c\n".to_owned(),
+            }]),
+        };
+        agent
+            .observe_change(&in_turn_change)
+            .expect("in-turn change recorded");
+        assert_eq!(agent.exchanges().len(), 1);
+        assert_eq!(agent.exchanges()[0].host_file_changes, vec![in_turn_change]);
     }
 }

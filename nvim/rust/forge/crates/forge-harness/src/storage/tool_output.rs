@@ -1,18 +1,39 @@
 use crate::error::{Result, ensure};
 
 use super::SqliteStore;
-use crate::exchange::{CommittedBackgroundTool, Exchange, ToolEdit};
-
-pub(crate) enum SettledToolUpdate {
-    Unresolved,
-    Ignored,
-    Updated {
-        exchange_id: String,
-        record: Box<CommittedBackgroundTool>,
-    },
-}
+use crate::exchange::{Exchange, ToolEdit};
 
 impl SqliteStore {
+    /// Stage a tool lifecycle boundary in memory during a live exchange without SQLite I/O.
+    ///
+    /// Tool rows and final details are written in the single batched settlement transaction.
+    /// Confirmed pending inputs tied to a succeeded tool are released from the in-memory inbox.
+    pub(crate) fn stage_tool_in_memory(
+        &mut self,
+        source: &Exchange,
+        edit: &ToolEdit,
+        pending: Option<&super::pending_messages::PendingInbox>,
+    ) -> Result<()> {
+        let ToolEdit::Lifecycle(update) = edit else {
+            return Ok(());
+        };
+        if let Some(inbox) = pending
+            && let Some((_, _, execution)) = source.tool_history_record(&update.call)
+            && matches!(
+                execution.outcome.as_ref(),
+                Some(forge_provider_api::ToolOutcome::Succeeded)
+            )
+        {
+            let turn_id = update.call.turn.scope.turn_id.as_str();
+            let item_id = update.call.item_id.as_str();
+            for id in inbox.tool_confirmation_ids(turn_id, item_id) {
+                inbox.remove(&id);
+            }
+            inbox.release_tool_confirmation(turn_id, item_id);
+        }
+        Ok(())
+    }
+
     /// Retain a timeout notice when an approval observation ends its resident wait.
     pub(crate) fn save_approval_observation(
         &mut self,
@@ -54,20 +75,6 @@ impl SqliteStore {
             return Err(failure.into());
         }
         self.event_save_existing_tool(exchange, update)
-    }
-
-    /// Commit one historical tool's metadata or completion through its original owner.
-    pub(crate) fn update_settled_tool(
-        &mut self,
-        session_id: &str,
-        call: crate::turn::ToolAddress,
-        event: &forge_provider_api::ItemEvent,
-        now_ms: i64,
-    ) -> Result<SettledToolUpdate> {
-        if let Some(failure) = self.history_write_failure(session_id) {
-            return Err(failure.into());
-        }
-        self.event_update_settled_tool(session_id, call, event, now_ms)
     }
 
     /// Load saved display metadata.

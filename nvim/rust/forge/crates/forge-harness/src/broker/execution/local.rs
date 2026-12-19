@@ -180,9 +180,12 @@ impl HarnessBroker {
                     forwarded.extend(events);
                     ForegroundSignal::ClarificationPublished(Ok(Vec::new()))
                 }
-                ForegroundSignal::FinalResponseNeedsForward { events } => {
+                ForegroundSignal::FinalResponseNeedsForward {
+                    events,
+                    pinned_diff,
+                } => {
                     forwarded.extend(events);
-                    ForegroundSignal::FinalResponsePublished(Ok(Vec::new()))
+                    ForegroundSignal::FinalResponsePublished(Ok(Vec::new()), pinned_diff)
                 }
                 ForegroundSignal::PlanTerminalNeedsForward { events, receipts } => {
                     forwarded.extend(events);

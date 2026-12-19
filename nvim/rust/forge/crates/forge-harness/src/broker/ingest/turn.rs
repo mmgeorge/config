@@ -18,7 +18,7 @@ pub(super) fn apply(
                 TurnStartInputs::Root {
                     submission,
                     pending: inbox,
-                } => store.save_root_native_turn_start(
+                } => store.stage_root_native_turn_start(
                     record,
                     edit,
                     pending,
@@ -28,16 +28,14 @@ pub(super) fn apply(
             },
         ),
         TurnEvent::Error { .. } | TurnEvent::ModelResolved(_) => {
-            target.apply_metadata(address, event, now, |record, edit| {
-                store.save_turn_metadata(record, edit)
-            })
+            target.apply_metadata(address, event, now, |_, _| Ok(()))
         }
         TurnEvent::Usage(report) => Ok(target.apply_usage(address, report, now)?),
         TurnEvent::InstructionRead(read) => target.apply_read(
             address,
             forge_exchange::ReadEvidence::Instruction(read),
             now,
-            |record, start| store.save_addressed_read_rows(record, address, start, now),
+            |_, _| Ok(true),
         ),
         TurnEvent::Completed(completed) => target.apply_terminal(
             address,
@@ -45,12 +43,21 @@ pub(super) fn apply(
             now,
             context.terminal_policy,
             |exchange, terminal| {
+                if terminal.turn.previous_state != crate::turn::TurnState::Running {
+                    tracing::debug!(
+                        session_id = %exchange.session_id,
+                        exchange_id = %exchange.id,
+                        turn_id = %address.scope.turn_id.as_str(),
+                        "dropping late terminal turn event after turn settled"
+                    );
+                    return Ok(None);
+                }
                 let result = terminal.turn.completed.result();
-                let prepared_steering = if terminal.turn.previous_state
-                    == crate::turn::TurnState::Running
-                    && matches!(result.outcome(), crate::turn::TurnOutcome::Completed { .. })
-                {
-                    let inbox = context.writer.pending(&exchange.session_id);
+                let inbox = context.writer.pending(&exchange.session_id);
+                let prepared_steering = if matches!(
+                    result.outcome(),
+                    crate::turn::TurnOutcome::Completed { .. }
+                ) {
                     crate::storage::prepare_pending_steering(
                         exchange,
                         &address.scope,
@@ -61,11 +68,12 @@ pub(super) fn apply(
                 } else {
                     Vec::new()
                 };
-                if terminal.turn.previous_state == crate::turn::TurnState::Running {
-                    store.save_terminal_turn(exchange, terminal, pending)?;
-                } else if !store.save_retained_terminal_turn(exchange, terminal)? {
-                    return Ok(None);
-                }
+                store.stage_terminal_turn_in_memory(
+                    exchange,
+                    terminal,
+                    pending,
+                    inbox.as_deref(),
+                )?;
                 Ok(Some(prepared_steering))
             },
         ),

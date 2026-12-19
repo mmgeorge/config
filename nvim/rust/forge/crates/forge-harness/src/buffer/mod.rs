@@ -1,6 +1,5 @@
 mod changes;
 pub(crate) use forge_buffer::check_display;
-mod duration;
 mod layout;
 pub(crate) mod linked_diff;
 pub(crate) use forge_transcript::message;

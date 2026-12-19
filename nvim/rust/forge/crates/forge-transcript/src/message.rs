@@ -899,6 +899,12 @@ pub fn project(
                 .filter(|gap| end.is_none_or(|end| gap.row < end.row))
                 .cloned()
                 .collect(),
+            clocks: metadata
+                .clocks
+                .iter()
+                .filter(|clock| end.is_none_or(|end| clock.row < end.row))
+                .cloned()
+                .collect(),
             gutter: metadata
                 .gutter
                 .iter()

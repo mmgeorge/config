@@ -6,7 +6,11 @@ The timeline shows a session while it runs and after it reopens. Harness owns ex
 
 Each session has one presentation. Harness selects the entries to show, `forge-transcript` renders their content and `forge-session-view` maintains the document and its block index. Windows can share that document while keeping their own widths and input sequences.
 
-Streaming text updates the active fragment under a stable identity. A change in role or visibility can replace the containing entry. A client that falls behind the retained sequence of patches receives a snapshot. [Buffers and rendering](buffers-and-rendering.md) describes how the editor publishes either result.
+Streaming text updates the active fragment under a stable identity. Root exchange updates project in O(1) without reprojecting the entire exchange. Starting a new turn updates the exchange incrementally, `refresh_tool_lifecycle` updates a completed tool's heading, tool-group heading, and exchange summary blocks in place, and `begin_visible_tool_group` opens the first visible tool group in place even on multi-turn exchanges. A change in role or visibility can still replace the containing entry. A client that falls behind the retained sequence of patches receives a snapshot. [Buffers and rendering](buffers-and-rendering.md) describes how the editor publishes either result.
+
+Each `TimelineEntry::Exchange` stores compact child headers in `agent_summaries: Vec<ChildSummary>` instead of embedding child transcripts. When a child's summary changes, `TimelineStream` emits `TimelineOperation::AgentSummaries` to refresh only the parent exchange's `Agents` fold.
+
+`SessionPublications` buffers pending document wakes as a typed `DocumentChange` struct rather than pre-encoded JSON. Inside the 64 ms coalescing window, `DocumentChange::overlay` merges newer revisions and retains the newest status-bearing revision in memory, encoding `document_changed` to JSON once on flush.
 
 ### Saved timeline hydration
 
@@ -22,11 +26,11 @@ An open source can supply a warm fork with a committed, collapsed prefix at the 
 
 ## Exchange content
 
-An exchange groups an opening request, steering messages, reasoning, tools, child activity and the final response. Each event retains its owner even when a later exchange has started. Child results appear under their parent. Opening a child transcript changes which entries the view projects while preserving the parent session.
+An exchange groups an opening request, steering messages, reasoning, tools, child summaries and the final response. Each event retains its owner even when a later exchange has started. Child timelines stay out of the parent `Thought` fold and render on demand when the reader opens a `SelectAgent` view, preserving the parent session.
 
 [Native child observations](child-agents.md#execution-and-observation) use a binding-scoped identity. The broker filters full private reasoning before display and retains the last committed child state when a mismatched event arrives. A missing turn link or lost provider connection can leave partial detail. Neither condition implies success.
 
-The [history writer](../../../rust/forge/crates/forge-harness/src/storage/history_observed.rs) commits native children under the delegating exchange and their observed turns and items under the child's ID. The parent summary retains compact child measurements for the Agents heading. The Agents fold opens captured child activity after the provider exits. Previously active children appear incomplete if the provider stopped reporting before a result.
+At exchange settlement, the [settlement writer](../../../rust/forge/crates/forge-harness/src/storage/event_store/settlement.rs) commits native children under the delegating exchange and their observed turns and items under each child's ID in one transaction. When expanding a saved `Agents` fold, [history_observed.rs](../../../rust/forge/crates/forge-harness/src/storage/history_observed.rs) reads the stored `ChildSummary` rows directly. Previously active children appear incomplete if the provider stopped reporting before a result.
 
 The transcript keeps interim replies in the Thought fold and places the confirmed final reply outside it. Interrupted assistant messages remain in history but do not appear as completed answers. A suggestion preview uses the captured source and edit coordinates, so a later worktree change cannot silently change the proposal.
 
@@ -40,7 +44,7 @@ The presentation tracks expansion by node identity. Reflow can change screen row
 
 ## Status
 
-Harness derives the visible phase and concurrent activity from session state. The editor uses the published metadata for animation, hints and response reveal. Cancellation updates the status and transcript from the same decision. Acknowledging Stop ends the visible work even while provider cleanup continues.
+Harness derives the visible phase and concurrent activity from session state. The editor uses the published metadata for animation, hints and response reveal. For active plan execution, `SessionPhase::Working` carries a slim `ExecutionStatus` with the execution ID, comparison revision, and compact counts (`has_comparison` and `attention_file_count`). The full `Option<Arc<SemanticProgress>>` is shared in memory for local transcript projection and omitted from wire serialization (`#[serde(skip)]`), keeping `document_changed` notifications small. Cancellation updates the status and transcript from the same decision. Acknowledging Stop ends the visible work even while provider cleanup continues.
 
 Between turns the owner checks whether a task continuation, queued input or compaction can actually proceed. For an eligible handoff it keeps the status pane open with `Working` and no elapsed clock until the successor starts. A blocked queue alone cannot keep the pane open. Changes to admission or cancellation cause the owner to reconsider the handoff.
 
@@ -48,7 +52,7 @@ Between turns the owner checks whether a task continuation, queued input or comp
 
 The exchange clock measures active work. It pauses during required input and permission waits and stops before finalization. Overlapping tool intervals count once toward total tool time. Provider throughput requires native call timing. Missing timing leaves the rate unavailable.
 
-The host supplies the next elapsed-label deadline. Lua schedules a refresh even when the provider sends no events. Spinner frames update decorations independently, so animation does not change the transcript text.
+For running headings, tools, tool groups, checks, and child agent rows, Rust attaches `LiveClock` metadata instead of rewriting text each second. Lua renders and ticks those elapsed labels locally on the render loop, and Rust replaces the clock with static final durations when work settles. Spinner frames likewise update decorations independently, so animation does not change the transcript text.
 
 ## Transcript window and pickers
 

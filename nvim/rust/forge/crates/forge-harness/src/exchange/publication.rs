@@ -111,14 +111,14 @@ pub(crate) struct SessionPublications {
 }
 
 struct DocumentWake {
-    event: SessionEvent,
+    change: DocumentChange,
     deadline: tokio::time::Instant,
 }
 
 #[derive(Default)]
 struct DocumentWakes {
     pending: Option<DocumentWake>,
-    ready: Option<SessionEvent>,
+    ready: Option<DocumentChange>,
     ordered_flush: bool,
 }
 
@@ -135,6 +135,7 @@ struct LiveQueue {
 struct LiveEntry {
     publication: RetainedPublication,
     origin: Option<String>,
+    handoff_wake: bool,
 }
 
 struct LiveReceipt {
@@ -187,62 +188,39 @@ impl DocumentChange {
             .as_ref()
             .map(|_| self.status_revision.unwrap_or(self.revision))
     }
-}
 
-#[derive(Deserialize)]
-struct DocumentRevision {
-    revision: u64,
-}
-
-fn document_revision(event: &SessionEvent) -> Option<u64> {
-    event
-        .decode_payload::<DocumentRevision>()
-        .ok()
-        .map(|change| change.revision)
-}
-
-/// Keep the hand-off visible before the next exchange changes the same document.
-fn handoff_wake(event: &SessionEvent) -> bool {
-    use crate::session::state_machine::WorkflowActivity;
-    #[derive(Deserialize)]
-    struct Status {
-        activity: Option<WorkflowActivity>,
+    /// Keep the hand-off visible before the next exchange changes the same document.
+    fn is_handoff(&self) -> bool {
+        matches!(
+            self.status,
+            Some(crate::session::state_machine::SessionPhase::Working {
+                activity: crate::session::state_machine::WorkflowActivity::HandingOff,
+                ..
+            })
+        )
     }
-    #[derive(Deserialize)]
-    struct Change {
-        status: Option<Status>,
-    }
-    event.event == DOCUMENT_WAKE
-        && event
-            .decode_payload::<Change>()
-            .ok()
-            .and_then(|change| change.status?.activity)
-            == Some(WorkflowActivity::HandingOff)
-}
 
-/// Coalesce document wakes, retaining the entire status of the newest status-bearing revision.
-fn overlay_wake(
-    retained: SessionEvent,
-    incoming: SessionEvent,
-) -> Result<SessionEvent, serde_json::Error> {
-    // The phase-specific status belongs to the timeline. Forward it without rewriting its fields.
-    let mut earlier: DocumentChange = retained.decode_payload()?;
-    let later: DocumentChange = incoming.decode_payload()?;
-    let old_status = earlier.status_revision();
-    let new_status = later.status_revision();
-    earlier.revision = earlier.revision.max(later.revision);
-    earlier.status_revision = old_status.max(new_status);
-    earlier.owner_epoch = later.owner_epoch.or(earlier.owner_epoch);
-    if new_status >= old_status {
-        earlier.status = later.status.or(earlier.status);
-        earlier.checks_running = later.checks_running.or(earlier.checks_running);
-        earlier.active_check_run = later.active_check_run.or(earlier.active_check_run);
+    /// Coalesce a newer document wake, retaining the status of the newest status-bearing revision.
+    fn overlay(&mut self, later: Self) {
+        let old_status = self.status_revision();
+        let new_status = later.status_revision();
+        self.revision = self.revision.max(later.revision);
+        self.status_revision = old_status.max(new_status);
+        self.owner_epoch = later.owner_epoch.or(self.owner_epoch);
+        if new_status >= old_status {
+            self.status = later.status.or(self.status.take());
+            self.checks_running = later.checks_running.or(self.checks_running);
+            self.active_check_run = later.active_check_run.or(self.active_check_run.take());
+        }
     }
-    SessionEvent::new(
-        retained.session_id,
-        forge_protocol::contract::SessionEventName::DocumentChanged,
-        earlier,
-    )
+
+    fn into_event(self, session_id: String) -> Result<SessionEvent, serde_json::Error> {
+        SessionEvent::new(
+            session_id,
+            forge_protocol::contract::SessionEventName::DocumentChanged,
+            self,
+        )
+    }
 }
 
 /// Retain the exact identities and bytes whose commit or delivery evidence was not observed.
@@ -361,6 +339,9 @@ impl SessionPublications {
             );
             origin
         });
+        // Only hand-off document wakes enter the ordered live queue; ordinary document wakes
+        // coalesce in `document_wake`.
+        let handoff_wake = event.event == DOCUMENT_WAKE;
         queue.pending.push_back(LiveEntry {
             publication: RetainedPublication {
                 sequence,
@@ -368,6 +349,7 @@ impl SessionPublications {
                 state: PublicationState::Pending,
             },
             origin,
+            handoff_wake,
         });
         self.live_sequence.store(next, Ordering::Release);
         self.mark_ready();
@@ -381,23 +363,21 @@ impl SessionPublications {
     }
 
     /// Keep only the newest document notification; delivery sends it once the outbox drains.
-    fn retain_wake(&self, mut event: SessionEvent) -> Result<(), PublicationError> {
-        self.validate(&event)?;
-        self.stamp_document_wake(&mut event);
+    fn retain_wake(&self, mut change: DocumentChange) -> Result<(), PublicationError> {
+        change.owner_epoch = Some(self.live_epoch);
         let mut wake = self
             .document_wake
             .lock()
             .map_err(|_| PublicationError::Unavailable)?;
-        wake.pending = Some(match wake.pending.take() {
-            Some(older) => DocumentWake {
-                event: overlay_wake(older.event, event)?,
-                deadline: older.deadline,
-            },
-            None => DocumentWake {
-                event,
-                deadline: tokio::time::Instant::now() + DOCUMENT_UPDATE_WINDOW,
-            },
-        });
+        match &mut wake.pending {
+            Some(older) => older.change.overlay(change),
+            None => {
+                wake.pending = Some(DocumentWake {
+                    change,
+                    deadline: tokio::time::Instant::now() + DOCUMENT_UPDATE_WINDOW,
+                });
+            }
+        }
         drop(wake);
         self.changed.notify_one();
         Ok(())
@@ -445,10 +425,10 @@ impl SessionPublications {
         let result = presentation.flush_document();
         let ordered = std::mem::take(&mut wakes.ordered_flush);
         if let Some(wake) = wakes.pending.take() {
-            wakes.ready = Some(match wakes.ready.take() {
-                Some(older) => overlay_wake(older, wake.event)?,
-                None => wake.event,
-            });
+            match &mut wakes.ready {
+                Some(older) => older.overlay(wake.change),
+                None => wakes.ready = Some(wake.change),
+            }
             self.changed.notify_one();
         } else if ordered {
             self.changed.notify_one();
@@ -457,24 +437,23 @@ impl SessionPublications {
     }
 
     /// An ordered hand-off also covers any older, unsent document revision.
-    fn supersede_pending_wake(&self, event: &SessionEvent) -> Result<(), PublicationError> {
+    fn supersede_pending_wake(&self, revision: u64) -> Result<(), PublicationError> {
         let mut wake = self
             .document_wake
             .lock()
             .map_err(|_| PublicationError::Unavailable)?;
-        let revision = document_revision(event);
         wake.ordered_flush = true;
         if wake
             .pending
             .as_ref()
-            .is_some_and(|pending| document_revision(&pending.event) <= revision)
+            .is_some_and(|pending| pending.change.revision <= revision)
         {
             wake.pending = None;
         }
         if wake
             .ready
             .as_ref()
-            .is_some_and(|ready| document_revision(ready) <= revision)
+            .is_some_and(|ready| ready.revision <= revision)
         {
             wake.ready = None;
         }
@@ -486,12 +465,16 @@ impl SessionPublications {
         if self.unadmitted.load(Ordering::Acquire) || self.reconciliation_pending()? {
             return Ok(None);
         }
-        Ok(self
+        let change = self
             .document_wake
             .lock()
             .map_err(|_| PublicationError::Unavailable)?
             .ready
-            .take())
+            .take();
+        change
+            .map(|change| change.into_event(self.session.clone()))
+            .transpose()
+            .map_err(PublicationError::from)
     }
 
     /// Get whether any required publication lost storage certification in this owner epoch.
@@ -666,13 +649,19 @@ impl SessionPublications {
 
     /// Retain one logical notification group atomically before the owner offers any of its frames.
     pub(crate) fn publish_batch(&self, events: Vec<SessionEvent>) -> Result<(), PublicationError> {
+        for event in &events {
+            self.validate(event)?;
+        }
         let mut ordered = Vec::new();
         for event in events {
-            if handoff_wake(&event) {
-                self.supersede_pending_wake(&event)?;
-                ordered.push(event);
-            } else if event.event == DOCUMENT_WAKE {
-                self.retain_wake(event)?;
+            if event.event == DOCUMENT_WAKE {
+                let change: DocumentChange = event.decode_payload()?;
+                if change.is_handoff() {
+                    self.supersede_pending_wake(change.revision)?;
+                    ordered.push(event);
+                } else {
+                    self.retain_wake(change)?;
+                }
             } else {
                 ordered.push(event);
             }
@@ -743,10 +732,14 @@ impl SessionPublications {
         event: SessionEvent,
         _transport: Option<&MessageSender>,
     ) -> Result<Option<RetainedPublication>, PublicationError> {
-        if handoff_wake(&event) {
-            self.supersede_pending_wake(&event)?;
-        } else if event.event == DOCUMENT_WAKE {
-            return self.retain_wake(event).map(|()| None);
+        if event.event == DOCUMENT_WAKE {
+            self.validate(&event)?;
+            let change: DocumentChange = event.decode_payload()?;
+            if change.is_handoff() {
+                self.supersede_pending_wake(change.revision)?;
+            } else {
+                return self.retain_wake(change).map(|()| None);
+            }
         }
         let mut pending = self
             .recovery
@@ -827,7 +820,7 @@ impl SessionPublications {
             *drained = true;
             return Ok(None);
         };
-        if handoff_wake(&first.publication.event)
+        if first.handoff_wake
             && self
                 .document_wake
                 .lock()
@@ -1318,6 +1311,52 @@ mod tests {
             12
         );
         assert!(received().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn document_change_overlay_clears_active_check_and_stamps_owner_epoch()
+    -> Result<(), PublicationError> {
+        let publications = SessionPublications::new("session")?;
+        let mut presentation = crate::buffer::session::SessionPresentation::new("session".into());
+        let started = SessionEvent::new(
+            "session".into(),
+            forge_protocol::contract::SessionEventName::DocumentChanged,
+            DocumentChange {
+                session_id: "session".into(),
+                revision: 3,
+                status: Some(SessionPhase::Idle),
+                status_revision: None,
+                checks_running: Some(true),
+                active_check_run: Some(Some("check-1".into())),
+                owner_epoch: None,
+            },
+        )?;
+        let cleared = SessionEvent::new(
+            "session".into(),
+            forge_protocol::contract::SessionEventName::DocumentChanged,
+            DocumentChange {
+                session_id: "session".into(),
+                revision: 4,
+                status: Some(SessionPhase::Idle),
+                status_revision: None,
+                checks_running: Some(false),
+                active_check_run: Some(None),
+                owner_epoch: None,
+            },
+        )?;
+        publications.publish_batch(vec![started, cleared])?;
+        publications
+            .flush_document(&mut presentation, true)
+            .unwrap();
+        assert!(publications.begin_offer()?.is_none());
+        let delivered = publications.take_wake()?.expect("ready wake");
+        let change: DocumentChange = delivered.decode_payload()?;
+        assert_eq!(change.revision, 4);
+        assert_eq!(change.status_revision, Some(4));
+        assert_eq!(change.checks_running, Some(false));
+        assert_eq!(change.active_check_run, Some(None));
+        assert_eq!(change.owner_epoch, Some(publications.live_epoch));
         Ok(())
     }
 

@@ -13,6 +13,60 @@ pub(crate) enum SettledTerminal {
 }
 
 impl SqliteStore {
+    /// Stage terminal turn completion in memory without committing to SQLite.
+    ///
+    /// Turn completion, usage, messages, tools, and steering rows are flushed in the
+    /// single batched settlement transaction when the exchange settles.
+    pub(crate) fn stage_terminal_turn_in_memory(
+        &mut self,
+        exchange: &Exchange,
+        terminal: &TerminalTurn,
+        pending_message_ids: &[String],
+        pending: Option<&super::pending_messages::PendingInbox>,
+    ) -> Result<()> {
+        ensure!(
+            terminal.turn.address.scope.exchange_id.as_str() == exchange.id,
+            "terminal evidence belongs to another exchange"
+        );
+        if matches!(
+            terminal.turn.completed.result().outcome(),
+            crate::turn::TurnOutcome::Completed { .. }
+        ) && let Some(inbox) = pending
+        {
+            let scope = &terminal.turn.address.scope;
+            let completed_at = terminal.turn.completed.result().completed_at_ms();
+            for id in pending_message_ids {
+                if let Some(message) = inbox.get(id) {
+                    let payload = message.decode()?;
+                    if let super::pending_messages::PendingPayload::Provider(_) = &payload {
+                        let (input, source) = payload.into_input_and_source()?;
+                        if matches!(
+                            source,
+                            super::pending_messages::PendingSource::Steering { .. }
+                        ) {
+                            let prompt = input
+                                .authored_prompt_id()
+                                .context("pending steer has no authored prompt")?;
+                            self.deferred_steers
+                                .entry(exchange.id.clone())
+                                .or_default()
+                                .push(super::event_store::DeferredSteerRow {
+                                    turn_id: scope.turn_id.as_str().to_owned(),
+                                    prompt_id: prompt,
+                                    input_id: id.clone(),
+                                    submission_id: None,
+                                    consumption_observed: true,
+                                    display_at_ms: completed_at,
+                                });
+                        }
+                    }
+                }
+                inbox.remove(id);
+            }
+        }
+        Ok(())
+    }
+
     /// Commit the terminal facts and dependent rows before applying them to the live owner.
     pub(crate) fn save_terminal_turn(
         &mut self,

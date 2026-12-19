@@ -1,68 +1,84 @@
 {
-  "document": "status-stopping:status",
-  "revision": 0,
   "block": [
     {
       "id": "status",
+      "metadata": {
+        "clocks": [
+          {
+            "capture": "ForgeStatusHint",
+            "column": 12,
+            "row": 2,
+            "started_at_ms": 1000,
+            "width": 4
+          },
+          {
+            "capture": "ForgeStatusHint",
+            "column": 31,
+            "row": 2,
+            "started_at_ms": 1000,
+            "width": 4
+          }
+        ],
+        "decoration": [
+          {
+            "capture": "ForgeTimelineStatusSpinner",
+            "priority": 110,
+            "range": {
+              "end": {
+                "column": 7,
+                "row": 2
+              },
+              "start": {
+                "column": 4,
+                "row": 2
+              }
+            }
+          },
+          {
+            "capture": "ForgeTimelineStatusSpinner",
+            "priority": 110,
+            "range": {
+              "end": {
+                "column": 26,
+                "row": 2
+              },
+              "start": {
+                "column": 23,
+                "row": 2
+              }
+            }
+          },
+          {
+            "capture": "ForgeStatusHint",
+            "priority": 100,
+            "range": {
+              "end": {
+                "column": 0,
+                "row": 3
+              },
+              "start": {
+                "column": 0,
+                "row": 1
+              }
+            }
+          }
+        ],
+        "editable_region": [],
+        "status": {
+          "animated": false,
+          "hint": null,
+          "row": 0,
+          "stopping": true
+        },
+        "target": []
+      },
       "text": [
         "Stopped",
         "└ code-explorer · 󱐌 gpt-6-luna",
-        "    ◐  #5 2s · 0/0    ◐  #6 2s · 0/0"
-      ],
-      "metadata": {
-        "status": {
-          "row": 0,
-          "animated": false,
-          "hint": null,
-          "stopping": true
-        },
-        "target": [],
-        "decoration": [
-          {
-            "range": {
-              "start": {
-                "row": 2,
-                "column": 4
-              },
-              "end": {
-                "row": 2,
-                "column": 7
-              }
-            },
-            "capture": "ForgeTimelineStatusSpinner",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 2,
-                "column": 25
-              },
-              "end": {
-                "row": 2,
-                "column": 28
-              }
-            },
-            "capture": "ForgeTimelineStatusSpinner",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 1,
-                "column": 0
-              },
-              "end": {
-                "row": 3,
-                "column": 0
-              }
-            },
-            "capture": "ForgeStatusHint",
-            "priority": 100
-          }
-        ],
-        "editable_region": []
-      }
+        "    ◐  #5  · 0/0    ◐  #6  · 0/0"
+      ]
     }
-  ]
+  ],
+  "document": "status-stopping:status",
+  "revision": 0
 }

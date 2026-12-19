@@ -197,6 +197,7 @@ pub(crate) struct HarnessInspectionScope {
     active: AtomicBool,
     authority: std::sync::RwLock<Option<crate::tools::TaskAuthority>>,
     pages: Mutex<HashMap<String, InspectionPage>>,
+    presentation: Option<Arc<Mutex<crate::buffer::session::SessionPresentation>>>,
     trace: Arc<forge_trace::TraceStore>,
     enabled: bool,
 }
@@ -233,6 +234,7 @@ impl HarnessInspectionScope {
         permission_path: String,
         policy: Arc<CompiledPermissionDocument>,
         cancelled: Arc<AtomicBool>,
+        presentation: Option<Arc<Mutex<crate::buffer::session::SessionPresentation>>>,
         trace: Arc<forge_trace::TraceStore>,
     ) -> Result<(Arc<Self>, InspectionLease)> {
         let enabled = Self::session_tools_enabled(&session, &data_root)?;
@@ -242,6 +244,7 @@ impl HarnessInspectionScope {
             permission_path,
             policy,
             cancelled,
+            presentation,
             trace,
             enabled,
             active: AtomicBool::new(true),
@@ -249,6 +252,15 @@ impl HarnessInspectionScope {
             pages: Mutex::default(),
         });
         Ok((scope.clone(), InspectionLease(scope)))
+    }
+
+    fn live_exchange(&self, session_id: &str, exchange_id: &str) -> Option<crate::exchange::Exchange> {
+        if session_id != self.session.id {
+            return None;
+        }
+        let presentation = self.presentation.as_ref()?;
+        let guard = presentation.lock().ok()?;
+        guard.live_exchange(exchange_id).cloned()
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -492,22 +504,24 @@ impl HarnessInspectionScope {
                     page.push(exchange_summary(&section))
                 })?,
                 "harness_session_exchange" => {
-                    let exchange = reader.exchange(
-                        &session.id,
-                        input
-                            .exchange_id
-                            .as_deref()
-                            .context("exchange_id is required")?,
-                    )?;
+                    let exchange_id = input
+                        .exchange_id
+                        .as_deref()
+                        .context("exchange_id is required")?;
+                    let exchange = match self.live_exchange(&session.id, exchange_id) {
+                        Some(live) => live,
+                        None => reader.exchange(&session.id, exchange_id)?,
+                    };
                     page.push(exchange_summary(&ConversationSection::whole(&exchange)))?;
                     let response = exchange.response().map(|(_, message)| message);
                     for turn in &exchange.turn {
                         for message in turn.messages() {
                             let earlier_answer = message.delivery() == MessageDelivery::Final
-                                && message.state() != MessageState::Interrupted
+                                && message.state() == MessageState::Completed
                                 && !response.is_some_and(|answer| std::ptr::eq(answer, message));
                             let live_commentary = !exchange.is_finished()
-                                && message.delivery() != MessageDelivery::Final;
+                                && message.delivery() != MessageDelivery::Final
+                                && message.state() == MessageState::Completed;
                             if message.kind() == MessageKind::Assistant
                                 && (earlier_answer || live_commentary)
                                 && !message.text().trim().is_empty()
@@ -573,13 +587,14 @@ impl HarnessInspectionScope {
                     }
                 }
                 "harness_session_tool" => {
-                    let exchange = reader.exchange(
-                        &session.id,
-                        input
-                            .exchange_id
-                            .as_deref()
-                            .context("exchange_id is required")?,
-                    )?;
+                    let exchange_id = input
+                        .exchange_id
+                        .as_deref()
+                        .context("exchange_id is required")?;
+                    let exchange = match self.live_exchange(&session.id, exchange_id) {
+                        Some(live) => live,
+                        None => reader.exchange(&session.id, exchange_id)?,
+                    };
                     let tool_id = input
                         .tool_call_id
                         .as_deref()

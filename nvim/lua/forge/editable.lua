@@ -249,7 +249,7 @@ local function reject_edit(state, message, start, finish)
       vim.api.nvim_buf_call(native.buffer, function() pcall(vim.api.nvim_cmd, { cmd = "undojoin" }, {}) end)
       if state.policy then
         require("forge.buffer").apply_text_edits(native.buffer, { { start_row = 0,
-          removed_rows = vim.api.nvim_buf_line_count(native.buffer), text = native.shadow:text() } })
+          removed_rows = vim.api.nvim_buf_line_count(native.buffer), text = native.shadow:text() } }, false, true)
       else
         vim.api.nvim_buf_set_lines(native.buffer, 0, -1, false, native.shadow:text())
       end

@@ -135,6 +135,7 @@ impl Fixture {
             "permissions.json".into(),
             policy,
             Arc::new(AtomicBool::new(false)),
+            None,
             Arc::new(crate::trace::open(root.path())?),
         )?;
         Ok(Self {

@@ -36,13 +36,14 @@ fn only_active_declaration_comparisons_add_transcript_content() -> Result<()> {
         activity: WorkflowActivity::Implementing,
         reasoning_summary: None,
         running_tool: None,
-        execution: Some(Box::new(ExecutionStatus {
-            id: "execution".into(),
-            progress: forge_plan::SemanticProgress {
+        execution: Some(Box::new(ExecutionStatus::new(
+            "execution".into(),
+            0,
+            forge_plan::SemanticProgress {
                 missing: vec!["src/main.rs: entry point".into()],
                 ..Default::default()
             },
-        })),
+        ))),
     };
     owner.update_live(None, working, false)?;
     owner.sync(&document, opened.transcript.revision)?;
@@ -82,7 +83,7 @@ fn spawn_row_opens_its_child_after_the_transcript_changes() -> Result<()> {
         id: exchange.id.clone(),
         created_at_ms: exchange.created_at_ms,
         exchange: Box::new(exchange),
-        agent_by_id: Default::default(),
+        agent_summaries: Default::default(),
     }])?;
     owner.open(document.clone(), view.clone(), WidthProfile::default())?;
     let captured = owner.snapshot(&document)?;

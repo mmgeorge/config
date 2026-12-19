@@ -179,6 +179,10 @@ impl ExchangeDriver {
             ExecutionState::Ready if has_work => {
                 scope.map_or(TurnStatus::Local, TurnStatus::Running)
             }
+            // Explicit Stop moves the foreground into background collection while any stopped
+            // input delivery finishes retiring in `input_stops`. Report local work rather than
+            // `Blocked` so shutdown waits for that cleanup to drain instead of failing as uncertain.
+            ExecutionState::Retiring if has_work && state.foreground.is_none() => TurnStatus::Local,
             // Delivery retirement and provider recovery both wait for the foreground to end.
             // Admission remains fenced independently; reporting Blocked here would make each
             // wait for the other after the last foreground has already settled.
@@ -395,7 +399,6 @@ impl ExchangeDriver {
                 .await;
             // Admission, an attempt's start, and a command's end all arrive as wakes.
             self.compaction_wait_publish(&env, &mut state, step).await;
-            flush_visual_batch(services, session_id, step);
             if matches!(wake_end, WakeEnd::RestartStep) {
                 continue;
             }
@@ -1999,6 +2002,21 @@ impl ActiveTurn {
                 self.launch_publication(Publication::Forward(signal));
             } else {
                 self.publication(Publication::Forward(signal));
+            }
+            return Ok(ForegroundProgress::Waiting);
+        }
+        // An empty streaming publication acknowledgement changes no broker state while running
+        // with no queued observations, so advance queued publications directly on the driver task.
+        if matches!(&signal, ForegroundSignal::PublicationDelivered(events) if events.is_empty())
+            && matches!(
+                &self.transaction,
+                TurnTransaction::Running { transaction, .. }
+                    if transaction.failure.is_none()
+                        && transaction.pending_session_observations.is_empty()
+            )
+        {
+            if completed_publication && let Some(publication) = self.publications.pop_front() {
+                self.launch_publication(publication);
             }
             return Ok(ForegroundProgress::Waiting);
         }
