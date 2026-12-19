@@ -14,6 +14,11 @@ The host shares repository handles and admits native reads through a bounded wor
 
 Status combines HEAD-to-index and index-to-worktree changes with untracked paths and submodule state. Each repository serializes observations and adopts only the latest requested result for its generation. Metadata stamps avoid reading unchanged files, but an edit that preserves the sampled metadata can escape observation.
 
+BranchDiff resolves the merge base of the requested revision and `HEAD` on
+open and refresh. The repository service compares that commit with saved
+tracked files, so upstream-only edits do not appear as reversals. It reports
+an error rather than comparing unrelated histories.
+
 ## Content acquisition
 
 A read names its source explicitly, whether a Git object, index stage, working file or supplied snapshot. Worktree reads can preserve raw bytes or apply Git's canonical conversions. Missing, binary and unsupported content remain distinguishable from an empty text file.

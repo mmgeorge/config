@@ -2205,6 +2205,40 @@ async fn branch_review_marks_unstaged_lfs_payload_without_staging_it() {
 }
 
 #[tokio::test]
+async fn branch_diff_excludes_changes_only_on_the_base_branch() {
+    use forge_git::{
+        revision::comparison::ComparisonRequest,
+        test_support::{create_branch, reset_index_to_head, set_head_branch},
+    };
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    create_branch(root, "topic");
+    fs::write(root.join("upstream.txt"), "upstream\n").unwrap();
+    let upstream = stage_and_commit(root, &["upstream.txt"], "upstream only");
+    set_head_branch(root, "topic");
+    reset_index_to_head(root);
+    stage_and_commit(root, &["sample.txt"], "topic only");
+    let request = ComparisonRequest {
+        reference: upstream.to_string(),
+        head: None,
+        worktree: true,
+        path: None,
+    };
+    let snapshot = service
+        .open_comparison(DocumentId("diverged".into()), root.to_owned(), request, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.file.len(), 1);
+    assert_eq!(snapshot.file[0].path, "sample.txt");
+    let restored = service
+        .restore_branch_index(input(&snapshot, "sample.txt", 1, "restore_branch_index"), None)
+        .await
+        .unwrap();
+    assert!(restored.file.is_empty());
+    assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"old\n");
+}
+
+#[tokio::test]
 async fn branch_review_counts_net_changes_between_base_and_saved_file() {
     let (directory, service, _, _) = fixture().await;
     let root = directory.path();

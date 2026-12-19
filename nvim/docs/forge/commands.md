@@ -227,17 +227,20 @@ preview in place.
 | Command | Arguments | Behavior |
 | --- | --- | --- |
 | `:ForgeStatus` | None | Open the current repository's Git review view |
-| `:ForgeBranchDiff <revision>` | One branch or revision | Compare saved tracked files against that revision |
+| `:ForgeBranchDiff <revision>` | One branch or revision | Show changes since the merge base with `HEAD` |
 | `:ForgeBranchDiffFile <file> <revision>` | File, then branch or revision | Open that comparison for one file |
 | `:ForgeFileRevision <file> <commit>` | File, then revision | Open a read-only historical file |
-| `:ForgeDiffBeforeAfter [revision]` | Optional integration baseline revision | Compare paired files in the current directory tree, or saved tracked changes against the revision |
+| `:ForgeDiffBeforeAfter [revision]` | Optional integration baseline revision | Compare paired files in the current directory tree, or open BranchDiff for the revision |
 
 Press `ok` or run `:ForgeStatus` to open Status in a new tab or focus the
 existing Status tab for the current workspace. This also works from BranchDiff
 and BranchDiffFile, leaving the comparison open. The winbar reads `Status`.
 Branch comparisons open `BranchDiff` or `BranchDiffFile` buffers.
-They show the net difference from the chosen base through the current branch's
-commits, staged changes and saved unstaged edits (`git diff <revision>`).
+They start at the merge base of the chosen revision and `HEAD`, so changes
+made only on `main` stay out of `:ForgeBranchDiff main`. The diff includes
+your branch's commits, staged changes and saved unstaged edits
+(`git diff --merge-base <revision>`). Forge reports an error if the two
+revisions have no common ancestor.
 Unwritten buffer edits and untracked files stay out of the comparison.
 Use `A` to ask about a change or request edits in the active Harness session,
 as in Status. Commit reviews use the same shortcut.
@@ -1166,8 +1169,8 @@ Enter on that text opens the old source. Enter on the current text opens the
 new source. In a working-tree diff, Enter on an addition, unchanged context,
 or the current text of a modified row opens the local working file. Enter on
 a deleted row or a removed token within a modified row opens the old source
-at its original position. In BranchDiff that old source is the comparison
-branch or revision. Historical comparisons use the corresponding revision
+at its original position. In BranchDiff that old source is the merge
+base. Historical comparisons use the corresponding revision
 on each side. Copies made with `v`, `V`, or `W` wrap the selected deletion in
 tildes, for example `~<inline>~`. A normal `yy` copies the new source.
 Visual staging selects both sides
