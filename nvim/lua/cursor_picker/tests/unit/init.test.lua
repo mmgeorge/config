@@ -37,6 +37,21 @@ T["duplicate actions keep their original client and index in display order"] = f
   equal(calls, { { true, 2, origin } })
 end
 
+T["a selects the dictionary action even after other Add actions"] = function()
+  require("cursor_picker").setup()
+  local items = {
+    action("Add missing imports", 1), action("Replace", 1), action("Ignore", 1),
+    action("Rename", 1), action("Extract", 1), action('Add "fernleaf" to the global dictionary', 1),
+  }
+  local selected
+  vim.ui.select(items, { kind = "codeaction" }, function(_, index) selected = index end)
+  local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  keymap.invoke("a")
+  equal(selected, 6)
+  equal(lines[5]:sub(1, 4), " i  ")
+  equal(lines[6]:sub(1, 4), " a  ")
+end
+
 T["Escape cancels once and q has no picker binding"] = function()
   vim.o.guicursor = ""
   stub(vim.lsp, "get_client_by_id", function() return nil end)

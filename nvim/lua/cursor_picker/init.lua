@@ -37,23 +37,35 @@ local function binding_keys(binding)
   return type(binding) == "string" and { binding } or binding
 end
 
----Assign by display order, leaving q unmapped.
----@param count integer
+---Assign remaining shortcuts in display order, leaving q unmapped.
+---@param rows CursorPickerItem[]
 ---@return string[]
-local function shortcuts(count)
+local function shortcuts(rows)
   local used = { q = true }
   for _, binding in pairs(config.keymaps) do
     for _, key in ipairs(binding_keys(binding)) do used[vim.keycode(key)] = true end
   end
+  local dictionary_index
+  if not used.a then
+    for index, row in ipairs(rows) do
+      if row.label:match('^Add ".+" to the global dictionary$') then
+        dictionary_index = index
+        used.a = true
+        break
+      end
+    end
+  end
+  local count = #rows - (dictionary_index and 1 or 0)
   local keys = {}
   local letters = config.shortcuts .. "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
   for key in letters:gmatch("[a-zA-Z]") do
+    if #keys == count then break end
     if not used[key] then
       used[key] = true
       keys[#keys + 1] = key
-      if #keys == count then break end
     end
   end
+  if dictionary_index and #keys == count then table.insert(keys, dictionary_index, "a") end
   return keys
 end
 
@@ -98,7 +110,7 @@ end
 ---@param on_choice fun(index?: integer)
 ---@return boolean
 function M.open(title, rows, on_choice)
-  local keys = shortcuts(#rows)
+  local keys = shortcuts(rows)
   if #rows == 0 or #keys < #rows then return false end
   local width = math.min(config.width, vim.o.columns) - 2
   local frame = layout(rows, width, keys)
