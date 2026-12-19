@@ -20,6 +20,16 @@ instead of starting a fresh chat. It verifies the checkout and session before
 submitting through the composer. The source waits for the input response,
 not just the pane ID, and never retries an unconfirmed submission automatically.
 
+Issue actions use the same one-use file but start a new conversation in
+the foreground. On UI attachment, Neovim records its process ID and
+existing RPC socket under its local WezTerm pane ID. For a running editor,
+Forge activates the pane and sends only the receipt path and destination
+identity over RPC. The receiver checks the pane, process and checkout
+before opening a new tab. Both new and running editors check the session
+workspace before submitting the prompt and acknowledge input admission
+through the receipt. A missing registration stops delivery rather than
+starting a competing editor.
+
 ### Aside sessions
 
 An aside has its own conversation and access policy. It can inspect permitted history and send a message to its origin through the origin's normal input queue. Reading the origin's history grants no execution authority there.

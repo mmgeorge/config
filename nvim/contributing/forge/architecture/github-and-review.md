@@ -28,6 +28,14 @@ the editor's environment or keep its own host list.
 
 The repository issue picker reads synchronized data. Review requests and the user's open pull requests use the editor's asynchronous `gh` adapter. Selection opens a read-only preview using the issue or [review document](pull-request-review.md#review-documents) renderer. A new selection supersedes outstanding replies without replacing unsaved editor state.
 
+The issue picker matches the GitHub remote before reading local actions.
+It captures the selected issue when opening the action list, then loads
+the discussion only after confirmation. The editor appends the discussion
+as untrusted data to the chosen Markdown prompt. Status checks the worktree
+list again, verifies an existing checkout or prepares a new one, and passes
+the prompt to [Harness](harness.md). Project instructions stay in the
+repository rather than in the checkout or terminal code.
+
 Each PR tab loads its search results before requesting the latest commits and CI results in a single GraphQL query. The picker matches replies by PR URL so pinning a row or switching repositories cannot attach a result to another PR with the same number.
 
 The picker matches Git remotes to the PR's base repository before reading local branches. A branch can exist without a worktree, so the download indicator uses local refs rather than open panes. Pulls share the worktree picker's fast-forward checks. Opening a branch passes its full ref and tip to the worktree service for verification before checkout or WezTerm launch.

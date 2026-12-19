@@ -22,6 +22,10 @@ return {
     },
     init = function()
       local startup = vim.api.nvim_create_augroup("ForgeHarnessStartup", { clear = true })
+      vim.api.nvim_create_autocmd("UIEnter", {
+        group = startup, once = true,
+        callback = function() require("forge.infra.pane_editor").register() end,
+      })
       local stdin_read = false
       vim.api.nvim_create_autocmd("StdinReadPost", {
         group = startup,

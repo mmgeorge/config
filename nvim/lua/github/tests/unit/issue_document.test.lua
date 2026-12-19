@@ -4,6 +4,7 @@ local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
@@ -218,6 +219,15 @@ T["issue_document"] = function()
   wait_until(function() return #views >= 1 end, "native issue did not register its input view")
   eq(keymap.get("R").desc, "Refresh GitHub document")
   eq(keymap.get("<leader>R").desc, "Resolve save recovery")
+  local selected
+  stub(require("github.pr_worktree"), "scan_issues", function(directory, items, done)
+    done({}, { [items[1].url] = directory })
+  end)
+  stub(require("github.issue_actions"), "open", function(directory, item, alive)
+    selected = { directory, item.url, alive() }
+  end)
+  keymap.invoke("<leader>o")
+  eq(selected, { state.directory, "https://enterprise.example/owner/other/issues/7", true })
   keymap.invoke("b")
   wait_until(function() return browsed_url ~= nil end, "issue browse did not open a URL")
   assert(browse_input.action == "browse" and not browse_input.target, "issue browse required a row target")

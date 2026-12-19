@@ -4635,6 +4635,29 @@ T["worktree submits the original session through current branch setup without a 
   eq(state.timeline_tab, nil)
 end
 
+T["an incoming worktree action opens a fresh tab and leaves the current draft intact"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local original = tabs.create("orchard")
+  buffer.set(original.composer_buf, { "Keep these notes" })
+  tabs.host:respond(rpc.session.new, tabs.snapshot("harvest"))
+  stub(vim.env, "WEZTERM_PANE", "17")
+  local receipt = temp.directory("harvest") .. "/receipt"
+  vim.fn.writefile({}, receipt)
+  vim.fn.writefile({ vim.json.encode({ workspace = vim.fn.getcwd(), initial_prompt = "Count apples" }) }, receipt .. ".prompt")
+  local delivered
+  stub(tabs.controller, "submit_initial_prompt", function(state, prompt, done)
+    delivered = { state.session.id, prompt }
+    done()
+    return true
+  end)
+  require("forge.views.harness.worktree").receive(receipt)
+  wait_until(function() return delivered ~= nil end, "Issue prompt was not delivered", { errors = tabs.failures })
+  eq(delivered, { "harvest", "Count apples" })
+  eq(vim.api.nvim_get_current_tabpage() ~= original.timeline_tab, true)
+  eq(vim.api.nvim_buf_get_lines(original.composer_buf, 0, -1, false), { "Keep these notes" })
+  eq(vim.fn.readfile(receipt), { "17 " .. vim.fn.getpid() })
+end
+
 T["worktree destination acknowledges literal prompt only after input admission"] = function()
   local state, _, mock = harness_controller.open()
   buffer.set(state.composer_buf, { "" })

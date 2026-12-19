@@ -665,7 +665,8 @@ end
 ---@param repo string?
 ---@return GithubGhCommand
 local function detail_command(kind, number, repo)
-  local fields = pr_fields
+  local fields = kind == "pr" and pr_fields
+    or "number,title,body,url,state,stateReason,author,assignees,labels,milestone,comments,createdAt,updatedAt,closedAt"
   local command = { "gh", kind, "view", tostring(number), "--json", fields }
   if repo and repo ~= "" then vim.list_extend(command, { "--repo", repo }) end
   return command
@@ -699,6 +700,14 @@ end
 ---@param callback fun(result: GithubGhDetailResult)
 function M.pr_view_async(cwd, number, repo, callback)
   detail_async(cwd, "pr", number, repo, callback)
+end
+
+---@param cwd string
+---@param item GithubIssueActionTarget
+---@param callback fun(result:GithubGhDetailResult)
+function M.issue_view_async(cwd, item, callback)
+  local hostname = item.hostname or require("github.repo_cache").hostname()
+  detail_async(cwd, "issue", item.number, hostname .. "/" .. item.repo, callback)
 end
 
 ---@param cwd string?

@@ -176,9 +176,10 @@ function M.open()
     local row = selected()
     if busy or not row then return end
     if row.host then return run(row.host, row) end
-    popup.input({ prompt = "GitHub hostname: " }, function(value)
-      if not value or not api.nvim_win_is_valid(window) then return end
-      local host = vim.trim(value):lower()
+    local function submit(values)
+      if not api.nvim_win_is_valid(window) then return end
+      local host = vim.trim(values[1]):lower()
+      if host == "" then return end
       for i, existing in ipairs(rows) do
         if existing.host == host then
           api.nvim_win_set_cursor(window, { i, 0 })
@@ -187,7 +188,12 @@ function M.open()
         end
       end
       run(host, row)
-    end)
+    end
+    require("forge.shared.input_picker").open({
+      title = "GitHub hostname", subtype = "text", pin_scope = "github-host", selected = {},
+      position = { row = api.nvim_win_get_cursor(window)[1] - 1, column = 2, width = 44 },
+      apply = submit,
+    })
   end
 
   local function map(key, callback, description)

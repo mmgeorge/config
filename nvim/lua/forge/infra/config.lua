@@ -185,6 +185,7 @@
 ---@field toggle_pin ForgeKeymap
 ---@field pull_branch ForgeKeymap
 ---@field pr_worktree ForgeKeymap
+---@field issue_actions ForgeKeymap
 ---@field preview_pr ForgeKeymap
 ---@field edit_prefixes ForgeKeymap
 ---@field toggle_prefixes ForgeKeymap
@@ -357,6 +358,7 @@ M.defaults = {
       preview = "<leader>gp",
       refresh = "R",
       recover = "<leader>R",
+      issue_actions = "<leader>o",
       review = "<leader>r",
       help = "?",
       next_field = "]e",
@@ -526,6 +528,7 @@ M.defaults = {
       toggle_pin = "p",
       pull_branch = "P",
       pr_worktree = "G",
+      issue_actions = "O",
       preview_pr = "G",
       edit_prefixes = "<C-f>",
       toggle_prefixes = "F",

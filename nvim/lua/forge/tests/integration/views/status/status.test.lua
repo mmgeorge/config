@@ -4026,6 +4026,37 @@ T["G previews a worktree PR without changing the Enter destination"] = function(
   flow.host:expect_no_request(github.review_document_header_load)
 end
 
+T["an issue action verifies a matching checkout before starting a fresh conversation"] = function()
+  local flow = worktree_picker()
+  local checkout = { path = flow.repository.root .. "/72-birds", branch = "finch", commit = "abc" }
+  flow.repository.checkouts = { checkout }
+  local opened
+  stub(require("forge.views.status.worktree_terminal"), "open", function(_, _, _, _, _, request)
+    opened = request
+  end)
+  require("forge.views.status.worktree").for_issue(flow.repository.source, 72, "Nest", "Count birds")
+  flow.request():reply(flow.repository)
+  local verify = flow.request()
+  eq(verify.spec.params.operation, "worktree_verify")
+  eq(opened, nil)
+  verify:reply(checkout)
+  eq(opened, { workspace = checkout.path, initial_prompt = "Count birds" })
+end
+
+T["new issue worktrees use the configured base and prefix with a generated description"] = function()
+  local flow = worktree_picker()
+  flow.repository.worktree = { default_branch = "canopy", branch_prefix = "birds/" }
+  local base = { reference = "refs/heads/canopy", commit = "abc" }
+  flow.repository.bases = { base }
+  stub(require("forge.views.status.worktree_terminal"), "preflight", function(done) done() end)
+  stub(require("forge.views.harness.session_name"), "utility_config", function(_, done) done({ model = "small" }) end)
+  flow.host:respond(require("forge.rpc").repository_generation, { message = "nest-count" })
+  require("forge.views.status.worktree").for_issue(flow.repository.source, 72, "Nest", "Count birds")
+  flow.request():reply(flow.repository)
+  local create = flow.request().spec.params
+  eq({ create.operation, create.base, create.branch }, { "worktree_create", base, "birds/72_nest-count" })
+end
+
 T["opening awaits checkout verification even when a fresh pane lookup finishes first"] = function()
   local flow = worktree_picker()
   local terminal = require("forge.views.status.worktree_terminal")
@@ -4277,10 +4308,10 @@ local function native_workspace()
     local nonce = vim.base64.decode(assert(bytes:match("SetUserVar=FORGE_MUX=(.+)\007$")))
     for _, sender in ipairs({ editor, source, source }) do handler(window, sender, "FORGE_MUX", nonce) end
   end)
-  function state.open()
+  function state.open(handoff)
     require("forge.views.status.worktree_terminal").open(home, state.checkout, function(message)
       state.result = message or true
-    end)
+    end, nil, nil, handoff)
   end
   state.expected = { workspace, "tab", "pane", "focus" }
   return state
@@ -4292,6 +4323,20 @@ T["native mux focuses the existing editor once without launching the CLI"] = fun
   eq(state.result, true)
   eq(state.actions, state.expected)
   eq(state.spawn, nil)
+end
+
+T["an issue prompt goes to the focused editor without spawning a second one"] = function()
+  local state = native_workspace()
+  local received
+  stub(require("forge.infra.pane_editor"), "deliver", function(pane, receipt)
+    eq(state.actions, state.expected)
+    received = vim.json.decode(vim.fn.readfile(receipt .. ".prompt")[1])
+    vim.fn.writefile({ pane .. " " .. vim.fn.getpid() }, receipt)
+  end)
+  state.open({ workspace = state.checkout.path, initial_prompt = "Count oranges" })
+  eq(state.result, true)
+  eq(state.spawn, nil)
+  eq(received.initial_prompt, "Count oranges")
 end
 
 T["native mux focuses the new pane before startup but holds the launch until acknowledgement"] = function()

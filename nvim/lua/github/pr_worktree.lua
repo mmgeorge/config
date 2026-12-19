@@ -53,7 +53,8 @@ local function read_branches(directory, done)
 end
 
 local function repository_key(item)
-  return ("https://" .. require("github.repo_cache").hostname() .. "/" .. item.repo):lower()
+  local hostname = item.hostname or require("github.repo_cache").hostname()
+  return ("https://" .. hostname .. "/" .. item.repo):lower()
 end
 
 local function directories_for(cwd)
@@ -71,10 +72,11 @@ end
 ---@field branch? string
 
 ---@param cwd string
----@param items GithubGhItem[]
----@param done fun(matches:table<string,GithubIssueCheckout>)
+---@param items GithubIssueActionTarget[]
+---@param done fun(matches:table<string,GithubIssueCheckout>,directories:table<string,string>)
 function M.scan_issues(cwd, items, done)
   local directories, needed, matches = directories_for(cwd), {}, {}
+  local sources = {}
   for _, item in ipairs(items) do
     local key = repository_key(item)
     needed[key] = needed[key] or {}
@@ -82,11 +84,14 @@ function M.scan_issues(cwd, items, done)
   end
   local function scan(index)
     local directory = directories[index]
-    if not directory or not next(needed) then return done(matches) end
+    if not directory or not next(needed) then return done(matches, sources) end
     remotes(directory, function(names)
       local targets = {}
       for key in pairs(names) do
-        if needed[key] then targets[#targets + 1], needed[key] = needed[key], nil end
+        if needed[key] then
+          for _, url in pairs(needed[key]) do sources[url] = directory end
+          targets[#targets + 1], needed[key] = needed[key], nil
+        end
       end
       if #targets == 0 then return scan(index + 1) end
       git.run_git_at_root_async(directory, { "worktree", "list", "--porcelain", "-z" }, nil, function(result)

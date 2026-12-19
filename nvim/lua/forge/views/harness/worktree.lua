@@ -9,6 +9,35 @@ local M = {}
 ---@field prompt ForgePromptDraft
 ---@field workspace? string
 
+---@class ForgeNewWorktreePrompt
+---@field workspace string
+---@field initial_prompt string
+
+---@param workspace string
+---@param prompt string
+---@param ready fun(name:string)
+---@param restore? fun()
+function M.name_branch(workspace, prompt, ready, restore)
+  local id = "forge-worktree-name-" .. vim.uv.hrtime()
+  local notice = notifications.progress(id, "ForgeHarness", function() return "Naming worktree…" end)
+  local function named(reply, reason)
+    notice.finish()
+    notifications.withdraw(id)
+    if reason or not reply or type(reply.message) ~= "string" or not reply.message:match("^[a-z][a-z0-9]*%-[a-z][a-z0-9]*$") then
+      if restore then restore() end
+      notifications.error(reason or "Utility did not return a two-word branch name.", "ForgeHarness")
+      return
+    end
+    ready(reply.message)
+  end
+  require("forge.views.harness.session_name").utility_config(function() return true end, function(config, reason)
+    if not config then named(nil, reason) return end
+    rpc.repository_generation({
+      operation = "worktree_branch", workspace = workspace, generation = config, prompt = prompt,
+    }, named)
+  end)
+end
+
 ---@param state ForgeHarnessPresentationState
 ---@param prompt ForgePromptDraft
 ---@param take fun(state:ForgeHarnessPresentationState):fun()
@@ -36,24 +65,9 @@ function M.start(state, prompt, take)
         return
       end
       navigation.session_stopped(session.id, result.runtime_epoch, function() end)
-      local id = "forge-worktree-name-" .. session.id
-      local notice = notifications.progress(id, "ForgeHarness", function() return "Naming worktree…" end)
-      local function named(reply, reason)
-        notice.finish()
-        notifications.withdraw(id)
-        if reason or not reply or type(reply.message) ~= "string" or not reply.message:match("^[a-z][a-z0-9]*%-[a-z][a-z0-9]*$") then
-          restore()
-          notifications.error(reason or "Utility did not return a two-word branch name.", "ForgeHarness")
-          return
-        end
-        create(reply.message, { session_id = session.id, prompt = prompt })
-      end
-      require("forge.views.harness.session_name").utility_config(function() return true end, function(config, reason)
-        if not config then named(nil, reason) return end
-        rpc.repository_generation({
-          operation = "worktree_branch", workspace = workspace, generation = config, prompt = prompt.text,
-        }, named)
-      end)
+      M.name_branch(workspace, prompt.text, function(name)
+        create(name, { session_id = session.id, prompt = prompt })
+      end, restore)
     end)
   end)
 end
@@ -79,11 +93,20 @@ function M.receive(receipt)
   local claimed, reason = vim.uv.fs_unlink(path)
   if not claimed then finish(reason) return end
   local ok, request = pcall(vim.json.decode, contents)
-  if not ok or type(request) ~= "table" or type(request.session_id) ~= "string"
+  if not ok or type(request) ~= "table"
     or type(request.workspace) ~= "string" or not navigation.same_workspace(request.workspace, vim.fn.getcwd()) then
     finish("Invalid worktree prompt or checkout")
     return
   end
+  if request.session_id == nil and type(request.initial_prompt) == "string" and vim.trim(request.initial_prompt) ~= "" then
+    require("forge.views.harness").new_session(nil, {
+      initial_prompt = request.initial_prompt, open_mode = "tab",
+      reuse_empty_tab = vim.g.forge_worktree_receipt == receipt,
+      prompt_completed = finish, expected_workspace = request.workspace,
+    })
+    return
+  end
+  if type(request.session_id) ~= "string" then return finish("Missing worktree session") end
   require("forge.views.harness").open(request.session_id, true, {
     on_error = finish,
     on_ready = function()

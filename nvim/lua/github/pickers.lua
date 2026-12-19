@@ -170,6 +170,22 @@ local function open_picker(kind)
   local filters = kind == "issues" and issue_filters.new(repo_cache.hostname(), refresh) or nil
   if filters then
     table.insert(filters.actions, 1, {
+      command = "issue_actions", show_hint = true,
+      callback = function(context)
+        local entry = context.option and by_id[context.option.id]
+        if not entry then return end
+        local page = pages[context.page.id]
+        local directory = page.sources and page.sources[entry.item.url]
+        if not directory then
+          vim.notify(page.sources and ("No local repository for " .. entry.item.repo) or "Finding local worktrees…",
+            page.sources and vim.log.levels.ERROR or vim.log.levels.INFO)
+          return
+        end
+        require("github.issue_actions").open(directory, entry.item, function() return not closed end,
+          function() picker.close(false) end)
+      end,
+    })
+    table.insert(filters.actions, 1, {
       command = "pr_worktree", label = "worktree", desc = "Open existing issue worktree", show_hint = true,
       callback = function(context)
         local entry = context.option and by_id[context.option.id]
@@ -249,9 +265,9 @@ local function open_picker(kind)
         if vim.deep_equal(page.items, items) then return refresh() end
         page.items = items
         page.message = ""
-        pr_worktree.scan_issues(cwd, items, function(checkouts)
+        pr_worktree.scan_issues(cwd, items, function(checkouts, sources)
           if closed or page.items ~= items then return end
-          page.checkouts = checkouts
+          page.checkouts, page.sources = checkouts, sources
           if page.fields then refresh() end
         end)
         local request = {}

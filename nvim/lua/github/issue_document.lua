@@ -759,6 +759,9 @@ local function attach(state, result)
   state.publish_reply = function(reply, done) publish_reply(state, reply, done) end
   field_editor.attach(state)
   state.bindings = field_editor.bind(state, {
+    issue_actions = function()
+      require("github.issue_actions").from_document(state.directory, state.repository, state.number, native_buffer)
+    end,
     ask = function() thread.compose(state, false) end,
     edit_message = function() thread.compose(state, true) end,
     comment = function() thread.compose(state, true) end,

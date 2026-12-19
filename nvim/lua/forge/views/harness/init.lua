@@ -395,6 +395,8 @@ end
 ---@class ForgeHarnessNewSessionOptions
 ---@field open_mode? "current"|"tab"
 ---@field initial_prompt? string|ForgePromptDraft
+---@field prompt_completed? fun(failure?:string)
+---@field expected_workspace? string
 ---@field selection? ForgeNewSessionSelection
 ---@field reuse_empty_tab? boolean
 ---@field restore_draft? fun(): boolean Restore the source command if the destination cannot take its prompt.
@@ -404,6 +406,12 @@ end
 function M.new_session(name, options)
   local source_state = session.harness
   local restore_draft = options and options.restore_draft
+  local completed = options and options.prompt_completed
+  local expected = options and options.expected_workspace
+  local function rejected(reason)
+    if restore_draft then restore_draft() end
+    if completed then completed(reason) end
+  end
   local startup = require("forge.harness_startup_log").begin({ workspace = vim.fn.getcwd(), operation = "new" })
   local source_session_id = source_state.session and source_state.session.id or nil
   local replace_current = options and options.open_mode == "current"
@@ -419,7 +427,7 @@ function M.new_session(name, options)
   startup.mark("session.new.dispatch")
   local selection = options and options.selection
   client.session_create({
-    source_session_id = source_session_id, name = name, provider = selection and selection.provider,
+    source_session_id = source_session_id, workspace = expected, name = name, provider = selection and selection.provider,
     model = selection and selection.model, reasoning_effort = selection and selection.reasoning_effort,
   }, function(result, request_error)
     startup.mark("session.new.received", { session_id = result and result.session and result.session.id,
@@ -429,7 +437,7 @@ function M.new_session(name, options)
       -- The host created no session, so remove the pending view and report the refusal.
       if pending then session_navigation.fail_pending(pending, request_error, "ForgeHarness")
       else notifications.error(request_error, "ForgeHarness") end
-      if restore_draft then restore_draft() end
+      rejected(request_error)
       return
     end
     local target_state = pending and pending.state or source_state
@@ -437,7 +445,7 @@ function M.new_session(name, options)
     if not target_buffer or not vim.api.nvim_buf_is_valid(target_buffer)
       or not target_state.timeline_tab or not vim.api.nvim_tabpage_is_valid(target_state.timeline_tab) then
       startup.finish("closed_before_ready")
-      if restore_draft then restore_draft() end
+      rejected("Harness closed before the new session was ready")
       return
     end
     startup.mark("snapshot.apply.begin")
@@ -459,11 +467,12 @@ function M.new_session(name, options)
         local current = rendered and target_state.presentation == presentation
           and target_state.session and target_state.session.id == opened_id
           and target_state.timeline_tab and vim.api.nvim_tabpage_is_valid(target_state.timeline_tab)
-        if current and controller.submit_initial_prompt(target_state, initial_prompt) then return end
-        if restore_draft then restore_draft() end
+        if current and (not expected or session_navigation.same_workspace(target_state.session.workspace, expected))
+          and controller.submit_initial_prompt(target_state, initial_prompt, completed) then return end
+        rejected("Could not submit the prompt in the requested worktree")
       end)
-    elseif restore_draft then
-      restore_draft()
+    elseif restore_draft or completed then
+      rejected("Harness did not open the new session")
     end
   end)
 end

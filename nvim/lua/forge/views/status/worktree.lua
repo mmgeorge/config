@@ -357,6 +357,57 @@ local function branch_prefix(settings, prefix)
   return settings.branch_prefix or prefix or require("forge.shared.worktree_preferences").prefix()
 end
 
+local function initial_prefix(repository, settings)
+  local prefix = require("forge.git.repo_config").read(repository.source).branch_prefix
+  return branch_prefix(settings, type(prefix) == "string" and prefix ~= "" and prefix or nil)
+end
+
+---@param workspace string
+---@param number integer
+---@param title string
+---@param prompt string
+function M.for_issue(workspace, number, title, prompt)
+  if not available() then return end
+  rpc.repository_status_context({ operation = "worktree_branches", workspace = workspace }, function(repository, failure)
+    if not repository then return notifications.error(failure or "Missing worktree list", "ForgeStatus") end
+    ---@cast repository ForgeWorktreeList
+    local settings = settings_for(repository.root, repository.worktree)
+    if not settings then return end
+    local function launch(root, checkout)
+      terminal.open(root, checkout, function(reason)
+        if reason then notifications.error(reason, "ForgeHarness") end
+      end, settings.layout, nil, { workspace = checkout.path, initial_prompt = prompt })
+    end
+    local checkout
+    for _, current in ipairs(repository.checkouts) do
+      if vim.fs.basename(current.path):match("^%d+") == tostring(number) then
+        if checkout then return notifications.error("Multiple worktrees match issue " .. number, "ForgeStatus") end
+        checkout = current
+      end
+    end
+    if checkout then return verify(repository, checkout, launch) end
+    local stem = initial_prefix(repository, settings) .. number
+    local branch, existing
+    for _, base in ipairs(repository.bases) do
+      local name = base.reference:match("^refs/heads/(.+)$")
+      if name and (name == stem or vim.startswith(name, stem .. "_")) then
+        if existing then return notifications.error("Multiple branches match issue " .. number, "ForgeStatus") end
+        existing, branch = base, name
+      end
+    end
+    terminal.preflight(function(reason)
+      if reason then return notifications.error(reason, "ForgeStatus") end
+      if existing then return create(repository, existing, branch, settings, "local", launch) end
+      local index = selected_base(repository.bases, settings.default_branch)
+      local base = index and repository.bases[index]
+      if not base then return notifications.error("Cannot determine the default worktree branch", "ForgeStatus") end
+      require("forge.views.harness.worktree").name_branch(repository.source, vim.json.encode(title), function(name)
+        create(repository, base, stem .. "_" .. name, settings, nil, launch)
+      end)
+    end)
+  end)
+end
+
 ---Capture the current branch before releasing the originating session.
 ---@param workspace string
 ---@param start fun(create_branch:fun(name:string, handoff:ForgeWorktreeHandoff))
@@ -367,8 +418,7 @@ function M.from_current(workspace, start)
     ---@cast repository ForgeWorktreeList
     local settings = settings_for(repository.root, repository.worktree)
     if not settings then return end
-    local prefix = require("forge.git.repo_config").read(repository.source).branch_prefix
-    local initial = branch_prefix(settings, type(prefix) == "string" and prefix ~= "" and prefix or nil)
+    local initial = initial_prefix(repository, settings)
     for _, checkout in ipairs(repository.checkouts) do
       if checkout.path == repository.source and checkout.branch then
         local base = { reference = "refs/heads/" .. checkout.branch, commit = checkout.commit }

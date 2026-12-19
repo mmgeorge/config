@@ -64,9 +64,15 @@ T["status icons use the shared palette without coloring host names"] = function(
 end
 
 T["add host starts browser login with all required permissions"] = function()
-  stub(vim.ui, "input", function(_, callback) callback("garden.example") end)
+  stub(vim.ui, "input", function()
+    require("forge.infra.popup_window").open({ title = "Host", width = 30, height = 1, zindex = 80 })
+  end)
   local job = open(vim.empty_dict())
+  local parent = vim.api.nvim_win_get_config(0)
   eq(vim.fn.getline(1), "  +  Add host")
+  press("<CR>")
+  eq((vim.api.nvim_win_get_config(0).zindex or 0) > parent.zindex, true)
+  vim.api.nvim_set_current_line("garden.example")
   press("<CR>")
   eq(job.command, { "gh", "auth", "login", "--hostname", "garden.example", "--scopes",
     "repo,read:org,read:project", "--web", "--git-protocol", "ssh" })

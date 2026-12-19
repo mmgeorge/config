@@ -165,13 +165,16 @@ local function editor_title(pane)
   return title:find("%f[%w]nvim%f[%W]") or title:find("%f[%w]neovim%f[%W]")
 end
 
-local function existing(panes, root, checkout)
+local function existing(panes, root, checkout, find_editor)
   local workspace, prefix = workspace_name(root, checkout)
   local target = identity(checkout.path)
   local window, conflict
   local named_editor, named_window
   for _, pane in ipairs(panes) do
     local exact = pane.workspace == workspace
+    if find_editor and pane.directory == target and require("forge.infra.pane_editor").lookup(pane.pane_id) then
+      return pane.pane_id
+    end
     if vim.startswith(pane.workspace, prefix) then
       local directory = pane.directory
       local matches = directory == target or (exact and directory and vim.startswith(directory, target .. "/"))
@@ -180,12 +183,16 @@ local function existing(panes, root, checkout)
         return pane.pane_id
       end
       if matches then
-        if editor_title(pane) then return pane.pane_id end
+        if editor_title(pane) or (find_editor and require("forge.infra.pane_editor").lookup(pane.pane_id)) then
+          return pane.pane_id
+        end
         if exact or not window then window = pane.window_id end
       elseif exact and (pane.cwd == nil or pane.cwd == "" or pane.cwd == vim.NIL) then
         -- Directly launched editors can leave WezTerm's cwd empty. Check the
         -- other panes for conflicting paths before relying on the name.
-        if editor_title(pane) then named_editor = named_editor or pane.pane_id end
+        if editor_title(pane) or (find_editor and require("forge.infra.pane_editor").lookup(pane.pane_id)) then
+          named_editor = named_editor or pane.pane_id
+        end
         named_window = named_window or pane.window_id
       elseif exact then
         conflict = true
@@ -458,7 +465,7 @@ end
 ---@param callback fun(failure?: string)
 ---@param tabs? ForgeWorktreeTab[]
 ---@param snapshot? ForgeWorktreePane[]
----@param handoff? ForgeWorktreeHandoff
+---@param handoff? ForgeWorktreeHandoff|ForgeNewWorktreePrompt
 function M.open(root, checkout, callback, tabs, snapshot, handoff)
   local failure = M.check()
   if failure then callback(failure) return end
@@ -467,9 +474,12 @@ function M.open(root, checkout, callback, tabs, snapshot, handoff)
   if opening[target] then callback("Already opening " .. path) return end
   opening[target] = true
   local started = vim.uv.hrtime()
-  local receipt
+  local receipt, channel
+  local background = handoff and handoff.session_id ~= nil
+  local fresh = handoff and not background
   local function finish(message)
     opening[target] = nil
+    if channel then vim.fn.chanclose(channel) end
     if receipt then
       vim.uv.fs_unlink(receipt)
       if handoff then vim.uv.fs_unlink(receipt .. ".prompt") end
@@ -479,13 +489,13 @@ function M.open(root, checkout, callback, tabs, snapshot, handoff)
   local workspace = workspace_name(root, checkout)
   local function launch(panes, diagnostic)
     if not panes then finish(diagnostic) return end
-    local editor, window, conflict = existing(panes, root, checkout)
+    local editor, window, conflict = existing(panes, root, checkout, fresh)
     if conflict then finish(conflict) return end
-    if handoff and (editor or window) then
+    if background and (editor or window) then
       finish("A WezTerm workspace already exists for " .. path .. ". The prompt was not sent.")
       return
     end
-    if editor then
+    if editor and not fresh then
       activate(editor, function(message)
         if not message then timing("activate", started) end
         finish(message)
@@ -507,6 +517,16 @@ function M.open(root, checkout, callback, tabs, snapshot, handoff)
       end)
       if not saved then finish(tostring(diagnostic)) return end
     end
+    if editor then
+      activate(editor, function(message)
+        if message then return finish(message) end
+        local ok, result = pcall(require("forge.infra.pane_editor").deliver, editor, receipt)
+        if not ok then return finish(tostring(result)) end
+        channel = result
+        wait_for_editor(receipt, editor, target, finish, true)
+      end)
+      return
+    end
     local function focused(pane, message)
       if message then finish(message) return end
       timing("spawn_focus", started)
@@ -514,13 +534,13 @@ function M.open(root, checkout, callback, tabs, snapshot, handoff)
         if startup_error then finish(startup_error) return end
         timing("editor_ready", started)
         if window or not tabs or #tabs == 0 then finish() return end
-        layout(tabs, path, pane, finish, handoff ~= nil)
+        layout(tabs, path, pane, finish, background)
       end, handoff ~= nil)
     end
     local arguments = editor_arguments(receipt, handoff ~= nil)
     if native() then
       mux({ operation = "spawn", cwd = path, workspace = workspace, window_id = window, args = arguments,
-        background = handoff and true or nil },
+        background = background or nil },
         function(reply, message)
           if not reply or type(reply.pane_id) ~= "number" then finish(message or "Invalid WezTerm pane ID") return end
           focused(reply.pane_id)
@@ -535,7 +555,7 @@ function M.open(root, checkout, callback, tabs, snapshot, handoff)
       if not output then finish(error_message) return end
       local pane = tonumber(output)
       if not pane then finish("Invalid WezTerm pane ID: " .. output) return end
-      if handoff then focused(pane) return end
+      if background then focused(pane) return end
       activate(pane, function(message) focused(pane, message) end)
     end)
   end

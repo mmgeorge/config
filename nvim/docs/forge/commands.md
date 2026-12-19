@@ -765,13 +765,33 @@ In both PR pickers, `Tab` switches between **Current** and **All Repositories**.
 `onp` starts in **Current** and `onr` starts in **All Repositories**.
 **Author** follows **Activity** in **Current**. **All Repositories** inserts
 **Repository** between **Activity** and **Author**.
-In issues, `Tab` switches between the repository and **All**. For issues,
-**All** searches across repositories for open issues involving you. Press
+In issues, `Tab` switches between **Current** and **All Repositories**.
+The latter searches across repositories for open issues involving you. Press
 `/` to search the loaded rows. The lists show the most recent activity first
 within pinned and unpinned entries.
 
+In `oni`, **R** shows the milestone and **C** the comment count. **Type**
+shows `feat` or `bug`. Only issues without a GitHub type fall back to labels
+containing `feat` or `bug`, in that order. Press `Ctrl-f` to edit filters
+and `F` to toggle them. Each line adds matches, for example `project:org/2`,
+`assignee:fern`, `milestone:"Fall release"` or `type:feat`.
+
+**W** marks an existing worktree whose directory starts with the issue
+number. `G` opens it without starting a conversation. Press `O` to choose
+a Markdown file from `.forge/issues/actions/` in the matching local repository.
+In an open issue buffer, press `<leader>o` in Normal mode for the same actions.
+`q` or `Esc` returns to the list or buffer. `Enter` sends the selected prompt
+and issue discussion to a fresh Harness session.
+
+Forge reuses the matching checkout or creates one from the configured
+default branch, runs normal worktree setup and opens the workspace.
+New branch names combine the configured prefix, issue number and a
+two-word description, for example `team/72_nest-count`. If the editor
+is already open, Forge adds a Neovim tab there. Restart editors opened
+before installing this feature once to register their WezTerm panes.
+
 The PR pickers show comment counts under **C**. **CI** shows a green `✓`
-for success, a red `✗` for failure and a pulsing yellow `◉` for pending
+for success, a red `✗` for failure and `!` for pending
 checks. The column stays blank when there are no checks. **PR** marks open PRs with
 `` and drafts with ``. **HEAD** shows only the first seven characters
 of the latest commit ID. Search by PR number even though the list omits it.
