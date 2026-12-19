@@ -16,11 +16,37 @@ Repository data is partitioned by host, owner and repository. Ordinary operation
 
 ## Issue synchronization
 
-The host saves each page and its cursor together so an interrupted initial sync can resume. Later refreshes start with the newest changes and stop at the previous high-water mark. Preload reconciles the published snapshot with committed data in case publication was interrupted. Neovim filters the adopted snapshot locally for issue completion.
+The first sync commits each page, its cursor and the number of records fetched together. Open and all-issue imports have separate counters because their rows overlap. When an older cursor has no count, the editor omits the fraction rather than guessing from cached rows.
+
+Incremental sync sends two lists in one GraphQL request, both filtered by the last completed update timestamp. Open issues include the description and picker fields. Closed issues include only the number and update time. Each list has its own cursor, so subsequent requests omit a list once it finishes.
+
+Forge advances the checkpoint to the newest timestamp across both lists only after both finish. An interrupted refresh can replay earlier pages without skipping closures. A closure updates only the state and timestamp of an indexed issue. Forge ignores unknown closures and excludes closed rows from the open snapshot.
+
+Each repository has an independent `issues.sqlite` cache. The host commits issue rows, labels, assignees, project memberships, typed field values, FTS5 entries and sync progress together. Field values belong to a membership so conditions on one project cannot match a different project's status. Comments stay outside the cache. A separate completion snapshot omits descriptions and uses the database revision to detect interrupted publication. The first SQLite sync starts from GitHub rather than importing a previous cache or its cursor.
 
 ## GitHub pickers
 
-The repository issue picker reads synchronized data. Review requests and the user's open pull requests use the editor's asynchronous `gh` adapter. Selection opens a read-only preview using the issue or [review document](pull-request-review.md#review-documents) renderer. A new selection supersedes outstanding replies without replacing unsaved editor state.
+The [authentication picker](../../../lua/github/auth.lua) reads active accounts
+and scopes from `gh auth status`. It runs login and refresh in an editor
+terminal so GitHub CLI owns browser authorization and credential storage.
+The picker reads status again when the command exits. It does not change
+the editor's environment or keep its own host list.
+
+The repository issue picker requests 100 rows at a time. SQLite applies filters and marker membership before pagination. FTS5 indexes titles, labels and descriptions, but the picker restricts matching to title prefixes. If no titles match, the host scores ordered character matches in the filtered titles. The editor discards superseded queries and restarts pagination when the database revision changes.
+
+The cross-repository search supplies its own descriptions. Selecting an issue renders a local snapshot without fetching comments or project fields. The picker stays visible until the editable document can replace it. For indexed issues the editor then requests a refresh, which merges remote changes with local edits. An unindexed issue needs a remote read before opening. Review requests and open pull requests use the asynchronous `gh` adapter and the [review document](pull-request-review.md#review-documents) renderer.
+
+The issue picker matches the GitHub remote before reading local actions.
+It captures the selected issue when opening the action list, then loads
+the discussion only after confirmation. The editor appends the discussion
+as untrusted data to the chosen Markdown prompt. Status checks the worktree
+list again, verifies an existing checkout or prepares a new one, and passes
+the prompt to [Harness](harness.md). Project instructions stay in the
+repository rather than in the checkout or terminal code.
+
+Each PR tab loads its search results before requesting the latest commits and CI results in a single GraphQL query. The picker matches replies by PR URL so pinning a row or switching repositories cannot attach a result to another PR with the same number.
+
+The picker matches Git remotes to the PR's base repository before reading local branches. A branch can exist without a worktree, so the download indicator uses local refs rather than open panes. Pulls share the worktree picker's fast-forward checks. Opening a branch passes its full ref and tip to the worktree service for verification before checkout or WezTerm launch.
 
 ## Issue details and metadata
 

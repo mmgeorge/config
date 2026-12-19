@@ -4336,7 +4336,7 @@ local function respond_to_previews()
 end
 respond_to_previews()
 host:handle(rpc.session.list, function(request)
-  assert(request.spec.params.scope == 'repo')
+  assert(request.spec.params.scope == 'worktree')
   if list_failure then request:fail('list failed') return end
   request:reply(empty_list and {} or {
     { id = 'chosen', provider = 'fixture_beta', workspace = 'workspace', name = 'Chosen', created_at_ms = 1 },
@@ -4595,6 +4595,141 @@ local function session_tabs(transcript_blocks)
     termination = termination, snapshot = session_snapshot,
     controller = controller, session = session, picker = picker, host = host,
   }
+end
+
+T["worktree submits the original session through current branch setup without a picker"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local state = tabs.create("orchard")
+  tabs.host:respond(rpc.active.prompt_history_record, {})
+  local terminal = require("forge.views.status.worktree_terminal")
+  local base = { reference = "refs/heads/pear", commit = "abc" }
+  local checkout = { path = vim.fn.tempname(), branch = "team/pear-harvest", commit = "abc" }
+  local handed
+  stub(terminal, "check", function() end)
+  stub(terminal, "preflight", function(done) done() end)
+  stub(terminal, "open", function(_, _, _, _, _, handoff) handed = handoff end)
+  stub(require("forge.views.harness.session_name"), "utility_config", function(_, done) done({ model = "small" }) end)
+  tabs.host:handle(rpc.repository_generation, function(request)
+    eq(request.spec.params.prompt, "Count pears\nby season")
+    request:reply({ message = "pear-harvest" })
+  end)
+  tabs.host:handle(rpc.repository_status_context, function(request)
+    local params = request.spec.params
+    if params.operation == "worktree_branches" then
+      request:reply({ root = vim.fn.tempname(), source = state.session.workspace, bases = { base },
+        worktree = { branch_prefix = "team/", copy_paths = { "notes" } },
+        checkouts = { { path = state.session.workspace, branch = "pear", commit = "abc" } } })
+    elseif params.operation == "worktree_create" then
+      eq({ params.base, params.branch }, { base, checkout.branch })
+      request:reply(checkout)
+    else
+      eq(params.operation, "worktree_copy")
+      request:reply(checkout)
+    end
+  end)
+  buffer.set(state.composer_buf, { "/worktree Count pears", "by season" })
+  tabs.controller.submit()
+  wait_until(function() return handed ~= nil end, "Missing handoff: " .. vim.inspect(tabs.failures))
+  eq({ handed.session_id, handed.workspace, handed.prompt.text }, { "orchard", checkout.path, "Count pears\nby season" })
+  eq(#tabs.termination.requests, 1)
+  eq(state.timeline_tab, nil)
+end
+
+T["an incoming worktree action opens a fresh tab and leaves the current draft intact"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local original = tabs.create("orchard")
+  buffer.set(original.composer_buf, { "Keep these notes" })
+  tabs.host:respond(rpc.session.new, tabs.snapshot("harvest"))
+  stub(vim.env, "WEZTERM_PANE", "17")
+  local receipt = temp.directory("harvest") .. "/receipt"
+  vim.fn.writefile({}, receipt)
+  vim.fn.writefile({ vim.json.encode({ workspace = vim.fn.getcwd(), initial_prompt = "Count apples" }) }, receipt .. ".prompt")
+  local delivered
+  stub(tabs.controller, "submit_initial_prompt", function(state, prompt, done)
+    delivered = { state.session.id, prompt }
+    done()
+    return true
+  end)
+  require("forge.views.harness.worktree").receive(receipt)
+  wait_until(function() return delivered ~= nil end, "Issue prompt was not delivered", { errors = tabs.failures })
+  eq(delivered, { "harvest", "Count apples" })
+  eq(vim.api.nvim_get_current_tabpage() ~= original.timeline_tab, true)
+  eq(vim.api.nvim_buf_get_lines(original.composer_buf, 0, -1, false), { "Keep these notes" })
+  eq(vim.fn.readfile(receipt), { "17 " .. vim.fn.getpid() })
+end
+
+T["worktree destination acknowledges literal prompt only after input admission"] = function()
+  local state, _, mock = harness_controller.open()
+  buffer.set(state.composer_buf, { "" })
+  state.session.workspace = vim.fn.getcwd()
+  local id = state.session.id
+  stub(require("forge.session").harness_by_id, id, state)
+  stub(vim.env, "WEZTERM_PANE", "17")
+  stub(require("forge.views.harness"), "open", function(target, live, activation)
+    eq({ target, live }, { id, true })
+    activation.on_ready()
+  end)
+  local receipt = temp.directory("orchard") .. "/receipt"
+  vim.fn.writefile({}, receipt)
+  local prompt = "/new fruit\nCount 'pears' | apples"
+  vim.fn.writefile({ vim.json.encode({ session_id = id, workspace = state.session.workspace,
+    prompt = { text = prompt, attachments = {} } }) }, receipt .. ".prompt")
+  require("forge.views.harness.worktree").receive(receipt)
+  eq(mock.submitted.action.message.text, prompt)
+  eq(vim.fn.filereadable(receipt .. ".prompt"), 0)
+  eq(vim.fn.readfile(receipt), {})
+  mock.submission:reply({ operation_id = mock.submitted.id, revision = state.input.revision + 1,
+    suspended = false, upsert = {}, removed = {} })
+  eq(vim.fn.readfile(receipt), { "17 " .. vim.fn.getpid() })
+end
+
+T["session filters reach other repositories without changing the resume destination"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local current = tabs.create("current")
+  local workspace = current.session.workspace
+  local root = vim.fs.root
+  stub(vim.fs, "root", function(source, marker)
+    if source == workspace and marker == ".git" then return workspace end
+    return root(source, marker)
+  end)
+  local remote = tabs.snapshot("orchard").session
+  remote.workspace = vim.fn.tempname()
+  tabs.host:handle(rpc.session.list, function(request)
+    request:reply(request.spec.params.scope == "all" and { remote } or { current.session })
+  end)
+  tabs.controller.open_session_picker()
+  local function rows() return buffer.text(tabs.picker._state_for_test().buf) end
+  eq(rows():find("orchard", 1, true), nil)
+  keymap.invoke("<Tab>")
+  eq(rows():find("orchard", 1, true), nil)
+  keymap.invoke("<C-o>")
+  assert(rows():find("orchard", 1, true))
+  keymap.invoke("<CR>")
+  wait_until(function() return tabs.session.harness.session.id == "orchard" end, "saved session did not resume")
+  eq(tabs.session.harness.session.workspace, workspace)
+end
+
+T["non-Git session filters skip Repo and keep a live session in its workspace"] = function()
+  local tabs, rpc = session_tabs(), require("forge.rpc")
+  local current = tabs.create("current")
+  local workspace = current.session.workspace
+  local root = vim.fs.root
+  stub(vim.fs, "root", function(source, marker)
+    if source == workspace and marker == ".git" then return nil end
+    return root(source, marker)
+  end)
+  local remote = tabs.snapshot("orchard").session
+  remote.workspace, remote.active = vim.fn.tempname(), true
+  tabs.host:handle(rpc.session.list, function(request)
+    request:reply(request.spec.params.scope == "all" and { remote } or { current.session })
+  end)
+  tabs.controller.open_session_picker()
+  keymap.invoke("<Tab>")
+  assert(buffer.text(tabs.picker._state_for_test().buf):find("orchard", 1, true))
+  keymap.invoke("<CR>")
+  tabs.host:expect_no_request(rpc.session.resume)
+  eq(tabs.session.harness.session.id, "current")
+  assert(tabs.picker.is_open("sessions"))
 end
 
 T["discussion jumps focus the exact prompt and its working heading on resume and reuse"] = function()

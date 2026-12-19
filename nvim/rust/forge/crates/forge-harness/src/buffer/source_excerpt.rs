@@ -52,6 +52,22 @@ async fn workspace_source(workspace: &Path, path: &str) -> crate::error::Result<
             decoded.push(byte);
         }
     }
+    local_source(workspace, decoded).await
+}
+
+/// Read only a regular file under the current workspace. Suggestion paths are already decoded.
+pub async fn suggestion_source(workspace: &Path, path: &str) -> crate::error::Result<Option<String>> {
+    let Some(file) = local_source(workspace, path.as_bytes().to_vec()).await? else {
+        return Ok(None);
+    };
+    match tokio::fs::read_to_string(file).await {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn local_source(workspace: &Path, decoded: Vec<u8>) -> crate::error::Result<Option<PathBuf>> {
     let Ok(relative) = forge_git::RepositoryPath::new(decoded) else {
         return Ok(None);
     };

@@ -76,11 +76,6 @@ impl LineComparison {
 }
 
 impl crate::engine::DiffEngine {
-    /// Compare borrowed runs without adding synthetic line endings to the input budget.
-    pub fn fragment_emphasis(old: &[&str], new: &[&str]) -> IntralineResult {
-        compare_replacement(Default::default(), old, new).emphasis
-    }
-
     /// A declaration anchor already proves identity. Only the proposed text is visible.
     pub fn paired_emphasis(old: &str, new: &str) -> Result<Vec<Range<usize>>, FallbackReason> {
         proposed_emphasis(Default::default(), old, new)

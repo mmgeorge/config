@@ -13,7 +13,7 @@ use forge_github::{
     recovery::{
         RecoveryOperation, RecoveryPhase, RecoveryRecord, RecoveryResource, RecoveryResourceKind,
     },
-    remote::{GithubRemote, IssueDetailRequest},
+    remote::IssueDetailRequest,
     review_mutation::{GithubReviewWriteRemote, ReviewMutation, ReviewMutationRequest},
     service::{GithubService, IssueOperation, IssueResult},
 };
@@ -54,7 +54,6 @@ struct IssueServiceState {
     closed: bool,
     document: HashMap<DocumentId, Arc<IssueOwner>>,
     resource: HashSet<(GithubRepositoryId, u64)>,
-    stale_preview: HashMap<(GithubRepositoryId, u64), String>,
     task: JoinSet<()>,
     failure: Vec<Arc<tokio::task::JoinError>>,
 }
@@ -67,7 +66,7 @@ struct IssueOwner {
     recovery: Mutex<Option<RecoveryRecord>>,
     saving: AtomicBool,
     layout: tokio::sync::Mutex<()>,
-    lease: IssueResourceLease,
+    _lease: IssueResourceLease,
 }
 struct IssueResourceLease {
     state: Weak<Mutex<IssueServiceState>>,
@@ -105,6 +104,7 @@ impl Drop for IssueSaveGuard {
 }
 #[derive(Serialize)]
 pub struct IssueOpen {
+    pub refresh_on_open: bool,
     pub fresh_required: bool,
     pub snapshot: BufferSnapshot,
     pub fields: Vec<IssueFieldState>,
@@ -203,17 +203,15 @@ impl IssueDocumentService {
         self.spawn(async move {
             let _job = job;
             let result = async {
-                let detail = service
-                    .github
-                    .fetch_issue_document(
-                        remote.clone(),
-                        store.clone(),
-                        IssueDetailRequest {
-                            repository: repository.clone(),
-                            number,
-                        },
-                    )
-                    .await?;
+                let cached = service.indexed_issue(store.clone(), number).await?;
+                let refresh_on_open = cached.is_some();
+                let detail = match cached {
+                    Some(detail) => detail,
+                    None => service.github.fetch_issue_document(
+                        remote.clone(), store.clone(),
+                        IssueDetailRequest { repository: repository.clone(), number },
+                    ).await?,
+                };
                 admission.check()?;
                 let resource = RecoveryResource {
                     repository: repository.clone(),
@@ -277,6 +275,7 @@ impl IssueDocumentService {
                 admission.check()?;
                 ensure!(!sender.is_closed(), "issue open receiver closed");
                 let result = IssueOpen {
+                    refresh_on_open,
                     fresh_required: document.fresh_required(),
                     snapshot: document.snapshot(),
                     fields: document.fields()?,
@@ -291,13 +290,12 @@ impl IssueDocumentService {
                     recovery: Mutex::new(recovery),
                     saving: AtomicBool::new(false),
                     layout: tokio::sync::Mutex::new(()),
-                    lease,
+                    _lease: lease,
                 });
                 {
                     let mut state = service.state.lock().expect("issue registry");
                     ensure!(!state.closed, "issue service closed during open");
                     owner.admission.check()?;
-                    state.stale_preview.remove(&owner.lease.key);
                     state.document.insert(id.clone(), owner);
                 }
                 Ok::<_, IssueDocumentError>(result)
@@ -320,18 +318,26 @@ impl IssueDocumentService {
             .context("issue open ended without collection")?
     }
 
-    /// Render a picker snapshot without occupying an editor slot or touching draft recovery.
-    ///
-    /// Reuse the cached conversation when it matches the selected row's update time.
-    /// Otherwise fetch and cache the remote issue before projecting it at the picker width.
+    async fn indexed_issue(
+        &self,
+        store: IssueStore,
+        number: u64,
+    ) -> Result<Option<forge_github::model::IssueDetail>> {
+        let result = self.github.execute(store, IssueOperation::Detail { number }).await?;
+        let IssueResult::Detail(entry) = result else {
+            return Err("unexpected issue index response".into());
+        };
+        Ok(entry.item)
+    }
+
+    /// Render only indexed content without opening an editor or fetching a conversation.
     pub async fn preview(
         &self,
         id: DocumentId,
         store: IssueStore,
         request: IssueDetailRequest,
-        updated_at: Option<String>,
+        fallback: Option<forge_github::model::IssueDetail>,
         width: WidthProfile,
-        remote: Arc<dyn GithubRemote>,
     ) -> Result<BufferSnapshot> {
         width.validate()?;
         let number = request.number;
@@ -341,47 +347,11 @@ impl IssueDocumentService {
         );
         let job = self.admit_job(4096)?;
         let repository = request.repository.clone();
-        let key = (repository.clone(), number);
-        let stale = self
-            .state
-            .lock()
-            .expect("issue registry")
-            .stale_preview
-            .get(&key)
-            .cloned();
-        let cached = if let Some(timestamp) =
-            updated_at.filter(|value| stale.is_none() && !value.is_empty())
-        {
-            let result = self
-                .github
-                .execute(store.clone(), IssueOperation::Detail { number })
-                .await?;
-            let IssueResult::Detail(entry) = result else {
-                return Err("unexpected issue detail response".into());
-            };
-            entry
-                .item
-                .filter(|item| item.number == number && item.updated_at == timestamp)
-        } else {
-            None
+        let detail = match fallback {
+            Some(item) => item,
+            None => self.indexed_issue(store, number).await?.context("Issue not indexed yet")?,
         };
-        let detail = match cached {
-            Some(detail) => detail,
-            None => {
-                let detail = self
-                    .github
-                    .fetch_issue_document(remote, store, request)
-                    .await?;
-                // A later post may have invalidated the preview while this read was in flight.
-                if let Some(operation) = stale {
-                    let mut state = self.state.lock().expect("issue registry");
-                    if state.stale_preview.get(&key) == Some(&operation) {
-                        state.stale_preview.remove(&key);
-                    }
-                }
-                detail
-            }
-        };
+        ensure!(detail.number == number && detail.comments.is_empty(), "invalid issue preview");
         let budget = self.budget.clone();
         self.analyze(None, 8 * 1024 * 1024, move || {
             let _job = job;
@@ -403,6 +373,7 @@ impl IssueDocumentService {
         owner.admission.check()?;
         let document = owner.document.lock().await;
         Ok(IssueOpen {
+            refresh_on_open: false,
             fresh_required: document.fresh_required(),
             snapshot: document.snapshot(),
             fields: document.fields()?,
@@ -576,9 +547,6 @@ impl IssueDocumentService {
             )
             .await?;
         *owner.recovery.lock().expect("issue recovery") = result.recovery.clone();
-        if result.outcome != SaveOutcome::Rejected {
-            self.invalidate_preview(owner, &operation_id);
-        }
         if result.outcome != SaveOutcome::Uncertain
             && result
                 .recovery
@@ -595,13 +563,6 @@ impl IssueDocumentService {
         Ok(result)
     }
 
-    fn invalidate_preview(&self, owner: &IssueOwner, operation: &str) {
-        self.state
-            .lock()
-            .expect("issue registry")
-            .stale_preview
-            .insert(owner.lease.key.clone(), operation.to_owned());
-    }
 
     async fn execute_save(
         &self,
@@ -785,12 +746,6 @@ impl IssueDocumentService {
                     .review_draft_write(owner.resource.clone(), prepared.take_draft())
                     .await?;
                 let patch = prepared.commit();
-                service
-                    .state
-                    .lock()
-                    .expect("issue registry")
-                    .stale_preview
-                    .remove(&owner.lease.key);
                 Ok(IssueUpdate {
                     patch,
                     fields: document.fields()?,
@@ -883,7 +838,6 @@ impl IssueDocumentService {
                     None
                 };
                 if reply {
-                    service.invalidate_preview(&owner, &operation_id);
                     service
                         .github
                         .recovery_acknowledge(owner.resource.clone(), operation_id)

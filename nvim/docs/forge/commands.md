@@ -197,12 +197,18 @@ their previous format.
 Agents may reply with a `suggestion START-END` fence when the request carries
 such a selection and a concrete replacement helps. The numbers are inclusive
 lines inside the linked fence. The fence body holds only the replacement lines,
-and an empty body deletes the span. When the reply completes, Forge compares the
-captured lines with the proposed result. The file heading shows the numbers
+and an empty body deletes the span. Forge checks the selection against the
+current source and previews the replacement in the context of the whole file.
+The prompt still contains only the selected lines. The file heading shows the numbers
 of added and deleted lines. Hunk headings and gutters use the original file's
 line numbers. Press Tab on the file or hunk heading to fold just that part
 of the reply. Scroll towards the end of a long preview to load more rows.
 Enter still applies the complete proposed replacement after confirmation.
+**Diff applied** replaces the preview after acceptance or when Forge finds
+the proposed result instead of the selection. **Suggestion outdated** means
+Forge cannot identify either version. Deleting an entire selection can show
+as outdated on reopen because no proposed lines remain to match. Restoring
+the original lines makes the suggestion available again.
 A reply with more than one suggestion
 fence, or a malformed, reversed, or out-of-range one, shows the fence as code
 with a one-line reason.
@@ -221,17 +227,20 @@ preview in place.
 | Command | Arguments | Behavior |
 | --- | --- | --- |
 | `:ForgeStatus` | None | Open the current repository's Git review view |
-| `:ForgeBranchDiff <revision>` | One branch or revision | Compare saved tracked files against that revision |
+| `:ForgeBranchDiff <revision>` | One branch or revision | Show changes since the merge base with `HEAD` |
 | `:ForgeBranchDiffFile <file> <revision>` | File, then branch or revision | Open that comparison for one file |
 | `:ForgeFileRevision <file> <commit>` | File, then revision | Open a read-only historical file |
-| `:ForgeDiffBeforeAfter [revision]` | Optional integration baseline revision | Compare paired files in the current directory tree, or saved tracked changes against the revision |
+| `:ForgeDiffBeforeAfter [revision]` | Optional integration baseline revision | Compare paired files in the current directory tree, or open BranchDiff for the revision |
 
 Press `ok` or run `:ForgeStatus` to open Status in a new tab or focus the
 existing Status tab for the current workspace. This also works from BranchDiff
 and BranchDiffFile, leaving the comparison open. The winbar reads `Status`.
 Branch comparisons open `BranchDiff` or `BranchDiffFile` buffers.
-They show the net difference from the chosen base through the current branch's
-commits, staged changes and saved unstaged edits (`git diff <revision>`).
+They start at the merge base of the chosen revision and `HEAD`, so changes
+made only on `main` stay out of `:ForgeBranchDiff main`. The diff includes
+your branch's commits, staged changes and saved unstaged edits
+(`git diff --merge-base <revision>`). Forge reports an error if the two
+revisions have no common ancestor.
 Unwritten buffer edits and untracked files stay out of the comparison.
 Use `A` to ask about a change or request edits in the active Harness session,
 as in Status. Commit reviews use the same shortcut.
@@ -254,8 +263,9 @@ saved contents or mode have changed, it reopens as unviewed. Changing review mar
 does not modify the Git index.
 
 Press `J` on a file heading, a hunk, or selected changed lines to discard that
-change **from the working file only**. Confirm with `y` or cancel
-with `n`. Staged contents and commits remain unchanged.
+change **from the working file only**. The confirmation dialog keeps the
+keys in its footer while you scroll. Confirm with `y` or cancel with `n`,
+`q` or `Esc`. Staged contents and commits remain unchanged.
 Forge refuses the discard if a selected file has unsaved edits in this Neovim
 instance (even in a hidden buffer), or if the saved file no longer matches
 the selection. Conflicted or renamed paths cannot be discarded with `J`.
@@ -335,10 +345,64 @@ checkouts underneath it. For example, `D:/code/ferrous/main` and
 `D:/code/ferrous/mmgeorge/topic` share `D:/code/ferrous/.bare`.
 
 Press `wn` in `:ForgeStatus` to choose a local or remote base branch. The picker preselects
-local `main`, then local `master` if there is no `main`. Edit the new branch
+the first available local branch in this order: `main`, `trunk`, `master`. Edit the new branch
 name and press Enter. The bottom border previews the checkout path as you type.
 Slashes in the branch name create subdirectories under the repository root.
 Cancel the picker or dismiss the name prompt in Normal mode to leave Git unchanged.
+
+In the Harness composer, `/worktree <prompt>` continues the same conversation
+in a new checkout based on the current local branch. After checking Git and
+WezTerm, Forge stops the source session and closes its tab without quitting
+Neovim. The Utility model names the branch with two words. Forge adds the
+same configured prefix as `wn` and runs the same copy, link and setup steps.
+Uncommitted edits stay in the original checkout unless a setup step copies them.
+
+The new WezTerm workspace opens in the background. Forge notifies you when
+the destination accepts the prompt, not when the agent finishes. If startup
+times out, check the destination before resending. If branch creation fails,
+the stopped conversation remains available in `/sessions`.
+
+Both `wn` and `wb` show **Activity**, **Branch** and **HEAD** (short commit ID
+and subject). Pinned branches come first. Each group sorts by newest commit
+time, then by branch name. Highlighted local branches already have a checkout.
+`*` marks the current checkout in `wo` and its local branch in `wb` and `wn`.
+Activity dates omit the year until the first anniversary, then show `Last Year`
+or the number of completed years.
+
+Press `wb` in `:ForgeStatus` to open a branch. The **Local** tab opens first.
+Forge reuses the branch's checkout or creates one if needed. The **Remote**
+tab creates a tracking branch without the remote prefix. If that local name
+already exists, select it on **Local** instead.
+
+In `wn` and `wb`, press `Tab` to switch between **Local** and **Remote**.
+`p` pins or unpins a branch in both pickers. On **Local**, press `J` to
+review deletion. Press `y` to delete the local branch or `n` to cancel.
+If the branch has a worktree, a red warning explains that `y` also deletes
+the worktree. To keep the branch, use `wo` instead. Neither picker deletes
+remote branches.
+One warning shows up to four unpushed commits with short IDs and subjects,
+then `...and N more`. It lists local changes, whether the branch will be
+deleted, and any WezTerm switch. Confirming removal of the current
+checkout switches to another worktree from the same repository already open
+in WezTerm. Forge moves the invoking Neovim pane there so it can finish
+the removal. If none is open, Forge leaves the checkout intact.
+Forge checks locally known remote branches without fetching.
+
+Confirming worktree removal discards local files even if the preview lists
+no changes. Once you confirm, the picker hides the row while Git removes
+the worktree or branch. If deletion fails, the row reappears. If Git removed the checkout
+but kept the branch, the branch reappears without its checkout highlight.
+
+Press `Ctrl-F` in `wb`, `wn` or `wo` to edit the repository's shared filters.
+For detached worktrees, `wo` matches the repository-relative checkout path.
+Enter one literal prefix per line. The list updates as you type even when
+filtering was off. Closing the editor restores the previous toggle. Press
+`Ctrl-S` to save or `Ctrl-C` to restore the saved filters. A branch
+must match at least one prefix unless pinned. Remote names do not count,
+so `team/` matches `origin/team/topic`. The right side of the header shows
+`Filters: On` in salmon or `Filters: Off` before any counters.
+Press `F` to toggle filtering without erasing the list.
+To clear it, delete all lines and save.
 
 Press `wo` in `:ForgeStatus` to choose an existing checkout by branch and path.
 Run `:ForgeWorktreeOpen` or press `og` with the current window's working
@@ -346,18 +410,45 @@ directory at the shared root (`D:/code/ferrous`) or inside a linked checkout
 (`D:/code/ferrous/main`). Both locations show the same linked checkouts.
 The picker floats at the bottom of the tab. Its height follows the list
 within the shared minimum and the space available across the tab.
-Highlight a checkout to preview its read-only ForgeStatus snapshot above
-the list. The preview shows branch, upstream and PR information, changed files and
-recent commits. When you move through the list or search, the previous snapshot
-stays visible until the next one is ready.
-The picker shows the branch name or detached path alongside the short HEAD
+Highlight the current checkout (marked `*`) to see your existing editor
+above the list without starting a status scan. Other checkouts show a
+read-only ForgeStatus preview with branch, upstream and PR information,
+changed files and recent commits. When you move between other checkouts,
+the previous snapshot stays visible until the next one is ready.
+The picker shows the branch name or relative checkout path alongside the short HEAD
 revision and commit subject. **Activity**
-uses the HEAD commit time. Only the highlighted checkout needs a status scan.
-Forge fills the PR column in the background using the same lookup and labels
-as Status. Checkouts with a matching WezTerm workspace appear first, directly
+uses the HEAD commit time.
+The space before **HEAD** shows a salmon `↓` when a local branch is behind
+or has diverged from its upstream. The pickers share a background `git fetch --all`
+and a bulk tracking check. Opening a picker refreshes results older than
+60 seconds. Remote and detached rows stay blank.
+
+Press `P` in `wo` or on **Local** in `wb` and `wn` to fast-forward the
+selected branch from its upstream. Forge skips dirty checkouts and never
+rebases, stashes or creates a merge commit. Branches without a checkout
+update without switching your current branch. Lowercase `p` still pins.
+`◉` pulses during the pull. If Git cannot proceed, the dialog explains
+why. Press `y` to dismiss it.
+
+The PR column reserves 30% of the picker width even when empty, so other
+columns stay in place as titles load. A green `` marks open PRs and a gray
+`` marks drafts. **Remote** shows only these two states.
+
+For local branches without an open PR, Forge shows the newest merged
+(``, purple) or closed (``, red) PR whose branch name and original tip
+match the local HEAD. This includes squash merges. The upstream arrow
+can appear alongside any PR state.
+
+`wo`, `wb` and `wn` share one background lookup for all open PRs in the
+repository. They display cached results immediately and refresh on open
+after 60 seconds. Failed requests keep the last results. Status still checks
+the current branch separately, including closed PRs.
+
+Checkouts with a matching WezTerm workspace appear first, directly
 below the column headers. When both groups are visible, a blank row and an
-**Inactive** heading separate them. Forge queries WezTerm once each time the picker
-opens and waits up to 100 ms to show the groups together. When a pane has
+**Inactive** heading separate them. Forge starts the WezTerm lookup alongside
+the Git read. If Git finishes first, the picker waits up to 100 ms to show
+the groups together. When a pane has
 no working directory, Forge uses the exact workspace
 name (for example, `ferrous:main`) unless another pane reports a conflicting
 path. Each group shows pins first, then recent commits.
@@ -370,15 +461,20 @@ Use these keys in the worktree picker.
 | `p` | Pin or unpin the selection. |
 | `A` | Archive the checkout or restore it from the archived list. |
 | `Ctrl-a` | Switch between the regular and archived lists. |
-| `J` | Remove the selected checkout directory and keep its Git branch. |
-| `Enter` | Open the selected checkout. |
+| `J` | Review removal of the selected worktree and optionally its local branch. |
+| `G` | Toggle the selected checkout's PR Overview preview. Moving to another checkout restores the usual preview. |
+| `Enter` | Open the selected checkout, even while previewing its PR. |
 
 Forge remembers pins and archives locally by checkout path. Archiving leaves
-files and workspaces untouched. **`J` immediately removes a clean checkout.**
-For uncommitted changes, review the listed paths and press `y` to discard
-them or `n` to cancel. Git also removes ignored files in the directory.
-Save any editor buffers first. Forge cannot see unsaved edits in other editors
-and leaves WezTerm panes open. It refuses to remove the invoking checkout.
+files and workspaces untouched. `J` asks once even for a clean checkout.
+Review the listed paths and press `y` to remove just the worktree, `b` to
+also delete its local branch, or `n` to cancel. Detached worktrees have no
+branch to delete. Git also removes ignored files in the directory.
+Save any editor buffers first. After confirmation, Forge closes the matching
+WezTerm workspace before asking Git to remove the checkout. This stops jobs
+and can discard unsaved edits in other panes. Closing panes requires the
+WezTerm CLI. If Forge cannot verify or close the workspace, it leaves the
+checkout intact. If Git then refuses removal, closed panes stay closed.
 
 On opening, Forge selects the checkout's Neovim pane, opens an editor
 tab if needed, or creates a workspace named `repo:branch`. Detached workspaces
@@ -388,26 +484,46 @@ inside it. Quitting Neovim returns to a shell in the worktree and keeps the
 workspace open. Without Nushell, Forge launches Neovim directly and WezTerm
 can close the pane when Neovim exits.
 
-To switch directly to the checkout after opening or creating it, paste this
-[handler](../../../wezterm/forge_worktree.lua) into `wezterm.lua` before
-`return config` and reload WezTerm. This repository already loads it.
-Without the handler, switch workspaces manually.
+Copy [forge_worktree.lua](../../../wezterm/forge_worktree.lua) next to
+`wezterm.lua`. Add this line after any environment settings and before
+`return config`:
 
 ```lua
-local wezterm = require 'wezterm'
-
-wezterm.on('user-var-changed', function(window, pane, name, value)
-  if name ~= 'FORGE_WORKTREE' then return end
-  local id = value:match('^(%d+)%-%x+$')
-  if not id then return end
-  local path = ('%s/.cache/wezterm/forge/%d-%s'):format(wezterm.home_dir, pane:pane_id(), value)
-  if not os.remove(path) then return end
-  local destination = wezterm.mux.get_pane(tonumber(id)):window()
-  window:perform_action(wezterm.action.SwitchToWorkspace { name = destination:get_workspace() }, pane)
-  local gui = destination:gui_window()
-  if gui then gui:focus() end
-end)
+require('forge_worktree').setup(config)
 ```
+
+Reload WezTerm and start Neovim in a new pane. The module enables native
+pane discovery, launch and focus without replacing other environment settings.
+Older panes use the CLI. Without the handler, switch workspaces manually.
+
+Forge switches to a new pane as soon as WezTerm creates it. The original
+editor still checks that Neovim starts and reports a failure there if it
+does not confirm within five seconds. A failure can leave the new pane open.
+Use `:ForgeStartupLog` in the original editor to inspect `worktree.*` timings.
+
+Set your default branch prefix in `/config` → **Worktree**. Press Enter to
+edit and Enter again to save. Clear the field for no prefix.
+
+For repository overrides, edit `.forge/config.toml` beside `.bare`, not in
+the branch being checked out. This is trusted configuration: `setup` runs
+with your editor's permissions. Each supplied value replaces the corresponding
+Lua repository setting. Terminal `layout` stays in Lua.
+
+```toml
+[worktree]
+default_branch = "main"
+branch_prefix = "team/"
+setup = ["pnpm", "install", "--frozen-lockfile"]
+
+[worktree.symlink_paths]
+".screenshots" = "screenshots"
+".forge" = ".forge"
+```
+
+After copying files, Forge links each top-level checkout name on the left
+to the existing directory under the shared root on the right. It uses
+directory junctions on Windows. An existing link to the same target is
+reusable. A missing target or conflicting destination stops setup.
 
 Set defaults in your Neovim configuration. Each entry applies to every checkout
 of that exact repository. All settings are optional.
@@ -438,14 +554,14 @@ require("forge").setup({
 
 `default_branch` accepts a branch name or a full ref such as
 `refs/remotes/origin/main`. If a configured name is missing or ambiguous,
-choose a base explicitly. Without `branch_prefix`, the prompt uses the same
-repository prefix as `bc`.
+choose a base explicitly. Without `branch_prefix`, the prompt uses the
+legacy repository prefix from `.forge.json`, then your **Worktree** preference.
 
 `copy_paths` is optional. **Forge copies nothing by default.** After Git
-creates the checkout, `wn` copies the listed files and directories to the
+creates the checkout, `wn` or `wb` copies the listed files and directories to the
 same relative paths before running `setup`. The source is the registered
-`main` checkout, falling back to `master`, regardless of your selected base.
-If neither is checked out, Forge skips copying. It also skips missing sources
+`main` checkout, falling back to `trunk` then `master`, regardless of your selected base.
+If none is checked out, Forge skips copying. It also skips missing sources
 and existing destinations. `wo` never copies files.
 
 Use literal checkout-relative paths. Forge rejects traversal, Git metadata
@@ -460,10 +576,10 @@ Neovim. Extra tabs and splits start `cmd.exe` on Windows or `/bin/sh` on
 macOS. With no layout, Forge opens a single editor pane. Existing workspaces keep
 their tabs and splits.
 
-Only `wn` runs `setup`, once after Git succeeds and before opening the editor.
+`wn` and `wb` run `setup` only for new checkouts, before opening the editor.
 Forge runs the argument list directly in the new checkout. It expands leading
-`~/` in roots and arguments and inherits the editor environment. Project
-settings cannot supply a setup command. Unconfigured repositories skip setup.
+`~/` in roots and arguments and inherits the editor environment.
+Unconfigured repositories skip setup.
 The command receives these additional variables.
 
 | Variable | Value |
@@ -530,7 +646,7 @@ new-side rows are contiguous in one live file, the discussion also sends them
 as a `Selected source:` linked fence, so a suggestion can target those lines.
 Forge uses the selected file's language to highlight the
 suggestion diff. Press Enter or `.` on the `suggestion` heading or any diff row to open
-`Replace code and save? [y/N]`. Press `y` to save the change and refresh Status
+`Replace code and save?`. Press `y` to save the change and refresh Status
 or `n` to cancel. Status refuses the edit if the target buffer has unsaved changes.
 Wrapped lines in the preview stay intact in the saved file.
 Use `W` inside the preview to select and copy lines with their diff gutter.
@@ -578,8 +694,8 @@ comparison. Those counts can change when matching by declaration exposes moved l
 
 LFS files show a muted `lfs` label instead of line counts. Expand a locally
 available text payload to review its changes as one group. `S` and `U` on that
-group act on the whole file. Visual line writes and discard are not supported
-for LFS payloads. Forge does not download missing objects.
+group act on the whole file. Discard works on whole files and sections.
+Visual line writes remain unavailable. Previews never download missing objects.
 
 Expanding a binary file shows its before and after sizes in decimal MB, the
 size difference, and the percentage change when the original size is nonzero.
@@ -619,10 +735,26 @@ keep their own line-number settings when opened from Status or Harness.
 In **Ignored changes**, ForgeStatus labels untracked files `New` and tracked files
 deleted from the worktree `Deleted`.
 
+## GitHub authentication
+
+Run `:GithubAuth` to check the active account on each host known to GitHub CLI.
+Use `j` and `k` to select a row. Press `Enter` on **Add host** and type a
+hostname to start browser sign-in with SSH. GitHub CLI stores the credentials.
+
+`✓` means the account has `repo`, `read:org` and `read:project`. `!` marks
+missing or unverifiable scopes. Press `Enter` to refresh permissions or to
+sign in again on a `✗` row. The picker rechecks hosts after authorization.
+Press `r` to recheck manually and `q` or `Esc` to close.
+
+If an environment variable supplies the token, `Enter` opens the host's token
+settings instead. Update the token or remove the override and start Neovim
+from a fresh shell before refreshing CLI permissions.
+
 ## GitHub pickers
 
-Each picker shows a read-only issue or PR Overview above the list, with the
-same Markdown, comments, and project fields as the opened view. Wide previews
+Each picker shows a read-only issue or PR Overview above the list. Issue
+previews show the description and indexed metadata. Opening an issue loads
+the latest discussion and editable project fields from GitHub. Wide previews
 show metadata on the right. Narrow previews keep it below the title. Move
 the selection to preview another document. Press `Enter` to open it or `q`
 to return to the original buffer.
@@ -633,11 +765,74 @@ to return to the original buffer.
 | `onr` | `:GithubReview` | Open PRs requesting your review across repositories |
 | `onp` | `:GithubPR` | Your open PRs in the current repository |
 
-In issues and review requests, `Tab` switches between the repository and **All**. For issues,
-**All** searches across repositories for open issues involving you. Press
-`/` to search the loaded rows. The lists show the most recent activity first
-within pinned and unpinned entries. Review decisions and CI results arrive
-separately on your PRs.
+In both PR pickers, `Tab` switches between **Current** and **All Repositories**.
+`onp` starts in **Current** and `onr` starts in **All Repositories**.
+**Author** follows **Activity** in **Current**. **All Repositories** inserts
+**Repository** between **Activity** and **Author**.
+In issues, `Tab` switches between **Current** and **All Repositories**.
+The latter searches across repositories for open issues involving you. Press
+`/` to search. In **Current**, `oni` searches titles across all synced open
+issues and loads 100 results at a time as you scroll. For example, `pea har`
+matches “Pear harvest”. If there are no word-prefix matches, Forge tries
+the letters in order. Labels and descriptions do not affect title matches.
+**All Repositories** searches the loaded GitHub results.
+
+The first SQLite sync rebuilds the index from GitHub without importing or
+deleting the old cache. It indexes open issues. If interrupted, it resumes
+at the last committed page with its saved count. The spinner shows
+**Syncing Issues** and the count when known. Later syncs check recent
+changes to both open and closed issues. For closed issues Forge requests
+only the number and update time, so they leave the picker without another
+description download. Automatic checks can reuse results for ten minutes.
+Run `:GithubIssueSync` to check immediately.
+
+In `oni`, **R** shows the milestone and **C** the comment count. **Type**
+shows `feat` or `bug`. Only issues without a GitHub type fall back to labels
+containing `feat` or `bug`, in that order. The right side of the header
+shows **Filters: On** or **Filters: Off**. Press `Ctrl-f` to edit filters
+and `F` to toggle them. Each line adds matches. Conditions on the same
+line must all match. For example:
+
+```text
+project:org/2 status:"In Progress" priority:High
+assignee:fern milestone:"Fall release"
+label:bug type:bug
+```
+
+In **Current**, project fields on a line must match the same membership.
+Quote names with spaces, as in `"Due Date":<2027-01-01`. Use `estimate:>=5`
+for numeric comparisons. Project fields reflect the last sync of that issue.
+
+**W** marks an existing worktree whose directory starts with the issue
+number. `G` opens it without starting a conversation. Press `O` to choose
+a Markdown file from `.forge/issues/actions/` in the matching local repository.
+In an open issue buffer, press `<leader>o` in Normal mode for the same actions.
+`q` or `Esc` returns to the list or buffer. `Enter` sends the selected prompt
+and issue discussion to a fresh Harness session.
+
+Forge reuses the matching checkout or creates one from the configured
+default branch, runs normal worktree setup and opens the workspace.
+New branch names combine the configured prefix, issue number and a
+two-word description, for example `team/72_nest-count`. If the editor
+is already open, Forge adds a Neovim tab there. Restart editors opened
+before installing this feature once to register their WezTerm panes.
+
+The PR pickers show comment counts under **C**. **CI** shows a green `✓`
+for success, a red `✗` for failure and `!` for pending
+checks. The column stays blank when there are no checks. **PR** marks open PRs with
+`` and drafts with ``. **HEAD** shows only the first seven characters
+of the latest commit ID. Search by PR number even though the list omits it.
+
+In `onp` and `onr`, `Enter` opens PR Overview. The first column shows ``
+when the branch exists locally, even without a worktree. A red `↓` means
+the local branch lacks the PR tip. Press `P` to fast-forward it. Forge
+refuses to overwrite local changes or merge divergent branches.
+
+Press `G` to open the branch in WezTerm. Forge reuses an existing checkout
+or creates one using the same setup and workspace settings as `wb`. It
+looks for a matching GitHub remote in the current directory and configured
+worktree roots. For a fork, Forge uses `pr/<number>-<head branch>` so it
+does not overwrite a same-named branch in the base repository.
 
 Press `p` to pin or unpin an entry, `A` to archive or restore it, and
 `Ctrl-a` to switch between the regular and archived lists. Forge remembers
@@ -673,7 +868,7 @@ watch settings may still generate notifications.
 
 ## Editing GitHub issues and pull requests
 
-Press `ogp` in ForgeStatus to open PR Overview. Use `<leader>r` to
+Press `opr` in ForgeStatus to open PR Overview. Use `<leader>r` to
 switch between Overview and Review. On a protected Overview row, `or` also starts Review.
 Use `:GithubReview` to pick a PR that requests your review. From a pinned window,
 such as the Harness composer, Forge opens PRs and issues
@@ -767,7 +962,7 @@ one edit.
 
 ## Pull request review
 
-Selecting a PR from `onr` always opens PR Overview (`pr-<number>`), even if
+Selecting a PR from `onr` or `onp` opens PR Overview (`pr-<number>`), even if
 you previously reviewed that PR. Start Review (`<leader>r`) switches it to the
 diff and renames it `review-<number>`. The header shows the PR,
 base and head revisions, and the number of GitHub draft comments and replies.
@@ -974,8 +1169,8 @@ Enter on that text opens the old source. Enter on the current text opens the
 new source. In a working-tree diff, Enter on an addition, unchanged context,
 or the current text of a modified row opens the local working file. Enter on
 a deleted row or a removed token within a modified row opens the old source
-at its original position. In BranchDiff that old source is the comparison
-branch or revision. Historical comparisons use the corresponding revision
+at its original position. In BranchDiff that old source is the merge
+base. Historical comparisons use the corresponding revision
 on each side. Copies made with `v`, `V`, or `W` wrap the selected deletion in
 tildes, for example `~<inline>~`. A normal `yy` copies the new source.
 Visual staging selects both sides
@@ -1547,8 +1742,9 @@ For a signed example in a `diff`, `diff:language` or `text` fence, the preview f
 removed and added lines in their original order. Expand the response to read
 the surrounding context.
 
-In main chat, **Illustrative diff** labels an example written by the agent.
-Forge colors changes and emphasizes changed spans. A language such as
+In main chat, diff examples keep their Markdown fence label, such as `diff` or `diff:rust`.
+Forge combines matched replacements on `~` rows and shows removed text inline.
+Unpaired lines keep their `+` or `-` markers. A language such as
 `diff:typescript` also enables syntax highlighting. Valid unified hunk headers
 supply the old and new line numbers. Informal examples omit those numbers.
 
@@ -1864,30 +2060,32 @@ is no previous visit, Forge leaves the current session open.
 Inside Harness, `<leader>s` opens the session picker in Normal mode.
 The prompt commands `/sessions` and `/s` open the same picker.
 The picker takes up 35% of the Harness area. `/undo` opens the interaction list directly.
-Session search starts on **Workspace**; switch to **All** with `Tab`, the left/right
-arrow keys, or `Ctrl-O`. Each tab retains its own search query, and **All** includes
-the workspace path for each session. Both scopes show the number of available
-artifacts per session in the **Artifacts** column, leaving it blank for sessions
-with none.
+Session search starts on **Worktree**, which lists sessions from the current workspace.
+**Repo** lists sessions from linked worktrees of the same Git repository and appears
+only in a Git worktree. **All** lists sessions from every workspace. Switch filters
+with `Tab`, the left/right arrow keys, or `Ctrl-O`. Each tab retains its own search
+query. **Repo** and **All** show each session's last workspace path. Every filter
+shows the number of available artifacts per session in the **Artifacts** column,
+leaving it blank for sessions with none.
 The **Session** column gets 40% of the picker width. Press `/` to search by
 session name or `?` to see all shortcuts.
 Within each scope, sessions loaded in this Forge host appear first, directly
 below the column headers, including sessions whose editor views are closed.
 When both groups are visible, a blank row and an **Inactive** heading precede
-the saved sessions that are not loaded. Searching keeps this order. Both scopes hide
+the saved sessions that are not loaded. Searching keeps this order. All filters hide
 sessions with no exchanges, inherited history, or pending prompts.
 While a session is working, **Activity** shows elapsed seconds and the current
 phase, such as `12s working` or `8s planning`. A `◉` pulses in the unlabeled
 column to the right, just as it does beside the latest commentary in the timeline.
 Idle sessions leave that column blank and show how long ago the
 latest exchange closed, or when the session was created if none has closed.
-Both scopes sort each group by that timestamp, most recent first.
+Each filter sorts each group by that timestamp, most recent first.
 Press `p` to pin or unpin the selected session. The cursor moves to the next
 session in the current list, or to the previous session if you were on the last row. Pinned sessions
 show a pin icon in the unlabeled column before **Activity** and appear first
 within their own section, including in search results.
 Press `A` to archive a session. `Ctrl-A` switches between unarchived sessions and
-**Select Session · Archived** in either scope. Press `A` in the archived view to
+**Select Session · Archived** in any filter. Press `A` in the archived view to
 unarchive a session. Archived sessions keep their history. Session archival
 does not change review threads that reference their exchanges.
 A list taller than the picker scrolls with the highlighted row, and the
@@ -1926,8 +2124,11 @@ and checks, and closes its tab. Other sessions on the same host keep running.
 Termination does not undo file changes. If cleanup fails, the picker reports the
 failure and you can press `S` again. Select the inactive session to resume
 the saved conversation. Queued prompts stay paused until you resume the queue.
-A session of another worktree is history-only; open Harness from that worktree to
-resume it. `J` in Normal mode deletes the selected saved session and closes every tab that shows it.
+The tabs only filter the list. Selecting an inactive session from any tab resumes
+it in the current workspace, including when its last workspace was in a different
+repository. Terminate an active session in its original workspace before resuming
+it elsewhere. `J` in Normal mode deletes the selected saved session and closes
+every tab that shows it.
 Its row leaves the list at once and the selection moves to the next row; if Harness
 refuses the deletion, the row returns with the reason.
 The `/undo` list uses up to 30% of the Harness area and opens on the newest exchange
@@ -1951,7 +2152,11 @@ warnings alongside any later edits or HEAD changes before choosing **Restore any
 
 Choose **Conversation only** to keep current files or **Conversation and files** to restore
 the closing checkpoint of the last exchange you keep. **Before first exchange**
-uses the first exchange's opening checkpoint. Conversation-only rollback works
+uses the first exchange's opening checkpoint. After moving a session, file undo
+can use snapshots from another worktree only when the affected exchanges belong
+to the current repository. Legacy captures without repository identity can restore
+only in their original worktree. The preview names the worktree it will write to.
+Conversation-only rollback works
 without a file checkpoint. A steer the provider reads after a completed
 answer opens a new exchange without resending the prompt. If the provider did not
 record a rewind point between the two exchanges, `/undo` marks that boundary
@@ -3071,7 +3276,7 @@ for the contributor workflow.
 GitHub PR and review views are opened by their integration, rather than by an
 additional standalone Forge PR command.
 
-When ForgeStatus `ogp` or `:GithubPRCreate` creates a draft, Forge uses the first
+When ForgeStatus `opr` or `:GithubPRCreate` creates a draft, Forge uses the first
 line of the earliest commit on the branch as the title. The body starts empty unless
 the checkout contains `.forge/templates/pr.md`, in which case Forge uses that file's
 Markdown. Merge conflicts stop draft creation before Forge pushes the branch.

@@ -9,15 +9,17 @@ use std::ops::Range;
 
 
 mod collection;
-mod statement;
+mod embedded;
 pub(crate) mod passes;
 pub(crate) mod rules;
+mod statement;
 
 pub(crate) fn run(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result<(), ComparisonError> {
     if let Some(roots) = context.roots() {
         passes::declarations(context, state)?;
         passes::statements(context, state)?;
         passes::expressions(context, state)?;
+        embedded::resolve(context, state)?;
         statement::resolve(context, state, roots)?;
     }
     passes::unresolved(context, state)

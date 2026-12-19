@@ -11,6 +11,7 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 local function inbox()
+  stub(require("github.repo_cache"), "hostname", function() return "github.com" end)
   vim.o.columns, vim.o.lines = 150, 46
   local directory = temp.directory("notification-picker")
   local original = vim.fn.stdpath
@@ -90,7 +91,9 @@ T["notification tabs preview the subject without reading and route both open com
   snapshot.document = preview.spec.params.document
   preview:reply(snapshot)
   eq(state.host:take(require("forge.rpc").markdown_preview).spec.params.source, "exact\r\nbody\n")
-  eq(state.host:take(state.github.issue_document).spec.params.operation, "projects")
+  for _, call in ipairs(state.host.requests) do
+    assert(call.spec.params.operation ~= "projects", "issue preview fetched project fields")
+  end
   eq(buffer.text(state.list):match("●.-#7%s+Fix cursor position%s+Mentioned%s+17") ~= nil, true)
   eq(buffer.find_row(state.list, "Review this change"), nil)
   keymap.invoke("<S-CR>")

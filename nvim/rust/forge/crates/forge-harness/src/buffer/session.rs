@@ -165,6 +165,8 @@ pub struct PresentationOpen {
     pub exchange_speed: Option<String>,
     pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub status: BufferSnapshot,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggestion_paths: Vec<String>,
     pub syntax_pending: bool,
     pub transcript: BufferSnapshot,
     pub startup_timing: PresentationStartupTiming,
@@ -181,6 +183,8 @@ pub struct PresentationSync<Patch> {
     pub exchange_speed: Option<String>,
     pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub status: BufferSnapshot,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggestion_paths: Vec<String>,
     pub syntax_pending: bool,
     pub patch: Vec<Patch>,
     pub snapshot: Option<BufferSnapshot>,
@@ -195,6 +199,7 @@ impl PresentationSync<&BufferPatch> {
             exchange_speed: self.exchange_speed,
             diff_view: self.diff_view,
             status: self.status,
+            suggestion_paths: self.suggestion_paths,
             syntax_pending: self.syntax_pending,
             patch: self.patch.into_iter().cloned().collect(),
             snapshot: self.snapshot,
@@ -234,6 +239,12 @@ pub enum PresentationRequest {
     },
     Highlight {
         document: DocumentId,
+    },
+    SuggestionRefresh {
+        document: DocumentId,
+        path: String,
+        source: Option<String>,
+        applied: Option<TargetId>,
     },
     PlanOpen {
         #[serde(default)]
@@ -1053,6 +1064,19 @@ impl SessionPresentation {
         }
         let now_ms = self.clock.now_ms();
         match request {
+            PresentationRequest::SuggestionRefresh { document, path, source, applied } => {
+                let open = OpenSession::document_mut(&mut self.open, &document)?;
+                let buffer = source.map(Arc::<str>::from);
+                for job in open.syntax.values_mut() {
+                    if let Some(proposal) = &job.suggestion && proposal.edit.path == path {
+                        job.refresh += 1;
+                        job.buffer = buffer.clone();
+                        job.applied = applied.as_ref() == Some(&proposal.target);
+                        open.syntax_done.remove(&job.target);
+                    }
+                }
+                Ok(PresentationReply::Empty {})
+            }
             PresentationRequest::DiffInput { .. } => {
                 crate::error::bail!("timeline diff controls require the asynchronous service owner")
             }
@@ -2676,6 +2700,7 @@ impl SessionPresentation {
                 exchange_speed: timeline_speed(&self.timeline, open.agent_scope.as_deref()),
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
+                suggestion_paths: suggestion_paths(open),
                 syntax_pending: syntax_pending(open, &self.timeline),
                 transcript: open.view.sections.document.snapshot()?,
                 startup_timing: PresentationStartupTiming::Reused {
@@ -2859,6 +2884,7 @@ impl SessionPresentation {
             exchange_speed: timeline_speed(&self.timeline, None),
             diff_view: forge_diff_view::view::DiffViewOptions::default(),
             status: open.status.snapshot(),
+            suggestion_paths: suggestion_paths(&open),
             syntax_pending,
             transcript: snapshot,
             startup_timing: PresentationStartupTiming::Created {
@@ -2950,6 +2976,7 @@ impl SessionPresentation {
             exchange_speed,
             diff_view: open.diff.view.committed(),
             status: open.status.snapshot(),
+            suggestion_paths: suggestion_paths(open),
             syntax_pending: syntax_pending(open, &self.timeline),
             patch,
             snapshot,
@@ -3048,7 +3075,8 @@ impl SessionPresentation {
             open.excerpts.code.extend(highlighted.code);
         }
         if let super::syntax::TranscriptSyntax::Markdown { source: job, .. } = job
-            && (!highlighted.excerpt.is_empty()
+            && (highlighted.suggestion.is_some()
+                || !highlighted.excerpt.is_empty()
                 || !highlighted.math.is_empty()
                 || !highlighted.linked_diff.is_empty())
             && let Some(current) = open.syntax.get(&job.target)
@@ -3058,6 +3086,10 @@ impl SessionPresentation {
             let indent = current.indent;
             let exact = current == job;
             let mut matched = false;
+            if exact && let (Some(proposal), Some(preview)) = (&job.suggestion, highlighted.suggestion) {
+                open.excerpts.preview_set(job.block.clone(), proposal.clone(), preview);
+                matched = true;
+            }
             if exact && !highlighted.linked_diff.is_empty() {
                 open.excerpts
                     .linked_diff
@@ -3103,6 +3135,13 @@ impl SessionPresentation {
                     &open.excerpts,
                 )?;
                 streaming::set_origin(&mut replacement, current.origin);
+                if let Some(next) = replacement.syntax.get_mut(&job.target) {
+                    next.refresh = current.refresh;
+                    if !exact {
+                        next.buffer = current.buffer.clone();
+                        next.applied = current.applied;
+                    }
+                }
                 let owner = open
                     .view
                     .entry
@@ -3126,6 +3165,9 @@ impl SessionPresentation {
                 open.syntax.remove(&job.target);
                 open.syntax.extend(replacement.syntax);
                 open.syntax_done.remove(&job.target);
+                if exact && job.suggestion.is_some() {
+                    open.syntax_done.insert(job.target.clone());
+                }
                 open.syntax_in_flight.remove(&job.target);
                 if replacement.block != *previous
                     && open.view.transcript.append(replacement.block)?.is_some()
@@ -3571,6 +3613,11 @@ fn syntax_pending(open: &OpenSession, timeline: &TimelineStream) -> bool {
     }) || open.syntax.iter().any(|(target, job)| {
         !open.syntax_done.contains(target) && markdown_syntax_ready(job, open, timeline)
     })
+}
+
+fn suggestion_paths(open: &OpenSession) -> Vec<String> {
+    open.syntax.values().filter_map(|job| job.suggestion.as_ref())
+        .map(|suggestion| suggestion.edit.path.clone()).collect()
 }
 
 fn markdown_syntax_ready(

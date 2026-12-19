@@ -291,6 +291,17 @@ pub fn replace_rows(
     let start = removed.start.min(end);
     text.splice(start..end, added);
     let rows = BufferText::from_rows(text)?;
+    remap_rows(rendered, rows, |row| removed.contains(&row), map);
+    Ok(())
+}
+
+/// Keep the authored coordinates of surviving rows when projecting a compacted fence.
+pub fn remap_rows(
+    rendered: &mut RenderedMarkdown,
+    rows: BufferText,
+    removed: impl Fn(usize) -> bool,
+    map: impl Fn(usize) -> usize,
+) {
     let metadata = &mut rendered.block.metadata;
     let translate = |range: &mut TextRange| {
         range.start.row = map(range.start.row);
@@ -299,19 +310,19 @@ pub fn replace_rows(
     // Fence-local byte columns no longer name the text in the projected region.
     metadata
         .markdown_segment
-        .retain(|item| !removed.contains(&item.display.start.row));
+        .retain(|item| !removed(item.display.start.row));
     metadata
         .decoration
-        .retain(|item| !removed.contains(&item.range.start.row));
+        .retain(|item| !removed(item.range.start.row));
     metadata
         .visible_decoration
-        .retain(|item| !removed.contains(&item.range.start.row));
+        .retain(|item| !removed(item.range.start.row));
     metadata
         .gutter
-        .retain(|item| !removed.contains(&item.position.row));
+        .retain(|item| !removed(item.position.row));
     metadata
         .target
-        .retain(|item| !removed.contains(&item.range.start.row));
+        .retain(|item| !removed(item.range.start.row));
     metadata
         .target
         .iter_mut()
@@ -335,6 +346,7 @@ pub fn replace_rows(
         item.output = map(item.output.start)..map(item.output.end);
     }
     for code in &mut rendered.code {
+        code.row.retain(|row| !removed(row.position.row));
         for row in &mut code.row {
             row.position.row = map(row.position.row);
         }
@@ -345,6 +357,7 @@ pub fn replace_rows(
     for fence in &mut rendered.linked_diff {
         fence.row = map(fence.row);
     }
+    metadata.preview_rows.retain(|row| !removed(*row));
     for row in &mut metadata.preview_rows {
         *row = map(*row);
     }
@@ -352,7 +365,6 @@ pub fn replace_rows(
         fence.rows = map(fence.rows.start)..map(fence.rows.end);
     }
     rendered.block.text = rows;
-    Ok(())
 }
 
 /// Read `START-END` from a `suggestion` info string.

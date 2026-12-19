@@ -219,6 +219,9 @@ pub(crate) fn for_notice(notice: &Notice) -> String {
             "The last tool request was denied. Do not repeat it or bypass the decision. Continue with permitted work and explain any remaining blocker. Harness recorded this decision:\n{reason}"
         ),
         Notice::HistoryRepaired => HISTORY_REPAIRED.into(),
+        Notice::WorkspaceChanged { previous, current } => format!(
+            "The workspace changed from {previous:?} to {current:?}. Use the current workspace and its project instructions. Earlier paths, file contents and project rules may no longer apply."
+        ),
         Notice::PlanAbandoned { title } => PLAN_ABANDONED.replace("{title}", title),
         Notice::TurnRestarted { reason } => format!("{TURN_RESTARTED} {reason}"),
         Notice::GoalCompletionRefused { reason } => {

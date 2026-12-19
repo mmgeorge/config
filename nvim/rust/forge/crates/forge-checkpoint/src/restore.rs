@@ -27,9 +27,13 @@ pub struct RestorePreview {
     pub warning: Vec<String>,
     pub exchange_ids: Vec<String>,
     pub recovery_of: Option<String>,
+    /// Git common directory identity pinned for a repository-authorized restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_id: Option<String>,
 }
 
 impl RestorePreview {
+    /// Prepare a restore when both snapshots were captured in the destination worktree.
     pub fn prepare(
         objects: &ObjectStore,
         root: &Path,
@@ -37,21 +41,64 @@ impl RestorePreview {
         target: &CheckpointRecord,
     ) -> Result<Self> {
         ensure!(
-            expected.session_id == target.session_id,
-            "restore crossed a session boundary"
-        );
-        ensure!(
-            expected.workspace == target.workspace,
+            crate::same_workspace(&expected.workspace, &target.workspace),
             "restore crossed a worktree boundary"
         );
         ensure!(
             fs::canonicalize(root)? == fs::canonicalize(&target.workspace)?,
             "checkpoint belongs to another worktree"
         );
+        Self::prepare_files(objects, root, expected, target, None)
+    }
+
+    /// Prepare a restore after the caller validates the affected exchanges' repository origins.
+    ///
+    /// `repository_id` is the recorded Git common directory encoded as hex. The destination must
+    /// still belong to that repository. Both checkpoints retain their original capture paths.
+    pub fn prepare_in_repository(
+        objects: &ObjectStore,
+        root: &Path,
+        expected: &CheckpointRecord,
+        target: &CheckpointRecord,
+        repository_id: String,
+    ) -> Result<Self> {
+        Self::prepare_files(objects, root, expected, target, Some(repository_id))
+    }
+
+    pub(crate) fn require_destination_repository(&self) -> Result<()> {
+        if let Some(repository_id) = &self.repository_id {
+            require_repository(Path::new(&self.workspace), repository_id)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_files(
+        objects: &ObjectStore,
+        root: &Path,
+        expected: &CheckpointRecord,
+        target: &CheckpointRecord,
+        repository_id: Option<String>,
+    ) -> Result<Self> {
+        ensure!(
+            expected.session_id == target.session_id,
+            "restore crossed a session boundary"
+        );
+        let root = dunce::canonicalize(root)?;
+        if let Some(repository_id) = &repository_id {
+            require_repository(&root, repository_id)?;
+        }
+        let workspace = root.to_str().context("restore workspace is not UTF-8")?;
         let (before, after) = expected.resolve_pair(target)?;
         let mut path = Vec::new();
         let mut warning = Vec::new();
-        let head = current_head(root)?;
+        if !crate::same_workspace(&expected.workspace, workspace)
+            || !crate::same_workspace(&target.workspace, workspace)
+        {
+            warning.push(format!(
+                "Restore will write to {workspace}, using snapshots from another worktree."
+            ));
+        }
+        let head = current_head(&root)?;
         if head != expected.head || head != target.head {
             warning.push(
                 "Git HEAD changed. Restore will use the checkpoint's exact file contents.".into(),
@@ -88,7 +135,7 @@ impl RestorePreview {
             if old == new && !cfg!(windows) {
                 continue;
             }
-            let actual = read_actual(objects, root, &relative)?;
+            let actual = read_actual(objects, &root, &relative)?;
             if actual.as_ref().map(|file| (&file.object_id, file.mode))
                 != old.as_ref().map(|file| (&file.object_id, file.mode))
             {
@@ -107,12 +154,13 @@ impl RestorePreview {
         Ok(Self {
             id: uuid::Uuid::new_v4().to_string(),
             session_id: target.session_id.clone(),
-            workspace: target.workspace.clone(),
+            workspace: workspace.to_owned(),
             head,
             path,
             warning,
             exchange_ids: Vec::new(),
             recovery_of: None,
+            repository_id,
         })
     }
 
@@ -412,6 +460,7 @@ impl RestoreJournal {
     /// Build a recovery preview from the journal's paths and their current worktree state.
     pub fn reverse(self, objects: &ObjectStore) -> Result<RestorePreview> {
         let mut preview = self.preview;
+        preview.require_destination_repository()?;
         let root = Path::new(&preview.workspace);
         preview.recovery_of = Some(std::mem::replace(
             &mut preview.id,
@@ -437,6 +486,15 @@ impl RestoreJournal {
         order_paths(&mut preview.path);
         Ok(preview)
     }
+}
+
+fn require_repository(root: &Path, repository_id: &str) -> Result<()> {
+    let identity = forge_git::discover_identity(root)?.context("restore repository is missing")?;
+    ensure!(
+        hex::encode(identity.common_directory.to_string_lossy().as_bytes()) == repository_id,
+        "restore destination belongs to another repository"
+    );
+    Ok(())
 }
 
 fn prepare_content(

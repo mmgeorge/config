@@ -11,7 +11,7 @@ async fn bundled_profile_preserves_unicode_and_recognized_words_while_correcting
     let profile = service
         .initialize(InitializeRequest {
             profile: ProfileId::new("test".into()).unwrap(),
-            terminology: vec!["TesstReader".into(), "Wriiter".into()],
+            terminology: vec!["TesstReader".into(), "Wriiter".into(), "ByteGarden".into()],
             assets: None,
         })
         .await
@@ -31,6 +31,8 @@ async fn bundled_profile_preserves_unicode_and_recognized_words_while_correcting
         ("Please RECIEVE the package near Ω.", "RECIEVE", "RECEIVE"),
         ("oh ", "oh", "Oh"),
         ("well oh ", "oh", "oh"),
+        ("Open bytegardenn ", "bytegardenn", "bytegarden"),
+        ("Open bytegardennn ", "bytegardennn", "bytegardennn"),
         ("Please say ah ", "ah", "ah"),
         (
             "Please keep microframeworks ",
@@ -43,6 +45,8 @@ async fn bundled_profile_preserves_unicode_and_recognized_words_while_correcting
             "rearchitected",
         ),
         ("Please dont ", "dont", "don't"),
+        ("Since ive ", "ive", "I've"),
+        ("ive ", "ive", "I've"),
         ("Please i ", "i", "I"),
         ("testWriter ", "testWriter", "testWriter"),
         ("Check tesstWriter ", "tesstWriter", "testWriter"),

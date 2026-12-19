@@ -37,7 +37,7 @@ pub struct ComparisonRequest {
     pub reference: String,
     /// Pinned head for a merge-base comparison, or absent for existing comparison modes.
     pub head: Option<String>,
-    /// Compare the base with tracked files saved in the checked-out worktree.
+    /// Compare the merge base of the reference and HEAD with saved tracked files.
     pub worktree: bool,
     pub path: Option<RepositoryPath>,
 }
@@ -213,11 +213,11 @@ pub async fn observe(
                 .then(|| read_index_stamp(&worker.identity.index, &mut check))
                 .transpose()?;
             check()?;
-            let spec = format!("{}^{{commit}}", request.reference);
-            let commit = local
-                .rev_parse_single(spec.as_str())
-                .context("comparison reference unavailable")?
-                .detach();
+            let commit = if request.worktree {
+                worktree_base(&local, &request.reference)?
+            } else {
+                comparison_commit(&local, &request.reference)?
+            };
             let head = request
                 .head
                 .as_ref()
@@ -442,6 +442,24 @@ pub async fn pull_request_title(
         )
         .await?;
     Ok(read.value)
+}
+
+/// Resolve the same baseline when opening a branch review and validating a restore.
+pub(crate) fn worktree_base(local: &gix::Repository, reference: &str) -> Result<gix::ObjectId> {
+    let tip = comparison_commit(local, reference)?;
+    let head = local.head_id().context("branch comparison requires a commit at HEAD")?.detach();
+    Ok(local
+        .merge_base(tip, head)
+        .with_context(|| format!("could not find a merge base between {reference} and HEAD"))?
+        .detach())
+}
+
+/// Resolve a comparison reference to a commit, peeling annotated tags.
+fn comparison_commit(local: &gix::Repository, reference: &str) -> Result<gix::ObjectId> {
+    Ok(local
+        .rev_parse_single(format!("{reference}^{{commit}}").as_str())
+        .context("comparison reference unavailable")?
+        .detach())
 }
 
 fn ensure_mergeable(

@@ -8,6 +8,28 @@ A **session** is a saved conversation with its own settings, input queue and his
 
 The owner publishes snapshots and changes to the editor. A replacement owner starts a new publication epoch. The editor uses that identity to discard late updates and refresh the [timeline](timeline.md) from the current owner.
 
+Worktree, Repo and All filter the session catalog. A preview never changes ownership. An explicit resume acquires the session lease before changing the saved workspace. Implicit lookups, including messages from another session, cannot move a conversation. An unfinished file restore must be recovered in its original checkout first.
+
+The new owner uses the destination's settings, check definitions and language services. It keeps the conversation and native provider identity. The first foreground turn tells the provider that the workspace changed. A move outside the recorded repository detaches the active task so that earlier instructions cannot authorize work in an unrelated project.
+
+The worktree command releases the original session before asking the isolated
+Utility provider for a branch name. Status owns checkout creation and setup.
+Only the final launch differs from an interactive open. WezTerm skips the
+workspace switch, and the new editor claims a private one-use prompt file
+instead of starting a fresh chat. It verifies the checkout and session before
+submitting through the composer. The source waits for the input response,
+not just the pane ID, and never retries an unconfirmed submission automatically.
+
+Issue actions use the same one-use file but start a new conversation in
+the foreground. On UI attachment, Neovim records its process ID and
+existing RPC socket under its local WezTerm pane ID. For a running editor,
+Forge activates the pane and sends only the receipt path and destination
+identity over RPC. The receiver checks the pane, process and checkout
+before opening a new tab. Both new and running editors check the session
+workspace before submitting the prompt and acknowledge input admission
+through the receipt. A missing registration stops delivery rather than
+starting a competing editor.
+
 ### Aside sessions
 
 An aside has its own conversation and access policy. It can inspect permitted history and send a message to its origin through the origin's normal input queue. Reading the origin's history grants no execution authority there.
@@ -39,6 +61,8 @@ A provider's completion request remains provisional until the turn settles and t
 ## Durable storage
 
 Versioned SQLite storage records sessions, exchanges, turns and their outcomes. Live execution uses the owner's in-memory state. Saved views read summaries first and load addressed details on demand. Recovery preserves committed work and distinguishes an acknowledged cancellation from an interrupted owner. Opening history does not replay incomplete tool calls.
+
+A session records its last workspace and, for Git, the identity of the common Git directory. Each exchange records its workspace and repository at admission so later session opens do not change its origin. Older exchange rows keep their origin unset when the history schema did not record it.
 
 ## Context and compaction
 

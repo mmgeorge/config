@@ -14,11 +14,16 @@ The host shares repository handles and admits native reads through a bounded wor
 
 Status combines HEAD-to-index and index-to-worktree changes with untracked paths and submodule state. Each repository serializes observations and adopts only the latest requested result for its generation. Metadata stamps avoid reading unchanged files, but an edit that preserves the sampled metadata can escape observation.
 
+BranchDiff resolves the merge base of the requested revision and `HEAD` on
+open and refresh. The repository service compares that commit with saved
+tracked files, so upstream-only edits do not appear as reversals. It reports
+an error rather than comparing unrelated histories.
+
 ## Content acquisition
 
 A read names its source explicitly, whether a Git object, index stage, working file or supplied snapshot. Worktree reads can preserve raw bytes or apply Git's canonical conversions. Missing, binary and unsupported content remain distinguishable from an empty text file.
 
-LFS previews use hydrated bytes or verified local objects. They never download missing objects or run external filters. The preview is display-only because the index stores a pointer. Whole-file staging and unstaging use Git's path operations.
+LFS previews use hydrated bytes or verified local objects. They never download missing objects or run external filters. The preview is display-only because the index stores a pointer. Whole-file staging, unstaging and discard use Git's path operations so Git handles the configured filters.
 
 ## Statistics and caches
 
@@ -28,7 +33,11 @@ Line counts and display hunks use the shared [diff engine](diff-presentation.md)
 
 The shared root and linked checkouts expose the same branch and worktree list. Creation pins a base commit and adds a new branch without switching the source checkout. Copying selected paths checks the destination registration and HEAD and publishes each completed path by rename.
 
-Removal protects the invoking checkout and any nested checkout. For a dirty target, confirmation covers the observed HEAD, index and changed files. The writer repeats the checks under reservation before forcing removal. Removing a worktree leaves its branch intact.
+The checkout picker reads registered HEADs without enumerating branch choices. Only the branch pickers need all local and remote branches. The host retains commit subjects and dates by object ID for the last checkout list. It rereads each registration, HEAD and upstream because a checkout or tracking reference can change without changing the commit.
+
+Removal protects the invoking checkout and any nested checkout. The writer rechecks the observed HEAD, index and changed files under reservation. If they match the confirmed preview, the writer forces removal even when Forge lists no changes, because Git can still detect local files.
+
+The worktree and branch pickers share a deletion dialog. When the user chooses both, the editor waits for worktree removal to succeed before requesting branch deletion. The writer checks the branch tip again. If it moved, Git keeps the branch but the worktree is already gone.
 
 ## Revision completion
 

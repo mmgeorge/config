@@ -42,13 +42,7 @@ local function open(caller, source, request)
       tab, pane, destination = wezterm.mux.spawn_window(spawn)
     end
   end
-  local name = destination:get_workspace()
-  if caller:active_workspace() ~= name then
-    caller:perform_action(wezterm.action.SwitchToWorkspace { name = name }, source)
-  end
-  tab:activate()
-  pane:activate()
-  destination:gui_window():focus()
+  require('forge_worktree').focus(caller, source, destination, tab, pane)
 end
 
 function M.handle(window, pane, nonce)

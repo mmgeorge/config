@@ -228,6 +228,7 @@ function M.producer_handlers(options)
     pr = function() open_pull_request(false) end,
     review = function() open_pull_request(true) end,
     worktree_new = function() worktree("new") end,
+    worktree_branch = function() worktree("branch") end,
     worktree_open = function() worktree("open") end,
     branch_create = function()
       if not options.is_alive() then return end

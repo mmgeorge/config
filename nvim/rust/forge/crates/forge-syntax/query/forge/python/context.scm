@@ -1,3 +1,7 @@
+[(comment) (decorator)] @context.leading
+
+(parameters) @context.parameters
+
 ((function_definition
   name: (identifier) @scope.name) @scope
   (#not-has-parent? @scope decorated_definition))

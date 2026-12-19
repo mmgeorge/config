@@ -73,21 +73,9 @@ pub enum GithubError {
     /// Reports failure to publish a temporary file.
     #[error(transparent)]
     Publish(#[from] tempfile::PersistError),
-    /// Reports a redb database failure.
+    /// Report an issue cache database failure.
     #[error(transparent)]
-    RedbDatabase(#[from] redb::DatabaseError),
-    /// Reports a redb transaction failure.
-    #[error("{0}")]
-    RedbTransaction(#[source] Box<redb::TransactionError>),
-    /// Reports a redb commit failure.
-    #[error("{0}")]
-    RedbCommit(#[from] redb::CommitError),
-    /// Reports a redb table failure.
-    #[error(transparent)]
-    RedbTable(#[from] redb::TableError),
-    /// Reports a redb storage failure.
-    #[error(transparent)]
-    RedbStorage(#[from] redb::StorageError),
+    Sqlite(#[from] rusqlite::Error),
 }
 
 impl From<String> for GithubError {
@@ -104,12 +92,6 @@ impl From<&str> for GithubError {
 
 /// Result type for GitHub operations.
 pub type Result<T, E = GithubError> = std::result::Result<T, E>;
-
-impl From<redb::TransactionError> for GithubError {
-    fn from(error: redb::TransactionError) -> Self {
-        Self::RedbTransaction(Box::new(error))
-    }
-}
 
 /// Add diagnostic context while retaining the concrete error.
 pub trait Context<T> {
@@ -213,11 +195,7 @@ impl GithubError {
             | Self::Utf8(_)
             | Self::PathPrefix(_)
             | Self::Publish(_)
-            | Self::RedbDatabase(_)
-            | Self::RedbTransaction(_)
-            | Self::RedbTable(_)
-            | Self::RedbStorage(_)
-            | Self::RedbCommit(_)
+            | Self::Sqlite(_)
             | Self::Remote(_) => None,
         }
     }

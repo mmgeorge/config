@@ -36,6 +36,10 @@ pub struct RepositoryStore {
     /// Shared admission for repository reads and immutable, digest-validated checkpoint objects.
     pub reads: BlockingReadPool,
     state: Mutex<StoreState>,
+    /// Commit summaries from the most recent branch picker.
+    pub(crate) branch_tips: Arc<Mutex<HashMap<String, crate::worktree::CheckoutRevision>>>,
+    /// Commit summaries without tracking refs from the last checkout listing.
+    pub(crate) checkout_tips: Arc<Mutex<HashMap<gix::ObjectId, crate::worktree::CheckoutRevision>>>,
     max_repositories: usize,
 }
 
@@ -75,6 +79,8 @@ impl RepositoryStore {
             analysis: Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
             writes: crate::coordinator::MutationCoordinator::new(64)?,
             state: Mutex::new(StoreState::default()),
+            branch_tips: Arc::default(),
+            checkout_tips: Arc::default(),
             reads: BlockingReadPool::new(read_jobs)?,
             max_repositories,
         })

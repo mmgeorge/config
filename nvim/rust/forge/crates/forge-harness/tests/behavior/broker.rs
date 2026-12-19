@@ -169,7 +169,32 @@ async fn session_mutations_enforce_target_ownership() -> Result<()> {
     Ok(())
 }
 
-/// Validate workspace ownership before leasing and resume the selected session over a newer one.
+/// A directory grant in one project must not follow the chat into another project.
+#[tokio::test]
+async fn workspace_resume_drops_source_directory_grants() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let grant = tempfile::tempdir()?;
+    let mut broker = open(request(source.path(), data.path()), 100)?;
+    let policy = AccessPolicy {
+        writable_directory: vec![grant.path().to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let applied = broker
+        .dispatch(ConfigureSession::default().access(policy).into_request(1)?)
+        .await;
+    assert!(applied.response.error().is_none());
+    let mut resume = request(destination.path(), data.path());
+    resume.session_id = Some(broker.snapshot()?.session.id);
+    resume.new_session_name = None;
+    drop(broker);
+    let moved = open(resume, 110)?.snapshot()?.session;
+    assert!(moved.access.writable_directory.is_empty());
+    Ok(())
+}
+
+/// Move an inactive conversation and resume the selected session over a newer one.
 #[test]
 fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id() -> Result<()> {
     let workspace = tempfile::tempdir()?;
@@ -186,12 +211,12 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
     request.session_id = Some(source.id.clone());
 
     let history = history(data.path())?;
-    let mut incompatible = request.clone();
-    incompatible.workspace = other_workspace.path().to_string_lossy().into_owned();
-    let failure = open(incompatible, 120)
-        .err()
-        .context("foreign workspace accepted")?;
-    assert!(failure.to_string().contains("different workspace"));
+    let mut destination = request.clone();
+    destination.workspace = other_workspace.path().to_string_lossy().into_owned();
+    let moved = open(destination, 120)?.snapshot()?.session;
+    assert_eq!(moved.id, source.id);
+    assert_eq!(Path::new(&moved.workspace), dunce::canonicalize(other_workspace.path())?);
+    assert_eq!(history.load_session(&source.id)?.unwrap().workspace, moved.workspace);
     assert!(
         history
             .load_session(&source.id)?

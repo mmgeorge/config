@@ -253,41 +253,9 @@ end
 ---@param on_yes fun()
 ---@param on_no fun()
 local function confirm(lines, on_yes, on_no)
-  local body = vim.list_extend({}, lines)
-  body[#body + 1] = ""
-  body[#body + 1] = "  [y] yes    [n] no"
-  local width = 32
-  for _, line in ipairs(body) do
-    width = math.max(width, #line + 4)
-  end
-
-  local buf, win = popup_window.open({
-    relative = "editor",
-    width = width,
-    height = #body,
-    title = "GithubPRCreate",
-    filetype = "ForgeConfirm",
+  require("forge.infra.confirm").open(lines, on_yes, on_no, {
+    title = "Use base branch?", yes_label = "use base", no_label = "choose another", on_cancel = function() end,
   })
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, body)
-  vim.bo[buf].modifiable = false
-
-  local function close()
-    popup_window.close(win)
-  end
-
-  vim.keymap.set("n", "y", function()
-    close()
-    on_yes()
-  end, { buffer = buf, nowait = true, silent = true, desc = "Use base branch" })
-
-  vim.keymap.set("n", "n", function()
-    close()
-    on_no()
-  end, { buffer = buf, nowait = true, silent = true, desc = "Select base branch" })
-
-  for _, key in ipairs({ "q", "<Esc>" }) do
-    vim.keymap.set("n", key, close, { buffer = buf, nowait = true, silent = true, desc = "Cancel PR creation" })
-  end
 end
 
 ---@param branches string[]

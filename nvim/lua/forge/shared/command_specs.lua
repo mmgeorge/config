@@ -4,6 +4,8 @@
 ---@class ForgeCommandSpecsModule
 local M = {}
 
+M.confirm = { yes = "y", no = "n", both = "b", dismiss = { "q", "<Esc>" } }
+
 -- Descriptions shared by plan-check controls and the picker's effective-binding help.
 M.plan_check_actions = {
   invocation = "Add or remove the displayed invocation from this plan",
@@ -59,6 +61,7 @@ M.specs = {
   { id = "pr", label = "pr", desc = "Open pull request", modes = "n", views = { status = true } },
   { id = "branch_create", label = "branch", desc = "Create a branch", modes = "n", views = { status = true } },
   { id = "worktree_new", label = "new worktree", desc = "Create a branch and open its worktree in WezTerm", modes = "n", views = { status = true } },
+  { id = "worktree_branch", label = "worktree from branch", desc = "Open a worktree from a local or remote branch", modes = "n", views = { status = true } },
   { id = "worktree_open", label = "open worktree", desc = "Open an existing worktree in WezTerm", modes = "n", views = { status = true } },
   { id = "walkthrough", label = "walkthrough", desc = "Review walkthrough", modes = "n", views = { status = true } },
   { id = "review", label = "review", desc = "Start PR review", modes = "n", views = { status = true, pr = true } },
@@ -86,10 +89,12 @@ M.specs = {
 }
 
 local toggle_pin = { id = "toggle_pin", label = "pin", desc = "Pin or unpin selected entry", modes = "n" }
+local issue_actions = { id = "issue_actions", label = "actions", desc = "Choose a prompt for the selected issue", modes = "n" }
 
 ---@type table<string, ForgeStatusCommandSpec[]>
 M.view_specs = {
   github = {
+    issue_actions,
     { id = "edit_message", label = "edit", desc = "Edit the selected GitHub message", modes = "n" },
     { id = "ask", label = "reply", desc = "Compose an issue reply", keymap = "status", modes = { "n", "x" } },
     { id = "comment", label = "edit", desc = "Edit the issue description or a local reply", keymap = "review" },
@@ -254,6 +259,12 @@ M.view_specs = {
     { id = "add_after", label = "add after", desc = "Add after selected entry", modes = "n" },
     { id = "delete_entry", label = "delete", desc = "Delete selected entry", modes = "n" },
     toggle_pin,
+    { id = "pull_branch", label = "pull", desc = "Fast-forward selected local branch", modes = "n" },
+    { id = "pr_worktree", label = "worktree", desc = "Open or create the selected PR's worktree", modes = "n" },
+    issue_actions,
+    { id = "preview_pr", label = "PR preview", desc = "Toggle the selected worktree's PR preview", modes = "n" },
+    { id = "edit_prefixes", label = "filter edit", desc = "Edit saved branch prefixes", modes = "n" },
+    { id = "toggle_prefixes", label = "filter toggle", desc = "Toggle saved branch filters", modes = "n" },
     { id = "toggle_read", label = "read/unread", desc = "Mark read on GitHub or unread locally", modes = "n" },
     { id = "mark_done", label = "archive", desc = "Mark done on GitHub", modes = "n" },
     { id = "show_done", label = "archived", desc = "Switch between inbox and archived notifications", modes = "n" },

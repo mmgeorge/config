@@ -140,7 +140,7 @@ async fn new_sessions_are_active_in_workspace_and_global_lists() -> Result<()> {
         .rpc(Some(&test.session), NewSessionRequest::default())
         .await?;
     let child = created.session.id.as_str();
-    for scope in [SessionScope::Repo, SessionScope::All] {
+    for scope in [SessionScope::Worktree, SessionScope::All] {
         let entries = test
             .client
             .rpc(

@@ -6,6 +6,8 @@ use forge_checkpoint::{CheckpointRecord, ObjectStore};
 use forge_exchange::{Exchange, ExchangeState};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+
 /// Distinguish the workspace snapshot before work from its closing comparison point.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,15 +20,17 @@ pub enum Role {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexedCheckpointDiff {
     session_id: String,
+    exchange_id: i64,
     pub before: String,
     pub after: String,
 }
 
 impl IndexedCheckpointDiff {
     /// Address the two exact file snapshots selected by the saved display record.
-    pub fn new(session_id: &str, before: String, after: String) -> Self {
+    pub fn new(session_id: &str, exchange_id: i64, before: String, after: String) -> Self {
         Self {
             session_id: session_id.to_owned(),
+            exchange_id,
             before,
             after,
         }
@@ -44,8 +48,33 @@ impl IndexedCheckpointDiff {
         let history = crate::database::HistoryConnection::read_only(root)?;
         let objects = crate::objects::open(root)?;
         let snapshot = history.unchecked_transaction()?;
-        let initial = load_manifest(&snapshot, &objects, &self.session_id, &self.before)?;
-        let closing = load_manifest(&snapshot, &objects, &self.session_id, &self.after)?;
+        let workspace: Option<String> = snapshot
+            .query_row(
+                "SELECT workspace_path FROM exchange WHERE id = ?1 AND session_id = ?2
+                   AND baseline_checkpoint_id = ?3 AND closing_checkpoint_id = ?4",
+                params![self.exchange_id, self.session_id, self.before, self.after],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context("checkpoint pair is not retained by this session")?;
+        let initial = load_manifest(
+            &snapshot,
+            &objects,
+            &self.session_id,
+            &self.before,
+            workspace.as_deref(),
+        )?;
+        let closing = load_manifest(
+            &snapshot,
+            &objects,
+            &self.session_id,
+            &self.after,
+            workspace.as_deref(),
+        )?;
+        ensure!(
+            forge_checkpoint::same_workspace(&initial.workspace, &closing.workspace),
+            "checkpoint pair spans different capture worktrees"
+        );
         snapshot.commit()?;
         Ok((initial, closing, objects))
     }
@@ -193,25 +222,92 @@ pub fn load_for_exchange(
         Role::Initial => "baseline_checkpoint_id",
         Role::Closing => "closing_checkpoint_id",
     };
-    let checkpoint_id = connection
+    let checkpoint = connection
         .query_row(
-            &format!("SELECT {column} FROM exchange WHERE session_id = ?1 AND id = ?2"),
+            &format!(
+                "SELECT {column}, workspace_path FROM exchange WHERE session_id = ?1 AND id = ?2"
+            ),
             params![
                 owner.session_id,
                 super::identity::row_id(owner.exchange_id)?
             ],
-            |row| row.get::<_, Option<String>>(0),
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
         )
-        .optional()?
-        .flatten();
-    let Some(checkpoint_id) = checkpoint_id else {
+        .optional()?;
+    let Some((Some(checkpoint_id), workspace)) = checkpoint else {
         return Ok(None);
     };
     ensure!(
         checkpoint_id == expected_id,
         "checkpoint boundary changed during read"
     );
-    load_manifest(connection, objects, owner.session_id, &checkpoint_id).map(Some)
+    load_manifest(
+        connection,
+        objects,
+        owner.session_id,
+        &checkpoint_id,
+        workspace.as_deref(),
+    )
+    .map(Some)
+}
+
+/// Verify that every exchange contributing to file undo belongs to the live destination repository.
+///
+/// A pre-migration checkpoint can prove its capture worktree, but never authorizes a different
+/// worktree. Discovery of the old path cannot establish which repository was there at capture.
+pub fn restore_repository<'a>(
+    connection: &Connection,
+    objects: &ObjectStore,
+    root: &Path,
+    exchanges: impl IntoIterator<Item = &'a Exchange>,
+) -> Result<String> {
+    let workspace = root.to_str().context("restore workspace is not UTF-8")?;
+    let repository = crate::session::row::repository_id(workspace)?
+        .context("restore destination has no Git repository")?;
+    let mut origin = connection.prepare_cached(
+        "SELECT workspace_path, repository_id, coalesce(baseline_checkpoint_id, closing_checkpoint_id)
+         FROM exchange WHERE session_id = ?1 AND id = ?2",
+    )?;
+    for exchange in exchanges {
+        let (source_workspace, source_repository, checkpoint) = origin.query_row(
+            params![exchange.session_id, super::identity::row_id(&exchange.id)?],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )?;
+        if let Some(source_repository) = source_repository {
+            ensure!(
+                source_repository == repository,
+                "exchange {} belongs to another repository",
+                exchange.id
+            );
+            continue;
+        }
+        let source_workspace = match (source_workspace, checkpoint) {
+            (Some(source), _) => source,
+            (None, Some(checkpoint)) => {
+                load_manifest(connection, objects, &exchange.session_id, &checkpoint, None)?
+                    .workspace
+            }
+            // Legacy exchanges without checkpoints contribute no file snapshot.
+            (None, None) => continue,
+        };
+        ensure!(
+            forge_checkpoint::same_workspace(&source_workspace, workspace),
+            "exchange {} has no recorded repository identity for cross-worktree restore",
+            exchange.id
+        );
+    }
+    Ok(repository)
 }
 
 fn validate_owner<'exchange>(
@@ -239,17 +335,14 @@ fn load_manifest(
     objects: &ObjectStore,
     session_id: &str,
     checkpoint_id: &str,
+    workspace: Option<&str>,
 ) -> Result<CheckpointRecord> {
     let mut manifest = artifact::checkpoint_get(connection, objects, checkpoint_id)?
         .with_context(|| format!("checkpoint {checkpoint_id} has no retained manifest"))?;
-    let workspace: String = connection.query_row(
-        "SELECT workspace_path FROM session WHERE id = ?1",
-        [session_id],
-        |row| row.get(0),
-    )?;
     ensure!(
-        forge_checkpoint::same_workspace(&manifest.workspace, &workspace),
-        "checkpoint crossed a worktree boundary"
+        workspace
+            .is_none_or(|workspace| forge_checkpoint::same_workspace(&manifest.workspace, workspace)),
+        "checkpoint does not match the exchange capture worktree"
     );
     manifest.session_id = session_id.to_owned();
     manifest.id = checkpoint_id.to_owned();

@@ -33,7 +33,7 @@ local detail_memory_cache = {}
 local issue_snapshot = require("github.issue_snapshot")
 local notified = {}
 local invalid_repos = {}
-local spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local spinner = require("forge.infra.spinner_frames")
 local hostname_by_cwd = {}
 ---@type fun(params: GithubIssueStorageRequest, callback: fun(value: table?, failure: string?))?
 local storage_runner_for_test = nil
@@ -144,7 +144,7 @@ end
 ---@param repo string
 ---@param number integer|string
 ---@param record table
----@param source "memory"|"redb"
+---@param source "memory"|"sqlite"
 ---@return table?
 local function detail_result_from_record(repo, number, record, source)
   local repo = normalize_repo(repo)
@@ -160,7 +160,7 @@ local function detail_result_from_record(repo, number, record, source)
     fetched_at = fetched_at,
     cached = true,
     memory = source == "memory",
-    redb = source == "redb",
+    sqlite = source == "sqlite",
     stale = os.time() - fetched_at >= detail_stale_after_seconds,
   }
 end
@@ -175,17 +175,17 @@ local function remember_detail_output(output, fallback_repo, fallback_number)
   local number = tonumber(output.number or fallback_number)
   if not (repo and number) then return nil end
   remember_detail(repo, number, output.item, output.fetched_at)
-  return detail_result_from_record(repo, number, detail_memory_cache[detail_key(repo, number)], "redb")
+  return detail_result_from_record(repo, number, detail_memory_cache[detail_key(repo, number)], "sqlite")
 end
 
 function M.db_path(repo)
   local repo = normalize_repo(repo) or repo
-  return vim.fs.joinpath(issue_dir(repo), "issues.redb")
+  return vim.fs.joinpath(issue_dir(repo), "issues.sqlite")
 end
 
 function M.snapshot_path(repo)
   local repo = normalize_repo(repo) or repo
-  return vim.fs.joinpath(issue_dir(repo), "open-snapshot.json")
+  return vim.fs.joinpath(issue_dir(repo), "open-sqlite.json")
 end
 
 function M.log_path(repo)
@@ -363,6 +363,7 @@ local function resolve_hostname_async(cwd, callback)
 end
 
 ---@alias GithubIssueStorageOperation
+---| { operation: "search", search: ForgeIssueSearch }
 ---| { operation: "detail", number: integer }
 ---| { operation: "details", number: integer[] }
 ---| { operation: "upsert_detail", number: integer, detail: table }
@@ -397,7 +398,7 @@ local function request_storage(repo, operation, callback)
     if storage_runner_for_test then
       storage_runner_for_test(params, finish)
     else
-      require("forge.client").request({ method = "github.issue.list", params = params }, finish)
+      require("forge.rpc").github.issue_list(params, finish)
     end
   end)
   if not ok then
@@ -485,21 +486,41 @@ end
 ---@param issue table
 ---@return table
 local function issue_result(repo, issue)
+  local metadata = issue.metadata or {}
   return {
+    metadata = issue.metadata,
     kind = "issue",
     repo = repo,
     number = tonumber(issue.number) or issue.number,
     title = tostring(issue.title or ""),
     state = tostring(issue.state or ""),
     url = tostring(issue.url or ""),
-    author = tostring(issue.author or ""),
-    comments_count = tonumber(issue.comments_count or issue.commentsCount or issue.comments) or 0,
+    author = tostring(metadata.author or issue.author or ""),
+    comments_count = tonumber(metadata.comments_count or issue.comments_count or issue.commentsCount or issue.comments) or 0,
     created_at = tostring(issue.created_at or issue.createdAt or ""),
     updated_at = tostring(issue.updated_at or issue.updatedAt or ""),
     is_draft = false,
     body = tostring(issue.body or ""),
     labels = vim.deepcopy(issue.labels or {}),
   }
+end
+
+---@param repo string
+---@param search ForgeIssueSearch
+---@param callback fun(result:{ok:boolean,items?:GithubGhItem[],message?:string,more?:boolean,revision?:integer})
+function M.search_page(repo, search, callback)
+  request_storage(repo, { operation = "search", search = search }, function(result)
+    if not result.ok then return callback(result) end
+    local page = result.value
+    if not vim.islist(page.issues) or type(page.more) ~= "boolean" or type(page.revision) ~= "number" then
+      return callback({ ok = false, message = "Invalid issue search page" })
+    end
+    local items = {}
+    for index, issue in ipairs(page.issues) do
+      items[index] = issue_result(repo, issue)
+    end
+    callback({ ok = true, items = items, more = page.more, revision = page.revision })
+  end)
 end
 
 ---@param repo string
@@ -510,11 +531,11 @@ function M.list(repo, opts)
   if not repo then return {} end
 
   local items = {}
-  local limit = opts and opts.limit or 100
+  local limit = opts and opts.limit
   for _, issue in ipairs(issue_snapshot.records(repo)) do
+    if limit and #items >= limit then break end
     if type(issue) == "table" then
       items[#items + 1] = issue_result(repo, issue)
-      if #items >= limit then break end
     end
   end
   return items
@@ -705,7 +726,7 @@ function M.detail_async(cwd, repo, number, opts, callback)
       local value = cache_result.value
       local fetched_at = tonumber(value.fetched_at or 0) or 0
       remember_detail(repo, number, value.item, fetched_at)
-      local cached_result = detail_result_from_record(repo, number, detail_memory_cache[key], "redb")
+      local cached_result = detail_result_from_record(repo, number, detail_memory_cache[key], "sqlite")
       local age = os.time() - fetched_at
       if cached_result then
         callback(cached_result)
@@ -835,107 +856,53 @@ end
 ---@param progress table?
 ---@return string
 local function progress_message(progress)
-  if not progress then return "" end
-  local total = tonumber(progress.total or 0) or 0
-  local fetched = tonumber(progress.fetched or 0) or 0
-  local count = total > 0 and ("%d/%d"):format(fetched, total) or tostring(fetched)
-  local suffix = ""
-  if not progress.done and progress.waiting_since then
-    local elapsed = math.floor((vim.uv.now() - progress.waiting_since) / 1000)
-    if elapsed >= 10 then suffix = (" (%s %ds)"):format(progress.waiting_label or "waiting", elapsed) end
-  end
-  local phase = progress.phase or "loading issues"
-  if phase == "indexing issues" then return "Indexing issues " .. count .. suffix end
-  if phase == "writing snapshot" then return "Writing issue snapshot " .. count .. suffix end
-  if phase == "rate limited" then
-    return "Syncing issues paused " .. count .. (progress.message and progress.message ~= "" and (" — " .. progress.message) or "")
-  end
-  if progress.done then
-    return (progress.error and "Issue sync failed " or "Issues synced ") .. count
-  end
-  return "Syncing issues " .. count .. suffix
+  if progress.unknown_offset or not progress.total then return "Syncing Issues" end
+  return ("Syncing Issues %d/%d"):format(progress.fetched, progress.total)
 end
 
-local stop_progress_timer
-
----@param progress table?
----@param level? integer
-local function render_progress(progress, level)
-  if not (progress and progress.active) then return end
-  local ok = safe_notify(progress_message(progress), level or "info", {
-    id = progress.id,
-    title = "GitHub Issues",
-    timeout = progress.done and progress.timeout or false,
-    opts = function(notif)
-      if progress.done then
-        notif.icon = progress.error and "✗" or "✓"
-        return
-      end
-      notif.icon = spinner[math.floor(vim.uv.hrtime() / (1e6 * 80)) % #spinner + 1]
-    end,
+local function render_sync(buffer, notification, context)
+  context.opts.border = "none"
+  context.opts.wo.winhighlight = context.opts.wo.winhighlight:gsub(context.hl.msg, "SnacksNotifierMinimal")
+  -- Reserve the message width for Snacks, then align the whole group to the right.
+  local width = vim.fn.strdisplaywidth(notification.msg) + 1
+  vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { string.rep(" ", width) })
+  vim.api.nvim_buf_set_extmark(buffer, context.ns, 0, 0, {
+    virt_text = { { notification.icon .. " ", context.hl.icon }, { notification.msg, "SnacksNotifierMinimal" } },
+    virt_text_pos = "right_align",
   })
-  if ok == false then
-    log_sync(progress.repo, "notify:failed", {
-      phase = progress.phase or "",
-    })
-    progress.active = false
-    if stop_progress_timer then stop_progress_timer(progress) end
-  end
 end
 
-local function start_progress_timer(progress)
-  if not (progress and progress.active) or progress.timer then return end
-  local timer = vim.uv.new_timer()
-  if not timer then return end
-  progress.timer = timer
-  timer:start(0, 120, vim.schedule_wrap(function()
-    render_progress(progress)
-  end))
-end
-
-function stop_progress_timer(progress)
-  if not (progress and progress.timer) then return end
-  progress.timer:stop()
-  progress.timer:close()
-  progress.timer = nil
+local function close_progress(request_key)
+  local progress = progress_by_repo[request_key]
+  if not progress then return end
+  progress_by_repo[request_key] = nil
+  progress.stop()
+  if progress.visible then require("forge.infra.notifications").withdraw(progress.id) end
 end
 
 local function ensure_progress(repo, request_key)
   if not progress_enabled then return nil end
   if progress_by_repo[request_key] then return progress_by_repo[request_key] end
   local progress = {
-    repo = repo,
     fetched = 0,
-    total = nil,
-    phase = "loading issues",
     id = "github_issue_index:" .. request_key,
-    active = true,
+    visible = false,
   }
   progress_by_repo[request_key] = progress
+  local started, interval = vim.uv.now(), 120
+  progress.stop = require("forge.infra.render_loop").every(interval, function(now)
+    if now - started < 100 then return end
+    local ok = safe_notify(progress_message(progress), vim.log.levels.INFO, {
+      id = progress.id, title = "", timeout = false, icon = spinner.at(now - started, interval), style = render_sync,
+    })
+    if not ok then
+      log_sync(repo, "notify:failed", {})
+      close_progress(request_key)
+      return
+    end
+    progress.visible = true
+  end, started)
   return progress
-end
-
-local function close_progress(request_key, message, level)
-  local progress = progress_by_repo[request_key]
-  progress_by_repo[request_key] = nil
-  if not progress then return end
-  stop_progress_timer(progress)
-  progress.done = true
-  progress.error = level == vim.log.levels.ERROR
-  progress.phase = message or progress.phase
-  progress.message = ""
-  progress.timeout = level == vim.log.levels.ERROR and 4000 or 1200
-  render_progress(progress, level)
-  progress.active = false
-end
-
-local function update_progress(progress, values)
-  if not progress then return end
-  for key, value in pairs(values or {}) do
-    progress[key] = value
-  end
-  start_progress_timer(progress)
-  render_progress(progress)
 end
 
 ---@param value unknown
@@ -980,7 +947,7 @@ local function finish_sync(context, result)
     end
     notify("GitHub issue sync failed for " .. context.repo .. ":\n" .. message, level)
   end
-  close_progress(context.database, result.ok and "issues synced" or "sync failed", level)
+  close_progress(context.database)
   if context.on_complete then context.on_complete(result) end
   for _, listener in ipairs(context.listeners or {}) do listener(result) end
 end
@@ -1002,12 +969,11 @@ local function sync_progress(context, value)
   if not context.progress and value.phase ~= "starting" and value.phase ~= "fresh" and value.phase ~= "complete" then
     context.progress = ensure_progress(context.repo, context.database)
   end
-  update_progress(context.progress, {
-    phase = phase,
-    fetched = value.fetched,
-    total = type(value.total) == "number" and value.total or 0,
-    message = type(value.retry_after_ms) == "number" and ("retry in %ds"):format(math.ceil(value.retry_after_ms / 1000)) or "",
-  })
+  if context.progress then
+    context.progress.unknown_offset = value.unknown_offset == true
+    context.progress.fetched = value.fetched
+    if type(value.total) == "number" then context.progress.total = value.total end
+  end
 end
 
 ---@param cwd string?
@@ -1042,7 +1008,6 @@ function M.sync_repo(cwd, repo, opts)
   }
   in_flight[database] = context
   M.reload_snapshot(normalized)
-  update_progress(context.progress, { phase = "loading issues", fetched = 0 })
   resolve_hostname_async(context.cwd, function(hostname, failure)
     if in_flight[database] ~= context then return end
     local cache_hostname = require("github.repo_cache").hostname()
@@ -1083,7 +1048,7 @@ function M.sync_repo(cwd, repo, opts)
       if value.refreshed and not context.progress then
         context.progress = ensure_progress(normalized, database)
       end
-      update_progress(context.progress, { fetched = value.fetched, phase = "writing snapshot" })
+      if context.progress then context.progress.fetched = value.fetched end
       M.reload_snapshot(normalized, function(loaded)
         if M.db_path(normalized) ~= database then
           finish_sync(context, { ok = false, message = "GitHub cache context changed during snapshot refresh" })
@@ -1200,9 +1165,7 @@ function M._clear_detail_memory_for_test()
 end
 
 function M._reset_for_test()
-  for _, progress in pairs(progress_by_repo) do
-    stop_progress_timer(progress)
-  end
+  for key in pairs(progress_by_repo) do close_progress(key) end
   progress_by_repo = {}
   in_flight = {}
   detail_in_flight = {}

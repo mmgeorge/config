@@ -72,6 +72,16 @@ impl Transcript {
         .into_snapshot()
     }
 
+    pub async fn suggest_source(&self, path: &str, source: &str) -> Result<BufferSnapshot> {
+        self.call(PresentationRequest::SuggestionRefresh {
+            document: self.document.clone(),
+            path: path.into(),
+            source: Some(source.into()),
+            applied: None,
+        }).await?;
+        self.highlight().await
+    }
+
     pub async fn highlight(&self) -> Result<BufferSnapshot> {
         self.call(PresentationRequest::Highlight {
             document: self.document.clone(),

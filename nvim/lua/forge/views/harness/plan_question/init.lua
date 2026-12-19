@@ -102,7 +102,7 @@ local function question_page_list(elicitation, host)
   return page_list
 end
 
-local function review_page(elicitation)
+local function review_page(elicitation, decide)
   local content_list = {}
   for index, item in ipairs(model.review_item_list(elicitation)) do
     content_list[#content_list + 1] = {
@@ -114,14 +114,17 @@ local function review_page(elicitation)
       content_list[#content_list + 1] = { text = item.additional_input, group = "ForgePickerText" }
     end
   end
+  local actions = require("forge.infra.confirm").actions(function() decide("submit") end,
+    function() decide("revise") end, { yes_label = "Submit answers", no_label = "Revise answers" })
   return {
     id = "review",
     title = ("Review Answers (%d)"):format(model.question_count(elicitation)),
     content_list = content_list,
     option_list = {
-      { key = "y", label = "Submit answers", value = "submit", confirm_on_key = true },
-      { key = "n", label = "Revise answers", value = "revise", confirm_on_key = true },
+      { label = actions[1].label, value = "submit" },
+      { label = actions[2].label, value = "revise" },
     },
+    action_list = actions,
     column_headers = { "Action" },
   }
 end
@@ -130,7 +133,16 @@ local function build_spec(elicitation, host)
   local submission = assert(active_submission, "question picker has no submission owner")
   local question = model.current_question(elicitation)
   local show_questions = question or host.continue_on_last_answer
-  local pages = show_questions and question_page_list(elicitation, host) or { review_page(elicitation) }
+  local function decide(choice)
+    if not active_elicitation or active_submission ~= submission then return end
+    if choice == "submit" and not next(submission.failed) then
+      request_continuation(submission, host)
+    else
+      active_elicitation.current_index = 0
+      picker.update(build_spec(active_elicitation, host))
+    end
+  end
+  local pages = show_questions and question_page_list(elicitation, host) or { review_page(elicitation, decide) }
   local initial_page = show_questions and math.min((elicitation.current_index or 0) + 1, #pages) or 1
   if host.continue_on_last_answer then
     for index, page in ipairs(pages) do
@@ -157,17 +169,7 @@ local function build_spec(elicitation, host)
     on_confirm = function(result)
       if not active_elicitation then return false end
       if result.page.id == "review" then
-        if result.option.value == "submit" then
-          if next(submission.failed) then
-            active_elicitation.current_index = 0
-            picker.update(build_spec(active_elicitation, host))
-            return false
-          end
-          request_continuation(submission, host)
-        else
-          active_elicitation.current_index = 0
-          picker.update(build_spec(active_elicitation, host))
-        end
+        decide(result.option.value)
         return false
       end
       local question_id = result.page.id

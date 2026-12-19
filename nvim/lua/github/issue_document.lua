@@ -759,6 +759,9 @@ local function attach(state, result)
   state.publish_reply = function(reply, done) publish_reply(state, reply, done) end
   field_editor.attach(state)
   state.bindings = field_editor.bind(state, {
+    issue_actions = function()
+      require("github.issue_actions").from_document(state.directory, state.repository, state.number, native_buffer)
+    end,
     ask = function() thread.compose(state, false) end,
     edit_message = function() thread.compose(state, true) end,
     comment = function() thread.compose(state, true) end,
@@ -778,11 +781,16 @@ local function attach(state, result)
     and (vim.api.nvim_win_get_buf(state.window) == state.origin
       or vim.api.nvim_win_get_buf(state.window) == state.retained_buffer)
   if current(state) and (state.background or original_window) then
+    if state.before_mount then
+      local release = state.before_mount
+      state.before_mount, state.is_current, state.notice = nil, nil, state.document_notice
+      release()
+    end
     document_window.mount(state, state.window, state.background)
     state.background = nil
     state.shown = true
     attach_view(state, state.window)
-    field_editor.load_projects(state)
+    if result.refresh_on_open then M.refresh(state) else field_editor.load_projects(state) end
     if state.on_open then state.on_open(state) end
   else M.close(state) end
 end
@@ -860,7 +868,7 @@ end
 
 local function issue_database(repository)
   local name = repository.owner .. "/" .. repository.name
-  return vim.fs.joinpath(require("github.repo_cache").repo_dir(name, repository.hostname), "issues", "issues.redb")
+  return vim.fs.joinpath(require("github.repo_cache").repo_dir(name, repository.hostname), "issues", "issues.sqlite")
 end
 
 ---Render a detached snapshot without acquiring the editable issue's document lease.
@@ -869,10 +877,23 @@ end
 ---@param publish GithubPickerPublish
 function M.picker_preview(target, width, publish)
   local repository = target.repository
+  local item = target.item
+  local fields = item.search_fields
+  local summary
+  if fields then
+    summary = {
+      kind = "issue", number = item.number, node_id = fields.node_id, repo = item.repo,
+      title = item.title, url = item.url, state = item.state, body = item.body or "",
+      author = item.author, created_at = item.created_at or "", updated_at = item.updated_at,
+      comments_count = item.comments_count, comments = {}, labels = item.labels or {},
+      milestone = fields.milestone, assignees = fields.assignees, projects = fields.projects,
+      subscription = "", is_draft = false,
+    }
+  end
   local document = "issue-preview:" .. tostring(vim.uv.hrtime())
   rpc.github.issue_document({
     operation = "preview", document = document, database = issue_database(repository),
-    repository = repository, number = target.number, updated_at = target.item.updated_at, width = width,
+    repository = repository, number = target.number, summary = summary, width = width,
   }, function(snapshot, failure)
     if failure or type(snapshot) ~= "table" or snapshot.document ~= document then
       publish(nil, failure or "Missing native issue preview")
@@ -896,12 +917,16 @@ function M.open(options)
     tostring(options.number), vim.fs.normalize(options.cwd or vim.fn.getcwd()) }, "\0")
   local previous = retained[cache_key]
   if previous and previous.active and vim.api.nvim_buf_is_loaded(previous.replica.buffer) then
-    previous.hidden, previous.is_current = false, options.is_current
+    if options.before_mount then options.before_mount() end
+    previous.hidden, previous.is_current = false, not options.before_mount and options.is_current or nil
     previous.on_open = options.on_open
     document_window.mount(previous, window, options.background)
     if previous.host_lost or previous.generation and previous.generation ~= require("forge.client").host_get_generation() then
       M.rebind(previous)
-    elseif options.on_open then options.on_open(previous) end
+    else
+      if options.on_open then options.on_open(previous) end
+      if options.before_mount then M.refresh(previous) end
+    end
     return previous
   end
   local state = {
@@ -911,10 +936,12 @@ function M.open(options)
     window = window, background = options.background,
     origin = vim.api.nvim_win_get_buf(window), is_current = options.is_current,
     on_open = options.on_open, view = {}, columns = M.columns(window),
-    notice = options.on_error or function(message)
+    before_mount = options.before_mount,
+    document_notice = function(message)
       vim.notify(message, vim.log.levels.ERROR, { title = "Forge issue" })
     end,
   }
+  state.notice = options.on_error or state.document_notice
   local database = options.database or issue_database(repository)
   state.database = database
   request(state, "open", { document = state.document,

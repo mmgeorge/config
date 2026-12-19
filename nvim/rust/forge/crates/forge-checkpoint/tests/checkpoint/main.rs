@@ -14,6 +14,69 @@ impl ObjectLease for Lease {
     }
 }
 
+#[tokio::test]
+async fn linked_restore_refuses_edits_after_preview() -> Result<()> {
+    let source = repository();
+    let scratch = tempfile::tempdir()?;
+    let destination = scratch.path().join("linked");
+    let (objects, repositories, initial, changed, repository_id) =
+        linked_restore_inputs(source.path(), &destination).await?;
+    let preview = RestorePreview::prepare_in_repository(
+        &objects,
+        &destination,
+        &changed,
+        &initial,
+        repository_id,
+    )?;
+    let path = destination.join("tracked.txt");
+    fs::write(&path, "edited after preview\n")?;
+    preview.save(&objects)?;
+    let error = GitCheckpoint::new(&destination)
+        .apply_preview(repositories, objects, preview, false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("restore preview is stale"));
+    assert_eq!(fs::read_to_string(path)?, "edited after preview\n");
+    assert_eq!(
+        fs::read_to_string(source.path().join("tracked.txt"))?,
+        "source edit\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn linked_restore_writes_only_the_reviewed_destination() -> Result<()> {
+    let source = repository();
+    let scratch = tempfile::tempdir()?;
+    let destination = scratch.path().join("linked");
+    let (objects, repositories, initial, changed, repository_id) =
+        linked_restore_inputs(source.path(), &destination).await?;
+    let unrelated = repository();
+    assert!(
+        RestorePreview::prepare_in_repository(
+            &objects, unrelated.path(), &changed, &initial, repository_id.clone(),
+        ).unwrap_err().to_string().contains("another repository")
+    );
+    let preview = RestorePreview::prepare_in_repository(
+        &objects,
+        &destination,
+        &changed,
+        &initial,
+        repository_id,
+    )?;
+    assert!(preview.warning.iter().any(|text| text.contains("another worktree")));
+    preview.save(&objects)?;
+    GitCheckpoint::new(&destination)
+        .apply_preview(repositories, objects, preview, false)
+        .await?;
+    assert_eq!(fs::read_to_string(destination.join("tracked.txt"))?, "before\n");
+    assert_eq!(
+        fs::read_to_string(source.path().join("tracked.txt"))?,
+        "source edit\n"
+    );
+    Ok(())
+}
+
 /// A staged-only checkpoint must not materialize the worktree as Forge content.
 #[tokio::test]
 async fn staged_checkpoint_reuses_git_references_after_restart_and_pruning() -> Result<()> {
@@ -293,6 +356,24 @@ fn repository() -> tempfile::TempDir {
         "seed",
     );
     temporary
+}
+
+async fn linked_restore_inputs(
+    source: &Path,
+    destination: &Path,
+) -> Result<(ObjectStore, Arc<RepositoryStore>, CheckpointRecord, CheckpointRecord, String)> {
+    use forge_git::test_support::{add_detached_worktree, head_commit};
+    add_detached_worktree(source, destination, head_commit(source));
+    let objects = ObjectStore::with_lease(Lease(Arc::new(tempfile::tempdir()?)))?;
+    let repositories = Arc::new(RepositoryStore::default());
+    let checkpoint = GitCheckpoint::new(source);
+    let initial = checkpoint.capture(&objects, &repositories, "session", 1).await?;
+    fs::write(source.join("tracked.txt"), "source edit\n")?;
+    let changed = checkpoint.capture(&objects, &repositories, "session", 2).await?;
+    fs::write(destination.join("tracked.txt"), "source edit\n")?;
+    let identity = forge_git::discover_identity(source)?.context("fixture repository is missing")?;
+    let repository_id = hex::encode(identity.common_directory.to_string_lossy().as_bytes());
+    Ok((objects, repositories, initial, changed, repository_id))
 }
 
 /// Compare submodule commit pointers without requiring their objects in the parent repository.

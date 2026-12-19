@@ -458,42 +458,6 @@
           }
         ]
       }
-    },
-    {
-      "id": "issue:comment:0:label",
-      "text": [
-        "reviewer · September 8, 2026"
-      ],
-      "metadata": {
-        "target": [
-          {
-            "id": "issue:comment:0:browse:42",
-            "range": {
-              "start": {
-                "row": 0,
-                "column": 0
-              },
-              "end": {
-                "row": 1,
-                "column": 0
-              }
-            }
-          }
-        ],
-        "decoration": [],
-        "editable_region": []
-      }
-    },
-    {
-      "id": "issue:comment:0:body",
-      "text": [
-        "See **the follow-up** for details about this change."
-      ],
-      "metadata": {
-        "target": [],
-        "decoration": [],
-        "editable_region": []
-      }
     }
   ]
 }

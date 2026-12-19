@@ -66,6 +66,7 @@ M.completions = {
   { label = "/yolo", detail = "Toggle YOLO and full-access Ask with supported sandboxing" },
   { label = "/clear", detail = "Start a new session" },
   { label = "/new", detail = "Start a new session in another tab" },
+  { label = "/worktree", detail = "Continue this session with a prompt in a new background worktree" },
   { label = "/compact", detail = "Compact provider-owned context", capability = "native_compact" },
   { label = "/autocompact", detail = "Set the main model's compaction threshold in thousands of tokens", capability = "native_compact" },
   { label = "/autocompact clear", detail = "Disable automatic compaction for the main model", capability = "native_compact" },
@@ -214,6 +215,8 @@ function M.parse(text)
         parsed.profile = argument
       end
     end
+  elseif name == "/worktree" then
+    if argument == "" then return invalid("Describe the work after /worktree") end
   elseif name == "/btw" and argument == "" then
     return invalid("Ask a question after /btw")
   elseif name == "/btw" or name == "/debug" or name == "/fork" or name == "/new" or name == "/rename" or name == "/r"

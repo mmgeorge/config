@@ -37,6 +37,8 @@ const MAX_REMOTE_JOBS: usize = 16;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IssueOperation {
+    /// Query one page of open issues, without loading descriptions.
+    Search { search: Box<crate::issue_store::IssueSearch> },
     /// Commits one issue page and its synchronization state.
     UpsertPage { scope: SyncScope, page: PageInput },
     /// Reads repository synchronization state.
@@ -68,6 +70,7 @@ pub enum IssueOperation {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum IssueResult {
+    Search(crate::issue_store::SearchOutput),
     /// Issue state and whether its completion file was repaired before returning.
     Reconciled(Box<crate::model::SnapshotRecovery>),
     /// Committed page count and synchronization state.
@@ -607,6 +610,7 @@ impl GithubService {
                     Box::new(store.upsert_page(scope, page)?),
                 )),
                 IssueOperation::State {} => Ok(IssueResult::State(Box::new(store.read_state()?))),
+                IssueOperation::Search { search } => Ok(IssueResult::Search(store.search(*search)?)),
                 IssueOperation::DeleteCache {} => Ok(IssueResult::Deleted {
                     deleted: store.delete_repository_cache()?,
                 }),

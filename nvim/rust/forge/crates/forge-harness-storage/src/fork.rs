@@ -178,10 +178,6 @@ pub fn admit<
                     source.provider == child.provider,
                     "this exchange uses a different provider"
                 );
-                ensure!(
-                    source.workspace_path == child.workspace_path,
-                    "fork workspace mismatch"
-                );
             }
             let (turn, closed, final_turn) = transaction
                 .prepare_cached(
@@ -335,10 +331,7 @@ fn inherited_tip<Task: DeserializeOwned, Settings: DeserializeOwned>(
         let Some(owner) = session::get::<Task, Settings>(connection, parent)? else {
             break;
         };
-        ensure!(
-            owner.workspace_path == source.workspace_path,
-            "fork workspace mismatch"
-        );
+        // The ancestor can move independently after the fork records its history source.
         if owner.provider != source.provider {
             break;
         }

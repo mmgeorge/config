@@ -53,7 +53,7 @@ enum IssueRequest {
         database: PathBuf,
         repository: GithubRepositoryId,
         number: u64,
-        updated_at: Option<String>,
+        summary: Option<Box<forge_github::model::IssueDetail>>,
         width: WidthProfile,
     },
     Snapshot {
@@ -150,15 +150,14 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
             database,
             repository,
             number,
-            updated_at,
+            summary,
             width,
         } => {
             let store = issue_store(database, &repository)?;
             let detail = IssueDetailRequest { repository, number };
-            let remote = std::sync::Arc::clone(&host.github_remote);
             let snapshot = host
                 .issues
-                .preview(document, store, detail, updated_at, width, remote)
+                .preview(document, store, detail, summary.map(|item| *item), width)
                 .await?;
             Response::success(request.id, snapshot)?
         }

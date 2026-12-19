@@ -82,6 +82,7 @@ enum GroupPatchDirection {
 enum SingleWrite<'action> {
     CreateWorktree(&'action crate::worktree::Create),
     RemoveWorktree(&'action crate::worktree::Remove),
+    DeleteBranch(&'action crate::worktree::DeleteBranch),
     CopyWorktreePaths(&'action crate::worktree::CopyPaths),
     Stash(&'action crate::stash::StashWrite),
     RestoreBranchIndex(&'action RestoreBranchIndex),
@@ -123,6 +124,7 @@ impl SingleWrite<'_> {
             | Self::RestoreBranchIndex(_)
             | Self::CreateWorktree(_)
             | Self::RemoveWorktree(_)
+            | Self::DeleteBranch(_)
             | Self::CopyWorktreePaths(_)
             | Self::Stash(_)
             | Self::Commit { .. }
@@ -216,6 +218,8 @@ pub enum GitWriteAction {
     CreateWorktree(Box<crate::worktree::Create>),
     /// Remove a registered checkout while retaining its branch.
     RemoveWorktree(Box<crate::worktree::Remove>),
+    /// Delete a local branch under shared-ref admission.
+    DeleteBranch(Box<crate::worktree::DeleteBranch>),
     /// Copy configured files under the destination worktree's mutation reservation.
     CopyWorktreePaths(Box<crate::worktree::CopyPaths>),
     /// A stash operation with explicit source and stack identities.
@@ -814,6 +818,7 @@ impl GitWriteAction {
             Self::CreateBranch { .. } => "create_branch",
             Self::CreateWorktree(_) => "create_worktree",
             Self::RemoveWorktree(_) => "remove_worktree",
+            Self::DeleteBranch(_) => "delete_branch",
             Self::CopyWorktreePaths(_) => "copy_worktree_paths",
             Self::Commit { .. } => "commit",
             Self::CommitWithEditor { amend: true, .. } => "amend",
@@ -870,6 +875,7 @@ impl GitWriteAction {
             let single = match action {
                 Self::CreateWorktree(create) => SingleWrite::CreateWorktree(create),
                 Self::RemoveWorktree(remove) => SingleWrite::RemoveWorktree(remove),
+                Self::DeleteBranch(delete) => SingleWrite::DeleteBranch(delete),
                 Self::CopyWorktreePaths(copy) => SingleWrite::CopyWorktreePaths(copy),
                 Self::Stash(action) => SingleWrite::Stash(action),
                 Self::RestoreBranchIndex(action) => SingleWrite::RestoreBranchIndex(action),
@@ -1085,6 +1091,7 @@ impl GitWriteAction {
             Self::CreateBranch { name } => name.capacity(),
             Self::CreateWorktree(create) => create.retained_bytes(),
             Self::RemoveWorktree(remove) => remove.retained_bytes(),
+            Self::DeleteBranch(delete) => delete.retained_bytes(),
             Self::CopyWorktreePaths(copy) => copy.retained_bytes(),
             Self::Stash(action) => action.retained_bytes(),
             Self::RestoreBranchIndex(action) => action.retained_bytes(),
@@ -1140,6 +1147,7 @@ impl GitWriteAction {
             Self::CreateBranch { .. }
                 | Self::CreateWorktree(_)
                 | Self::RemoveWorktree(_)
+                | Self::DeleteBranch(_)
                 | Self::Stash(_)
                 | Self::Commit { .. }
                 | Self::CommitWithEditor { .. }
@@ -1714,10 +1722,23 @@ fn run_single_write(
             command.args(["switch", "-c", name]);
         }
         SingleWrite::CreateWorktree(create) => {
-            command
-                .args(["worktree", "add", "--no-track", "-b", &create.branch, "--"])
-                .arg(create.root.join(&create.branch))
-                .arg(&create.base.commit);
+            use crate::worktree::BranchMode;
+            command.args(["worktree", "add"]);
+            let target = match create.mode {
+                BranchMode::Local => &create.branch,
+                BranchMode::Remote => {
+                    command.args(["--track", "-b", &create.branch]);
+                    &create.base.reference
+                }
+                BranchMode::New => {
+                    command.args(["--no-track", "-b", &create.branch]);
+                    &create.base.commit
+                }
+            };
+            command.arg("--").arg(create.root.join(&create.branch)).arg(target);
+        }
+        SingleWrite::DeleteBranch(delete) => {
+            delete.prepare(&intent.repository, &mut command, check)?;
         }
         SingleWrite::RemoveWorktree(remove) => {
             remove.prepare(&intent.repository, &mut command, check)?;

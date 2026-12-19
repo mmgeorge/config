@@ -45,6 +45,8 @@ pub(crate) struct ComparisonState {
 }
 
 pub(crate) struct ComparisonContext<'a> {
+    pub(crate) engine: Option<&'a crate::engine::DiffEngine>,
+    pub(crate) container: Option<forge_syntax::syntax::normalized::Text>,
     pub(crate) syntax: [Option<&'a ParsedSource>; 2],
     pub(crate) budget: &'a WorkBudget,
     pub(crate) options: super::DiffOptions,

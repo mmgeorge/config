@@ -6,7 +6,7 @@ use crate::{
     storage::{PromptId, SqliteStore, writer::HistoryWriter},
 };
 pub(super) use forge_harness_storage::admission::{
-    ExchangeAdmission, allocate_exchange, allocate_turn,
+    ExchangeAdmission, ExchangeOrigin, allocate_exchange, allocate_turn,
 };
 use forge_provider_api::{ExchangeId, InvocationScope};
 use rusqlite::{Connection, TransactionBehavior};

@@ -113,9 +113,7 @@ async fn signed_response_preview_survives_reopening() -> Result<()> {
             .filter(|block| block.text.row(0) == Some(changes[0]))
             .collect();
         assert_eq!(answers.len(), 2, "{}", text(&frame));
-        for (answer, (sequence, language)) in
-            answers.iter().zip([(1, "Illustrative diff"), (2, "text")])
-        {
+        for (answer, (sequence, language)) in answers.iter().zip([(1, "diff"), (2, "text")]) {
             assert_eq!(answer.text.wire_rows(), changes);
             let id = &answer.metadata.node.as_ref().context("response node")?.id;
             transcript
@@ -468,6 +466,36 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
         .into_opened()
         .context("missing opened review")?;
     assert_eq!(saved.snapshot.block, first.snapshot.block);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn suggestion_shows_verified_scope_beyond_the_selection() -> Result<()> {
+    use forge_test::prelude::*;
+    let root = forge_test_support::git_repository();
+    let file = root.path().join("orchard.rs");
+    std::fs::write(&file, "fn harvest() {\n    pick();\n    sort();\n    wash();\n    pack();\n    ship();\n}\n")?;
+    let mut test = Test::new().state(TestState::from(root)).await?;
+    let transcript = Transcript::open(&test, WidthProfile::default()).await?;
+    test.provider().respond("```suggestion 6-6\n    store();\n```").await?;
+    test.chat("```rust orchard.rs#L6-L6\n    ship();\n```").await?;
+    let frame = transcript.highlight().await?;
+    let preview = frame.block.iter().find(|block| !block.metadata.gutter.is_empty())
+        .context("missing suggestion")?;
+    assert!(preview.text.rows().any(|line| line.contains("fn harvest()")), "{:?}", preview.text.wire_rows());
+    for token in ["harvest", "store"] {
+        assert!(preview.metadata.visible_decoration.iter().any(|span| {
+            let start = span.range.start;
+            span.capture.ends_with(".rust")
+                && preview.text.row(start.row).and_then(|line| line.get(start.column..span.range.end.column)) == Some(token)
+        }), "missing Rust highlight for {token}");
+    }
+    let applied = transcript.suggest_source("orchard.rs", "    store();\n").await?;
+    assert!(text(&applied).contains("Diff applied"));
+    let stale = transcript.suggest_source("orchard.rs", "    discard();\n").await?;
+    assert!(text(&stale).contains("Suggestion outdated"));
+    let undo = transcript.suggest_source("orchard.rs", "    ship();\n").await?;
+    assert!(undo.block.iter().any(|block| !block.metadata.gutter.is_empty()));
     test.shutdown().await
 }
 

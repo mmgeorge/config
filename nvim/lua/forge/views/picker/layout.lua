@@ -252,8 +252,10 @@ function PickerLayout.build(page, selected_index, width, options)
     usable_width = divider - 2
   end
   local column_width = {}
+  local reserved_width = {}
   for column, heading in ipairs(page.column_headers or {}) do
-    column_width[column] = vim.fn.strdisplaywidth(heading)
+    if heading == "Activity" then reserved_width[column] = #"59 minutes ago" end
+    column_width[column] = reserved_width[column] or vim.fn.strdisplaywidth(heading)
   end
   local prefix_width = 2
   for _, option in ipairs(page.option_list) do
@@ -282,7 +284,8 @@ function PickerLayout.build(page, selected_index, width, options)
   while total > usable_width do
     local widest = nil
     for column, size in ipairs(column_width) do
-      if column ~= fixed_index and size > minimum and (not widest or size > column_width[widest]) then widest = column end
+      local floor = reserved_width[column] or minimum
+      if column ~= fixed_index and size > floor and (not widest or size > column_width[widest]) then widest = column end
     end
     if not widest then break end
     column_width[widest] = column_width[widest] - 1

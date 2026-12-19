@@ -86,6 +86,11 @@ impl Assignment<'_> {
         let child_exchange_id = allocate_exchange(
             connection,
             ExchangeAdmission {
+                origin: &crate::admission::ExchangeOrigin {
+                    workspace: parent.workspace_path.clone(),
+                    repository: parent.repository_id.clone(),
+                    previous_workspace: None,
+                },
                 session_id: self.child_session_id,
                 opened_at_ms: occurred_at_ms,
                 opening: &opening,

@@ -39,8 +39,10 @@
 ---@field labels? string[]
 
 ---@class GithubGhPrStatus
----@field review string
----@field ci string
+---@field ci? "passed"|"failed"|"running"
+---@field commit string
+---@field branch string
+---@field fork boolean
 
 ---@class GithubGhDetail: GithubGhItem
 ---@field body string
@@ -210,6 +212,37 @@ local function as_string(value)
   return type(value) == "string" and value or ""
 end
 
+---@class GithubAuthEntry
+---@field login? string
+---@field state string
+---@field tokenSource? string
+---@field scopes? string
+
+---@param callback fun(hosts: table<string, GithubAuthEntry>?, failure?: string)
+function M.auth_status_async(callback)
+  system_text_async({ "gh", "auth", "status", "--active", "--json", "hosts" }, nil, nil, function(result)
+    if result.code ~= 0 then
+      callback(nil, "gh auth status failed: " .. result.stderr)
+      return
+    end
+    local ok, status = pcall(vim.json.decode, result.stdout)
+    local hosts = {}
+    if not ok or type(status) ~= "table" or type(status.hosts) ~= "table" then
+      callback(nil, "Invalid JSON response from gh auth status")
+      return
+    end
+    for hostname, accounts in pairs(status.hosts) do
+      local entry = type(accounts) == "table" and accounts[1]
+      if type(hostname) ~= "string" or type(entry) ~= "table" or type(entry.state) ~= "string" then
+        callback(nil, "Invalid host entry from gh auth status")
+        return
+      end
+      hosts[hostname:lower()] = entry
+    end
+    callback(hosts)
+  end)
+end
+
 ---@param value any
 ---@return integer
 local function as_integer(value)
@@ -321,6 +354,8 @@ end
 ---@return GithubGhItem
 local function normalize_search_item(raw, kind)
   return {
+    body = kind == "issue" and as_string(raw.body) or nil,
+    created_at = kind == "issue" and as_string(raw.createdAt) or nil,
     kind = kind,
     number = as_integer(raw.number),
     title = as_string(raw.title),
@@ -470,7 +505,7 @@ function M.search_issues_async(cwd, callback)
     "--state",
     "open",
     "--json",
-    issue_search_fields .. ",labels",
+    issue_search_fields .. ",labels,body,createdAt",
     "-L",
     "100",
   }, "issue", callback)
@@ -576,11 +611,8 @@ function M.search_review_requests_async(cwd, callback, repo)
   search_async(cwd, pr_search_command("--review-requested", repo), "pr", callback)
 end
 
-local review_labels = {
-  APPROVED = "Approved", CHANGES_REQUESTED = "Changes requested", REVIEW_REQUIRED = "Required",
-}
-local check_labels = {
-  SUCCESS = "Passed", FAILURE = "Failed", ERROR = "Error", PENDING = "Pending", EXPECTED = "Expected",
+local check_states = {
+  SUCCESS = "passed", FAILURE = "failed", ERROR = "failed", PENDING = "running", EXPECTED = "running",
 }
 
 ---Resolve the exact search results in one request, even across repositories.
@@ -601,8 +633,8 @@ function M.pr_status_async(cwd, items, callback)
   end
   query[#query + 1] = [[}
     fragment Status on PullRequest {
-      reviewDecision
-      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      headRefName isCrossRepository
+      commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
     }]]
   local input = vim.json.encode({ query = table.concat(query, "\n") })
   system_text_async({ "gh", "api", "graphql", "--input", "-" }, input, cwd, function(result)
@@ -616,12 +648,12 @@ function M.pr_status_async(cwd, items, callback)
     local statuses = {}
     for index, url in ipairs(urls) do
       local pull_request = vim.tbl_get(decoded or {}, "data", "pr" .. index)
-      if type(pull_request) == "table" then
-        local state = vim.tbl_get(pull_request, "commits", "nodes", 1, "commit", "statusCheckRollup", "state")
-        statuses[url] = {
-          review = review_labels[pull_request.reviewDecision] or "—",
-          ci = check_labels[state] or "—",
-        }
+      local commit = type(pull_request) == "table" and vim.tbl_get(pull_request, "commits", "nodes", 1, "commit")
+      if type(commit) == "table" and type(commit.oid) == "string"
+        and type(pull_request.headRefName) == "string" and type(pull_request.isCrossRepository) == "boolean" then
+        local rollup = commit.statusCheckRollup
+        statuses[url] = { ci = type(rollup) == "table" and check_states[rollup.state] or nil, commit = commit.oid,
+          branch = pull_request.headRefName, fork = pull_request.isCrossRepository }
       else
         failure = failure or "Missing GitHub pull request status for " .. url
       end
@@ -635,7 +667,8 @@ end
 ---@param repo string?
 ---@return GithubGhCommand
 local function detail_command(kind, number, repo)
-  local fields = pr_fields
+  local fields = kind == "pr" and pr_fields
+    or "number,title,body,url,state,stateReason,author,assignees,labels,milestone,comments,createdAt,updatedAt,closedAt"
   local command = { "gh", kind, "view", tostring(number), "--json", fields }
   if repo and repo ~= "" then vim.list_extend(command, { "--repo", repo }) end
   return command
@@ -669,6 +702,14 @@ end
 ---@param callback fun(result: GithubGhDetailResult)
 function M.pr_view_async(cwd, number, repo, callback)
   detail_async(cwd, "pr", number, repo, callback)
+end
+
+---@param cwd string
+---@param item GithubIssueActionTarget
+---@param callback fun(result:GithubGhDetailResult)
+function M.issue_view_async(cwd, item, callback)
+  local hostname = item.hostname or require("github.repo_cache").hostname()
+  detail_async(cwd, "issue", item.number, hostname .. "/" .. item.repo, callback)
 end
 
 ---@param cwd string?
@@ -810,6 +851,66 @@ function M.parse_subject(subject)
   if kind == "issues" then return "issue", tonumber(number), owner .. "/" .. repo end
   if kind == "pulls" then return "pr", tonumber(number), owner .. "/" .. repo end
   return nil, nil, nil
+end
+
+---@class GithubIssueFields
+---@field milestone string
+---@field assignees string[]
+---@field projects string[]
+---@field issue_type string
+
+---@param cwd string
+---@param items GithubGhItem[]
+---@param callback fun(fields:table<string,GithubIssueFields>, failure?:string)
+function M.issue_fields_async(cwd, items, callback)
+  if #items == 0 then return callback({}) end
+  local query = { "query {" }
+  for index, item in ipairs(items) do
+    query[#query + 1] = ("i%d: resource(url: %s) { ...Fields }"):format(index, vim.json.encode(item.url))
+  end
+  query[#query + 1] = [[}
+    fragment Fields on Issue {
+      id
+      issueType { name }
+      milestone { title }
+      assignees(first:100) { nodes { login } }
+      projectItems(first:100) { nodes { project { number owner { ... on Organization { login } ... on User { login } } } } }
+    }]]
+  local input = vim.json.encode({ query = table.concat(query, "\n") })
+  system_text_async({ "gh", "api", "graphql", "--input", "-" }, input, cwd, function(result)
+    local decoded, failure = decode_json(result.stdout)
+    local errors = names(decoded and decoded.errors, "message")
+    if #errors > 0 then
+      failure = table.concat(errors, "\n")
+    elseif result.code ~= 0 then
+      failure = result_error(result)
+    end
+    local fields = {}
+    local data = decoded and decoded.data
+    for index, item in ipairs(items) do
+      local issue = type(data) == "table" and data["i" .. index]
+      if type(issue) == "table" then
+        local projects = {}
+        local nodes = type(issue.projectItems) == "table" and issue.projectItems.nodes
+        for _, node in ipairs(type(nodes) == "table" and nodes or {}) do
+          local project = type(node) == "table" and node.project
+          if type(project) == "table" and type(project.owner) == "table" then
+            projects[#projects + 1] = project.owner.login .. "/" .. project.number
+          end
+        end
+        fields[item.url] = {
+          node_id = issue.id,
+          projects = projects,
+          issue_type = type(issue.issueType) == "table" and issue.issueType.name or "",
+          milestone = milestone_name(issue.milestone),
+          assignees = names(type(issue.assignees) == "table" and issue.assignees.nodes, "login"),
+        }
+      else
+        failure = failure or "Missing GitHub issue fields for " .. item.url
+      end
+    end
+    callback(fields, failure)
+  end)
 end
 
 return M

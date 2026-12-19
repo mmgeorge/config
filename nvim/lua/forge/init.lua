@@ -26,7 +26,7 @@
 ---
 --- GitHub PR review surfaces (the PR overview, in-place PR title/body/reviewer
 --- editing, and the batched review mode with draft comments + verdict) are
---- launched from inside the :ForgeStatus view via its keymaps (`op`/`opP`/`ogp`
+--- launched from inside the :ForgeStatus view via its keymaps (`opr`
 --- to open/create a PR, `or` to start a review), not from a top-level command.
 ---
 --- ===========================================================================
@@ -94,8 +94,8 @@
 --- Defaults:
 ---   status:  close=q  refresh=R  toggle=<Tab>  collapse_parent=N
 ---            visual_line_with_gutter=W  stage=S  unstage=U  discard=j
----            open={o,<CR>,.}  commit=cc  push=opp  pull=opP  pr=ogp
----            branch_create=bc  worktree_new=wn  worktree_open=wo
+---            open={o,<CR>,.}  commit=cc  push=opp  pull=opP  pr=opr
+---            branch_create=bc  worktree_new=wn  worktree_branch=wb  worktree_open=wo
 ---            browse=b  walkthrough=ow  review=or  help=?
 ---   review:  viewed=S  unviewed=U  comment=C  delete=J  next_comment=y
 ---            prev_comment=z  sync=<C-s>  submit=cc

@@ -6,13 +6,19 @@ local M = {}
 
 local progress_steps = 20
 
+---Get the brightness step for a 1.6 second pulse.
+---@param elapsed integer
+---@return integer
+function M.progress_step(elapsed)
+  local brightness = (1 - math.cos(math.pi * elapsed / 800)) / 2
+  return math.floor(brightness * progress_steps + 0.5)
+end
+
 ---Fade the commentary marker from gray to white and back over 1.6 seconds.
 ---@param elapsed integer Milliseconds since the animation started
 ---@return string capture
 function M.progress_marker(elapsed)
-  local brightness = (1 - math.cos(math.pi * elapsed / 800)) / 2
-  local step = math.floor(brightness * progress_steps + 0.5)
-  return "ForgeHarnessProgress" .. step
+  return "ForgeHarnessProgress" .. M.progress_step(elapsed)
 end
 
 function M.setup()
@@ -123,6 +129,9 @@ function M.setup()
   for step = 0, progress_steps do
     local gray = 128 + math.floor(127 * step / progress_steps)
     vim.api.nvim_set_hl(0, "ForgeHarnessProgress" .. step, { fg = gray * 0x010101 })
+    vim.api.nvim_set_hl(0, "ForgePickerRunning" .. step, {
+      fg = gray * 0x10000 + math.floor(gray * 0.86) * 0x100 + math.floor(gray * 0.35),
+    })
   end
   vim.api.nvim_set_hl(0, "ForgeHarnessProgress", { link = "ForgeHarnessProgress" .. progress_steps })
   vim.api.nvim_set_hl(0, "ForgeHarnessAgentThought", { link = "ForgeHarnessCommentary" })
@@ -159,6 +168,9 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeHarnessToolDenied", { fg = "#ffb86c" })
   vim.api.nvim_set_hl(0, "ForgeHarnessToolInterrupted", { fg = palette.gray })
   vim.api.nvim_set_hl(0, "ForgeStatusPR", { fg = "#d4d4d4" })
+  vim.api.nvim_set_hl(0, "ForgeStatusMerged", { fg = "#a371f7" })
+  vim.api.nvim_set_hl(0, "ForgeStatusOpenPR", { fg = palette.green })
+  vim.api.nvim_set_hl(0, "ForgeStatusClosedPR", { fg = palette.red })
   vim.api.nvim_set_hl(0, "ForgeStatusFetching", { fg = "#9ca3af", italic = true })
   vim.api.nvim_set_hl(0, "ForgeDiffGap", { bg = "#101010" })
   vim.api.nvim_set_hl(0, "ForgeDiffGapFocus", { bg = "#1C1C1C" })

@@ -2,9 +2,11 @@ use crate::error::{Context, Result, ensure};
 use crate::storage::event_store::session::SessionProjection as _;
 use forge_harness_storage::session::metadata;
 use rusqlite::{Connection, TransactionBehavior};
+use std::path::Path;
 
 use crate::{
     exchange::rollback::ForkCheckpoints,
+    protocol::session::SessionScope,
     session::{ForkCreation, HarnessPreference, HarnessSession, ProviderForkPoint},
     storage::{ListedSession, SqliteStore, configuration::ConfigurationIntent, preferences},
     task::Task,
@@ -60,14 +62,55 @@ impl SqliteStore {
     /// List user conversations with plan counts and shared pin preferences.
     pub(in crate::storage) fn event_user_session_list(
         &self,
-        workspace: Option<&str>,
+        scope: SessionScope,
+        workspace: &Path,
     ) -> Result<Vec<ListedSession>> {
-        let workspace = workspace.map(canonical_workspace);
+        // Resolve the requested scope before loading any saved conversations.
+        let (worktree, repository) = match scope {
+            SessionScope::Worktree => {
+                let path = match crate::workspace::resolve(workspace)? {
+                    crate::workspace::WorkspaceKind::Git(path)
+                    | crate::workspace::WorkspaceKind::Untracked(path) => path,
+                };
+                (Some(canonical_workspace(&path.to_string_lossy())), None)
+            }
+            SessionScope::Repo => {
+                let Some(repository) = worktree_repository_id(workspace)? else {
+                    return Ok(Vec::new());
+                };
+                (None, Some(repository))
+            }
+            SessionScope::All => (None, None),
+        };
+        // Skip out-of-scope rows before loading conversation activity and plan metadata.
         let pins = preferences::SessionListPreference::Pinned.load(&self.data_root)?;
         let archives = preferences::SessionListPreference::Archived.load(&self.data_root)?;
         self.read_snapshot(|| {
             let counts = super::super::plan::record::counts(&self.connection)?;
-            let mut sessions = session::list(&self.connection, workspace.as_deref())?;
+            let mut sessions = session::list(&self.connection, worktree.as_deref())?;
+            if let Some(repository) = repository.as_deref() {
+                let mut legacy_repository_by_workspace = std::collections::HashMap::new();
+                let mut matching = Vec::new();
+                for row in sessions {
+                    let matches = if let Some(id) = row.repository_id.as_deref() {
+                        id == repository
+                    } else {
+                        let identity = match legacy_repository_by_workspace
+                            .entry(row.workspace_path.clone())
+                        {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(worktree_repository_id(Path::new(&row.workspace_path))?)
+                            }
+                        };
+                        identity.as_deref() == Some(repository)
+                    };
+                    if matches {
+                        matching.push(row);
+                    }
+                }
+                sessions = matching;
+            }
             sessions.retain(|row| {
                 matches!(
                     &row.parent,
@@ -227,6 +270,86 @@ impl SqliteStore {
             self.session_lock.remove(id);
         }
         Ok(())
+    }
+
+    /// Move an explicitly resumed conversation under its exclusive session lease.
+    /// Keep the original workspace for the provider until the next exchange starts.
+    pub(crate) fn resume_workspace(
+        &mut self,
+        view: &HarnessSession,
+        client_id: &str,
+        previous: &str,
+        repository: Option<&str>,
+    ) -> Result<()> {
+        self.session_owner(&view.id, client_id)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut row = session::get(&transaction, &view.id)?.context("session not found")?;
+        ensure!(
+            row.workspace_path == previous && !view.background
+                && !matches!(row.parent, SessionParent::Subagent(_)),
+            "session changed during resume"
+        );
+        let mut settings = SessionSettings::from(view);
+        settings.overrides = Self::portable_overrides(row.settings.overrides.take());
+        let updated = transaction.execute(
+            "UPDATE session SET workspace_path = ?2, repository_id = ?3,
+             settings = json_set(?4, '$.previous_workspace',
+                coalesce(json_extract(settings, '$.previous_workspace'), workspace_path))
+             WHERE id = ?1 AND deleted = 0",
+            rusqlite::params![view.id, view.workspace, repository, serde_json::to_string(&settings)?],
+        )?;
+        ensure!(updated == 1, "session unavailable during resume");
+        if row.task.is_some() && view.active_task.is_none() {
+            session::set_task(&transaction, &view.id, None, view.updated_at_ms)?;
+        }
+        row.workspace_path.clone_from(&view.workspace);
+        save_owned(&transaction, &row, view)?;
+        transaction.commit()?;
+        self.publish_admission(&view.id)
+    }
+
+    /// Keep conversation preferences but never carry execution grants to a new workspace.
+    fn portable_overrides(
+        overrides: Option<crate::settings::PortableSettings>,
+    ) -> Option<crate::settings::PortableSettings> {
+        let mut settings = overrides?;
+        settings.access = None;
+        settings.approval_mode = None;
+        settings.shell = None;
+        settings.check_timing = None;
+        settings.automatic_checks = None;
+        settings.check_editing = None;
+        settings.tui_test = None;
+        settings.skill.clear();
+        settings.mcp.clear();
+        Some(settings)
+    }
+
+    /// Get explicit conversation preferences that can follow a workspace change.
+    pub(crate) fn destination_overrides(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::settings::PortableSettings>> {
+        Ok(Self::portable_overrides(session::settings_overrides(&self.connection, id)?))
+    }
+
+    /// Retain the owner's exchange origin and report any outstanding workspace notice.
+    pub(crate) fn bind_exchange_origin(&mut self, id: &str) -> Result<Option<String>> {
+        let origin = forge_harness_storage::admission::ExchangeOrigin::load(&self.connection, id)?;
+        let previous = origin.previous_workspace.clone();
+        self.owner_origin = Some((id.to_owned(), origin));
+        Ok(previous)
+    }
+
+    /// Get the last repository before binding an owner to a different checkout.
+    pub(crate) fn session_repository(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.connection.query_row(
+            "SELECT repository_id FROM session WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     /// Create a fresh session or save an existing session under the current local owner.
@@ -762,6 +885,16 @@ fn save_owned(connection: &Connection, row: &SessionRow, view: &HarnessSession) 
         view.updated_at_ms,
     )
     .map_err(crate::HarnessError::from)
+}
+
+/// Discover the shared repository identity for an existing Git worktree.
+fn worktree_repository_id(workspace: &Path) -> Result<Option<String>> {
+    if !workspace.is_dir() {
+        return Ok(None);
+    }
+    Ok(forge_git::discover_identity(workspace)?
+        .filter(|identity| identity.worktree_root.is_some())
+        .map(|identity| hex::encode(identity.common_directory.to_string_lossy().as_bytes())))
 }
 
 fn canonical_workspace(path: &str) -> String {

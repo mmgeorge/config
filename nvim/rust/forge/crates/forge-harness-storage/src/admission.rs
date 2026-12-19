@@ -15,8 +15,36 @@ use forge_exchange::{
 use forge_provider_api::{ExchangeId, TurnId};
 use rusqlite::{Connection, params};
 
+/// Identify the checkout used by the exchange owner, independent of later session moves.
+pub struct ExchangeOrigin {
+    pub workspace: String,
+    pub repository: Option<String>,
+    pub previous_workspace: Option<String>,
+}
+
+impl ExchangeOrigin {
+    /// Load provenance once at owner attachment or for a detached admission.
+    pub fn load(connection: &Connection, session: &str) -> Result<Self> {
+        let mut origin = connection.query_row(
+            "SELECT workspace_path, repository_id, json_extract(settings, '$.previous_workspace')
+             FROM session WHERE id = ?1",
+            [session],
+            |row| Ok(Self {
+                workspace: row.get(0)?,
+                repository: row.get(1)?,
+                previous_workspace: row.get(2)?,
+            }),
+        )?;
+        if origin.repository.is_none() {
+            origin.repository = crate::session::row::repository_id(&origin.workspace)?;
+        }
+        Ok(origin)
+    }
+}
+
 /// Facts needed to record one opening under the admitting session.
 pub struct ExchangeAdmission<'opening> {
+    pub origin: &'opening ExchangeOrigin,
     /// The local session that owns this exchange.
     pub session_id: &'opening str,
     /// The admission timestamp for this opening.
@@ -33,7 +61,7 @@ pub struct ExchangeAdmission<'opening> {
     pub assigning_exchange_id: Option<&'opening ExchangeId>,
 }
 
-/// Allocate an exchange and persist its opening facts and text.
+/// Allocate an exchange and persist its opening facts, text, and worktree provenance.
 ///
 /// The caller owns the transaction. Roll it back on an admission error and publish the returned
 /// identity after commit.
@@ -47,6 +75,7 @@ pub fn allocate_exchange(
     );
     // Validate the opening before creating records.
     let ExchangeAdmission {
+        origin,
         session_id,
         opened_at_ms,
         opening,
@@ -94,13 +123,19 @@ pub fn allocate_exchange(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    if origin.previous_workspace.is_some() {
+        transaction.execute(
+            "UPDATE session SET settings = json_remove(settings, '$.previous_workspace') WHERE id = ?1",
+            [session_id],
+        )?;
+    }
     let exchange_id: i64 = transaction.query_row(
         "INSERT INTO exchange (
              session_id, opened_at_ms, state, opening_kind, opening_prompt_id,
              opening_input_id, opening_task_kind, opening_task_title, assigning_exchange_id,
              opening_question_id, opening_access_label, opening_approval_mode,
-             opening_generated_input_json, opening_task_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             opening_generated_input_json, opening_task_json, workspace_path, repository_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          RETURNING id",
         params![
             session_id,
@@ -117,6 +152,8 @@ pub fn allocate_exchange(
             approval_mode,
             generated_input,
             task,
+            origin.workspace,
+            origin.repository,
         ],
         |row| row.get(0),
     )?;
@@ -276,6 +313,11 @@ mod tests {
         let exchange_id = allocate_exchange(
             &transaction,
             ExchangeAdmission {
+                origin: &super::ExchangeOrigin {
+                    workspace: "/workspace".into(),
+                    repository: None,
+                    previous_workspace: None,
+                },
                 session_id: "session",
                 opened_at_ms: 10,
                 opening: &Opening {
@@ -344,6 +386,11 @@ mod tests {
         allocate_exchange(
             transaction,
             ExchangeAdmission {
+                origin: &super::ExchangeOrigin {
+                    workspace: "/workspace".into(),
+                    repository: None,
+                    previous_workspace: None,
+                },
                 session_id: "session",
                 opened_at_ms: 10,
                 opening: &Opening {

@@ -3,7 +3,7 @@ use forge_syntax::source::{Representation, SourceIdentity};
 use gix::{bstr::ByteSlice, index::entry::{Flags, Mode, Stage}};
 use crate::{
     RepositoryPath, content::{SavedContent, saved_content}, error::{Context, Result, ensure, bail},
-    repository::RepositoryState, revision::comparison::checkout_identity, snapshot::ObjectState,
+    repository::RepositoryState, revision::comparison::{checkout_identity, worktree_base}, snapshot::ObjectState,
 };
 
 /// Scope of a reverse edit against the saved working file.
@@ -47,7 +47,7 @@ impl RestoreBranchIndex {
 
     fn validate_scope(&self, local: &gix::Repository) -> Result<()> {
         ensure!(checkout_identity(local)? == self.checkout, "checkout changed, refresh branch review");
-        ensure!(local.rev_parse_single(format!("{}^{{commit}}", self.reference).as_str())?.detach() == self.base,
+        ensure!(worktree_base(local, &self.reference)? == self.base,
             "base changed, refresh branch review");
         Ok(())
     }

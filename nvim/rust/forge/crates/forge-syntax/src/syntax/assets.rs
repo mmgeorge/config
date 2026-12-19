@@ -170,7 +170,7 @@ registry! {
         Lua("lua", tree_sitter_lua::LANGUAGE.into()) {
             spec: "language.toml",
             queries: {
-                forge: [units, filters, references, imports, declarations, plan],
+                forge: [units, filters, references, imports, declarations, plan, context],
                 upstream: [highlights, injections],
             }
         }
@@ -193,7 +193,7 @@ registry! {
             extensions: ["C", "cc", "cxx", "hpp", "hh", "hxx", "h++", "ipp", "tpp"],
             spec: "language.toml",
             queries: {
-                forge: [units, filters],
+                forge: [units, filters, context],
                 upstream: [highlights, injections],
             }
         }
@@ -319,7 +319,7 @@ registry! {
             extensions: ["sh"],
             spec: "language.toml",
             queries: {
-                forge: [units],
+                forge: [units, context],
             }
         }
         CommonLisp("common_lisp", tree_sitter_commonlisp::LANGUAGE_COMMONLISP.into()) {
@@ -336,7 +336,7 @@ registry! {
         Go("go", tree_sitter_go::LANGUAGE.into()) {
             spec: "language.toml",
             queries: {
-                forge: [units],
+                forge: [units, context],
             }
         }
         Hlsl("hlsl", tree_sitter_hlsl::LANGUAGE_HLSL.into()) {
@@ -347,14 +347,14 @@ registry! {
         }
         Java("java", tree_sitter_java::LANGUAGE.into()) {
             queries: {
-                forge: [units],
+                forge: [units, context],
             }
         }
         Kotlin("kotlin", tree_sitter_kotlin_sg::LANGUAGE.into()) {
             extensions: ["kt", "kts"],
             spec: "language.toml",
             queries: {
-                forge: [units],
+                forge: [units, context],
             }
         }
         PowerShell("powershell", tree_sitter_powershell::LANGUAGE.into()) {

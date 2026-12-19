@@ -58,26 +58,25 @@ function M.ago(count, unit)
   return ("%d %s ago"):format(count, suffix)
 end
 
+local months = {
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+}
+
 ---@param epoch integer
+---@param now integer
 ---@return string
-function M.absolute_date(epoch)
+local function activity_date(epoch, now)
   local parts = os.date("*t", epoch)
-  if type(parts) ~= "table" then return "" end
-  local months = {
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-  }
-  return ("%s %d, %d"):format(months[parts.month] or "", parts.day or 1, parts.year or 1970)
+  local today = os.date("*t", now)
+  if type(parts) ~= "table" or type(today) ~= "table" then return "" end
+  local years = today.year - parts.year
+  if today.month < parts.month or (today.month == parts.month and today.day < parts.day) then
+    years = years - 1
+  end
+  if years == 1 then return "Last Year" end
+  if years > 1 then return ("%d Years"):format(years) end
+  return ("%s %d"):format(months[parts.month], parts.day)
 end
 
 ---@param epoch integer
@@ -134,7 +133,7 @@ function M.relative(value, opts)
   if days >= 7 and days < 14 then return "Last week" end
   if days >= 14 and days < 30 then return M.ago(days, "day") end
   if days >= 30 and days < 60 then return "Last month" end
-  return M.absolute_date(epoch)
+  return activity_date(epoch, now)
 end
 
 ---@param epoch_ms number?
@@ -168,8 +167,13 @@ function M.date_highlight_ranges(text)
     "%f[%w]Yesterday%f[%W]",
     "%f[%w]Last week%f[%W]",
     "%f[%w]Last month%f[%W]",
+    "%f[%w]Last Year%f[%W]",
+    "%f[%w]%d+ Years%f[%W]",
     "%f[%a]%u%l+ %d%d?, %d%d%d%d%f[%W]",
   }
+  for _, month in ipairs(months) do
+    patterns[#patterns + 1] = "%f[%a]" .. month .. " %d%d?%f[^%d,]"
+  end
   for _, pattern in ipairs(patterns) do
     local start_index = 1
     while start_index <= #text do

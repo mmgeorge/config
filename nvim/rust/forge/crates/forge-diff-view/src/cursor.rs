@@ -120,7 +120,7 @@ impl ContextPlan {
     fn collect(
         diff: &RawDiff,
         group: &DisplayHunk,
-        context_at: &impl Fn(SourceSide, usize) -> Option<HunkContext>,
+        context_at: &impl Fn(SourceSide, usize) -> (Option<HunkContext>, Range<usize>),
     ) -> Self {
         let mut plan = Self::default();
         for (index, side) in [(0, SourceSide::Old), (1, SourceSide::New)] {
@@ -131,7 +131,9 @@ impl ContextPlan {
                     &hunk.new_lines
                 };
                 for row in lines.clone() {
-                    let Some(context) = context_at(side, row) else {
+                    let (enclosing, forward) = context_at(side, row);
+                    plan.selected.extend(forward.filter_map(|line| unchanged_coordinates(diff, side, line)));
+                    let Some(context) = enclosing else {
                         continue;
                     };
                     plan.leading_scope[index].get_or_insert(context.scope);
@@ -225,7 +227,9 @@ impl DisplayCursor {
         self,
         context_at: impl Fn(SourceSide, usize) -> Option<HunkContext>,
     ) -> Self {
-        self.with_context_plan(|diff, group| ContextPlan::collect(diff, group, &context_at))
+        self.with_context_plan(|diff, group| {
+            ContextPlan::collect(diff, group, &|side, row| (context_at(side, row), 0..0))
+        })
     }
 
     /// Include unchanged rows inside the padded hunk ranges for a captured excerpt.
@@ -265,8 +269,11 @@ impl DisplayCursor {
                 plan
             } else {
                 ContextPlan::collect(diff, group, &|side, row| {
-                    if !accepts(side, row) { return None; }
-                    syntax[usize::from(side == SourceSide::New)]?.hunk_context(row)
+                    let source = syntax[usize::from(side == SourceSide::New)];
+                    let Some(source) = source.filter(|_| accepts(side, row)) else {
+                        return (None, 0..0);
+                    };
+                    (source.hunk_context(row), source.forward_context(row).unwrap_or_default())
                 })
             };
             if let Some(selected) = &mut selected {
@@ -1248,4 +1255,3 @@ fn line_range(content: &[u8], start: usize) -> (Range<usize>, usize) {
     }
     (start..text_end, end)
 }
-

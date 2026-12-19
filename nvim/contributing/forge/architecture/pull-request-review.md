@@ -18,7 +18,7 @@ The host checks the pull request identity and current state before applying a tr
 
 ## Review documents
 
-Overview opens when the header and description are ready. Files, checks, conversation and commits load independently so one failed section leaves the others readable. Picker previews use separate temporary documents to protect unsaved work.
+Overview opens when the header and description are ready. Files, checks, conversation and commits load independently so one failed section leaves the others readable. Picker previews own separate read-only documents until selection. On confirmation, Overview takes over the selected buffer and host document together. An existing editor takes precedence to preserve unsaved work. Moving away or closing the picker releases any preview it still owns.
 
 Overview shares [issue field editing](github-and-review.md#issue-details-and-metadata) and adds reviewers and a target branch. Entering Review protects remote metadata while the local summary remains editable. The applied presentation controls the editor mode, so a failed transition leaves the visible document and controls consistent.
 

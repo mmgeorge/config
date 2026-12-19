@@ -641,6 +641,7 @@ local function render()
       and (opening_epoch == nil or state.runtime_epoch == opening_epoch)
   end
   state.presentation = require("forge.views.harness.presentation").open({
+    workspace = state.session.workspace,
     show_exchange_timestamps = state.show_exchange_timestamps,
     show_sticky_prompt = state.show_sticky_prompt,
     startup_trace = state.startup_trace,
@@ -1532,7 +1533,7 @@ function M.reopen_question(synchronized)
 end
 
 ---@param text string
-begin_request = function(text, from_composer, attachments, captured_prompt, queue_entry, delivery_text)
+begin_request = function(text, from_composer, attachments, captured_prompt, queue_entry, delivery_text, completed)
   local state = harness_state()
   local context
   if from_composer then
@@ -1540,7 +1541,10 @@ begin_request = function(text, from_composer, attachments, captured_prompt, queu
     if captured_prompt then context = captured_prompt.context
     elseif state.presentation then context, failure = state.presentation.capture_prompt()
     else failure = "Harness composer is not ready" end
-    if not context then notifications.error(failure, "ForgeHarness") return end
+    if not context then
+      if completed then completed(failure) else notifications.error(failure, "ForgeHarness") end
+      return
+    end
   end
   recap.clear(state)
   if from_composer then dismiss_composer_completion(state.composer_buf) end
@@ -1549,7 +1553,10 @@ begin_request = function(text, from_composer, attachments, captured_prompt, queu
     source = captured_prompt and captured_prompt.source,
     changedtick = captured_prompt and captured_prompt.changedtick,
     queue_entry = queue_entry,
-  }, function() M.refresh_winbar() end)
+  }, function(_, failure)
+    if completed then completed(failure) end
+    M.refresh_winbar()
+  end)
 end
 
 ---@class ForgeReservedStop
@@ -1758,7 +1765,12 @@ function M.open_timeline_entry()
     elseif action.kind == "url" then
       require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url, action.column)
     elseif action.kind == "suggestion" then
-      require("forge.shared.suggestion").confirm_apply(state.session.workspace, action.edit)
+      local presentation = state.presentation
+      require("forge.shared.suggestion").confirm_apply(state.session.workspace, action.edit, {
+        refresh = function(applied)
+          presentation.refresh_suggestion(action.edit.path, applied and captured.target or nil)
+        end,
+      })
     elseif action.kind == "declaration" then
       rpc.session.plan_declaration_get(state.session.id, action, function(snapshot, failure)
         if failure then notifications.error(failure, "Plan declaration") return end
@@ -2909,6 +2921,17 @@ local function dispatch_slash_command(state, parsed)
     M.fork_session(parsed.argument, { restore_draft = take_session_command(state) })
     return
   end
+  if parsed.name == "/worktree" then
+    if state.selected_agent_run_id then
+      notifications.warn("Run /worktree in the main conversation.", "ForgeHarness")
+      return
+    end
+    local draft = attachment.capture(state.composer_buf)
+    draft.placement = attachment.placement_for_text(draft, parsed.argument)
+    draft.text = parsed.argument
+    require("forge.views.harness.worktree").start(state, draft, take_session_command)
+    return
+  end
   if parsed.name == "/btw" then
     local draft = attachment.capture(state.composer_buf)
     draft.text = parsed.argument
@@ -3152,8 +3175,9 @@ function M.submit() submit_composer("submit") end
 ---Send an opening message to the new session without interpreting composer commands.
 ---@param state ForgeHarnessPresentationState
 ---@param prompt string|ForgePromptDraft
+---@param completed? fun(failure?:string)
 ---@return boolean transferred Whether the new composer took ownership of the prompt.
-function M.submit_initial_prompt(state, prompt)
+function M.submit_initial_prompt(state, prompt, completed)
   local composer = state.composer_buf
   if not (composer and vim.api.nvim_buf_is_valid(composer)) then return false end
   local draft = attachment.capture(composer)
@@ -3164,10 +3188,13 @@ function M.submit_initial_prompt(state, prompt)
   if type(prompt) == "string" then prompt = { text = prompt, attachments = {} } end
   set_composer_text(composer, prompt.text, prompt.attachments, prompt.placement)
   M.with_state(state, function()
-    if not admit_composer_input(state) or not admit_execution(state) then return end
+    if not admit_composer_input(state) or not admit_execution(state) then
+      if completed then completed("The resumed session cannot accept a prompt") end
+      return
+    end
     leave_composer_insert(state)
     prompt_history.record(prompt.text)
-    begin_request(prompt.text, true)
+    begin_request(prompt.text, true, nil, nil, nil, nil, completed)
   end)
   return true
 end

@@ -115,7 +115,17 @@ local M = {}
 ---| 'open'
 ---| 'all'
 
+---@class ForgeIssueSearch
+---@field query string
+---@field filters GithubIssueRules
+---@field offset integer
+---@field hostname string
+---@field pinned string[]
+---@field archived string[]
+---@field show_archived boolean
+
 ---@alias ForgeGithubIssueOperation
+---| { operation: 'search', search: ForgeIssueSearch }
 ---| { operation: 'upsert_page', scope: ForgeGithubSyncScope, page: ForgeGithubPageInput }
 ---| { operation: 'state' }
 ---| { operation: 'delete_cache' }
@@ -167,6 +177,7 @@ local M = {}
 ---@field details ForgeGithubDetailOutput[]
 
 ---@alias ForgeGithubIssueResult
+---| { issues: ForgeGithubIssueRecord[], more: boolean, revision: integer }
 ---| ForgeGithubSnapshotRecovery
 ---| ForgeGithubUpsertOutput
 ---| ForgeGithubRepoSyncState
@@ -462,7 +473,7 @@ local M = {}
 ---| { operation: 'project_change', repository: ForgeGithubRepositoryId, change: ForgeGithubProjectChange }
 ---| { operation: 'choices', repository: ForgeGithubRepositoryId, field: 'assignees'|'reviewers'|'labels'|'milestone'|'base' }
 ---| { operation: 'open', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer }
----| { operation: 'preview', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer, updated_at?: string, width: ForgeGithubWidthProfile }
+---| { operation: 'preview', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer, summary?: ForgeGithubIssueDetail, width: ForgeGithubWidthProfile }
 ---| { operation: 'snapshot', document: string }
 ---| { operation: 'save', document: string, region?: string, capture?: ForgeGithubRegionEdit[] }
 ---| { operation: 'reply', document: string, comment_id?: integer, body: string, operation_id: string }
@@ -483,6 +494,7 @@ local M = {}
 ---@field conflict boolean
 
 ---@class ForgeGithubIssueOpen
+---@field refresh_on_open boolean
 ---@field fresh_required boolean
 ---@field snapshot ForgeGithubBufferSnapshot
 ---@field fields ForgeGithubIssueFieldState[]

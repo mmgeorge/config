@@ -307,7 +307,7 @@ function M.delete_repo(repo, callback)
   end
   local accepted, failure = pcall(function()
     require("forge.client").request({ method = "github.issue.list", params = {
-      database = vim.fs.joinpath(repository_path, "issues", "issues.redb"),
+      database = vim.fs.joinpath(repository_path, "issues", "issues.sqlite"),
       repo = normalized,
       request = { operation = "delete_cache" },
     } }, finish)

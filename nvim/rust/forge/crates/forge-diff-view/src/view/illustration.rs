@@ -1,296 +1,258 @@
-//! Display literal patch rows with the same captures and replacement matching as DiffView.
+//! Place shared diff rows in Markdown without inventing context or repository actions.
+use std::collections::{BTreeMap, BTreeSet};
 
-use std::collections::HashMap;
-use std::ops::Range;
-
-use forge_buffer::ContractError;
-use forge_buffer::block::{BlockMetadata, Decoration, Gutter, TextPosition, TextRange};
-use forge_buffer::text::BufferText;
-use forge_diff::{IntralineResult, engine::DiffEngine};
+use forge_buffer::{
+    ContractError,
+    block::{BlockMetadata, Decoration, Gutter, TextPosition, TextRange},
+    text::BufferText,
+};
+use forge_diff::{
+    ChunkLimits, DisplayState, RowKind,
+    comparison::{DiffOptions, Input},
+    engine::DiffEngine,
+    source::{Document, DocumentPair, PairId},
+};
 use forge_markdown::markdown::{MarkdownCode, MarkdownCodeRow, RenderedMarkdown};
-use forge_syntax::syntax::SyntaxLanguage;
+use forge_syntax::{syntax::SyntaxLanguage, workers::WorkBudget};
 
-use crate::presentation::{RowChange, summary_columns};
+use crate::{
+    cursor::DisplayCursor,
+    presentation::{RowChange, summary_columns},
+    projection::{RowSyntax, append_display_row},
+};
 
-/// Style populated diff examples while preserving their body rows and source mappings.
-/// Leave empty fences for the repository link resolver.
-pub fn project(rendered: &mut RenderedMarkdown) -> Result<(), ContractError> {
-    let mut headers = HashMap::new();
-    let mut syntax = Vec::new();
-    for code in &rendered.code {
-        let Some(first) = code.row.first() else {
-            continue;
-        };
-        let title = if code.language == "diff" {
-            "Illustrative diff".to_owned()
-        } else if let Some(language) = code
-            .language
-            .strip_prefix("diff:")
-            .filter(|name| !name.is_empty())
-        {
-            format!("Illustrative diff · {language}")
-        } else {
-            continue;
-        };
-        if let Some(row) = first.position.row.checked_sub(1) {
-            headers.insert(row, title);
+#[derive(Default)]
+struct Placement {
+    hidden: BTreeSet<usize>,
+    modified: BTreeMap<usize, usize>,
+}
+
+impl Placement {
+    fn finish(self, rendered: &mut RenderedMarkdown) -> Result<(), ContractError> {
+        if self.hidden.is_empty() && self.modified.is_empty() {
+            return Ok(());
         }
-        decorate_rows(&mut rendered.block.metadata, &mut syntax, code);
+        let mut offset = Vec::with_capacity(rendered.block.text.row_count() + 1);
+        let mut rows = Vec::new();
+        for (index, text) in rendered.block.text.rows().enumerate() {
+            offset.push(rows.len());
+            if self.hidden.contains(&index) {
+                continue;
+            }
+            let mut text = text.to_owned();
+            if let Some(&column) = self.modified.get(&index) {
+                text.replace_range(column..column + 1, "~");
+            }
+            rows.push(text);
+        }
+        offset.push(rows.len());
+        let text = BufferText::from_rows(rows)?;
+        forge_markdown::suggestion::remap_rows(
+            rendered,
+            text,
+            |row| self.hidden.contains(&row),
+            |row| offset.get(row).copied().unwrap_or(row.saturating_sub(self.hidden.len())),
+        );
+        Ok(())
     }
-    if headers.is_empty() {
-        return Ok(());
+}
+
+/// Project populated fences, leaving empty repository links for the resolver.
+pub fn project(rendered: &mut RenderedMarkdown) -> Result<(), ContractError> {
+    let mut placement = Placement::default();
+    let mut syntax = Vec::new();
+    for code in &mut rendered.code {
+        if code.language == "diff" || code.language.starts_with("diff:") {
+            project_body(&mut rendered.block.metadata, code, &mut syntax, &mut placement)?;
+        }
     }
     rendered.code.extend(syntax);
-
-    // Use the info span to retain Markdown container prefixes such as a quote bar.
-    let block = &mut rendered.block;
-    let mut replacements = HashMap::new();
-    for span in &block.metadata.decoration {
-        let start = span.range.start;
-        if span.capture == "RenderMarkdownCodeInfo"
-            && let Some(title) = headers.get(&start.row)
-        {
-            let prefix = block
-                .text
-                .row(start.row)
-                .and_then(|line| line.get(..start.column))
-                .ok_or(ContractError("invalid diff fence header"))?;
-            replacements.insert(start.row, format!("{prefix}{title}"));
-        }
-    }
-    block.text = BufferText::from_rows(
-        block
-            .text
-            .rows()
-            .enumerate()
-            .map(|(row, text)| replacements.get(&row).map_or(text, String::as_str)),
-    )?;
-    block.metadata.decoration.retain_mut(|span| {
-        if let Some(header) = replacements.get(&span.range.start.row) {
-            if span.capture.starts_with("ForgeMarkdownCodeIcon:") {
-                return false;
-            }
-            if matches!(
-                span.capture.as_str(),
-                "RenderMarkdownCodeInfo" | "RenderMarkdownCodeBorder"
-            ) {
-                span.range.end.column = header.len();
-            }
-        }
-        true
-    });
-    for segment in &mut block.metadata.markdown_segment {
-        if let Some(header) = replacements.get(&segment.display.start.row) {
-            segment.display.end.column = header.len();
-        }
-    }
-    Ok(())
+    placement.finish(rendered)
 }
 
-/// Decorate an already placed patch body without changing its heading or introducing actions.
-/// Use `diff:language` to submit unsigned source fragments to the Markdown syntax worker.
-pub fn decorate(rendered: &mut RenderedMarkdown, code: &MarkdownCode) -> Result<(), ContractError> {
-    for row in &code.row {
-        let placed = rendered
-            .block
-            .text
-            .row(row.position.row)
-            .and_then(|text| text.get(row.position.column..));
-        if !placed.is_some_and(|text| text.starts_with(&row.text)) {
-            return Err(ContractError(
-                "diff row does not match its displayed source",
-            ));
-        }
-    }
-    decorate_rows(&mut rendered.block.metadata, &mut rendered.code, code);
-    Ok(())
+/// Project a newly resolved link without processing earlier fences twice.
+pub fn embed(rendered: &mut RenderedMarkdown, mut code: MarkdownCode) -> Result<(), ContractError> {
+    let mut placement = Placement::default();
+    project_body(&mut rendered.block.metadata, &mut code, &mut rendered.code, &mut placement)?;
+    rendered.code.push(code);
+    placement.finish(rendered)
 }
 
-/// Accumulate one adjacent replacement run, then emphasize matching lines on each side.
-fn decorate_rows(
+fn project_body(
     metadata: &mut BlockMetadata,
+    code: &mut MarkdownCode,
     syntax: &mut Vec<MarkdownCode>,
-    code: &MarkdownCode,
-) {
-    number_hunks(metadata, code);
-    let language = SyntaxLanguage::from_name(
-        code.language
-            .strip_prefix("diff:")
-            .unwrap_or(&code.language),
-    );
-    let mut removed = Vec::new();
-    let mut added = Vec::new();
-    let mut before = Vec::new();
-    let mut after = Vec::new();
+    placement: &mut Placement,
+) -> Result<(), ContractError> {
+    let language = code.language.strip_prefix("diff:").and_then(SyntaxLanguage::from_name);
+    let mut sides = [Vec::new(), Vec::new()];
     let mut in_hunk = false;
-    for row in &code.row {
-        // A space in column zero inside a unified hunk marks unchanged source.
-        let text = if in_hunk {
-            row.text.as_str()
-        } else {
-            row.text.trim_start()
-        };
-        let heading = text.starts_with("@@ ")
+    let mut start = 0;
+    let mut numbers = vec![[None, None]; code.row.len()];
+    for index in 0..=code.row.len() {
+        let line = code.row.get(index).map_or("", |row| row.text.as_str());
+        let text = if in_hunk { line } else { line.trim_start() };
+        let header = text.starts_with("@@ ")
             || (!in_hunk && (text.starts_with("--- ") || text.starts_with("+++ ")));
-        if heading || !text.starts_with(['-', '+']) {
-            emphasize(metadata, &removed, &added);
-            removed.clear();
-            added.clear();
-            if heading {
-                in_hunk = text.starts_with("@@ ");
-                mark(
-                    &mut metadata.decoration,
-                    row.position,
-                    0..row.text.len(),
-                    "ForgeHunkBoundary",
-                    100,
-                );
-            } else if language.is_some() && text != "\\ No newline at end of file" {
-                let mut context = row.clone();
-                if in_hunk && context.text.starts_with(' ') {
-                    context.position.column += 1;
-                    context.text.remove(0);
-                }
-                before.push(context.clone());
-                after.push(context);
-            }
+        if !header && text.starts_with(['-', '+']) {
             continue;
         }
-        let change = if text.starts_with('-') {
-            RowChange::Removed
-        } else {
-            RowChange::Added
-        };
-        let sign = row.text.len() - text.len();
-        let (_, background, foreground, _) = change.style();
-        mark(
-            &mut metadata.decoration,
-            row.position,
-            0..row.text.len(),
-            background,
-            91,
-        );
-        mark(
-            &mut metadata.visible_decoration,
-            row.position,
-            sign..sign + 1,
-            foreground,
-            110,
-        );
-        let position = TextPosition {
-            row: row.position.row,
-            column: row.position.column + sign + 1,
-        };
-        let source = &text[1..];
-        let (run, side) = if change == RowChange::Removed {
-            (&mut removed, &mut before)
-        } else {
-            (&mut added, &mut after)
-        };
-        run.push((position, source));
-        if language.is_some() {
-            side.push(MarkdownCodeRow {
-                position,
-                text: source.to_owned(),
-            });
+        if start < index {
+            project_run(
+                metadata, &mut code.row[start..index], &mut numbers[start..index],
+                language, placement, &mut sides,
+            )?;
+        }
+        start = index + 1;
+        let Some(row) = code.row.get(index) else { break };
+        if header {
+            in_hunk = row.text.starts_with("@@ ");
+            if in_hunk {
+                let body = &code.row[index..];
+                let patch = body.iter().take(1).chain(body.iter().skip(1)
+                    .take_while(|line| !line.text.starts_with("@@ ")))
+                    .map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+                if let Ok(hunk) = forge_diff::patch::PatchHunk::parse_at_header(&patch) {
+                    let mut at = index + 1;
+                    for line in hunk.row {
+                        numbers[at] = [line.old_line(), line.new_line()].map(|n| n.map(|n| n + 1));
+                        at += 1 + usize::from(line.no_newline);
+                    }
+                }
+            }
+            mark(&mut metadata.decoration, row.position, row.text.len(), "ForgeHunkBoundary", 100);
+        } else if row.text != "\\ No newline at end of file" {
+            let mut context = row.clone();
+            if in_hunk && context.text.starts_with(' ') {
+                context.position.column += 1;
+                context.text.remove(0);
+            }
+            for side in &mut sides {
+                side.push(context.clone());
+            }
         }
     }
-    emphasize(metadata, &removed, &added);
+    for (row, lines) in code.row.iter().zip(numbers) {
+        if lines == [None, None] || placement.hidden.contains(&row.position.row) {
+            continue;
+        }
+        let change = match row.text.as_bytes().first() {
+            Some(b'~') => RowChange::Modified,
+            Some(b'-') => RowChange::Removed,
+            Some(b'+') => RowChange::Added,
+            _ => RowChange::Context,
+        };
+        metadata.gutter.push(Gutter {
+            position: row.position,
+            placement: Default::default(),
+            chunk: summary_columns(change, lines, 3),
+            priority: 100,
+        });
+    }
     if let Some(language) = language {
-        for row in [before, after] {
+        for row in sides {
             if !row.is_empty() {
-                syntax.push(MarkdownCode {
-                    language: language.name().into(),
-                    row,
-                });
+                syntax.push(MarkdownCode { language: language.name().into(), row });
             }
         }
     }
+    Ok(())
 }
 
-/// A verified hunk supplies coordinates. Informal snippets have no line numbers.
-fn number_hunks(metadata: &mut BlockMetadata, code: &MarkdownCode) {
-    let mut headers = code
-        .row
-        .iter()
-        .enumerate()
-        .filter_map(|(index, row)| row.text.starts_with("@@ ").then_some(index))
-        .peekable();
-    while let Some(start) = headers.next() {
-        let end = headers.peek().copied().unwrap_or(code.row.len());
-        let text = code.row[start..end]
-            .iter()
-            .map(|row| row.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let Ok(hunk) = forge_diff::patch::PatchHunk::parse_at_header(&text) else {
-            continue;
-        };
-        let width = hunk.old_lines.end.max(hunk.new_lines.end).to_string().len();
-        let mut index = start + 1;
-        for line in hunk.row {
-            let numbers =
-                [line.old_line(), line.new_line()].map(|line| line.map(|value| value + 1));
-            metadata.gutter.push(Gutter {
-                position: code.row[index].position,
-                placement: Default::default(),
-                chunk: summary_columns(line.kind().into(), numbers, width),
-                priority: 100,
-            });
-            index += 1 + usize::from(line.no_newline);
-        }
-    }
-}
-
-/// Offset each side's UTF-8 ranges by the actual sign position in the rendered document.
-fn emphasize(
+fn project_run(
     metadata: &mut BlockMetadata,
-    removed: &[(TextPosition, &str)],
-    added: &[(TextPosition, &str)],
-) {
-    if removed.is_empty() || added.is_empty() {
-        return;
-    }
-    let left: Vec<_> = removed.iter().map(|(_, text)| *text).collect();
-    let right: Vec<_> = added.iter().map(|(_, text)| *text).collect();
-    let comparison = DiffEngine::fragment_emphasis(&left, &right);
-    if let IntralineResult::Emphasis { old, new } = comparison {
-        for (rows, ranges, change) in [
-            (removed, old, RowChange::Removed),
-            (added, new, RowChange::Added),
-        ] {
-            for ((position, _), spans) in rows.iter().zip(ranges) {
-                for span in spans {
-                    mark(
-                        &mut metadata.visible_decoration,
-                        *position,
-                        span,
-                        change.style().3,
-                        200,
-                    );
-                }
-            }
+    rows: &mut [MarkdownCodeRow],
+    numbers: &mut [[Option<usize>; 2]],
+    language: Option<SyntaxLanguage>,
+    placement: &mut Placement,
+    sides: &mut [Vec<MarkdownCodeRow>; 2],
+) -> Result<(), ContractError> {
+    let mut source = [String::new(), String::new()];
+    let mut indices = [Vec::new(), Vec::new()];
+    for (index, row) in rows.iter().enumerate() {
+        let signed = row.text.trim_start();
+        let side = usize::from(signed.starts_with('+'));
+        indices[side].push(index);
+        let text = &signed[1..];
+        source[side].push_str(text);
+        source[side].push('\n');
+        if language.is_some() {
+            let mut position = row.position;
+            position.column += row.text.len() - text.len();
+            sides[side].push(MarkdownCodeRow { position, text: text.to_owned() });
         }
     }
+    let budget = WorkBudget::new(source[0].len() + source[1].len(), None);
+    let [old, new] = source.map(|text| Document::from_text(text, language)
+        .map_err(|_| ContractError("invalid Markdown diff fragment")));
+    let (old, new) = (old?, new?);
+    let input = Input::Documents(DocumentPair::Both(&old, &new), DiffOptions::default());
+    let analysis = DiffEngine::analyze_inline(input, &budget)
+        .map_err(|_| ContractError("Markdown diff analysis failed"))?
+        .handle(PairId(0)).ok_or(ContractError("missing Markdown diff analysis"))?;
+    let mut cursor = DisplayCursor::new(analysis, 0);
+    cursor.enable_inline_replacements();
+    loop {
+        let chunk = cursor.next_rows(ChunkLimits::MAX);
+        for display in chunk.rows {
+            let index = match display.kind() {
+                RowKind::Added => indices[1][display.new_coordinate().unwrap().line],
+                RowKind::Removed => indices[0][display.old_coordinate().unwrap().line],
+                RowKind::Context => continue,
+            };
+            let row = &rows[index];
+            let sign = row.text.len() - row.text.trim_start().len();
+            let mut position = row.position;
+            position.column += sign;
+            let change = if let Some(old) = display.old_coordinate()
+                && display.new_coordinate().is_some()
+            {
+                let removed = indices[0][old.line];
+                placement.hidden.insert(rows[removed].position.row);
+                placement.modified.insert(position.row, position.column);
+                numbers[index][0] = numbers[removed][0];
+                rows[index].text.replace_range(sign..sign + 1, "~");
+                RowChange::Modified
+            } else {
+                display.kind().into()
+            };
+            let group = cursor.group(display.group_index).ok_or(ContractError("missing fragment group"))?;
+            let gutters = metadata.gutter.len();
+            let spans = metadata.visible_decoration.len();
+            let backgrounds = metadata.decoration.len();
+            append_display_row(metadata, position.row, &display, group, RowSyntax {
+                old: None, new: None, hide_delimiter_changes: false,
+            }, None, 0)?;
+            // The literal sign occupies one byte. Only verified hunk headers supply numbers.
+            metadata.gutter.remove(gutters);
+            // Fold previews retain only decorations wholly inside one physical row.
+            for background in &mut metadata.decoration[backgrounds..] {
+                background.range.start = rows[index].position;
+                background.range.end = rows[index].position;
+                background.range.end.column += rows[index].text.len();
+                background.priority = 91;
+            }
+            for gutter in &mut metadata.gutter[gutters..] {
+                gutter.position.column += position.column + 1;
+            }
+            for span in &mut metadata.visible_decoration[spans..] {
+                span.range.start.column += position.column + 1;
+                span.range.end.column += position.column + 1;
+            }
+            mark(&mut metadata.visible_decoration, position, 1, change.style().2, 110);
+        }
+        if chunk.state == DisplayState::Complete {
+            break;
+        }
+    }
+    Ok(())
 }
 
-/// Place a code-relative byte range after the Markdown container prefix.
-fn mark(
-    output: &mut Vec<Decoration>,
-    position: TextPosition,
-    span: Range<usize>,
-    capture: &str,
-    priority: u16,
-) {
-    let point = |offset| TextPosition {
-        row: position.row,
-        column: position.column + offset,
-    };
+fn mark(output: &mut Vec<Decoration>, start: TextPosition, len: usize, capture: &str, priority: u16) {
+    let mut end = start;
+    end.column += len;
     output.push(Decoration {
-        range: TextRange {
-            start: point(span.start),
-            end: point(span.end),
-        },
+        range: TextRange { start, end },
         capture: capture.into(),
         priority,
     });

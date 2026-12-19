@@ -18,23 +18,36 @@
 # them for future reference.
 use dependencies.nu [install-required 'update dev']
 
-zoxide init nushell | save -f ~/.zoxide.nu
+def cache-completion [target: path, program: string, ...args: string] {
+  let executable = which $program | where type == external | get -o 0.path
+  if $executable == null {
+    if $program == 'bob' {
+      if ($target | path exists) { rm --force $target }
+    } else {
+      print --stderr $"Cannot find ($program) to generate ($target)"
+    }
+    return
+  }
+  let binary = $executable | path expand
+  if ($target | path exists) {
+    let cached = ls -D $target | first
+    if $cached.size > 0b and $cached.modified >= (ls -D $binary | get 0.modified) { return }
+  }
+  let generated = run-external $executable ...$args | complete
+  if $generated.exit_code != 0 or ($generated.stdout | is-empty) {
+    print --stderr $"($program) completions unavailable: ($generated.stderr | str trim)"
+    return
+  }
+  # Other shells can source the previous version during regeneration.
+  let temporary = $"($target).(random uuid).tmp"
+  $generated.stdout | save $temporary
+  mv --force $temporary $target
+}
 
 $env.CARAPACE_BRIDGES = 'zsh,fish,bash,inshellisense' # optional
 mkdir $"($nu.cache-dir)"
-carapace _carapace nushell | save --force $"($nu.cache-dir)/carapace.nu"
-
 mkdir ($nu.config-path | path dirname | path join 'completions')
-uv generate-shell-completion nushell | save --force ($nu.config-path | path dirname | path join 'completions/uv-completions.nu')
-
-let bob_completions = ($nu.cache-dir | path join 'bob-completions.nu')
-if (which bob | is-not-empty) {
-  let generated = (^bob complete nushell | complete)
-  if $generated.exit_code == 0 {
-    $generated.stdout | save --force $bob_completions
-  } else {
-    print --stderr $"Bob completions unavailable: ($generated.stderr | str trim)"
-  }
-} else if ($bob_completions | path exists) {
-  rm $bob_completions
-}
+cache-completion ($nu.home-dir | path join '.zoxide.nu') zoxide init nushell
+cache-completion ($nu.cache-dir | path join 'carapace.nu') carapace _carapace nushell
+cache-completion ($nu.config-path | path dirname | path join 'completions/uv-completions.nu') uv generate-shell-completion nushell
+cache-completion ($nu.cache-dir | path join 'bob-completions.nu') bob complete nushell

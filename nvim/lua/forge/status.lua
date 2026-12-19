@@ -1191,9 +1191,9 @@ function M.action(state, action, visual)
       return
     end
     local comments = require("forge.draft_comments")
-    local edit = comments.suggestion_at_cursor(window)
+    local edit, refresh = comments.suggestion_at_cursor(window)
     if edit then
-      require("forge.shared.suggestion").confirm_apply(status_workspace(state), edit, { save = true })
+      require("forge.shared.suggestion").confirm_apply(status_workspace(state), edit, { save = true, refresh = refresh })
       return
     end
     local destination = comments.link_at_cursor(window)

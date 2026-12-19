@@ -913,6 +913,7 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
     for (sequence, section, action, expected_pointer, expected_text) in [
         (1, StatusSection::Staged, "unstage", &old, b"old\n"),
         (2, StatusSection::Unstaged, "stage", &new, b"new\n"),
+        (3, StatusSection::Staged, "discard", &old, b"old\n"),
     ] {
         let _ = file(&snapshot, asset, Some(section));
         let _ = file(&snapshot, "sample.txt", Some(section));
@@ -943,7 +944,12 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
             expected_pointer.as_bytes()
         );
         assert_eq!(git(root, &["show", ":sample.txt"]), expected_text);
-        assert_eq!(std::fs::read(root.join(asset)).unwrap(), new.as_bytes());
+        let worktree = if action == "discard" {
+            git(root, &["cat-file", "--filters", "HEAD:asset.ts"])
+        } else {
+            new.as_bytes().to_vec()
+        };
+        assert_eq!(std::fs::read(root.join(asset)).unwrap(), worktree);
         snapshot = service.snapshot(&id).await.unwrap();
     }
 }
@@ -1182,12 +1188,6 @@ async fn hydrated_lfs_displays_payload_diff_without_line_writes() {
             target: vec![hunk.location.clone()],
         };
         assert!(service.act(hunk, Some(selection)).await.is_err());
-        let error = service
-            .act(input(&snapshot, "sample.spec.ts", 4, "discard"), None)
-            .await
-            .err()
-            .expect("discard must still reject LFS files");
-        assert!(error.to_string().contains("LFS"), "{error:#}");
         assert_eq!(
             std::fs::read_to_string(root.join("sample.spec.ts")).unwrap(),
             content
@@ -2202,6 +2202,40 @@ async fn branch_review_marks_unstaged_lfs_payload_without_staging_it() {
     fs::write(root.join("tile.bin"), b"\0another payload").unwrap();
     service.refresh(&reopened.document).await.unwrap();
     file(&service.snapshot(&reopened.document).await.unwrap(), "tile.bin", Some(StatusSection::Unstaged));
+}
+
+#[tokio::test]
+async fn branch_diff_excludes_changes_only_on_the_base_branch() {
+    use forge_git::{
+        revision::comparison::ComparisonRequest,
+        test_support::{create_branch, reset_index_to_head, set_head_branch},
+    };
+    let (directory, service, _, _) = fixture().await;
+    let root = directory.path();
+    create_branch(root, "topic");
+    fs::write(root.join("upstream.txt"), "upstream\n").unwrap();
+    let upstream = stage_and_commit(root, &["upstream.txt"], "upstream only");
+    set_head_branch(root, "topic");
+    reset_index_to_head(root);
+    stage_and_commit(root, &["sample.txt"], "topic only");
+    let request = ComparisonRequest {
+        reference: upstream.to_string(),
+        head: None,
+        worktree: true,
+        path: None,
+    };
+    let snapshot = service
+        .open_comparison(DocumentId("diverged".into()), root.to_owned(), request, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.file.len(), 1);
+    assert_eq!(snapshot.file[0].path, "sample.txt");
+    let restored = service
+        .restore_branch_index(input(&snapshot, "sample.txt", 1, "restore_branch_index"), None)
+        .await
+        .unwrap();
+    assert!(restored.file.is_empty());
+    assert_eq!(fs::read(root.join("sample.txt")).unwrap(), b"old\n");
 }
 
 #[tokio::test]

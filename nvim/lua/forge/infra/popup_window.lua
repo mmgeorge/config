@@ -20,6 +20,7 @@ local view_group = vim.api.nvim_create_augroup("ForgePopupView", { clear = false
 ---@field height integer
 ---@field title? string|table
 ---@field title_pos? "left"|"center"|"right"
+---@field footer? string[][]
 ---@field filetype? string
 ---@field focusable? boolean
 ---@field enter? boolean
@@ -151,6 +152,7 @@ function M.open(options)
     height = options.height,
     style = "minimal",
     border = options.border or "rounded",
+    footer = options.footer,
     focusable = options.focusable ~= false,
     zindex = options.zindex or 80,
   }

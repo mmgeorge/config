@@ -16,6 +16,7 @@ local M = {}
 
 ---@class GithubPickerPreview
 ---@field select fun(item:GithubSubject?, height:integer)
+---@field confirm fun(item:GithubSubject, close:fun()):boolean
 ---@field close fun()
 
 local function message_buffer(text)
@@ -60,6 +61,52 @@ function M.new(origin, windows, cwd)
     if pending ~= displayed then release(pending) end
     release(displayed)
     displayed, window = nil, nil
+  end
+
+  function preview.confirm(item, close)
+    local target = selected
+    if item.kind == "issue" then
+      if not target or target.item ~= item then return false end
+      if target.opening then return true end
+      target.opening = true
+      require("github.issue_document").open({
+        repository = require("github.subject").repository(item), number = item.number, cwd = cwd, window = origin,
+        is_current = function() return target == selected and target.active end,
+        before_mount = close,
+        on_error = function(message)
+          target.opening = false
+          if target == selected then target.notice(message) end
+        end,
+      })
+      return true
+    end
+    if not target or target.item ~= item or target.failed then return false end
+    local function promote()
+      if target ~= selected or target ~= displayed or not target.active then return end
+      if target.generation ~= require("forge.client").host_get_generation() then
+        close()
+        require("github.subject").open(item, cwd, false)
+        return
+      end
+      require("forge.review_document").open({
+        directory = cwd, repository = target.repository, number = item.number, overview = true, window = origin,
+        take_preview = function(cached)
+          if not cached then
+            selected, displayed = nil, nil
+            input.close(target.view)
+            target.view, target.preview_sidebar, target.close, target.confirm = nil, nil, nil, nil
+          end
+          close()
+          if not cached then return target end
+        end,
+      })
+    end
+    if target == displayed and target.view and not target.replica.update_pending then
+      promote()
+    else
+      target.confirm = promote
+    end
+    return true
   end
 
   function preview.select(item, height)
@@ -121,6 +168,7 @@ function M.new(origin, windows, cwd)
     end
     local function fail(message)
       if not current() then return end
+      request.failed, request.confirm = true, nil
       if request.close then request.close() end
       if displayed == request then
         vim.notify(message, vim.log.levels.ERROR, { title = "GitHub preview" })
@@ -150,7 +198,7 @@ function M.new(origin, windows, cwd)
         request.fields = delivery.field
         require("forge.review_document").present(request, delivery)
       end
-      if not request.projects then field_editor.load_projects(request) end
+      if item.kind == "pr" and not request.projects then field_editor.load_projects(request) end
       sidebar.refresh(request)
       vim.bo[replica.buffer].modifiable = false
       vim.bo[replica.buffer].readonly = true
@@ -174,6 +222,7 @@ function M.new(origin, windows, cwd)
         request.replica = buffer.open(request.document, {
           filetype = item.kind == "issue" and "ForgeGithubIssuePreview" or "forge",
           notice = request.notice,
+          editable = item.kind == "pr" and { notice = request.notice } or nil,
         })
       end
       apply(delivery, function(result)
@@ -181,6 +230,7 @@ function M.new(origin, windows, cwd)
         if result.kind ~= "Applied" then fail(result.diagnostic or result.reason or result.kind) return end
         mount(delivery)
         if ready and current() then ready() end
+        if request.confirm and current() then request.confirm() end
       end)
     end
 
@@ -196,6 +246,10 @@ function M.new(origin, windows, cwd)
         require("github.issue_document").picker_preview(request, width, publish)
       end
     end
+    if item.kind == "issue" then
+      vim.schedule(load)
+      return
+    end
     -- Coalesce repeated movements before opening another remote document.
     if not previous then vim.schedule(load) end
     vim.defer_fn(function()
@@ -210,7 +264,7 @@ end
 
 ---Keep list updates and document previews in the picker’s original tab.
 ---@param cwd string
----@return {host: {control_win:integer, window_list:integer[]}, select:fun(item:GithubSubject?,height:integer), update:fun(spec:fun():ForgePickerSpec), close:fun()}
+---@return {host: {control_win:integer, window_list:integer[]}, select:fun(item:GithubSubject?,height:integer), confirm:fun(item:GithubSubject,close:fun()):boolean, update:fun(spec:fun():ForgePickerSpec), close:fun()}
 function M.attach(cwd)
   local picker = require("forge.views.picker")
   local origin = vim.api.nvim_get_current_win()
@@ -238,6 +292,7 @@ function M.attach(cwd)
   return {
     host = { control_win = origin, window_list = windows },
     select = preview.select,
+    confirm = preview.confirm,
     update = refresh,
     close = function()
       closed = true

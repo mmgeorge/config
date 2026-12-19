@@ -296,6 +296,17 @@ Select `operation = "close"`. The native declaration is in [SourceRequest](../..
 
 Producer: [nvim/lua/forge/source_document.lua:23](../../../../nvim/lua/forge/source_document.lua).
 
+## repository.status.context / StatusContextRequest / worktree_branches
+
+The optional `worktree` object contains the shared `.forge/config.toml`
+creation settings: `branch_prefix` and `default_branch` strings, `copy_paths`
+and `setup` string arrays, and a `symlink_paths` map from checkout names to
+shared directory names. Omitted fields leave editor defaults in effect.
+
+Send `workspace` as for `worktree_list`. The response also includes `tips`
+keyed by full branch reference with `committed_at` and `subject` for each tip.
+The host omits `tips` when there are no branches.
+
 ## repository.status.context / StatusContextRequest / worktree_list
 
 [Status](../../../lua/forge/views/status/worktree.lua) captures the checkout before opening the picker.
@@ -316,7 +327,16 @@ The [Git backend](../../../rust/forge/crates/forge-git/src/worktree.rs) derives 
 | `root` | `PathBuf` | Required |
 | `source` | `PathBuf` | Required |
 | `base` | Object with `reference` and `commit` strings | Required |
+| `mode` | `new`, `local` or `remote` | Defaults to `new` |
 | `branch` | `String` | Required |
+
+## repository.status.context / StatusContextRequest / branch_delete
+
+Send `root`, `source` and `base` as for `worktree_create`. Only local refs
+qualify. Checked-out branches return `confirm` with push status and require
+`worktree_remove` before retrying. The reply is `removed` or `confirm` as for
+`worktree_remove`. Resubmit the same selection with `confirmation` only
+after the user approves deleting the unpublished tip.
 
 ## repository.status.context / StatusContextRequest / worktree_remove
 

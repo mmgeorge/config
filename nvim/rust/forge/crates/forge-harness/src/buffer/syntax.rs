@@ -32,6 +32,7 @@ pub(crate) enum TranscriptSyntax {
 
 #[derive(Default)]
 pub(crate) struct SyntaxAnalysis {
+    pub suggestion: Option<forge_diff_view::view::suggestion::Preview>,
     pub linked_diff: forge_session_view::source_excerpt::LinkedDiffMap,
     pub code: HashMap<MarkdownCodeSource, CodeCaptures>,
     pub block: Vec<BufferBlock>,
@@ -66,6 +67,21 @@ impl TranscriptSyntax {
             }),
             Self::Markdown { source, exchange } => {
                 let mut analysis = analyze_markdown(source, engine, workspace, convert).await?;
+                if let Some(proposal) = &source.suggestion {
+                    use forge_diff_view::view::suggestion::Preview;
+                    let edit = &proposal.edit;
+                    let file = match (source.buffer.as_deref(), workspace) {
+                        (None, Some(root)) if !source.applied => super::suggestion_source(root, &edit.path).await?,
+                        _ => None,
+                    };
+                    analysis.suggestion = Some(if source.applied {
+                        Preview::Applied
+                    } else if let Some(text) = source.buffer.as_deref().or(file.as_deref()) {
+                        Preview::resolve(edit, &proposal.target, text, SyntaxLanguage::for_path(&edit.path), engine, reader.engine).await?
+                    } else {
+                        Preview::Outdated
+                    });
+                }
                 if let Some(exchange) = exchange {
                     analysis.linked_diff = reader
                         .resolve(exchange, &source.block, &source.linked_diff)
@@ -103,6 +119,7 @@ async fn analyze_markdown(
         None => HashMap::new(),
     };
     Ok(SyntaxAnalysis {
+        suggestion: None,
         code,
         block: vec![block],
         excerpt,

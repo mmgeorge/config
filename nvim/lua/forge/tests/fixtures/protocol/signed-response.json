@@ -178,7 +178,7 @@
   {
     "id": "response",
     "text": [
-      "Illustrative diff",
+      "diff",
       "Comparison",
       "",
       "  start",
@@ -196,7 +196,7 @@
             },
             "end": {
               "row": 0,
-              "column": 17
+              "column": 4
             }
           },
           "source": {
@@ -319,7 +319,7 @@
             },
             "end": {
               "row": 0,
-              "column": 17
+              "column": 4
             }
           },
           "capture": "RenderMarkdownCodeInfo",
@@ -333,11 +333,25 @@
             },
             "end": {
               "row": 0,
-              "column": 17
+              "column": 4
             }
           },
           "capture": "RenderMarkdownCodeBorder",
           "priority": 90
+        },
+        {
+          "range": {
+            "start": {
+              "row": 0,
+              "column": 0
+            },
+            "end": {
+              "row": 0,
+              "column": 4
+            }
+          },
+          "capture": "ForgeMarkdownCodeIcon:diff",
+          "priority": 110
         },
         {
           "range": {

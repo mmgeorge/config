@@ -181,6 +181,7 @@ impl SessionProjection for SessionRow {
         Ok(Self {
             id: agent.id.clone(),
             workspace_path: root.workspace_path.clone(),
+            repository_id: root.repository_id.clone(),
             name: agent.task_name.clone(),
             parent: SessionParent::Subagent(spawning_session_id.to_owned()),
             fork: None,
@@ -213,6 +214,7 @@ impl SessionProjection for SessionRow {
         Self {
             id: session.id.clone(),
             workspace_path: session.workspace.clone(),
+            repository_id: None,
             name: session.name.clone(),
             parent,
             fork,

@@ -650,9 +650,12 @@ pub fn signed_rows(rendered: &RenderedMarkdown, width: LayoutWidth<'_>) -> Resul
             if !in_hunk && (text.starts_with("--- ") || text.starts_with("+++ ")) {
                 continue;
             }
-            let Some(sign @ ('+' | '-')) = text.chars().next() else {
+            let Some(sign @ ('+' | '-' | '~')) = text.chars().next() else {
                 continue;
             };
+            if sign == '~' && fence.language == "text" {
+                continue;
+            }
             if first_sign == Some(sign) {
                 continue;
             }

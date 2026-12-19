@@ -22,6 +22,7 @@ local namespace = vim.api.nvim_create_namespace("ForgeInputPicker")
 ---@field apply fun(values: string[])
 ---@field items? ForgeInputChoice[]
 ---@field pending? boolean
+---@field start_in_normal? boolean
 
 ---@class ForgeInputPicker
 ---@field options ForgeInputPickerOptions
@@ -124,7 +125,7 @@ function InputPicker.open(options)
       if vim.api.nvim_win_is_valid(window) then popup.close(window, false) end
     end),
   })
-  search()
+  if not options.start_in_normal then search() end
   return self
 end
 

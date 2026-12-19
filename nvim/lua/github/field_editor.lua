@@ -518,17 +518,10 @@ function M.confirm(document, proceed, proposal)
     local side = document.sidebar
     if not valid() or vim.api.nvim_get_current_buf() ~= replica.buffer
       and not (side and vim.api.nvim_get_current_buf() == side.buffer) then return finish(false) end
-    require("forge.infra.choice_popup").open({
-      relative = "editor",
+    require("forge.infra.confirm").open(changes, function() finish(true) end, function() finish(false) end, {
       title = ("Save %s #%d?"):format(name, document.number),
-      details = changes,
-      options = {
-        { key = "y", label = proposal and "Save " .. proposal.region or "Save all changes", value = true },
-        { key = "n", label = proposal and "Leave unchanged" or "Keep editing", value = false },
-      },
-      cancel_keys = { "q", "<Esc>" },
-      cancel_label = "Cancel",
-      on_choice = finish,
+      yes_label = proposal and "Save " .. proposal.region or "Save all changes",
+      no_label = proposal and "Leave unchanged" or "Keep editing",
     })
   end)
   return true

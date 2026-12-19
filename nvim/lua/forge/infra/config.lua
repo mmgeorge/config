@@ -36,6 +36,7 @@
 ---@field default_branch? string Base branch name or full ref to preselect.
 ---@field branch_prefix? string Initial text for a new worktree branch.
 ---@field copy_paths? string[] Literal relative files and directories to copy before setup.
+---@field symlink_paths? table<string,string> Checkout name to shared directory name.
 ---@field setup? string[] Program and arguments to run in a newly created checkout.
 ---@field layout? ForgeWorktreeTab[] Tabs for new workspaces. The first holds Neovim.
 
@@ -83,6 +84,7 @@
 ---@field pr ForgeKeymap
 ---@field branch_create ForgeKeymap
 ---@field worktree_new ForgeKeymap
+---@field worktree_branch ForgeKeymap
 ---@field worktree_open ForgeKeymap
 ---@field browse ForgeKeymap
 ---@field walkthrough ForgeKeymap
@@ -181,6 +183,12 @@
 ---@field add_after ForgeKeymap
 ---@field delete_entry ForgeKeymap
 ---@field toggle_pin ForgeKeymap
+---@field pull_branch ForgeKeymap
+---@field pr_worktree ForgeKeymap
+---@field issue_actions ForgeKeymap
+---@field preview_pr ForgeKeymap
+---@field edit_prefixes ForgeKeymap
+---@field toggle_prefixes ForgeKeymap
 ---@field toggle_read ForgeKeymap
 ---@field mark_done ForgeKeymap
 ---@field show_done ForgeKeymap
@@ -350,6 +358,7 @@ M.defaults = {
       preview = "<leader>gp",
       refresh = "R",
       recover = "<leader>R",
+      issue_actions = "<leader>o",
       review = "<leader>r",
       help = "?",
       next_field = "]e",
@@ -410,9 +419,10 @@ M.defaults = {
       regenerate_about = "<C-a>",
       push = "opp",
       pull = "opP",
-      pr = "ogp",
+      pr = "opr",
       branch_create = "bc",
       worktree_new = "wn",
+      worktree_branch = "wb",
       worktree_open = "wo",
       browse = "b",
       walkthrough = "ow",
@@ -516,6 +526,12 @@ M.defaults = {
       add_after = "A",
       delete_entry = "J",
       toggle_pin = "p",
+      pull_branch = "P",
+      pr_worktree = "G",
+      issue_actions = "O",
+      preview_pr = "G",
+      edit_prefixes = "<C-f>",
+      toggle_prefixes = "F",
       toggle_read = "<Space>",
       mark_done = "a",
       show_done = "A",
@@ -555,7 +571,8 @@ M.defaults = {
 ---@type ForgeConfig
 M.options = vim.deepcopy(M.defaults)
 
-local function validate_worktree(worktree)
+---@param worktree {repositories:table<string,ForgeWorktreeConfig>}
+function M.validate_worktree(worktree)
   if type(worktree) ~= "table" or type(worktree.repositories) ~= "table" then
     error("worktree.repositories must map repository roots to options")
   end
@@ -568,6 +585,17 @@ local function validate_worktree(worktree)
       local value = repository[name]
       if value ~= nil and (type(value) ~= "string" or value:find("%c")) then
         error(("worktree %s for %s must be a single line of text"):format(name, root))
+      end
+    end
+    if repository.symlink_paths ~= nil then
+      if type(repository.symlink_paths) ~= "table" then error("Expected a symlink_paths map for " .. root) end
+      for link, target in pairs(repository.symlink_paths) do
+        for _, name in ipairs({ link, target }) do
+          if type(name) ~= "string" or name == "" or name == "." or name == ".." or name:find("[/\\:%c]")
+            or name:lower() == ".git" or name:lower() == ".bare" or name:find("[. ]$") then
+            error("Expected a top-level directory name in symlink_paths for " .. root)
+          end
+        end
       end
     end
     if repository.copy_paths ~= nil then
@@ -643,7 +671,7 @@ function M.setup(opts)
     return result
   end
   local options = (opts == nil or vim.tbl_isempty(opts)) and vim.deepcopy(M.defaults) or merge(M.defaults, opts)
-  validate_worktree(options.worktree)
+  M.validate_worktree(options.worktree)
   if not vim.tbl_contains({ "none", "error", "warn", "info", "trace" }, options.log_level) then
     error("log_level must be none, error, warn, info, or trace")
   end

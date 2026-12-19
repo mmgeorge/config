@@ -307,6 +307,7 @@ local M = {}
 ---| {operation:"session_name", generation:ForgeTextGenerationConfig, opening_exchange_id?:string}
 ---| {operation:"terminate_terminal", id:string}
 ---| {operation:"highlight"|"plan_close"|"snapshot"|"close"|"tool_export", document:string}
+---| {operation:"suggestion_refresh", document:string, path:string, source?:string, applied?:string}
 ---| {operation:"plan_open", document:string, view:string, width:ForgeSessionRpcWidth, plan_id:string, digest:string, revision?:integer, saved_source_digest?:string, focused_annotation?:string, expanded_files?:string[]}
 ---| {operation:"plan_body", document:string, saved_source_digest:string, file:string}
 ---| {operation:"plan_definition", input:ForgeDocumentInput, source:{path:string, digest:string, line:integer, column:integer}, target:{path:string, line:integer, column:integer, modified?:boolean}}

@@ -5,7 +5,7 @@ use forge_provider_api::capability::CapabilityId;
 
 use crate::protocol::session::{
     ArchiveSession, ForkSession, ListSessions, PinSession, SessionArchive, SessionListEntry,
-    SessionPin, SessionScope,
+    SessionPin,
 };
 
 /// Results of shared operations, projected before releasing admission or recording command completion.
@@ -1076,12 +1076,6 @@ async fn list_sessions(
         .workspace
         .as_deref()
         .unwrap_or_else(|| Path::new(&registry.initialize.workspace));
-    let workspace = crate::workspace::resolve(workspace)?;
-    let workspace = match workspace {
-        crate::workspace::WorkspaceKind::Git(path)
-        | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy().into_owned(),
-    };
-
     let store = crate::storage::HistoryReader::current(
         PathBuf::from(&registry.initialize.data_root).as_path(),
     )?;
@@ -1096,7 +1090,7 @@ async fn list_sessions(
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let sessions = store
-        .list_user_session((params.scope == SessionScope::Repo).then_some(workspace.as_str()))?
+        .list_user_session(params.scope, workspace)?
         .into_iter()
         .map(|mut listed| {
             let queued = live_queue_by_session.get(&listed.session.id);

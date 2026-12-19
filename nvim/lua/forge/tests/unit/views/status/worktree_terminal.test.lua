@@ -77,7 +77,7 @@ local function session()
   return state
 end
 
-T["requests a switch after editor startup and expires an unused request"] = function()
+T["requests a switch on spawn and expires an unused request"] = function()
   local state = session()
   eq(state.open(), { done = true })
   eq(state.commands[1], { "list", "--format", "json" })
@@ -209,7 +209,7 @@ T["a pane id alone cannot complete launch or allow duplicate spawns"] = function
   state.now = 5000
   state.poll()
   eq(first.failure, "WezTerm created a pane but Neovim did not confirm startup.")
-  eq(state.switches, {})
+  eq(state.switches, { 21 })
   eq(vim.fn.filereadable(state.receipt), 0)
 end
 
@@ -219,12 +219,13 @@ T["creates a detached workspace with native shell splits and selects the editor"
   state.layout = { { title = "main", panes = { { direction = "Bottom", size = 0.25 } } }, { title = "tools" } }
   eq(state.open(), { done = true })
   eq(state.commands[2][6], "team project:detached:team/topic")
-  eq(state.commands[3], { "set-tab-title", "--pane-id", "21", "--", "main" })
-  eq(state.commands[4], { "split-pane", "--pane-id", "21", "--bottom", "--percent", "25", "--cwd",
+  eq(state.commands[3], { "activate-pane", "--pane-id", "21" })
+  eq(state.commands[4], { "set-tab-title", "--pane-id", "21", "--", "main" })
+  eq(state.commands[5], { "split-pane", "--pane-id", "21", "--bottom", "--percent", "25", "--cwd",
     state.target.path, "--", vim.fn.has("win32") == 1 and "cmd.exe" or "/bin/sh" })
-  eq(state.commands[6], { "set-tab-title", "--pane-id", "22", "--", "tools" })
-  eq(state.commands[7], { "activate-pane", "--pane-id", "21" })
-  eq(state.switches, { 21 })
+  eq(state.commands[7], { "set-tab-title", "--pane-id", "22", "--", "tools" })
+  eq(state.commands[8], { "activate-pane", "--pane-id", "21" })
+  eq(state.switches, { 21, 21 })
 end
 
 return T

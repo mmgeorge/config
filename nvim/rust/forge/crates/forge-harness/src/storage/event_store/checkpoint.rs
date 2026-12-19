@@ -6,6 +6,23 @@ pub(in crate::storage) use forge_harness_storage::checkpoint::{
 use serde::{Deserialize, Serialize};
 
 impl crate::storage::SqliteStore {
+    /// Validate the origin of each exchange whose file history the restore uses.
+    pub(crate) fn rollback_repository<'a>(
+        &self,
+        workspace: &std::path::Path,
+        exchanges: impl IntoIterator<Item = &'a forge_exchange::Exchange>,
+    ) -> crate::error::Result<String> {
+        self.read_snapshot(|| {
+            forge_harness_storage::checkpoint::restore_repository(
+                &self.connection,
+                &self.objects,
+                workspace,
+                exchanges,
+            )
+            .map_err(Into::into)
+        })
+    }
+
     /// A missing or unreadable summary leaves the preview unverified. Checkpoint
     /// availability and restore permissions are checked independently.
     pub(crate) fn rollback_edit_summary(

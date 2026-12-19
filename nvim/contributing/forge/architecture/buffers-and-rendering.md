@@ -34,6 +34,8 @@ Display decorations can represent information absent from the underlying text. A
 
 Shared pickers preserve selection by item identity when asynchronous results reorder the list. A picker can retain its query, drafts and selection while a child editor is open. On return, it restores only identities still present in the current view.
 
+The shared confirmation dialog builds its footer and mappings from the same actions so the keys stay visible while details scroll. The dialog closes before running one callback. The caller owns the selection and checks that it still applies before writing.
+
 ## Persistent questions
 
 The session owns questions and answers. The picker presents the current snapshot and saves each confirmed answer independently. Closing the picker leaves required questions pending. Optional arrivals update the count without taking focus. Plan acceptance has a separate submission path.

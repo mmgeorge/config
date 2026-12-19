@@ -137,12 +137,16 @@ impl RpcRequest for RenameSession {
     type Response = HarnessSession;
 }
 
-/// Limit picker entries to the requested workspace or include every workspace.
+/// Select which saved conversations the picker lists, independently of resume eligibility.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionScope {
+    /// Sessions in the requested worktree or non-Git workspace.
     #[default]
+    Worktree,
+    /// Sessions in worktrees sharing the requested workspace's Git common directory.
     Repo,
+    /// Sessions from every workspace.
     All,
 }
 
@@ -161,7 +165,8 @@ pub struct ListSessions {
 
 fn list_scope<'de, D: Deserializer<'de>>(input: D) -> Result<SessionScope, D::Error> {
     match optional_field::<Option<String>, _>(input)?.as_deref() {
-        None | Some("repo") => Ok(SessionScope::Repo),
+        None | Some("worktree") => Ok(SessionScope::Worktree),
+        Some("repo") => Ok(SessionScope::Repo),
         Some("all") => Ok(SessionScope::All),
         _ => Err(de::Error::custom("unknown session list scope")),
     }

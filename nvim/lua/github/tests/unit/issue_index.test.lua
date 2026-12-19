@@ -4,6 +4,7 @@ local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({
@@ -15,6 +16,17 @@ local T = MiniTest.new_set({
     end,
   }),
 })
+
+T["listing includes older issues beyond the first sync page unless explicitly limited"] = function()
+  local index = require("github.issue_index")
+  local records = {}
+  for number = 1, 101 do
+    records[number] = { number = number, title = "Orchard " .. number }
+  end
+  stub(require("github.issue_snapshot"), "records", function() return records end)
+  eq(#index.list("farm/trees"), 101)
+  eq(#index.list("farm/trees", { limit = 10 }), 10)
+end
 
 T["issue_snapshot_recovery"] = function()
   local index = require("github.issue_index")

@@ -149,6 +149,7 @@ struct SessionRuntimeOwner {
 
 /// Owns SQLite metadata and content-addressed objects for the Harness broker.
 pub struct SqliteStore {
+    owner_origin: Option<(String, forge_harness_storage::admission::ExchangeOrigin)>,
     connection: writer::OrderedConnection,
     admission: std::sync::Arc<admission::AdmissionRegistry>,
     current_exchange: std::cell::RefCell<Option<current::CurrentExchangeCache>>,
@@ -296,6 +297,7 @@ impl SqliteStore {
             admission: admission::registry(&state::directory(data_root))?,
             current_exchange: Default::default(),
             session_lock: Default::default(),
+            owner_origin: None,
             data_root: data_root.to_owned(),
             objects: crate::storage::objects::open(data_root)?,
         })
@@ -569,8 +571,12 @@ impl SqliteStore {
     ///
     /// Background conversations and the forked sessions that answer plan review questions
     /// are internal, so they never appear beside the conversations they serve.
-    pub(crate) fn list_user_session(&self, workspace: Option<&str>) -> Result<Vec<ListedSession>> {
-        self.event_user_session_list(workspace)
+    pub(crate) fn list_user_session(
+        &self,
+        scope: crate::protocol::session::SessionScope,
+        workspace: &Path,
+    ) -> Result<Vec<ListedSession>> {
+        self.event_user_session_list(scope, workspace)
     }
 
     /// Find the current change request if admission has not yet assigned it an exchange.

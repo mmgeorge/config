@@ -69,9 +69,91 @@ pub enum Role {
     Other,
 }
 
+/// Text boundaries used for matching and extracting embedded documents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Text {
+    Prose,
+    Heading,
+    Header,
+    Row,
+    Cell,
+    Documentation,
+    Code,
+}
+
+/// Source lines inside a single parent, with their original UTF-8 column offsets.
+pub struct Embedded {
+    pub kind: Text,
+    pub language: super::SyntaxLanguage,
+    pub first: usize,
+    pub columns: Vec<usize>,
+    pub source: String,
+}
+
+impl Embedded {
+    /// Extract complete fences and consecutive documentation lines without their outer markers.
+    pub fn collect(root: &ParsedSource, units: &[Unit], rustdoc: bool) -> Vec<Self> {
+        use super::SyntaxLanguage;
+        let mut result = Vec::new();
+        let mut docs: Option<Self> = None;
+        let mut marker = "";
+        for unit in units {
+            let Some(kind @ (Text::Documentation | Text::Code)) = unit.text else { continue };
+            let first = root.line.partition_point(|&start| start <= unit.bytes.start).saturating_sub(1);
+            let Some(line) = root.source_row(first) else { continue };
+            if kind == Text::Documentation {
+                let body = line.trim_start();
+                let Some(prefix @ ("///" | "//!")) = body.get(..3) else { continue };
+                if docs.as_ref().is_some_and(|doc| doc.first + doc.columns.len() != first || marker != prefix)
+                    && let Some(previous) = docs.take()
+                {
+                    result.push(previous);
+                }
+                marker = prefix;
+                let doc = docs.get_or_insert_with(|| Self {
+                    kind, language: SyntaxLanguage::Markdown, first, columns: Vec::new(), source: String::new(),
+                });
+                let content = body[3..].strip_prefix(' ').unwrap_or(&body[3..]);
+                doc.columns.push(line.len() - content.len());
+                doc.source.push_str(content);
+                doc.source.push('\n');
+                continue;
+            }
+            let Some(open) = first.checked_sub(1).and_then(|row| root.source_row(row)) else { continue };
+            let Some(delimiter) = open.find(['`', '~']) else { continue };
+            let label = open[delimiter..].trim_start_matches(['`', '~']).trim()
+                .split([',', ' ', '\t']).next().unwrap_or("");
+            let language = match label {
+                "" | "no_run" | "compile_fail" | "ignore" | "should_panic" | "edition2015"
+                | "edition2018" | "edition2021" | "edition2024" if rustdoc => SyntaxLanguage::Rust,
+                _ => {
+                    let Some(language) = SyntaxLanguage::from_name(label) else { continue };
+                    language
+                }
+            };
+            let mut child = Self { kind, language, first, columns: Vec::new(), source: String::new() };
+            let count = root.source().text()[unit.bytes.clone()].lines().count();
+            for row in first..first + count {
+                let Some(line) = root.source_row(row) else { break };
+                let indent = line.bytes().take(delimiter).take_while(|&b| b == b' ').count();
+                let hidden = rustdoc && language == SyntaxLanguage::Rust && line[indent..].starts_with("# ");
+                let column = indent + if hidden { 2 } else { 0 };
+                child.columns.push(column);
+                child.source.push_str(&line[column..]);
+                child.source.push('\n');
+            }
+            result.push(child);
+        }
+        result.extend(docs);
+        result
+    }
+}
+
 /// Source-relative node in a flat traversal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Unit {
+    /// Text role supplied by the language query.
+    pub text: Option<Text>,
     /// Semantic category.
     pub kind: Kind,
     /// Parent relationship.
@@ -112,6 +194,7 @@ pub(super) enum Namespace {
 
 #[derive(Default)]
 struct Capture {
+    text: Option<Text>,
     kind: Option<Kind>,
     role: Option<Role>,
     subject: Option<Range<usize>>,
@@ -156,6 +239,24 @@ pub(super) fn collect(
             let node = capture.node;
             let name = query.query.capture_names()[capture.index as usize];
             let entry = captures.entry(node.id()).or_default();
+            if name.starts_with("text.") {
+                entry.text = match name {
+                    "text.prose" => Some(Text::Prose),
+                    "text.heading" => Some(Text::Heading),
+                    "text.header" => Some(Text::Header),
+                    "text.row" => Some(Text::Row),
+                    "text.cell" => Some(Text::Cell),
+                    "text.rustdoc" => Some(Text::Documentation),
+                    "text.code" => Some(Text::Code),
+                    _ => None,
+                };
+                entry.kind.get_or_insert(if entry.text == Some(Text::Documentation) {
+                    Kind::Comment
+                } else {
+                    Kind::Expression
+                });
+                continue;
+            }
             let kind = match name {
                 "unit.function" => Kind::Function,
                 "unit.type" => Kind::Type,
@@ -216,6 +317,7 @@ pub(super) fn collect(
         {
             let index = units.len();
             units.push(Unit {
+                text: capture.text.filter(|_| !node.has_error()),
                 kind,
                 role,
                 parent,

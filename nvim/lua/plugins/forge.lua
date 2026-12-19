@@ -22,6 +22,10 @@ return {
     },
     init = function()
       local startup = vim.api.nvim_create_augroup("ForgeHarnessStartup", { clear = true })
+      vim.api.nvim_create_autocmd("UIEnter", {
+        group = startup, once = true,
+        callback = function() require("forge.infra.pane_editor").register() end,
+      })
       local stdin_read = false
       vim.api.nvim_create_autocmd("StdinReadPost", {
         group = startup,
@@ -35,7 +39,7 @@ return {
         desc = "Open Status and Harness on interactive startup in a Git repository",
         callback = function()
           vim.api.nvim_clear_autocmds({ group = startup, event = "StdinReadPost" })
-          if vim.g.vscode or stdin_read or vim.fn.argc(-1) ~= 0 or vim.v.this_session ~= "" then
+          if vim.g.forge_worktree_receipt or vim.g.vscode or stdin_read or vim.fn.argc(-1) ~= 0 or vim.v.this_session ~= "" then
             return
           end
           local buffer = vim.api.nvim_get_current_buf()

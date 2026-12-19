@@ -20,6 +20,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "process", "io-util"] }
+toml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -32,7 +32,7 @@ pub struct Remove {
 pub enum Removal {
     /// Git removed the linked checkout and kept the branch.
     Removed,
-    /// The checkout still exists and has uncommitted changes.
+    /// The checkout still exists and requires consent.
     Confirm {
         /// Change descriptions and checkout-relative paths.
         changes: Vec<String>,
@@ -58,9 +58,7 @@ impl Remove {
                 })?
                 .finish()
                 .await?;
-            if let Some(preview) = preview {
-                return Ok(preview);
-            }
+            return Ok(preview);
         }
         write(
             store,
@@ -91,22 +89,16 @@ impl Remove {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let current = self.inspect(repository, check)?;
+        ensure!(
+            matches!(current, Removal::Confirm { confirmation, .. }
+                if self.confirmation.as_ref() == Some(&confirmation)),
+            "worktree changes differ from the preview, review them again"
+        );
         command
             .arg("-C")
             .arg(&self.root)
-            .args(["worktree", "remove"]);
-        let expected = match &current {
-            Some(Removal::Confirm { confirmation, .. }) => Some(confirmation),
-            _ => None,
-        };
-        ensure!(
-            self.confirmation.as_ref() == expected,
-            "worktree changes differ from the preview, review them again"
-        );
-        if expected.is_some() {
-            command.arg("--force");
-        }
-        command.arg("--").arg(&self.checkout.path);
+            .args(["worktree", "remove", "--force", "--"])
+            .arg(&self.checkout.path);
         Ok(())
     }
 
@@ -114,7 +106,7 @@ impl Remove {
         &self,
         repository: &RepositoryState,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Option<Removal>> {
+    ) -> Result<Removal> {
         check()?;
         let source = Layout::open(&self.source)?;
         source.validate_source(&self.root, &self.source)?;
@@ -148,9 +140,7 @@ impl Remove {
         }
 
         let status = StatusReader::worktree_paths(&target.repository, check)?;
-        if status.path.is_empty() {
-            return Ok(None);
-        }
+        let summary = target.push_summary(target.bases(check)?, &self.checkout.commit, check)?;
         let mut changes = Vec::new();
         let mut digest = gix::hash::hasher(gix::hash::Kind::Sha256);
         digest.update(self.checkout.path.as_os_str().as_encoded_bytes());
@@ -191,14 +181,14 @@ impl Remove {
                 digest.update(b"missing");
             }
         }
-        ensure!(!changes.is_empty(), "cannot describe worktree changes");
+        changes.splice(0..0, summary);
         for change in &changes {
             digest.update(&change.len().to_le_bytes());
             digest.update(change.as_bytes());
         }
-        Ok(Some(Removal::Confirm {
+        Ok(Removal::Confirm {
             changes,
             confirmation: digest.try_finalize()?.to_string(),
-        }))
+        })
     }
 }

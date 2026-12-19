@@ -2200,6 +2200,15 @@ impl SessionControllerRegistry {
     }
 
     async fn resolve(&self, session_id: &str) -> Result<Arc<SessionController>> {
+        self.resolve_with(session_id, HarnessBroker::initialize_local).await
+    }
+
+    /// Keep implicit owner lookups local. Only a user resume can change workspaces.
+    async fn resolve_with(
+        &self,
+        session_id: &str,
+        open: fn(InitializeRequest, Arc<BrokerRuntime>) -> Result<HarnessBroker>,
+    ) -> Result<Arc<SessionController>> {
         {
             let controllers = self.controller_by_id.read().await;
             ensure!(
@@ -2218,7 +2227,7 @@ impl SessionControllerRegistry {
         if let Some(controller) = controllers.get(session_id) {
             return Ok(controller.clone());
         }
-        let controller = self.load_controller(session_id).await?;
+        let controller = self.load_controller(session_id, open).await?;
         controllers.insert(session_id.to_owned(), controller.clone());
         Ok(controller)
     }
@@ -2233,13 +2242,17 @@ impl SessionControllerRegistry {
     }
 
     /// Load a saved session while the controller map writer excludes other owners.
-    async fn load_controller(&self, session_id: &str) -> Result<Arc<SessionController>> {
+    async fn load_controller(
+        &self,
+        session_id: &str,
+        open: fn(InitializeRequest, Arc<BrokerRuntime>) -> Result<HarnessBroker>,
+    ) -> Result<Arc<SessionController>> {
         let mut initialize = self.initialize.clone();
         initialize.session_id = Some(session_id.to_owned());
         initialize.new_session_name = None;
         let runtime = self.runtime.clone();
         let broker = tokio::task::spawn_blocking(move || {
-            HarnessBroker::initialize_with_runtime(initialize, runtime)
+            open(initialize, runtime)
         })
         .await
         .context("Harness session resume worker failed")??;
@@ -2294,7 +2307,7 @@ impl SessionControllerRegistry {
                 !controllers.contains_key(session_id),
                 "Harness session stop has not completed"
             );
-            let controller = self.load_controller(session_id).await?;
+            let controller = self.load_controller(session_id, HarnessBroker::initialize_with_runtime).await?;
             controllers.insert(session_id.to_owned(), controller.clone());
             self.stopped_epoch_by_id
                 .lock()
@@ -2302,7 +2315,7 @@ impl SessionControllerRegistry {
                 .remove(session_id);
             return Ok(controller);
         }
-        let controller = self.resolve(session_id).await?;
+        let controller = self.resolve_with(session_id, HarnessBroker::initialize_with_runtime).await?;
         if !controller.execution_failed() {
             return Ok(controller);
         }

@@ -1,5 +1,10 @@
 {
   "root": "/ferrous",
+  "worktree": {
+    "branch_prefix": "garden/",
+    "setup": ["seed"],
+    "symlink_paths": { ".plants": "plants" }
+  },
   "source": "/ferrous/team/previous",
   "bases": [
     {
@@ -11,6 +16,10 @@
       "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     }
   ],
+  "tips": {
+    "refs/heads/main": { "committed_at": 1700000000, "subject": "main" },
+    "refs/remotes/origin/main": { "committed_at": 1700000000, "subject": "remote" }
+  },
   "checkouts": [
     {
       "path": "/ferrous/main",

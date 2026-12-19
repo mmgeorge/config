@@ -11,6 +11,66 @@ use forge_harness_storage::{
 use rusqlite::params;
 
 #[test]
+fn checkpoint_comparison_follows_the_exchange_after_a_session_move() -> Result<()> {
+    use forge_harness_storage::{
+        checkpoint::IndexedCheckpointDiff, database::HistoryConnection, objects,
+    };
+    let data = tempfile::tempdir()?;
+    let before;
+    let after;
+    {
+        #[expect(clippy::disallowed_methods, reason = "exercise a disposable history database")]
+        let mut history = HistoryConnection::open(data.path())?;
+        let objects = objects::open(data.path())?;
+        let transaction = history.transaction()?;
+        before = checkpoint_at(&transaction, &objects, "original checkout", "first")?;
+        after = checkpoint_at(&transaction, &objects, "original checkout", "second")?;
+        transaction.execute_batch(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+                                  deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', 'current checkout', 'Source', 0, 'mock', '{}', 0, 0, 0);",
+        )?;
+        transaction.execute(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
+                                   workspace_path, baseline_checkpoint_id, closing_checkpoint_id)
+             VALUES (1, 'source', 3, 1, 0, 'original checkout', ?1, ?2)",
+            params![before, after],
+        )?;
+        transaction.commit()?;
+    }
+    let (initial, closing, _) =
+        IndexedCheckpointDiff::new("source", 1, before, after).load(data.path())?;
+    assert_eq!(initial.workspace, "original checkout");
+    assert_eq!(closing.workspace, "original checkout");
+    Ok(())
+}
+
+fn checkpoint_at(
+    connection: &rusqlite::Connection,
+    objects: &forge_checkpoint::ObjectStore,
+    workspace: &str,
+    head: &str,
+) -> Result<String> {
+    forge_harness_storage::artifact::checkpoint_put(
+        connection,
+        objects,
+        &forge_checkpoint::CheckpointRecord {
+            id: String::new(),
+            session_id: "source".into(),
+            workspace: workspace.into(),
+            head: head.into(),
+            tree: None,
+            retained: None,
+            file: Vec::new(),
+            deleted: Vec::new(),
+            checkout: Default::default(),
+            excluded: Default::default(),
+            created_at_ms: 0,
+        },
+    )
+}
+
+#[test]
 fn resident_measurements_reach_their_turn_rows() -> Result<()> {
     let mut connection = super::database(&["source"])?;
     connection.execute_batch(

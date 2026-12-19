@@ -48,6 +48,20 @@ For partial transfers the writer prepares both sides with temporary indexes. It 
 
 The picker selects a revision and destination. The [Git backend](git-repositories.md#linked-checkouts) creates and verifies the checkout. Trusted local settings control optional copying and setup. A failed setup leaves the checkout available for a verified retry. Terminal launch follows successful preparation.
 
+Neovim reads WezTerm panes alongside the Git listing to group active checkouts. Confirmation starts a fresh pane read alongside checkout verification. Both must succeed before Neovim reuses an editor or launches one. The picker snapshot never authorizes a switch.
+
+The pickers share an open PR lookup for local and remote rows. They also batch closed and merged PR queries by local branch name. When no open PR matches, local rows show the newest historical PR with the exact original head commit. This recognizes squash merges without relying on ancestry. Pickers share pending requests and reuse results for 60 seconds. Changing the tip invalidates the historical match immediately.
+
+The picker compares the highlighted checkout path with the source checkout, independent of which WezTerm workspaces are active. Selecting the source closes any preview and leaves the editor visible without opening another Status document. A late reply for a previous selection releases its document without covering the editor.
+
+The optional PR preview uses the repository and PR number from the matching GitHub result. It replaces the Status preview for that row without changing the checkout that the picker opens.
+
+The standalone [WezTerm module](../../../../wezterm/forge_worktree.lua) enables native mux access for new panes and owns pane discovery, launch and focus. Older panes use the CLI.
+
+After confirmation, both pickers check live pane directories before closing a worktree workspace. For the current checkout, Forge moves the invoking pane into another open workspace so the editor can complete the Git request. The editor closes the remaining panes by ID through the WezTerm CLI and verifies that the workspace is gone before submitting the confirmed removal. An ambiguous workspace or a failed close stops deletion. A failed Git operation cannot restore closed panes.
+
+In panes configured for the native mux, Neovim sends a random request identifier through the terminal. The WezTerm handler reads and consumes a private request file scoped to the sending pane before taking action. It returns the result by rename so Neovim never reads a partial response. Focus moves on spawn, but Neovim keeps the launch pending until the destination acknowledges startup or the request fails. A failed launch can leave the new pane focused.
+
 ## Diff questions
 
 A discussion captures the selected source when its composer opens. Each submission records the receiving Harness session and input, then links the admitted exchange. Replies occupy their submission slots even when they arrive out of order. Refreshing the display can move the card while its original source context stays fixed.

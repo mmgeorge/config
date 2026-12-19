@@ -14,7 +14,6 @@ use crate::service::{GithubService, IssueOperation};
 const MAX_RATE_RETRIES: usize = 3;
 const REMOTE_DEADLINE: Duration = Duration::from_secs(120);
 const RATE_DELAY: Duration = Duration::from_secs(60);
-const PAGE_DELAY: Duration = Duration::from_millis(150);
 
 /// One repository refresh using the existing scope and snapshot-path contract.
 #[derive(Clone, Debug, Deserialize)]
@@ -38,6 +37,7 @@ pub struct SyncOutcome {
 /// Current sync activity. Slow observers retain only the newest progress value.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SyncProgress {
+    pub unknown_offset: bool,
     pub phase: SyncPhase,
     pub fetched: usize,
     pub total: Option<u64>,
@@ -111,6 +111,20 @@ pub(crate) async fn run(
         });
     }
     let mut cursor = if incremental { None } else { previous_cursor };
+    if cursor.is_some() {
+        let (count, total) = match request.scope {
+            SyncScope::Open => (state.open_fetched, state.open_total_count),
+            SyncScope::All => (state.all_fetched, state.all_total_count),
+        };
+        progress.current.unknown_offset = count.is_none();
+        progress.current.fetched = count.unwrap_or_default();
+        progress.current.total = total;
+    }
+    let mut closed_cursor = None;
+    let mut include_open = true;
+    let mut include_closed = incremental && high_water.is_some();
+    let mut seen_closed = HashSet::new();
+    let mut newest = None;
     let mut seen_cursor = HashSet::new();
     if let Some(cursor) = &cursor {
         validate_cursor(cursor)?;
@@ -118,7 +132,7 @@ pub(crate) async fn run(
     }
     let mut outcome = SyncOutcome {
         refreshed: true,
-        fetched: 0,
+        fetched: progress.current.fetched,
         pages: 0,
     };
     loop {
@@ -129,7 +143,11 @@ pub(crate) async fn run(
                 repository: request.repository.clone(),
                 scope: request.scope,
                 incremental,
+                since: if incremental { high_water.clone() } else { None },
+                include_open,
+                include_closed,
                 cursor: cursor.clone(),
+                closed_cursor: closed_cursor.clone(),
             };
             let result = tokio::select! {
                 biased;
@@ -150,40 +168,37 @@ pub(crate) async fn run(
             }
         };
         validate_page(&request.repository, &page)?;
-        let reached_high_water = incremental
-            && high_water.as_ref().is_some_and(|high_water| {
-                page.issues.iter().any(|issue| {
-                    issue
-                        .updated_at
-                        .as_ref()
-                        .is_some_and(|updated| updated <= high_water)
-                })
-            });
-        let next_cursor = if reached_high_water {
-            None
-        } else {
-            page.next_cursor.clone()
-        };
+        let next_cursor = page.next_cursor;
+        let next_closed = page.next_closed_cursor;
+        if let Some(next) = &next_closed {
+            ensure!(
+                include_closed && seen_closed.insert(next.clone()),
+                "GitHub closed issue pagination repeated a cursor"
+            );
+        }
         if let Some(next) = &next_cursor {
             ensure!(
                 seen_cursor.insert(next.clone()),
                 "GitHub issue pagination repeated a cursor"
             );
         }
-        let newest = page
-            .issues
-            .first()
-            .and_then(|issue| issue.updated_at.clone());
-        let count = page.issues.len();
+        newest = newest
+            .max(page.issues.first().and_then(|issue| issue.updated_at.clone()))
+            .max(page.closed.iter().map(|issue| &issue.updated_at).max().cloned());
+        let count = page.issues.len() + page.closed.len();
         progress.current.fetched += count;
-        progress.current.total = page.total_count.or(progress.current.total);
+        if outcome.pages == 0 {
+            progress.current.total = page.total_count.or(progress.current.total);
+        }
+        let more = next_cursor.is_some() || next_closed.is_some();
         let payload = PageInput {
             issues: page.issues,
+            closed: page.closed,
             cursor: next_cursor.clone(),
-            has_next_page: next_cursor.is_some(),
-            total_count: page.total_count,
-            completed: next_cursor.is_none(),
-            high_water: newest,
+            has_next_page: more,
+            total_count: progress.current.total,
+            completed: !more,
+            high_water: newest.clone(),
             checked_at: Some(unix_seconds()?),
         };
         progress.publish(SyncPhase::Indexing, None);
@@ -209,32 +224,18 @@ pub(crate) async fn run(
         outcome.fetched += count;
         outcome.pages += 1;
         progress.current.pages = outcome.pages;
-        let Some(next_cursor) = next_cursor else {
+        if !more {
             progress.publish(SyncPhase::Complete, None);
             return Ok(outcome);
-        };
-        cursor = Some(next_cursor);
-        progress.publish(
-            if page.rate_remaining == Some(0) {
-                SyncPhase::RateLimited
-            } else {
-                SyncPhase::Reading
-            },
-            Some(if page.rate_remaining == Some(0) {
-                60_000
-            } else {
-                150
-            }),
-        );
-        pause(
-            &service,
-            if page.rate_remaining == Some(0) {
-                RATE_DELAY
-            } else {
-                PAGE_DELAY
-            },
-        )
-        .await?;
+        }
+        include_open = next_cursor.is_some();
+        include_closed = next_closed.is_some();
+        cursor = next_cursor;
+        closed_cursor = next_closed;
+        if page.rate_remaining == Some(0) {
+            progress.publish(SyncPhase::RateLimited, Some(60_000));
+            pause(&service, RATE_DELAY).await?;
+        }
     }
 }
 
@@ -257,6 +258,17 @@ fn validate_cursor(cursor: &str) -> Result<()> {
 }
 
 fn validate_page(repository: &GithubRepositoryId, page: &IssuePage) -> Result<()> {
+    ensure!(page.closed.len() <= 100, "GitHub closed issue page exceeds 100 records");
+    if let Some(cursor) = &page.next_closed_cursor {
+        validate_cursor(cursor)?;
+        ensure!(!page.closed.is_empty(), "Closed issue page advances without records");
+    }
+    for issue in &page.closed {
+        ensure!(
+            issue.number > 0 && !issue.updated_at.is_empty() && issue.updated_at.len() <= 64,
+            "GitHub returned an invalid closed issue"
+        );
+    }
     ensure!(
         page.issues.len() <= 100,
         "GitHub issue page exceeds 100 records"

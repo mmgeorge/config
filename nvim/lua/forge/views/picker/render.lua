@@ -50,8 +50,8 @@ function PickerRender.apply(buf, frame)
         { range.first - 1, range.key_start }, { range.first - 1, range.key_end })
     end
     for _, span in ipairs(range.spans or {}) do
-      if span.group == "ForgeHarnessProgress" then
-        markers[#markers + 1] = { row = range.first - 1, first = span.first, last = span.last }
+      if span.group == "ForgeHarnessProgress" or span.group == "ForgePickerRunning" then
+        markers[#markers + 1] = { row = range.first - 1, first = span.first, last = span.last, group = span.group }
       else
         vim.api.nvim_buf_set_extmark(buf, namespace, range.first - 1, span.first, {
           end_col = span.last, hl_group = span.group, priority = math.min(65535, 200 + (span.priority or 0)),
@@ -77,12 +77,12 @@ function PickerRender.apply(buf, frame)
   local function draw(now)
     if not vim.api.nvim_buf_is_valid(buf) then return stop() end
     -- Keep the pulse continuous across whole-second picker redraws.
-    local group = highlights.progress_marker(now)
-    if group == previous then return end
-    previous = group
+    local step = highlights.progress_step(now)
+    if step == previous then return end
+    previous = step
     for _, marker in ipairs(markers) do
       marker.id = vim.api.nvim_buf_set_extmark(buf, namespace, marker.row, marker.first, {
-        id = marker.id, end_col = marker.last, hl_group = group, priority = 200,
+        id = marker.id, end_col = marker.last, hl_group = marker.group .. step, priority = 200,
       })
     end
     require("forge.infra.command_line_redraw").request()

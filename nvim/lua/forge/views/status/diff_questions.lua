@@ -377,6 +377,9 @@ function M.attach(replica)
       if not exchanges or vim.deep_equal(card.exchanges, exchanges) then return end
       card.exchanges = exchanges
       review.present(card.annotation, exchanges)
+      for _, reply in ipairs(card.annotation.replies or {}) do
+        if reply.suggestion then reply.suggestion.workspace = scope.workspace end
+      end
       comments.redraw(state)
     end, function() return comments.thread_profile(state) end)
   end

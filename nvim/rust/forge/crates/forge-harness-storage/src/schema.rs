@@ -5,9 +5,10 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 const APPLICATION_ID: i64 = 0x464f5247;
 /// SQLite revision within the current state directory.
-pub const REVISION: u32 = 120;
+pub const REVISION: u32 = 121;
 const BEFORE_AGENT_SUMMARY: u32 = 118;
 const BEFORE_EDIT_SUMMARY: u32 = 119;
+const BEFORE_WORKSPACE_PROVENANCE: u32 = 120;
 const SCHEMA: &str = include_str!("schema.sql");
 const AGENT_SUMMARY_COLUMNS: [&str; 13] = [
     "agent_completed_count",
@@ -116,7 +117,7 @@ pub(super) fn migrate_current(connection: &mut Connection) -> Result<()> {
     let revision = migration_input(version)
         .context("Harness database schema revision changed before migration")?;
     validate_objects(&transaction, revision)?;
-    upgrade_summary(&transaction, revision, REVISION)?;
+    upgrade(&transaction, revision, REVISION)?;
     transaction.pragma_update(None, "user_version", REVISION)?;
     validate_current(&transaction)?;
     let mut violations = transaction.prepare("PRAGMA foreign_key_check")?;
@@ -133,10 +134,15 @@ pub(super) fn migrate_current(connection: &mut Connection) -> Result<()> {
 fn migration_input(version: i64) -> Option<u32> {
     u32::try_from(version)
         .ok()
-        .filter(|revision| matches!(*revision, BEFORE_AGENT_SUMMARY | BEFORE_EDIT_SUMMARY))
+        .filter(|revision| {
+            matches!(
+                *revision,
+                BEFORE_AGENT_SUMMARY | BEFORE_EDIT_SUMMARY | BEFORE_WORKSPACE_PROVENANCE
+            )
+        })
 }
 
-fn upgrade_summary(connection: &Connection, from: u32, to: u32) -> rusqlite::Result<()> {
+fn upgrade(connection: &Connection, from: u32, to: u32) -> rusqlite::Result<()> {
     if from == BEFORE_AGENT_SUMMARY && to > BEFORE_AGENT_SUMMARY {
         for column in AGENT_SUMMARY_COLUMNS {
             connection.execute_batch(&format!(
@@ -151,6 +157,13 @@ fn upgrade_summary(connection: &Connection, from: u32, to: u32) -> rusqlite::Res
             ))?;
         }
     }
+    if from <= BEFORE_WORKSPACE_PROVENANCE && to > BEFORE_WORKSPACE_PROVENANCE {
+        connection.execute_batch(
+            "ALTER TABLE session ADD COLUMN repository_id TEXT;
+             ALTER TABLE exchange ADD COLUMN workspace_path TEXT;
+             ALTER TABLE exchange ADD COLUMN repository_id TEXT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -159,15 +172,22 @@ fn upgrade_summary(connection: &Connection, from: u32, to: u32) -> rusqlite::Res
 fn canonical_objects(revision: u32) -> &'static [SchemaObjects] {
     static ORIGINAL: OnceLock<Vec<SchemaObjects>> = OnceLock::new();
     static AGENT: OnceLock<Vec<SchemaObjects>> = OnceLock::new();
+    static EDIT: OnceLock<Vec<SchemaObjects>> = OnceLock::new();
     static CURRENT: OnceLock<Vec<SchemaObjects>> = OnceLock::new();
     let layouts = match revision {
         BEFORE_AGENT_SUMMARY => &ORIGINAL,
         BEFORE_EDIT_SUMMARY => &AGENT,
+        BEFORE_WORKSPACE_PROVENANCE => &EDIT,
         REVISION => &CURRENT,
         _ => unreachable!("only validated revisions have a canonical schema"),
     };
     layouts.get_or_init(|| {
-        [REVISION, BEFORE_EDIT_SUMMARY, BEFORE_AGENT_SUMMARY]
+        [
+            REVISION,
+            BEFORE_WORKSPACE_PROVENANCE,
+            BEFORE_EDIT_SUMMARY,
+            BEFORE_AGENT_SUMMARY,
+        ]
             .into_iter()
             .filter(|original| *original <= revision)
             .map(|original| compile_schema_objects(original, revision))
@@ -184,6 +204,11 @@ fn compile_schema_objects(original: u32, revision: u32) -> SchemaObjects {
     let mut schema = String::with_capacity(SCHEMA.len());
     for line in SCHEMA.split_inclusive('\n') {
         let definition = line.trim();
+        if original <= BEFORE_WORKSPACE_PROVENANCE
+            && matches!(definition, "workspace_path TEXT," | "repository_id TEXT,")
+        {
+            continue;
+        }
         if original == BEFORE_AGENT_SUMMARY
             && definition.strip_suffix(" INTEGER,").is_some_and(|name| AGENT_SUMMARY_COLUMNS.contains(&name))
         {
@@ -197,7 +222,7 @@ fn compile_schema_objects(original: u32, revision: u32) -> SchemaObjects {
         schema.push_str(line);
     }
     reference.execute_batch(&schema).expect("compile canonical Harness schema");
-    upgrade_summary(&reference, original, revision).expect("compile migrated summary layout");
+    upgrade(&reference, original, revision).expect("compile migrated history layout");
     schema_objects(&reference).expect("read compiled Harness schema")
 }
 

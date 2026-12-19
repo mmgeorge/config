@@ -53,8 +53,8 @@ async fn equivalent_inputs_share_projection() {
     let comparison = compare(&services, &input.before, &input.after, input.language).await;
     let source = comparison.diff.document(PAIR).unwrap().source();
     // Captured suggestions always include three lines of context on each side.
-    let options = DiffViewOptions { compact_context: true, ..Default::default() };
-    let mut view = comparison.view().into_reconfigured(options).unwrap();
+    let options = DiffViewOptions { compact_context: true, tree_sitter_diff: true, ..Default::default() };
+    let mut view = comparison.view().with_inline_replacements().into_reconfigured(options).unwrap();
     let ordinary = rows(&frame(&mut view, one_row()), 0);
     assert!(ordinary.iter().any(|row| row.text == "color = green"));
 
@@ -64,7 +64,7 @@ async fn equivalent_inputs_share_projection() {
     ).unwrap();
     let mut review = SourceDiffProjection::new(
         anchored.handle(PAIR).unwrap(), None, None, Default::default(),
-    ).into_reconfigured(options).unwrap();
+    ).with_inline_replacements().into_reconfigured(options).unwrap();
     assert_eq!(rows(&frame(&mut review, Default::default()), 0), ordinary);
 
     let mut suggestion = ComparisonProjection::new(

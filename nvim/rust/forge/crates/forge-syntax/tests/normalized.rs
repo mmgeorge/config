@@ -33,6 +33,51 @@ fn request(language: SyntaxLanguage, text: &str) -> ParseRequest {
 }
 
 #[tokio::test]
+async fn forward_context_resolves_decorators_and_standalone_comments() {
+    let service = SourceAnalysis::new(Arc::new(pool()));
+    for (language, text) in [
+        (SyntaxLanguage::Python, "@cached\ndef hue():\n    pass\n"),
+        (SyntaxLanguage::Java, "@Deprecated\npublic class Tint {}\n"),
+        (SyntaxLanguage::Javascript, "@cached\nclass Tint {}\n"),
+        (SyntaxLanguage::Typescript, "@cached\nclass Tint {}\n"),
+        (SyntaxLanguage::Tsx, "@cached\nclass Tint {}\n"),
+        (SyntaxLanguage::Lua, "---@return number\nfunction hue() end\n"),
+        (SyntaxLanguage::Go, "// Tint\nfunc Tint() {}\n"),
+        (SyntaxLanguage::Cpp, "// Tint\nvoid tint() {}\n"),
+        (SyntaxLanguage::Bash, "# Tint\ntint\n"),
+        (SyntaxLanguage::Kotlin, "// Tint\nfun tint() {}\n"),
+        (SyntaxLanguage::Slang, "// Tint\nvoid tint() {}\n"),
+    ] {
+        let source = service.analyze(request(language, text)).await.unwrap();
+        assert_eq!(source.forward_context(0), Some(1..2), "{language:?}");
+    }
+}
+
+#[tokio::test]
+async fn forward_context_stops_at_detached_or_ambiguous_comments() {
+    let service = SourceAnalysis::new(Arc::new(pool()));
+    for text in [
+        "// isolated\n\nfn tint() {}\n",
+        "// isolated\n    fn tint() {}\n",
+        "fn mix() {} // trailing\nfn tint() {}\n",
+        "// orphan\n",
+        "// incomplete\nfn tint( {\n",
+        "paint!();\nfn tint() {}\n",
+    ] {
+        let source = service.analyze(request(SyntaxLanguage::Rust, text)).await.unwrap();
+        assert_eq!(source.forward_context(0), None, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn forward_context_keeps_multiline_headers_without_entering_the_body() {
+    let service = SourceAnalysis::new(Arc::new(pool()));
+    let text = "#[allow(\n    unused\n)]\nfn tint(\n    red: u8,\n) {\n    paint();\n}\n";
+    let source = service.analyze(request(SyntaxLanguage::Rust, text)).await.unwrap();
+    assert_eq!(source.forward_context(1), Some(2..6));
+}
+
+#[tokio::test]
 async fn normalized_roles_preserve_ranges() {
     let service = SourceAnalysis::new(Arc::new(pool()));
     let budget = WorkBudget::new(0, None);

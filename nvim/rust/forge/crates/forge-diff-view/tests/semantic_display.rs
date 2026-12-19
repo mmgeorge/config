@@ -3296,6 +3296,75 @@ fn function(header: &str, binding: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn forward_context_identifies_the_owner_of_a_modified_derive() {
+    let old = "#[derive(Clone)]\nstruct Pixel {\n    red: u8,\n}\n";
+    let new = old.replace("Clone", "Clone, Debug");
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, &new).await;
+    let mut cursor = DisplayCursor::new(diff, 3).with_syntax_context(Some(&before), Some(&after));
+    let rows = drain(&mut cursor, 1);
+    let context: Vec<_> = rows.iter().filter(|row| row.raw_id.is_none())
+        .map(|row| row.text.as_str()).collect();
+    assert_eq!(context, ["struct Pixel {"]);
+}
+
+#[tokio::test]
+async fn forward_context_does_not_follow_filtered_edits() {
+    use forge_diff_view::{
+        source_filter::SourceFilters,
+        source_projection::SourceDiffProjection,
+        view::{DiffPresentation, DiffViewOptions},
+    };
+    let old = "struct Pixel {}\n\nstruct Tint {}\n";
+    let new = "// Invisible\nstruct Pixel {}\n\n#[derive(Default)]\nstruct Tint {}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
+    let options = DiffViewOptions {
+        presentation: DiffPresentation::Full,
+        compact_context: false,
+        filters: Some(SourceFilters { comments: true, ..Default::default() }),
+        ..Default::default()
+    };
+    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(options).unwrap();
+    view.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&view);
+    let rows: Vec<_> = frame.iter().flat_map(|block| block.text.wire_rows()).collect();
+    assert!(rows.contains(&"struct Tint {}"), "{rows:?}");
+    assert!(!rows.contains(&"struct Pixel {}"), "{rows:?}");
+    assert!(!rows.contains(&"// Invisible"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn forward_context_follows_stacked_annotations_on_either_side() {
+    let plain = "#[repr(C)]\npub struct Pixel {\n    red: u8,\n}\n";
+    let annotated = format!("/// Packed color\n#[derive(Default)]\n{plain}");
+    for (old, new) in [(plain, annotated.as_str()), (annotated.as_str(), plain)] {
+        let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
+        for size in [1, 64] {
+            let mut cursor = DisplayCursor::new(diff.clone(), 3)
+                .with_syntax_context(Some(&before), Some(&after));
+            let rows = drain(&mut cursor, size);
+            assert_eq!(
+                rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+                ["/// Packed color", "#[derive(Default)]", "#[repr(C)]", "pub struct Pixel {"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn forward_context_shares_the_opening_row_with_a_field_edit() {
+    let old = "struct Pixel {\n    red: u8,\n}\n";
+    let new = "#[derive(Default)]\nstruct Pixel {\n    green: u8,\n    red: u8,\n}\n";
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
+    let mut cursor = DisplayCursor::new(diff, 3).with_syntax_context(Some(&before), Some(&after));
+    let rows = drain(&mut cursor, 1);
+    assert_eq!(
+        rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+        new.lines().collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn object_property_changes_keep_the_binding_as_context() {
     let old = "const returnPolicy: Record<ReturnReason, ReturnPolicy> = {\n  unwanted: { days: 30, fee: retailRestockingFee },\n  damaged: { days: 14, fee: () => 0 },\n  incorrect: { days: 60, fee: () => 0 },\n}\n";
     let new = "const returnPolicy: Record<ReturnReason, ReturnPolicy> = {\n  damaged: { days: 21, fee: () => 0 },\n  unwanted: { days: 30, fee: retailRestockingFee },\n  incorrect: { days: 45, fee: () => 0 },\n}\n";

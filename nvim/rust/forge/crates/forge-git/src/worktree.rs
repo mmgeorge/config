@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -18,28 +18,71 @@ use crate::{
 };
 
 mod copy;
+mod delete;
 mod remove;
 
 pub use copy::CopyPaths;
+pub use delete::DeleteBranch;
 pub use remove::{Removal, Remove};
 
 /// Choices captured for a Status worktree picker.
 #[derive(Debug, Serialize)]
 pub struct WorktreeList {
+    /// Creation options from the shared root, never from the selected branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<CreationSettings>,
     /// Canonical parent of the shared .bare directory.
     pub root: PathBuf,
     /// Canonical linked checkout or the shared root for a picker opened there.
     pub source: PathBuf,
-    /// Local and remote branches, excluding symbolic aliases.
+    /// Local and remote branches for branch selection, empty for checkout selection.
     pub bases: Vec<Base>,
+    /// Branch picker metadata keyed by full ref, separate from write inputs.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tips: BTreeMap<String, CheckoutRevision>,
     /// Registered checkouts with a live working directory and a born HEAD.
     pub checkouts: Vec<Checkout>,
     /// Picker details by canonical checkout path, separate from verification inputs.
     pub revisions: BTreeMap<PathBuf, CheckoutRevision>,
 }
 
+/// Configure new linked checkouts independently of the editor layout.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreationSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symlink_paths: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup: Option<Vec<String>>,
+}
+
+impl CreationSettings {
+    fn read(root: &Path) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct Config {
+            worktree: Option<CreationSettings>,
+        }
+
+        let path = root.join(".forge/config.toml");
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(GitError::external(format!("read {}", path.display()), error)),
+        };
+        let config: Config = toml::from_str(&text)
+            .map_err(|error| GitError::external(format!("parse {}", path.display()), error))?;
+        Ok(config.worktree)
+    }
+}
+
 /// Local commit details captured when listing a registered checkout.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CheckoutRevision {
     /// HEAD committer time in Unix seconds.
     pub committed_at: i64,
@@ -51,17 +94,26 @@ pub struct CheckoutRevision {
 }
 
 impl CheckoutRevision {
-    fn read(
-        repository: &gix::Repository,
-        target: gix::ObjectId,
-        branch: Option<&gix::refs::FullNameRef>,
-    ) -> Result<Self> {
+    /// Read only the immutable summary shared by all checkouts of this commit.
+    fn read(repository: &gix::Repository, target: gix::ObjectId) -> Result<Self> {
         let commit = repository.find_commit(target)?;
         let subject = String::from_utf8_lossy(commit.message_raw()?.as_ref())
             .lines()
             .next()
             .unwrap_or_default()
             .to_owned();
+        Ok(Self {
+            committed_at: commit.time()?.seconds,
+            subject,
+            upstream: None,
+        })
+    }
+
+    /// Resolve tracking information even when the local commit has not changed.
+    fn upstream(
+        repository: &gix::Repository,
+        branch: Option<&gix::refs::FullNameRef>,
+    ) -> Result<Option<Base>> {
         let upstream = branch
             .and_then(|name| {
                 repository.branch_remote_tracking_ref_name(name, gix::remote::Direction::Fetch)
@@ -79,11 +131,7 @@ impl CheckoutRevision {
                 }),
             None => None,
         };
-        Ok(Self {
-            committed_at: commit.time()?.seconds,
-            subject,
-            upstream,
-        })
+        Ok(upstream)
     }
 }
 
@@ -110,6 +158,19 @@ pub struct Checkout {
     pub commit: String,
 }
 
+/// Branch to attach to a new checkout.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchMode {
+    /// Create a new branch at the pinned commit.
+    #[default]
+    New,
+    /// Attach the selected local branch without resetting it.
+    Local,
+    /// Create a local branch tracking the selected remote reference.
+    Remote,
+}
+
 /// Request to create a linked checkout from a picker selection.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +183,10 @@ pub struct Create {
     pub source: PathBuf,
     /// Selected branch and commit.
     pub base: Base,
-    /// New local branch name, also the path relative to the shared parent.
+    /// Select how Git attaches the branch.
+    #[serde(default)]
+    pub mode: BranchMode,
+    /// Local branch name, also the path relative to the shared parent.
     pub branch: String,
 }
 
@@ -177,7 +241,7 @@ impl Create {
             "source Git registration changed"
         );
 
-        // Reject stale or ambiguous names before passing only the pinned object to Git.
+        // Reject stale or ambiguous names before invoking Git.
         ensure!(
             is_branch(self.base.reference.as_bytes()),
             "select a local or remote branch"
@@ -206,11 +270,22 @@ impl Create {
         let name = format!("refs/heads/{}", self.branch);
         ensure!(!self.branch.starts_with('-'), "invalid branch name");
         gix::validate::reference::branch_name(name.as_bytes().as_bstr())?;
-        ensure!(
-            repository.try_find_reference(name.as_str())?.is_none(),
-            "branch {} already exists",
-            self.branch
-        );
+        match self.mode {
+            BranchMode::Local => ensure!(self.base.reference == name, "local branch mismatch"),
+            BranchMode::Remote | BranchMode::New => {
+                if matches!(self.mode, BranchMode::Remote) {
+                    ensure!(
+                        self.base.reference.starts_with("refs/remotes/"),
+                        "select a remote branch"
+                    );
+                }
+                ensure!(
+                    repository.try_find_reference(name.as_str())?.is_none(),
+                    "branch {} already exists",
+                    self.branch
+                );
+            }
+        }
         let path = RepositoryPath::new(self.branch.as_bytes().to_vec())?;
         let destination = validate_path(&self.root, &path)?;
         let destination_key = path_key(&destination);
@@ -433,6 +508,21 @@ impl Layout {
 
 /// Capture choices on the shared blocking read pool without invoking a shell.
 pub async fn list(store: &RepositoryStore, workspace: PathBuf) -> Result<WorktreeList> {
+    list_choices(store, workspace, false).await
+}
+
+/// Load activity and subject together for each distinct branch tip.
+pub async fn branches(store: &RepositoryStore, workspace: PathBuf) -> Result<WorktreeList> {
+    list_choices(store, workspace, true).await
+}
+
+async fn list_choices(
+    store: &RepositoryStore,
+    workspace: PathBuf,
+    include_tips: bool,
+) -> Result<WorktreeList> {
+    let cache = store.branch_tips.clone();
+    let checkout_cache = store.checkout_tips.clone();
     store
         .reads
         .submit(workspace.capacity(), move |cancellation| {
@@ -440,19 +530,68 @@ pub async fn list(store: &RepositoryStore, workspace: PathBuf) -> Result<Worktre
             let layout = Layout::open(&workspace)?;
             let mut check = || cancellation.check();
             let mut revisions = BTreeMap::new();
+            let mut summaries = HashMap::new();
             let checkouts = layout.collect_checkouts(
                 None,
                 &mut check,
                 |path, repository, target, branch| {
-                    revisions.insert(
-                        path.to_owned(),
-                        CheckoutRevision::read(repository, target, branch)?,
-                    );
+                    let summary = match summaries.entry(target) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let cached = checkout_cache
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .get(&target)
+                                .cloned();
+                            entry.insert(match cached {
+                                Some(summary) => summary,
+                                None => CheckoutRevision::read(repository, target)?,
+                            })
+                        }
+                    };
+                    let mut revision = summary.clone();
+                    revision.upstream = CheckoutRevision::upstream(repository, branch)?;
+                    revisions.insert(path.to_owned(), revision);
                     Ok(())
                 },
             )?;
+            *checkout_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = summaries;
+            let mut bases = Vec::new();
+            let mut tips = BTreeMap::new();
+            if include_tips {
+                bases = layout.bases(&mut check)?;
+                let mut current = HashMap::new();
+                {
+                    let previous = cache.lock().unwrap_or_else(|error| error.into_inner());
+                    for base in &bases {
+                        if let Some(revision) = previous.get(&base.commit) {
+                            current.insert(base.commit.clone(), revision.clone());
+                        }
+                    }
+                }
+                for base in &bases {
+                    check()?;
+                    let revision = match current.entry(base.commit.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let target = gix::ObjectId::from_hex(base.commit.as_bytes())?;
+                            entry.insert(CheckoutRevision::read(&layout.repository, target)?)
+                        }
+                    };
+                    tips.insert(base.reference.clone(), revision.clone());
+                }
+                *cache.lock().unwrap_or_else(|error| error.into_inner()) = current;
+            }
             Ok(WorktreeList {
-                bases: layout.bases(&mut check)?,
+                worktree: if include_tips {
+                    CreationSettings::read(&layout.root)?
+                } else {
+                    None
+                },
+                bases,
+                tips,
                 checkouts,
                 revisions,
                 root: layout.root,
