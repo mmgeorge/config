@@ -79,18 +79,38 @@ fn normalized_path(path: &Path) -> Option<PathBuf> {
     Some(result)
 }
 
-/// Compare Windows paths across separator and ASCII case differences at directory boundaries.
+/// Compare resolved Windows paths one component at a time. Canonicalization can
+/// retain a verbatim drive prefix on a long child while simplifying its parent.
 #[cfg(windows)]
 pub fn path_starts_with(path: &Path, root: &Path) -> bool {
-    let path = path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    let root = root
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    path == root || path.starts_with(&(root.trim_end_matches('/').to_owned() + "/"))
+    use std::path::Prefix::{Disk, UNC, VerbatimDisk};
+
+    if root.as_os_str().is_empty() {
+        return path.as_os_str().is_empty();
+    }
+    let mut components = path.components();
+    root.components().all(|expected| {
+        let Some(actual) = components.next() else {
+            return false;
+        };
+        match (actual, expected) {
+            (Component::Prefix(left), Component::Prefix(right)) => {
+                match (left.kind(), right.kind()) {
+                    (
+                        Disk(drive) | VerbatimDisk(drive),
+                        Disk(root_drive) | VerbatimDisk(root_drive),
+                    ) => drive.eq_ignore_ascii_case(&root_drive),
+                    (UNC(server, share), UNC(root_server, root_share)) => {
+                        server.eq_ignore_ascii_case(root_server)
+                            && share.eq_ignore_ascii_case(root_share)
+                    }
+                    _ => left.as_os_str().eq_ignore_ascii_case(right.as_os_str()),
+                }
+            }
+            (Component::RootDir, Component::RootDir) => true,
+            _ => actual.as_os_str().eq_ignore_ascii_case(expected.as_os_str()),
+        }
+    })
 }
 
 /// Match a directory prefix only at component boundaries.

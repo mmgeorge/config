@@ -8,6 +8,28 @@ fn compiled(source: &str) -> CompiledPermissionDocument {
     CompiledPermissionDocument::compile(parse_permission_document(source).unwrap(), "D:/repo")
 }
 
+/// Windows keeps the verbatim drive prefix on long descendants of a short grant.
+#[cfg(windows)]
+#[test]
+fn long_descendant_keeps_directory_grant() {
+    use forge_permissions::matcher::path_starts_with;
+    use std::path::Path;
+
+    let root = Path::new(r"d:\Library\Scores");
+    let file = Path::new(r"\\?\D:\library\scores")
+        .join("concert".repeat(20))
+        .join("quartet".repeat(20));
+    assert!(path_starts_with(dunce::simplified(&file), root));
+    assert!(!path_starts_with(&file, Path::new(r"D:\library\score")));
+    assert!(!path_starts_with(&file, Path::new(r"E:\library\scores")));
+    assert!(!path_starts_with(Path::new(r"\\.\D:\library\scores"), root));
+    assert!(!path_starts_with(&file, Path::new("")));
+    assert!(path_starts_with(
+        Path::new(r"\\archive\music\scores"),
+        Path::new("//Archive/Music"),
+    ));
+}
+
 /// An unreadable denial must not fall through to a permissive wildcard.
 #[test]
 fn invalid_permission_pattern_preserves_token_error() {
