@@ -50,3 +50,24 @@ async fn live_ticker() {
     assert!(matches!((&input.before[old.bytes.clone()], &input.after[new.bytes.clone()]),
         ("Vovó", "Vovô") | ("ó", "ô")));
 }
+
+/// Keep the initializer's global fallback and literal keys outside the local rename.
+#[tokio::test]
+async fn local_override() {
+    let input = fixture("lua/local_override");
+    let (engine, _) = standalone(Default::default(), 2);
+    let diff = input.compare(&engine).await;
+    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+        panic!("expected one local rename: {:?}", diff.relationships())
+    };
+    let original: Vec<_> = input.before.match_indices("timeout").map(|(i, s)| i..i + s.len()).collect();
+    let revised: Vec<_> = input.after.match_indices("delay").map(|(i, s)| i..i + s.len()).collect();
+    assert_eq!(old.bytes, original[0]);
+    assert_eq!(new.bytes, revised[0]);
+    assert_eq!(uses.len(), 2);
+    // Only the condition and the last table value read the new local.
+    for (source, target) in [(3, 1), (6, 2)] {
+        assert!(uses.iter().any(|(a, b)| a.bytes == original[source] && b.bytes == revised[target]),
+            "missing local use at {:?}: {uses:?}", original[source]);
+    }
+}

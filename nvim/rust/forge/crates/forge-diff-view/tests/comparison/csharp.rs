@@ -60,3 +60,44 @@ async fn stale_filter() {
 async fn pattern_arm() {
     review("csharp/pattern_arm", &[Insert(5), Keep(5, 6)]).await;
 }
+
+/// Does the string arm keep its own binding despite the same name in the numeric arm?
+#[tokio::test]
+async fn pattern_binding() {
+    review("csharp/pattern_binding", &[
+        Change(5, 5, &[
+            Strike(15, "value"),
+            Highlight(15, "title"),
+            Strike(26, "value"),
+            Highlight(26, "title"),
+            Strike(46, "value"),
+            Highlight(46, "title"),
+        ]),
+        Keep(6, 6),
+    ]).await;
+}
+
+/// Does the extension change on the nullable receiver without changing the non-null overload?
+#[tokio::test]
+async fn extension_receiver() {
+    review("csharp/extension_receiver", &[
+        Change(4, 4, &[Strike(25, "Short"), Highlight(25, "Optional")]),
+        Keep(5, 5),
+        Change(7, 7, &[Strike(61, "Short"), Highlight(61, "Optional")]),
+    ]).await;
+}
+
+/// Does the renamed property stay distinct from the local Count argument?
+#[tokio::test]
+async fn record_property() {
+    review("csharp/record_property", &[
+        Change(1, 1, &[Strike(39, "Count"), Highlight(39, "Seats")]),
+        Keep(3, 3),
+        Change(5, 5, &[
+            Strike(27, "Count"),
+            Highlight(27, "Seats"),
+            Strike(40, "Count"),
+            Highlight(40, "Seats"),
+        ]),
+    ]).await;
+}

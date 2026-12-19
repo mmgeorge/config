@@ -56,3 +56,76 @@ async fn captured_scope() {
     assert_eq!(insert.new_lines, 3..4);
     assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
 }
+
+/// A declaration below the return still binds the callback above it.
+#[tokio::test]
+async fn hoisted_formatter() {
+    assert_local_rename(
+        "javascript/hoisted_formatter",
+        ("format(value) {\n    return value.toFixed", "fixed(value)"),
+        ("format)", "fixed)"),
+        ("format", "fixed"),
+    ).await;
+}
+
+/// A body-local binding cannot supply an omitted argument to its own function.
+#[tokio::test]
+async fn default_capture() {
+    assert_local_rename(
+        "javascript/default_capture",
+        ("scale = 2", "zoom = 2"),
+        ("scale })", "zoom })"),
+        ("scale", "zoom"),
+    ).await;
+}
+
+/// Only the value of a shorthand property follows a renamed binding.
+#[tokio::test]
+async fn shorthand_contract() {
+    assert_local_rename(
+        "javascript/shorthand_contract",
+        ("count = shelves", "total = shelves"),
+        ("count,", "total,"),
+        ("count", "total"),
+    ).await;
+}
+
+async fn assert_local_rename(
+    path: &str,
+    declaration: (&str, &str),
+    reference: (&str, &str),
+    names: (&str, &str),
+) {
+    let input = fixture(path);
+    let (engine, _) = standalone(Default::default(), 2);
+    let diff = input.compare(&engine).await;
+    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+        panic!("{path}: expected a single local rename, got {:?}", diff.relationships());
+    };
+    let [(from, to)] = uses.as_ref() else {
+        panic!("{path}: expected just the reference in scope, got {uses:?}");
+    };
+    let range = |text: &str, anchor: &str, name: &str| {
+        let start = text.find(anchor).unwrap();
+        assert!(anchor.starts_with(name));
+        start..start + name.len()
+    };
+    assert_eq!(old.bytes, range(&input.before, declaration.0, names.0));
+    assert_eq!(new.bytes, range(&input.after, declaration.1, names.1));
+    assert_eq!(from.bytes, range(&input.before, reference.0, names.0));
+    assert_eq!(to.bytes, range(&input.after, reference.1, names.1));
+}
+
+/// Both bindings coexist, so switching the callback argument cannot rename either.
+#[tokio::test]
+async fn listener_capture() {
+    let input = fixture("javascript/listener_capture");
+    let (engine, _) = standalone(Default::default(), 2);
+    let diff = input.compare(&engine).await;
+    let [listener] = diff.document(PairId(0)).unwrap().hunks() else {
+        panic!("only the sample callback should change");
+    };
+    assert_eq!(listener.old_lines, 4..5);
+    assert_eq!(listener.new_lines, 4..5);
+    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+}

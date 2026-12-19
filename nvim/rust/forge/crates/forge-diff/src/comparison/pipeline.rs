@@ -58,6 +58,7 @@ pub(crate) fn analyze(context: &ComparisonContext<'_>, raw: AnalysisHandle) -> R
         matching::token::run(context, &mut state)?;
         expressions::resolve(context, &mut state)?;
         relationships::resolve(context, &mut state)?;
+        expressions::retained::resolve(context, &mut state)?;
     } else if matches!(context.pair, DocumentPair::Both(_, _)) {
         use forge_syntax::source::SourceSide::{Old, New};
         state.spans.push(super::Span::Retained(

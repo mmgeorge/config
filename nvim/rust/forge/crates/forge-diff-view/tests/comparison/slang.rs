@@ -69,3 +69,13 @@ async fn reference_mode() {
         Keep(9, 7),
     ]).await;
 }
+
+/// Does the gradient stop at exposure while the signal stays differentiable?
+#[tokio::test]
+async fn gradient_flow() {
+    review("slang/gradient_flow", &[
+        Change(2, 2, &[Highlight(31, "no_diff ")]),
+        Keep(4, 4),
+        Keep(8, 8),
+    ]).await;
+}

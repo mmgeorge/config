@@ -85,7 +85,7 @@ impl RenameReferences {
                 }
             }
             let removed = l.unmatched(&r, before, profile, budget)?;
-            let added = if removed.is_empty() {
+            let mut added = if removed.is_empty() {
                 HashMap::new()
             } else {
                 r.unmatched(&l, after, profile, budget)?
@@ -100,6 +100,16 @@ impl RenameReferences {
                 {
                     pending.push((i, j))
                 }
+            }
+            // Moving a function and editing its predicate breaks exact shape
+            // equality. Require unique candidates and a matching resolved use.
+            if removed.len() == 1 && added.len() == 1
+                && let Some((shape, Some(first))) = removed.iter().next()
+                && !added.contains_key(shape)
+                && let Some(Some(second)) = added.values().next()
+                && changed_operator(*first, *second, before, after)
+            {
+                added.insert(shape.clone(), Some(*second));
             }
             for (shape, first) in removed {
                 let (Some(first), Some(Some(second))) = (first, added.get(&shape)) else {
@@ -157,13 +167,48 @@ struct Declaration<'a> {
     space: Space,
 }
 
-#[derive(Eq, PartialEq, Hash)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 struct Shape<'a> {
     kind: u16,
     space: Space,
     prefix: &'a str,
     suffix: Vec<&'a str>,
     callback: Option<(&'a str, &'a str)>,
+}
+
+fn changed_operator(a: Declaration<'_>, b: Declaration<'_>, before: &ParsedSource, after: &ParsedSource) -> bool {
+    if a.node.kind_id() != b.node.kind_id() || a.space != b.space
+        || a.inner.is_none() || b.inner.is_none() { return false; }
+    let left = before.source().text();
+    let right = after.source().text();
+    if left[a.node.start_byte()..a.name.start_byte()] != right[b.node.start_byte()..b.name.start_byte()] {
+        return false;
+    }
+    let x = &left[a.name.end_byte()..a.node.end_byte()];
+    let y = &right[b.name.end_byte()..b.node.end_byte()];
+    let prefix = crate::source::common_prefix_bytes(x, y);
+    if prefix == 0 { return false; }
+    let operator = |decl: Declaration<'_>| {
+        let at = decl.name.end_byte() + prefix;
+        let op = decl.node.descendant_for_byte_range(at - 1, at)?;
+        (!op.is_named() && matches!(op.kind(), "<" | ">" | "<=" | ">=" | "==" | "!="))
+            .then_some(op.end_byte())
+    };
+    let (Some(end_a), Some(end_b)) = (operator(a), operator(b)) else { return false };
+    if left[end_a..a.node.end_byte()] != right[end_b..b.node.end_byte()] { return false; }
+    let caller = |source: &ParsedSource, decl: Declaration<'_>| {
+        let mut calls = source.references.get()?.iter().filter(|usage| {
+            usage.declaration == Some(decl.name.start_byte())
+                && !decl.node.byte_range().contains(&usage.bytes.start)
+        });
+        let call = &calls.next()?.bytes;
+        if calls.next().is_some() { return None; }
+        let text = source.source().text();
+        let prefix = text[..call.start].rsplit('\n').next()?;
+        let suffix = text[call.end..].split('\n').next()?;
+        suffix.trim_start().starts_with('(').then(|| (prefix.to_owned(), suffix.to_owned()))
+    };
+    caller(before, a).is_some_and(|old| caller(after, b) == Some(old))
 }
 
 impl<'a> Declaration<'a> {
@@ -478,6 +523,9 @@ impl<'a> Index<'a> {
     fn block_pattern<const N: usize>(&mut self, pattern: Node<'a>, scope: usize, spaces: [Space; N]) {
         let mut stack = vec![pattern];
         while let Some(node) = stack.pop() {
+            if (self.profile.pattern_reference)(node) {
+                continue;
+            }
             if self.profile.pattern_names.contains(&node.kind()) {
                 self.names.insert(node.id());
                 for space in spaces {

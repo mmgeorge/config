@@ -68,3 +68,21 @@ async fn download_hint() {
         Keep(5, 5),
     ]).await;
 }
+
+/// Is the separator removed only from the compact badge?
+#[tokio::test]
+async fn inline_space() {
+    review("jsx/inline_space", &[
+        Change(3, 3, &[Strike(27, " ")]),
+        Keep(4, 4),
+    ]).await;
+}
+
+/// Does zero stop rendering as a leading label without changing the visible count?
+#[tokio::test]
+async fn falsy_counter() {
+    review("jsx/falsy_counter", &[
+        Change(4, 4, &[Highlight(14, "> 0 ")]),
+        Keep(5, 5),
+    ]).await;
+}

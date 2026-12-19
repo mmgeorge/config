@@ -62,3 +62,13 @@ async fn color_stop() {
 async fn deduplicate_tag() {
     review("toml/deduplicate_tag", &[LoseDuplicate(5), Keep(7, 6)]).await;
 }
+
+/// Is only the secondary route now a literal name containing a dot?
+#[tokio::test]
+async fn dotted_label() {
+    review("toml/dotted_label", &[
+        Keep(2, 2),
+        Change(3, 3, &[Highlight(0, "\""), Highlight(14, "\"")]),
+        Keep(6, 6),
+    ]).await;
+}

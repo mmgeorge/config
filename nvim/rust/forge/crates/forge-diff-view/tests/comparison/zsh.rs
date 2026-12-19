@@ -57,3 +57,9 @@ async fn stale_binding() {
 async fn region_alias() {
     review("zsh/region_alias", &[Change(2, 2, &[Strike(10, "o"), Highlight(10, "ô")]), Keep(3, 3)]).await;
 }
+
+/// Does the archive glob now expand inside the selected directory alongside live logs?
+#[tokio::test]
+async fn archive_glob() {
+    review("zsh/archive_glob", &[Keep(4, 4), Change(5, 5, &[Strike(28, " ")])]).await;
+}

@@ -65,3 +65,41 @@ async fn replicated_branch() {
 async fn noexcept_overload() {
     review("cpp/noexcept_overload", &[Keep(6, 6), Change(7, 7, &[Highlight(30, "noexcept ")])]).await;
 }
+
+/// Does only the writable subscript gain a bounds check?
+#[tokio::test]
+async fn subscript_overload() {
+    review("cpp/subscript_overload", &[
+        Change(7, 7, &[
+            Strike(21, "["),
+            Highlight(21, ".at("),
+            Strike(29, "]"),
+            Highlight(29, ")"),
+        ]),
+        Keep(10, 10),
+    ]).await;
+}
+
+/// Does unsigned audio gain its own silence level while the wider specialization stays intact?
+#[tokio::test]
+async fn signed_codec() {
+    review("cpp/signed_codec", &[
+        Change(7, 7, &[Strike(30, "int8_t"), Highlight(30, "uint8_t")]),
+        Keep(12, 12),
+    ]).await;
+}
+
+/// Does playback read progress from the media clock while leaving the elapsed time source alone?
+#[tokio::test]
+async fn qualified_clock() {
+    review("cpp/qualified_clock", &[
+        Change(10, 10, &[Strike(11, "wall"), Highlight(11, "media")]),
+        Keep(14, 14),
+    ]).await;
+}
+
+/// Does each iteration see the raised cutoff while keeping the original baseline?
+#[tokio::test]
+async fn live_capture() {
+    review("cpp/live_capture", &[Change(4, 4, &[Highlight(30, "&")]), Keep(5, 5)]).await;
+}

@@ -127,6 +127,7 @@ impl ComparisonFixture {
 
 /// Apply raw edits in both directions without translating byte offsets to lines.
 pub fn assert_inverse(diff: &Diff, before: &str, after: &str) {
+    assert_source_ranges(diff, before, after);
     let file = diff.document(PairId(0)).unwrap();
     assert_eq!(file.source().old().bytes(), before.as_bytes());
     assert_eq!(file.source().new_side().bytes(), after.as_bytes());
@@ -142,6 +143,80 @@ pub fn assert_inverse(diff: &Diff, before: &str, after: &str) {
     }
 }
 
+// Raw edits can round-trip even when a bad token or relationship range would
+// crash a consumer. Check both source partitions independently of display order.
+fn assert_source_ranges(diff: &Diff, before: &str, after: &str) {
+    use SourceSide::{New, Old};
+    let check = |location: &Location, side| {
+        assert_eq!(location.side, side);
+        let source = if side == Old { before } else { after };
+        assert!(source.get(location.bytes.clone()).is_some(), "{location:?}");
+    };
+    for (index, item) in diff.matches().iter().enumerate() {
+        assert!((index + 1..=diff.matches().len()).contains(&item.subtree_end));
+        for (range, side) in [(&item.before, Old), (&item.after, New)] {
+            for location in &diff.locations()[range.clone()] {
+                check(location, side);
+            }
+        }
+    }
+    for link in diff.relationships() {
+        match link {
+            Relationship::Move(from, to) => {
+                check(from, Old);
+                check(to, New);
+            }
+            Relationship::Rename(from, to, uses) => {
+                check(from, Old);
+                check(to, New);
+                for (old, new) in uses.iter() {
+                    check(old, Old);
+                    check(new, New);
+                }
+            }
+            Relationship::Extraction(source, helper, call) => {
+                check(source, Old);
+                check(helper, New);
+                check(call, New);
+            }
+        }
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for span in diff.spans() {
+        match span {
+            Span::Retained(old, new) => {
+                check(old, Old);
+                check(new, New);
+                assert_eq!(before[old.bytes.clone()], after[new.bytes.clone()]);
+                left.push(old.bytes.clone());
+                right.push(new.bytes.clone());
+            }
+            Span::Removed(old, anchor) => {
+                check(old, Old);
+                if let Some(point) = anchor {
+                    check(point, New);
+                    assert!(point.bytes.is_empty());
+                }
+                left.push(old.bytes.clone());
+            }
+            Span::Added(new) => {
+                check(new, New);
+                right.push(new.bytes.clone());
+            }
+        }
+    }
+    for (mut ranges, length) in [(left, before.len()), (right, after.len())] {
+        ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut end = 0;
+        for range in ranges {
+            assert_eq!(range.start, end, "missing or double-counted bytes at {range:?}");
+            end = range.end;
+        }
+        assert_eq!(end, length);
+    }
+}
+
 /// Verify the reviewed comparison records independently of rendered rows.
 pub fn assert_comparison(input: &ComparisonFixture, actual: &Diff, expected: &str) {
     let raw = actual.document(PairId(0)).unwrap();
@@ -154,16 +229,11 @@ pub fn assert_comparison(input: &ComparisonFixture, actual: &Diff, expected: &st
         new = edit.new_bytes.end;
     }
     assert_eq!(input.before[old..], input.after[new..]);
-    for (index, item) in actual.matches().iter().enumerate() {
-        assert!((index + 1..=actual.matches().len()).contains(&item.subtree_end));
+    for item in actual.matches() {
         for location in &actual.locations()[item.before.clone()] {
-            assert_eq!(location.side, SourceSide::Old);
-            assert!(input.before.get(location.bytes.clone()).is_some());
             assert!(actual.counterparts(location).next().is_some());
         }
         for location in &actual.locations()[item.after.clone()] {
-            assert_eq!(location.side, SourceSide::New);
-            assert!(input.after.get(location.bytes.clone()).is_some());
             assert!(actual.counterparts(location).next().is_some());
         }
     }

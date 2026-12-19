@@ -1,0 +1,8 @@
+local: &local
+  timeout: 5
+remote: &remote
+  timeout: 30
+archive:
+  <<: [*local, *remote]
+preview:
+  <<: [*local, *remote]

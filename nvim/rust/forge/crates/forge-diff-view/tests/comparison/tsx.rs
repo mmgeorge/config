@@ -62,3 +62,27 @@ async fn fallback_message() {
 async fn redundant_rule() {
     review("tsx/redundant_rule", &[LoseDuplicate(7), Keep(9, 8)]).await;
 }
+
+/// Does the generic parameter rename leave the same-spelled JSX tag intact?
+#[tokio::test]
+async fn type_and_tag() {
+    review("tsx/type_and_tag", &[
+        Keep(1, 1),
+        Change(5, 5, &[Strike(24, "Item"), Highlight(24, "Entry")]),
+        Change(6, 6, &[Strike(9, "Item"), Highlight(9, "Entry")]),
+        Change(7, 7, &[Strike(16, "Item"), Highlight(16, "Entry")]),
+        Keep(9, 9),
+    ]).await;
+}
+
+/// Does the inner handler keep the group captured by the outer mapping independently of its row key?
+#[tokio::test]
+async fn nested_click() {
+    review("tsx/nested_click", &[
+        Keep(5, 5),
+        Change(7, 7, &[Strike(27, "group"), Highlight(27, "section")]),
+        Change(8, 8, &[Strike(14, "group"), Highlight(14, "section")]),
+        Change(9, 9, &[Strike(7, "group"), Highlight(7, "section")]),
+        Change(10, 10, &[Strike(46, "group"), Highlight(46, "section")]),
+    ]).await;
+}

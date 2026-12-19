@@ -306,6 +306,7 @@ impl DeclarationPartition {
         if language != new.language() || !language.supports(LanguageCapability::Declarations) {
             return Ok(None);
         }
+        let sources = [old.source().text(), new.source().text()];
         let (old, new) = (Boundaries::of(old, budget)?, Boundaries::of(new, budget)?);
         let mut anchors = Vec::new();
         enum Pending {
@@ -323,7 +324,32 @@ impl DeclarationPartition {
                 }
                 Pending::Siblings(old_parent, new_parent) => {
                     let (before, old_index) = old.children(old_parent);
-                    let (after, new_index) = new.children(new_parent);
+                    let (mut after, new_index) = new.children(new_parent);
+                    // A name exchange would otherwise anchor the two intact
+                    // implementations in reverse order, splitting both bodies.
+                    if before.len() == after.len() {
+                        let positions = unique_index(&before);
+                        let unchanged = |i: usize| {
+                            let a = &old.declarations[old_index[i]];
+                            let b = &new.declarations[new_index[i]];
+                            a.callable && b.callable && a.role == b.role && a.name != b.name
+                                && !a.detail_bytes.is_empty()
+                                && sources[0][a.source_bytes.clone()].replacen(&a.name, &b.name, 1)
+                                    == sources[1][b.source_bytes.clone()]
+                        };
+                        for i in 0..before.len() {
+                            if let Some(&Some(j)) = positions.get(after[i].identity)
+                                && i < j && after[j].identity == before[i].identity
+                                && positions.get(before[i].identity) == Some(&Some(i))
+                                && unchanged(i) && unchanged(j)
+                                && sources[0][old.declarations[old_index[i]].detail_bytes.clone()]
+                                    != sources[0][old.declarations[old_index[j]].detail_bytes.clone()]
+                            {
+                                after[i].identity = before[i].identity;
+                                after[j].identity = before[j].identity;
+                            }
+                        }
+                    }
                     let mut ordered = ordered_declarations(&before, &after);
                     let method = |i: usize| old.declarations[old_index[i]].role == SourceDeclarationRole::Method;
                     // A method swap can leave two equally long anchor chains. Prefer the

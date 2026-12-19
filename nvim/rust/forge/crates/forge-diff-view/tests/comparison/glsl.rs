@@ -60,3 +60,13 @@ async fn local_glow() {
 async fn diffuse_alpha() {
     review("glsl/diffuse_alpha", &[Change(3, 3, &[Strike(28, "* opacity ")]), Keep(4, 4)]).await;
 }
+
+/// Is only the normal interpolated without perspective correction?
+#[tokio::test]
+async fn varying_qualifier() {
+    review("glsl/varying_qualifier", &[
+        Change(2, 2, &[Strike(21, "smooth"), Highlight(21, "noperspective")]),
+        Keep(3, 3),
+        Keep(7, 7),
+    ]).await;
+}

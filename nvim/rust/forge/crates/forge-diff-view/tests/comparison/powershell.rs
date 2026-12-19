@@ -67,3 +67,38 @@ async fn unc_path() {
         Change(4, 4, &[Strike(45, "Name"), Highlight(45, "BaseName")]),
     ]).await;
 }
+
+/// Does the nested pipeline use the outer group for the heading and its own item for the file?
+#[tokio::test]
+async fn pipeline_scope() {
+    review("powershell/pipeline_scope", &[
+        Change(6, 6, &[Strike(26, "_"), Highlight(26, "group")]),
+        Keep(7, 7),
+    ]).await;
+}
+
+/// Does the counter survive the function call while the local retry count stays local?
+#[tokio::test]
+async fn script_counter() {
+    review("powershell/script_counter", &[
+        Change(5, 5, &[Highlight(5, "script:")]),
+        Keep(6, 6),
+    ]).await;
+}
+
+/// Does the parameter alias preserve the old argument name at the call site?
+#[tokio::test]
+async fn parameter_alias() {
+    review("powershell/parameter_alias", &[
+        Insert(3),
+        Change(3, 4, &[Strike(14, "Width"), Highlight(14, "Columns")]),
+        Change(6, 7, &[Strike(32, "Width"), Highlight(32, "Columns")]),
+        Keep(9, 10),
+    ]).await;
+}
+
+/// Does only the continuation become indented inside the literal help text?
+#[tokio::test]
+async fn indented_help() {
+    review("powershell/indented_help", &[Change(4, 4, &[Highlight(0, "    ")]), Keep(5, 5)]).await;
+}

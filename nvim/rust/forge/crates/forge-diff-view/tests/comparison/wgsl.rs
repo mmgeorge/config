@@ -68,3 +68,22 @@ async fn safe_shift() {
         Keep(4, 4),
     ]).await;
 }
+
+/// Does the output change to the next bin without changing the read address?
+#[tokio::test]
+async fn dynamic_index() {
+    review("wgsl/dynamic_index", &[
+        Keep(7, 7),
+        Change(8, 8, &[Highlight(16, " + 1u")]),
+    ]).await;
+}
+
+/// Which varying should use the fragment centroid on partially covered pixels?
+#[tokio::test]
+async fn sample_location() {
+    review("wgsl/sample_location", &[
+        Change(2, 2, &[Strike(43, "center"), Highlight(43, "centroid")]),
+        Keep(3, 3),
+        Keep(7, 7),
+    ]).await;
+}

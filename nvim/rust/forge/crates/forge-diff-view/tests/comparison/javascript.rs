@@ -57,3 +57,46 @@ async fn preview_copy() {
 async fn event_detail() {
     review("javascript/event_detail", &[Delete(3), Keep(7, 6)]).await;
 }
+
+/// Does the earlier callback reference follow the local formatter while its module namesake stays unchanged?
+#[tokio::test]
+async fn hoisted_formatter() {
+    review("javascript/hoisted_formatter", &[
+        Keep(1, 1),
+        Change(6, 6, &[Strike(22, "format"), Highlight(22, "fixed")]),
+        Change(8, 8, &[Strike(11, "format"), Highlight(11, "fixed")]),
+        Keep(13, 13),
+    ]).await;
+}
+
+/// Does the default still read the outer setting despite a local declaration in the body?
+#[tokio::test]
+async fn default_capture() {
+    review("javascript/default_capture", &[
+        Change(1, 1, &[Strike(6, "scale"), Highlight(6, "zoom")]),
+        Change(3, 3, &[Strike(42, "scale"), Highlight(42, "zoom")]),
+        Keep(4, 4),
+        Keep(5, 5),
+    ]).await;
+}
+
+/// Does the consumer still get the old key after the local value changes name?
+#[tokio::test]
+async fn shorthand_contract() {
+    review("javascript/shorthand_contract", &[
+        Change(2, 2, &[Strike(8, "count"), Highlight(8, "total")]),
+        Change(4, 4, &[Highlight(9, ": total")]),
+        Keep(5, 5),
+    ]).await;
+}
+
+/// Does the queued sample now use the batch delay while the flush stays on the global timer?
+#[tokio::test]
+async fn listener_capture() {
+    review("javascript/listener_capture", &[
+        Keep(1, 1),
+        Keep(4, 4),
+        Change(5, 5, &[Strike(40, "delay"), Highlight(40, "interval")]),
+        Keep(6, 6),
+    ]).await;
+}

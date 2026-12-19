@@ -16,10 +16,18 @@ pub(super) fn boundaries(
     added: &mut [Range<usize>],
 ) -> Option<()> {
     match (removed, added) {
-        ([], [span]) => *span = with_separator(new, old, span.clone())?,
+        ([], [span]) => {
+            *span = match super::literal::spacing_edit(old, new) {
+                Some((removed, inserted)) if removed.is_empty() => inserted,
+                _ => with_separator(new, old, span.clone())?,
+            };
+        }
         ([part], []) => {
             let start = part.old_column;
-            let range = with_separator(old, new, start..start + part.text.len())?;
+            let range = match super::literal::spacing_edit(old, new) {
+                Some((removed, inserted)) if inserted.is_empty() => removed,
+                _ => with_separator(old, new, start..start + part.text.len())?,
+            };
             part.text = before.source().view(old.get(range.clone())?)?;
             part.old_column = range.start;
             part.column = range.start;
@@ -174,6 +182,11 @@ pub(super) fn refine_row(
                 if removed.is_empty() && let Some(unit) = &mut row.structural {
                     unit.change = Change::Insertion;
                 }
+            } else if let Some((callee, target, operator)) = extended_argument(old, value) {
+                removed[index].text.truncate(callee);
+                row.spans[i].end = range.start + target;
+                row.spans.insert(i + 1, range.start + operator..range.end - 1);
+                i += 1;
             } else if let Some((literal, operator)) = rules::extended_literal(old, value) {
                 row.spans[i].end = range.start + literal;
                 row.spans.insert(i + 1, range.start + operator..range.end);
@@ -195,6 +208,19 @@ pub(super) fn refine_row(
         }
         i += 1;
     }
+}
+
+/// Locate a retained argument when a new callee takes an extended expression.
+fn extended_argument(old: &str, new: &str) -> Option<(usize, usize, usize)> {
+    let (name, argument) = old.strip_suffix(')')?.split_once('(')?;
+    let (target, expression) = new.strip_suffix(')')?.split_once('(')?;
+    if !rules::identifier(name) || !target.split('.').all(rules::identifier)
+        || argument.is_empty() || argument.contains(['(', ')', ',']) {
+        return None;
+    }
+    let tail = expression.strip_prefix(argument)?;
+    rules::binary_extension(tail.trim_start())
+        .then_some((name.len(), target.len(), target.len() + 1 + argument.len()))
 }
 
 #[cfg(test)]

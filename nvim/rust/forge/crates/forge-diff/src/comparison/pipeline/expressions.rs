@@ -9,6 +9,8 @@ use forge_syntax::{
 };
 use std::{collections::{BTreeMap, HashMap, HashSet}, ops::Range};
 
+pub(super) mod retained;
+
 type BindingKey<'a> = (Option<usize>, &'a str);
 
 #[derive(Clone, Copy)]

@@ -16,6 +16,8 @@ The [diff engine](diff-presentation.md) compares those units across snapshots. T
 
 ## Declarations and coordinates
 
+Hunk context has its own query pack. An edit deep inside a method can bring the unchanged method and class headers into view. A configuration edit can bring in an enclosing mapping key. The syntax layer finds the innermost captured scope and up to two ancestors in the same parse tree. The presenter includes unchanged boundary rows with their original coordinates. These rows provide context without extending the raw edit or requiring a declaration outline.
+
 Rust, TypeScript, TSX, JavaScript, Bash, Lua, Kotlin, Go and C++ have profiles for matching renamed declarations to references in the same file. Each grammar adapter supplies scope and binding rules. For example, the Go adapter looks for a named receiver type. The C++ adapter needs explicit types for the receiver and a single argument. These checks cover a subset of method calls and cannot resolve arbitrary overloads or infer runtime types.
 
 Rust, TypeScript, TSX, JavaScript and Lua expose source declarations. [Planning](planning.md) also supports declaration projection for Rust, TypeScript, TSX and Lua. Some projected signatures are incomplete according to the source grammar. Forge supplies temporary syntax during parsing and maps the result back to the plan. Only the authored text appears in the saved document.

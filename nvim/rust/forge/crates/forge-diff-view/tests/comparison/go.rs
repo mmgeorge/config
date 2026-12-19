@@ -64,3 +64,29 @@ async fn checkpoint_copy() {
 async fn trimmed_suffix() {
     review("go/trimmed_suffix", &[Keep(6, 6), Delete(7)]).await;
 }
+
+/// Does a successful refresh now update the returned value instead of shadowing it?
+#[tokio::test]
+async fn branch_rebinding() {
+    review("go/branch_rebinding", &[Change(6, 6, &[Strike(8, ":")]), Keep(7, 7)]).await;
+}
+
+/// Does the inner receiver keep the bin method while both uses of the outer receiver change?
+#[tokio::test]
+async fn receiver_conflict() {
+    review("go/receiver_conflict", &[
+        Change(6, 6, &[Strike(15, "Free"), Highlight(15, "Available")]),
+        Change(10, 10, &[Strike(10, "Free"), Highlight(10, "Available")]),
+        Keep(14, 14),
+        Change(16, 16, &[Strike(14, "Free"), Highlight(14, "Available")]),
+    ]).await;
+}
+
+/// Does a deferred close failure reach the named result without overwriting a read failure?
+#[tokio::test]
+async fn result_cleanup() {
+    review("go/result_cleanup", &[
+        Change(8, 8, &[Strike(3, "_"), Highlight(3, "err")]),
+        Keep(11, 11),
+    ]).await;
+}

@@ -1,0 +1,7 @@
+checklists:
+  print: |-
+    - Collect samples
+    - Label jars
+    - Store samples
+  packing: |-
+    - Label jars

@@ -60,3 +60,15 @@ async fn array_forwarding() {
 async fn counter_rotation() {
     review("bash/counter_rotation", &[Keep(3, 3), Change(4, 4, &[Strike(12, "14"), Highlight(12, "90")])]).await;
 }
+
+/// Does the log path become a single argument while its parent directory stays unchanged?
+#[tokio::test]
+async fn field_join() {
+    review("bash/field_join", &[Keep(4, 4), Change(5, 5, &[Strike(39, " ")])]).await;
+}
+
+/// Does the notice indent its second line while the venue stays flush left?
+#[tokio::test]
+async fn notice_indent() {
+    review("bash/notice_indent", &[Keep(5, 5), Change(6, 6, &[Highlight(0, "  ")])]).await;
+}

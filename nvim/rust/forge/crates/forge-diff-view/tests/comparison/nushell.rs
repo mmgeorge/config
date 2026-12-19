@@ -62,3 +62,13 @@ async fn repeated_catalog() {
 async fn signed_residual() {
     review("nushell/signed_residual", &[Keep(4, 4), Change(5, 5, &[Highlight(40, " | math abs")])]).await;
 }
+
+/// Can a missing extension now reach the fallback without relaxing the name column?
+#[tokio::test]
+async fn optional_cell() {
+    review("nushell/optional_cell", &[
+        Keep(3, 3),
+        Change(4, 4, &[Highlight(38, "?")]),
+        Keep(5, 5),
+    ]).await;
+}

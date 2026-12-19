@@ -237,3 +237,201 @@ async fn incomplete_call() {
 async fn duplicate_flush() {
     review("typescript/duplicate_flush", &[LoseDuplicate(5), Keep(7, 6)]).await;
 }
+
+/// Keep both phase methods under their original names when their formulas trade places.
+#[tokio::test]
+async fn phase_bodies() {
+    review("typescript/phase_bodies", &[
+        Change(4, 4, &[Strike(20, "0.4"), Highlight(20, "0.6")]),
+        Change(9, 9, &[Strike(20, "0.6"), Highlight(20, "0.4")]),
+        Keep(14, 14),
+    ]).await;
+}
+
+/// Swap filter labels and callers while retaining the two different cutoffs.
+#[tokio::test]
+async fn filter_names() {
+    review("typescript/filter_names", &[
+        Change(2, 2, &[Strike(9, "high"), Highlight(9, "low")]),
+        Change(7, 7, &[Strike(9, "low"), Highlight(9, "high")]),
+        Change(12, 12, &[Strike(26, "highPass"), Highlight(26, "lowPass")]),
+        Change(13, 13, &[Strike(28, "lowPass"), Highlight(28, "highPass")]),
+    ]).await;
+}
+
+/// Preserve the original monitor and show the new channel as an independent addition.
+#[tokio::test]
+async fn monitor_copy() {
+    review("typescript/monitor_copy", &[
+        Keep(3, 3),
+        Insert(5),
+        Insert(6),
+        Insert(7),
+        Insert(8),
+        Keep(5, 9),
+    ]).await;
+}
+
+/// Move a nested preset and change only the speaker gain, leaving the adjacent mute flags attached.
+#[tokio::test]
+async fn preset_owner() {
+    review("typescript/preset_owner", &[
+        Keep(6, 2),
+        Keep(7, 3),
+        Keep(8, 4),
+        Keep(9, 5),
+        Keep(2, 6),
+        Change(3, 7, &[Strike(10, "0.5"), Highlight(10, "0.7")]),
+        Keep(4, 8),
+        Keep(5, 9),
+    ]).await;
+}
+
+/// Keep the numeric thresholds stationary while their caveat changes owner.
+#[tokio::test]
+async fn meter_doc() {
+    review("typescript/meter_doc", &[
+        Keep(2, 1),
+        Keep(3, 2),
+        Keep(1, 3),
+        Keep(4, 4),
+    ]).await;
+}
+
+/// Preserve the limiter when the last two stages move before the gain stage.
+#[tokio::test]
+async fn rack_rotation() {
+    review("typescript/rack_rotation", &[
+        Keep(3, 2),
+        Keep(4, 3),
+        Keep(2, 4),
+    ]).await;
+}
+
+/// Interleave two channel groups while keeping gain and delay settings on the correct side.
+#[tokio::test]
+async fn stereo_order() {
+    review("typescript/stereo_order", &[
+        Keep(2, 2),
+        Keep(5, 3),
+        Keep(3, 4),
+        Keep(6, 5),
+        Keep(4, 6),
+        Keep(7, 7),
+    ]).await;
+}
+
+/// Keep the moved master control out of the neighboring channel replacement.
+#[tokio::test]
+async fn moved_control() {
+    review("typescript/moved_control", &[
+        Change(3, 2, &[Strike(9, "cue"), Highlight(9, "aux")]),
+        Keep(4, 3),
+        Keep(2, 4),
+    ]).await;
+}
+
+/// Expand only the preview conversion and keep the master call intact.
+#[tokio::test]
+async fn partial_inline() {
+    review("typescript/partial_inline", &[
+        Keep(3, 3),
+        Change(6, 6, &[Strike(16, "ticks"), Highlight(16, "Math.round"), Highlight(31, " * 960")]),
+        Keep(7, 7),
+    ]).await;
+}
+
+/// Show the enclosing method change independently of the nested predicate.
+#[tokio::test]
+async fn filter_callback() {
+    review("typescript/filter_callback", &[
+        Change(3, 3, &[
+            Strike(16, "some"),
+            Highlight(16, "every"),
+            Strike(49, "0.8"),
+            Highlight(49, "0.6"),
+        ]),
+        Keep(6, 6),
+    ]).await;
+}
+
+/// Preserve the template hole and raw escape when the fixed gap changes.
+#[tokio::test]
+async fn raw_padding() {
+    review("typescript/raw_padding", &[
+        Keep(2, 2),
+        Change(3, 3, &[Highlight(37, " ")]),
+    ]).await;
+}
+
+/// Expose the extra literal padding without changing the narrow caption.
+#[tokio::test]
+async fn label_padding() {
+    review("typescript/label_padding", &[
+        Keep(1, 1),
+        Change(2, 2, &[Highlight(15, "   ")]),
+        Keep(3, 3),
+    ]).await;
+}
+
+/// Rename the inferred element in the true branch while keeping the outer fallback type.
+#[tokio::test]
+async fn inferred_head() {
+    review("typescript/inferred_head", &[
+        Keep(1, 1),
+        Change(3, 3, &[Strike(33, "Item"), Highlight(33, "Head")]),
+        Change(4, 4, &[Strike(4, "Item"), Highlight(4, "Head")]),
+        Keep(5, 5),
+    ]).await;
+}
+
+/// Keep the channel union outside the mapped key's scope.
+#[tokio::test]
+async fn mapped_channel() {
+    review("typescript/mapped_channel", &[
+        Keep(1, 1),
+        Change(4, 4, &[
+            Strike(3, "Channel"),
+            Highlight(3, "Key"),
+            Strike(32, "Channel"),
+            Highlight(32, "Key"),
+        ]),
+        Keep(7, 7),
+    ]).await;
+}
+
+/// Narrow only the text overload while leaving the implementation signature intact.
+#[tokio::test]
+async fn cue_overloads() {
+    review("typescript/cue_overloads", &[
+        Keep(1, 1),
+        Change(2, 2, &[Strike(39, " | null")]),
+        Keep(4, 4),
+        Keep(8, 8),
+    ]).await;
+}
+
+/// Keep public title and label keys intact across a destructured alias rename.
+#[tokio::test]
+async fn destructured_caption() {
+    review("typescript/destructured_caption", &[
+        Change(4, 4, &[Strike(27, "caption"), Highlight(27, "heading")]),
+        Change(5, 5, &[
+            Strike(31, "caption"),
+            Highlight(31, "heading"),
+            Strike(41, "caption"),
+            Highlight(41, "heading"),
+        ]),
+        Keep(8, 8),
+    ]).await;
+}
+
+/// Change a constructor property and its receiver use while keeping the method parameter local.
+#[tokio::test]
+async fn parameter_property() {
+    review("typescript/parameter_property", &[
+        Change(3, 3, &[Strike(22, "input"), Highlight(22, "channel")]),
+        Keep(6, 6),
+        Change(7, 7, &[Strike(16, "input"), Highlight(16, "channel")]),
+    ]).await;
+}

@@ -58,17 +58,23 @@ pub(crate) fn publish(
     // Normalized subjects can cover an entire declarator. Never replace a resolved
     // identifier with that wider range or pair it with a different overload.
     let mut declarations = BTreeMap::new();
+    let mut names = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
     for (side, body, name) in &state.decisions.declarations {
         context.check()?;
         let source = if *side == Old { old } else { new };
         let key = (source[body.start..name.start].trim(), source[name.end..body.end].trim());
         let entry = declarations.entry(key).or_insert([Vec::new(), Vec::new()]);
+        names[usize::from(*side == New)].insert(&source[name.clone()]);
         entry[usize::from(*side == New)].push(name);
     }
     for [a, b] in declarations.into_values() {
         let ([first], [second]) = (&a[..], &b[..]) else { continue };
         let (first, second) = (*first, *second);
-        if old[first.clone()] == new[second.clone()] { continue; }
+        // Exchanging implementations under surviving names is insufficient
+        // evidence for two renames. Resolved lexical pairs take precedence.
+        if names[1].contains(&old[first.clone()]) || names[0].contains(&new[second.clone()]) {
+            continue;
+        }
         if pairs.range(first.clone()).next().is_none() {
             pairs.insert(first.start, (first, second));
         }

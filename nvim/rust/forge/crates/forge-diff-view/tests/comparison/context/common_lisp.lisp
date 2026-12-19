@@ -1,0 +1,7 @@
+(defun preview () 0)
+(defun score (hits misses)
+  (let ((total (+ hits misses)))
+    (if (zerop total)
+        (preview)
+        (let ((points (/ (* 100 hits) total)))
+          (min points 75)))))

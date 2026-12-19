@@ -66,6 +66,10 @@ pub(super) fn isolated_substitution(
     let left = a.content;
     let right = b.content;
     if left.is_empty() || right.is_empty() || left == right { return false; }
+    if a.subject == b.subject && left.contains(char::is_alphanumeric)
+        && crate::matching::token::literal::spacing_edit(left, right).is_some() {
+        return true;
+    }
     let repeated_edit = || {
         let Some(change) = word_change(left, right) else { return false };
         neighbors.into_iter().flatten().any(|(old, new)| {
@@ -94,7 +98,22 @@ pub(super) fn isolated_substitution(
         (Some(Subject::Key(name)), None) => return retained_field(left, right, name),
         (None, Some(Subject::Key(name))) => return retained_field(right, left, name),
         (Some(Subject::Key(_)), _) | (_, Some(Subject::Key(_))) => return false,
+        (Some(Subject::Call(_)), Some(Subject::Call(_))) => {
+            // A nested invocation is a stronger anchor than an empty
+            // argument list or a shared scalar default.
+            return left.split_once('(').zip(right.split_once('('))
+                .is_some_and(|((_, args), (_, revised))| {
+                    args == revised && args.contains('(') && args.contains(char::is_alphabetic)
+                });
+        }
+        (Some(Subject::Call(_)), None) => return extended_call(left, right),
+        (None, Some(Subject::Call(_))) => return extended_call(right, left),
         (Some(Subject::Call(_)), _) | (_, Some(Subject::Call(_))) => return false,
+        (Some(Subject::Binding(x)), Some(Subject::Binding(y))) if x != y
+            && left.strip_prefix(x) == right.strip_prefix(y)
+            && (x == "_" || y == "_"
+                || x.strip_suffix(y).is_some_and(|head| head.ends_with('.'))
+                || y.strip_suffix(x).is_some_and(|head| head.ends_with('.'))) => return true,
         (Some(Subject::Binding(_) | Subject::Declaration(_)),
             Some(Subject::Binding(_) | Subject::Declaration(_))) if a.subject != b.subject => {
             if repeated_edit() { return true; }
@@ -102,7 +121,7 @@ pub(super) fn isolated_substitution(
         _ => {}
     }
     if a.subject.is_none() && b.subject.is_none()
-        && (repeated_edit() || local_edit(left, right)) {
+        && (repeated_edit() || local_edit(left, right) || stable_syntax(left, right)) {
         return true;
     }
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -120,10 +139,60 @@ pub(super) fn isolated_substitution(
     let marked_text = prefix.starts_with('#') || prefix.ends_with("{{") && suffix.starts_with("}}");
     let assignment = !prefix.is_empty() && suffix.starts_with('=') && !suffix.starts_with("==")
         || suffix.strip_prefix('+').is_some_and(|rest| rest.starts_with('=') && rest.contains(word));
-    marked_text || assignment
+    let header = suffix == "{" && !prefix.is_empty() && prefix.chars().all(word);
+    let operand = suffix.is_empty() && !prefix.is_empty()
+        && (prefix == "?" || prefix.chars().all(|c| c.is_ascii_uppercase()));
+    marked_text || assignment || header || operand
         || prefix.contains(word) && suffix.contains(word) && prefix.ends_with('{') && suffix.starts_with('}')
         || prefix.ends_with('.') && suffix.starts_with('(') && suffix.contains(word)
         || suffix == ";" && prefix.chars().all(word) && !prefix.is_empty()
+}
+
+/// Recognize a qualified call followed by arithmetic on the same argument.
+fn extended_call(call: &str, expression: &str) -> bool {
+    let Some((_, argument)) = call.split_once('(') else { return false };
+    let Some((path, rest)) = expression.split_once('(') else { return false };
+    argument.ends_with(')') && argument.contains(char::is_alphabetic)
+        && path.contains("::") && path.split("::").all(|name| !name.is_empty()
+            && name.chars().all(|c| c == '_' || c.is_alphanumeric()))
+        && rest.strip_prefix(argument).is_some_and(|tail| {
+            crate::matching::token::rules::binary_extension(tail.trim_start())
+        })
+}
+
+/// Pair short expressions by their retained operators, operands or repeated binding.
+fn stable_syntax(old: &str, new: &str) -> bool {
+    if let Some((name, _)) = word_change(old, new)
+        && runs(old).filter(|word| *word == name).nth(1).is_some() {
+        return true;
+    }
+    let digits = |c: char| c.is_ascii_digit();
+    let head = old.trim_end_matches(digits);
+    if head.len() < old.len() && head == new.trim_end_matches(digits) && head.len() < new.len()
+        && head.contains(char::is_alphabetic) && head.trim_end().ends_with(['=', '-']) {
+        return true;
+    }
+    let mut left = runs(old);
+    let mut right = runs(new);
+    let Some((prefix, revised_prefix)) = left.next().zip(right.next()) else { return false };
+    let Some((operand, revised)) = left.next().zip(right.next()) else { return false };
+    let Some((tail, revised_tail)) = left.next().zip(right.next()) else { return false };
+    if !operand.contains(char::is_alphabetic) || !revised.contains(char::is_alphabetic) {
+        return false;
+    }
+    if operand == revised {
+        // Preserve the operand when a prefix replaces a postfix between
+        // the same outer delimiters.
+        let operator = |text: &str| text.len() == 1 && text.starts_with(|c: char| c.is_ascii_punctuation());
+        return left.next().is_none() && right.next().is_none()
+            && (prefix.strip_prefix(revised_prefix).is_some_and(operator)
+                && revised_tail.strip_suffix(tail).is_some_and(operator)
+                || revised_prefix.strip_prefix(prefix).is_some_and(operator)
+                    && tail.strip_suffix(revised_tail).is_some_and(operator));
+    }
+    // Two swapped operands share no ordered pair of words.
+    prefix == revised_prefix && prefix.contains(['[', '(']) && tail == revised_tail && tail.contains(',')
+        && left.next() == Some(revised) && right.next() == Some(operand) && left.eq(right)
 }
 
 /// Require one consistent identifier substitution with all separators retained.

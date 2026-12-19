@@ -36,6 +36,27 @@ async fn shadowed_rename() {
 }
 
 #[tokio::test]
+async fn extracted_component() {
+    let input = fixture("tsx/extract_price");
+    let comparison = compare(&engine(Default::default()), &input.before, &input.after, input.language).await;
+    let mut view = comparison.combined();
+    let blocks = frame(&mut view, one_row());
+    let actual = rows(&blocks, 0);
+    for line in [7, 13] {
+        let row = revised(&actual, line);
+        assert_eq!(row.old, Some(7));
+        assert_eq!(row.text, input.after.lines().nth(line - 1).unwrap());
+    }
+    assert!(blocks.iter().flat_map(|block| block.text.wire_rows()).any(|line| line.contains("extracted L7–7")));
+    view.toggle_extraction(6).unwrap();
+    let expanded = rows(&frame(&mut view, one_row()), 0);
+    let original = input.before.lines().nth(6).unwrap();
+    assert_eq!(expanded.iter().filter(|row| row.old == Some(7) && row.kind == '-' && row.text == original).count(), 1);
+    view.toggle_extraction(6).unwrap();
+    assert_eq!(frame(&mut view, one_row()), blocks);
+}
+
+#[tokio::test]
 async fn split_handoff() {
     let comparison = typescript("split_handoff").await;
     let mut view = comparison.combined();

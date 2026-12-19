@@ -61,3 +61,37 @@ async fn alias_copy() {
 async fn folded_copy() {
     review("yaml/folded_copy", &[Keep(3, 3), Change(6, 6, &[Strike(23, "Nord"), Highlight(23, "Sud")])]).await;
 }
+
+/// Do the first two lines fold together while the paragraph break and long alert remain intact?
+#[tokio::test]
+async fn fold_boundary() {
+    review("yaml/fold_boundary", &[
+        Change(2, 2, &[Strike(9, "|"), Highlight(9, ">")]),
+        Keep(3, 3),
+        Keep(4, 4),
+        Keep(6, 6),
+        Keep(7, 7),
+    ]).await;
+}
+
+/// Which source wins the conflicting timeout in the merged policy?
+#[tokio::test]
+async fn merge_priority() {
+    review("yaml/merge_priority", &[
+        Keep(1, 1),
+        Keep(3, 3),
+        Change(6, 6, &[Strike(8, "local"), Highlight(8, "remote"), Strike(17, "remote"), Highlight(17, "local")]),
+        Keep(8, 8),
+    ]).await;
+}
+
+/// Which extra indentation becomes part of the nested task in the generated checklist?
+#[tokio::test]
+async fn literal_margin() {
+    review("yaml/literal_margin", &[
+        Keep(3, 3),
+        Change(4, 4, &[Highlight(4, "  ")]),
+        Keep(5, 5),
+        Keep(7, 7),
+    ]).await;
+}

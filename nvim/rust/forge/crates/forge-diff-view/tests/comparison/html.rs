@@ -60,3 +60,23 @@ async fn soft_break() {
 async fn speaker_name() {
     review("html/speaker_name", &[Change(3, 3, &[Strike(27, "e"), Highlight(27, "é")]), Keep(5, 5)]).await;
 }
+
+/// Does only the English translation gain a separator between its words?
+#[tokio::test]
+async fn word_boundary() {
+    review("html/word_boundary", &[
+        Change(3, 3, &[Highlight(26, " ")]),
+        Keep(6, 6),
+    ]).await;
+}
+
+/// Does only the label target change between the similar quantity controls?
+#[tokio::test]
+async fn label_owner() {
+    review("html/label_owner", &[
+        Change(3, 3, &[Strike(14, "adults"), Highlight(14, "children")]),
+        Keep(4, 4),
+        Keep(5, 5),
+        Keep(6, 6),
+    ]).await;
+}

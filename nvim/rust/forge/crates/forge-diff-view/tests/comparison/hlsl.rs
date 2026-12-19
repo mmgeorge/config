@@ -59,3 +59,13 @@ async fn clip_plane() {
 async fn premultiply() {
     review("hlsl/premultiply", &[Change(3, 3, &[Highlight(26, " * coverage")]), Keep(5, 5)]).await;
 }
+
+/// Which matrix changes storage layout without changing multiplication order?
+#[tokio::test]
+async fn pack_axis() {
+    review("hlsl/pack_axis", &[
+        Change(3, 3, &[Strike(4, "row_major"), Highlight(4, "column_major")]),
+        Keep(4, 4),
+        Keep(8, 8),
+    ]).await;
+}

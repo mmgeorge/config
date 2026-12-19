@@ -1,0 +1,4 @@
+fn render(mixer: &mut Mixer) {
+    mixer.render(0, |x| x.clamp(-1.0, 1.0));
+    mixer.render(1, |x| x.clamp(-1.0, 1.0));
+}

@@ -23,6 +23,8 @@ pub(super) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
     let timer = context.budget.profile().measure("relationships.blocks");
     let mut headers = HashMap::new();
     let mut bodies = HashMap::new();
+    let mut scanned = HashSet::new();
+    let mut fields = HashMap::new();
     for (index, edit) in state.raw.hunks().iter().enumerate() {
         for (side, source, lines, bytes) in [
             (0, before, &edit.old_lines, &edit.old_bytes),
@@ -36,14 +38,40 @@ pub(super) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
                 byte += text.len() + 1;
                 if source.source().bytes().get(byte - 1) == Some(&b'\r') { byte += 1; }
                 let header = text.trim();
-                if !header.ends_with('{') || !header.contains('(') || header.starts_with("if ") { continue; }
+                if !header.ends_with('{') || header.starts_with("if ") { continue; }
+                let field = if header.contains('(') {
+                    None
+                } else {
+                    let first = start + text.len() - text.trim_start().len();
+                    let Some((parent, unit)) = super::exact::sibling(state, side, first) else { continue };
+                    if unit.kind != Kind::Field { continue; }
+                    let (Some(owner), Some(name)) = (unit.parent, &unit.subject) else { continue };
+                    // An untouched duplicate under this same object also vetoes
+                    // the key. Visit direct siblings only once per object.
+                    let text = source.source().text();
+                    let units = &state.affected.units[side];
+                    if scanned.insert((side, owner)) {
+                        let mut child = owner + 1;
+                        while child < units[owner].subtree_end {
+                            context.check()?;
+                            let item = &units[child];
+                            if item.kind == Kind::Field && let Some(key) = &item.subject {
+                                fields.entry((side, owner, &text[key.clone()]))
+                                    .and_modify(|unique| *unique = false).or_insert(true);
+                            }
+                            child = item.subtree_end;
+                        }
+                    }
+                    if fields.get(&(side, owner, &text[name.clone()])) != Some(&true) { continue; }
+                    Some(parent)
+                };
                 let Some((close, _)) = source.delimiter_partner(line, text.rfind('{').unwrap()) else { continue };
                 if close <= line || !lines.contains(&close) { continue; }
                 let conversion = callback::identity(source, line, close, side == 0)
                     .filter(|_| if side == 0 { line > lines.start } else { close + 1 < lines.end });
                 let endpoint = Endpoint { hunk: index, line, close, byte: start };
                 for key in std::iter::once((header, "")).chain(conversion) {
-                    let entry = headers.entry(key).or_insert([None, None]);
+                    let entry = headers.entry((field, key)).or_insert([None, None]);
                     entry[side] = Some(if entry[side].is_some() { None }
                         else { Some(endpoint) });
                 }

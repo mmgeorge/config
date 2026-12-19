@@ -55,6 +55,8 @@ pub(super) struct Rules {
     pub(super) type_name: &'static str,
     pub(super) identifiers: &'static [&'static str],
     pub(super) pattern_names: &'static [&'static str],
+    /// References nested in a binding pattern do not introduce names.
+    pub(super) pattern_reference: for<'a> fn(Node<'a>) -> bool,
     /// References that simultaneously declare a public key.
     pub(super) shorthand: &'static [&'static str],
 }
@@ -69,6 +71,7 @@ impl Rules {
         type_name: "",
         identifiers: &["identifier"],
         pattern_names: &["identifier"],
+        pattern_reference: |_| false,
         shorthand: &[],
     };
 

@@ -88,12 +88,15 @@ impl HighlightedSource {
     /// Finds parent boundaries and nearby siblings in the same parsed source used for highlights.
     /// Display grouping can use scope relationships without changing raw edit identities.
     pub fn hunk_context(&self, row: usize) -> Option<HunkContext> {
+        let line = self.source_row(row)?;
+        let content = self.line.get(row)? + line.len() - line.trim_start().len();
         let mut scope: Vec<_> = self
             .captures_intersecting_rows(row, row + 1)
             .filter(|capture| {
                 capture.family == SyntaxFamily::Context && capture.name.as_ref() == "scope"
             })
-            .filter(|capture| capture.range.start.row <= row && final_row(capture.range) >= row)
+            .filter(|capture| capture.range.start.row <= row && final_row(capture.range) >= row
+                && capture.range.end_byte > content)
             .collect();
         scope.sort_by_key(|capture| {
             (
@@ -102,7 +105,13 @@ impl HighlightedSource {
             )
         });
         let selected = *scope.first()?;
-        scope.retain(|capture| capture.tree == selected.tree);
+        // Adjacent siblings can both intersect a line. HTML void elements
+        // can end in the indentation before the next opening tag.
+        scope.retain(|capture| {
+            capture.tree == selected.tree
+                && capture.range.start_byte <= selected.range.start_byte
+                && capture.range.end_byte >= selected.range.end_byte
+        });
         scope.truncate(3);
         let mut names = Vec::new();
         for scope in scope.iter().rev() {

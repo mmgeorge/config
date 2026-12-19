@@ -8,6 +8,7 @@ pub(super) static RULES: Rules = Rules {
     local: "variable_declarator",
     pattern_names: &["identifier", "shorthand_property_identifier_pattern"],
     shorthand: typescript::RULES.shorthand,
+    pattern_reference: typescript::RULES.pattern_reference,
     ..Rules::LEXICAL
 };
 

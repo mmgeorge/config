@@ -1,0 +1,9 @@
+.shelf {
+  gap: 10px;
+}
+
+@media (max-width: 40rem {
+  .shelf {
+    display: block;
+  }
+}

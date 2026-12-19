@@ -72,6 +72,28 @@ async fn code_sample() {
     review("markdown/code_sample", &[Keep(6, 6), Insert(7)]).await;
 }
 
+/// Do both safety steps belong to the numbered task after crossing its indentation boundary?
+#[tokio::test]
+async fn numbered_substeps() {
+    review("markdown/numbered_substeps", &[
+        Keep(4, 4),
+        Change(5, 5, &[Highlight(0, "    ")]),
+        Change(6, 6, &[Highlight(0, "    ")]),
+        Keep(7, 7),
+    ]).await;
+}
+
+/// Which line gains a forced break inside the quotation?
+#[tokio::test]
+async fn hard_break() {
+    review("markdown/hard_break", &[
+        Change(3, 3, &[Highlight(17, "  ")]),
+        Keep(4, 4),
+        Keep(6, 6),
+        Keep(7, 7),
+    ]).await;
+}
+
 #[tokio::test]
 async fn nested_function_uses_the_same_matching_and_parent_columns() {
     let services = engine(Default::default());

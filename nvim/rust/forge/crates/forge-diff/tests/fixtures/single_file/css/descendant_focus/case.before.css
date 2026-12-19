@@ -1,0 +1,7 @@
+.picker:focus {
+  border-color: teal;
+}
+
+.picker:focus-visible {
+  outline: 2px solid navy;
+}

@@ -67,3 +67,12 @@ async fn conditional_splice() {
 async fn locale_labels() {
     review("common_lisp/locale_labels", &[Change(2, 2, &[Strike(15, "e"), Highlight(15, "é")]), Keep(3, 3)]).await;
 }
+
+/// Does the estimate use the discounted price or the original argument?
+#[tokio::test]
+async fn parallel_bindings() {
+    review("common_lisp/parallel_bindings", &[
+        Change(2, 2, &[Highlight(6, "*")]),
+        Keep(3, 3),
+    ]).await;
+}

@@ -11,6 +11,7 @@ pub(super) static RULES: super::Rules = super::Rules {
     type_name: "type_identifier",
     identifiers: &["identifier", "type_identifier", "field_identifier"],
     pattern_names: &["identifier"],
+    pattern_reference: |node| node.kind() == "scoped_identifier",
     shorthand: &[],
 };
 

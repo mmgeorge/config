@@ -62,3 +62,13 @@ async fn coordinate_pair() {
         Keep(5, 5),
     ]).await;
 }
+
+/// Does the reference resolve the slash in a key instead of walking two levels?
+#[tokio::test]
+async fn pointer_escape() {
+    review("json/pointer_escape", &[
+        Keep(3, 3),
+        Keep(4, 4),
+        Change(6, 6, &[Strike(39, "/"), Highlight(39, "~1")]),
+    ]).await;
+}

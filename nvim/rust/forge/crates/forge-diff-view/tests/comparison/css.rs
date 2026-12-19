@@ -57,3 +57,22 @@ async fn fallback_chain() {
 async fn double_arrow() {
     review("css/double_arrow", &[Keep(2, 2), Change(6, 6, &[Strike(13, "›"), Highlight(13, "‹")])]).await;
 }
+
+/// Does the outline target a focused child instead of the picker itself?
+#[tokio::test]
+async fn descendant_focus() {
+    review("css/descendant_focus", &[
+        Keep(1, 1),
+        Change(5, 5, &[Highlight(7, " ")]),
+    ]).await;
+}
+
+/// Do the published layer names swap precedence while both rules stay in place?
+#[tokio::test]
+async fn layer_precedence() {
+    review("css/layer_precedence", &[
+        Change(1, 1, &[Strike(7, "theme"), Highlight(7, "utilities"), Strike(18, "utilities"), Highlight(18, "theme")]),
+        Keep(3, 3),
+        Keep(7, 7),
+    ]).await;
+}

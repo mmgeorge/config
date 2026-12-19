@@ -1,0 +1,5 @@
+booking:
+  minutes: 20
+  rooms:
+    west: [studio, gallery]
+    east: [library, garden]

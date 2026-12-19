@@ -148,9 +148,16 @@ fn extractions(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> 
                 decision.structural = Some(vec![Default::default(); hunk.old_lines.len() + hunk.new_lines.len()]);
                 decision.renamed = None;
             }
+            let original = old[item.original.start]..old[item.original.end];
+            let destination = new[item.destination.start]..new[item.destination.end];
+            // Displaced expressions can be found before the enclosing
+            // extraction. Publish one explanation for each transferred body.
+            state.relationships.retain(|link| !matches!(link, Relationship::Move(a, b)
+                if original.contains(&a.bytes.start) && a.bytes.end <= original.end
+                    && destination.contains(&b.bytes.start) && b.bytes.end <= destination.end));
             state.relationships.push(Relationship::Extraction(
-                context.location(Old, old[item.original.start]..old[item.original.end]),
-                context.location(New, new[item.destination.start]..new[item.destination.end]),
+                context.location(Old, original),
+                context.location(New, destination),
                 context.location(New, new[item.call]..new[item.call + 1]),
             ));
         }

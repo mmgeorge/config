@@ -60,3 +60,33 @@ async fn offline_notice() {
 async fn redundant_hint() {
     review("vue/redundant_hint", &[Delete(8), Keep(11, 10)]).await;
 }
+
+/// Does the scoped slot alias change while the fallback and incoming property keep their names?
+#[tokio::test]
+async fn slot_alias() {
+    review("vue/slot_alias", &[
+        Keep(2, 2),
+        Change(7, 7, &[Strike(30, "label"), Highlight(30, "caption")]),
+        Change(8, 8, &[Strike(12, "label"), Highlight(12, "caption")]),
+        Keep(10, 10),
+    ]).await;
+}
+
+/// Does only the outer state rename propagate past the template loop?
+#[tokio::test]
+async fn loop_shadow() {
+    review("vue/loop_shadow", &[
+        Change(4, 4, &[Strike(6, "city"), Highlight(6, "destination")]),
+        Change(9, 9, &[Strike(8, "city"), Highlight(8, "destination")]),
+        Keep(11, 11),
+    ]).await;
+}
+
+/// Does only the compact measurement gain a separator between inline elements?
+#[tokio::test]
+async fn inline_unit() {
+    review("vue/inline_unit", &[
+        Change(2, 2, &[Highlight(40, " ")]),
+        Keep(3, 3),
+    ]).await;
+}

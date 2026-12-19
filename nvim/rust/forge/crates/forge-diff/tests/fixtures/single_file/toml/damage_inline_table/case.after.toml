@@ -1,0 +1,4 @@
+[mirror]
+timeout = 20
+primary = { host = "north.local", port = 8080 }
+backup = { host = "south.local", port = 8081 }

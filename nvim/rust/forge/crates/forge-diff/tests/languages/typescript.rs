@@ -1,10 +1,11 @@
 use forge_diff::{
-    comparison::{Diff, DiffOptions, Input, MatchKind, Relationship, Span},
+    comparison::{Diff, DiffOptions, Input, Location, MatchKind, Relationship, Span},
     engine::DiffEngine,
-    source::{Document, DocumentPair, PairId},
-    test_support::fixture,
+    source::{Document, DocumentId, DocumentPair, PairId},
+    test_support::{ComparisonFixture, fixture},
 };
-use forge_syntax::{syntax::SyntaxLanguage, workers::WorkBudget};
+use forge_syntax::{source::SourceSide, syntax::SyntaxLanguage, workers::WorkBudget};
+use std::ops::Range;
 
 fn compare(before: &str, after: &str) -> Diff {
     let source = |text: &str| Document::from_text(text, Some(SyntaxLanguage::Typescript)).unwrap();
@@ -268,4 +269,415 @@ async fn unicode_reflow() {
             assert_eq!(before[a.bytes.clone()], after[b.bytes.clone()]);
         }
     }
+}
+
+/// Check both directions so a destination cannot silently belong to another surviving line.
+fn assert_partner(diff: &Diff, old: Range<usize>, new: Range<usize>) {
+    let before = Location { side: SourceSide::Old, document: DocumentId(0), bytes: old };
+    let after = Location { side: SourceSide::New, document: DocumentId(0), bytes: new };
+    for (from, to) in [(&before, &after), (&after, &before)] {
+        assert!(diff.counterparts(from).any(|partner| {
+            partner.side == to.side && partner.document == to.document
+                && partner.bytes.start <= to.bytes.start && partner.bytes.end >= to.bytes.end
+        }), "missing correspondence {from:?} to {to:?}");
+    }
+}
+
+/// Follow a distinctive fragment to its new owner through a line, token or transfer link.
+fn assert_transfer(input: &ComparisonFixture, diff: &Diff, text: &str, owner: &str) {
+    let old = input.before.find(text).unwrap();
+    let start = input.after.find(owner).unwrap();
+    let new = start + input.after[start..].find(text).unwrap();
+    assert_partner(diff, old..old + text.len(), new..new + text.len());
+    for link in diff.relationships() {
+        if let Relationship::Move(from, to) = link && from.bytes.contains(&old) {
+            assert!(to.bytes.contains(&new), "{text} moved to the wrong owner: {link:?}");
+        }
+    }
+}
+
+/// Keep competing declarations unresolved while retaining their actual edits.
+fn assert_unclaimed(input: &ComparisonFixture, diff: &Diff, original: &str, control: &str) {
+    let start = input.before.find(original).unwrap();
+    let stable = input.before.find(control).unwrap();
+    let edits = diff.document(PairId(0)).unwrap().hunks();
+    assert!(edits.iter().any(|edit| edit.old_bytes.contains(&start)));
+    assert!(edits.iter().all(|edit| !edit.old_bytes.contains(&stable)));
+    for link in diff.relationships() {
+        let source = match link {
+            Relationship::Move(old, _) | Relationship::Extraction(old, _, _)
+            | Relationship::Rename(old, _, _) => old,
+        };
+        assert!(source.bytes.end <= start || source.bytes.start >= stable, "{link:?}");
+    }
+}
+
+/// Check the declaration and the complete set of references, excluding same-spelled controls.
+fn assert_rename(
+    input: &ComparisonFixture, diff: &Diff, old: &str, new: &str,
+    declaration: &str, target: &str, references: &[(&str, &str)],
+) {
+    let mut renames = diff.relationships().iter().filter_map(|link| match link {
+        Relationship::Rename(from, to, uses) => Some((from, to, uses)),
+        Relationship::Move(..) | Relationship::Extraction(..) => None,
+    });
+    let (from, to, uses) = renames.next().unwrap_or_else(|| panic!("missing rename {old} to {new}"));
+    assert!(renames.next().is_none(), "{:?}", diff.relationships());
+    let ranges = |before: &str, after: &str| {
+        let a = input.before.find(before).unwrap();
+        let b = input.after.find(after).unwrap();
+        (a..a + old.len(), b..b + new.len())
+    };
+    assert_eq!((from.bytes.clone(), to.bytes.clone()), ranges(declaration, target));
+    assert_eq!(uses.len(), references.len(), "{uses:?}");
+    for &(before, after) in references {
+        let (a, b) = ranges(before, after);
+        assert!(uses.iter().any(|(source, target)| source.bytes == a && target.bytes == b), "{uses:?}");
+    }
+}
+
+/// Require one extraction claim per source statement, including its actual call site.
+fn assert_extraction(
+    input: &ComparisonFixture, diff: &Diff, statements: &[(&str, &str)], helper: &str, invocation: &str,
+) {
+    let owner = input.after.find(helper).unwrap();
+    let call = input.after.find(invocation).unwrap();
+    for &(statement, retained) in statements {
+        let source = input.before.find(statement).unwrap();
+        let target = owner + input.after[owner..].find(retained).unwrap();
+        let mut claims = 0;
+        for link in diff.relationships() {
+            match link {
+                Relationship::Extraction(old, body, site) if old.bytes.contains(&source) => {
+                    assert!(body.bytes.start >= owner && body.bytes.contains(&target), "{link:?}");
+                    assert!(site.bytes.contains(&call), "{link:?}");
+                    assert!(input.after[site.bytes.clone()].contains(invocation), "{link:?}");
+                    claims += 1;
+                }
+                Relationship::Move(old, _) if old.bytes.contains(&source) => panic!("extra move: {link:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(claims, 1, "{statement}: {:?}", diff.relationships());
+    }
+}
+
+/// Expose the boundary change either as an operator substitution or one inserted equals sign.
+fn assert_operator(input: &ComparisonFixture, diff: &Diff, original: &str) {
+    let old = input.before.find(original).unwrap() + original.find('>').unwrap();
+    let start = input.after.find(">=").unwrap();
+    let mut added = diff.spans().iter().filter_map(|span| match span {
+        Span::Added(at) if at.bytes.contains(&(start + 1)) => Some(at),
+        _ => None,
+    });
+    let operator = added.next().expect("missing change at inclusive boundary");
+    assert!(added.next().is_none());
+    match &input.after[operator.bytes.clone()] {
+        ">=" => assert_replacement(input, diff, old, ">", ">="),
+        "=" | "= " => {
+            // Reformatting a tight comparison inserts the first space after
+            // the operator alongside the new equals sign.
+            if operator.bytes.len() == 2 {
+                assert!(!input.before[old + 1..].starts_with(' '));
+            }
+            assert!(diff.spans().iter().all(|span| !matches!(span, Span::Removed(at, _)
+                if at.bytes.contains(&old))));
+        }
+        text => panic!("unexpected emphasis on {text:?}"),
+    }
+}
+
+/// Check that a changed token has one exact strike at its replacement.
+fn assert_replacement(input: &ComparisonFixture, diff: &Diff, old_start: usize, old: &str, new: &str) {
+    let new_start = input.after.find(new).unwrap();
+    let spans = diff.spans();
+    assert_eq!(spans.iter().filter(|span| matches!(span, Span::Removed(range, Some(anchor))
+        if range.bytes == (old_start..old_start + old.len()) && anchor.bytes == (new_start..new_start)
+    )).count(), 1, "{old} at {new_start}: {spans:?}");
+    assert!(spans.iter().any(|span| matches!(span, Span::Added(range)
+        if range.bytes == (new_start..new_start + new.len()))), "{spans:?}");
+}
+
+/// Follow the relocated peak calculation past the new signal summary that reused its name.
+#[tokio::test]
+async fn meter_replacement() {
+    let input = fixture("typescript/meter_replacement");
+    let diff = compare(&input.before, &input.after);
+    assert_transfer(&input, &diff, "return samples.reduce((peak", "/** Get the highest");
+    assert_transfer(&input, &diff, "highest sample magnitude", "/** Get the highest");
+}
+
+/// Reject choosing a side when two new channel helpers each change the same clamp boundary.
+#[tokio::test]
+async fn diverging_limits() {
+    let input = fixture("typescript/diverging_limits");
+    let diff = compare(&input.before, &input.after);
+    assert_unclaimed(&input, &diff, "function limit", "export const silence");
+}
+
+/// Rename the inner length without renaming the same-spelled global or its use.
+#[tokio::test]
+async fn track_collision() {
+    let input = fixture("typescript/track_collision");
+    let diff = compare(&input.before, &input.after);
+    assert_rename(&input, &diff, "lengthInBars", "bars", "lengthInBars:", "bars:", &[("lengthInBars *", "bars *")]);
+}
+
+/// Reject a tempting nearby rename when a remote candidate has the same body.
+#[tokio::test]
+async fn distant_gate() {
+    let input = fixture("typescript/distant_gate");
+    let diff = compare(&input.before, &input.after);
+    assert_unclaimed(&input, &diff, "function audible", "function range");
+}
+
+/// Keep one combined route ambiguous when both old destinations supplied the same mix.
+#[tokio::test]
+async fn missing_route_tag() {
+    let input = fixture("typescript/missing_route_tag");
+    let diff = compare(&input.before, &input.after);
+    assert_unclaimed(&input, &diff, "function rear", "export const channelCount");
+}
+
+/// Show a knob crossing from the input bank to the output bank at the same line number.
+#[tokio::test]
+async fn switch_bank() {
+    let input = fixture("typescript/switch_bank");
+    let diff = compare(&input.before, &input.after);
+    assert_transfer(&input, &diff, "gain = 8", "class Outputs");
+    assert_transfer(&input, &diff, "mute = false", "class Outputs");
+}
+
+/// Keep descendant fields in place when only their owner changes name.
+#[tokio::test]
+async fn mixer_owner() {
+    let input = fixture("typescript/mixer_owner");
+    let diff = compare(&input.before, &input.after);
+    assert_rename(&input, &diff, "Mixer", "Balance", "Mixer {", "Balance {", &[("Mixer()", "Balance()")]);
+    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Move(..))));
+}
+
+/// Keep the gain calculation visible when it starts using the per-track parameter.
+#[tokio::test]
+async fn nested_gain() {
+    let input = fixture("typescript/nested_gain");
+    let diff = compare(&input.before, &input.after);
+    let old = input.before.find("const scale").unwrap();
+    let new = input.after.find("const scale").unwrap();
+    let hunks = diff.document(PairId(0)).unwrap().hunks();
+    assert!(hunks.iter().any(|edit| edit.old_bytes.contains(&old)));
+    assert!(hunks.iter().any(|edit| edit.new_bytes.contains(&new)));
+    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+}
+
+/// Track the calculation into its helper despite the renamed intermediate.
+#[tokio::test]
+async fn timing_local() {
+    let input = fixture("typescript/timing_local");
+    let diff = compare(&input.before, &input.after);
+    assert_extraction(&input, &diff,
+        &[("const seconds", "const elapsed"), ("const millis", "const millis")],
+        "function duration", "duration(tempo, beats)");
+}
+
+/// Keep the divisor attached to the sample rate when an extracted helper takes the count first.
+#[tokio::test]
+async fn ordered_arguments() {
+    let input = fixture("typescript/ordered_arguments");
+    let diff = compare(&input.before, &input.after);
+    assert_extraction(&input, &diff,
+        &[("const elapsed", "const elapsed"), ("const frame", "const frame")],
+        "function frameAt", "frameAt(count, rate)");
+}
+
+/// Avoid double ownership of the common peak when two helpers duplicate its calculation.
+#[tokio::test]
+async fn shared_peak() {
+    let input = fixture("typescript/shared_peak");
+    let diff = compare(&input.before, &input.after);
+    let shared = input.before.find("const peak").unwrap();
+    let owners = diff.relationships().iter().filter(|link| match link {
+        Relationship::Extraction(old, _, _) | Relationship::Move(old, _) => old.bytes.contains(&shared),
+        Relationship::Rename(..) => false,
+    }).count();
+    assert!(owners <= 1, "{:?}", diff.relationships());
+    assert_transfer(&input, &diff, "const clipped", "function ceiling");
+    assert_transfer(&input, &diff, "const lost", "function overflow");
+}
+
+/// Preserve the independent offset correction alongside a helper extraction.
+#[tokio::test]
+async fn caller_offset() {
+    let input = fixture("typescript/caller_offset");
+    let diff = compare(&input.before, &input.after);
+    assert_extraction(&input, &diff,
+        &[("const frames", "const frames"), ("const beat", "const beat")],
+        "function wholeBeat", "wholeBeat(ticks)");
+    assert_replacement(&input, &diff, input.before.find('2').unwrap(), "2", "3");
+}
+
+/// Inline two independent bounds in their respective argument positions.
+#[tokio::test]
+async fn inline_bounds() {
+    let input = fixture("typescript/inline_bounds");
+    let diff = compare(&input.before, &input.after);
+    assert_transfer(&input, &diff, "Math.max", "function cue");
+    assert_transfer(&input, &diff, "Math.min", "function cue");
+}
+
+/// Follow the moved threshold predicate and expose the changed comparison at its destination.
+#[tokio::test]
+async fn shifted_threshold() {
+    let input = fixture("typescript/shifted_threshold");
+    let diff = compare(&input.before, &input.after);
+    assert_transfer(&input, &diff, "const magnitude", "function clips");
+    assert_rename(&input, &diff, "exceeds", "clips", "exceeds(peak:", "clips(peak:", &[("exceeds(1)", "clips(1)")]);
+    assert_operator(&input, &diff, "magnitude > 1");
+}
+
+#[test]
+fn similar_predicate_with_different_callers_is_not_a_rename() {
+    let input = fixture("typescript/shifted_threshold");
+    let after = input.after.replace("const warning = clips(1)", "const stereo = clips(2)");
+    let diff = compare(&input.before, &after);
+    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    forge_diff::test_support::assert_inverse(&diff, &input.before, &after);
+}
+
+#[test]
+fn changed_argument_order_must_explain_the_extracted_body() {
+    let input = fixture("typescript/ordered_arguments");
+    let after = input.after.replace("frameAt(count, rate)", "frameAt(rate, count)");
+    let diff = compare(&input.before, &after);
+    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Extraction(..))));
+    forge_diff::test_support::assert_inverse(&diff, &input.before, &after);
+}
+
+/// Preserve the cue bounds when introducing a parameter object.
+#[tokio::test]
+async fn parameter_range() {
+    let input = fixture("typescript/parameter_range");
+    let diff = compare(&input.before, &input.after);
+    assert_transfer(&input, &diff, "samples.slice", "function excerpt");
+    assert_transfer(&input, &diff, "take,", "const verse");
+    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    for field in ["start: 1", "end: 3"] {
+        let at = input.after.find(field).unwrap();
+        assert!(diff.spans().iter().any(|span| matches!(span, Span::Added(new)
+            if new.bytes.contains(&at))), "missing field {field}");
+    }
+}
+
+/// Keep recording and idle messages distinct after inverting the guard.
+#[tokio::test]
+async fn early_release() {
+    let input = fixture("typescript/early_release");
+    let diff = compare(&input.before, &input.after);
+    for message in ["\"recording\"", "\"playing\"", "\"idle\""] {
+        assert_transfer(&input, &diff, message, "function statusText");
+    }
+}
+
+/// Keep the final send outside the condition that now gates clipping reports.
+#[tokio::test]
+async fn limit_guard() {
+    let input = fixture("typescript/limit_guard");
+    let diff = compare(&input.before, &input.after);
+    assert_transfer(&input, &diff, "send(peak)", "if (peak >= 1)");
+    let condition = input.after.find("if (peak").unwrap();
+    let reset = input.after.find("send(0)").unwrap();
+    let hunks = diff.document(PairId(0)).unwrap().hunks();
+    assert!(hunks.iter().any(|edit| edit.new_bytes.contains(&condition)));
+    assert!(hunks.iter().all(|edit| !edit.new_bytes.contains(&reset)));
+}
+
+/// Expose the formerly conditional queue flush and preserve the existing final flush.
+#[tokio::test]
+async fn always_flush() {
+    let input = fixture("typescript/always_flush");
+    let diff = compare(&input.before, &input.after);
+    let first = input.before.find("flush()").unwrap();
+    let last = input.before.rfind("flush()").unwrap();
+    let guard = input.before.find("if (queued)").unwrap();
+    let edits = diff.document(PairId(0)).unwrap().hunks();
+    assert!(edits.iter().any(|edit| edit.old_bytes.contains(&guard)));
+    assert!(edits.iter().all(|edit| !edit.old_bytes.contains(&last)));
+    let target = input.after.find("flush()").unwrap();
+    assert_partner(&diff, first..first + 7, target..target + 7);
+}
+
+/// Bind reordered pan positions to their actual channels.
+#[tokio::test]
+async fn named_pan() {
+    let input = fixture("typescript/named_pan");
+    let diff = compare(&input.before, &input.after);
+    assert_transfer(&input, &diff, "0.2", "const spread");
+    assert_transfer(&input, &diff, "0.8", "const spread");
+    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    for token in ["0.2", "0.8"] {
+        let at = input.after.find(token).unwrap();
+        assert!(diff.spans().iter().all(|span| !matches!(span, Span::Added(new)
+            if new.bytes.contains(&at))), "{token} was already present: {:?}", diff.spans());
+    }
+}
+
+/// Keep the limiter comparison attached to the new loop body and preserve the unbounded total.
+#[tokio::test]
+async fn nested_limiter() {
+    let input = fixture("typescript/nested_limiter");
+    let diff = compare(&input.before, &input.after);
+    assert_transfer(&input, &diff, "clipped++", "for (const peak");
+    assert_operator(&input, &diff, "peak > 1");
+}
+
+/// Keep the threshold edit visible after reformatting the entire predicate.
+#[tokio::test]
+async fn formatted_cutoff() {
+    let input = fixture("typescript/formatted_cutoff");
+    let diff = compare(&input.before, &input.after);
+    assert_operator(&input, &diff, "value>0.75");
+}
+
+/// Remove only the middle send level while wrapping the surviving channels.
+#[tokio::test]
+async fn wrapped_channel() {
+    let input = fixture("typescript/wrapped_channel");
+    let diff = compare(&input.before, &input.after);
+    let origin = input.before.rfind("preview").unwrap();
+    let target = input.after.rfind("preview").unwrap();
+    assert_partner(&diff, origin..origin + 7, target..target + 7);
+    let deleted = input.before.rfind("booth").unwrap();
+    assert!(diff.spans().iter().any(|span| matches!(span, Span::Removed(old, _)
+        if old.bytes.contains(&deleted) && !old.bytes.contains(&origin))));
+}
+
+/// Keep the item and index parameters attached when a required identifier is introduced.
+#[tokio::test]
+async fn wrapped_constraint() {
+    let input = fixture("typescript/wrapped_constraint");
+    let diff = compare(&input.before, &input.after);
+    for parameter in ["clips: Clip[]", "index: number", "fallback: Clip"] {
+        assert_transfer(&input, &diff, parameter, "function selected");
+    }
+    let constraint = input.after.find("extends").unwrap();
+    assert!(diff.spans().iter().any(|span| matches!(span, Span::Added(new)
+        if new.bytes.contains(&constraint))));
+}
+
+/// Expose the stricter gain guard inside the moved and reindented monitor.
+#[tokio::test]
+async fn sheltered_gate() {
+    let input = fixture("typescript/sheltered_gate");
+    let diff = compare(&input.before, &input.after);
+    assert_operator(&input, &diff, "peak > 0.99");
+    assert_transfer(&input, &diff, "Check the meter alarm.", "class Monitor");
+}
+
+/// Preserve the default tempo value when renaming its same-spelled type.
+#[tokio::test]
+async fn tempo_namespace() {
+    let input = fixture("typescript/tempo_namespace");
+    let diff = compare(&input.before, &input.after);
+    assert_rename(&input, &diff, "Tempo", "Pulse", "Tempo = { bpm: number", "Pulse = { bpm: number",
+        &[("Tempo = Tempo", "Pulse = Tempo")]);
 }

@@ -1,0 +1,7 @@
+{
+  "profiles": {
+    "light/blue": "#add8e6",
+    "light": { "blue": "#5dadec" }
+  },
+  "swatch": { "$ref": "#/profiles/light/blue" }
+}

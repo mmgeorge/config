@@ -8,7 +8,7 @@ pub(crate) fn single_edit(old: &str, new: &str) -> Option<(Range<usize>, Range<u
     if old.is_empty() || new.is_empty() || old == new {
         return None;
     }
-    if let Some(edit) = grapheme_edit(old, new) {
+    if let Some(edit) = spacing_edit(old, new).or_else(|| grapheme_edit(old, new)) {
         return Some(edit);
     }
     let prefix = old.chars().next()?;
@@ -39,6 +39,30 @@ pub(crate) fn single_edit(old: &str, new: &str) -> Option<(Range<usize>, Range<u
     Some((left[first]..left[a], right[first]..right[b]))
 }
 
+/// Find a single interior spacing change, even when it splits a word in two.
+pub(crate) fn spacing_edit(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let space = |c: char| matches!(c, ' ' | '\t');
+    let start = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let left = old.get(start..)?;
+    let right = new.get(start..)?;
+    if start == 0 || old[..start].trim().is_empty() || !(left.starts_with(space) || right.starts_with(space)) {
+        return None;
+    }
+    let suffix = left.trim_start_matches(space);
+    if suffix.is_empty() || suffix != right.trim_start_matches(space) {
+        return None;
+    }
+    let ranges = (start..old.len() - suffix.len(), start..new.len() - suffix.len());
+    for (text, range) in [(old, &ranges.0), (new, &ranges.1)] {
+        if !text.is_ascii() && [range.start, range.end].iter().any(|&at| {
+            !text.grapheme_indices(true).any(|(index, _)| index == at)
+        }) {
+            return None;
+        }
+    }
+    Some(ranges)
+}
+
 /// Locate both delimiters when a complete unchanged value gains or loses quotes.
 pub(crate) fn quotation(old: &str, new: &str) -> Option<[(Range<usize>, Range<usize>); 2]> {
     let (bare, wrapped) = if old.len() < new.len() { (old, new) } else { (new, old) };
@@ -67,6 +91,10 @@ pub(crate) fn offsets(text: &str) -> Vec<usize> {
     let mut unit = false;
     let mut visit = |index: usize, character: char| {
         if index < number_end {
+            return;
+        }
+        // A path separator cannot supply a single colon to a field.
+        if character == ':' && index > 0 && text.as_bytes()[index - 1] == b':' {
             return;
         }
         let identifier = character.is_alphanumeric() || character == '_';

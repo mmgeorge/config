@@ -61,3 +61,12 @@ async fn inline_tip() {
         Change(4, 3, &[Strike(16, "service"), Highlight(16, "guests * 3")]),
     ]).await;
 }
+
+/// Does a missing set of tags now act as an empty list while the footer remains mandatory?
+#[tokio::test]
+async fn null_spread() {
+    review("dart/null_spread", &[
+        Change(4, 4, &[Highlight(7, "?"), Strike(12, "!")]),
+        Keep(5, 5),
+    ]).await;
+}

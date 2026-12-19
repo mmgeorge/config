@@ -60,3 +60,12 @@ async fn facet_titles() {
 async fn confidence_band() {
     review("r/confidence_band", &[Keep(3, 3), Insert(4)]).await;
 }
+
+/// Does the row filter exclude missing flags while leaving the original logical column intact?
+#[tokio::test]
+async fn na_index() {
+    review("r/na_index", &[
+        Keep(2, 2),
+        Change(3, 3, &[Highlight(12, "which("), Highlight(22, ")")]),
+    ]).await;
+}

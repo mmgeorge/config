@@ -1,7 +1,8 @@
 use crate::matching::{Decision, MatchingRule, score};
 use std::ops::Range;
 
-fn identifier(text: &str) -> bool {
+/// Check a single identifier without punctuation from a qualified path.
+pub(super) fn identifier(text: &str) -> bool {
     text.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
         && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
@@ -93,6 +94,9 @@ pub(crate) fn identifier_prefix<'a>(before: &'a str, after: &'a str) -> Option<(
         .take_while(|((_, a), b)| a == b)
         .filter(|((_, c), _)| c.is_uppercase() || *c == '_')
         .map(|((index, _), _)| before.len() - index).last()?;
-    (suffix < before.len() && suffix < after.len())
+    // A single-letter suffix following an underscore can qualify the whole
+    // name. Keep that spelling intact when the base changes.
+    (suffix < before.len() && suffix < after.len()
+        && !before[before.len() - suffix..].strip_prefix('_').is_some_and(|part| part.chars().count() == 1))
         .then(|| (&before[..before.len() - suffix], &after[..after.len() - suffix]))
 }

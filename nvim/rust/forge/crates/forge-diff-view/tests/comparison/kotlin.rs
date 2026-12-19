@@ -64,3 +64,21 @@ async fn filter_chain() {
 async fn result_type() {
     review("kotlin/result_type", &[Insert(3), Keep(7, 8), Insert(9)]).await;
 }
+
+/// Does the heading show the enclosing playlist title instead of repeating the first track?
+#[tokio::test]
+async fn outer_receiver() {
+    review("kotlin/outer_receiver", &[
+        Change(5, 5, &[Highlight(18, "this@heading.")]),
+        Keep(6, 6),
+    ]).await;
+}
+
+/// Does a blank line stop just this batch instead of skipping a single item?
+#[tokio::test]
+async fn labeled_skip() {
+    review("kotlin/labeled_skip", &[
+        Change(4, 4, &[Strike(39, "line"), Highlight(39, "batch")]),
+        Keep(5, 5),
+    ]).await;
+}

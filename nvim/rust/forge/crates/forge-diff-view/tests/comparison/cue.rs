@@ -60,3 +60,12 @@ async fn extra_constraint() {
 async fn pipeline_steps() {
     review("cue/pipeline_steps", &[Keep(4, 4), Keep(6, 5), Keep(5, 6)]).await;
 }
+
+/// Is only the fallback moving while both transport options remain legal?
+#[tokio::test]
+async fn preference_marker() {
+    review("cue/preference_marker", &[
+        Change(4, 4, &[Strike(12, "*"), Highlight(20, "*")]),
+        Keep(7, 7),
+    ]).await;
+}

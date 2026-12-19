@@ -19,6 +19,7 @@ struct Row<'a> {
 #[derive(Hash, PartialEq, Eq)]
 enum Key<'a> {
     Record(usize, &'a str, &'a str),
+    Invocation(usize, usize, &'a str, &'a str),
     Field(&'a str),
     Binding(&'a str),
     Expression(&'a str),
@@ -92,7 +93,7 @@ pub(super) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
                 let text = line.trim_end_matches(['\r', '\n']);
                 let row = Row { hunk: i, index: base + offset, line: lines.start + offset, start, text };
                 start += line.len();
-                let Some(key) = key(text, i) else { continue };
+                let Some(key) = key(text, i).or_else(|| invocation(state, side, row)) else { continue };
                 let scope = owner(&state.affected.units[side], source.text(), row.start + text.len() - text.trim_start().len());
                 let entry = index.entry((scope, key)).or_insert([None, None]);
                 entry[side] = Some(if entry[side].is_none() { Some(row) } else { None });
@@ -121,7 +122,7 @@ pub(super) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
                 run.pairs.iter().any(|pair| pair.old == a_index || pair.new == b_index)) {
                 continue;
             }
-            if !matches!(key, Key::Record(..) | Key::Field(_) | Key::Expression(_)) && a_index == b_index {
+            if !matches!(key, Key::Record(..) | Key::Invocation(..) | Key::Field(_) | Key::Expression(_)) && a_index == b_index {
                 continue;
             }
         } else {
@@ -189,4 +190,25 @@ pub(super) fn rows<'a>(decision: &'a mut HunkDecision, hunk: &crate::RawHunk) ->
         }
         rows
     })
+}
+
+/// Once exact siblings have moved away, a changed invocation can still
+/// retain its receiver and all arguments. Pair it only within the same edit.
+fn invocation<'a>(state: &ComparisonState, side: usize, row: Row<'a>) -> Option<Key<'a>> {
+    let decision = &state.decisions.hunks[row.hunk];
+    if !decision.displaced { return None; }
+    let comparison = decision.structural.as_ref()?.get(row.index)?;
+    if comparison.inline.is_some() || comparison.structural.is_some() { return None; }
+    let text = row.text.trim();
+    let start = row.start + row.text.len() - row.text.trim_start().len();
+    let (parent, unit) = super::exact::sibling(state, side, start)?;
+    if unit.kind != Kind::Call || !matches!(text.get(unit.bytes.end - start..), Some("" | ";")) { return None; }
+    let target = unit.subject.as_ref()?;
+    if target.start != start { return None; }
+    let (target, arguments) = text.split_at_checked(target.len())?;
+    let (receiver, method) = target.rsplit_once('.')?;
+    if receiver.is_empty() || method.is_empty() || !method.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(Key::Invocation(row.hunk, parent, receiver, arguments))
 }

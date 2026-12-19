@@ -1,0 +1,9 @@
+@layer utilities, theme;
+
+@layer theme {
+  .banner { color: navy; }
+}
+
+@layer utilities {
+  .muted { color: gray; }
+}

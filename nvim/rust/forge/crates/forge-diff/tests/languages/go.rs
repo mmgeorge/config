@@ -32,3 +32,24 @@ async fn receiver_rename() {
     assert_eq!(old_use.bytes, removed[1]);
     assert_eq!(new_use.bytes, updated..updated + "Staffed".len());
 }
+
+/// Follow the shelf receiver on both sides of the loop that shadows it with a bin.
+#[tokio::test]
+async fn receiver_conflict() {
+    let input = fixture("go/receiver_conflict");
+    let (engine, _) = standalone(Default::default(), 2);
+    let diff = input.compare(&engine).await;
+    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+        panic!("expected one rename on Shelf: {:?}", diff.relationships())
+    };
+    let original: Vec<_> = input.before.match_indices("Free").map(|(i, s)| i..i + s.len()).collect();
+    let revised: Vec<_> = input.after.match_indices("Available").map(|(i, s)| i..i + s.len()).collect();
+    assert_eq!(old.bytes, original[0]);
+    assert_eq!(new.bytes, revised[0]);
+    assert_eq!(uses.len(), 2);
+    // The Bin method and loop receiver occupy occurrences 1 and 3.
+    for (source, target) in [(2, 1), (4, 2)] {
+        assert!(uses.iter().any(|(a, b)| a.bytes == original[source] && b.bytes == revised[target]),
+            "missing shelf call at {:?}: {uses:?}", original[source]);
+    }
+}

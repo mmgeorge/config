@@ -64,3 +64,17 @@ async fn radius_conversion() {
         Keep(4, 3),
     ]).await;
 }
+
+/// Does doubling protect a compound argument at both uses?
+#[tokio::test]
+async fn macro_expansion() {
+    review("c/macro_expansion", &[
+        Change(1, 1, &[
+            Highlight(23, "("),
+            Highlight(29, ")"),
+            Highlight(33, "("),
+            Highlight(39, ")"),
+        ]),
+        Keep(8, 8),
+    ]).await;
+}

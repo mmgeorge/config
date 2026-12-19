@@ -11,6 +11,10 @@ pub(super) static RULES: super::Rules = super::Rules {
     type_name: "type_identifier",
     identifiers: &["identifier", "type_identifier", "property_identifier"],
     pattern_names: &["identifier", "shorthand_property_identifier_pattern"],
+    pattern_reference: |node| node.parent().is_some_and(|parent| {
+        matches!(parent.kind(), "assignment_pattern" | "object_assignment_pattern")
+            && parent.child_by_field_name("right") == Some(node)
+    }),
     shorthand: &["shorthand_property_identifier"],
 };
 

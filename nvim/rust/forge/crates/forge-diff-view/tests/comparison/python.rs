@@ -60,3 +60,37 @@ async fn stale_samples() {
 async fn duplicate_route() {
     review("python/duplicate_route", &[LoseDuplicate(4), Keep(6, 5)]).await;
 }
+
+/// Does a reset now clear the same accumulator that the sibling closure increments?
+#[tokio::test]
+async fn retained_total() {
+    review("python/retained_total", &[Keep(5, 5), Insert(10)]).await;
+}
+
+/// Can callers pass a metadata field with the same name as the positional key?
+#[tokio::test]
+async fn positional_key() {
+    review("python/positional_key", &[Change(1, 1, &[Highlight(16, "/, ")]), Keep(6, 6)]).await;
+}
+
+/// Does the cache now sit inside the audit wrapper so that hits are logged too?
+#[tokio::test]
+async fn decorator_order() {
+    review("python/decorator_order", &[Keep(13, 12), Keep(12, 13), Keep(14, 14)]).await;
+}
+
+/// Does the iterable follow the outer rename while the target and filter stay local?
+#[tokio::test]
+async fn iterable_shadow() {
+    review("python/iterable_shadow", &[
+        Change(1, 1, &[Strike(10, "group"), Highlight(10, "groups")]),
+        Change(4, 4, &[Strike(21, "group"), Highlight(21, "groups")]),
+        Keep(5, 5),
+    ]).await;
+}
+
+/// Does each batch close after its last entry instead of closing after every entry?
+#[tokio::test]
+async fn finalize_batch() {
+    review("python/finalize_batch", &[Keep(5, 5), Change(6, 6, &[Strike(8, "    ")])]).await;
+}

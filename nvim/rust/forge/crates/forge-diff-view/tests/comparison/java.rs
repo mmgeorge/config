@@ -63,3 +63,28 @@ async fn catch_scope() {
         Keep(12, 12),
     ]).await;
 }
+
+/// Does the integer call stay paired with the numeric overload when the string parser changes names?
+#[tokio::test]
+async fn overload_call() {
+    review("java/overload_call", &[
+        Change(6, 6, &[Strike(18, "percent"), Highlight(18, "parsePercent")]),
+        Keep(7, 7),
+        Change(11, 11, &[Strike(15, "percent"), Highlight(15, "parsePercent")]),
+    ]).await;
+}
+
+/// Does the compact constructor normalize the component without trimming its display label?
+#[tokio::test]
+async fn compact_constructor() {
+    review("java/compact_constructor", &[Insert(4), Keep(4, 5)]).await;
+}
+
+/// Does closing the card now clear the enclosing selection instead of the card's highlight?
+#[tokio::test]
+async fn enclosing_instance() {
+    review("java/enclosing_instance", &[
+        Change(8, 8, &[Highlight(12, "Gallery.")]),
+        Keep(12, 12),
+    ]).await;
+}

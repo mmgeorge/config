@@ -1206,6 +1206,11 @@ arrows cannot expand.
 
 ### Declaration visibility and presentation
 
+With compact context off, Full view can show the enclosing class and method
+above a body edit even when their signatures are unchanged. Other languages
+can show a section heading, selector, or configuration key. Compact context
+limits surrounding lines to the immediate neighborhood of the edit.
+
 Semantic presentation shows declaration signatures. A `~` marker also identifies
 body-only edits. Folded sibling declarations keep a blank line when the source
 separates them. A documented sibling also has a blank line before its comment

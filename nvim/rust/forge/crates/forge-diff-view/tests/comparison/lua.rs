@@ -61,3 +61,23 @@ async fn export_contract() {
         Keep(11, 11),
     ]).await;
 }
+
+/// Does renaming the local leave both the global fallback and the public table key intact?
+#[tokio::test]
+async fn local_override() {
+    review("lua/local_override", &[
+        Change(2, 2, &[Strike(8, "timeout"), Highlight(8, "delay")]),
+        Change(3, 3, &[Strike(5, "timeout"), Highlight(5, "delay")]),
+        Keep(4, 4),
+        Change(6, 6, &[Strike(21, "timeout"), Highlight(21, "delay")]),
+    ]).await;
+}
+
+/// Does the explicit receiver disappear only where the colon supplies it?
+#[tokio::test]
+async fn explicit_self() {
+    review("lua/explicit_self", &[
+        Change(3, 3, &[Strike(11, "."), Highlight(11, ":"), Strike(17, "channel, ")]),
+        Keep(5, 5),
+    ]).await;
+}

@@ -58,3 +58,31 @@ async fn distinct_clients() {
 async fn obsolete_column() {
     review("sql/obsolete_column", &[Delete(3), Keep(4, 3)]).await;
 }
+
+/// Does the mean now use readings from the current sensor instead of a self-comparison?
+#[tokio::test]
+async fn correlated_threshold() {
+    review("sql/correlated_threshold", &[
+        Change(6, 6, &[Strike(30, "history"), Highlight(30, "current_reading")]),
+        Keep(7, 7),
+    ]).await;
+}
+
+/// Does renaming the outer summary leave the inner summary scoped to its own query?
+#[tokio::test]
+async fn nested_summary() {
+    review("sql/nested_summary", &[
+        Change(1, 1, &[Strike(5, "totals"), Highlight(5, "regional")]),
+        Change(5, 5, &[Strike(5, "totals"), Highlight(5, "regional")]),
+        Keep(10, 10),
+    ]).await;
+}
+
+/// Can vacant rooms survive when the occupancy condition moves onto the outer join?
+#[tokio::test]
+async fn left_predicate() {
+    review("sql/left_predicate", &[
+        Keep(4, 4),
+        Change(5, 5, &[Strike(0, "WHERE"), Highlight(0, "AND")]),
+    ]).await;
+}

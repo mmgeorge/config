@@ -438,8 +438,14 @@ pub(crate) fn token_edits<E>(
         let mut range = old_offset[hunk.before.start as usize]..old_offset[hunk.before.end as usize];
         let mut revised = new_offset[hunk.after.start as usize]..new_offset[hunk.after.end as usize];
         // A field key identifies the complete entry, even when its spelling shares a suffix.
-        if !old[range.end..].trim_start().starts_with(':')
-            && !new[revised.end..].trim_start().starts_with(':')
+        let field = old[range.end..].trim_start().starts_with(':')
+            || new[revised.end..].trim_start().starts_with(':');
+        if let Some((left, right)) = crate::matching::token::literal::spacing_edit(
+            &old[range.clone()], &new[revised.clone()],
+        ) {
+            range = range.start + left.start..range.start + left.end;
+            revised = revised.start + right.start..revised.start + right.end;
+        } else if !field
             && let Some((left, right)) = crate::matching::token::rules::identifier_prefix(&old[range.clone()], &new[revised.clone()])
         {
             range.end = range.start + left.len();

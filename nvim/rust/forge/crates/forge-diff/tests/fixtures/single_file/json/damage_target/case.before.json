@@ -1,0 +1,7 @@
+{
+  "warmup": 10,
+  "intervals": [
+    { "pace": "easy", "seconds": 60 },
+    { "pace": "fast", "seconds":  }
+  ]
+}

@@ -71,3 +71,31 @@ async fn capture_list() {
         Keep(7, 8),
     ]).await;
 }
+
+/// Is only the destination label changed on the call and the matching overload?
+#[tokio::test]
+async fn explicit_label() {
+    review("swift/explicit_label", &[
+        Change(1, 1, &[Strike(29, "to"), Highlight(29, "until")]),
+        Change(9, 9, &[Strike(28, "to"), Highlight(28, "until")]),
+        Keep(10, 10),
+    ]).await;
+}
+
+/// Does the preferred heading now come from the title while the subtitle remains the fallback?
+#[tokio::test]
+async fn optional_shadow() {
+    review("swift/optional_shadow", &[
+        Change(2, 2, &[Strike(17, "= subtitle ")]),
+        Keep(3, 3),
+    ]).await;
+}
+
+/// Does the printed ticket keep its original number while the live label changes?
+#[tokio::test]
+async fn frozen_capture() {
+    review("swift/frozen_capture", &[
+        Change(3, 3, &[Highlight(20, "[number] in ")]),
+        Keep(4, 4),
+    ]).await;
+}

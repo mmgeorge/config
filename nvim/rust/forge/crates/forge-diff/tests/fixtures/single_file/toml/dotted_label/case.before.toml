@@ -1,0 +1,6 @@
+[routes]
+east.platform = "Oak"
+west.platform = "Elm"
+
+[departures]
+west.platform = "Birch"
