@@ -1839,6 +1839,7 @@ T["toggling_an_mcp_server_uses_the_selected_scope"] = function()
 end
 
 local function github_picker()
+  stub(require("github.repo_cache"), "hostname", function() return "github.com" end)
   vim.o.columns, vim.o.lines = 150, 46
   local directory = temp.directory("github-picker")
   local original = vim.fn.stdpath
@@ -1850,7 +1851,7 @@ local function github_picker()
   local picker = require("forge.views.picker")
   MiniTest.finally(function() pcall(picker.close, false) end)
   local first = { kind = "pr", number = 7, repo = "sample/project", title = "First change",
-    author = "alice", url = "https://github.com/sample/project/pull/7", comments_count = 3,
+    author = "alice", url = "https://github.com/sample/project/pull/7", comments_count = 3, state = "OPEN",
     updated_at = "2026-02-02T00:00:00Z" }
   local second = vim.tbl_extend("force", first, { repo = "other/project", title = "Second change",
     url = "https://github.com/other/project/pull/7", updated_at = "2026-02-01T00:00:00Z" })
@@ -2044,6 +2045,7 @@ T["GitHub Shift Enter preserves the picker and issue preview while opening a tab
   local host, github, item = github_picker()
   mock_issue_markdown()
   item.kind, item.url = "issue", "https://github.com/sample/project/issues/7"
+  item.metadata = { project_titles = { "Roadmap (Active)" } }
   stub(require("forge.text"), "attach", function() end)
   host:defer(require("forge.rpc").markdown_source_style)
   host:defer(github.issue_document)
@@ -2055,9 +2057,9 @@ T["GitHub Shift Enter preserves the picker and issue preview while opening a tab
   preview_request:reply(vim.deepcopy(snapshot))
   wait_until(function() return preview_buffer("Original title") end, "issue preview did not render")
   local window, preview = vim.api.nvim_get_current_win(), preview_buffer("Original title")
-  local projects = host:take(github.issue_document)
-  eq(projects.spec.params.operation, "projects")
-  projects:reply({ content_id = "issue-7", projects = issue_projects() })
+  for _, call in ipairs(host.requests) do
+    assert(call.spec.params.operation ~= "projects", "issue preview fetched project fields")
+  end
   isolation.drain_scheduled_work()
   eq(vim.fn.execute("messages"):find("W10:", 1, true), nil)
   local metadata = assert(preview_buffer("Assignees", "ForgeGithubSidebarPreview"))
@@ -2066,7 +2068,7 @@ T["GitHub Shift Enter preserves the picker and issue preview while opening a tab
   eq(buffer.find_row(metadata, "Repo"), nil)
   eq(buffer.find_row(metadata, "Author"), nil)
   eq(buffer.line(metadata, assert(buffer.find_row(metadata, "Labels")) + 1), "bug")
-  eq(buffer.line(metadata, assert(buffer.find_row(metadata, "Priority")) + 1), "Normal")
+  eq(buffer.line(metadata, assert(buffer.find_row(metadata, "Projects")) + 1), "Roadmap (Active)")
   local navigation = picker.capture_state()
   keymap.invoke("<S-CR>")
   local opening = host:take(github.issue_document)
@@ -3043,6 +3045,7 @@ T["narrow issue previews keep project fields inline above the Markdown conversat
   mock_issue_markdown()
   vim.o.columns = 70
   item.kind = "issue"
+  item.metadata = { project_titles = { "Roadmap (Active)" } }
   host:defer(github.issue_document)
   local origin = vim.api.nvim_get_current_win()
   subject_picker(item, require("github.picker_preview").new(origin, { origin }, vim.fn.getcwd()))
@@ -3050,7 +3053,9 @@ T["narrow issue previews keep project fields inline above the Markdown conversat
   local request = host:take(github.issue_document)
   snapshot.document = request.spec.params.document
   request:reply(snapshot)
-  host:take(github.issue_document):reply({ content_id = "issue-7", projects = issue_projects() })
+  for _, call in ipairs(host.requests) do
+    assert(call.spec.params.operation ~= "projects", "issue preview fetched project fields")
+  end
   isolation.drain_scheduled_work()
   local preview = assert(preview_buffer("Original title"))
   eq(preview_buffer("Projects", "ForgeGithubSidebarPreview"), nil)
@@ -3059,8 +3064,8 @@ T["narrow issue previews keep project fields inline above the Markdown conversat
   eq(vim.fn.screenpos(window, assert(buffer.find_row(preview, "Status:")), 1).row,
     vim.fn.screenpos(window, 1, 1).row + 1)
   local row = assert(buffer.find_row(preview, "Roadmap"))
-  assert(buffer.line(preview, row + 1):find("Normal"))
-  assert(buffer.find_row(preview, "See the follow-up") > row)
+  assert(buffer.line(preview, row):find("Active"))
+  assert(buffer.find_row(preview, "exact") > row)
   eq(issue_frame(preview)["╭─"], " author · September 7, 2026 ")
 end
 
@@ -3082,9 +3087,8 @@ T["GitHub issue picker rejects a stale document after changing selection"] = fun
   end)
   require("github.pickers").issues()
   local earlier = host:take(github.issue_document)
-  eq(buffer.find_row(0, "defect") ~= nil, true)
+  eq(buffer.find_row(0, "defect"), nil)
   keymap.invoke("<Down>")
-  timers[#timers]()
   local later = host:take(github.issue_document)
   local snapshot = mock_client.recording("issue-preview.json")
   snapshot.document = later.spec.params.document
@@ -3095,8 +3099,7 @@ T["GitHub issue picker rejects a stale document after changing selection"] = fun
   isolation.drain_scheduled_work()
   local frame = issue_frame(preview)
   eq(frame["╭─"], " author · September 7, 2026 ")
-  eq(frame["├─"], " reviewer · September 8, 2026 ")
-  eq(frame[assert(buffer.find_row(preview, "See the follow-up for details"))], "│ ")
+  eq(buffer.find_row(preview, "See the follow-up for details"), nil)
   eq(buffer.find_row(preview, "exact") ~= nil, true)
   eq(vim.bo[preview].readonly, true)
   eq(vim.bo[preview].modifiable, false)
@@ -3144,8 +3147,8 @@ T["review requests keep pins while the batched CI and HEAD results arrive"] = fu
   assert(buffer.find_row(0, "Activity%s+Repository%s+Author%s+C%s+CI%s+PR%s+HEAD", { pattern = true }))
   local pinned = assert(buffer.find_row(0, "✗%s+ Second change%s+bbbbbbb%s*$", { pattern = true }))
   eq(buffer.find_row(0, ""), pinned)
-  assert(pinned < assert(buffer.find_row(0, "alice%s+3%s+◉%s+ First change%s+aaaaaaa%s*$", { pattern = true })))
-  assert(require("forge.views.picker")._state_for_test().stop_animation)
+  assert(pinned < assert(buffer.find_row(0, "alice%s+3%s+!%s+ First change%s+aaaaaaa%s*$", { pattern = true })))
+  assert(not require("forge.views.picker")._state_for_test().stop_animation)
 end
 
 local function local_pr_picker(local_tip, path)

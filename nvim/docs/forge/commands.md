@@ -749,8 +749,9 @@ from a fresh shell before refreshing CLI permissions.
 
 ## GitHub pickers
 
-Each picker shows a read-only issue or PR Overview above the list, with the
-same Markdown, comments, and project fields as the opened view. Wide previews
+Each picker shows a read-only issue or PR Overview above the list. Issue
+previews show the description and indexed metadata. Opening an issue loads
+the latest discussion and editable project fields from GitHub. Wide previews
 show metadata on the right. Narrow previews keep it below the title. Move
 the selection to preview another document. Press `Enter` to open it or `q`
 to return to the original buffer.
@@ -770,9 +771,19 @@ The latter searches across repositories for open issues involving you. Press
 `/` to search the loaded rows. The lists show the most recent activity first
 within pinned and unpinned entries.
 
+The first repository sync indexes open issues. If interrupted, it resumes
+at the last committed page with its saved count. For imports started before
+Forge saved counts, progress shows only issues fetched since resuming.
+Later syncs check recent
+changes to both open and closed issues. For closed issues Forge requests
+only the number and update time, so they leave the picker without another
+description download. Automatic checks can reuse results for ten minutes.
+Run `:GithubIssueSync` to check immediately.
+
 In `oni`, **R** shows the milestone and **C** the comment count. **Type**
 shows `feat` or `bug`. Only issues without a GitHub type fall back to labels
-containing `feat` or `bug`, in that order. Press `Ctrl-f` to edit filters
+containing `feat` or `bug`, in that order. The right side of the header
+shows **Filters: On** or **Filters: Off**. Press `Ctrl-f` to edit filters
 and `F` to toggle them. Each line adds matches, for example `project:org/2`,
 `assignee:fern`, `milestone:"Fall release"` or `type:feat`.
 

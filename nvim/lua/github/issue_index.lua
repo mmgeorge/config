@@ -485,15 +485,17 @@ end
 ---@param issue table
 ---@return table
 local function issue_result(repo, issue)
+  local metadata = issue.metadata or {}
   return {
+    metadata = issue.metadata,
     kind = "issue",
     repo = repo,
     number = tonumber(issue.number) or issue.number,
     title = tostring(issue.title or ""),
     state = tostring(issue.state or ""),
     url = tostring(issue.url or ""),
-    author = tostring(issue.author or ""),
-    comments_count = tonumber(issue.comments_count or issue.commentsCount or issue.comments) or 0,
+    author = tostring(metadata.author or issue.author or ""),
+    comments_count = tonumber(metadata.comments_count or issue.comments_count or issue.commentsCount or issue.comments) or 0,
     created_at = tostring(issue.created_at or issue.createdAt or ""),
     updated_at = tostring(issue.updated_at or issue.updatedAt or ""),
     is_draft = false,
@@ -839,6 +841,11 @@ local function progress_message(progress)
   local total = tonumber(progress.total or 0) or 0
   local fetched = tonumber(progress.fetched or 0) or 0
   local count = total > 0 and ("%d/%d"):format(fetched, total) or tostring(fetched)
+  if progress.unknown_offset then
+    count = ("(+%d since resuming)"):format(fetched)
+  elseif fetched == 0 and total == 0 and not progress.done then
+    return "Syncing issues…"
+  end
   local suffix = ""
   if not progress.done and progress.waiting_since then
     local elapsed = math.floor((vim.uv.now() - progress.waiting_since) / 1000)
@@ -1004,6 +1011,7 @@ local function sync_progress(context, value)
   end
   update_progress(context.progress, {
     phase = phase,
+    unknown_offset = value.unknown_offset == true,
     fetched = value.fetched,
     total = type(value.total) == "number" and value.total or 0,
     message = type(value.retry_after_ms) == "number" and ("retry in %ds"):format(math.ceil(value.retry_after_ms / 1000)) or "",

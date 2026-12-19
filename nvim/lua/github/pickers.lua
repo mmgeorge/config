@@ -256,7 +256,7 @@ local function open_picker(kind)
             pinned = vim.fn.filereadable(path .. ".pinned") == 1,
             archived = vim.fn.filereadable(path .. ".archived") == 1 }
           by_id[id] = entry
-        elseif item.updated_at > entry.item.updated_at then
+        elseif item.updated_at >= entry.item.updated_at then
           entry.item = item
         end
         page.entries[#page.entries + 1] = entry
@@ -270,6 +270,14 @@ local function open_picker(kind)
           page.checkouts, page.sources = checkouts, sources
           if page.fields then refresh() end
         end)
+        if scope == "repo" then
+          page.fields = {}
+          for _, item in ipairs(items) do
+            page.fields[item.url] = item.metadata or { issue_type = "", milestone = "", projects = {}, assignees = {} }
+          end
+          page.message = "No matching entries"
+          return refresh()
+        end
         local request = {}
         page.request = request
         vim.defer_fn(function()
@@ -281,6 +289,7 @@ local function open_picker(kind)
           if closed or page.request ~= request then return end
           page.request = nil
           page.fields = fields
+          for _, item in ipairs(items) do item.search_fields = fields[item.url] end
           page.message = failure and "Issue fields unavailable" or "No matching entries"
           if failure then vim.notify(failure, vim.log.levels.ERROR, { title = "GitHub Issues" }) end
           refresh()
@@ -344,9 +353,11 @@ local function open_picker(kind)
         },
       }
     end
+    local right, highlight
+    if filters then right, highlight = filters.header() end
     return {
-      owner = "github-" .. kind, title = titles[kind] .. (archived and " · Archived" or "")
-        .. (filters and (filters.active() and " · Filters: On" or " · Filters: Off") or ""),
+      owner = "github-" .. kind, title = titles[kind] .. (archived and " · Archived" or ""),
+      header_right = right, header_right_hl = highlight,
       host = view.host, width_ratio = 1, size_ratio = 0.35,
       placement = "bottom", page_navigation = "tabs", wrap_pages = true, page_list = page_list,
       keymaps = { feedback = false },
@@ -378,7 +389,7 @@ local function open_picker(kind)
       end,
       on_confirm = function(result)
         local item = by_id[result.option.id].item
-        if item.kind == "pr" and view.confirm(item, function() picker.close(false) end) then return false end
+        if view.confirm(item, function() picker.close(false) end) then return false end
         picker.close(false)
         if item.kind == "pr" then
           require("forge").open_pr_number(item.number, { repo = item.repo, cwd = cwd })

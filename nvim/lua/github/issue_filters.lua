@@ -119,11 +119,14 @@ function M.new(host, refresh)
     if #lines == 0 then vim.cmd.startinsert() end
   end
   return {
-    active = active,
+    header = function()
+      if active() then return "Filters: On", "ForgePickerSelected" end
+      return "Filters: Off", "ForgePickerHint"
+    end,
     rules = function() return enabled and rules or {} end,
     actions = {
-      { command = "edit_prefixes", label = "edit filters", desc = "Edit issue filters", callback = edit, show_hint = true },
-      { command = "toggle_prefixes", label = "filters", desc = "Toggle issue filters", show_hint = true, callback = function()
+      { command = "edit_prefixes", desc = "Edit issue filters", callback = edit, show_hint = true, pin_hint = true },
+      { command = "toggle_prefixes", desc = "Toggle issue filters", show_hint = true, callback = function()
         if not rules or not next(rules) then return edit() end
         if markers.set(path, "disabled", enabled) then
           enabled = not enabled

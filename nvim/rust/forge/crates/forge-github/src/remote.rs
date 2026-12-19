@@ -4,7 +4,7 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 
 use crate::metadata::RepositoryUsers;
-use crate::model::{GithubRepositoryId, IssueDetail, IssueRecord, SyncScope};
+use crate::model::{ClosedIssue, GithubRepositoryId, IssueDetail, IssueRecord, SyncScope};
 use crate::pull_request::{
     PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
 };
@@ -38,7 +38,11 @@ pub struct IssuePageRequest {
     pub repository: GithubRepositoryId,
     pub scope: SyncScope,
     pub incremental: bool,
+    pub since: Option<String>,
+    pub include_open: bool,
+    pub include_closed: bool,
     pub cursor: Option<String>,
+    pub closed_cursor: Option<String>,
 }
 
 /// One issue detail read with explicit remote identity.
@@ -64,6 +68,8 @@ pub struct ConversationHead {
 #[derive(Clone, Debug)]
 pub struct IssuePage {
     pub issues: Vec<IssueRecord>,
+    pub closed: Vec<ClosedIssue>,
+    pub next_closed_cursor: Option<String>,
     pub next_cursor: Option<String>,
     pub total_count: Option<u64>,
     pub rate_remaining: Option<u64>,

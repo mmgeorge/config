@@ -354,6 +354,8 @@ end
 ---@return GithubGhItem
 local function normalize_search_item(raw, kind)
   return {
+    body = kind == "issue" and as_string(raw.body) or nil,
+    created_at = kind == "issue" and as_string(raw.createdAt) or nil,
     kind = kind,
     number = as_integer(raw.number),
     title = as_string(raw.title),
@@ -503,7 +505,7 @@ function M.search_issues_async(cwd, callback)
     "--state",
     "open",
     "--json",
-    issue_search_fields .. ",labels",
+    issue_search_fields .. ",labels,body,createdAt",
     "-L",
     "100",
   }, "issue", callback)
@@ -868,6 +870,7 @@ function M.issue_fields_async(cwd, items, callback)
   end
   query[#query + 1] = [[}
     fragment Fields on Issue {
+      id
       issueType { name }
       milestone { title }
       assignees(first:100) { nodes { login } }
@@ -896,6 +899,7 @@ function M.issue_fields_async(cwd, items, callback)
           end
         end
         fields[item.url] = {
+          node_id = issue.id,
           projects = projects,
           issue_type = type(issue.issueType) == "table" and issue.issueType.name or "",
           milestone = milestone_name(issue.milestone),

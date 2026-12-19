@@ -14,7 +14,6 @@ use crate::model::*;
 use crate::publication::publish_json;
 
 const ISSUES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("issues");
-const ISSUE_DETAILS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("issue_details");
 const TERMS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("issue_terms");
 const LABELS_TABLE: TableDefinition<&str, u64> = TableDefinition::new("issue_labels");
 const SYNC_TABLE: TableDefinition<&str, &str> = TableDefinition::new("sync_state");
@@ -52,7 +51,7 @@ impl IssueStore {
     pub fn upsert_page(&self, scope: SyncScope, page: PageInput) -> Result<UpsertOutput> {
         let _lease = self.operation_lease()?;
         let database = open_database_with_timeout(&self.database_path, self.lock_timeout)?;
-        upsert_page(&database, &self.repo, scope, page)
+        upsert_page(&database, &self.repo, Some(scope), page)
     }
 
     /// Reads persisted synchronization state, initializing an empty database when absent.
@@ -84,9 +83,7 @@ impl IssueStore {
         })
     }
 
-    /// Commits a detail record under this repository and the supplied issue number.
-    /// Returns the normalized persisted record. Callers must reload after a database commit error
-    /// before assuming the previous detail remains current.
+    /// Update the issue index without persisting conversation content or advancing sync cursors.
     pub fn upsert_detail(&self, number: u64, mut detail: DetailRecord) -> Result<DetailRecord> {
         let _lease = self.operation_lease()?;
         detail.repo = self.repo.clone();
@@ -318,7 +315,25 @@ fn initialize_tables(database: &Database) -> Result<()> {
     let transaction = database.begin_write()?;
     {
         transaction.open_table(ISSUES_TABLE)?;
-        transaction.open_table(ISSUE_DETAILS_TABLE)?;
+        if transaction.delete_table(TableDefinition::<&str, &str>::new("issue_details"))? {
+            // Restart history once so unchanged issues also acquire descriptions.
+            let mut sync = transaction.open_table(SYNC_TABLE)?;
+            let mut rows = Vec::new();
+            for entry in sync.iter()? {
+                let (key, value) = entry?;
+                let old: RepoSyncState = serde_json::from_str(value.value())?;
+                let state = RepoSyncState {
+                    revision: old.revision.checked_add(1).context("issue revision exhausted")?,
+                    repo: old.repo,
+                    issue_count: old.issue_count,
+                    ..RepoSyncState::default()
+                };
+                rows.push((key.value().to_owned(), serde_json::to_string(&state)?));
+            }
+            for (key, value) in rows {
+                sync.insert(key.as_str(), value.as_str())?;
+            }
+        }
         transaction.open_table(TERMS_TABLE)?;
         transaction.open_table(LABELS_TABLE)?;
         transaction.open_table(SYNC_TABLE)?;
@@ -360,7 +375,7 @@ fn sync_key(repo: &str) -> String {
 fn upsert_page(
     database: &Database,
     repo: &str,
-    scope: SyncScope,
+    scope: Option<SyncScope>,
     mut page: PageInput,
 ) -> Result<UpsertOutput> {
     for issue in &mut page.issues {
@@ -368,17 +383,37 @@ fn upsert_page(
     }
 
     let transaction = database.begin_write()?;
+    let received = page.issues.len();
     let mut previous_issues = Vec::new();
     {
         let issues = transaction.open_table(ISSUES_TABLE)?;
-        for issue in &page.issues {
+        let mut retained = Vec::with_capacity(page.issues.len());
+        for mut issue in page.issues {
             let key = issue_key(repo, issue.number);
             if let Some(previous) = issues.get(key.as_str())? {
                 let decoded: IssueRecord = serde_json::from_str(previous.value())
                     .with_context(|| format!("decode cached issue #{}", issue.number))?;
+                if decoded.updated_at > issue.updated_at {
+                    continue;
+                } else if scope.is_none() {
+                    if let (Some(old), Some(new)) = (&decoded.metadata, &mut issue.metadata) {
+                        new.issue_type.clone_from(&old.issue_type);
+                        new.projects.clone_from(&old.projects);
+                        new.state_reason.clone_from(&old.state_reason);
+                        new.parent = old.parent;
+                        new.sub_issues_count = old.sub_issues_count;
+                    }
+                    for label in &mut issue.labels {
+                        if let Some(old) = decoded.labels.iter().find(|old| old.name == label.name) {
+                            label.clone_from(old);
+                        }
+                    }
+                }
                 previous_issues.push(decoded);
             }
+            retained.push(issue);
         }
+        page.issues = retained;
     }
     {
         let mut terms = transaction.open_table(TERMS_TABLE)?;
@@ -397,6 +432,21 @@ fn upsert_page(
             let encoded = serde_json::to_string(issue)?;
             issues.insert(key.as_str(), encoded.as_str())?;
         }
+        for closed in &page.closed {
+            let key = issue_key(repo, closed.number);
+            let Some(previous) = issues.get(key.as_str())? else {
+                continue;
+            };
+            let mut issue: IssueRecord = serde_json::from_str(previous.value())?;
+            drop(previous);
+            if issue.updated_at.as_ref().is_some_and(|time| time > &closed.updated_at) {
+                continue;
+            }
+            issue.state = "CLOSED".into();
+            issue.updated_at = Some(closed.updated_at.clone());
+            let encoded = serde_json::to_string(&issue)?;
+            issues.insert(key.as_str(), encoded.as_str())?;
+        }
     }
 
     let state = {
@@ -407,7 +457,21 @@ fn upsert_page(
             "issue revision exhausted its exact wire integer range"
         );
         state.revision += 1;
-        apply_page_state(&mut state, scope, &page);
+        if let Some(scope) = scope {
+            let (complete, cursor, count) = match scope {
+                SyncScope::Open => (state.open_historical_complete, &state.open_cursor, &mut state.open_fetched),
+                SyncScope::All => (state.all_historical_complete, &state.all_cursor, &mut state.all_fetched),
+            };
+            *count = if complete || !page.has_next_page || page.completed {
+                None
+            } else if cursor.is_none() {
+                Some(received)
+            } else {
+                count.map(|prior| prior.checked_add(received).context("issue progress overflow"))
+                    .transpose()?
+            };
+            apply_page_state(&mut state, scope, &page);
+        }
         state.issue_count = count_repo_issues_in_transaction(repo, &transaction)?;
         let encoded = serde_json::to_string(&state)?;
         let key = sync_key(repo);
@@ -431,16 +495,41 @@ fn read_state(database: &Database, repo: &str) -> Result<RepoSyncState> {
 
 fn read_detail(database: &Database, repo: &str, number: u64) -> Result<Option<DetailRecord>> {
     let transaction = database.begin_read()?;
-    let details = transaction.open_table(ISSUE_DETAILS_TABLE)?;
+    indexed_detail(&transaction.open_table(ISSUES_TABLE)?, repo, number)
+}
+
+fn indexed_detail(
+    issues: &impl ReadableTable<&'static str, &'static str>,
+    repo: &str,
+    number: u64,
+) -> Result<Option<DetailRecord>> {
     let key = issue_key(repo, number);
-    if let Some(encoded) = details.get(key.as_str())? {
-        let mut detail: DetailRecord = serde_json::from_str(encoded.value())
-            .with_context(|| format!("decode cached issue detail #{}", number))?;
-        detail.repo = repo.to_owned();
-        detail.number = number;
-        return Ok(Some(detail));
-    }
-    Ok(None)
+    let Some(encoded) = issues.get(key.as_str())? else { return Ok(None) };
+    let row: IssueRecord = serde_json::from_str(encoded.value())?;
+    let (Some(fields), Some(body)) = (row.metadata, row.body) else { return Ok(None) };
+    let item = IssueDetail {
+        kind: "issue".into(),
+        repo: repo.to_owned(),
+        number,
+        node_id: fields.node_id,
+        title: row.title,
+        state: row.state,
+        body,
+        body_edited: fields.body_edited,
+        url: row.url,
+        author: fields.author,
+        created_at: row.created_at.unwrap_or_default(),
+        updated_at: row.updated_at.unwrap_or_default(),
+        labels: row.labels.into_iter().map(|label| label.name).collect(),
+        assignees: fields.assignees,
+        milestone: fields.milestone,
+        projects: fields.project_titles,
+        comments_count: fields.comments_count,
+        comments: Vec::new(),
+        subscription: String::new(),
+        is_draft: false,
+    };
+    Ok(Some(DetailRecord { repo: repo.to_owned(), number, fetched_at: 0, item }))
 }
 
 fn detail_output(repo: &str, number: u64, detail: Option<DetailRecord>) -> DetailOutput {
@@ -449,7 +538,7 @@ fn detail_output(repo: &str, number: u64, detail: Option<DetailRecord>) -> Detai
             repo: repo.to_owned(),
             number,
             found: true,
-            fetched_at: Some(detail.fetched_at),
+            fetched_at: None,
             item: Some(detail.item),
         },
         None => DetailOutput {
@@ -464,19 +553,10 @@ fn detail_output(repo: &str, number: u64, detail: Option<DetailRecord>) -> Detai
 
 fn read_details(database: &Database, repo: &str, numbers: &[u64]) -> Result<Vec<DetailOutput>> {
     let transaction = database.begin_read()?;
-    let details = transaction.open_table(ISSUE_DETAILS_TABLE)?;
+    let issues = transaction.open_table(ISSUES_TABLE)?;
     let mut output = Vec::with_capacity(numbers.len());
     for number in numbers {
-        let key = issue_key(repo, *number);
-        let detail = if let Some(encoded) = details.get(key.as_str())? {
-            let mut detail: DetailRecord = serde_json::from_str(encoded.value())
-                .with_context(|| format!("decode cached issue detail #{}", number))?;
-            detail.repo = repo.to_owned();
-            detail.number = *number;
-            Some(detail)
-        } else {
-            None
-        };
+        let detail = indexed_detail(&issues, repo, *number)?;
         output.push(detail_output(repo, *number, detail));
     }
     Ok(output)
@@ -488,14 +568,31 @@ fn upsert_detail(
     number: u64,
     detail: &DetailRecord,
 ) -> Result<()> {
-    let transaction = database.begin_write()?;
-    {
-        let mut details = transaction.open_table(ISSUE_DETAILS_TABLE)?;
-        let key = issue_key(repo, number);
-        let encoded = serde_json::to_string(detail)?;
-        details.insert(key.as_str(), encoded.as_str())?;
-    }
-    transaction.commit()?;
+    let item = &detail.item;
+    let row = IssueRecord {
+        repo: repo.to_owned(),
+        number,
+        title: item.title.clone(),
+        state: item.state.clone(),
+        url: item.url.clone(),
+        created_at: Some(item.created_at.clone()),
+        updated_at: Some(item.updated_at.clone()),
+        labels: item.labels.iter().map(|name| LabelRecord {
+            name: name.clone(), color: None, description: None,
+        }).collect(),
+        body: Some(item.body.clone()),
+        metadata: Some(IssueMetadata {
+            node_id: item.node_id.clone(),
+            author: item.author.clone(),
+            milestone: item.milestone.clone(),
+            project_titles: item.projects.clone(),
+            assignees: item.assignees.clone(),
+            body_edited: item.body_edited,
+            comments_count: item.comments_count,
+            ..IssueMetadata::default()
+        }),
+    };
+    upsert_page(database, repo, None, PageInput { issues: vec![row], ..PageInput::default() })?;
     Ok(())
 }
 
@@ -520,6 +617,20 @@ fn state_from_table(
 }
 
 fn apply_page_state(state: &mut RepoSyncState, scope: SyncScope, page: &PageInput) {
+    // A partial incremental scan restarts from the last completed timestamp.
+    if page.has_next_page {
+        match scope {
+            SyncScope::Open if state.open_historical_complete => {
+                state.last_open_checked_at = None;
+                return;
+            }
+            SyncScope::All if state.all_historical_complete => {
+                state.last_all_checked_at = None;
+                return;
+            }
+            _ => {}
+        }
+    }
     let high_water = page.high_water.clone().or_else(|| {
         page.issues
             .iter()

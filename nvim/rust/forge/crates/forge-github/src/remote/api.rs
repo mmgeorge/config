@@ -14,7 +14,7 @@ use super::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteFailure, RemoteFailureKind,
 };
 use crate::error::RequestNotSent;
-use crate::model::{IssueDetail, IssueRecord, LabelRecord, SyncScope};
+use crate::model::{ClosedIssue, IssueDetail, IssueMetadata, IssueRecord, LabelRecord, SyncScope};
 use crate::pull_request::{
     PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
 };
@@ -47,7 +47,32 @@ const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_REQUESTS: u32 = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_ACCEPT: &str = "application/vnd.github+json";
-const ISSUE_QUERY: &str = "query($owner:String!, $name:String!, $states:[IssueState!], $cursor:String) { rateLimit { remaining } repository(owner:$owner, name:$name) { issues(first:100, after:$cursor, states:$states, orderBy:{field:UPDATED_AT, direction:DESC}) { totalCount pageInfo { hasNextPage endCursor } nodes { number title state url createdAt updatedAt labels(first:50) { nodes { name color description } } } } } }";
+const ISSUE_QUERY: &str = r#"query($owner:String!, $name:String!, $states:[IssueState!], $cursor:String,
+  $since:DateTime, $closedCursor:String, $includeOpen:Boolean!, $includeClosed:Boolean!) {
+  rateLimit { remaining }
+  repository(owner:$owner, name:$name) {
+    openIssues: issues(first:100, after:$cursor, filterBy:{states:$states, since:$since},
+      orderBy:{field:UPDATED_AT, direction:DESC}) @include(if:$includeOpen) {
+      totalCount pageInfo { hasNextPage endCursor }
+      nodes {
+        id number title body state stateReason url createdAt updatedAt lastEditedAt
+        author { login } assignees(first:100) { nodes { login } }
+        milestone { title } issueType { name } comments { totalCount }
+        parent { number } subIssues { totalCount }
+        labels(first:100) { nodes { name color description } }
+        projectItems(first:100) { nodes {
+          project { title number owner { ... on Organization { login } ... on User { login } } }
+          status:fieldValueByName(name:"Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+        } }
+      }
+    }
+    closedIssues: issues(first:100, after:$closedCursor, filterBy:{states:[CLOSED], since:$since},
+      orderBy:{field:UPDATED_AT, direction:DESC}) @include(if:$includeClosed) {
+      totalCount pageInfo { hasNextPage endCursor }
+      nodes { number updatedAt }
+    }
+  }
+}"#;
 
 /// Sends GitHub REST and GraphQL requests over one pooled HTTPS client.
 ///
@@ -99,11 +124,16 @@ struct NodeVariables<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct IssuePageVariables<'a> {
     owner: &'a str,
     name: &'a str,
     states: &'a [&'a str],
     cursor: Option<&'a str>,
+    closed_cursor: Option<&'a str>,
+    since: Option<&'a str>,
+    include_open: bool,
+    include_closed: bool,
 }
 
 impl ApiRequest {
@@ -254,16 +284,34 @@ struct GraphRateLimit {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GraphRepository {
-    issues: GraphConnection,
+    open_issues: Option<GraphConnection<GraphIssue>>,
+    closed_issues: Option<GraphConnection<ClosedIssue>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GraphConnection {
+struct GraphConnection<T> {
     total_count: u64,
     page_info: GraphPageInfo,
-    nodes: Vec<GraphIssue>,
+    nodes: Vec<T>,
+}
+
+impl<T> GraphConnection<T> {
+    fn next_cursor(&self) -> std::result::Result<Option<String>, RemoteFailure> {
+        if !self.page_info.has_next_page {
+            return Ok(None);
+        }
+        match &self.page_info.end_cursor {
+            Some(cursor) if !cursor.is_empty() && !self.nodes.is_empty() => Ok(Some(cursor.clone())),
+            _ => Err(RemoteFailure {
+                source: None,
+                kind: RemoteFailureKind::InvalidResponse,
+                message: "GitHub issue pagination omits a valid next cursor or records".into(),
+            }),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -276,6 +324,18 @@ struct GraphPageInfo {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GraphIssue {
+    id: Option<String>,
+    body: Option<String>,
+    last_edited_at: Option<String>,
+    state_reason: Option<String>,
+    author: Option<IssueLogin>,
+    assignees: Option<IssueNodes<IssueLogin>>,
+    issue_type: Option<IssueName>,
+    milestone: Option<IssueMilestone>,
+    project_items: Option<IssueNodes<IssueProject>>,
+    comments: Option<IssueCount>,
+    parent: Option<IssueParent>,
+    sub_issues: Option<IssueCount>,
     number: u64,
     title: String,
     state: String,
@@ -283,6 +343,83 @@ struct GraphIssue {
     created_at: String,
     updated_at: String,
     labels: GraphLabels,
+}
+
+#[derive(Deserialize)]
+struct IssueNodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct IssueLogin {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct IssueName {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct IssueMilestone {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct IssueProject {
+    project: ProjectIdentity,
+    status: Option<IssueName>,
+}
+
+#[derive(Deserialize)]
+struct ProjectIdentity {
+    title: String,
+    number: u64,
+    owner: Option<IssueLogin>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueCount {
+    total_count: usize,
+}
+
+#[derive(Deserialize)]
+struct IssueParent {
+    number: u64,
+}
+
+impl GraphIssue {
+    fn metadata(&self) -> Option<IssueMetadata> {
+        let mut metadata = IssueMetadata {
+            node_id: self.id.clone()?,
+            author: self.author.as_ref().map(|a| a.login.clone()).unwrap_or_default(),
+            milestone: self.milestone.as_ref().map(|m| m.title.clone()).unwrap_or_default(),
+            issue_type: self.issue_type.as_ref().map(|t| t.name.clone()).unwrap_or_default(),
+            body_edited: self.last_edited_at.is_some(),
+            comments_count: self.comments.as_ref().map_or(0, |c| c.total_count),
+            state_reason: self.state_reason.clone(),
+            parent: self.parent.as_ref().map(|p| p.number),
+            sub_issues_count: self.sub_issues.as_ref().map_or(0, |c| c.total_count),
+            ..IssueMetadata::default()
+        };
+        if let Some(users) = &self.assignees {
+            metadata.assignees = users.nodes.iter().map(|user| user.login.clone()).collect();
+        }
+        if let Some(items) = &self.project_items {
+            for item in &items.nodes {
+                let project = &item.project;
+                if let Some(owner) = &project.owner {
+                    metadata.projects.push(format!("{}/{}", owner.login, project.number));
+                }
+                metadata.project_titles.push(match &item.status {
+                    Some(status) => format!("{} ({})", project.title, status.name),
+                    None => project.title.clone(),
+                });
+            }
+        }
+        Some(metadata)
+    }
 }
 
 #[derive(Deserialize)]
@@ -580,7 +717,7 @@ impl GithubClient {
         let (owner, repository) = name
             .split_once('/')
             .context("GitHub repository identity omits its owner")?;
-        let states: &[&str] = if request.incremental || matches!(request.scope, SyncScope::All) {
+        let states: &[&str] = if !request.incremental && matches!(request.scope, SyncScope::All) {
             &["OPEN", "CLOSED"]
         } else {
             &["OPEN"]
@@ -592,11 +729,15 @@ impl GithubClient {
                 name: repository,
                 states,
                 cursor: request.cursor.as_deref(),
+                closed_cursor: request.closed_cursor.as_deref(),
+                since: request.since.as_deref(),
+                include_open: request.include_open,
+                include_closed: request.include_closed,
             },
         };
         self.send(
             ApiRequest::graphql(request.repository.hostname(), &payload),
-            move |response| decode_page(response, &name),
+            move |response| decode_page(response, &name, request.include_open, request.include_closed),
         )
         .await
     }
@@ -620,6 +761,8 @@ fn remote_result<Response>(
 fn decode_page(
     response: ApiResponse,
     repository: &str,
+    include_open: bool,
+    include_closed: bool,
 ) -> std::result::Result<IssuePage, RemoteFailure> {
     let response: GraphResponse = response.into_json()?;
     let data = response.data.ok_or_else(|| RemoteFailure {
@@ -633,26 +776,26 @@ fn decode_page(
             source: None,
             kind: RemoteFailureKind::NotFound,
             message: "GitHub returned no repository".into(),
-        })?
-        .issues;
-    let next_cursor = if connection.page_info.has_next_page {
-        match connection.page_info.end_cursor {
-            Some(cursor) if !cursor.is_empty() && !connection.nodes.is_empty() => Some(cursor),
-            _ => {
-                return Err(RemoteFailure {
-                    source: None,
-                    kind: RemoteFailureKind::InvalidResponse,
-                    message: "GitHub issue pagination omits a valid next cursor or records".into(),
-                });
-            }
-        }
-    } else {
-        None
-    };
-    let issues = connection
-        .nodes
+        })?;
+    let open = connection.open_issues;
+    let closed = connection.closed_issues;
+    if open.is_some() != include_open || closed.is_some() != include_closed {
+        return Err(RemoteFailure {
+            source: None,
+            kind: RemoteFailureKind::InvalidResponse,
+            message: "GitHub returned incomplete issue connections".into(),
+        });
+    }
+    let next_cursor = open.as_ref().map(GraphConnection::next_cursor).transpose()?.flatten();
+    let next_closed_cursor = closed.as_ref().map(GraphConnection::next_cursor).transpose()?.flatten();
+    let total_count = open.as_ref().map(|page| {
+        page.total_count + closed.as_ref().map_or(0, |page| page.total_count)
+    });
+    let issues = open
         .into_iter()
+        .flat_map(|page| page.nodes)
         .map(|issue| IssueRecord {
+            metadata: issue.metadata(),
             repo: repository.into(),
             number: issue.number,
             title: issue.title,
@@ -660,14 +803,16 @@ fn decode_page(
             url: issue.url,
             created_at: Some(issue.created_at),
             updated_at: Some(issue.updated_at),
-            body: None,
+            body: issue.body,
             labels: issue.labels.nodes,
         })
         .collect();
     Ok(IssuePage {
         issues,
+        closed: closed.map(|page| page.nodes).unwrap_or_default(),
+        next_closed_cursor,
         next_cursor,
-        total_count: Some(connection.total_count),
+        total_count,
         rate_remaining: data.rate_limit.map(|rate| rate.remaining),
     })
 }

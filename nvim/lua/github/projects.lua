@@ -135,6 +135,9 @@ end
 ---@return GithubProjectRow[]
 function M.rows(document)
   local state = document.projects
+  if not state and document.item and document.item.metadata then
+    return { row("projects", "Projects", table.concat(document.item.metadata.project_titles or {}, ", "), false) }
+  end
   local titles, projects = {}, {}
   for _, project in ipairs(state and state.list or {}) do
     if assigned(state, project) then

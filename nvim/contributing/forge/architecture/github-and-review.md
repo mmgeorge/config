@@ -16,7 +16,13 @@ Repository data is partitioned by host, owner and repository. Ordinary operation
 
 ## Issue synchronization
 
-The host saves each page and its cursor together so an interrupted initial sync can resume. Later refreshes start with the newest changes and stop at the previous high-water mark. Preload reconciles the published snapshot with committed data in case publication was interrupted. Neovim filters the adopted snapshot locally for issue completion.
+The first sync commits each page, its cursor and the number of records fetched together. Open and all-issue imports have separate counters because their rows overlap. When an older cursor has no count, the editor reports only records fetched since resuming.
+
+Incremental sync sends two lists in one GraphQL request, both filtered by the last completed update timestamp. Open issues include the description and picker fields. Closed issues include only the number and update time. Each list has its own cursor, so subsequent requests omit a list once it finishes.
+
+Forge advances the checkpoint to the newest timestamp across both lists only after both finish. An interrupted refresh can replay earlier pages without skipping closures. A closure updates only the state and timestamp of an indexed issue. Forge ignores unknown closures and excludes closed rows from the open snapshot.
+
+The issue index stores descriptions and metadata but no comments. The completion snapshot omits descriptions. On first access the host removes the old conversation table and resets sync progress in one transaction, keeping existing issue rows available during the backfill. Preload compares the published snapshot with committed data in case publication was interrupted.
 
 ## GitHub pickers
 
@@ -26,7 +32,7 @@ terminal so GitHub CLI owns browser authorization and credential storage.
 The picker reads status again when the command exits. It does not change
 the editor's environment or keep its own host list.
 
-The repository issue picker reads synchronized data. Review requests and the user's open pull requests use the editor's asynchronous `gh` adapter. Selection opens a read-only preview using the issue or [review document](pull-request-review.md#review-documents) renderer. A new selection supersedes outstanding replies without replacing unsaved editor state.
+The repository issue picker reads synchronized data. The cross-repository search supplies its own descriptions. Selecting an issue renders a local snapshot without fetching comments or project fields. The picker stays visible until the editable document can replace it. For indexed issues the editor then requests a refresh, which merges remote changes with local edits. An unindexed issue needs a remote read before opening. Review requests and open pull requests use the asynchronous `gh` adapter and the [review document](pull-request-review.md#review-documents) renderer.
 
 The issue picker matches the GitHub remote before reading local actions.
 It captures the selected issue when opening the action list, then loads

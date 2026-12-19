@@ -11,7 +11,7 @@ use std::time::Duration;
 use forge_github::error::Result;
 use forge_github::issue_store::IssueStore;
 use forge_github::lease::RepositoryLease;
-use forge_github::model::{GithubRepositoryId, IssueDetail, IssueRecord, SnapshotState, SyncScope};
+use forge_github::model::{ClosedIssue, GithubRepositoryId, IssueDetail, IssueRecord, SnapshotState, SyncScope};
 use forge_github::remote::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteFailure, RemoteFailureKind,
 };
@@ -162,6 +162,8 @@ fn request(root: &std::path::Path) -> Result<(IssueStore, SyncRequest)> {
 
 fn page(number: u64, updated: &str, cursor: Option<&str>) -> IssuePage {
     IssuePage {
+        closed: Vec::new(),
+        next_closed_cursor: None,
         issues: vec![IssueRecord {
             repo: "owner/repo".into(),
             number,
@@ -171,6 +173,7 @@ fn page(number: u64, updated: &str, cursor: Option<&str>) -> IssuePage {
             created_at: None,
             updated_at: Some(updated.into()),
             body: Some("Excluded from completion".into()),
+            metadata: None,
             labels: vec![],
         }],
         next_cursor: cursor.map(str::to_owned),
@@ -219,11 +222,11 @@ async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water
     let snapshot = std::fs::read_to_string(&request.snapshot)?;
     assert!(!snapshot.contains("Excluded from completion"));
     let mut closed = page(2, "2026-09-07T03:00:00Z", None);
-    closed.issues[0].state = "CLOSED".into();
-    closed
-        .issues
-        .push(page(1, "2026-09-07T01:00:00Z", None).issues.remove(0));
-    closed.next_cursor = Some("must-not-fetch".into());
+    closed.issues.clear();
+    closed.closed = vec![
+        ClosedIssue { number: 2, updated_at: "2026-09-07T03:00:00Z".into() },
+        ClosedIssue { number: 37, updated_at: "2026-09-07T02:30:00Z".into() },
+    ];
     remote.page.lock().unwrap().push_back(Ok(closed));
     assert_eq!(
         service
@@ -235,6 +238,47 @@ async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water
     assert!(remote.request.lock().unwrap()[2].incremental);
     assert!(remote.request.lock().unwrap()[2].cursor.is_none());
     assert_eq!(store.snapshot(SnapshotState::Open)?.issue_count, 1);
+    let all = store.snapshot(SnapshotState::All)?;
+    assert_eq!(all.issue_count, 2);
+    assert_eq!(all.issues[0].title, "Issue 2");
+    assert_eq!(all.issues[0].state, "CLOSED");
+    assert_drained(&service).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_refresh_retries_past_equal_timestamps_to_find_closures() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, mut request) = request(root.path())?;
+    let remote = Arc::new(RemoteFixture::default());
+    let service = GithubService::default();
+    let original = "2026-09-07T02:00:00Z";
+    let mut closed = page(1, original, None);
+    closed.issues.clear();
+    closed.closed.push(ClosedIssue { number: 1, updated_at: original.into() });
+    let mut changes = page(2, "2026-09-07T03:00:00Z", None);
+    changes.closed.push(ClosedIssue { number: 9, updated_at: original.into() });
+    changes.next_closed_cursor = Some("older".into());
+    remote.page.lock().unwrap().extend([
+        Ok(page(1, original, None)),
+        Ok(changes.clone()),
+        Err(RemoteFailure { source: None, kind: RemoteFailureKind::Transport, message: "offline".into() }),
+        Ok(changes),
+        Ok(closed),
+    ]);
+    service.sync(remote.clone(), store.clone(), request.clone(), None).await?;
+    assert!(service.sync(remote.clone(), store.clone(), request.clone(), None).await.is_err());
+    assert_eq!(store.read_state()?.open_high_water.as_deref(), Some(original));
+    request.manual = false;
+    service.sync(remote.clone(), store.clone(), request, None).await?;
+    {
+        let history = remote.request.lock().unwrap();
+        assert!(history[1].include_open && history[1].include_closed);
+        assert_eq!(history[4].since.as_deref(), Some(original));
+        assert!(!history[4].include_open && history[4].include_closed);
+        assert_eq!(history[4].closed_cursor.as_deref(), Some("older"));
+    }
+    assert!(store.snapshot(SnapshotState::Open)?.issues.iter().all(|row| row.number != 1));
     assert_drained(&service).await;
     Ok(())
 }
@@ -313,9 +357,13 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
         .lock()
         .unwrap()
         .push_back(Ok(page(1, "2026-09-07T01:00:00Z", None)));
-    service
-        .sync(remote.clone(), store.clone(), request, None)
+    let (progress, observed) = tokio::sync::watch::channel(Default::default());
+    let restarted = GithubService::default();
+    restarted
+        .sync(remote.clone(), store.clone(), request, Some(progress))
         .await?;
+    assert_eq!(observed.borrow().fetched, 2);
+    assert_drained(&restarted).await;
     assert_eq!(
         remote
             .request

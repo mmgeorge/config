@@ -131,6 +131,23 @@ pub struct LabelRecord {
     pub description: Option<String>,
 }
 
+/// Store picker fields without retaining the issue discussion.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct IssueMetadata {
+    pub node_id: String,
+    pub author: String,
+    pub assignees: Vec<String>,
+    pub milestone: String,
+    pub issue_type: String,
+    pub projects: Vec<String>,
+    pub project_titles: Vec<String>,
+    pub comments_count: usize,
+    pub body_edited: bool,
+    pub state_reason: Option<String>,
+    pub parent: Option<u64>,
+    pub sub_issues_count: usize,
+}
+
 /// Cached issue metadata and optional body in the existing redb format.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IssueRecord {
@@ -153,6 +170,8 @@ pub struct IssueRecord {
     #[serde(default)]
     /// Optional remote issue body, excluded from completion snapshots.
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IssueMetadata>,
     #[serde(default)]
     /// Remote labels attached to the cached issue.
     pub labels: Vec<LabelRecord>,
@@ -161,6 +180,8 @@ pub struct IssueRecord {
 /// Completion metadata that excludes issue bodies.
 #[derive(Clone, Debug, Serialize)]
 pub struct SnapshotIssueRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IssueMetadata>,
     /// Repository owner/name stored in lowercase by IssueStore.
     pub repo: String,
     /// Repository-local issue number supplied by GitHub.
@@ -185,6 +206,7 @@ pub struct SnapshotIssueRecord {
 impl From<IssueRecord> for SnapshotIssueRecord {
     fn from(issue: IssueRecord) -> Self {
         Self {
+            metadata: issue.metadata,
             repo: issue.repo,
             number: issue.number,
             title: issue.title,
@@ -197,9 +219,19 @@ impl From<IssueRecord> for SnapshotIssueRecord {
     }
 }
 
-/// One remote page and its cursor and high-water update.
+/// Identify an issue that closed without downloading its description.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedIssue {
+    pub number: u64,
+    pub updated_at: String,
+}
+
+/// One remote page and its cursor and high-water update.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PageInput {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<ClosedIssue>,
     #[serde(default)]
     /// Issue records belonging to this page or snapshot.
     pub issues: Vec<IssueRecord>,
@@ -228,7 +260,7 @@ pub struct PageInput {
 pub struct RepoSyncState {
     /// Repository owner/name stored in lowercase by IssueStore.
     pub repo: String,
-    /// Revision of committed issue records and sync state. Detail-only writes do not advance it.
+    /// Revision of committed issue records and sync state.
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
@@ -237,6 +269,12 @@ pub struct RepoSyncState {
     #[serde(default)]
     /// Persisted cursor for all-issue history.
     pub all_cursor: Option<String>,
+    /// Records committed with the open history cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_fetched: Option<usize>,
+    /// Records committed with the all-issue history cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_fetched: Option<usize>,
     #[serde(default)]
     /// Whether initial open-issue history completed.
     pub open_historical_complete: bool,

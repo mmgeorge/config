@@ -33,6 +33,7 @@ fn completion_recovery_observes_committed_revisions_after_interrupted_publicatio
     let empty = store.reconcile_snapshot(SnapshotState::Open, &output)?;
     assert!(!empty.ready && !empty.republished && !output.exists());
     let page = |title: &str| PageInput {
+        closed: Vec::new(),
         issues: vec![IssueRecord {
             repo: "owner/repo".into(),
             number: 1,
@@ -42,6 +43,7 @@ fn completion_recovery_observes_committed_revisions_after_interrupted_publicatio
             created_at: None,
             updated_at: None,
             body: None,
+            metadata: None,
             labels: vec![],
         }],
         completed: true,

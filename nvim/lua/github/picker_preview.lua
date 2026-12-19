@@ -65,6 +65,21 @@ function M.new(origin, windows, cwd)
 
   function preview.confirm(item, close)
     local target = selected
+    if item.kind == "issue" then
+      if not target or target.item ~= item then return false end
+      if target.opening then return true end
+      target.opening = true
+      require("github.issue_document").open({
+        repository = require("github.subject").repository(item), number = item.number, cwd = cwd, window = origin,
+        is_current = function() return target == selected and target.active end,
+        before_mount = close,
+        on_error = function(message)
+          target.opening = false
+          if target == selected then target.notice(message) end
+        end,
+      })
+      return true
+    end
     if not target or target.item ~= item or target.failed then return false end
     local function promote()
       if target ~= selected or target ~= displayed or not target.active then return end
@@ -183,7 +198,7 @@ function M.new(origin, windows, cwd)
         request.fields = delivery.field
         require("forge.review_document").present(request, delivery)
       end
-      if not request.projects then field_editor.load_projects(request) end
+      if item.kind == "pr" and not request.projects then field_editor.load_projects(request) end
       sidebar.refresh(request)
       vim.bo[replica.buffer].modifiable = false
       vim.bo[replica.buffer].readonly = true
@@ -230,6 +245,10 @@ function M.new(origin, windows, cwd)
       else
         require("github.issue_document").picker_preview(request, width, publish)
       end
+    end
+    if item.kind == "issue" then
+      vim.schedule(load)
+      return
     end
     -- Coalesce repeated movements before opening another remote document.
     if not previous then vim.schedule(load) end
